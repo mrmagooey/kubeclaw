@@ -1714,6 +1714,7 @@ async fn dropping_a_streaming_response_releases_the_permit_and_still_logs() {
         stream_body: json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}),
         refused_body: json!({"model": "evil", "max_tokens": 1, "messages": []}),
         first_event: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+        first_marker: "message_start",
         log_target: "gateway.llm",
         present: &["input_tokens=7"],
         absent: &["output_tokens"],
@@ -4329,6 +4330,8 @@ struct StreamDropCase {
     /// Refused AFTER the permit (400 model_not_allowed): proves the permit came back.
     refused_body: Value,
     first_event: &'static str,
+    /// Text the first chunk the client reads must contain.
+    first_marker: &'static str,
     log_target: &'static str,
     present: &'static [&'static str],
     absent: &'static [&'static str],
@@ -4382,7 +4385,10 @@ async fn assert_dropping_a_stream_releases_the_permit_and_still_logs(c: StreamDr
         .expect("the first event must arrive promptly")
         .unwrap()
         .expect("the first event arrives");
-    assert!(!got.is_empty());
+    assert!(
+        String::from_utf8_lossy(&got).contains(c.first_marker),
+        "{got:?}"
+    );
     // While the stream is open the single permit is HELD (positive control).
     let during = client
         .post(&url)
@@ -5098,6 +5104,7 @@ async fn dropping_a_streaming_chat_response_releases_the_permit_and_still_logs()
         },
         refused_body: json!({"model": "evil", "max_tokens": 1, "messages": [{}]}),
         first_event: "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n",
+        first_marker: "prompt_tokens",
         log_target: "gateway.chat",
         present: &["prompt_tokens=7", "completion_tokens=3", "total_tokens=10"],
         absent: &[],

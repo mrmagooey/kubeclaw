@@ -289,4 +289,38 @@ mod tests {
         assert_eq!(bounded_request_id(Some(&long)), None, "129 is dropped");
         assert_eq!(bounded_request_id(None), None);
     }
+
+    /// Risk 165: the guard frames events on `\n\n` only, so a CRLF-framed (`\r\n\r\n`) stream
+    /// yields NO usage (omitted, never invented); the LF-framed control proves the scan is live.
+    #[test]
+    fn a_crlf_framed_sse_event_yields_no_usage() {
+        use super::super::chat::{Chat, Usage};
+        let guard = || StreamGuard::<Chat> {
+            log: RequestLog {
+                sub: "s".into(),
+                via: "v".into(),
+                mode: "service",
+                model: "m".into(),
+                status: 200,
+                request_id: None,
+            },
+            usage: Usage::default(),
+            buf: String::new(),
+            scanning: true,
+            _permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        };
+        let event = r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#;
+        let mut crlf = guard();
+        crlf.scan(format!("{event}\r\n\r\ndata: [DONE]\r\n\r\n").as_bytes());
+        assert_eq!(crlf.usage, Usage::default());
+        let mut lf = guard();
+        lf.scan(format!("{event}\n\ndata: [DONE]\n\n").as_bytes());
+        assert_eq!(
+            lf.usage.total_tokens,
+            Some(7),
+            "control: LF framing is scanned"
+        );
+    }
 }
