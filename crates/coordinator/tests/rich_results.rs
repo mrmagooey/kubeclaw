@@ -1056,10 +1056,7 @@ async fn a_store_failure_delivers_text_and_the_note_not_an_error() {
     // Spec §6.1: a store failure is NOT an error end: text + the fixed note, no refs.
     assert!(end.error.is_none(), "must be a success end: {end:?}");
     assert!(end.rich.attachments.is_empty());
-    assert_eq!(
-        end.text,
-        "done\n\n[1 attachment(s) not shown: this channel does not support attachments]"
-    );
+    assert_eq!(end.text, "done\n\n[1 attachment(s) could not be delivered]");
     assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
     let persisted: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM message WHERE role = 'assistant' AND content::text LIKE '%done%'",
@@ -1127,4 +1124,49 @@ async fn attachments_and_links_never_leak_into_the_next_turn() {
         OutboundRich::default(),
         "turn 2 carries nothing from turn 1"
     );
+}
+
+#[tokio::test]
+async fn a_store_failure_through_the_real_sink_has_one_undeliverable_note_and_keeps_links() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, mut ctx) = setup(&pool, "t-storefail-sink").await;
+    insert_channel(&pool, "chan-other").await;
+    ctx.channel_instance = "chan-other".to_string();
+    grant_both(&pool, &_alice, "chan-other", "capability:rich").await;
+    let content = json!([
+        image_block(PNG, "image/png", Some(json!(["user"]))),
+        link("https://example.com/a", "A")
+    ]);
+    let registry = Arc::new(ConnectionRegistry::new());
+    let (tx, mut rx) = mpsc::channel(32);
+    registry.attach(
+        "chan-other".to_string(),
+        caps(true, true),
+        tx,
+        "h".to_string(),
+    );
+    let sink = Arc::new(RegistryOutboundSink::new(registry));
+    sink.bind_turn(&ctx.turn_id.0, "chan-other");
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm,
+        capability_with(content, false),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+    let end = next_outbound_end(&mut rx).expect("an OutboundEnd reached the channel");
+    assert!(end.error.is_none());
+    assert!(end.attachments.is_empty());
+    assert_eq!(end.text, "done\n\n[1 attachment(s) could not be delivered]");
+    assert_eq!(
+        end.text.matches("attachment(s)").count(),
+        1,
+        "exactly one note"
+    );
+    assert_eq!(end.consulted_links.len(), 1, "links still delivered");
+    assert_eq!(blob_count(&pool).await, 0);
 }

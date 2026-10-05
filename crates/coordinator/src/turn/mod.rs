@@ -142,8 +142,8 @@ async fn finish_turn(
             // contradict history: deliver the text with no refs and the fixed
             // note (appended HERE, so the sink -- which sees no attachments --
             // never doubles it). Links are still delivered per features.
-            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the not-shown note");
-            let note = rich::no_attachments_note(new.len());
+            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the undeliverable note");
+            let note = rich::attachments_undeliverable_note(new.len());
             let text = if final_text.is_empty() {
                 note
             } else {

@@ -376,6 +376,7 @@ pub const LINK_USER_ONLY_TEXT: &str = "[user-facing link]";
 //   binary_placeholder(mime, size)      "[attachment: {mime}, {size} bytes]"
 //   user_only_placeholder(mime, size)   "[user-facing attachment: {mime}, {size} bytes]"
 //   no_attachments_note(n)              "[{n} attachment(s) not shown: this channel does not support attachments]"
+//   attachments_undeliverable_note(n)   "[{n} attachment(s) could not be delivered]"   (store failure only)
 ```
 
 `MAX_ATTACHMENT_BYTES` stays defined once in `blob.rs`; `rich.rs` re-exports
@@ -487,7 +488,7 @@ pub struct TurnOutput { pub text: String, pub rich: OutboundRich }
 `run_turn_body` returns `anyhow::Result<TurnOutput>`; `run_turn` passes
 `out.rich` to `send_end`. On any error path (`Err` from `run_turn_body`, a cancelled/preempted turn future that is
 dropped before `finish_turn`) **nothing is stored**: the transaction never
-began or rolled back, and `TurnRichState` is dropped with the turn. A store failure inside `finish_turn` is NOT an error end (the assistant message is already persisted): it is logged at warn and the reply is delivered as text plus the fixed attachments-not-shown note, with no `AttachmentRef`s (links still per features).
+began or rolled back, and `TurnRichState` is dropped with the turn. A store failure inside `finish_turn` is NOT an error end (the assistant message is already persisted): it is logged at warn and the reply is delivered as text plus the fixed `attachments_undeliverable_note(n)` ("[{n} attachment(s) could not be delivered]", never the channel-support note), with no `AttachmentRef`s (links still per features).
 
 ### 6.2 Ownership, linking, retention, cascade
 
@@ -899,7 +900,9 @@ directive and the real `capability-echo` `rich` tool (`echo__rich`):
 148. **Features are evaluated at send time.** A buffered `OutboundEnd`
      redelivered (reconnect or G8 promotion) to a session with different
      features keeps the shape it was built with: an attachment the new session
-     cannot render is ignored by it, with no note.
+     cannot render is ignored by it, with no note. Likewise a buffered end keeps
+     the gating of the features known at send time: a reconnect with different
+     features gets the old gating.
 149. **Magic bytes are a prefix check.** A polyglot that starts with a valid
      PNG header passes. Defence in depth is the adapter guide's
      serve-as-attachment + `nosniff` rule and that images are never rendered

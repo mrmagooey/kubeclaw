@@ -43,6 +43,11 @@ pub fn binary_placeholder(mime: &str, size: usize) -> String {
 pub fn user_only_placeholder(mime: &str, size: usize) -> String {
     format!("[user-facing attachment: {mime}, {size} bytes]")
 }
+/// Used only when storing the turn's attachments failed (spec §6.1): the
+/// channel may well support attachments, so it must not be blamed.
+pub fn attachments_undeliverable_note(n: usize) -> String {
+    format!("[{n} attachment(s) could not be delivered]")
+}
 pub fn no_attachments_note(n: usize) -> String {
     format!("[{n} attachment(s) not shown: this channel does not support attachments]")
 }
