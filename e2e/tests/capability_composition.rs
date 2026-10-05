@@ -179,6 +179,14 @@ fn calls_since(before: usize) -> Result<Vec<Value>> {
     }
 }
 
+/// The recorded calls to one fake-llm path (`/v1/messages` or `/v1/embeddings`).
+fn calls_to<'a>(calls: &'a [Value], path: &str) -> Vec<&'a Value> {
+    calls
+        .iter()
+        .filter(|c| c["path"].as_str() == Some(path))
+        .collect()
+}
+
 /// How many upstream calls happened since `before`.
 fn llm_delta(before: usize) -> Result<usize> {
     Ok(calls_since(before)?.len())
@@ -446,12 +454,23 @@ impl Admin {
     /// Registers `summarise` declaring `uses.llm` and grants `svc:summarise` `llm:messages`
     /// (the operator step spec §4.10 describes: `role put` + `binding create --subject svc:<cap>`).
     fn prepare_summarise_service(&self) -> Result<()> {
+        self.prepare_summarise_service_with(json!({"llm": true}), "comp-svc-llm", &["llm:messages"])
+    }
+
+    /// The same preparation for an arbitrary `uses` declaration and grant set (G4 uses it
+    /// with `{"embeddings": true}` and `llm:embeddings` under its own role name).
+    fn prepare_summarise_service_with(
+        &self,
+        uses: Value,
+        role_name: &str,
+        permissions: &[&str],
+    ) -> Result<()> {
         let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let manifest = write_file(
             "summarise-manifest",
             &json!({
                 "name": "summarise", "image": format!("ghcr.io/kubeclaw/summarise@sha256:{dig}"),
-                "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [], "uses": {"llm": true}
+                "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [], "uses": uses
             })
             .to_string(),
         );
@@ -464,24 +483,21 @@ impl Admin {
         ])?;
         let role = write_file(
             "svc-role",
-            &json!({"permissions": [{"verb": "invoke", "resource": "llm:messages"}]}).to_string(),
+            &json!({"permissions": permissions
+                .iter()
+                .map(|r| json!({"verb": "invoke", "resource": r}))
+                .collect::<Vec<_>>()})
+            .to_string(),
         );
-        self.cli(&[
-            "role",
-            "put",
-            "comp-svc-llm",
-            "--file",
-            role.to_str().unwrap(),
-        ])?;
+        self.cli(&["role", "put", role_name, "--file", role.to_str().unwrap()])?;
         // A previous (failed) run may have left svc:summarise disabled, which makes mint
         // refuse with 409. `enable` is idempotent; it fails only if the principal does not
         // exist yet (first ever run), which is fine -- mint below creates it.
         let _ = self.cli_raw(&["user", "enable", "svc:summarise"]);
         let _ = self.service_token("mint", "prep")?; // creates svc:summarise (idempotent)
-                                                     // Refill svc:summarise's gateway buckets to full (llm_call / tool_invocation default to
-                                                     // 60/h; ~8 reruns an hour would otherwise turn the 200 controls into 429s). The admin
-                                                     // `quota set` CLI cannot do this: an update keeps the current token count (it only
-                                                     // clamps down), so the reset is a direct UPDATE, never touching capacity/refill.
+                                                     // Refill svc:summarise's gateway buckets (every kind) to full: the defaults are 60/h and
+                                                     // ~8 reruns an hour would otherwise turn the 200 controls into 429s. The admin `quota set`
+                                                     // CLI cannot do this (an update keeps the current token count), so it is a direct UPDATE.
         psql_scalar(
             "UPDATE quota_bucket SET tokens = capacity, updated_at = now() \
              WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:summarise')",
@@ -491,7 +507,7 @@ impl Admin {
             "binding",
             "create",
             "--role",
-            "comp-svc-llm",
+            role_name,
             "--subject-kind",
             "user",
             "--subject",
@@ -517,6 +533,40 @@ fn gateway_post(token: &str) -> Result<(u16, Value)> {
         .context("POST through the broker's kubeclaw-gateway route")?;
     let status = resp.status().as_u16();
     Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
+}
+
+const EMBED_MODEL: &str = "fake-embed-1";
+const USES_ECHO_EMBEDDINGS: &str = r#"echo:{"embeddings":true}"#;
+const USES_ECHO_LLM_ONLY: &str = r#"echo:{"llm":true}"#;
+
+/// POST `{broker}/kubeclaw-gateway/v1/embeddings` through a port-forward to the BROKER (never the
+/// coordinator), with exactly the given headers.
+fn gateway_post_embeddings(
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> Result<(u16, Value, reqwest::header::HeaderMap)> {
+    let pf = PortForward::start("broker", 8443)?;
+    let mut req = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/kubeclaw-gateway/v1/embeddings",
+            pf.local_port
+        ))
+        .json(body)
+        .timeout(Duration::from_secs(30));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .send()
+        .context("POST embeddings through the broker's kubeclaw-gateway route")?;
+    let status = resp.status().as_u16();
+    let h = resp.headers().clone();
+    let raw = resp
+        .text()
+        .context("reading the embeddings response body")?;
+    let v = serde_json::from_str::<Value>(&raw)
+        .with_context(|| format!("embeddings response (HTTP {status}) is not JSON: {raw}"))?;
+    Ok((status, v, h))
 }
 
 /// Re-enables `svc:summarise` on drop, so an `Err`/panic between disable and enable can never
@@ -1488,5 +1538,261 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
         after_control,
         "capability-echo must NOT be dialled for the refused call"
     );
+    Ok(())
+}
+
+// ---------- G4: embeddings ----------
+
+/// A turn in which the model calls `echo__embed`; `uses` is the `--capability-uses` value
+/// (`echo` declares `uses.embeddings` by default).
+fn drive_embed_turn(tag: &str, grants: &[&str], uses: &str, text: &str) -> Result<Turn> {
+    echo_ready()?;
+    drive_turn_with(
+        tag,
+        grants,
+        &[("echo", ECHO_ENDPOINT, &[])],
+        &["--capability-uses", uses],
+        text,
+    )
+}
+
+/// `svc:summarise` declaring `uses.embeddings`, granted `llm:embeddings`, with its token.
+fn embeddings_service(tag: &str) -> Result<(Admin, String, String)> {
+    summarise_ready()?;
+    let admin = Admin::start(tag)?;
+    admin.prepare_summarise_service_with(
+        json!({"embeddings": true}),
+        "comp-svc-emb",
+        &["llm:embeddings"],
+    )?;
+    let token = admin.service_token("mint", tag)?;
+    let svc = principal_uuid("svc:summarise")?;
+    Ok((admin, token, svc))
+}
+
+fn embed_request() -> Value {
+    json!({"model": EMBED_MODEL, "input": ["one", "two", "three"]})
+}
+
+/// Turn mode: the capability embeds with its delegation; one `llm:embeddings` allow row
+/// attributed user-via-capability; fake-llm saw the turn's two LLM calls plus exactly ONE
+/// embeddings call carrying the broker-stamped key and no delegation.
+#[test]
+fn a_capability_embeds_through_the_gateway_in_turn_mode() -> Result<()> {
+    echo_ready()?;
+    let before = llm_calls()?;
+    let turn = drive_embed_turn(
+        "emb-pos",
+        &["capability:echo", "llm:embeddings"],
+        USES_ECHO_EMBEDDINGS,
+        r#"CALL_TOOL:echo__embed:{"input":["alpha","beta"]}"#,
+    )?;
+    assert!(
+        turn.text.contains("embedded 2 vectors, dim 4"),
+        "the capability's embedding result must come back through the turn: {:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:embeddings", "allow", "capability:echo")?,
+        1,
+        "exactly one embeddings decision, attributed user-via-capability"
+    );
+    let delta = calls_since(before)?;
+    assert_eq!(
+        calls_to(&delta, "/v1/messages").len(),
+        2,
+        "the turn's own two LLM calls: {delta:#?}"
+    );
+    let emb = calls_to(&delta, "/v1/embeddings");
+    assert_eq!(emb.len(), 1, "exactly ONE embeddings call: {delta:#?}");
+    assert!(
+        any_header_value_contains(emb[0], FAKE_ANTHROPIC_KEY),
+        "broker-stamped key: {:#?}",
+        emb[0]
+    );
+    assert!(
+        !has_header(emb[0], "x-kubeclaw-delegation"),
+        "no delegation header upstream: {:#?}",
+        emb[0]
+    );
+    // A delegation is a JWT (every JWT starts `eyJ`); the stamped key is not: no upstream header
+    // VALUE may carry one.
+    assert!(
+        !any_header_value_contains(emb[0], "eyJ"),
+        "no delegation token in any header value: {:#?}",
+        emb[0]
+    );
+    Ok(())
+}
+
+/// Service mode: a minted token, no turn; the mint created the default `embedding_call` bucket.
+#[test]
+fn a_service_token_embeds_through_the_gateway_without_a_turn() -> Result<()> {
+    let (_admin, token, svc) = embeddings_service("emb-bg")?;
+    let cap: f64 = psql_scalar(&format!(
+        "SELECT capacity::float8 FROM quota_bucket WHERE principal = '{svc}' AND kind = 'embedding_call'"
+    ))?
+    .parse()
+    .context("the mint must have created the default embedding_call bucket")?;
+    assert_eq!(cap, 60.0, "default bucket capacity");
+    let audit_before = audit_high_water()?;
+    let before = llm_calls()?;
+    let (status, v, _) =
+        gateway_post_embeddings(&[("x-kubeclaw-delegation", &token)], &embed_request())?;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["data"].as_array().map(Vec::len), Some(3), "{v}");
+    let delta = calls_since(before)?;
+    assert_eq!(
+        delta.len(),
+        1,
+        "exactly one upstream call, no turn involved: {delta:#?}"
+    );
+    let emb = calls_to(&delta, "/v1/embeddings");
+    assert_eq!(emb.len(), 1, "{delta:#?}");
+    assert!(
+        any_header_value_contains(emb[0], FAKE_ANTHROPIC_KEY),
+        "broker-stamped key: {:#?}",
+        emb[0]
+    );
+    assert!(
+        !any_header_value_contains(emb[0], &token),
+        "the caller's token must never reach the upstream: {:#?}",
+        emb[0]
+    );
+    assert_eq!(
+        audit_rows_since(
+            audit_before,
+            &svc,
+            "llm:embeddings",
+            "allow",
+            "capability:summarise"
+        )?,
+        1,
+        "one service-mode decision attributed svc:summarise via capability:summarise"
+    );
+    Ok(())
+}
+
+/// A user without `llm:embeddings` is refused and the upstream is never called; control: the
+/// same turn with the grant embeds.
+#[test]
+fn embeddings_are_refused_when_not_granted_and_the_upstream_is_never_called() -> Result<()> {
+    echo_ready()?;
+    let before = llm_calls()?;
+    let denied = drive_embed_turn(
+        "emb-deny",
+        &["capability:echo"],
+        USES_ECHO_EMBEDDINGS,
+        r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
+    )?;
+    assert!(
+        denied.text.contains("not_permitted"),
+        "{:?} (SSE body: {})",
+        denied.text,
+        denied.body
+    );
+    assert_eq!(
+        audit_rows(&denied, "llm:embeddings", "deny", "capability:echo")?,
+        1
+    );
+    let delta = calls_since(before)?;
+    assert_eq!(
+        calls_to(&delta, "/v1/embeddings").len(),
+        0,
+        "the upstream must never see a refused embedding call: {delta:#?}"
+    );
+    let before2 = llm_calls()?;
+    let allowed = drive_embed_turn(
+        "emb-allow",
+        &["capability:echo", "llm:embeddings"],
+        USES_ECHO_EMBEDDINGS,
+        r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
+    )?;
+    assert!(
+        allowed.text.contains("embedded 1 vectors"),
+        "{:?} (SSE body: {})",
+        allowed.text,
+        allowed.body
+    );
+    let delta2 = calls_since(before2)?;
+    assert_eq!(
+        calls_to(&delta2, "/v1/embeddings").len(),
+        1,
+        "positive control: {delta2:#?}"
+    );
+    Ok(())
+}
+
+/// A capability that does not declare `uses.embeddings` (it declares only `llm`, so a delegation
+/// IS minted) is refused `not_declared` even though the user holds the grant, and the upstream is
+/// never called; control: declaring it embeds.
+#[test]
+fn embeddings_are_refused_not_declared_when_the_capability_omits_uses_embeddings() -> Result<()> {
+    echo_ready()?;
+    let grants = ["capability:echo", "llm:embeddings"];
+    let before = llm_calls()?;
+    let undeclared = drive_embed_turn(
+        "emb-undecl",
+        &grants,
+        USES_ECHO_LLM_ONLY,
+        r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
+    )?;
+    assert!(
+        undeclared.text.contains("403") && undeclared.text.contains("not_declared"),
+        "{:?} (SSE body: {})",
+        undeclared.text,
+        undeclared.body
+    );
+    let delta = calls_since(before)?;
+    assert_eq!(
+        calls_to(&delta, "/v1/embeddings").len(),
+        0,
+        "the upstream must never see an undeclared embedding call: {delta:#?}"
+    );
+    let before2 = llm_calls()?;
+    let ctl = drive_embed_turn(
+        "emb-undecl-ctl",
+        &grants,
+        USES_ECHO_EMBEDDINGS,
+        r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
+    )?;
+    assert!(
+        ctl.text.contains("embedded 1 vectors"),
+        "control turn must succeed: {:?} (SSE body: {})",
+        ctl.text,
+        ctl.body
+    );
+    let delta2 = calls_since(before2)?;
+    assert_eq!(
+        calls_to(&delta2, "/v1/embeddings").len(),
+        1,
+        "positive control: {delta2:#?}"
+    );
+    Ok(())
+}
+
+/// The `embedding_call` quota is enforced for a service principal (429 + retry-after) and a
+/// refill restores service.
+#[test]
+fn the_embedding_call_quota_is_enforced_for_a_service_principal() -> Result<()> {
+    let (_admin, token, svc) = embeddings_service("emb-quota")?;
+    let hdr = [("x-kubeclaw-delegation", token.as_str())];
+    psql_scalar(&format!(
+        "UPDATE quota_bucket SET tokens = 0, updated_at = now() WHERE principal = '{svc}' AND kind = 'embedding_call'"
+    ))?;
+    let (status, v, h) = gateway_post_embeddings(&hdr, &embed_request())?;
+    assert_eq!(status, 429, "{v}");
+    assert_eq!(v["error"]["code"], "quota_exceeded", "{v}");
+    assert!(
+        h.get("retry-after").is_some(),
+        "quota refusals carry retry-after: {h:?}"
+    );
+    psql_scalar(&format!(
+        "UPDATE quota_bucket SET tokens = capacity, updated_at = now() WHERE principal = '{svc}' AND kind = 'embedding_call'"
+    ))?;
+    let (status, v, _) = gateway_post_embeddings(&hdr, &embed_request())?;
+    assert_eq!(status, 200, "positive control: refilled: {v}");
     Ok(())
 }
