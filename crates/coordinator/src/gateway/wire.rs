@@ -401,11 +401,13 @@ impl<'de> Deserialize<'de> for Usage {
     }
 }
 
-/// The outcome of [`walk`]. A visitor error that is not the abort sentinel, on well-formed
-/// JSON, is `NotObject` (see [`walk`]).
+/// The outcome of [`walk`]. ANY visitor error that is not the abort sentinel, on well-formed
+/// JSON, is `NotObject` (see [`walk`]) -- including a visitor's own typed failure, not just a
+/// non-object body.
 pub(crate) enum Walked {
     Done,
-    /// The seed raised the caller's abort sentinel (embeddings' 257th `input` item).
+    /// The seed raised the caller's abort sentinel (an operation's early stop, e.g. embeddings'
+    /// 257th `input` item).
     Aborted,
     NotJson,
     NotObject,
@@ -418,7 +420,7 @@ pub(crate) enum Walked {
 /// ANY error the seed raises on well-formed JSON that is not the `abort` sentinel is reported as
 /// `Walked::NotObject` (the generic "body must be a JSON object"). A visitor that wants its own
 /// specific refusal message must therefore NOT fail inside the walk: record the shape and judge
-/// it afterwards (chat, embeddings), or raise the `abort` sentinel and map `Walked::Aborted`.
+/// it afterwards, or raise the `abort` sentinel and map `Walked::Aborted`.
 pub(crate) fn walk<S>(body: &[u8], seed: S, abort: Option<&str>) -> Walked
 where
     S: for<'de> DeserializeSeed<'de, Value = ()>,

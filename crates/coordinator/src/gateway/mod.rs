@@ -2,7 +2,9 @@
 //! a second HTTP listener, reachable by workloads only through the broker's
 //! `kubeclaw-gateway` passthrough route. Every request runs the ordered
 //! pipeline in `admit` (spec §4.7); any failure ends the request with an
-//! Anthropic-shape error and NO later step runs.
+//! error rendered in the route's shape (Anthropic for `/v1/messages` and `/mcp`,
+//! OpenAI for `/v1/embeddings` and `/v1/chat/completions`, see `error::ErrorShape`)
+//! and NO later step runs.
 
 pub mod chat;
 pub mod embeddings;
@@ -185,6 +187,9 @@ fn upstream_from_lookup(
     }))
 }
 
+/// These take `&Option<UpstreamConfig>` on purpose: an unconfigured operation (`None`) must
+/// FAIL CLOSED (`OperationNotConfigured`, a zero response cap, no model admitted), so no caller
+/// can reach a default route, an unlimited cap or an allow-all model list by forgetting to check.
 impl UpstreamConfig {
     /// The upstream route, or `OperationNotConfigured` (answered before any other step).
     pub(crate) fn route(
@@ -944,82 +949,6 @@ mod tests {
         .is_ok());
     }
 
-    #[test]
-    fn embeddings_upstream_id_path_and_size_rules() {
-        let with = |k: &str, v: &str| {
-            let pairs = [(UP, "embeddings"), (MODELS, "m"), (k, v)];
-            emb(&pairs).map(|_| ())
-        };
-        let long64 = "a".repeat(64);
-        for bad in [
-            "kubeclaw-gateway",
-            "Embeddings",
-            "a/b",
-            "a b",
-            "",
-            long64.as_str(),
-            "a.b",
-            "a?b",
-            "a#b",
-            "a\\b",
-            "a\nb",
-            "é",
-        ] {
-            let r = emb(&[(UP, bad), (MODELS, "m")]);
-            // "" is blank == unset, which with MODELS set is the stray-setting error
-            assert!(r.is_err(), "upstream {bad:?} must be refused");
-        }
-        let long63 = "a".repeat(63);
-        assert!(
-            emb(&[(UP, long63.as_str()), (MODELS, "m")]).is_ok(),
-            "63 chars ok"
-        );
-        assert!(
-            emb(&[(UP, "emb_2-x"), (MODELS, "m")]).is_ok(),
-            "'_' and '-' are allowed"
-        );
-        for bad in [
-            "v1/embeddings",
-            "/",
-            "//a",
-            "/a//b",
-            "/a/./b",
-            "/a/../b",
-            "/a/",
-            "/a?x=1",
-            "/a#f",
-            "/a\\b",
-            "/a..b/../c",
-            "/a\u{0}b",
-            "/a b",
-            "/a\tb",
-            "/a\u{7f}b",
-            "/\u{e9}",
-        ] {
-            assert!(with(PATH, bad).is_err(), "path {bad:?} must be refused");
-        }
-        assert!(with(PATH, "/openai/v1/embeddings").is_ok());
-        assert!(
-            with(PATH, "/a..b").is_err(),
-            "no '..' anywhere (operator ruling)"
-        );
-        assert!(
-            with(PATH, format!("/{}", "a".repeat(256)).as_str()).is_err(),
-            ">256 bytes"
-        );
-        assert!(
-            with(MAXB, "1023")
-                .unwrap_err()
-                .to_string()
-                .contains("at least 1024"),
-            "the floor error names the floor"
-        );
-        assert!(with(MAXB, "1024").is_ok());
-        assert!(with(MAXB, "16777216").is_ok());
-        assert!(with(MAXB, "16777217").is_err());
-        assert!(with(MAXB, "lots").is_err());
-    }
-
     const CUP: &str = "KUBECLAW_GATEWAY_CHAT_UPSTREAM";
     const CPATH: &str = "KUBECLAW_GATEWAY_CHAT_PATH";
     const CMODELS: &str = "KUBECLAW_GATEWAY_CHAT_MODELS";
@@ -1121,7 +1050,9 @@ mod tests {
                 long64.as_str(),
                 "a.b",
                 "a?b",
+                "a#b",
                 "a\\b",
+                "a\nb",
                 "é",
             ] {
                 assert!(
@@ -1133,9 +1064,29 @@ mod tests {
                 cfg(&[(opr.upstream, "emb_2-x"), (opr.models, "m")]).is_ok(),
                 "{name}"
             );
+            let long63 = "a".repeat(63);
+            assert!(
+                cfg(&[(opr.upstream, long63.as_str()), (opr.models, "m")]).is_ok(),
+                "{name}: 63 chars ok"
+            );
             for bad in [
-                "v1/x", "/", "//a", "/a//b", "/a/./b", "/a/../b", "/a/", "/a?x=1", "/a#f", "/a\\b",
-                "/a b", "/a..b",
+                "v1/x",
+                "/",
+                "//a",
+                "/a//b",
+                "/a/./b",
+                "/a/../b",
+                "/a/",
+                "/a?x=1",
+                "/a#f",
+                "/a\\b",
+                "/a b",
+                "/a..b",
+                "/a..b/../c",
+                "/a\u{0}b",
+                "/a\tb",
+                "/a\u{7f}b",
+                "/\u{e9}",
             ] {
                 assert!(with(opr.path, bad).is_err(), "{name}: path {bad:?}");
             }

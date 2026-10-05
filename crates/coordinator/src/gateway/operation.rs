@@ -1,4 +1,5 @@
-//! The gateway's operation shape (docs/specs/2026-10-05-v2-gateway-embeddings.md §4).
+//! The gateway's operation shape (docs/specs/2026-10-05-v2-gateway-embeddings.md §4, extended by
+//! docs/specs/2026-10-05-v2-gateway-chat.md §4 with streaming).
 //! Everything that is the same for every gateway operation lives here ONCE: the
 //! in-flight permit, the capped body read, authentication, `admit` (steps 4-9), the
 //! generic upstream forward, the response pass-through, the buffered cap, the SSE tee and

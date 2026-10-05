@@ -37,7 +37,7 @@ pub enum Reason {
     Internal,
     NotFound,
     MethodNotAllowed,
-    /// An optional gateway operation (embeddings) that the operator has not configured.
+    /// An optional gateway operation (embeddings, chat) that the operator has not configured.
     OperationNotConfigured,
     /// A buffered upstream response over an operation's cap.
     UpstreamResponseTooLarge,
@@ -194,7 +194,7 @@ impl Reason {
 }
 
 /// How a gateway operation renders its refusals (spec §3.5, D9). `/v1/messages` and `/mcp`
-/// are Anthropic-shaped; `/v1/embeddings` is OpenAI-shaped. The message text is the same
+/// are Anthropic-shaped; `/v1/embeddings` and `/v1/chat/completions` are OpenAI-shaped. The message text is the same
 /// fixed string for a reason in both shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorShape {
