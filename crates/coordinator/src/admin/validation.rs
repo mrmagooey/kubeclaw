@@ -55,17 +55,10 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
     errs
 }
 
-/// Spec R15 (tools only): a tool with `uses.llm` or `uses.embeddings` may not declare a
-/// credential whose catalog entry's `base_url_envs` sets a name the coordinator reserves on
-/// the Job (`RESERVED_DELEGATION_ENVS`). Returns the colliding names (sorted, deduped).
-pub fn reserved_env_collisions(
-    credentials: &[String],
-    uses: &Uses,
-    catalog: &Catalog,
-) -> Vec<String> {
-    if !uses.llm && !uses.embeddings {
-        return Vec::new();
-    }
+/// Spec R15 (tools only, EVERY tool, matching the run-time guard in `K8sJobRunner`): a tool may
+/// not declare a credential whose catalog entry's `base_url_envs` sets a name the coordinator
+/// reserves on the Job (`RESERVED_DELEGATION_ENVS`). Returns the colliding names (sorted, deduped).
+pub fn reserved_env_collisions(credentials: &[String], catalog: &Catalog) -> Vec<String> {
     let mut keys: Vec<String> = credentials
         .iter()
         .filter_map(|id| catalog.entries.iter().find(|e| &e.id == id))
@@ -543,40 +536,26 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_env_name_in_a_declared_credentials_base_url_envs_is_refused_for_llm_or_embeddings(
-    ) {
+    fn a_reserved_env_name_in_a_declared_credentials_base_url_envs_is_refused_for_every_tool() {
         let catalog = |key: &str| Catalog {
             entries: vec![entry("anthropic", &[(key, "http://b/anthropic")])],
         };
         let creds = vec!["anthropic".to_string()];
-        let emb = Uses {
-            embeddings: true,
-            ..Default::default()
-        };
-        let llm = uses(true, &[]);
         // the three names LITERALLY (not the constant), so shrinking the constant is caught
         for reserved in [
             "ANTHROPIC_API_KEY",
             "KUBECLAW_DELEGATION_TOKEN",
             "KUBECLAW_EMBEDDINGS_BASE_URL",
         ] {
+            // every tool, whatever it declares (the guard takes no `uses`): same as run time
             assert_eq!(
-                reserved_env_collisions(&creds, &emb, &catalog(reserved)),
+                reserved_env_collisions(&creds, &catalog(reserved)),
                 vec![reserved.to_string()],
-                "{reserved} with uses.embeddings"
-            );
-            assert_eq!(
-                reserved_env_collisions(&creds, &llm, &catalog(reserved)),
-                vec![reserved.to_string()],
-                "{reserved} with uses.llm"
+                "{reserved}"
             );
         }
-        // positive controls: an ordinary key, and a tool that declares neither flag
-        assert!(reserved_env_collisions(&creds, &emb, &catalog("OTHER_BASE_URL")).is_empty());
-        assert!(
-            reserved_env_collisions(&creds, &Uses::default(), &catalog("ANTHROPIC_API_KEY"))
-                .is_empty()
-        );
+        // positive control: an ordinary key
+        assert!(reserved_env_collisions(&creds, &catalog("OTHER_BASE_URL")).is_empty());
     }
 
     #[test]

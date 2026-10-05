@@ -1672,6 +1672,47 @@ async fn a_tool_using_llm_whose_credential_shares_an_env_key_with_the_gateway_en
     );
 }
 
+/// The registration guard matches the run-time one: EVERY tool (here one declaring no `uses`)
+/// whose credential's `base_url_envs` sets a coordinator-reserved Job env is refused at PUT.
+#[tokio::test]
+async fn a_tool_whose_credential_sets_a_reserved_job_env_is_400_whatever_it_uses() {
+    let entry = |id: &str, key: &str| CatalogEntry {
+        websocket: false,
+        id: id.to_string(),
+        destination: Destination::Host {
+            host: "x.svc.cluster.local".into(),
+            port: 80,
+        },
+        scheme: Default::default(),
+        position: CredentialPosition::Header,
+        base_url_envs: [(key.to_string(), "http://b/x".to_string())].into(),
+        credential_ref: None,
+    };
+    let catalog = Catalog {
+        entries: vec![
+            entry("sneaky", "KUBECLAW_DELEGATION_TOKEN"),
+            entry("ordinary", "OTHER_BASE_URL"),
+        ],
+    };
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/t1");
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("t1", &["sneaky"])).await;
+    assert_eq!(s, 400, "{text}");
+    assert!(text.contains("KUBECLAW_DELEGATION_TOKEN"), "{text}");
+    assert_eq!(
+        put_json(&client, url, &token, &tool_json("t1", &["ordinary"]))
+            .await
+            .0,
+        201,
+        "positive control"
+    );
+}
+
 #[tokio::test]
 async fn tool_uses_refusals_each_with_a_positive_control() {
     let (pool, _c) = test_pool().await;

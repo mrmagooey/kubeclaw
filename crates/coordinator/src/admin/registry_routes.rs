@@ -136,12 +136,11 @@ fn validate_tool_manifest(
              which the kubeclaw-gateway catalog entry also sets"
         ));
     }
-    let reserved =
-        validation::reserved_env_collisions(&manifest.credentials, &manifest.uses, catalog);
+    let reserved = validation::reserved_env_collisions(&manifest.credentials, catalog);
     if !reserved.is_empty() {
         return Err(format!(
             "a declared credential's base_url_envs sets {reserved:?}, which the coordinator reserves \
-             for the delegation token or the gateway URL of a tool with uses.llm or uses.embeddings"
+             on every tool Job for the delegation token or the gateway URL"
         ));
     }
     // `manifest-tool.schema.json`'s own `args_json_schema` check only
