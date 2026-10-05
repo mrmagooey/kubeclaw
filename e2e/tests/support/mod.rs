@@ -2215,12 +2215,9 @@ pub fn login_via_dex(
 /// The terminal SSE event of a `/message` response (`{"done":true,"text":...}`
 /// plus `attachments` / `consulted_links` when the turn carried any).
 pub fn final_event(resp: reqwest::blocking::Response) -> Result<serde_json::Value> {
-    assert!(
-        resp.status().is_success(),
-        "the channel returned {}",
-        resp.status()
-    );
+    let status = resp.status();
     let body = resp.text().context("reading the SSE body")?;
+    assert!(status.is_success(), "the channel returned {status}: {body}");
     parse_sse_events(&body)
         .pop()
         .with_context(|| format!("no SSE events: {body}"))

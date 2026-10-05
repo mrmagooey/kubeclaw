@@ -17,10 +17,14 @@ use sha2::{Digest, Sha256};
 use support::*;
 
 const USER: &str = "rich-user";
+const USER_NO_ATT: &str = "rich-user-noatt";
+const USER_G8: &str = "rich-g8-user";
 /// The channel-native identity the fixture links to `USER` (fixed by `seed-e2e-fixture`).
 const NATIVE_USER: &str = "e2e-user";
 const CHANNEL: &str = "rich-http";
 const CHANNEL_NO_ATT: &str = "rich-http-noatt";
+/// The G8 test has its own instance and principal so the two tests are independent.
+const CHANNEL_G8: &str = "rich-g8-http";
 const CAPABILITY_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 
 /// Keep equal to `E2E_PNG_B64` in reference/capability-echo/src/main.rs; the
@@ -45,14 +49,20 @@ fn call(kind: &str) -> String {
     format!("CALL_TOOL:echo__rich:{{\"kind\":\"{kind}\"}}")
 }
 
-/// Removes this test's conversations (cascading messages and links) and blobs, pass or fail.
-struct Cleanup;
+/// Removes the named instances' conversations (cascading messages and links)
+/// and blobs, pass or fail.
+struct Cleanup(&'static [&'static str]);
 
 impl Cleanup {
-    fn sweep() {
+    fn sweep(channels: &[&str]) {
+        let list = channels
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(",");
         for sql in [
-            format!("DELETE FROM conversation WHERE channel_instance_id IN ('{CHANNEL}','{CHANNEL_NO_ATT}')"),
-            format!("DELETE FROM blob WHERE channel_instance_id IN ('{CHANNEL}','{CHANNEL_NO_ATT}')"),
+            format!("DELETE FROM conversation WHERE channel_instance_id IN ({list})"),
+            format!("DELETE FROM blob WHERE channel_instance_id IN ({list})"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
                 eprintln!("rich_results cleanup failed ({sql}): {e:#}");
@@ -63,7 +73,7 @@ impl Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        Self::sweep();
+        Self::sweep(self.0);
     }
 }
 
@@ -74,11 +84,12 @@ fn blob_rows(channel: &str, sha: &str) -> Result<String> {
 }
 
 #[test]
-fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_back() -> Result<()> {
+fn rich_results_reach_the_user_and_the_model() -> Result<()> {
     let _ring = shared_ring();
     wait_for_ready("capability-echo")?;
-    Cleanup::sweep(); // pre-clean: a crashed earlier run must not leak into this one
-    let _cleanup = Cleanup;
+    let channels: &'static [&'static str] = &[CHANNEL, CHANNEL_NO_ATT];
+    Cleanup::sweep(channels); // pre-clean: a crashed earlier run must not leak into this one
+    let _cleanup = Cleanup(channels);
 
     let credential = seed_e2e_fixture_with_capability(
         CHANNEL,
@@ -98,12 +109,12 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
         .as_array()
         .with_context(|| format!("no attachments in {done}"))?;
     assert_eq!(atts.len(), 1, "{done}");
-    assert_eq!(atts[0]["mime"], "image/png");
+    assert_eq!(atts[0]["mime"], "image/png", "{done}");
     assert_eq!(
         atts[0]["sha256"], PNG_SHA256,
-        "the attachment is exactly the fixture"
+        "the attachment is exactly the fixture: {done}"
     );
-    assert_eq!(atts[0]["size"], 70);
+    assert_eq!(atts[0]["size"], 70, "{done}");
     assert!(
         text_of(&done).contains("[user-facing attachment: image/png, 70 bytes]"),
         "the model saw the user-only placeholder: {done}"
@@ -123,7 +134,8 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
         .header("x-kubeclaw-instance", CHANNEL)
         .header("authorization", format!("Bearer {}", credential.trim()))
         .send()?;
-    assert_eq!(fetched.status(), 200);
+    let status = fetched.status();
+    assert_eq!(status, 200, "blob fetch failed: {}", fetched.text()?);
     assert_eq!(fetched.headers()["x-content-type-options"], "nosniff");
     let got = fetched.bytes()?;
     assert_eq!(format!("{:x}", Sha256::digest(&got)), PNG_SHA256);
@@ -183,7 +195,7 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
     // 5. A channel that does not declare attachments gets the note instead.
     let credential2 = seed_e2e_fixture_with_capability(
         CHANNEL_NO_ATT,
-        USER,
+        USER_NO_ATT,
         &["capability:echo"],
         &[("echo", CAPABILITY_ENDPOINT, &[])],
     )?;
@@ -202,20 +214,36 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
             .contains("[1 attachment(s) not shown: this channel does not support attachments]"),
         "{done}"
     );
+    Ok(())
+}
 
-    // 6. G8: two adapter processes on one instance; the newest dies; the older is promoted.
-    let adapter_b = ChannelHttpProcess::start(&binary, &coord_addr, CHANNEL, &credential_file)?;
+#[test]
+fn a_dead_newest_session_falls_back_to_the_older_one() -> Result<()> {
+    let _ring = shared_ring();
+    let channels: &'static [&'static str] = &[CHANNEL_G8];
+    Cleanup::sweep(channels);
+    let _cleanup = Cleanup(channels);
+
+    let credential = seed_e2e_fixture(CHANNEL_G8, USER_G8, &[], &[])?;
+    let credential_file = write_temp_credential("rich-g8", &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coord_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(&binary, &coord_addr, CHANNEL_G8, &credential_file)?;
+
+    // G8: two adapter processes on one instance; the newest dies; the older is promoted.
+    let adapter_b = ChannelHttpProcess::start(&binary, &coord_addr, CHANNEL_G8, &credential_file)?;
     // Control: with B attached (the newest) a turn through B completes.
-    let via_b = adapter_b.say(NATIVE_USER, "conv-rich-7", "hello via b", "rich-7")?;
+    let via_b = adapter_b.say(NATIVE_USER, "conv-g8-1", "hello via b", "g8-1")?;
     assert!(via_b.contains("hello via b"), "{via_b}");
     let promoted = |l: &str| {
-        l.contains("promoted live channel session") && l.contains("instance_id=\"rich-http\"")
+        l.contains("promoted live channel session") && l.contains("instance_id=\"rich-g8-http\"")
     };
     let before = count_matching_log_lines("coordinator", promoted)?;
     drop(adapter_b); // kills the process: the coordinator sees its stream end
     wait_for_a_new_matching_log_line("coordinator", before, promoted, Duration::from_secs(45))?;
     // Pre-G8 this reply would buffer forever (the older session was never routed to).
-    let via_a = adapter.say(NATIVE_USER, "conv-rich-8", "hello via a", "rich-8")?;
+    let via_a = adapter.say(NATIVE_USER, "conv-g8-2", "hello via a", "g8-2")?;
     assert!(
         via_a.contains("hello via a"),
         "the promoted session must receive the reply: {via_a}"
