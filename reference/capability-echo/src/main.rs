@@ -61,13 +61,22 @@ struct Config {
     /// must not be replayable against capability B).
     capability_name: String,
     http_bind: String,
+    /// The broker's `kubeclaw-gateway` entry: where `embed` posts `/v1/embeddings`.
+    gateway_url: String,
+    /// The model `embed` asks the gateway for.
+    embed_model: String,
 }
 
 impl Config {
     fn from_env() -> Self {
+        let broker_url =
+            std::env::var("KUBECLAW_BROKER_URL").expect("KUBECLAW_BROKER_URL must be set");
         Config {
-            broker_url: std::env::var("KUBECLAW_BROKER_URL")
-                .expect("KUBECLAW_BROKER_URL must be set"),
+            gateway_url: std::env::var("KUBECLAW_GATEWAY_URL")
+                .unwrap_or_else(|_| format!("{broker_url}/kubeclaw-gateway")),
+            embed_model: std::env::var("KUBECLAW_EMBED_MODEL")
+                .unwrap_or_else(|_| "fake-embed-1".to_string()),
+            broker_url,
             capability_name: std::env::var("KUBECLAW_CAPABILITY_NAME")
                 .unwrap_or_else(|_| "echo".to_string()),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
@@ -80,6 +89,8 @@ struct AppState {
     capability_name: String,
     http: reqwest::Client,
     broker_url: String,
+    gateway_url: String,
+    embed_model: String,
     /// Refreshed on an unknown `kid`, never on a schedule -- see
     /// `verify_with_refresh`. `KeyRing::rotate` (broker side) only ever
     /// *adds* keys, so "unknown kid" is the only signal this process needs
@@ -190,6 +201,11 @@ fn tools_list_result() -> Value {
                 "name": "rich",
                 "description": "Returns canned rich MCP content for tests: kind = user_png | model_png | bad_mime | link | failed_link.",
                 "inputSchema": {"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"]}
+            },
+            {
+                "name": "embed",
+                "description": "Embeds `input` (a string or an array of strings) through the workload gateway's POST /v1/embeddings using this call's delegation token (the manifest must declare uses.embeddings).",
+                "inputSchema": {"type":"object","properties":{"input":{}},"required":["input"]}
             },
             {
                 "name": "whoami",
@@ -307,6 +323,55 @@ fn rich_result(kind: &str) -> Result<Value, String> {
     }
 }
 
+fn error_result(text: String) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// `embed`: calls the workload gateway's `POST /v1/embeddings` with the inbound delegation
+/// (spec §6). The delegation goes in `x-kubeclaw-delegation`, NOT `Authorization`: the
+/// broker strips `Authorization` on every route (spec R1), so it cannot reach the gateway.
+async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+    let Some(token) = delegation else {
+        return error_result(
+            "no delegation token on this call (does the manifest declare uses.embeddings?)".into(),
+        );
+    };
+    let input = arguments.get("input").cloned().unwrap_or(Value::Null);
+    let resp = match state
+        .http
+        .post(format!("{}/v1/embeddings", state.gateway_url))
+        .header("x-kubeclaw-delegation", &token)
+        .json(&json!({"model": state.embed_model, "input": input}))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return error_result(format!("gateway unreachable: {e}")),
+    };
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = body["error"]["code"].as_str().unwrap_or("unknown");
+        return error_result(format!("gateway {}: {code}", status.as_u16()));
+    }
+    let data = body["data"].as_array().cloned().unwrap_or_default();
+    let first = data.first().and_then(|d| d["embedding"].as_array());
+    let dim = first.map_or(0, Vec::len);
+    let head: Vec<String> = first
+        .map(|a| {
+            a.iter()
+                .take(4)
+                .map(|f| format!("{:.4}", f.as_f64().unwrap_or(f64::NAN)))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "content": [{"type": "text",
+            "text": format!("embedded {} vectors, dim {dim}, first={}", data.len(), head.join(","))}],
+        "isError": false
+    })
+}
+
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -335,6 +400,18 @@ async fn mcp_handler(
     // ordinary tool call from a hook invocation.
     let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
     tracing::info!(method, tool, principal = %claims.principal, "capability-echo handled request");
+
+    if method == "tools/call" && tool == "embed" {
+        let delegation = headers
+            .get("x-kubeclaw-delegation")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        return Json(jsonrpc_result(
+            id,
+            embed(&state, delegation, &arguments).await,
+        ));
+    }
 
     let result = match method {
         "initialize" => Ok(json!({
@@ -384,6 +461,8 @@ async fn main() {
         capability_name: cfg.capability_name.clone(),
         http,
         broker_url: cfg.broker_url.clone(),
+        gateway_url: cfg.gateway_url.clone(),
+        embed_model: cfg.embed_model.clone(),
         keys: RwLock::new(keys),
     });
 
@@ -543,6 +622,8 @@ mod tests {
             capability_name: "echo".to_string(),
             http: reqwest::Client::new(),
             broker_url: server.uri(),
+            gateway_url: String::new(),
+            embed_model: "fake-embed-1".into(),
             // The cache only knows k1's retired predecessor set -- built
             // BEFORE the rotation above, so it cannot verify `token`
             // without a refresh.
@@ -674,5 +755,103 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"rich".to_string()));
+    }
+
+    fn embed_state(gateway_url: &str) -> AppState {
+        AppState {
+            capability_name: "echo".to_string(),
+            http: reqwest::Client::new(),
+            broker_url: String::new(),
+            gateway_url: gateway_url.to_string(),
+            embed_model: "fake-embed-1".to_string(),
+            keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_calls_the_gateway_with_the_delegation_and_summarises_the_vectors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/embeddings"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "TOK"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [
+                    {"object": "embedding", "embedding": [0.1, 0.2, 0.3, 0.4], "index": 0},
+                    {"object": "embedding", "embedding": [0.5, 0.6, 0.7, 0.8], "index": 1}
+                ],
+                "model": "fake-embed-1",
+                "usage": {"prompt_tokens": 6, "total_tokens": 6}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = embed(
+            &embed_state(&server.uri()),
+            Some("TOK".into()),
+            &json!({"input": ["a", "b"]}),
+        )
+        .await;
+        assert_eq!(r["isError"], false);
+        assert_eq!(
+            r["content"][0]["text"],
+            "embedded 2 vectors, dim 4, first=0.1000,0.2000,0.3000,0.4000"
+        );
+        let sent = &server.received_requests().await.unwrap()[0];
+        let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(body, json!({"model": "fake-embed-1", "input": ["a", "b"]}));
+        assert!(
+            sent.headers.get("authorization").is_none(),
+            "the vehicle sends the delegation header, never Authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_without_a_delegation_or_on_a_gateway_error_is_a_fixed_error_result() {
+        let none = embed(
+            &embed_state("http://127.0.0.1:1"),
+            None,
+            &json!({"input": "x"}),
+        )
+        .await;
+        assert_eq!(none["isError"], true);
+        assert!(none["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("uses.embeddings"));
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(
+                json!({"error": {"message": "not_permitted: x", "type": "permission_error", "code": "not_permitted"}}),
+            ))
+            .mount(&server)
+            .await;
+        let r = embed(
+            &embed_state(&server.uri()),
+            Some("T".into()),
+            &json!({"input": "x"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["content"][0]["text"], "gateway 403: not_permitted");
+        // a dead gateway is an isError result, not a panic or a JSON-RPC error
+        let dead = embed(
+            &embed_state("http://127.0.0.1:1"),
+            Some("T".into()),
+            &json!({"input": "x"}),
+        )
+        .await;
+        assert_eq!(dead["isError"], true);
+    }
+
+    #[test]
+    fn tools_list_offers_embed() {
+        let names: Vec<String> = tools_list_result()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"embed".to_string()), "{names:?}");
     }
 }
