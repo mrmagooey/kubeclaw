@@ -1,27 +1,16 @@
-//! `POST /v1/messages` (spec §4.8). Task 9: request validation (§4.7 step 3a)
-//! and the handler; the upstream call is a verbatim pass-through (§4.8).
-use super::error::Reason;
-use super::{admit, authenticate, GatewayConfig, GatewayState, Target, BODY_CAP_BYTES};
+//! `POST /v1/messages` (spec §4.8): request validation (§4.7 step 3a), the `Messages` operation
+//! (the shared handler, forward, pass-through and SSE tee live in `operation.rs`), the capped
+//! body read and the duplicate-key guards shared with `/v1/embeddings` and `/mcp`.
+use super::error::{ErrorShape, Reason};
+use super::operation::{Operation, RequestLog};
+use super::{GatewayConfig, GatewayState, Target, BODY_CAP_BYTES};
+use crate::llm::anthropic::{ANTHROPIC_API_VERSION, ANTHROPIC_CREDENTIAL};
+use crate::llm::upstream::UpstreamRoute;
 use crate::quota::QuotaKind;
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
-use axum::http::HeaderMap;
-use axum::http::HeaderName;
-use axum::response::{IntoResponse, Response};
-use futures::StreamExt;
-use kubeclaw_broker::DelegationMode;
-use std::sync::Arc;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
-
-/// Longest upstream `request-id` the gateway will echo or log (real ones are ~30 bytes).
-const MAX_REQUEST_ID_BYTES: usize = 128;
-
-/// The upstream `request-id`, dropped when it is longer than the bound.
-fn bounded_request_id(v: Option<&axum::http::HeaderValue>) -> Option<&axum::http::HeaderValue> {
-    v.filter(|v| v.len() <= MAX_REQUEST_ID_BYTES)
-}
 
 pub(crate) struct ParsedRequest {
     pub model: String,
@@ -234,45 +223,6 @@ pub(crate) async fn read_capped_body(
     }
 }
 
-pub(crate) async fn handler(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
-    match run(&state, headers, body).await {
-        Ok(resp) => resp,
-        Err(reason) => reason.into_response(),
-    }
-}
-
-async fn run(
-    state: &Arc<GatewayState>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response, Reason> {
-    // Step 1: concurrency permit, then the body cap -- both BEFORE authentication.
-    let permit = state.permits.clone().try_acquire_owned().map_err(|_| {
-        tracing::warn!(
-            reason = Reason::ConcurrencyCap.code(),
-            "gateway request refused"
-        );
-        Reason::ConcurrencyCap
-    })?;
-    let bytes = read_capped_body(state, &headers, body).await?;
-    // Steps 2-3.
-    let claims = authenticate(state, &headers).inspect_err(|r| {
-        tracing::warn!(
-            reason = r.code(),
-            "gateway request refused before a verified principal"
-        );
-    })?;
-    // Step 3a: cheap, in-memory, before any DB work.
-    let parsed = validate(&state.config, &bytes)?;
-    // Steps 4-9.
-    let admitted = admit(state, claims, Target::Llm, Some(QuotaKind::LlmCall), false).await?;
-    perform(state, admitted, parsed, bytes, headers, permit).await
-}
-
 pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -320,172 +270,74 @@ pub(crate) fn usage_from_message_json(body: &[u8]) -> Usage {
     }
 }
 
-/// One request's log context; `emit` writes the structured completion line.
-struct LlmLog {
-    sub: String,
-    via: String,
-    mode: &'static str,
-    model: String,
-    status: u16,
-    /// The upstream's `request-id` response header, when it sent one.
-    request_id: Option<String>,
-}
+/// `POST /v1/messages` as a gateway operation
+/// (docs/specs/2026-10-05-v2-gateway-embeddings.md §4): the existing behaviour, moved
+/// behind the trait with zero wire change.
+pub(crate) struct Messages;
 
-impl LlmLog {
-    fn emit(&self, usage: Usage) {
+impl Operation for Messages {
+    type Parsed = ParsedRequest;
+    type Usage = Usage;
+    const NAME: &'static str = "messages";
+    const ERROR_SHAPE: ErrorShape = ErrorShape::Anthropic;
+    const REQUEST_ID_HEADER: HeaderName = REQUEST_ID;
+    // An over-cap response on this route has always been `upstream_unavailable`.
+    const OVERSIZE: Reason = Reason::UpstreamTransport;
+
+    fn target() -> Target {
+        Target::Llm
+    }
+    fn quota_kind() -> QuotaKind {
+        QuotaKind::LlmCall
+    }
+    fn route(_state: &GatewayState) -> Result<UpstreamRoute, Reason> {
+        Ok(UpstreamRoute::new(ANTHROPIC_CREDENTIAL, "/v1/messages"))
+    }
+    fn max_response_bytes(_state: &GatewayState) -> usize {
+        MAX_BUFFERED_RESPONSE_BYTES
+    }
+    fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequest, Reason> {
+        validate(config, body)
+    }
+    fn model(parsed: &ParsedRequest) -> &str {
+        &parsed.model
+    }
+    fn wants_stream(parsed: &ParsedRequest) -> bool {
+        parsed.stream
+    }
+    fn forward_headers(caller: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+        // The caller's anthropic-version (else the default) is the ONLY header that travels.
+        let version = caller
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(ANTHROPIC_API_VERSION);
+        vec![(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_str(version)
+                .unwrap_or_else(|_| HeaderValue::from_static(ANTHROPIC_API_VERSION)),
+        )]
+    }
+    fn usage_from_body(body: &[u8]) -> Usage {
+        usage_from_message_json(body)
+    }
+    fn scan_sse_block(block: &str, usage: &mut Usage) {
+        scan_sse_block(block, usage)
+    }
+    fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
         // String fields use Display (`%`) so they print unquoted.
         tracing::info!(
             target: "gateway.llm",
-            sub = %self.sub, via = %self.via, mode = %self.mode, model = %self.model,
-            status = self.status, request_id = self.request_id.as_deref().map(tracing::field::display),
+            sub = %log.sub, via = %log.via, mode = %log.mode, model = %log.model,
+            status = log.status, request_id = log.request_id.as_deref().map(tracing::field::display),
             input_tokens = usage.input_tokens, output_tokens = usage.output_tokens,
             "gateway llm request completed"
         );
     }
 }
-
-/// Owns what must live exactly as long as a streamed response: the
-/// concurrency permit and the log context. Dropped on normal end AND on
-/// client disconnect -- so the permit is released and the line still logs.
-struct StreamGuard {
-    log: LlmLog,
-    usage: Usage,
-    buf: String,
-    scanning: bool,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl StreamGuard {
-    fn scan(&mut self, chunk: &[u8]) {
-        if !self.scanning {
-            return;
-        }
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
-        // Bounded like the coordinator's own SSE reader: never abort the
-        // caller's stream over a scan problem, just stop scanning.
-        if self.buf.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES {
-            self.scanning = false;
-            self.buf.clear();
-            return;
-        }
-        while let Some(pos) = self.buf.find("\n\n") {
-            let block: String = self.buf.drain(..pos + 2).collect();
-            scan_sse_block(&block, &mut self.usage);
-        }
-    }
-}
-
-impl Drop for StreamGuard {
-    fn drop(&mut self) {
-        self.log.emit(self.usage);
-    }
-}
-
-async fn perform(
-    state: &Arc<GatewayState>,
-    admitted: super::Admitted,
-    parsed: ParsedRequest,
-    body: bytes::Bytes,
-    headers: HeaderMap,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Response, Reason> {
-    // The ONLY caller header that travels upstream.
-    let version = headers
-        .get("anthropic-version")
-        .and_then(|v| v.to_str().ok());
-    let upstream = state.upstream.forward(body, version).await.map_err(|e| {
-        tracing::warn!(error = ?e, "gateway upstream call failed");
-        Reason::UpstreamTransport
-    })?;
-    let status = upstream.status();
-    let mut builder = Response::builder().status(status);
-    // Pass through exactly content-type, retry-after and request-id; nothing else.
-    if let Some(ct) = upstream.headers().get(CONTENT_TYPE) {
-        builder = builder.header(CONTENT_TYPE, ct);
-    }
-    if let Some(ra) = upstream.headers().get(RETRY_AFTER) {
-        builder = builder.header(RETRY_AFTER, ra);
-    }
-    // Plus the upstream's `request-id`, so a caller can quote it in a support request.
-    let request_id = bounded_request_id(upstream.headers().get(REQUEST_ID));
-    if let Some(id) = request_id {
-        builder = builder.header(REQUEST_ID, id);
-    }
-    let log = LlmLog {
-        sub: admitted.claims.sub.clone(),
-        via: admitted.via.clone(),
-        mode: match admitted.claims.mode {
-            DelegationMode::Turn => "turn",
-            DelegationMode::Service => "service",
-        },
-        model: parsed.model,
-        status: status.as_u16(),
-        request_id: request_id.and_then(|v| v.to_str().ok()).map(str::to_string),
-    };
-
-    if status.is_success() && parsed.stream {
-        let mut guard = StreamGuard {
-            log,
-            usage: Usage::default(),
-            buf: String::new(),
-            scanning: true,
-            _permit: permit,
-        };
-        let tee = async_stream::stream! {
-            let mut upstream = Box::pin(upstream.bytes_stream());
-            while let Some(chunk) = upstream.next().await {
-                match chunk {
-                    Ok(bytes) => {
-                        guard.scan(&bytes);
-                        yield Ok::<bytes::Bytes, std::io::Error>(bytes);
-                    }
-                    Err(e) => {
-                        yield Err(std::io::Error::other(e));
-                        break;
-                    }
-                }
-            }
-        };
-        return builder
-            .body(Body::from_stream(tee))
-            .map_err(|_| Reason::Internal);
-    }
-
-    // Buffered (non-streaming, or any non-2xx): up to 8 MiB, larger -> 502.
-    let mut collected: Vec<u8> = Vec::new();
-    let mut stream = Box::pin(upstream.bytes_stream());
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| Reason::UpstreamTransport)?;
-        if collected.len() + chunk.len() > MAX_BUFFERED_RESPONSE_BYTES {
-            return Err(Reason::UpstreamTransport);
-        }
-        collected.extend_from_slice(&chunk);
-    }
-    let usage = if status.is_success() {
-        usage_from_message_json(&collected)
-    } else {
-        Usage::default()
-    };
-    log.emit(usage);
-    drop(permit);
-    builder
-        .body(Body::from(collected))
-        .map_err(|_| Reason::Internal)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn request_id_is_dropped_when_over_128_bytes() {
-        let ok = axum::http::HeaderValue::from_str(&"a".repeat(128)).unwrap();
-        let long = axum::http::HeaderValue::from_str(&"a".repeat(129)).unwrap();
-        assert_eq!(bounded_request_id(Some(&ok)), Some(&ok), "128 is kept");
-        assert_eq!(bounded_request_id(Some(&long)), None, "129 is dropped");
-        assert_eq!(bounded_request_id(None), None);
-    }
 
     #[test]
     fn duplicate_detector_checks_only_the_top_level() {
@@ -583,6 +435,7 @@ mod tests {
             max_nested_calls_per_turn: 32,
             max_depth: 3,
             identity_token_max_bytes: 4096,
+            embeddings: None,
         }
     }
     fn check(v: serde_json::Value) -> Result<ParsedRequest, Reason> {
@@ -660,5 +513,45 @@ mod tests {
         assert!(!s(false.into()));
         assert!(!s(serde_json::Value::Null), "absent");
         assert!(!s(serde_json::json!("true")), "non-bool is false");
+    }
+
+    #[tokio::test]
+    async fn messages_operation_declares_its_wire_contract() {
+        use super::super::operation::Operation;
+        assert_eq!(Messages::NAME, "messages");
+        assert!(matches!(Messages::target(), Target::Llm));
+        assert_eq!(Messages::quota_kind(), QuotaKind::LlmCall);
+        assert_eq!(Messages::OVERSIZE, Reason::UpstreamTransport);
+        // The ONLY caller-derived upstream header is anthropic-version (default when absent).
+        let none = Messages::forward_headers(&HeaderMap::new());
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].0.as_str(), "anthropic-version");
+        assert_eq!(none[0].1, "2023-06-01");
+        let mut h = HeaderMap::new();
+        h.insert("anthropic-version", "2024-01-01".parse().unwrap());
+        h.insert("x-api-key", "k".parse().unwrap());
+        h.insert("anthropic-beta", "b".parse().unwrap());
+        h.insert("authorization", "Bearer b".parse().unwrap());
+        let some = Messages::forward_headers(&h);
+        assert_eq!(some.len(), 1, "no other caller header is derived: {some:?}");
+        assert_eq!(some[0].1, "2024-01-01");
+        // The route and the buffered cap are pinned too (they need a state; a lazy pool never connects).
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let state = GatewayState::try_new(
+            pool.clone(),
+            std::sync::Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(kubeclaw_broker::KeyRing::generate("k1")),
+            std::sync::Arc::new(crate::turn::live::LiveTurns::default()),
+            cfg(),
+            "http://b",
+        )
+        .unwrap();
+        assert_eq!(
+            Messages::route(&state).unwrap(),
+            UpstreamRoute::new("anthropic", "/v1/messages")
+        );
+        assert_eq!(Messages::max_response_bytes(&state), 8 * 1024 * 1024);
     }
 }

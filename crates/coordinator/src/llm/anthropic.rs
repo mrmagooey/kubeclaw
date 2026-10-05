@@ -29,14 +29,14 @@ use std::time::Duration;
 /// The catalog id this provider spends — must match a `CatalogEntry.id` the
 /// operator has configured to front `api.anthropic.com` (architecture spec
 /// §5.1). Not configurable in M2a: one provider, one catalog entry.
-const ANTHROPIC_CREDENTIAL: &str = "anthropic";
-const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+pub(crate) const ANTHROPIC_CREDENTIAL: &str = "anthropic";
+pub(crate) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// The coordinator's own workload token is short-lived and re-minted on
 /// every call rather than cached: caching would mean tracking expiry and
 /// refreshing near the boundary, for a mint operation that's a local
 /// signature (microseconds), not a network round trip. There's nothing to
 /// amortize.
-const TOKEN_TTL: Duration = Duration::from_secs(300);
+pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
 
 /// Ceiling on a single `POST /v1/messages` round trip, streaming included.
 ///
@@ -55,7 +55,7 @@ const TOKEN_TTL: Duration = Duration::from_secs(300);
 /// stay comfortably above the tool-Job ceiling in `jobs/k8s.rs` for the same
 /// reason -- expiring first would turn a slow-but-healthy tool result into a
 /// failed turn.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Bounded retry for the request/response-status phase only (architecture
 /// spec §7.2's failure-mode table: "LLM 429 / overload -> bounded retry
@@ -139,34 +139,6 @@ impl AnthropicProvider {
     pub fn with_keyring(self, keyring: KeyRing) -> Self {
         let _ = self.keyring.set(keyring);
         self
-    }
-
-    /// Gateway pass-through (docs/specs/2026-10-02-v2-capability-composition.md §4.8):
-    /// POSTs the caller's body VERBATIM to the broker's `anthropic` route with the
-    /// COORDINATOR's own token. `version` is the caller's `anthropic-version` (else
-    /// the provider default). Nothing else the caller sent -- `x-api-key`,
-    /// `x-kubeclaw-delegation`, `anthropic-beta`, anything -- is forwarded: this
-    /// signature cannot carry another header. One attempt, no retry (the 300 s
-    /// client timeout applies); the caller sees upstream 429/529 as-is.
-    pub async fn forward(
-        &self,
-        body: bytes::Bytes,
-        version: Option<&str>,
-    ) -> anyhow::Result<reqwest::Response> {
-        let url = format!("{}/anthropic/v1/messages", self.broker_base_url);
-        let token = self.mint_token()?;
-        self.http
-            .post(&url)
-            .header(kubeclaw_proto::TOKEN_HEADER, token)
-            .header(
-                "anthropic-version",
-                version.unwrap_or(ANTHROPIC_API_VERSION),
-            )
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("calling broker at {url}: {e}"))
     }
 
     fn mint_token(&self) -> anyhow::Result<String> {

@@ -667,6 +667,7 @@ mod loader_tests {
         let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let declared = Uses {
             llm: true,
+            embeddings: true,
             capabilities: vec!["x".to_string()],
         };
         put_tool(&pool, &manifest("with_uses", declared.clone()))

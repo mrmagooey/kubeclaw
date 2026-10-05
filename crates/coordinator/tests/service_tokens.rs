@@ -185,13 +185,14 @@ async fn mint_creates_the_principal_with_default_buckets_once_and_returns_a_veri
     .await
     .unwrap();
     assert_eq!(claims.sub, svc_id.to_string());
-    // Default buckets: llm_call + tool_invocation, capacity 60, refill 60/3600.
+    // Default buckets: embedding_call + llm_call + tool_invocation, capacity 60, refill 60/3600.
     let buckets: Vec<(String, f64, f64)> = sqlx::query_as(
         "SELECT kind, capacity::float8, refill_per_second::float8 FROM quota_bucket WHERE principal = $1 ORDER BY kind")
         .bind(svc_id).fetch_all(&pool).await.unwrap();
-    assert_eq!(buckets.len(), 2, "{buckets:?}");
-    assert_eq!(buckets[0].0, "llm_call");
-    assert_eq!(buckets[1].0, "tool_invocation");
+    assert_eq!(buckets.len(), 3, "{buckets:?}");
+    assert_eq!(buckets[0].0, "embedding_call");
+    assert_eq!(buckets[1].0, "llm_call");
+    assert_eq!(buckets[2].0, "tool_invocation");
     for (_, cap, refill) in &buckets {
         assert_eq!(*cap, 60.0);
         assert!((refill - 60.0 / 3600.0).abs() < 1e-9);
@@ -527,6 +528,18 @@ async fn mint_and_rotate_repair_a_missing_default_bucket_and_never_overwrite_tun
     );
     assert_eq!(mint_status(&client, addr, &token, "").await, 200);
     assert_eq!(bucket("llm_call").await.unwrap().0, 60.0);
+    // The G4 kind is repaired exactly like the others.
+    sqlx::query("DELETE FROM quota_bucket WHERE principal = $1 AND kind = 'embedding_call'")
+        .bind(svc)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        bucket("embedding_call").await.is_none(),
+        "precondition: gone"
+    );
+    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(bucket("embedding_call").await.unwrap().0, 60.0);
     // (b) operator tunes; mint and rotate both leave the tuned values alone.
     sqlx::query("UPDATE quota_bucket SET capacity = 9, refill_per_second = 0.5 WHERE principal = $1 AND kind = 'llm_call'").bind(svc).execute(&pool).await.unwrap();
     assert_eq!(mint_status(&client, addr, &token, "").await, 200);

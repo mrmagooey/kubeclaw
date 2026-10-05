@@ -290,6 +290,7 @@ async fn a_tool_call_carries_a_delegation_only_when_the_capability_uses_somethin
             &[],
             serde_json::json!({"llm": true, "capabilities": []}),
         ),
+        ("embedder", &[], serde_json::json!({"embeddings": true})),
     ])
     .await;
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
@@ -315,6 +316,18 @@ async fn a_tool_call_carries_a_delegation_only_when_the_capability_uses_somethin
     assert_eq!(c.channel_instance.as_deref(), Some("chan-dd"));
     assert_eq!(c.conversation_ref.as_deref(), Some("thread-dd"));
     assert_eq!(c.depth, 1);
+    let embedder = calls
+        .iter()
+        .find(|(ep, _, _)| ep.contains("embedder"))
+        .expect("embedder was called");
+    let tok = embedder
+        .2
+        .as_deref()
+        .expect("embeddings-only uses is non-empty -> delegation present");
+    assert_eq!(
+        r.ring.verify_delegation(tok).unwrap().via,
+        "capability:embedder"
+    );
 }
 
 #[tokio::test]
@@ -323,6 +336,7 @@ async fn hooks_get_a_delegation_under_the_same_rule_as_tools() {
     let r = rig(&[
         ("plainh", hooks, serde_json::json!({})),
         ("rag", hooks, serde_json::json!({"llm": true})),
+        ("embedder", hooks, serde_json::json!({"embeddings": true})),
     ])
     .await;
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
@@ -342,6 +356,17 @@ async fn hooks_get_a_delegation_under_the_same_rule_as_tools() {
         assert!(
             rag.2.is_some(),
             "{hook}: non-empty uses -> delegation (positive control)"
+        );
+        let embedder = calls
+            .iter()
+            .find(|(ep, t, _)| ep.contains("embedder") && t == hook)
+            .unwrap_or_else(|| panic!("embedder {hook} ran"));
+        let tok = embedder.2.as_deref().unwrap_or_else(|| {
+            panic!("{hook}: embeddings-only uses is non-empty -> delegation (RAG-in-a-hook)")
+        });
+        assert_eq!(
+            r.ring.verify_delegation(tok).unwrap().via,
+            "capability:embedder"
         );
     }
 }
@@ -602,6 +627,7 @@ async fn a_tool_job_is_handed_a_delegation_only_when_its_uses_is_non_empty() {
     let (r, jobs) = tool_rig(&[
         ("plain_tool", serde_json::json!({})),
         ("llm_tool", serde_json::json!({"llm": true})),
+        ("emb_tool", serde_json::json!({"embeddings": true})),
     ])
     .await;
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
@@ -617,6 +643,10 @@ async fn a_tool_job_is_handed_a_delegation_only_when_its_uses_is_non_empty() {
         .as_deref()
         .expect("uses.llm -> delegation (positive control)");
     let c = r.ring.verify_delegation(tok).unwrap();
+    assert!(
+        jobs.delegations_for("emb_tool")[0].is_some(),
+        "embeddings-only uses -> delegation"
+    );
     assert_eq!(c.via, "tool:llm_tool");
     assert_eq!(c.turn_id.as_deref(), Some("turn-dd"));
     assert_eq!(c.depth, 1);

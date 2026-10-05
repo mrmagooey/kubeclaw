@@ -1748,6 +1748,56 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      route/attach/promotion.** There is no wake when the receiver drains, so
      pending replies queued behind a full channel wait for the next event that
      runs the drain loop.
+153. **Embedding inputs and vectors are not inspected.** The gateway
+     validates shape and size only; whatever text a granted capability embeds
+     goes to the operator-chosen upstream, and the vectors come back
+     uninspected (no content filtering, no dimension or NaN validation of the
+     response). Third-party data-handling is the operator's choice of upstream.
+154. **Embedding quota is count-based, not token-metered.** One call with 256
+     long inputs costs one `embedding_call`; bounded by the 4 MiB body cap and
+     the 256-item cap, not by tokens (restates 115). Usage is logged only.
+155. **A named human without an `embedding_call` bucket is unrestricted.** The
+     existing "missing bucket ⇒ unrestricted for a named principal" rule
+     applies; migration 0028 and the mint route provision service principals
+     only. Operators must `quota set --kind embedding_call` for humans they want
+     bounded; anonymous without a bucket is denied.
+156. **One upstream and one model allow-list per operation.** No per-model
+     routing, no fallback upstream; a model alias that the upstream rewrites is
+     matched on the name the caller sent. Out of scope here (G4b+).
+157. **`operation_not_configured` is visible before authentication.** Any
+     caller that can reach the gateway listener (workloads, only through the
+     broker) can learn whether the embeddings operation is enabled. The answer
+     is a property of the gateway, not of a principal, and no secret is involved.
+158. **The embeddings response is buffered up to the cap and not validated.**
+     Worst case memory is 64 in-flight × `…_MAX_RESPONSE_BYTES` (≤ 16 MiB ⇒ 1 GiB);
+     the default is 8 MiB (the same worst case as messages today). A 2xx body
+     that is not an embeddings response passes through unchanged. The 64-permit
+     in-flight pool is shared by `/v1/messages`, `/v1/embeddings` and `/mcp`, so an
+     embeddings burst (each call may hold a permit for up to 300 s) can starve LLM
+     calls and `/mcp`; there are no per-operation pools.
+159. **Rollout order.** An older coordinator that reads a manifest with
+     `uses.embeddings: true` treats it as declaring nothing (the existing
+     fail-closed `deny_unknown_fields` posture, with a `warn!`); roll all
+     coordinators before registering such a manifest. A rolled-back coordinator
+     also cannot serve `/v1/embeddings` (404 from the router).
+160. **Embeddings share the per-turn nested-call budget.** A capability that
+     embeds many chunks in one turn can exhaust the default budget of 32 and
+     starve its own LLM calls in that turn. Batch inputs (≤ 256 per call) or
+     raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
+     are not built. The same sharing holds for the 64-permit in-flight pool
+     across `/v1/messages`, `/v1/embeddings` and `/mcp` (see 158).
+161. **`/v1/messages` and `/mcp` validation parse the whole body into a
+     `serde_json::Value` (pre-existing).** A 4 MiB body of small integers becomes
+     far more as `Value` nodes; bounded by the 4 MiB body cap x 64 in-flight
+     permits. `/v1/embeddings` does NOT: its validation is typed and streaming
+     (serde visitors record only field shapes, the `input` walk stops at the 257th
+     item), so its memory cost is independent of the body's element count.
+162. **Provider non-2xx error bodies pass through verbatim.** An upstream
+     error (any non-2xx, buffered up to the cap) reaches the workload
+     unmodified, so it may carry masked key fragments (an OpenAI 401 echoes
+     `Incorrect API key provided: sk-...abcd`) or provider internals. The
+     gateway does not scrub provider text; an operator who cannot accept that
+     should not point the embeddings upstream at a provider that echoes it.
 
 ---
 
@@ -2299,6 +2349,18 @@ when the current one ends or is revoked. Spec
 `docs/specs/2026-10-05-v2-rich-results.md`, plan
 `docs/plans/2026-10-05-v2-rich-results.md`, adapter guide
 `docs/channel-adapter-guide.md`; e2e is run by the controller at the gate.
+
+### 5m. Gateway embeddings + the operation shape (G4) — MERGED 2026-10-05
+
+Shipped: `POST /v1/embeddings` (OpenAI-compatible; resource `llm:embeddings`, manifest
+`uses.embeddings`, quota kind `embedding_call`, migration 0028), the gateway `Operation` trait
+and generic `UpstreamClient` (`/v1/messages` unchanged on the wire except that a failure to mint the upstream token is now 500, not 502; upstream extra headers are an
+allowlist, `anthropic-version` only), the OpenAI error shape and tool-Job
+`KUBECLAW_DELEGATION_TOKEN` / `KUBECLAW_EMBEDDINGS_BASE_URL`, fake-llm and capability-echo
+vehicles. `Authorization` is never read on any gateway route. Spec
+`docs/specs/2026-10-05-v2-gateway-embeddings.md`, plan
+`docs/plans/2026-10-05-v2-gateway-embeddings.md`; e2e is run by the controller at the gate.
+Follow-up: G4b (OpenAI-compatible chat) in the roadmap.
 
 ---
 

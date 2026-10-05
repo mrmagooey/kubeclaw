@@ -22,6 +22,20 @@ patches:
     target:
       kind: ConfigMap
       name: broker-catalog
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM
+          value: embeddings
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_GATEWAY_EMBEDDINGS_MODELS
+          value: "fake-embed-1,fake-embed-fail"
   - path: broker-egress-patch.yaml
     target:
       kind: NetworkPolicy

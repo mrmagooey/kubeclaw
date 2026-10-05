@@ -972,6 +972,10 @@ async fn put_quota_accepts_llm_call_and_a_bogus_kind_is_400() {
         put("llm_call").await.is_success(),
         "llm_call must be an accepted kind"
     );
+    assert!(
+        put("embedding_call").await.is_success(),
+        "embedding_call must be an accepted kind"
+    );
     assert_eq!(
         put("bogus_kind").await,
         400,

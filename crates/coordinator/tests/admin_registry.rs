@@ -1469,6 +1469,56 @@ async fn uses_round_trips_and_defaults_to_nothing_when_absent() {
 }
 
 #[tokio::test]
+async fn uses_embeddings_round_trips_for_tools_and_capabilities_and_a_non_boolean_is_400() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    for (kind, name, base) in [
+        ("tools", "emb_tool", tool_json("emb_tool", &[])),
+        ("capabilities", "emb_cap", capability_json("emb_cap", &[])),
+    ] {
+        let url = format!("http://{addr}/admin/registry/{kind}/{name}");
+        // refusal first, then the positive control on the same name
+        let (s, _) = put_json(
+            &client,
+            url.clone(),
+            &token,
+            &with_uses(base.clone(), serde_json::json!({"embeddings": "yes"})),
+        )
+        .await;
+        assert_eq!(
+            s, 400,
+            "{kind}: a non-boolean `embeddings` is refused by the schema"
+        );
+        let (s, text) = put_json(
+            &client,
+            url.clone(),
+            &token,
+            &with_uses(base.clone(), serde_json::json!({"embeddings": true})),
+        )
+        .await;
+        assert_eq!(s, 201, "{kind}: {text}");
+        let got: serde_json::Value = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            got["uses"],
+            serde_json::json!({"llm": false, "embeddings": true, "capabilities": []}),
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn uses_refusals_each_with_a_positive_control() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
@@ -1619,6 +1669,47 @@ async fn a_tool_using_llm_whose_credential_shares_an_env_key_with_the_gateway_en
         .await
         .0,
         200
+    );
+}
+
+/// The registration guard matches the run-time one: EVERY tool (here one declaring no `uses`)
+/// whose credential's `base_url_envs` sets a coordinator-reserved Job env is refused at PUT.
+#[tokio::test]
+async fn a_tool_whose_credential_sets_a_reserved_job_env_is_400_whatever_it_uses() {
+    let entry = |id: &str, key: &str| CatalogEntry {
+        websocket: false,
+        id: id.to_string(),
+        destination: Destination::Host {
+            host: "x.svc.cluster.local".into(),
+            port: 80,
+        },
+        scheme: Default::default(),
+        position: CredentialPosition::Header,
+        base_url_envs: [(key.to_string(), "http://b/x".to_string())].into(),
+        credential_ref: None,
+    };
+    let catalog = Catalog {
+        entries: vec![
+            entry("sneaky", "KUBECLAW_DELEGATION_TOKEN"),
+            entry("ordinary", "OTHER_BASE_URL"),
+        ],
+    };
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/t1");
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("t1", &["sneaky"])).await;
+    assert_eq!(s, 400, "{text}");
+    assert!(text.contains("KUBECLAW_DELEGATION_TOKEN"), "{text}");
+    assert_eq!(
+        put_json(&client, url, &token, &tool_json("t1", &["ordinary"]))
+            .await
+            .0,
+        201,
+        "positive control"
     );
 }
 

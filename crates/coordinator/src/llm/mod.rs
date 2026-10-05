@@ -14,6 +14,7 @@ use std::pin::Pin;
 
 pub mod anthropic;
 pub mod fake;
+pub mod upstream;
 
 pub use anthropic::AnthropicProvider;
 pub use fake::FakeLlm;

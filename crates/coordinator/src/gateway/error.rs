@@ -37,6 +37,10 @@ pub enum Reason {
     Internal,
     NotFound,
     MethodNotAllowed,
+    /// An optional gateway operation (embeddings) that the operator has not configured.
+    OperationNotConfigured,
+    /// A buffered upstream response over an operation's cap.
+    UpstreamResponseTooLarge,
 }
 
 impl Reason {
@@ -120,6 +124,11 @@ impl Reason {
                 "target_unknown: the target capability is not registered",
             ),
             Reason::NotFound => (S::NOT_FOUND, "not_found_error", "not_found: unknown path"),
+            Reason::OperationNotConfigured => (
+                S::NOT_FOUND,
+                "not_found_error",
+                "operation_not_configured: this operation is not configured on the gateway",
+            ),
             Reason::MethodNotAllowed => (
                 S::METHOD_NOT_ALLOWED,
                 "not_found_error",
@@ -155,6 +164,11 @@ impl Reason {
                 "api_error",
                 "upstream_unavailable: the upstream could not be reached",
             ),
+            Reason::UpstreamResponseTooLarge => (
+                S::BAD_GATEWAY,
+                "api_error",
+                "upstream_response_too_large: the upstream response exceeded the gateway limit",
+            ),
             Reason::GatewayTimeout => (
                 S::GATEWAY_TIMEOUT,
                 "timeout_error",
@@ -179,22 +193,71 @@ impl Reason {
     }
 }
 
-impl IntoResponse for Reason {
-    fn into_response(self) -> Response {
-        let (status, ty, message) = self.parts();
-        let mut resp = (
-            status,
-            Json(serde_json::json!({
-                "type": "error",
-                "error": { "type": ty, "message": message }
-            })),
-        )
-            .into_response();
+/// How a gateway operation renders its refusals (spec §3.5, D9). `/v1/messages` and `/mcp`
+/// are Anthropic-shaped; `/v1/embeddings` is OpenAI-shaped. The message text is the same
+/// fixed string for a reason in both shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorShape {
+    Anthropic,
+    OpenAi,
+}
+
+impl Reason {
+    /// OpenAI `error.type` (spec §3.5). A total `match`: a new `Reason` must pick a type.
+    fn openai_type(self) -> &'static str {
+        use Reason::*;
+        match self {
+            NoToken | BadToken | TurnEnded | TokenRevoked => "authentication_error",
+            ConflictingCredentials
+            | InvalidRequest(_)
+            | ModelNotAllowed
+            | MethodNotAllowed
+            | BodyReadTimeout
+            | BodyTooLarge => "invalid_request_error",
+            DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
+            | HookNotCallable | WrongKind | AnonymousDenied | TargetUnknown => "permission_error",
+            NotFound | OperationNotConfigured => "not_found_error",
+            BudgetExceeded | QuotaExceeded { .. } | ConcurrencyCap => "rate_limit_error",
+            UpstreamTransport | UpstreamResponseTooLarge | GatewayTimeout | Internal => {
+                "server_error"
+            }
+        }
+    }
+
+    pub fn render(self, shape: ErrorShape) -> Response {
+        let (status, anthropic_type, message) = self.parts();
+        let mut resp = match shape {
+            ErrorShape::Anthropic => (
+                status,
+                Json(serde_json::json!({
+                    "type": "error",
+                    "error": { "type": anthropic_type, "message": message }
+                })),
+            )
+                .into_response(),
+            ErrorShape::OpenAi => (
+                status,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": message,
+                        "type": self.openai_type(),
+                        "code": self.code(),
+                    }
+                })),
+            )
+                .into_response(),
+        };
         if let Reason::QuotaExceeded { retry_after_secs } = self {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
         }
         resp
+    }
+}
+
+impl IntoResponse for Reason {
+    fn into_response(self) -> Response {
+        self.render(ErrorShape::Anthropic)
     }
 }
 
@@ -309,5 +372,290 @@ mod tests {
     fn code_is_the_message_prefix_used_in_audit_rows() {
         assert_eq!(Reason::NotDeclared.code(), "not_declared");
         assert_eq!(Reason::TurnEnded.code(), "turn_ended");
+    }
+
+    #[test]
+    fn operation_not_configured_is_a_404_not_found_error() {
+        let r = Reason::OperationNotConfigured;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(r.error_type(), "not_found_error");
+        assert_eq!(r.code(), "operation_not_configured");
+    }
+
+    /// Spec §3.5, row by row: (reason, status, OpenAI type, code).
+    #[tokio::test]
+    async fn the_openai_mapping_is_total_and_matches_the_spec_table() {
+        use StatusCode as S;
+        let rows: &[(Reason, S, &str, &str)] = &[
+            (
+                Reason::NoToken,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "no_token",
+            ),
+            (
+                Reason::BadToken,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_token",
+            ),
+            (
+                Reason::TurnEnded,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "turn_ended",
+            ),
+            (
+                Reason::TokenRevoked,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "token_revoked",
+            ),
+            (
+                Reason::ConflictingCredentials,
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "conflicting_credentials",
+            ),
+            (
+                Reason::InvalidRequest("invalid_request_error: x"),
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request_error",
+            ),
+            (
+                Reason::ModelNotAllowed,
+                S::BAD_REQUEST,
+                "invalid_request_error",
+                "model_not_allowed",
+            ),
+            (
+                Reason::DepthExceeded,
+                S::FORBIDDEN,
+                "permission_error",
+                "depth_exceeded",
+            ),
+            (
+                Reason::PrincipalDisabled,
+                S::FORBIDDEN,
+                "permission_error",
+                "principal_disabled",
+            ),
+            (
+                Reason::ViaUnknown,
+                S::FORBIDDEN,
+                "permission_error",
+                "via_unknown",
+            ),
+            (
+                Reason::NotDeclared,
+                S::FORBIDDEN,
+                "permission_error",
+                "not_declared",
+            ),
+            (
+                Reason::NotPermitted,
+                S::FORBIDDEN,
+                "permission_error",
+                "not_permitted",
+            ),
+            (
+                Reason::WrongKind,
+                S::FORBIDDEN,
+                "permission_error",
+                "wrong_kind",
+            ),
+            (
+                Reason::AnonymousDenied,
+                S::FORBIDDEN,
+                "permission_error",
+                "anonymous_denied",
+            ),
+            (
+                Reason::TargetUnknown,
+                S::FORBIDDEN,
+                "permission_error",
+                "target_unknown",
+            ),
+            (
+                Reason::HookNotCallable,
+                S::FORBIDDEN,
+                "permission_error",
+                "hook_not_callable",
+            ),
+            (
+                Reason::OperationNotConfigured,
+                S::NOT_FOUND,
+                "not_found_error",
+                "operation_not_configured",
+            ),
+            (
+                Reason::NotFound,
+                S::NOT_FOUND,
+                "not_found_error",
+                "not_found",
+            ),
+            (
+                Reason::MethodNotAllowed,
+                S::METHOD_NOT_ALLOWED,
+                "invalid_request_error",
+                "method_not_allowed",
+            ),
+            (
+                Reason::BodyReadTimeout,
+                S::REQUEST_TIMEOUT,
+                "invalid_request_error",
+                "request_timeout",
+            ),
+            (
+                Reason::BodyTooLarge,
+                S::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request_too_large",
+            ),
+            (
+                Reason::BudgetExceeded,
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "nested_budget_exceeded",
+            ),
+            (
+                Reason::QuotaExceeded {
+                    retry_after_secs: 3,
+                },
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "quota_exceeded",
+            ),
+            (
+                Reason::ConcurrencyCap,
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "concurrency_cap",
+            ),
+            (
+                Reason::Internal,
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+            ),
+            (
+                Reason::UpstreamTransport,
+                S::BAD_GATEWAY,
+                "server_error",
+                "upstream_unavailable",
+            ),
+            (
+                Reason::UpstreamResponseTooLarge,
+                S::BAD_GATEWAY,
+                "server_error",
+                "upstream_response_too_large",
+            ),
+            (
+                Reason::GatewayTimeout,
+                S::GATEWAY_TIMEOUT,
+                "server_error",
+                "gateway_timeout",
+            ),
+        ];
+        // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
+        // compile here until it is given an index AND a row in the table above.
+        let index = |r: &Reason| match r {
+            Reason::NoToken => 0,
+            Reason::ConflictingCredentials => 1,
+            Reason::BadToken => 2,
+            Reason::TurnEnded => 3,
+            Reason::TokenRevoked => 4,
+            Reason::DepthExceeded => 5,
+            Reason::PrincipalDisabled => 6,
+            Reason::ViaUnknown => 7,
+            Reason::NotDeclared => 8,
+            Reason::NotPermitted => 9,
+            Reason::HookNotCallable => 10,
+            Reason::WrongKind => 11,
+            Reason::AnonymousDenied => 12,
+            Reason::TargetUnknown => 13,
+            Reason::BudgetExceeded => 14,
+            Reason::QuotaExceeded { .. } => 15,
+            Reason::ConcurrencyCap => 16,
+            Reason::BodyTooLarge => 17,
+            Reason::BodyReadTimeout => 18,
+            Reason::InvalidRequest(_) => 19,
+            Reason::ModelNotAllowed => 20,
+            Reason::UpstreamTransport => 21,
+            Reason::GatewayTimeout => 22,
+            Reason::Internal => 23,
+            Reason::NotFound => 24,
+            Reason::MethodNotAllowed => 25,
+            Reason::OperationNotConfigured => 26,
+            Reason::UpstreamResponseTooLarge => 27,
+        };
+        let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
+        covered.sort_unstable();
+        assert_eq!(
+            covered,
+            (0..28).collect::<Vec<_>>(),
+            "every Reason has exactly one row"
+        );
+        for (reason, status, ty, code) in rows {
+            let resp = reason.render(ErrorShape::OpenAi);
+            assert_eq!(resp.status(), *status, "{reason:?}");
+            let has_retry = resp.headers().get("retry-after").is_some();
+            assert_eq!(
+                has_retry,
+                matches!(reason, Reason::QuotaExceeded { .. }),
+                "{reason:?}"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(v.get("type").is_none(), "no Anthropic envelope: {reason:?}");
+            assert_eq!(v["error"]["type"], *ty, "{reason:?}");
+            assert_eq!(v["error"]["code"], *code, "{reason:?}");
+            assert_eq!(
+                v["error"].as_object().unwrap().len(),
+                3,
+                "exactly message/type/code"
+            );
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{code}: ")),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_anthropic_render_is_unchanged_and_both_shapes_share_the_message_text() {
+        let body = |r: Reason, shape| async move {
+            let resp = r.render(shape);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        assert_eq!(
+            body(Reason::NotPermitted, ErrorShape::Anthropic).await,
+            serde_json::json!({"type":"error","error":{"type":"permission_error",
+                "message":"not_permitted: the principal may not use this target"}})
+        );
+        for r in [
+            Reason::NoToken,
+            Reason::ConflictingCredentials,
+            Reason::NotPermitted,
+        ] {
+            let a = body(r, ErrorShape::Anthropic).await;
+            let o = body(r, ErrorShape::OpenAi).await;
+            assert_eq!(
+                a["error"]["message"], o["error"]["message"],
+                "{r:?}: one fixed text per reason"
+            );
+        }
+        // into_response is the Anthropic shape (what /mcp and the router fallbacks use)
+        let resp = Reason::NotFound.into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["type"],
+            "error"
+        );
     }
 }

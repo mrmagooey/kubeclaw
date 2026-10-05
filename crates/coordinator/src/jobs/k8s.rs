@@ -296,8 +296,35 @@ fn fold_gateway_base_url_envs(
     Ok(())
 }
 
-/// The env var carrying the delegation token (by `secretKeyRef`) for a `uses.llm` tool.
-const RESERVED_DELEGATION_ENV: &str = "ANTHROPIC_API_KEY";
+const LLM_DELEGATION_ENV: &str = "ANTHROPIC_API_KEY";
+const EMBEDDINGS_DELEGATION_ENV: &str = "KUBECLAW_DELEGATION_TOKEN";
+const EMBEDDINGS_BASE_URL_ENV: &str = "KUBECLAW_EMBEDDINGS_BASE_URL";
+/// The gateway entry's `base_url_envs` key whose value is the gateway base URL (spec R2).
+const GATEWAY_BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
+
+/// The delegation token reaches the container by reference, never as a literal.
+fn delegation_env(name: &str, secret: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "valueFrom": { "secretKeyRef": { "name": secret, "key": "delegation" } }
+    })
+}
+
+/// Spec R2: the gateway base URL for a `uses.embeddings` tool, WITHOUT folding the entry's
+/// other env keys (an embeddings-only tool must not receive `ANTHROPIC_BASE_URL`).
+fn gateway_embeddings_base_url(catalog: &Catalog) -> anyhow::Result<String> {
+    catalog
+        .entries
+        .iter()
+        .find(|e| e.id == GATEWAY_CATALOG_ID)
+        .context("tool declares uses.embeddings but the catalog has no 'kubeclaw-gateway' entry")?
+        .base_url_envs
+        .get(GATEWAY_BASE_URL_KEY)
+        .cloned()
+        .with_context(|| {
+            format!("the 'kubeclaw-gateway' catalog entry has no {GATEWAY_BASE_URL_KEY} base_url_envs key")
+        })
+}
 
 /// Sanitizes a tool name, a turn id fragment, and the per-attempt `job_id`
 /// into a valid Kubernetes object name (`[a-z0-9-]`, max 63 chars, DNS-1123
@@ -505,13 +532,12 @@ pub fn build_job_spec(
             "subPath": "delegation",
             "readOnly": true
         }));
+        // By reference, never a literal: the token must not appear in the Job spec.
         if tool.uses.llm {
-            // By reference, never a literal: the token must not appear in
-            // the Job spec.
-            env.push(serde_json::json!({
-                "name": RESERVED_DELEGATION_ENV,
-                "valueFrom": { "secretKeyRef": { "name": token_secret_name, "key": "delegation" } }
-            }));
+            env.push(delegation_env(LLM_DELEGATION_ENV, token_secret_name));
+        }
+        if tool.uses.embeddings {
+            env.push(delegation_env(EMBEDDINGS_DELEGATION_ENV, token_secret_name));
         }
     }
 
@@ -839,18 +865,30 @@ impl K8sJobRunner {
                 return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
             }
         }
-        // The delegation reaches the tool as `ANTHROPIC_API_KEY` by secretKeyRef
-        // (`build_job_spec`); a catalog `base_url_envs` entry naming the same env
-        // var would emit a duplicate, ambiguous env entry. Refused outright.
-        if base_url_envs.contains_key(RESERVED_DELEGATION_ENV) {
+        // The delegation reaches the tool by secretKeyRef under its reserved names, and the
+        // embeddings URL is computed below; a catalog `base_url_envs` entry naming ANY of them
+        // would emit a duplicate, ambiguous env entry. Refused outright, before any Secret.
+        if let Some(reserved) = crate::jobs::RESERVED_DELEGATION_ENVS
+            .iter()
+            .find(|n| base_url_envs.contains_key(**n))
+        {
             return Ok(tool_job_failed(
                 &job_name_for_log,
                 tool,
                 inv,
                 anyhow::anyhow!(
-                    "env var '{RESERVED_DELEGATION_ENV}' is reserved for the delegation token but a catalog entry's base_url_envs sets it"
+                    "env var '{reserved}' is reserved for the delegation token or the gateway URL but a catalog entry's base_url_envs sets it"
                 ),
             ));
+        }
+        // Spec R2: a `uses.embeddings` tool gets the gateway base URL (computed, not folded).
+        if tool.uses.embeddings {
+            match gateway_embeddings_base_url(&self.catalog) {
+                Ok(url) => {
+                    base_url_envs.insert(EMBEDDINGS_BASE_URL_ENV.to_string(), url);
+                }
+                Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
+            }
         }
 
         // Mint naming exactly the manifest's declared credentials (Step 2's
@@ -1456,12 +1494,81 @@ mod spec_tests {
             .any(|m| m["mountPath"] == "/var/run/kubeclaw/identity"));
     }
 
+    fn embeddings_tool() -> ToolManifestRow {
+        let mut t = tool();
+        t.uses = kubeclaw_store::registry::Uses {
+            embeddings: true,
+            ..Default::default()
+        };
+        t
+    }
+
+    /// Spec §3.9: `uses.embeddings` => KUBECLAW_DELEGATION_TOKEN by secretKeyRef (the SAME
+    /// secret key as ANTHROPIC_API_KEY), never a literal; no ANTHROPIC_* for an
+    /// embeddings-only tool; both declared => one token under two names.
+    #[test]
+    fn embeddings_env_is_the_delegation_by_secret_ref_and_independent_of_llm() {
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "KUBECLAW_EMBEDDINGS_BASE_URL".to_string(),
+            "http://broker/kubeclaw-gateway".to_string(),
+        );
+        let spec = spec_json(&embeddings_tool(), &envs, true, false);
+        let env = spec["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let tok = env
+            .iter()
+            .find(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN")
+            .expect("set");
+        assert_eq!(
+            tok["valueFrom"]["secretKeyRef"]["name"],
+            "kubeclaw-tool-token-job-1"
+        );
+        assert_eq!(tok["valueFrom"]["secretKeyRef"]["key"], "delegation");
+        assert!(tok.get("value").is_none(), "never a literal");
+        assert!(env
+            .iter()
+            .any(|e| e["name"] == "KUBECLAW_EMBEDDINGS_BASE_URL"
+                && e["value"] == "http://broker/kubeclaw-gateway"));
+        assert!(
+            !env.iter().any(|e| e["name"] == "ANTHROPIC_API_KEY"),
+            "embeddings-only: no LLM env"
+        );
+        assert!(!env.iter().any(|e| e["name"] == "ANTHROPIC_BASE_URL"));
+        // both declared: one token, two names, same secret key
+        let mut both = embeddings_tool();
+        both.uses.llm = true;
+        let spec = spec_json(&both, &envs, true, false);
+        let env = spec["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let key_of = |n: &str| {
+            env.iter().find(|e| e["name"] == n).unwrap()["valueFrom"]["secretKeyRef"]["key"].clone()
+        };
+        assert_eq!(
+            key_of("ANTHROPIC_API_KEY"),
+            key_of("KUBECLAW_DELEGATION_TOKEN")
+        );
+        // no delegation mounted -> neither name is set (positive control: both above)
+        let spec = spec_json(&both, &BTreeMap::new(), false, false);
+        let env = spec["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(!env
+            .iter()
+            .any(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN" || e["name"] == "ANTHROPIC_API_KEY"));
+    }
+
     #[test]
     fn the_identity_and_delegation_mounts_coexist_and_use_distinct_keys() {
         let mut t = tool();
         t.uses = kubeclaw_store::registry::Uses {
             llm: true,
             capabilities: vec![],
+            ..Default::default()
         };
         t.identity_claims =
             Some(serde_json::from_value(serde_json::json!({"username": true})).unwrap());
@@ -1499,6 +1606,7 @@ mod spec_tests {
         t.uses = kubeclaw_store::registry::Uses {
             llm: true,
             capabilities: vec![],
+            ..Default::default()
         };
         let mut envs = BTreeMap::new();
         envs.insert(
@@ -1558,6 +1666,7 @@ mod spec_tests {
         t.uses = kubeclaw_store::registry::Uses {
             llm: false,
             capabilities: vec!["echo".into()],
+            ..Default::default()
         };
         let spec = spec_json(&t, &BTreeMap::new(), true, false);
         let c = &spec["spec"]["template"]["spec"]["containers"][0];
@@ -3253,6 +3362,7 @@ mod mock_apiserver_tests {
         t.uses = kubeclaw_store::registry::Uses {
             llm: true,
             capabilities: vec![],
+            ..Default::default()
         };
         t
     }
@@ -3483,6 +3593,126 @@ mod mock_apiserver_tests {
         );
     }
 
+    fn embeddings_tool() -> ToolManifestRow {
+        let mut t = tool();
+        t.uses = kubeclaw_store::registry::Uses {
+            embeddings: true,
+            ..Default::default()
+        };
+        t
+    }
+
+    /// R2: for an embeddings-only tool the Job `attempt` builds carries
+    /// `KUBECLAW_EMBEDDINGS_BASE_URL` = the gateway entry's ANTHROPIC_BASE_URL value, the delegation
+    /// by secretKeyRef, and NO `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY`; control: a `uses.llm` tool
+    /// gets the reverse.
+    #[tokio::test]
+    async fn an_embeddings_only_tool_job_gets_the_computed_gateway_url_and_no_anthropic_env() {
+        let script = || {
+            vec![
+                MockResponse::EchoRequest,
+                MockResponse::EchoRequest,
+                MockResponse::Fail(500),
+            ]
+        };
+        let env_of = |bodies: &Bodies| {
+            let b = bodies.lock().unwrap().clone();
+            let job: serde_json::Value = serde_json::from_slice(&b[1]).unwrap();
+            job["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let (client, _calls, bodies) = mock_client_recording(script());
+        let _ = runner_with_catalog(client, gateway_catalog())
+            .attempt(
+                &embeddings_tool(),
+                &invocation(),
+                &principal(),
+                &[],
+                Some("dtok"),
+                None,
+            )
+            .await;
+        let env = env_of(&bodies);
+        assert!(env
+            .iter()
+            .any(|e| e["name"] == "KUBECLAW_EMBEDDINGS_BASE_URL"
+                && e["value"] == "http://b/kubeclaw-gateway"));
+        assert!(env.iter().any(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN"
+            && e["valueFrom"]["secretKeyRef"]["key"] == "delegation"));
+        assert!(!env
+            .iter()
+            .any(|e| e["name"] == "ANTHROPIC_BASE_URL" || e["name"] == "ANTHROPIC_API_KEY"));
+        assert!(
+            !String::from_utf8_lossy(&bodies.lock().unwrap()[1]).contains("dtok"),
+            "token only in the Secret"
+        );
+        // control: the llm tool gets the reverse
+        let (client, _calls, bodies) = mock_client_recording(script());
+        let _ = runner_with_catalog(client, gateway_catalog())
+            .attempt(
+                &llm_tool(),
+                &invocation(),
+                &principal(),
+                &[],
+                Some("dtok"),
+                None,
+            )
+            .await;
+        let env = env_of(&bodies);
+        assert!(env.iter().any(|e| e["name"] == "ANTHROPIC_BASE_URL"));
+        assert!(!env
+            .iter()
+            .any(|e| e["name"] == "KUBECLAW_EMBEDDINGS_BASE_URL"
+                || e["name"] == "KUBECLAW_DELEGATION_TOKEN"));
+    }
+
+    /// R2: a missing gateway entry, or one without ANTHROPIC_BASE_URL, fails only this call.
+    #[tokio::test]
+    async fn an_embeddings_tool_without_a_gateway_base_url_fails_only_this_call() {
+        for catalog in [
+            Catalog { entries: vec![] },
+            Catalog {
+                entries: vec![catalog_entry(
+                    "kubeclaw-gateway",
+                    &[("OTHER_BASE_URL", "http://b/x")],
+                )],
+            },
+        ] {
+            let (client, calls) =
+                mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+            assert_opaque_tool_failure(
+                runner_with_catalog(client, catalog)
+                    .attempt(
+                        &embeddings_tool(),
+                        &invocation(),
+                        &principal(),
+                        &[],
+                        Some("d"),
+                        None,
+                    )
+                    .await,
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "no Secret create");
+        }
+        // positive control: with the entry it goes on to the Secret and Job creates
+        let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+        assert_opaque_tool_failure(
+            runner_with_catalog(client, gateway_catalog())
+                .attempt(
+                    &embeddings_tool(),
+                    &invocation(),
+                    &principal(),
+                    &[],
+                    Some("d"),
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
     /// A9: the Job env wires `ANTHROPIC_API_KEY` to the delegation Secret by
     /// `secretKeyRef`; a catalog entry whose `base_url_envs` also sets that name
     /// would produce a duplicate env entry, so the tool is refused before any
@@ -3512,11 +3742,41 @@ mod mock_apiserver_tests {
             "control reaches Job create"
         );
 
+        // All three reserved names, written out LITERALLY (never the constant: a mutant that shrinks
+        // `RESERVED_DELEGATION_ENVS` must die here), for an llm tool AND an embeddings tool.
+        let mut e = embeddings_tool();
+        e.credentials = vec!["anthropic".to_string()];
+        // positive control for the embeddings tool: an ordinary key reaches Job create
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
-        let result = runner_with_catalog(client, catalog("ANTHROPIC_API_KEY"))
-            .attempt(&t, &invocation(), &principal(), &[], Some("d"), None)
-            .await;
-        assert_opaque_tool_failure(result);
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "refused before any create");
+        assert_opaque_tool_failure(
+            runner_with_catalog(client, catalog("OTHER_BASE_URL"))
+                .attempt(&e, &invocation(), &principal(), &[], Some("d"), None)
+                .await,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "control reaches Job create"
+        );
+        for reserved in [
+            "ANTHROPIC_API_KEY",
+            "KUBECLAW_DELEGATION_TOKEN",
+            "KUBECLAW_EMBEDDINGS_BASE_URL",
+        ] {
+            for tool in [&t, &e] {
+                let (client, calls) =
+                    mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+                assert_opaque_tool_failure(
+                    runner_with_catalog(client, catalog(reserved))
+                        .attempt(tool, &invocation(), &principal(), &[], Some("d"), None)
+                        .await,
+                );
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    0,
+                    "{reserved}: refused before any create"
+                );
+            }
+        }
     }
 }

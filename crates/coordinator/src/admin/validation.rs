@@ -55,6 +55,22 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
     errs
 }
 
+/// Spec R15 (tools only, EVERY tool, matching the run-time guard in `K8sJobRunner`): a tool may
+/// not declare a credential whose catalog entry's `base_url_envs` sets a name the coordinator
+/// reserves on the Job (`RESERVED_DELEGATION_ENVS`). Returns the colliding names (sorted, deduped).
+pub fn reserved_env_collisions(credentials: &[String], catalog: &Catalog) -> Vec<String> {
+    let mut keys: Vec<String> = credentials
+        .iter()
+        .filter_map(|id| catalog.entries.iter().find(|e| &e.id == id))
+        .flat_map(|e| e.base_url_envs.keys())
+        .filter(|k| crate::jobs::RESERVED_DELEGATION_ENVS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 /// Spec §4.2 (tools only): when `uses.llm` is true, a declared credential's
 /// `base_url_envs` must not set an env var the `kubeclaw-gateway` entry also
 /// sets -- `resolve_base_url_envs` folds both into one map, so a collision
@@ -440,6 +456,27 @@ mod tests {
         Uses {
             llm,
             capabilities: caps.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    use kubeclaw_broker::{CatalogEntry, CredentialPosition};
+
+    fn entry(id: &str, envs: &[(&str, &str)]) -> CatalogEntry {
+        CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Host {
+                host: "x.svc.cluster.local".into(),
+                port: 80,
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: envs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            credential_ref: None,
         }
     }
 
@@ -467,22 +504,6 @@ mod tests {
 
     #[test]
     fn gateway_env_collisions_name_the_shared_key_only_when_llm_is_used() {
-        use kubeclaw_broker::{CatalogEntry, CredentialPosition};
-        let entry = |id: &str, envs: &[(&str, &str)]| CatalogEntry {
-            websocket: false,
-            id: id.to_string(),
-            destination: Destination::Host {
-                host: "x.svc.cluster.local".into(),
-                port: 80,
-            },
-            scheme: Default::default(),
-            position: CredentialPosition::Header,
-            base_url_envs: envs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            credential_ref: None,
-        };
         let catalog = Catalog {
             entries: vec![
                 entry(
@@ -512,6 +533,29 @@ mod tests {
         assert!(
             gateway_env_collisions(&creds(&["anthropic"]), &uses(true, &[]), &no_gw).is_empty()
         );
+    }
+
+    #[test]
+    fn a_reserved_env_name_in_a_declared_credentials_base_url_envs_is_refused_for_every_tool() {
+        let catalog = |key: &str| Catalog {
+            entries: vec![entry("anthropic", &[(key, "http://b/anthropic")])],
+        };
+        let creds = vec!["anthropic".to_string()];
+        // the three names LITERALLY (not the constant), so shrinking the constant is caught
+        for reserved in [
+            "ANTHROPIC_API_KEY",
+            "KUBECLAW_DELEGATION_TOKEN",
+            "KUBECLAW_EMBEDDINGS_BASE_URL",
+        ] {
+            // every tool, whatever it declares (the guard takes no `uses`): same as run time
+            assert_eq!(
+                reserved_env_collisions(&creds, &catalog(reserved)),
+                vec![reserved.to_string()],
+                "{reserved}"
+            );
+        }
+        // positive control: an ordinary key
+        assert!(reserved_env_collisions(&creds, &catalog("OTHER_BASE_URL")).is_empty());
     }
 
     #[test]

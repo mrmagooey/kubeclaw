@@ -71,11 +71,11 @@ pub struct AppState {
     /// same "observe what really happened" style as e2e/tests/egress.rs's
     /// echo-upstream `/headers` check.
     last_headers: Arc<Mutex<Vec<(String, String)>>>,
-    /// TEST-ONLY (spec §13 C9, F7): every `POST /v1/messages` in arrival
-    /// order, `{path, headers}`, exposed via `GET /debug/calls`. A turn's own
-    /// LLM calls and a capability's nested gateway call are different
-    /// requests, so the e2e asserts before/after DELTAS of this list, never
-    /// absolute counts. Counts `/v1/messages` only.
+    /// TEST-ONLY (spec §13 C9, F7): every `POST /v1/messages` and
+    /// `POST /v1/embeddings` in arrival order, `{path, headers}`, exposed via
+    /// `GET /debug/calls`. A turn's own LLM calls and a capability's nested
+    /// gateway call are different requests, so the e2e asserts before/after
+    /// DELTAS filtered by `path`, never absolute counts.
     calls: Arc<Mutex<Vec<Value>>>,
     /// Exact last-message texts that have already fired the
     /// `RETRY_ONCE_429` directive once -- see this module's doc comment.
@@ -673,7 +673,10 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// TEST-ONLY: `{"count": n, "calls": [{"path", "headers": {name: value}}...]}`.
+/// TEST-ONLY (test vehicle, never for real deployments): records ALL request headers of
+/// each call, including any credential the broker injected (e.g. `x-api-key`), and serves
+/// them unauthenticated here.
+/// `{"count": n, "calls": [{"path", "headers": {name: value}}...]}`.
 async fn debug_calls(State(state): State<AppState>) -> Json<Value> {
     let calls = state.calls.lock().unwrap().clone();
     Json(json!({ "count": calls.len(), "calls": calls }))
@@ -723,10 +726,7 @@ async fn messages(
     // TEST-ONLY call recorder (see `AppState::calls`).
     state.calls.lock().unwrap().push(json!({
         "path": "/v1/messages",
-        "headers": headers
-            .iter()
-            .map(|(k, v)| (k.to_string(), Value::String(v.to_str().unwrap_or("<non-utf8>").to_string())))
-            .collect::<serde_json::Map<String, Value>>(),
+        "headers": headers_json(&headers),
     }));
     *state.last_headers.lock().unwrap() = headers
         .iter()
@@ -762,9 +762,111 @@ async fn messages(
     }
 }
 
+fn headers_json(headers: &HeaderMap) -> serde_json::Map<String, Value> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                Value::String(v.to_str().unwrap_or("<non-utf8>").to_string()),
+            )
+        })
+        .collect()
+}
+
+/// 64-bit FNV-1a, seeded: the vehicle's only "model" (spec R11; no hash dependency).
+fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// A deterministic 4-component "embedding" in `[0, 1)`: same text, same vector.
+pub fn embed_text(text: &str) -> [f64; 4] {
+    let mut v = [0.0; 4];
+    for (i, slot) in v.iter_mut().enumerate() {
+        let seed = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        *slot = (fnv1a64(seed, text.as_bytes()) >> 11) as f64 / (1u64 << 53) as f64;
+    }
+    v
+}
+
+#[derive(Deserialize)]
+struct EmbeddingsRequest {
+    #[serde(default)]
+    model: Option<String>,
+    input: Value,
+}
+
+/// A string, or a non-empty array of strings / integer arrays (token ids hash as their
+/// decimal text). Anything else is `None`: a malformed input is rejected, never embedded.
+fn input_texts(input: &Value) -> Option<Vec<String>> {
+    match input {
+        Value::String(s) => Some(vec![s.clone()]),
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|i| match i {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(t) if !t.is_empty() && t.iter().all(Value::is_i64) => Some(
+                    t.iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// `POST /v1/embeddings`: OpenAI-shaped, deterministic. `usage` = 3 tokens per input. The
+/// model `fake-embed-fail` answers 500 (the non-2xx pass-through case). `encoding_format`
+/// is accepted and ignored: the vehicle always returns floats.
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/embeddings",
+        "headers": headers_json(&headers),
+    }));
+    let model = req.model.unwrap_or_else(|| "fake-embed-1".to_string());
+    if model == "fake-embed-fail" {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "embedding backend exploded",
+        )
+            .into_response();
+    }
+    let Some(texts) = input_texts(&req.input) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "input must be a string or a non-empty array",
+        )
+            .into_response();
+    };
+    let data: Vec<Value> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| json!({"object": "embedding", "embedding": embed_text(t), "index": i}))
+        .collect();
+    let tokens = texts.len() as u64 * 3;
+    Json(json!({
+        "object": "list", "data": data, "model": model,
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens}
+    }))
+    .into_response()
+}
+
 pub fn app() -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
+        .route("/v1/embeddings", post(embeddings))
         .route("/healthz", get(healthz))
         .route("/debug/headers", get(debug_headers))
         .route("/debug/calls", get(debug_calls))
@@ -1322,5 +1424,110 @@ mod tests {
             reply(json!({"type": "base64", "media_type": "image/png", "data": "QUJD"})),
             "tool result image image/png 3 text: t"
         );
+    }
+
+    #[test]
+    fn embed_text_is_deterministic_distinct_and_in_the_unit_interval() {
+        let a = embed_text("alpha");
+        assert_eq!(a, embed_text("alpha"), "same input, same vector");
+        assert_ne!(a, embed_text("beta"), "different input, different vector");
+        assert!(a.iter().all(|f| (0.0..1.0).contains(f)), "{a:?}");
+        assert!(
+            a.windows(2).any(|w| w[0] != w[1]),
+            "the four components are not all equal: {a:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_embeddings_route_is_deterministic_recorded_and_can_fail() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let call = |app: Router, body: &'static str| async move {
+            let resp = app
+                .oneshot(
+                    Request::post("/v1/embeddings")
+                        .header("content-type", "application/json")
+                        .header("x-api-key", "k")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            (status, String::from_utf8_lossy(&bytes).to_string())
+        };
+        let ok = r#"{"model":"fake-embed-1","input":["a","b"]}"#;
+        let (s1, b1) = call(app.clone(), ok).await;
+        let (s2, b2) = call(app.clone(), ok).await;
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(b1, b2, "deterministic");
+        let v: Value = serde_json::from_str(&b1).unwrap();
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"].as_array().unwrap().len(), 2);
+        assert_eq!(v["data"][1]["index"], 1);
+        assert_eq!(v["data"][0]["embedding"].as_array().unwrap().len(), 4);
+        assert_eq!(v["model"], "fake-embed-1");
+        assert_eq!(v["usage"], json!({"prompt_tokens": 6, "total_tokens": 6}));
+        // token-array and single-string inputs are accepted
+        assert_eq!(
+            call(app.clone(), r#"{"model":"m","input":"x"}"#).await.0,
+            200
+        );
+        assert_eq!(
+            call(app.clone(), r#"{"model":"m","input":[[1,2],[3]]}"#)
+                .await
+                .0,
+            200
+        );
+        // failure and bad-input controls
+        let (sf, bf) = call(app.clone(), r#"{"model":"fake-embed-fail","input":"x"}"#).await;
+        assert_eq!((sf, bf.as_str()), (500, "embedding backend exploded"));
+        assert_eq!(call(app.clone(), r#"{"model":"m","input":5}"#).await.0, 400);
+        // every call (including the failing one) was recorded, in order, with its headers
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let calls: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            calls["count"], 6,
+            "2 ok + string + token arrays + fail + bad input"
+        );
+        assert_eq!(calls["calls"][0]["path"], "/v1/embeddings");
+        assert_eq!(calls["calls"][0]["headers"]["x-api-key"], "k");
+    }
+
+    #[tokio::test]
+    async fn malformed_embeddings_input_is_rejected_not_embedded_as_empty() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        for body in [
+            r#"{"model":"m","input":[]}"#,
+            r#"{"model":"m","input":[5]}"#,
+            r#"{"model":"m","input":[["a"]]}"#,
+            r#"{"model":"m","input":null}"#,
+        ] {
+            let resp = app()
+                .oneshot(
+                    Request::post("/v1/embeddings")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400, "{body}");
+        }
     }
 }

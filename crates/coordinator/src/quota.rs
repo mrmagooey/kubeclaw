@@ -13,9 +13,16 @@ pub enum QuotaKind {
     ScheduleCreate,
     ScheduleFire,
     LlmCall,
+    EmbeddingCall,
 }
 
 impl QuotaKind {
+    /// Kinds charged to the channel instance as well as the principal (turn mode): the
+    /// gateway's model-spend kinds. The turn/tool/schedule kinds charge the principal only.
+    pub fn charges_channel(self) -> bool {
+        matches!(self, QuotaKind::LlmCall | QuotaKind::EmbeddingCall)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             QuotaKind::LlmTurn => "llm_turn",
@@ -23,13 +30,14 @@ impl QuotaKind {
             QuotaKind::ScheduleCreate => "schedule_create",
             QuotaKind::ScheduleFire => "schedule_fire",
             QuotaKind::LlmCall => "llm_call",
+            QuotaKind::EmbeddingCall => "embedding_call",
         }
     }
 
     /// The admin surface's own reverse of `as_str` (S3-T1, quota
     /// administration): every string `quota_bucket.kind`'s CHECK constraint
     /// accepts (`0007_quota_kind_schedule.sql`, widened by
-    /// `0025_workload_gateway.sql`), so an operator can
+    /// `0025_workload_gateway.sql` and `0028_gateway_embeddings.sql`), so an operator can
     /// provision a bucket for any of the five kinds this process actually
     /// consumes (`turn/mod.rs`, `schedule/mod.rs`), not just the two named
     /// in the original M2a spec text. `None` for anything else -- the admin
@@ -42,6 +50,7 @@ impl QuotaKind {
             "schedule_create" => Some(QuotaKind::ScheduleCreate),
             "schedule_fire" => Some(QuotaKind::ScheduleFire),
             "llm_call" => Some(QuotaKind::LlmCall),
+            "embedding_call" => Some(QuotaKind::EmbeddingCall),
             _ => None,
         }
     }
@@ -511,6 +520,8 @@ mod tests {
             QuotaKind::ToolInvocation,
             QuotaKind::ScheduleCreate,
             QuotaKind::ScheduleFire,
+            QuotaKind::LlmCall,
+            QuotaKind::EmbeddingCall,
         ] {
             assert_eq!(QuotaKind::parse(kind.as_str()), Some(kind));
         }
@@ -518,6 +529,25 @@ mod tests {
         // instead of matching against the known set.
         assert_eq!(QuotaKind::parse("not_a_real_kind"), None);
         assert_eq!(QuotaKind::parse(""), None);
+    }
+
+    #[test]
+    fn embedding_call_round_trips_and_is_charged_to_the_channel_like_llm_call() {
+        assert_eq!(QuotaKind::EmbeddingCall.as_str(), "embedding_call");
+        assert_eq!(
+            QuotaKind::parse("embedding_call"),
+            Some(QuotaKind::EmbeddingCall)
+        );
+        for (kind, charges) in [
+            (QuotaKind::LlmTurn, false),
+            (QuotaKind::ToolInvocation, false),
+            (QuotaKind::ScheduleCreate, false),
+            (QuotaKind::ScheduleFire, false),
+            (QuotaKind::LlmCall, true),
+            (QuotaKind::EmbeddingCall, true),
+        ] {
+            assert_eq!(kind.charges_channel(), charges, "{kind:?}");
+        }
     }
 
     #[test]
