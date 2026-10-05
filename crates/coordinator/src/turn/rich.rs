@@ -48,17 +48,7 @@ pub fn no_attachments_note(n: usize) -> String {
 }
 
 /// Spec §4.5: strict string equality on the canonical type, no wildcards.
-pub const ALLOWED_MIME: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "audio/mpeg",
-    "audio/ogg",
-    "audio/wav",
-    "application/pdf",
-    "text/plain",
-];
+pub use kubeclaw_store::attachment::ALLOWED_MIME;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundBlob {

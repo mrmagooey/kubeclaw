@@ -431,7 +431,10 @@ async fn re_uploading_an_old_unreferenced_blob_survives_the_sweep_that_follows()
     );
 }
 
-const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+fn sha(b: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(b))
+}
 
 /// An assistant message in a fresh conversation of `chan`, returning (conv, message id).
 async fn assistant_message(
@@ -464,12 +467,12 @@ async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep
         msg,
         &[
             NewOutboundBlob {
-                sha256: SHA_A,
+                sha256: &sha(b"abc"),
                 mime: "image/png",
                 bytes: b"abc",
             },
             NewOutboundBlob {
-                sha256: SHA_B,
+                sha256: &sha(b"hello"),
                 mime: "text/plain",
                 bytes: b"hello",
             },
@@ -481,7 +484,7 @@ async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep
         rows.iter()
             .map(|r| (r.sha256.as_str(), r.size))
             .collect::<Vec<_>>(),
-        vec![(SHA_A, 3), (SHA_B, 5)]
+        vec![(sha(b"abc").as_str(), 3), (sha(b"hello").as_str(), 5)]
     );
     let linked: Vec<(String, i32)> = sqlx::query_as(
         "SELECT sha256, ord FROM message_attachment WHERE message_id = $1 ORDER BY ord",
@@ -490,7 +493,7 @@ async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(linked, vec![(SHA_A.to_string(), 0), (SHA_B.to_string(), 1)]);
+    assert_eq!(linked, vec![(sha(b"abc"), 0), (sha(b"hello"), 1)]);
 
     // A sweep that is old enough to reap an UNLINKED blob must not touch these.
     // Positive control: an unlinked blob of the same age IS reaped.
@@ -506,11 +509,11 @@ async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep
         1,
         "only the unlinked control is swept"
     );
-    assert!(fetch_owned_blob(&pool, "chan-out", SHA_A)
+    assert!(fetch_owned_blob(&pool, "chan-out", &sha(b"abc"))
         .await
         .unwrap()
         .is_some());
-    assert!(fetch_owned_blob(&pool, "chan-out", SHA_B)
+    assert!(fetch_owned_blob(&pool, "chan-out", &sha(b"hello"))
         .await
         .unwrap()
         .is_some());
@@ -520,7 +523,7 @@ async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep
 async fn an_existing_blob_keeps_its_stored_mime_and_size() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-keep").await;
-    insert_blob(&pool, "chan-keep", SHA_A, "image/png", 3, b"abc")
+    insert_blob(&pool, "chan-keep", &sha(b"abc"), "image/png", 3, b"abc")
         .await
         .unwrap();
     let (_conv, msg) = assistant_message(&pool, "chan-keep").await;
@@ -529,9 +532,9 @@ async fn an_existing_blob_keeps_its_stored_mime_and_size() {
         "chan-keep",
         msg,
         &[NewOutboundBlob {
-            sha256: SHA_A,
+            sha256: &sha(b"abc"),
             mime: "image/gif",
-            bytes: b"xyz",
+            bytes: b"abc",
         }],
     )
     .await
@@ -556,12 +559,12 @@ async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
         msg,
         &[
             NewOutboundBlob {
-                sha256: SHA_A,
+                sha256: &sha(b"abc"),
                 mime: "image/png",
                 bytes: b"abc",
             },
             NewOutboundBlob {
-                sha256: SHA_B,
+                sha256: &sha(&oversized),
                 mime: "image/png",
                 bytes: &oversized,
             },
@@ -588,7 +591,7 @@ async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
         "chan-rb",
         msg,
         &[NewOutboundBlob {
-            sha256: SHA_A,
+            sha256: &sha(b"abc"),
             mime: "image/png",
             bytes: b"abc",
         }],
@@ -617,7 +620,7 @@ async fn an_empty_batch_is_a_noop_and_deleting_the_conversation_frees_the_bytes(
         "chan-del",
         msg,
         &[NewOutboundBlob {
-            sha256: SHA_A,
+            sha256: &sha(b"abc"),
             mime: "image/png",
             bytes: b"abc",
         }],
@@ -647,5 +650,80 @@ async fn an_empty_batch_is_a_noop_and_deleting_the_conversation_frees_the_bytes(
         sweep_orphaned_blobs(&pool).await.unwrap(),
         1,
         "the now-unreferenced bytes are reclaimed"
+    );
+}
+
+#[tokio::test]
+async fn a_disallowed_mime_a_wrong_hash_and_a_foreign_message_are_refused_and_nothing_is_stored() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-g").await;
+    insert_channel(&pool, "chan-h").await;
+    let (_c1, msg_g) = assistant_message(&pool, "chan-g").await;
+    let (_c2, msg_h) = assistant_message(&pool, "chan-h").await;
+    let good = sha(b"abc");
+    let count = |t: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {t}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let bad_mime = store_outbound_attachments(
+        &pool,
+        "chan-g",
+        msg_g,
+        &[NewOutboundBlob {
+            sha256: &good,
+            mime: "text/html",
+            bytes: b"abc",
+        }],
+    )
+    .await;
+    let bad_hash = store_outbound_attachments(
+        &pool,
+        "chan-g",
+        msg_g,
+        &[NewOutboundBlob {
+            sha256: &"f".repeat(64),
+            mime: "image/png",
+            bytes: b"abc",
+        }],
+    )
+    .await;
+    // chan-g's blob bound to chan-h's message.
+    let foreign_msg = store_outbound_attachments(
+        &pool,
+        "chan-g",
+        msg_h,
+        &[NewOutboundBlob {
+            sha256: &good,
+            mime: "image/png",
+            bytes: b"abc",
+        }],
+    )
+    .await;
+    assert!(bad_mime.is_err() && bad_hash.is_err() && foreign_msg.is_err());
+    assert_eq!(
+        (count("blob").await, count("message_attachment").await),
+        (0, 0)
+    );
+    // Positive control: the same blob on chan-g's own message stores.
+    store_outbound_attachments(
+        &pool,
+        "chan-g",
+        msg_g,
+        &[NewOutboundBlob {
+            sha256: &good,
+            mime: "image/png",
+            bytes: b"abc",
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (count("blob").await, count("message_attachment").await),
+        (1, 1)
     );
 }

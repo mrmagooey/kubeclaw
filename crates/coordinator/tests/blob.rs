@@ -242,9 +242,31 @@ async fn get_of_unknown_and_of_another_instances_blob_are_the_identical_empty_40
         (foreign.status().as_u16(), unknown.status().as_u16()),
         (404, 404)
     );
-    assert_eq!(foreign.headers().len(), unknown.headers().len());
-    assert!(foreign.bytes().await.unwrap().is_empty());
-    assert!(unknown.bytes().await.unwrap().is_empty());
+    let pairs = |r: &reqwest::Response| {
+        let mut v: Vec<(String, Vec<u8>)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "date")
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+            .collect();
+        v.sort();
+        v
+    };
+    // A 64-char UPPERCASE hash is a malformed shape: the same empty 404.
+    let upper = get("chan-b", "secret-b", "D".repeat(64)).await;
+    assert_eq!(upper.status().as_u16(), 404);
+    assert_eq!(
+        pairs(&foreign),
+        pairs(&unknown),
+        "identical header names and values"
+    );
+    assert_eq!(pairs(&upper), pairs(&unknown));
+    let (fb, ub, xb) = (
+        foreign.bytes().await.unwrap(),
+        unknown.bytes().await.unwrap(),
+        upper.bytes().await.unwrap(),
+    );
+    assert!(fb.is_empty() && ub.is_empty() && xb.is_empty());
 }
 
 #[tokio::test]
@@ -339,4 +361,41 @@ async fn get_of_an_existing_blob_with_a_wrong_or_foreign_credential_is_401_and_r
     let ok = get("chan-a", "secret-a").await;
     assert_eq!(ok.status(), 200);
     assert_eq!(ok.bytes().await.unwrap().as_ref(), bytes);
+}
+
+#[tokio::test]
+async fn get_serves_an_unlisted_stored_mime_as_octet_stream_and_keeps_listed_ones() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-m", "secret-m").await;
+    let mut shas = Vec::new();
+    for (i, mime) in ["text/html", "audio/flac", "text/plain"]
+        .into_iter()
+        .enumerate()
+    {
+        let bytes = vec![i as u8 + 1; 4];
+        let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+        kubeclaw_store::attachment::insert_blob(&pool, "chan-m", &sha, mime, 4, &bytes)
+            .await
+            .unwrap();
+        shas.push(sha);
+    }
+    let base = spawn_blob_server(pool).await;
+    let mut got = Vec::new();
+    for sha in &shas {
+        let r = reqwest::Client::new()
+            .get(format!("{base}/v1/blobs/{sha}"))
+            .header("x-kubeclaw-instance", "chan-m")
+            .header("authorization", "Bearer secret-m")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        got.push(r.headers()["content-type"].to_str().unwrap().to_string());
+    }
+    // html: not allowed -> octet-stream; inbound audio/* (upload allow-list) and
+    // the outbound-listed text/plain are kept.
+    assert_eq!(
+        got,
+        ["application/octet-stream", "audio/flac", "text/plain"]
+    );
 }

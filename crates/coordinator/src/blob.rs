@@ -337,10 +337,20 @@ async fn fetch_blob(
     use axum::http::header::{
         CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
     };
+    // Defence in depth: only a type either allow-list knows (outbound
+    // `ALLOWED_MIME`, or the inbound upload rule: images + audio/*) is echoed;
+    // anything else is served as opaque bytes.
+    let content_type = if kubeclaw_store::attachment::ALLOWED_MIME.contains(&row.mime.as_str())
+        || mime_allowed(&row.mime)
+    {
+        row.mime
+    } else {
+        "application/octet-stream".to_string()
+    };
     (
         StatusCode::OK,
         [
-            (CONTENT_TYPE, row.mime),
+            (CONTENT_TYPE, content_type),
             (CONTENT_DISPOSITION, "attachment".to_string()),
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (CACHE_CONTROL, "private, no-store".to_string()),

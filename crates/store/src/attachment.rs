@@ -223,6 +223,22 @@ pub async fn bind_attachments(
     Ok(())
 }
 
+/// Spec §4.5: strict string equality on the canonical type, no wildcards.
+/// Lives here (the lowest layer that stores outbound blobs) so the store, the
+/// turn pipeline (`turn::rich::ALLOWED_MIME` re-exports it) and the blob
+/// fetch route share one list.
+pub const ALLOWED_MIME: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/wav",
+    "application/pdf",
+    "text/plain",
+];
+
 /// One outbound (tool-produced) blob to store and link (spec §6.1).
 pub struct NewOutboundBlob<'a> {
     pub sha256: &'a str,
@@ -248,7 +264,32 @@ pub async fn store_outbound_attachments(
     if blobs.is_empty() {
         return Ok(Vec::new());
     }
+    // Defence in depth: the caller (`turn::rich`) already validated these; a
+    // refusal here means a bug upstream, so fail closed and store nothing.
+    for b in blobs {
+        anyhow::ensure!(
+            ALLOWED_MIME.contains(&b.mime),
+            "outbound blob mime {:?} is not allowed",
+            b.mime
+        );
+        anyhow::ensure!(
+            sha256_hex(b.bytes) == b.sha256,
+            "outbound blob sha256 does not match its bytes"
+        );
+    }
     let mut tx = pool.begin().await?;
+    let owned: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE m.id = $1 AND c.channel_instance_id = $2",
+    )
+    .bind(message_id)
+    .bind(channel_instance_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    anyhow::ensure!(
+        owned.is_some(),
+        "message does not belong to a conversation of this channel instance"
+    );
     let mut rows = Vec::with_capacity(blobs.len());
     for b in blobs {
         sqlx::query(
@@ -280,6 +321,11 @@ pub async fn store_outbound_attachments(
     bind_attachments(&mut tx, message_id, channel_instance_id, &shas).await?;
     tx.commit().await?;
     Ok(rows)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 /// A7: deletes every blob older than the 1 hour orphan grace with no
