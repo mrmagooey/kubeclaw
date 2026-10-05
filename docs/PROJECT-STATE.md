@@ -1771,7 +1771,10 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
 158. **The embeddings response is buffered up to the cap and not validated.**
      Worst case memory is 64 in-flight × `…_MAX_RESPONSE_BYTES` (≤ 16 MiB ⇒ 1 GiB);
      the default is 8 MiB (the same worst case as messages today). A 2xx body
-     that is not an embeddings response passes through unchanged.
+     that is not an embeddings response passes through unchanged. The 64-permit
+     in-flight pool is shared by `/v1/messages`, `/v1/embeddings` and `/mcp`, so an
+     embeddings burst (each call may hold a permit for up to 300 s) can starve LLM
+     calls and `/mcp`; there are no per-operation pools.
 159. **Rollout order.** An older coordinator that reads a manifest with
      `uses.embeddings: true` treats it as declaring nothing (the existing
      fail-closed `deny_unknown_fields` posture, with a `warn!`); roll all
@@ -1781,13 +1784,20 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      embeds many chunks in one turn can exhaust the default budget of 32 and
      starve its own LLM calls in that turn. Batch inputs (≤ 256 per call) or
      raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
-     are not built.
+     are not built. The same sharing holds for the 64-permit in-flight pool
+     across `/v1/messages`, `/v1/embeddings` and `/mcp` (see 158).
 161. **`/v1/messages` and `/mcp` validation parse the whole body into a
      `serde_json::Value` (pre-existing).** A 4 MiB body of small integers becomes
      far more as `Value` nodes; bounded by the 4 MiB body cap x 64 in-flight
      permits. `/v1/embeddings` does NOT: its validation is typed and streaming
      (serde visitors record only field shapes, the `input` walk stops at the 257th
      item), so its memory cost is independent of the body's element count.
+162. **Provider non-2xx error bodies pass through verbatim.** An upstream
+     error (any non-2xx, buffered up to the cap) reaches the workload
+     unmodified, so it may carry masked key fragments (an OpenAI 401 echoes
+     `Incorrect API key provided: sk-...abcd`) or provider internals. The
+     gateway does not scrub provider text; an operator who cannot accept that
+     should not point the embeddings upstream at a provider that echoes it.
 
 ---
 
@@ -2344,7 +2354,7 @@ when the current one ends or is revoked. Spec
 
 Shipped: `POST /v1/embeddings` (OpenAI-compatible; resource `llm:embeddings`, manifest
 `uses.embeddings`, quota kind `embedding_call`, migration 0028), the gateway `Operation` trait
-and generic `UpstreamClient` (`/v1/messages` unchanged on the wire; upstream extra headers are an
+and generic `UpstreamClient` (`/v1/messages` unchanged on the wire except that a failure to mint the upstream token is now 500, not 502; upstream extra headers are an
 allowlist, `anthropic-version` only), the OpenAI error shape and tool-Job
 `KUBECLAW_DELEGATION_TOKEN` / `KUBECLAW_EMBEDDINGS_BASE_URL`, fake-llm and capability-echo
 vehicles. `Authorization` is never read on any gateway route. Spec

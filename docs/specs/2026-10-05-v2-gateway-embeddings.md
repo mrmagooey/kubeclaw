@@ -86,7 +86,7 @@ use embeddings.
 | R12 | **e2e placement.** The embeddings e2e tests live in `e2e/tests/capability_composition.rs` (its private `Admin`, `drive_turn_with`, `gateway_post`, `llm_call_list` helpers are reused, not copied). |
 | R13 | **Shared wire helpers stay where they are.** `has_duplicate_top_level_key` and `read_capped_body` remain in `gateway/messages.rs` (already `pub(crate)`); a third operation is the trigger to move them (`ponytail:` comment). |
 | R14 | **`uses` serialisation.** `Uses.embeddings` is `#[serde(default, skip_serializing_if = "is_false")]`: a manifest that does not declare it serialises byte-identically to today (no `"embeddings": false` noise in stored JSONB or admin output). |
-| R15 | **Registration-time reserved-env check.** A tool with `uses.llm` or `uses.embeddings` is refused at `put` (400) when a declared credential's catalog entry sets any reserved env name (§3.9), generalising today's gateway-collision check; the run-time check remains. |
+| R15 | **Registration-time reserved-env check.** Every tool (whatever its `uses`, matching the run-time guard) is refused at `put` (400) when a declared credential's catalog entry sets any reserved env name (§3.9), generalising today's gateway-collision check; the run-time check remains. |
 
 ## 3. Wire formats
 
@@ -158,11 +158,13 @@ allow-list:
 | `Messages` | `x-kubeclaw-token` (a freshly minted coordinator token naming the entry id `anthropic`, 300 s), `content-type: application/json` | `anthropic-version` (the caller's, else `2023-06-01`) | `x-api-key`, `x-kubeclaw-delegation`, `authorization`, `anthropic-beta`, any other caller header |
 | `Embeddings` | `x-kubeclaw-token` (naming the configured entry id), `content-type: application/json` | none | `x-api-key`, `x-kubeclaw-delegation`, `authorization`, `openai-organization`, `openai-project`, any other caller header |
 
-`UpstreamClient::forward` additionally refuses (returns `Err`, request not
-sent) any operation-supplied extra header named `authorization`, `x-api-key`,
-`x-kubeclaw-delegation`, `x-kubeclaw-token`, `cookie`, `host`,
-`content-length` or `content-type`: the allow-list is enforced by the client,
-not only by each operation's discipline.
+`UpstreamClient::forward` enforces the allow-list itself: an operation-supplied
+extra header is sent only if its name is on the client's own allow-list
+(`anthropic-version` and nothing else); any other name (`authorization`,
+`x-api-key`, `x-kubeclaw-delegation`, `x-kubeclaw-token`, `cookie`, `host`,
+`content-length`, `content-type`, `openai-organization`, ...) returns `Err` and
+the request is not sent, so the allow-list is enforced by the client, not only
+by each operation's discipline (see §12; this replaced an earlier denylist).
 
 Response: status and body pass through; headers per R9; no retry; a 2xx or
 non-2xx body is buffered up to the operation's cap (`MAX_BUFFERED_RESPONSE_BYTES`
@@ -327,8 +329,8 @@ The token is never a literal in the Job spec. At run time any resolved
 `base_url_envs` (credential-derived or gateway-entry) naming one of the three
 reserved names refuses the call (`tool_job_failed`, before any Secret exists);
 the check runs before the coordinator inserts `KUBECLAW_EMBEDDINGS_BASE_URL`.
-At registration (R15) a tool with `uses.llm || uses.embeddings` whose declared
-credential's entry sets a reserved name is refused 400. The kubeclaw seed
+At registration (R15, widened in the final fix wave to match the run-time guard) ANY
+tool whose declared credential's entry sets a reserved name is refused 400. The kubeclaw seed
 flags `--tool-uses` / `--capability-uses` accept `{"embeddings":true}`
 (they validate through `Uses`).
 
@@ -401,7 +403,9 @@ unit struct implementing it, one `Target` variant, one `Uses` field (or the
 `operations[]` bump), and one route line.
 
 `Messages` is the existing behaviour moved behind the trait with **zero wire
-change**: `route` = (`anthropic`, `/v1/messages`); `target` = `Target::Llm`;
+change except** a failure to mint the upstream token (or a refused header), which is
+now `500 internal_error` instead of `502 upstream_unavailable` (unreachable in practice:
+the keyring is present at startup; §12): `route` = (`anthropic`, `/v1/messages`); `target` = `Target::Llm`;
 `quota_kind` = `LlmCall`; `forward_headers` = `anthropic-version`;
 `REQUEST_ID_HEADER` = `request-id`; `OVERSIZE` = `Reason::UpstreamTransport`;
 Anthropic error shape.
@@ -490,10 +494,11 @@ row with resource `llm:embeddings` and the token's `via`.
 
 - `llm/upstream.rs`: URL = `{base}/{entry}{path}`; the minted token verifies and
   names exactly `[entry]` with workload `coordinator`; only token,
-  content-type and the supplied extras are sent; an operation-supplied
-  `authorization`, `x-api-key`, `x-kubeclaw-delegation`, `x-kubeclaw-token`,
-  `cookie`, `host`, `content-length`, `content-type` header is refused with
-  `Err` and nothing is sent (positive control: an allowed extra is sent);
+  content-type and the supplied extras are sent; an operation-supplied extra whose name is not
+  on the client's allow-list (`anthropic-version` only; e.g. `authorization`, `x-api-key`,
+  `x-kubeclaw-delegation`, `x-kubeclaw-token`, `cookie`, `host`, `content-length`,
+  `content-type`, `openai-organization`) is refused with `Err` and nothing is sent (positive
+  control: an allowed extra is sent);
   a 302 is returned, not followed; a down broker is `Err`.
 - `gateway/operation.rs`: `bounded_request_id` (moved test). `gateway/messages.rs`: a `Messages`
   contract test pinning route, buffered cap, target, quota kind, default and caller
@@ -638,7 +643,7 @@ not run it; the controller runs e2e at the gate.
   storage gap).
 - Streaming embeddings; the `/v1/models` listing; the Responses API.
 - Changes to `authorize()`, the unverified-ceiling, the broker, or `/v1/messages`'
-  wire behaviour; seeding `invoke llm:embeddings` onto any existing role.
+  wire behaviour (the single exception, a mint failure answering 500 instead of 502, is in §12); seeding `invoke llm:embeddings` onto any existing role.
 - A `uses.operations[]` manifest shape (a later manifest version bump).
 
 ## 12. Plan-time corrections
@@ -649,3 +654,4 @@ Review-time evolutions of the implementation (the code is authoritative):
 - **Credential headers and upstream headers (review rulings).** `Authorization` is never read on any gateway route (ignored beside a real credential; alone it is `no_token`) and never forwarded. `UpstreamClient` enforces an allowlist of extra upstream request headers (`anthropic-version` only); an operation asking for another is refused before any I/O. A refused header or a failure to mint the upstream credential is `500 internal_error`, not a 502.
 - **Upstream id / path charsets.** Id `[a-z0-9_-]{1,63}`; path starts with one `/`, at most 256 bytes of `[A-Za-z0-9/_.~-]`, no `..`, empty or `.` segment (`valid_catalog_id` / `valid_upstream_path`). The upstream must name a `Host` catalog entry.
 - **Risk 161 added** (PROJECT-STATE §4): whole-body `Value` parse in validation. `Embeddings::validate` is typed and streaming (final fix wave): serde visitors record only the shape of `model`, `input`, `encoding_format`, `dimensions`, `user`; unknown fields are skipped under the same 128-deep recursion limit as before; the walk stops at the 257th `input` item. Ordering consequence: for an over-cap `input` the rest of the body is never read, so the verdict is `model_not_allowed`/invalid model when `model` precedes `input` and is bad, otherwise "input must have between 1 and 256 items", and the duplicate-key pass is skipped for such a body (refused either way). The embeddings usage read is typed too (an ill-typed count is omitted, its well-typed sibling kept).
+- **Final fix wave (whole-branch review).** (a) The oversize-response 502 writes the completion line (`status=502`, the upstream's request id, no usage) and reading stops at the cap. (b) A startup `WARN` (not an error: unauthenticated local providers are legitimate) when the embeddings upstream catalog entry has no `credential_ref`. (c) The registration-time reserved-env guard (R15) covers every tool, as the run-time guard always did. (d) §3.4/§8.1 describe the allow-list `UpstreamClient` (not the earlier denylist), and a failure to mint the upstream credential or a refused header on `/v1/messages` is `500 internal_error` where it was `502 upstream_unavailable` (the one wire difference of the `Messages` refactor; unreachable with a loaded keyring). (e) The `MAX_RESPONSE_BYTES` floor error names the floor (1024).

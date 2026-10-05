@@ -616,28 +616,51 @@ none` channels is denied by default.
 
    Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
 
-   **Embeddings (`POST /v1/embeddings`).** The upstream is a broker catalog
-   entry id (a `Host` entry: lowercase letters, digits, `-` and `_`, at most 63
-   characters; it is also the credential id the coordinator mints into its own
-   token; it must not be `kubeclaw-gateway`). A bad value, a missing catalog
-   entry, an empty `..._MODELS`, a bad `..._PATH` or `..._MAX_RESPONSE_BYTES`, or
-   any of the other three set without the upstream aborts coordinator start.
-   Embeddings need NO grant migration and nothing is seeded: grant
-   `invoke llm:embeddings` yourself (`kubeclaw-admin role put ...` with
-   `{"verb":"invoke","resource":"llm:embeddings"}`; for an unverified channel
-   add it to `unverified-ceiling` deliberately). Provision `embedding_call`
-   buckets for the humans you want bounded (`kubeclaw-admin quota set --user
-   <u> --kind embedding_call --capacity N --refill-per-second R`; a named human
-   without a bucket is unrestricted, anonymous is denied). Service principals
-   get a default 60/h bucket (migration 0028 backfills existing ones; mint and
-   rotate ensure it). Roll all coordinators before registering a manifest with
-   `uses.embeddings` (an older coordinator treats it as declaring nothing).
-   Example catalog entry for an OpenAI-style upstream:
+   **Embeddings (`POST /v1/embeddings`).** Only this route is OpenAI-shaped; OpenAI chat
+   (`/v1/chat/completions`) is not available yet (gap G4b, blocked on the broker
+   `forward_authorization` decision: spec `docs/specs/2026-10-05-v2-gateway-embeddings.md` §11).
+   Nothing is seeded and no grant migration runs. Set it up in this order:
 
-   ```json
-   { "id": "embeddings", "host": "api.openai.com", "port": 443, "scheme": "https", "position": "header",
-     "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-key" } }
-   ```
+   - **Catalog entry.** Add a broker catalog `Host` entry for the provider, following §8
+     ("Populate the catalog"): the `broker-catalog` ConfigMap entry, the matching `broker-egress`
+     NetworkPolicy clause for an external host (without it the broker's call is refused at the
+     network layer), a `broker-credentials` Secret that holds the key named by
+     `credential_ref.key` (§5), and a broker restart. `"position": "header"` makes the broker stamp
+     `Authorization: Bearer <key>` upstream. The entry id is lowercase letters, digits, `-` and `_`
+     (at most 63 characters), must not be `kubeclaw-gateway`, and is also the credential id the
+     coordinator mints into its own token. An entry without `credential_ref` is allowed (a local
+     provider) but logs a startup warning because every call goes out unauthenticated.
+     Example for an OpenAI-style upstream (catalog id `embeddings`):
+
+     ```json
+     { "id": "embeddings", "host": "api.openai.com", "port": 443, "scheme": "https", "position": "header",
+       "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-key" } }
+     ```
+   - **Coordinator environment.** `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM=embeddings` must equal that
+     catalog id exactly, and `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS=<comma list>` is required. A bad
+     value, an id with no `Host` entry in the catalog, an empty model list, a bad `..._PATH` or
+     `..._MAX_RESPONSE_BYTES`, or any of the other three set without the upstream aborts coordinator
+     start.
+   - **Grant `invoke llm:embeddings`** to the people (and service principals) who may embed; it is
+     never on an existing role. For a human:
+
+     ```bash
+     cat > /tmp/embedders.json <<'EOF'
+     {"permissions": [{"verb": "invoke", "resource": "llm:embeddings"}]}
+     EOF
+     kubeclaw-admin role put embedders --file /tmp/embedders.json
+     kubeclaw-admin binding create --role embedders --subject-kind user --subject <username>
+     ```
+
+     For a service principal bind the role to `svc:<capability>` the same way (see item 2 above).
+     For an unverified channel add the permission to `unverified-ceiling` deliberately (§11).
+   - **Quota.** Service principals get a default 60/h `embedding_call` bucket (migration 0028
+     backfills existing ones; mint and rotate ensure it). 60/h is capacity 60 with
+     `refill_per_second` 0.01667. A named human without a bucket is **unrestricted** (anonymous is
+     denied), so provision the humans you want bounded: `kubeclaw-admin quota set --user <u>
+     --kind embedding_call --capacity N --refill-per-second R`. The quota counts calls, not tokens.
+   - **Rollout.** Roll all coordinators before registering a manifest with `uses.embeddings` (an
+     older coordinator treats it as declaring nothing).
 4. **Review `uses` at registration — granting `uses` is granting spend
    authority.** A capability or tool that declares `uses.llm` can spend LLM
    calls on its users' behalf, bounded by the user's `llm:messages` grant,

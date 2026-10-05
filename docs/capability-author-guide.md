@@ -35,8 +35,8 @@ means nothing is declared):
 - At run time ANY tool (not only `uses.llm` ones) whose resolved
   `base_url_envs` would set `ANTHROPIC_API_KEY`, `KUBECLAW_DELEGATION_TOKEN` or
   `KUBECLAW_EMBEDDINGS_BASE_URL` is refused (`tool_job_failed`), since those
-  names are reserved for the token and the gateway URL; `put` also refuses a
-  `uses.llm`/`uses.embeddings` tool whose declared credential sets one of them.
+  names are reserved for the token and the gateway URL; `put` refuses
+  (400) ANY tool whose declared credential sets one of them.
 
 `uses` changes only through a re-`put`. Operators review it at registration:
 declaring `uses` asks for spend authority.
@@ -113,8 +113,11 @@ allow-list.
 
 ## 3a. Embeddings (`POST /v1/embeddings`)
 
-Declare `"uses": {"embeddings": true}`. The call is OpenAI-compatible and goes through the same
-gateway as `/v1/messages`: the user needs `invoke llm:embeddings` (NOT seeded onto any role: the
+Declare `"uses": {"embeddings": true}`. **`/v1/embeddings` is the only OpenAI-shaped route.**
+`/v1/messages` stays Anthropic-shaped, and OpenAI chat (`/v1/chat/completions`) is **not available
+yet** (gap G4b: it is blocked on the broker `forward_authorization` decision, see spec
+[`2026-10-05-v2-gateway-embeddings.md`](specs/2026-10-05-v2-gateway-embeddings.md) section 11).
+The embeddings call goes through the same gateway as `/v1/messages`: the user needs `invoke llm:embeddings` (NOT seeded onto any role: the
 operator grants it; an unverified channel gets it only if the operator widens
 `unverified-ceiling`), the per-turn nested-call budget is shared with LLM and `/mcp` calls (one
 embedding call = one nested call), and the `embedding_call` quota is charged to the principal and,
@@ -140,24 +143,29 @@ content-type: application/json
   `x-request-id`) is the upstream's. A reply over `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES`
   (default 8 MiB) is `502 upstream_response_too_large`. There is no streaming. Nothing the caller
   sent (in particular no credential header) is forwarded upstream.
-- **Credential headers (same rule as `/v1/messages`).** `x-api-key` or `x-kubeclaw-delegation`;
-  two present values that differ are `400 conflicting_credentials`; `Authorization` is never read
-  (the broker strips it on every route, so it cannot arrive). **With a stock OpenAI SDK** set a
-  placeholder `api_key` (the SDK requires one; the gateway ignores it), point `base_url` at the
-  gateway plus `/v1` (the SDK appends `/embeddings`) and pass the token as
-  `default_headers={"x-kubeclaw-delegation": token}`. The two sources differ:
-  - **Tool Job:** `base_url = os.environ["KUBECLAW_EMBEDDINGS_BASE_URL"] + "/v1"`, token from
-    `KUBECLAW_DELEGATION_TOKEN`.
-  - **Capability Deployment:** `base_url = <your operator-configured gateway URL> + "/v1"` (see
-    section 2, "Where the gateway URL comes from"; `reference/capability-echo` reads
-    `KUBECLAW_GATEWAY_URL`, defaulting to `$KUBECLAW_BROKER_URL/kubeclaw-gateway`), token from the
-    `x-kubeclaw-delegation` header of the `tools/call` or hook request you received.
+- **Which header carries the token.** `x-api-key` or `x-kubeclaw-delegation`; the conflict rule
+  (two differing values are `400 conflicting_credentials`) is the one in section 3.
+- **Why `Authorization: Bearer` is not read.** The broker strips and replaces `Authorization` on
+  every route (it stamps the upstream credential there), so it can never carry the caller's
+  credential to the gateway. The gateway credential is the delegation token in
+  `x-kubeclaw-delegation`.
+- **Stock OpenAI SDK workaround.** The SDK insists on an `api_key` and sends it as
+  `Authorization: Bearer`, which the gateway ignores. Pass a placeholder `api_key`, point `base_url`
+  at the gateway plus `/v1` (the SDK appends `/embeddings`) and send the real token as a default
+  header:
 
   ```python
   client = OpenAI(api_key="placeholder", base_url=gateway_base + "/v1",
                   default_headers={"x-kubeclaw-delegation": token})
   client.embeddings.create(model="<an allowed model>", input=["text one"])
   ```
+- **Where `gateway_base` and the token come from** differ by caller:
+  - **Tool Job:** `gateway_base = os.environ["KUBECLAW_EMBEDDINGS_BASE_URL"]` (the gateway root; the
+    example above appends `/v1`), token from `KUBECLAW_DELEGATION_TOKEN`.
+  - **Capability Deployment:** `gateway_base = <your operator-configured gateway URL>` (see
+    section 2, "Where the gateway URL comes from"; `reference/capability-echo` reads
+    `KUBECLAW_GATEWAY_URL`, defaulting to `$KUBECLAW_BROKER_URL/kubeclaw-gateway`), token from the
+    `x-kubeclaw-delegation` header of the `tools/call` or hook request you received.
 - **Errors are OpenAI-shaped**: `{"error":{"message":"<code>: ...","type":T,"code":"<code>"}}`
   with the same statuses and codes as section 6 (`401 authentication_error`,
   `400 invalid_request_error`, `403 permission_error`, `404 not_found_error`
