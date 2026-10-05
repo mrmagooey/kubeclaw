@@ -397,7 +397,7 @@ applies to capability tools, registry tool Jobs and coordinator built-ins alike
 | audience | model sees it | user receives it |
 |---|---|---|
 | absent, `[]`, `["assistant"]`, anything malformed | yes | no |
-| `["user"]` exactly | **no** - it sees `[user-facing attachment: <mime>, <n> bytes]` | yes |
+| `["user"]` exactly | **no** — it sees `[user-facing attachment: <mime>, <n> bytes]` | yes |
 | contains `"user"` and more (`["user","assistant"]`) | yes | yes |
 
 For a `["user"]`-only block the model sees a different text when delivery is
@@ -414,15 +414,21 @@ turn only, as attachments (a `text` block with audience `user` becomes a
 `image/webp`, `audio/mpeg`, `audio/ogg`, `audio/wav`, `application/pdf`,
 `text/plain`. The claimed `mimeType` must match the bytes (magic-byte check);
 SVG, HTML and mismatches are replaced by `[attachment withheld: type or size not
-allowed]`. Limits: 5 MiB per attachment, 10 MiB and 10 attachments per turn, 16
-MiB decoded per result (over that the whole result becomes an error). A result
-with `isError: true` (or a non-boolean `isError`, which fails closed) delivers
-nothing.
+allowed]`. A result with `isError: true` (or a non-boolean `isError`, which
+fails closed) delivers nothing.
+
+| Limit | Value |
+|---|---|
+| Per attachment | 5 MiB |
+| Per turn | 10 MiB and 10 attachments |
+| Per result (decoded) | 16 MiB; over that the whole result becomes an error |
+| Links per turn | 20 |
+| Link URI / title | 2048 bytes / 200 characters |
 
 **What the model sees.** All text blocks, in order, joined by newlines. An
 `image/png|jpeg|gif|webp` the model may see is passed to a vision-capable model
 as an image **for that turn only**; in later turns the history shows
-`[image: <mime>, <n> bytes]` (the model cannot re-inspect it - return it again
+`[image: <mime>, <n> bytes]` (the model cannot re-inspect it — return it again
 if it matters). An image inside a `resource` blob is handled exactly like an
 `image` block. Audio and PDF blobs (as `audio`/`resource` blocks) are never
 inlined: the model sees `[attachment: <mime>, <n> bytes]`.
