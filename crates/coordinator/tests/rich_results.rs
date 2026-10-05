@@ -1234,3 +1234,64 @@ async fn a_capability_returning_a_string_is_error_delivers_nothing_and_the_model
     assert!(end.rich.attachments.is_empty() && end.rich.consulted_links.is_empty());
     assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
 }
+
+/// A provider (or a script) that reuses a `tool_use_id` across turns must not
+/// get THIS turn's image attached to an OLDER history row with the same id.
+#[tokio::test]
+async fn a_reused_tool_use_id_attaches_the_image_only_to_the_current_turns_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-reuse").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(), // turn 1
+        tool_call("c1", "rich__show", json!({})), // same id again in turn 2
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(png_result(None), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    run(&deps, ctx_in(&pool, alice, "t-reuse").await).await;
+
+    let req = &llm.requests()[3]; // turn 2, after its tool call
+    let rows: Vec<&Value> = req
+        .messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "c1")
+        .collect();
+    assert_eq!(rows.len(), 2, "both turns' c1 rows are in history");
+    assert_eq!(rows[0]["content"], IMAGE_PLACEHOLDER, "older row stays a placeholder");
+    assert_eq!(
+        rows[1]["content"][1]["type"], "kubeclaw_image",
+        "this turn's row carries the image"
+    );
+}
+
+/// An image on an `isError` result is never shown to the model: it gets the
+/// placeholder text only.
+#[tokio::test]
+async fn an_image_on_an_error_result_is_not_sent_to_the_model() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-err-img").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(png_result(None), true),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    let block = result_block(&llm.requests()[1], "c1");
+    assert_eq!(block["is_error"], true);
+    assert_eq!(block["content"], IMAGE_PLACEHOLDER);
+    assert!(!serde_json::to_string(&llm.requests()[1].messages)
+        .unwrap()
+        .contains("kubeclaw_image"));
+}

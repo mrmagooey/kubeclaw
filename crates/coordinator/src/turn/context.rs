@@ -148,13 +148,16 @@ pub fn attach_turn_images(
     rendered: &mut [Message],
     messages: &[StoredMessage],
     images: &HashMap<String, Vec<crate::turn::rich::ModelImage>>,
+    after_id: i64,
 ) {
     debug_assert_eq!(rendered.len(), messages.len());
     if images.is_empty() {
         return;
     }
     for (msg, stored) in rendered.iter_mut().zip(messages) {
-        if !matches!(stored.role, StoreRole::Tool) {
+        // Only THIS turn's rows (id > the turn-start boundary): a reused
+        // tool_use_id must never attach to an older history row.
+        if !matches!(stored.role, StoreRole::Tool) || stored.id <= after_id {
             continue;
         }
         let Some(parts) = tool_result_id(&stored.content).and_then(|id| images.get(id)) else {
@@ -603,7 +606,7 @@ mod tests {
                 size: 3,
             }],
         );
-        attach_turn_images(&mut rendered, &messages, &images);
+        attach_turn_images(&mut rendered, &messages, &images, 0);
         let c1 = &rendered[2].content[0]["content"];
         assert_eq!(
             c1[0],
@@ -620,11 +623,40 @@ mod tests {
         assert_eq!(rendered[0].content, serde_json::json!("q"));
         // Control: with no images at all nothing changes.
         let (mut again, _) = render(&messages, 200_000);
-        attach_turn_images(&mut again, &messages, &HashMap::new());
+        attach_turn_images(&mut again, &messages, &HashMap::new(), 0);
         assert_eq!(
             again[2].content[0]["content"],
             "[image: image/png, 12 bytes]"
         );
+    }
+
+    #[test]
+    fn attach_turn_images_skips_rows_at_or_before_the_turn_boundary() {
+        // Two rows share a tool_use_id; only the one after `after_id` is this turn's.
+        let messages = vec![
+            user(1, "q"),
+            asst_tools(2, &["c1"], None),
+            tool(3, "c1", "[image: image/png, 12 bytes]"),
+            asst_tools(4, &["c1"], None),
+            tool(5, "c1", "[image: image/png, 12 bytes]"),
+        ];
+        let (mut rendered, _) = render(&messages, 200_000);
+        let mut images = HashMap::new();
+        images.insert(
+            "c1".to_string(),
+            vec![ModelImage {
+                mime: "image/png".into(),
+                data_b64: "QUJD".into(),
+                size: 3,
+            }],
+        );
+        attach_turn_images(&mut rendered, &messages, &images, 3);
+        assert_eq!(
+            rendered[2].content[0]["content"],
+            "[image: image/png, 12 bytes]",
+            "the older row stays a placeholder"
+        );
+        assert_eq!(rendered[4].content[0]["content"][1]["type"], "kubeclaw_image");
     }
 
     #[test]

@@ -822,7 +822,7 @@ async fn build_prompt(
         };
         let (mut rendered, _elided) = context::render(&source_messages, window);
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
-        context::attach_turn_images(&mut rendered, &ctxw.messages, model_images);
+        context::attach_turn_images(&mut rendered, &ctxw.messages, model_images, hook_mark);
         let summary_msg = ctxw
             .summary
             .as_ref()

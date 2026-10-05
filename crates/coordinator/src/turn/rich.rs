@@ -466,7 +466,8 @@ fn binary_block(
         return user_only_text(&delivery, &mime, bytes.len());
     }
     if mime.starts_with("image/") {
-        if cx.images_enabled {
+        if cx.images_enabled && !cx.is_error {
+            // An image on an error result is never shown to the model.
             // The result is deliberately ignored: over budget, the model still
             // gets the placeholder below, exactly as on replay.
             state.add_model_image(cx.tool_use_id, &mime, &bytes);
@@ -783,6 +784,18 @@ mod tests {
         let n_on = normalize_tool_content("t1", &r, &mut on, true);
         assert_eq!(n_on.text, n.text, "same text either way");
         assert_eq!(on.model_images()["t1"].len(), 1);
+    }
+
+    #[test]
+    fn an_image_on_an_error_result_is_not_attached_for_the_model() {
+        let r = json!({"isError": true, "content": [bin("image", "image/png", PNG, None)]});
+        let (n, s) = norm(&r);
+        assert!(n.is_error);
+        assert!(s.model_images().is_empty(), "no image bytes for the model");
+        assert_eq!(n.text, image_placeholder("image/png", PNG.len()));
+        // Control: the same block on a success result is attached.
+        let ok = json!({"content": [bin("image", "image/png", PNG, None)]});
+        assert_eq!(norm(&ok).1.model_images()["t1"].len(), 1);
     }
 
     #[test]
