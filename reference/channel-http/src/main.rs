@@ -20,6 +20,7 @@ use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, Ack, ChannelMsg,
     CoordinatorMsg, Features, Inbound, Register,
 };
+use kubeclaw_proto::channel::{AttachmentRef, Link};
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 
@@ -51,6 +52,8 @@ struct Config {
     http_bind: String,
     max_message_bytes: u32,
     declare_streaming: bool,
+    declare_attachments: bool,
+    declare_consulted_links: bool,
     /// A12: the coordinator's blob upload origin (e.g.
     /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
     /// Service DNS name in a real deployment) -- a second address from
@@ -90,6 +93,15 @@ impl Config {
             declare_streaming: std::env::var("KUBECLAW_CHANNEL_DECLARE_STREAMING")
                 .map(|v| v != "false")
                 .unwrap_or(true),
+            // Deployment knobs, same reasoning as `declare_streaming`: only the
+            // exact value "false" turns a rich feature off (this is how the
+            // conformance suite plays an old adapter that declared neither).
+            declare_attachments: std::env::var("KUBECLAW_CHANNEL_DECLARE_ATTACHMENTS")
+                .map(|v| v != "false")
+                .unwrap_or(true),
+            declare_consulted_links: std::env::var("KUBECLAW_CHANNEL_DECLARE_CONSULTED_LINKS")
+                .map(|v| v != "false")
+                .unwrap_or(true),
             blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
                 .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
@@ -102,11 +114,11 @@ impl Config {
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: Some(Features {
                 streaming: self.declare_streaming,
-                attachments: true,
+                attachments: self.declare_attachments,
+                consulted_links: self.declare_consulted_links,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
-                ..Default::default()
             }),
         }
     }
@@ -226,18 +238,27 @@ async fn upload_attachment(
 
 // ---------- idempotency ----------
 
+/// The terminal outcome of a turn, cached so a replayed idempotency key
+/// returns the same text, attachments and links.
+#[derive(Clone, Default)]
+struct DonePayload {
+    text: String,
+    attachments: Vec<AttachmentRef>,
+    consulted_links: Vec<Link>,
+}
+
 enum IdemState {
     New,
     Pending(Arc<PendingResult>),
-    Done(String),
+    Done(DonePayload),
 }
 
 struct PendingResult {
-    result: Mutex<Option<String>>,
+    result: Mutex<Option<DonePayload>>,
     notify: Notify,
 }
 
-async fn await_pending(p: Arc<PendingResult>) -> String {
+async fn await_pending(p: Arc<PendingResult>) -> DonePayload {
     loop {
         if let Some(t) = p.result.lock().unwrap().clone() {
             return t;
@@ -251,19 +272,19 @@ const IDEMPOTENCY_CACHE_CAP: usize = 1024;
 #[derive(Default)]
 struct IdempotencyCache {
     pending: Mutex<HashMap<String, Arc<PendingResult>>>,
-    done: Mutex<HashMap<String, String>>,
+    done: Mutex<HashMap<String, DonePayload>>,
     order: Mutex<VecDeque<String>>,
 }
 
 impl IdempotencyCache {
     /// New the first time a key is seen (caller sends Inbound); Pending if a
     /// request for the same key is already in flight (caller awaits the
-    /// shared result instead of sending a second Inbound); Done(text) if the
-    /// key already completed (caller replays the cached text). This is what
+    /// shared result instead of sending a second Inbound); Done(payload) if the
+    /// key already completed (caller replays the cached payload). This is what
     /// keeps a retried POST /message from producing a second Inbound.
     fn check_or_reserve(&self, key: &str) -> IdemState {
-        if let Some(text) = self.done.lock().unwrap().get(key) {
-            return IdemState::Done(text.clone());
+        if let Some(p) = self.done.lock().unwrap().get(key) {
+            return IdemState::Done(p.clone());
         }
         let mut pending = self.pending.lock().unwrap();
         if let Some(p) = pending.get(key) {
@@ -279,11 +300,11 @@ impl IdempotencyCache {
         IdemState::New
     }
 
-    fn complete(&self, key: &str, text: String) {
+    fn complete(&self, key: &str, payload: DonePayload) {
         // ponytail: bounded FIFO eviction, not a real LRU -- fine for a
         // reference adapter's single-instance idempotency window.
         let mut done = self.done.lock().unwrap();
-        done.insert(key.to_string(), text.clone());
+        done.insert(key.to_string(), payload.clone());
         let mut order = self.order.lock().unwrap();
         order.push_back(key.to_string());
         if order.len() > IDEMPOTENCY_CACHE_CAP {
@@ -294,7 +315,7 @@ impl IdempotencyCache {
         drop(done);
         drop(order);
         if let Some(p) = self.pending.lock().unwrap().remove(key) {
-            *p.result.lock().unwrap() = Some(text);
+            *p.result.lock().unwrap() = Some(payload);
             p.notify.notify_waiters();
         }
     }
@@ -318,7 +339,13 @@ fn release_idempotency_reservation(
     key: &str,
     err: (StatusCode, String),
 ) -> (StatusCode, String) {
-    idempotency.complete(key, err.1.clone());
+    idempotency.complete(
+        key,
+        DonePayload {
+            text: err.1.clone(),
+            ..Default::default()
+        },
+    );
     err
 }
 
@@ -330,7 +357,24 @@ enum TurnEvent {
         turn_id: String,
         text: String,
         error: Option<String>,
+        attachments: Vec<AttachmentRef>,
+        consulted_links: Vec<Link>,
     },
+}
+
+/// Which rich `OutboundEnd` extras this adapter declared at `Register`.
+struct Declared {
+    attachments: bool,
+    consulted_links: bool,
+}
+
+impl From<&Config> for Declared {
+    fn from(c: &Config) -> Self {
+        Declared {
+            attachments: c.declare_attachments,
+            consulted_links: c.declare_consulted_links,
+        }
+    }
 }
 
 /// Binds a coordinator turn_id to the HTTP request that triggered it. The
@@ -407,12 +451,34 @@ fn render_chunk(delta: &str) -> serde_json::Value {
 /// The SSE payload for the final message, whether it arrives after zero
 /// chunks (bare OutboundEnd -- the `streaming: false` shape) or after N
 /// chunks (OutboundStart -> N x OutboundChunk -> OutboundEnd).
-fn render_done(text: &str) -> serde_json::Value {
-    serde_json::json!({ "done": true, "text": text })
+///
+/// Attachments are echoed as refs; the adapter does not fetch them (a client
+/// fetches `GET <blob base>/v1/blobs/<sha256>` with the instance credential).
+/// Links are rendered as data, never fetched. Absent keys when empty.
+fn render_done(
+    text: &str,
+    attachments: &[AttachmentRef],
+    consulted_links: &[Link],
+) -> serde_json::Value {
+    let mut v = serde_json::json!({ "done": true, "text": text });
+    if !attachments.is_empty() {
+        v["attachments"] = attachments
+            .iter()
+            .map(|a| serde_json::json!({"uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256}))
+            .collect();
+    }
+    if !consulted_links.is_empty() {
+        v["consulted_links"] = consulted_links
+            .iter()
+            .map(|l| serde_json::json!({"uri": l.uri, "title": l.title}))
+            .collect();
+    }
+    v
 }
 
-fn final_only_stream(text: String) -> Sse<EventStream> {
-    let event = Event::default().data(render_done(&text).to_string());
+fn final_only_stream(p: DonePayload) -> Sse<EventStream> {
+    let event =
+        Event::default().data(render_done(&p.text, &p.attachments, &p.consulted_links).to_string());
     Sse::new(Box::pin(stream::once(async move { Ok(event) })))
 }
 
@@ -453,7 +519,7 @@ async fn post_message(
     }
 
     match state.idempotency.check_or_reserve(&req.idempotency_key) {
-        IdemState::Done(text) => return Ok(final_only_stream(text)),
+        IdemState::Done(p) => return Ok(final_only_stream(p)),
         IdemState::Pending(p) => return Ok(final_only_stream(await_pending(p).await)),
         IdemState::New => {}
     }
@@ -535,9 +601,24 @@ async fn post_message(
                     turn_id,
                     text,
                     error,
+                    attachments,
+                    consulted_links,
                 } => {
+                    // An error turn carries no rich extras.
+                    let (attachments, consulted_links) = if error.is_some() {
+                        (vec![], vec![])
+                    } else {
+                        (attachments, consulted_links)
+                    };
                     let shown = error.unwrap_or(text);
-                    idem_cache.complete(&idem, shown.clone());
+                    idem_cache.complete(
+                        &idem,
+                        DonePayload {
+                            text: shown.clone(),
+                            attachments: attachments.clone(),
+                            consulted_links: consulted_links.clone(),
+                        },
+                    );
                     turns.release(&turn_id);
                     let _ = outbox_tx
                         .send(Outbox::Ack(Ack {
@@ -550,6 +631,8 @@ async fn post_message(
                             turn_id,
                             text: shown,
                             error: None,
+                            attachments,
+                            consulted_links,
                         })
                         .await;
                     break;
@@ -564,8 +647,8 @@ async fn post_message(
                 TurnEvent::Chunk(delta) => {
                     yield Ok(Event::default().data(render_chunk(&delta).to_string()));
                 }
-                TurnEvent::Done { text, .. } => {
-                    yield Ok(Event::default().data(render_done(&text).to_string()));
+                TurnEvent::Done { text, attachments, consulted_links, .. } => {
+                    yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links).to_string()));
                     break;
                 }
             }
@@ -577,7 +660,7 @@ async fn post_message(
 
 // ---------- coordinator link ----------
 
-async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
+async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
             turns.resolve(&s.turn_id);
@@ -595,13 +678,24 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
                         turn_id: e.turn_id,
                         text: e.text,
                         error,
+                        // The coordinator never sends undeclared extras;
+                        // ignoring them here is defence in depth.
+                        attachments: if declared.attachments {
+                            e.attachments
+                        } else {
+                            vec![]
+                        },
+                        consulted_links: if declared.consulted_links {
+                            e.consulted_links
+                        } else {
+                            vec![]
+                        },
                     })
                     .await;
             }
         }
         // Presence has no HTTP representation (no typing indicator on this
-        // surface); OutboundEnd.attachments is ignored -- this adapter
-        // declared attachments: false at Register.
+        // surface).
         Some(coordinator_msg::Payload::Presence(_)) | None => {}
     }
 }
@@ -652,7 +746,7 @@ async fn connect_once(
 
     let mut inbound = client.session(req).await?.into_inner();
     while let Some(msg) = inbound.message().await? {
-        dispatch(msg, &turns).await;
+        dispatch(msg, &turns, &Declared::from(cfg)).await;
     }
     Ok(())
 }
@@ -1001,6 +1095,8 @@ mod tests {
             http_bind: "127.0.0.1:0".to_string(),
             max_message_bytes: 65_536,
             declare_streaming: true,
+            declare_attachments: true,
+            declare_consulted_links: true,
             blob_base_url,
         }
     }
@@ -1256,9 +1352,15 @@ mod tests {
             cache.check_or_reserve("k1"),
             IdemState::Pending(_)
         ));
-        cache.complete("k1", "final answer".to_string());
+        cache.complete(
+            "k1",
+            DonePayload {
+                text: "final answer".into(),
+                ..Default::default()
+            },
+        );
         match cache.check_or_reserve("k1") {
-            IdemState::Done(text) => assert_eq!(text, "final answer"),
+            IdemState::Done(p) => assert_eq!(p.text, "final answer"),
             _ => panic!("expected Done after complete()"),
         }
     }
@@ -1274,9 +1376,15 @@ mod tests {
         let cache2 = cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            cache2.complete("k2", "done later".to_string());
+            cache2.complete(
+                "k2",
+                DonePayload {
+                    text: "done later".into(),
+                    ..Default::default()
+                },
+            );
         });
-        assert_eq!(await_pending(pending).await, "done later");
+        assert_eq!(await_pending(pending).await.text, "done later");
     }
 
     #[test]
@@ -1298,9 +1406,154 @@ mod tests {
         // by sending only OutboundEnd, no OutboundStart/OutboundChunk. The
         // renderer must still produce exactly one correct final-message JSON
         // object, with no dependency on any chunk having rendered first.
-        let rendered = render_done("final answer");
+        let rendered = render_done("final answer", &[], &[]);
         assert_eq!(rendered["done"], true);
         assert_eq!(rendered["text"], "final answer");
         assert!(rendered.get("delta").is_none());
+    }
+
+    use kubeclaw_proto::channel::{AttachmentRef, Link};
+
+    fn att() -> AttachmentRef {
+        AttachmentRef {
+            uri: format!("blob:sha256:{}", "a".repeat(64)),
+            mime: "image/png".into(),
+            size: 70,
+            sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn done_carries_attachments_and_links_only_when_present() {
+        let none = render_done("t", &[], &[]);
+        assert!(none.get("attachments").is_none() && none.get("consulted_links").is_none());
+        let rich = render_done(
+            "t",
+            &[att()],
+            &[Link {
+                uri: "https://example.com/s".into(),
+                title: "S".into(),
+            }],
+        );
+        assert_eq!(rich["attachments"][0]["mime"], "image/png");
+        assert_eq!(rich["attachments"][0]["size"], 70);
+        assert_eq!(rich["attachments"][0]["sha256"], "a".repeat(64));
+        assert_eq!(
+            rich["consulted_links"][0],
+            serde_json::json!({"uri": "https://example.com/s", "title": "S"})
+        );
+        // Only one of the two present: the other key stays absent.
+        let only_links = render_done(
+            "t",
+            &[],
+            &[Link {
+                uri: "https://e.com".into(),
+                title: String::new(),
+            }],
+        );
+        assert!(only_links.get("attachments").is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatch_ignores_rich_fields_the_adapter_did_not_declare() {
+        let end = || CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: "t1".into(),
+                    text: "hi".into(),
+                    attachments: vec![att()],
+                    error: None,
+                    consulted_links: vec![Link {
+                        uri: "https://example.com/s".into(),
+                        title: "S".into(),
+                    }],
+                },
+            )),
+        };
+        for (declared, want_att, want_links) in [
+            (
+                Declared {
+                    attachments: false,
+                    consulted_links: false,
+                },
+                0,
+                0,
+            ),
+            (
+                Declared {
+                    attachments: true,
+                    consulted_links: false,
+                },
+                1,
+                0,
+            ),
+            (
+                Declared {
+                    attachments: false,
+                    consulted_links: true,
+                },
+                0,
+                1,
+            ),
+            (
+                Declared {
+                    attachments: true,
+                    consulted_links: true,
+                },
+                1,
+                1,
+            ),
+        ] {
+            let binder = TurnBinder::default();
+            let (tx, mut rx) = mpsc::channel(4);
+            binder.register_waiter(tx);
+            dispatch(end(), &binder, &declared).await;
+            match rx.recv().await {
+                Some(TurnEvent::Done {
+                    attachments,
+                    consulted_links,
+                    ..
+                }) => {
+                    assert_eq!(
+                        (attachments.len(), consulted_links.len()),
+                        (want_att, want_links)
+                    );
+                }
+                _ => panic!("expected Done"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_replayed_idempotency_key_returns_the_same_attachments_and_links() {
+        let cache = IdempotencyCache::default();
+        assert!(matches!(cache.check_or_reserve("k"), IdemState::New));
+        cache.complete(
+            "k",
+            DonePayload {
+                text: "t".into(),
+                attachments: vec![att()],
+                consulted_links: vec![],
+            },
+        );
+        match cache.check_or_reserve("k") {
+            IdemState::Done(p) => assert_eq!((p.text.as_str(), p.attachments.len()), ("t", 1)),
+            _ => panic!("expected the cached terminal payload"),
+        }
+    }
+
+    #[test]
+    fn features_declare_attachments_and_links_from_the_config() {
+        let mut cfg = test_config(
+            "inst",
+            std::path::Path::new("/nonexistent-credential"),
+            "http://127.0.0.1:1".to_string(),
+        );
+        let f = cfg.register().features.unwrap();
+        assert!(f.attachments && f.consulted_links, "defaults are declared");
+        cfg.declare_attachments = false;
+        cfg.declare_consulted_links = false;
+        let f = cfg.register().features.unwrap();
+        assert!(!f.attachments && !f.consulted_links);
     }
 }

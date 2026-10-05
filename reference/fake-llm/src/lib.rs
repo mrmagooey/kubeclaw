@@ -363,6 +363,36 @@ fn first_tool_result_text(messages: &[WireMessage]) -> String {
     }
 }
 
+/// When the first `tool_result` block's content is an ARRAY carrying an
+/// `image` block: (media type, decoded byte length, the text parts joined with
+/// "\n"). This stands in for "the model received an image part" (rich results,
+/// docs/specs/2026-10-05-v2-rich-results.md §5); a string content has none.
+fn first_tool_result_image(messages: &[WireMessage]) -> Option<(String, usize, String)> {
+    let parts = tool_result_blocks(messages)
+        .next()?
+        .get("content")?
+        .as_array()?
+        .clone();
+    let img = parts
+        .iter()
+        .find(|p| p.get("type").and_then(Value::as_str) == Some("image"))?;
+    let media_type = img["source"]["media_type"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
+    let len = base64::engine::general_purpose::STANDARD
+        .decode(img["source"]["data"].as_str().unwrap_or(""))
+        .map(|b| b.len())
+        .unwrap_or(0);
+    let text = parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((media_type, len, text))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptedReply {
     Text(String),
@@ -489,6 +519,11 @@ pub fn decide_reply(
         )));
     }
     if last_message_has_tool_result(messages) {
+        if let Some((media_type, len, text)) = first_tool_result_image(messages) {
+            return Ok(ScriptedReply::Text(format!(
+                "tool result image {media_type} {len} text: {text}"
+            )));
+        }
         return Ok(ScriptedReply::Text(format!(
             "tool result received: {}",
             first_tool_result_text(messages)
@@ -1195,5 +1230,40 @@ mod tests {
             ScriptedReply::Text(t) => assert_eq!(t, first_text),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_tool_result_with_an_image_part_is_named_in_the_reply() {
+        // `WireMessage` is not `Clone`: build the conversation from a helper.
+        let convo = |tool_result_content: Value| {
+            vec![
+                WireMessage {
+                    role: "user".into(),
+                    content: Value::String("CALL_TOOL:x__y:{}".into()),
+                },
+                WireMessage {
+                    role: "assistant".into(),
+                    content: serde_json::json!([{"type": "tool_use", "id": "toolu_fake_01", "name": "x__y", "input": {}}]),
+                },
+                WireMessage {
+                    role: "user".into(),
+                    content: serde_json::json!([{"type": "tool_result", "tool_use_id": "toolu_fake_01", "content": tool_result_content}]),
+                },
+            ]
+        };
+        let with_image = convo(serde_json::json!([
+            {"type": "text", "text": "see image"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+        ]));
+        assert_eq!(
+            decide_reply(None, &with_image).unwrap(),
+            ScriptedReply::Text("tool result image image/png 3 text: see image".to_string())
+        );
+        // Control: the same result with a plain string content keeps the old reply.
+        let plain = convo(serde_json::json!("see image"));
+        assert_eq!(
+            decide_reply(None, &plain).unwrap(),
+            ScriptedReply::Text("tool result received: see image".to_string())
+        );
     }
 }

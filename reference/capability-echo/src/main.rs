@@ -187,6 +187,11 @@ fn tools_list_result() -> Value {
                 }
             },
             {
+                "name": "rich",
+                "description": "Returns canned rich MCP content for tests: kind = user_png | model_png | bad_mime | link | failed_link.",
+                "inputSchema": {"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"]}
+            },
+            {
                 "name": "whoami",
                 "description": "Returns, as JSON, the principal claims this call's identity token carried (whatever this capability's manifest declared and the channel allowed).",
                 "inputSchema": {"type": "object"}
@@ -252,6 +257,7 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             "content": [{"type": "text", "text": claims.to_string()}],
             "isError": false,
         })),
+        "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
         "kubeclaw/on_turn_pre" => Ok(json!({
             "content": [{"type": "text", "text": HOOK_CONTEXT}],
             "isError": false,
@@ -261,6 +267,43 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             "isError": false,
         })),
         other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+/// A valid 70-byte 1x1 PNG. The e2e (`e2e/tests/rich_results.rs`) carries the
+/// same literal and asserts the attachment's sha256 against its OWN decode of
+/// it, so drift between the two copies fails loudly.
+const E2E_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn rich_result(kind: &str) -> Result<Value, String> {
+    let png = |aud: Value| {
+        json!({"type": "image", "data": E2E_PNG_B64, "mimeType": "image/png",
+               "annotations": {"audience": aud}})
+    };
+    let ok = |content: Vec<Value>| Ok(json!({"content": content, "isError": false}));
+    match kind {
+        "user_png" => ok(vec![
+            json!({"type": "text", "text": "made a chart"}),
+            png(json!(["user"])),
+        ]),
+        "model_png" => ok(vec![
+            json!({"type": "text", "text": "see image"}),
+            png(json!(["assistant"])),
+        ]),
+        // PNG bytes claimed as JPEG: must be rejected by the coordinator's magic-byte check.
+        "bad_mime" => ok(vec![
+            json!({"type": "image", "data": E2E_PNG_B64, "mimeType": "image/jpeg",
+                                     "annotations": {"audience": ["user"]}}),
+        ]),
+        "link" => ok(vec![
+            json!({"type": "text", "text": "found one"}),
+            json!({"type": "resource_link", "uri": "https://example.com/source", "title": "Example source"}),
+        ]),
+        "failed_link" => Ok(json!({"content": [
+            {"type": "text", "text": "search failed"},
+            {"type": "resource_link", "uri": "https://example.com/failed", "title": "Never shown"}
+        ], "isError": true})),
+        other => Err(format!("unknown rich kind: {other}")),
     }
 }
 
@@ -576,5 +619,60 @@ mod tests {
             names.contains(&"whoami".to_string()) && names.contains(&"echo".to_string()),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn rich_tool_returns_each_documented_shape() {
+        let call = |kind: &str| {
+            handle_tools_call(
+                &json!({"name": "rich", "arguments": {"kind": kind}}),
+                "p",
+                &json!({}),
+            )
+            .unwrap()
+        };
+        let user = call("user_png");
+        assert_eq!(user["content"][1]["type"], "image");
+        assert_eq!(
+            user["content"][1]["annotations"]["audience"],
+            json!(["user"])
+        );
+        assert_eq!(user["isError"], false);
+        assert_eq!(
+            call("model_png")["content"][1]["annotations"]["audience"],
+            json!(["assistant"])
+        );
+        assert_eq!(call("bad_mime")["content"][0]["mimeType"], "image/jpeg"); // PNG bytes, claimed JPEG
+        assert_eq!(call("link")["content"][1]["type"], "resource_link");
+        let failed = call("failed_link");
+        assert_eq!(failed["isError"], true);
+        assert_eq!(failed["content"][1]["uri"], "https://example.com/failed");
+        assert!(handle_tools_call(
+            &json!({"name": "rich", "arguments": {"kind": "nope"}}),
+            "p",
+            &json!({})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_e2e_png_fixture_is_a_70_byte_png() {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(E2E_PNG_B64)
+            .unwrap();
+        assert_eq!(b.len(), 70);
+        assert_eq!(&b[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    }
+
+    #[test]
+    fn tools_list_offers_rich() {
+        let names: Vec<String> = tools_list_result()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"rich".to_string()));
     }
 }
