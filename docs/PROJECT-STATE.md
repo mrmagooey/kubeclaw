@@ -1704,8 +1704,8 @@ ids, and no Job (hence no broker token) is created.
 
 ### From rich results and routing fallback (G3 + G8), `docs/specs/2026-10-05-v2-rich-results.md` §12
 
-Status: G3 + G8 implemented on branch feat/rich-results (plan
-docs/plans/2026-10-05-v2-rich-results.md); gates and merge pending.
+Status: G3 + G8 MERGED to v2 (2026-10-05); gates: workspace 2012/0/2,
+live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
 
 144. **Consulted links are tool-supplied and unverified.** The coordinator
      checks scheme/shape only; a tool can report any http(s) URL and title. A
@@ -2289,7 +2289,7 @@ workspace_frame.rs,bin/kubeclaw-coordinator.rs}`,
 `crates/coordinator/Cargo.toml` and `Cargo.lock` (the dev-deps `tower`,
 `http` and `http-body-util`, all already resolved), plus this file.
 
-### 5l. Rich results (G3) + routing fallback (G8) — implemented, merge pending
+### 5l. Rich results (G3) + routing fallback (G8) — MERGED 2026-10-05
 
 Shipped: tool-result normalisation (audience matrix, MIME allowlist with
 magic-byte checks, `resource_link`), outbound attachments stored and served via
