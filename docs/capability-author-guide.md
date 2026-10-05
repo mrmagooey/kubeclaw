@@ -400,6 +400,11 @@ applies to capability tools, registry tool Jobs and coordinator built-ins alike
 | `["user"]` exactly | **no** - it sees `[user-facing attachment: <mime>, <n> bytes]` | yes |
 | contains `"user"` and more (`["user","assistant"]`) | yes | yes |
 
+For a `["user"]`-only block the model sees a different text when delivery is
+refused: `[not delivered: the tool reported an error]` when the result has
+`isError: true`, and `[attachment withheld: type or size not allowed]` when the
+type, bytes or size (or a per-turn cap) are rejected.
+
 `resource_link` is the one exception: an absent or malformed audience still
 delivers the link to the user. Annotations on **hook** results are ignored.
 
@@ -418,8 +423,9 @@ nothing.
 `image/png|jpeg|gif|webp` the model may see is passed to a vision-capable model
 as an image **for that turn only**; in later turns the history shows
 `[image: <mime>, <n> bytes]` (the model cannot re-inspect it - return it again
-if it matters). Audio, PDF and `resource` blobs are never inlined: the model
-sees `[attachment: <mime>, <n> bytes]`.
+if it matters). An image inside a `resource` blob is handled exactly like an
+`image` block. Audio and PDF blobs (as `audio`/`resource` blocks) are never
+inlined: the model sees `[attachment: <mime>, <n> bytes]`.
 
 **Links.** A `{"type":"resource_link","uri":"https://...","title":"..."}` block from
 a **successful** call is offered to channels that can render it (max 20, `http`

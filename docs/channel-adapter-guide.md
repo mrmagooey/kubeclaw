@@ -23,7 +23,7 @@ ignore any it receives anyway.
 
 | Feature | Declare it if you... |
 |---|---|
-| `streaming` | render `OutboundChunk` deltas as they arrive |
+| `streaming` | render `OutboundChunk` deltas as they arrive (chunks are sent only if `Features.streaming` was declared at `Register`) |
 | `attachments` | render `OutboundEnd.attachments` |
 | `threads` | support threaded conversations |
 | `reactions` | support reactions |
@@ -36,7 +36,7 @@ An old adapter that never heard of field 6 simply does not declare it.
 
 - `OutboundStart` is always sent, even when `streaming=false`; it carries
   `conversation_ref`.
-- `OutboundChunk` frames are sent only if you declared `streaming`.
+- `OutboundChunk` frames are sent only if `Features.streaming` was declared at `Register`.
 - Exactly one `OutboundEnd` closes the turn. If you are disconnected it is
   buffered and redelivered once on reconnect; dedupe by `turn_id`.
 - Send `Ack` (`turn_id`, `native_message_id`) once you have rendered it.
