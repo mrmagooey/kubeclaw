@@ -281,3 +281,139 @@ async fn a_job_error_and_a_job_timeout_keep_is_error_through_the_normaliser() {
         assert_eq!(block["is_error"], true);
     }
 }
+
+fn png_result(aud: Option<Value>) -> Value {
+    let mut b = json!({"type": "image", "data": b64(PNG), "mimeType": "image/png"});
+    if let Some(a) = aud {
+        b["annotations"] = json!({"audience": a});
+    }
+    json!([b])
+}
+
+const IMAGE_PLACEHOLDER: &str = "[image: image/png, 12 bytes]";
+
+#[tokio::test]
+async fn the_model_gets_an_image_part_in_the_producing_turn_and_only_a_placeholder_on_replay() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-img").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(), // turn 1, second call
+        done(), // turn 2
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(png_result(None), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    run(&deps, ctx_in(&pool, alice, "t-img").await).await; // same conversation
+
+    let reqs = llm.requests();
+    // Producing turn: [text placeholder, kubeclaw_image] -- the positive control
+    // for the replay assertion below.
+    let produced = result_block(&reqs[1], "c1");
+    assert_eq!(
+        produced["content"][0],
+        json!({"type": "text", "text": IMAGE_PLACEHOLDER})
+    );
+    assert_eq!(
+        produced["content"][1],
+        json!({"type": "kubeclaw_image", "mime": "image/png", "data": b64(PNG)})
+    );
+    // Later turn, same conversation: the history row is a placeholder STRING.
+    let replayed = result_block(&reqs[2], "c1");
+    assert_eq!(replayed["content"], IMAGE_PLACEHOLDER);
+    let wire = serde_json::to_string(&reqs[2].messages).unwrap();
+    assert!(
+        !wire.contains("kubeclaw_image") && !wire.contains(&b64(PNG)),
+        "no image bytes on replay"
+    );
+    // And the database row itself carries no bytes.
+    let stored: String =
+        sqlx::query_scalar("SELECT content::text FROM message WHERE role = 'tool'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored.contains(&b64(PNG)));
+}
+
+#[tokio::test]
+async fn a_provider_without_image_support_gets_only_the_placeholder() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-noimg").await;
+    let llm = Arc::new(
+        FakeLlm::scripted(vec![tool_call("c1", "rich__show", json!({})), done()]).without_images(),
+    );
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(png_result(None), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    assert_eq!(
+        result_block(&llm.requests()[1], "c1")["content"],
+        IMAGE_PLACEHOLDER
+    );
+    assert!(!serde_json::to_string(&llm.requests()[1].messages)
+        .unwrap()
+        .contains(&b64(PNG)));
+    // Positive control: the identical result through an image-capable provider DOES carry the part.
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2.clone(),
+        capability_with(png_result(None), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-noimg-2").await).await;
+    assert!(serde_json::to_string(&llm2.requests()[1].messages)
+        .unwrap()
+        .contains(&b64(PNG)));
+}
+
+#[tokio::test]
+async fn a_user_only_png_never_reaches_the_model_and_a_model_png_does() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-uonly").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(png_result(Some(json!(["user"]))), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    let wire = serde_json::to_string(&llm.requests()[1].messages).unwrap();
+    assert!(
+        !wire.contains(&b64(PNG)) && !wire.contains("kubeclaw_image"),
+        "user-only bytes leaked to the model"
+    );
+    assert_eq!(
+        result_block(&llm.requests()[1], "c1")["content"],
+        "[user-facing attachment: image/png, 12 bytes]"
+    );
+    // Positive control: the identical block without the audience IS shown.
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2.clone(),
+        capability_with(png_result(None), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-uonly-2").await).await;
+    assert!(serde_json::to_string(&llm2.requests()[1].messages)
+        .unwrap()
+        .contains(&b64(PNG)));
+}

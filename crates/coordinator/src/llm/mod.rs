@@ -90,7 +90,70 @@ pub enum StreamEvent {
 pub type CompletionStream =
     Pin<Box<dyn futures::Stream<Item = anyhow::Result<StreamEvent>> + Send>>;
 
+/// One part of a tool result in the provider-neutral message model
+/// (docs/specs/2026-10-05-v2-rich-results.md §5.1). `Message.content` stays raw
+/// JSON; this is its typed form for the one part that is not Anthropic's wire
+/// shape, so a provider maps it explicitly and an unmapped one is a bug, not a
+/// silently forwarded block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    Image { mime: String, data_b64: String },
+}
+
+impl ContentPart {
+    /// `{"type":"text","text":…}` or `{"type":"kubeclaw_image","mime":…,"data":…}`.
+    pub fn to_block(&self) -> serde_json::Value {
+        match self {
+            ContentPart::Text(t) => serde_json::json!({"type": "text", "text": t}),
+            ContentPart::Image { mime, data_b64 } => {
+                serde_json::json!({"type": "kubeclaw_image", "mime": mime, "data": data_b64})
+            }
+        }
+    }
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream>;
+
+    /// Whether this provider can take `kubeclaw_image` parts. Default `false`:
+    /// a provider must opt in, so a new provider is never handed bytes it
+    /// cannot read (the turn loop then keeps only the text placeholder).
+    fn supports_images(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_parts_serialise_to_the_documented_blocks() {
+        assert_eq!(
+            ContentPart::Text("hi".into()).to_block(),
+            serde_json::json!({"type": "text", "text": "hi"})
+        );
+        assert_eq!(
+            ContentPart::Image {
+                mime: "image/png".into(),
+                data_b64: "QUJD".into()
+            }
+            .to_block(),
+            serde_json::json!({"type": "kubeclaw_image", "mime": "image/png", "data": "QUJD"})
+        );
+    }
+
+    #[test]
+    fn a_provider_does_not_support_images_unless_it_says_so() {
+        struct Bare;
+        #[async_trait]
+        impl LlmProvider for Bare {
+            async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+                anyhow::bail!("unused")
+            }
+        }
+        assert!(!Bare.supports_images(), "the default must be opt-in");
+    }
 }

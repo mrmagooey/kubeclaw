@@ -718,13 +718,16 @@ async fn build_prompt(
     tool_defs: &[ToolDef],
     current_message_id: Option<i64>,
     resolved_images: &HashMap<String, String>,
+    model_images: &HashMap<String, Vec<rich::ModelImage>>,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
         let source_messages = match current_message_id {
             Some(id) => context::resolve_attachment_blocks(&ctxw.messages, id, resolved_images),
             None => ctxw.messages.clone(),
         };
-        let (rendered, _elided) = context::render(&source_messages, window);
+        let (mut rendered, _elided) = context::render(&source_messages, window);
+        // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
+        context::attach_turn_images(&mut rendered, &ctxw.messages, model_images);
         let summary_msg = ctxw
             .summary
             .as_ref()
@@ -1115,7 +1118,7 @@ async fn run_turn_body(
         .collect();
 
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
-    let images_enabled = false; // Task 4: deps.llm.supports_images()
+    let images_enabled = deps.llm.supports_images();
     let mut turn_rich = rich::TurnRichState::default();
     let mut final_text = String::new();
     for _ in 0..MAX_TURN_ITERATIONS {
@@ -1133,6 +1136,7 @@ async fn run_turn_body(
             &tool_defs,
             current_message_id,
             &resolved,
+            turn_rich.model_images(),
         )
         .await?;
         let req = CompletionRequest {

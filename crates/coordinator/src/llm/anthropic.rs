@@ -198,11 +198,57 @@ fn wire_role(role: &Role) -> &'static str {
     }
 }
 
+const STRAY_IMAGE_TEXT: &str = "[image omitted]";
+
+/// Maps the provider-neutral `kubeclaw_image` part to Anthropic's image block
+/// inside every `tool_result` whose `content` is an array. A string `content`
+/// (every history row) and every non-array message are returned unchanged.
+/// A `kubeclaw_image` anywhere ELSE is replaced by `STRAY_IMAGE_TEXT` rather
+/// than sent in a shape the API would reject.
+fn map_neutral_blocks(content: &serde_json::Value) -> serde_json::Value {
+    let Some(blocks) = content.as_array() else {
+        return content.clone();
+    };
+    let mapped: Vec<serde_json::Value> = blocks
+        .iter()
+        .map(
+            |b| match b.get("type").and_then(serde_json::Value::as_str) {
+                Some("tool_result") => match b.get("content") {
+                    Some(serde_json::Value::Array(parts)) => {
+                        let mut nb = b.clone();
+                        nb["content"] = serde_json::Value::Array(
+                            parts.iter().map(neutral_part_to_wire).collect(),
+                        );
+                        nb
+                    }
+                    _ => b.clone(),
+                },
+                Some("kubeclaw_image") => {
+                    serde_json::json!({"type": "text", "text": STRAY_IMAGE_TEXT})
+                }
+                _ => b.clone(),
+            },
+        )
+        .collect();
+    serde_json::Value::Array(mapped)
+}
+
+fn neutral_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
+    if p.get("type").and_then(serde_json::Value::as_str) == Some("kubeclaw_image") {
+        serde_json::json!({"type": "image",
+            "source": {"type": "base64", "media_type": p["mime"], "data": p["data"]}})
+    } else {
+        p.clone()
+    }
+}
+
 fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
     let messages: Vec<serde_json::Value> = req
         .messages
         .iter()
-        .map(|m: &Message| serde_json::json!({ "role": wire_role(&m.role), "content": m.content }))
+        .map(|m: &Message| {
+            serde_json::json!({ "role": wire_role(&m.role), "content": map_neutral_blocks(&m.content) })
+        })
         .collect();
     let tools: Vec<serde_json::Value> = req
         .tools
@@ -459,6 +505,10 @@ fn sse_to_events(
 
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         let url = format!("{}/anthropic/v1/messages", self.broker_base_url);
         let body = build_request_body(&req);
@@ -514,6 +564,64 @@ mod tests {
     use super::*;
     use crate::llm::StreamEvent;
     use std::collections::HashMap;
+
+    fn req_with(role: Role, content: serde_json::Value) -> CompletionRequest {
+        CompletionRequest {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message { role, content }],
+            tools: vec![],
+            max_tokens: 10,
+        }
+    }
+
+    #[test]
+    fn a_kubeclaw_image_inside_a_tool_result_becomes_an_anthropic_image_block() {
+        let body = build_request_body(&req_with(
+            Role::Tool,
+            serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false,
+            "content": [
+                {"type": "text", "text": "[image: image/png, 3 bytes]"},
+                {"type": "kubeclaw_image", "mime": "image/png", "data": "QUJD"}
+            ]}]),
+        ));
+        let inner = &body["messages"][0]["content"][0]["content"];
+        assert_eq!(
+            inner[0],
+            serde_json::json!({"type": "text", "text": "[image: image/png, 3 bytes]"})
+        );
+        assert_eq!(
+            inner[1],
+            serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}})
+        );
+        assert!(!body.to_string().contains("kubeclaw_image"));
+    }
+
+    #[test]
+    fn a_plain_string_tool_result_and_a_string_message_are_byte_identical() {
+        let content = serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": "plain", "is_error": false}]);
+        let body = build_request_body(&req_with(Role::Tool, content.clone()));
+        assert_eq!(body["messages"][0]["content"], content);
+        let body = build_request_body(&req_with(Role::User, serde_json::json!("hello")));
+        assert_eq!(body["messages"][0]["content"], serde_json::json!("hello"));
+    }
+
+    #[test]
+    fn a_stray_kubeclaw_image_outside_a_tool_result_is_never_sent_unmapped() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            serde_json::json!([{"type": "kubeclaw_image", "mime": "image/png", "data": "QUJD"}]),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            serde_json::json!({"type": "text", "text": "[image omitted]"})
+        );
+    }
+
+    #[test]
+    fn the_anthropic_provider_supports_images() {
+        assert!(AnthropicProvider::new("http://broker.test".into()).supports_images());
+    }
 
     fn sse(event: &str, data: serde_json::Value) -> String {
         format!("event: {event}\ndata: {}\n\n", data)

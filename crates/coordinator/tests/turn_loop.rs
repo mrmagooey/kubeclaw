@@ -163,6 +163,10 @@ impl<L: LlmProvider + Send + Sync> LlmProvider for CapturingLlm<L> {
         self.seen_tool_names.lock().unwrap().push(names);
         self.inner.complete(req).await
     }
+
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
 }
 
 #[derive(Default)]
