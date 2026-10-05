@@ -3879,6 +3879,71 @@ async fn embeddings_response_over_the_cap_is_a_502_upstream_response_too_large()
     assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, 200);
 }
 
+/// The buffered cap stops READING at the cap: the upstream announces a huge body, sends
+/// cap+1 bytes and then stalls with the socket open. A gateway that read to the end would hang
+/// until its 300 s client timeout; the 502 must arrive at once. The refusal also writes the
+/// completion line (status 502, the upstream's request id, no usage).
+#[tokio::test(flavor = "current_thread")]
+async fn embeddings_oversize_response_stops_reading_at_the_cap_and_logs_completion() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (buf, _guard) = capture();
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", stalled.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = stalled.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = c.read(&mut b).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&b[..n]);
+                }
+                let _ = c
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-request-id: req-oversize\r\ncontent-length: 100000000\r\n\r\n",
+                    )
+                    .await;
+                let _ = c.write_all(&[b'x'; 4097]).await;
+                tokio::time::sleep(Duration::from_secs(120)).await; // never sends the rest
+            });
+        }
+    });
+    let cfg = GatewayConfig {
+        embeddings: Some(EmbeddingsConfig {
+            max_response_bytes: 4096,
+            ..emb_cfg()
+        }),
+        ..cfg()
+    };
+    let gw = start_full(cfg, None, None, Some(url)).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    let (s, v) = tokio::time::timeout(
+        Duration::from_secs(10),
+        post_emb_tok(&gw, &tok, &emb_body()),
+    )
+    .await
+    .expect("the 502 must not wait for the rest of the upstream body");
+    assert_eq!(s, 502, "{v}");
+    assert_eq!(code_of(&v), "upstream_response_too_large");
+    let log = captured(&buf);
+    let line = log
+        .lines()
+        .find(|l| l.contains("gateway.embeddings"))
+        .unwrap_or_else(|| panic!("the oversize refusal must write a completion line: {log}"));
+    assert!(
+        line.contains("status=502") && line.contains("request_id=req-oversize"),
+        "{line}"
+    );
+    assert!(
+        !line.contains("prompt_tokens") && !line.contains("total_tokens"),
+        "no usage: {line}"
+    );
+}
+
 /// Mutation 8 (answer after authentication) must make this fail.
 #[tokio::test]
 async fn embeddings_unconfigured_is_a_404_operation_not_configured_before_authentication() {

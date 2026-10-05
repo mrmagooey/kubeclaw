@@ -182,7 +182,7 @@ async fn perform<Op: Operation>(
         .upstream
         .forward(route, body, &extra)
         .await
-        .map_err(|e| upstream_failure::<Op>(e))?;
+        .map_err(upstream_failure::<Op>)?;
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
     // Pass through exactly content-type, retry-after and the operation's request-id; nothing else.
@@ -197,7 +197,7 @@ async fn perform<Op: Operation>(
     if let Some(id) = request_id {
         builder = builder.header(Op::REQUEST_ID_HEADER, id);
     }
-    let log = RequestLog {
+    let mut log = RequestLog {
         sub: admitted.claims.sub.clone(),
         via: admitted.via.clone(),
         mode: match admitted.claims.mode {
@@ -244,6 +244,10 @@ async fn perform<Op: Operation>(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| Reason::UpstreamTransport)?;
         if collected.len() + chunk.len() > cap {
+            // The caller gets the oversize refusal (502), so that is the line's status; the
+            // request id still correlates with the upstream's logs; no usage is read.
+            log.status = 502;
+            Op::log_completed(&log, Op::Usage::default());
             return Err(Op::OVERSIZE);
         }
         collected.extend_from_slice(&chunk);
