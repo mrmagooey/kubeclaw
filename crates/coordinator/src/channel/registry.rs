@@ -159,9 +159,9 @@ impl ConnectionRegistry {
     fn drain_pending(&self, state: &mut InstanceState, sender: &mpsc::Sender<Reply>) {
         while let Some((key, msg)) = state.pending.pop_front() {
             // best-effort: try_send rather than an async send while holding
-            // the lock. A full channel here means the session is already
-            // overwhelmed; the message stays dropped rather than this call
-            // blocking every other instance's routing.
+            // the lock, so this call never blocks every other instance's
+            // routing. A full or closed channel keeps the message (and the
+            // rest of the backlog) queued, in order.
             match sender.try_send(Ok(msg)) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(Ok(msg))) => {
@@ -170,8 +170,15 @@ impl ConnectionRegistry {
                     state.pending.push_front((key, msg));
                     break;
                 }
-                // Closed: this session's stream is gone; dropped as before.
-                Err(_) => continue,
+                // Closed: this session's stream is gone. Keep the message and
+                // the rest of the backlog for the next live session (attach,
+                // promotion or route) rather than discarding it.
+                Err(mpsc::error::TrySendError::Closed(Ok(msg))) => {
+                    state.pending.push_front((key, msg));
+                    break;
+                }
+                // Unreachable: only `Ok(msg)` is ever sent here.
+                Err(_) => break,
             }
             {
                 // Fix A: this is *redelivery* of a message this instance
@@ -1294,6 +1301,30 @@ mod tests {
             RouteOutcome::Buffered
         );
         assert_eq!(turn_of(rx.try_recv().unwrap()), "t3");
+    }
+
+    /// A receiver that is gone when the drain runs must not swallow the backlog:
+    /// the unsent message goes back to the front and the rest stay queued, so the
+    /// next live session still receives everything, in order.
+    #[test]
+    fn a_closed_receiver_mid_drain_keeps_the_backlog_queued() {
+        let registry = ConnectionRegistry::new();
+        let (tx0, rx0) = mpsc::channel(1);
+        let t0 = registry.attach("chan-1".into(), features(), tx0, "h".into());
+        registry.disconnect("chan-1", &t0);
+        drop(rx0);
+        for t in ["t1", "t2", "t3"] {
+            assert_eq!(registry.route_end("chan-1", end(t)), RouteOutcome::Buffered);
+        }
+        // A session whose receiver is already dropped: the drain hits Closed.
+        let (dead, dead_rx) = mpsc::channel(8);
+        drop(dead_rx);
+        registry.attach("chan-1".into(), features(), dead, "h".into());
+        // A healthy session then gets the whole backlog, in order.
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".into(), features(), tx, "h".into());
+        let got: Vec<String> = (0..3).map(|_| turn_of(rx.try_recv().unwrap())).collect();
+        assert_eq!(got, ["t1", "t2", "t3"]);
     }
 
     /// Same for a promoted session whose channel is full.

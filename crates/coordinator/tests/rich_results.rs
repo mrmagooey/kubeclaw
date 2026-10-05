@@ -1129,10 +1129,10 @@ async fn attachments_and_links_never_leak_into_the_next_turn() {
 #[tokio::test]
 async fn a_store_failure_through_the_real_sink_has_one_undeliverable_note_and_keeps_links() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
-    let (_alice, mut ctx) = setup(&pool, "t-storefail-sink").await;
+    let (alice, mut ctx) = setup(&pool, "t-storefail-sink").await;
     insert_channel(&pool, "chan-other").await;
     ctx.channel_instance = "chan-other".to_string();
-    grant_both(&pool, &_alice, "chan-other", "capability:rich").await;
+    grant_both(&pool, &alice, "chan-other", "capability:rich").await;
     let content = json!([
         image_block(PNG, "image/png", Some(json!(["user"]))),
         link("https://example.com/a", "A")
