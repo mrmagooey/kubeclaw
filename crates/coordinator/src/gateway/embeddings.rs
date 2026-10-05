@@ -599,6 +599,29 @@ mod tests {
         );
     }
 
+    /// A positional ARRAY is not a response object: serde's derive would read `[{...},null]`
+    /// as a struct and invent usage for the log line (G4b final review). Object = control.
+    #[test]
+    fn usage_is_never_invented_from_a_positional_array() {
+        for none in [
+            &br#"[{"total_tokens":4},null]"#[..],
+            br#"[{"prompt_tokens":5,"total_tokens":4}]"#,
+            br#"  [null,{"total_tokens":4}]"#,
+        ] {
+            assert_eq!(
+                usage_from_embeddings_json(none),
+                Usage::default(),
+                "{}",
+                String::from_utf8_lossy(none)
+            );
+        }
+        assert_eq!(
+            usage_from_embeddings_json(br#"{"usage":{"total_tokens":4}}"#).total_tokens,
+            Some(4),
+            "control: the object form is read"
+        );
+    }
+
     #[test]
     fn a_configless_gateway_never_validates() {
         let mut c = cfg();
