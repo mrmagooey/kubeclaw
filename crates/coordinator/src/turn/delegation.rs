@@ -77,6 +77,10 @@ mod tests {
                 embeddings: true,
                 ..Default::default()
             },
+            Uses {
+                chat: true,
+                ..Default::default()
+            },
         ] {
             let tok = turn_delegation(
                 &ring,

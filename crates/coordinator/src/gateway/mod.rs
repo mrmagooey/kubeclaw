@@ -475,6 +475,9 @@ pub(crate) fn authenticate(
 pub(crate) enum Target {
     Llm,
     Embeddings,
+    // constructed by Chat::target (task 3)
+    #[allow(dead_code)]
+    Chat,
     Capability(String),
 }
 
@@ -483,6 +486,7 @@ impl Target {
         match self {
             Target::Llm => "llm:messages".to_string(),
             Target::Embeddings => "llm:embeddings".to_string(),
+            Target::Chat => "llm:chat".to_string(),
             Target::Capability(y) => format!("capability:{y}"),
         }
     }
@@ -642,6 +646,7 @@ pub(crate) async fn admit_target(
     let declared = match target {
         Target::Llm => uses.llm,
         Target::Embeddings => uses.embeddings,
+        Target::Chat => uses.chat,
         Target::Capability(y) => uses.capabilities.iter().any(|c| c == y),
     };
     if !declared {

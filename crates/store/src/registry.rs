@@ -39,6 +39,10 @@ pub struct Uses {
     /// serialised JSONB when false, so manifests that do not declare it are unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub embeddings: bool,
+    /// May call `POST /v1/chat/completions` through the workload gateway (G4b). Omitted from the
+    /// serialised JSONB when false, so manifests that do not declare it are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat: bool,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
@@ -49,7 +53,7 @@ fn is_false(b: &bool) -> bool {
 
 impl Uses {
     pub fn is_empty(&self) -> bool {
-        !self.llm && !self.embeddings && self.capabilities.is_empty()
+        !self.llm && !self.embeddings && !self.chat && self.capabilities.is_empty()
     }
 }
 

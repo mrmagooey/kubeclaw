@@ -968,7 +968,7 @@ fn parse_uses_override(spec: &str) -> anyhow::Result<(String, serde_json::Value)
     }
     let _: kubeclaw_store::registry::Uses =
         serde_json::from_value(value.clone()).with_context(|| {
-            format!("uses for {name:?} must match {{\"llm\": bool, \"embeddings\": bool, \"capabilities\": [..]}}")
+            format!("uses for {name:?} must match {{\"llm\": bool, \"embeddings\": bool, \"chat\": bool, \"capabilities\": [..]}}")
         })?;
     Ok((name.to_string(), value))
 }
@@ -1554,6 +1554,28 @@ mod tests {
         assert!(
             parse_uses_override("rag:{\"llm\":\"yes\"}").is_err(),
             "must match the Uses shape"
+        );
+    }
+
+    #[test]
+    fn the_uses_seed_flags_accept_chat_and_the_error_text_names_it() {
+        let (name, v) = parse_uses_override(r#"rag:{"chat":true}"#).unwrap();
+        assert_eq!(
+            (name.as_str(), &v),
+            ("rag", &serde_json::json!({"chat": true}))
+        );
+        assert!(parse_uses_override(r#"rag:{"embeddings":true,"chat":true}"#).is_ok());
+        let e = format!(
+            "{:#}",
+            parse_uses_override(r#"rag:{"chat":"yes"}"#).unwrap_err()
+        );
+        assert!(
+            e.contains(r#""chat": bool"#),
+            "the error shows the accepted shape: {e}"
+        );
+        assert!(
+            parse_uses_override(r#"rag:{"chatt":true}"#).is_err(),
+            "a typo'd key still fails closed"
         );
     }
 

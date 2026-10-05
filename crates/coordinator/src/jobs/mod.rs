@@ -10,12 +10,13 @@ use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
 
 /// Env names the coordinator reserves on a tool Job (spec §3.9): the delegation token under
-/// its two names and the embeddings gateway URL. A resolved `base_url_envs` naming one is
-/// refused at run time and, for `uses.llm`/`uses.embeddings` tools, at registration.
+/// its two names and the embeddings and chat gateway URLs. A resolved `base_url_envs` naming one
+/// is refused at run time and, for `uses.llm`/`uses.embeddings`/`uses.chat` tools, at registration.
 pub const RESERVED_DELEGATION_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "KUBECLAW_DELEGATION_TOKEN",
     "KUBECLAW_EMBEDDINGS_BASE_URL",
+    "KUBECLAW_CHAT_BASE_URL",
 ];
 
 pub mod fake;

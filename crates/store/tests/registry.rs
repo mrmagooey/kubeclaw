@@ -783,6 +783,7 @@ async fn malformed_uses_jsonb_reads_as_empty_while_a_sibling_keeps_its_uses() {
     let declared = Uses {
         llm: true,
         embeddings: true,
+        chat: false,
         capabilities: vec!["x".to_string()],
     };
     for (n, u) in [("good", declared.clone()), ("bad", declared.clone())] {

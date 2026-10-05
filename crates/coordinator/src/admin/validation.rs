@@ -541,11 +541,12 @@ mod tests {
             entries: vec![entry("anthropic", &[(key, "http://b/anthropic")])],
         };
         let creds = vec!["anthropic".to_string()];
-        // the three names LITERALLY (not the constant), so shrinking the constant is caught
+        // the four names LITERALLY (not the constant), so shrinking the constant is caught
         for reserved in [
             "ANTHROPIC_API_KEY",
             "KUBECLAW_DELEGATION_TOKEN",
             "KUBECLAW_EMBEDDINGS_BASE_URL",
+            "KUBECLAW_CHAT_BASE_URL",
         ] {
             // every tool, whatever it declares (the guard takes no `uses`): same as run time
             assert_eq!(
