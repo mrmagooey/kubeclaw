@@ -50,7 +50,7 @@ out of scope; the turn loop does **not** use this route.
 | D4 | **Authorization.** Resource `llm:chat`, authorized independently of `llm:messages` and `llm:embeddings`; manifest `uses.chat: bool` (omitted from the serialised JSONB when false); effective authority = declared ∩ `authorize(Invoke, llm:chat)`, channel ceiling in turn mode. The grant is **not** seeded onto any role: an unverified channel (empty `unverified-ceiling`) gets no chat by default through the existing intersection; a test pins it. No change to `authorize()`. |
 | D5 | **Quota.** Kind `llm_call`, **shared** with `/v1/messages` (§3.7). One principal who mixes Anthropic and OpenAI calls spends one budget. A chat call is one nested call in the per-turn budget (shared with messages, embeddings and `/mcp`; G4 risk 160). No new kind, no migration. |
 | D6 | **Credential headers: unchanged.** `x-api-key` or `x-kubeclaw-delegation`; two differing values ⇒ `400 conflicting_credentials`; neither ⇒ `401 no_token`; `Authorization` is never read on any gateway route and never forwarded. The broker `forward_authorization` prerequisite that the G4 spec §11 named for G4b is **WITHDRAWN** (R1): chat authenticates exactly like embeddings. |
-| D7 | **Validation.** Typed and streaming (no `serde_json::Value` tree): JSON object, no duplicate top-level keys, `model` exact-match allow-listed, `messages` a non-empty array of objects, `max_tokens` and/or `max_completion_tokens` REQUIRED (at least one) and each present one ≤ `KUBECLAW_GATEWAY_MAX_TOKENS_CAP`, `n` absent or exactly 1, `stream` a boolean when present, `stream_options` an object when present. Everything else passes through unvalidated and is priced upstream (§3.2). |
+| D7 | **Validation.** Typed and streaming (no `serde_json::Value` tree): JSON object, no duplicate top-level keys (case-folded, §12), `model` exact-match allow-listed, `messages` a non-empty array of objects, `max_tokens` and/or `max_completion_tokens` REQUIRED (at least one) and each present one ≤ `KUBECLAW_GATEWAY_MAX_TOKENS_CAP`, `n` absent or exactly 1, `stream` a boolean when present, `stream_options` an object when present. Everything else passes through unvalidated and is priced upstream (§3.2). |
 | D8 | **Streaming.** SSE is passed through unchanged via the shared `StreamGuard` (the in-flight permit is held for the life of the stream and released on completion AND on client disconnect; the completion line is written on drop). The gateway does NOT rewrite the body (it never injects `stream_options.include_usage`). Usage is read from the one chunk that carries a non-null `usage` object (OpenAI's final usage chunk has an empty `choices`), the `data: [DONE]` sentinel is not JSON and is ignored, and usage is logged only when present (§3.4). |
 | D9 | **Errors and headers.** OpenAI error shape (G4 §3.5, no new `Reason`); no extra upstream header (`anthropic-version` is NOT sent on this route); `x-request-id` echoed and logged like embeddings. |
 | D10 | **Delivery.** `uses.chat` makes `uses` non-empty, so delegation delivery to tool calls and hooks and the gateway's child delegation need no change. A tool Job with `uses.chat` gets `KUBECLAW_CHAT_BASE_URL` and the SAME single `KUBECLAW_DELEGATION_TOKEN` entry embeddings uses (set once when either is declared); `KUBECLAW_CHAT_BASE_URL` joins `RESERVED_DELEGATION_ENVS`. |
@@ -97,7 +97,7 @@ skipped under the same 128-deep recursion limit as embeddings.
 |---|---|---|
 | well-formed | parses as JSON | 400 `invalid_request_error: body is not valid JSON` |
 | shape | top-level value is an object | 400 `invalid_request_error: body must be a JSON object` |
-| duplicate keys | `wire::has_duplicate_top_level_key(body)` is false (parser differential, as G4 §3.2) | 400 `invalid_request_error: duplicate keys in the request body` |
+| duplicate keys | `wire::has_duplicate_top_level_key(body)` is false (parser differential, as G4 §3.2; keys are compared under Unicode case folding, §12) | 400 `invalid_request_error: duplicate keys in the request body` |
 | `model` | a JSON string, **exactly** equal to one entry of `chat.models` | not a string / absent: 400 `invalid_request_error: model must be a string`; otherwise 400 `model_not_allowed` |
 | `messages` | an array with ≥ 1 item, every item an object | 400 `invalid_request_error: messages must be a non-empty array of objects` |
 | token bound present | `max_tokens` or `max_completion_tokens` exists | 400 `invalid_request_error: max_tokens or max_completion_tokens is required` |
@@ -546,5 +546,14 @@ e2e/manifests` instruction). The implementer compiles the e2e crate but does not
 
 ## 12. Plan-time corrections
 
-(none yet — filled in by the implementation if review rulings change a detail above; the code is
-authoritative afterwards)
+(the code is authoritative)
+
+- **Case-fold parser differential (final review).** D7 and the §3.2 duplicate-key row now read:
+  the top-level guard refuses any two top-level keys that are equal under Unicode simple case
+  folding (each char upper- then lower-cased, so U+017F and U+212A fold), not only byte-identical
+  repeats, with the same 400 `invalid_request_error: duplicate keys in the request body`. Reason:
+  Go-style upstreams (Ollama and many OpenAI-compatible proxies) match JSON keys
+  case-insensitively with last-key-wins, so `{"model":"allowed","MODEL":"other"}` or
+  `"MAX_TOKENS":999999999` would pass the exact-match allow-list and cap. The guard is the shared
+  `wire` one, so `/v1/messages`, `/v1/embeddings` and `/mcp` inherit it. Recorded as PROJECT-STATE
+  risk 168.

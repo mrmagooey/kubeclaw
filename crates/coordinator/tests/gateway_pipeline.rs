@@ -5334,3 +5334,86 @@ async fn chat_stream_true_with_a_non_2xx_upstream_passes_the_error_through_buffe
         .starts_with("text/event-stream"));
     assert_eq!(ok.text().await.unwrap(), CHAT_SSE);
 }
+
+/// Case-fold parser differential (G4b final review): a Go-style upstream matches keys
+/// case-insensitively with last-wins, so `MODEL` / `MAX_TOKENS` beside the checked key would
+/// bypass the allow-list and cap. Refused with the duplicate-key 400 on all three routes and
+/// the upstream sees NOTHING. Mutation: make `fold_key` the identity.
+#[tokio::test]
+async fn case_folded_duplicate_keys_are_refused_on_every_route_and_never_reach_the_upstream() {
+    let gw = start(cfg_all(), None).await;
+    let (_svc, tok) = rag_with(
+        &gw,
+        json!({"llm": true, "embeddings": true, "chat": true}),
+        &["llm:messages", "llm:embeddings", "llm:chat"],
+    )
+    .await;
+    let kelvin = "\u{212A}";
+    let long_s = "\u{17F}";
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "/v1/messages",
+            r#"{"model":"test-model","MODEL":"expensive","max_tokens":1,"messages":[]}"#.into(),
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"test-model","max_tokens":1,"MAX_TOKENS":999999,"messages":[]}"#.into(),
+        ),
+        (
+            "/v1/embeddings",
+            r#"{"model":"test-embed","MODEL":"evil","input":"x"}"#.into(),
+        ),
+        (
+            "/v1/embeddings",
+            format!(r#"{{"model":"test-embed","input":"a","{}":"b"}}"#, "INPUT"),
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"model":"test-chat","MODEL":"evil","max_tokens":1,"messages":[{}]}"#.into(),
+        ),
+        (
+            "/v1/chat/completions",
+            format!(
+                r#"{{"model":"test-chat","max_tokens":1,"MAX_TOKEN{long_s}":99999,"messages":[{{}}]}}"#
+            ),
+        ),
+        (
+            "/v1/chat/completions",
+            format!(
+                r#"{{"model":"test-chat","max_tokens":1,"messages":[{{}}],"{long_s}tream":true,"stream":false}}"#
+            ),
+        ),
+        (
+            "/v1/chat/completions",
+            format!(
+                r#"{{"model":"test-chat","max_tokens":1,"messages":[{{}}],"n":1,"N":8,"mo{kelvin}":1,"mok":2}}"#
+            ),
+        ),
+    ];
+    for (path, raw) in &cases {
+        let (s, v) = post_raw(&gw, path, &tok, raw).await;
+        assert_eq!(
+            (s, msg(&v).as_str()),
+            (
+                400,
+                "invalid_request_error: duplicate keys in the request body"
+            ),
+            "{path} {raw}: {v}"
+        );
+    }
+    assert_eq!(
+        upstream_count(&gw).await,
+        0,
+        "refused before any upstream call"
+    );
+    // positive control: a mixed-case key with no folded twin is accepted and forwarded
+    let (s, _) = post_raw(
+        &gw,
+        "/v1/chat/completions",
+        &tok,
+        r#"{"model":"test-chat","max_tokens":1,"messages":[{}],"Temperature":0}"#,
+    )
+    .await;
+    assert_eq!(s, PASSED);
+    assert_eq!(upstream_count(&gw).await, 1);
+}

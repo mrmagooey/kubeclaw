@@ -1830,6 +1830,17 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      upstream client timeout (no byte cap on a 2xx stream, R9), so a burst of
      long streams can starve messages, embeddings and `/mcp` (restates 158; there
      are no per-operation pools).
+168. **Top-level key case folding is refused, nested keys are not inspected.**
+     Go-style upstreams match JSON keys case-insensitively (Unicode simple
+     folding, last wins), so `MODEL` / `MAX_TOKENS` beside the checked key would
+     bypass the allow-list and cap. The shared top-level duplicate-key guard
+     therefore refuses any two top-level keys equal under folding (U+017F and
+     U+212A included) on `/v1/messages`, `/v1/embeddings`, `/v1/chat/completions`
+     (and the `/mcp` envelope). The same differential on a NESTED field the
+     gateway never reads (e.g. inside `messages`) cannot change an authorization
+     decision. A top-level key that a folding upstream would treat as a checked
+     field but that is not a fold of its name (e.g. a provider alias) is not
+     detectable here.
 
 ---
 

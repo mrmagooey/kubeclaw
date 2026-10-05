@@ -10,10 +10,23 @@ use axum::http::HeaderMap;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
+/// Simple Unicode case folding of a key (each char upper- then lower-cased, so U+017F LONG S
+/// folds to `s` and U+212A KELVIN SIGN to `k`). Go-style upstreams match JSON keys
+/// case-insensitively this way with last-key-wins, so two top-level keys equal under this
+/// fold are as dangerous as a byte-identical repeat (G4b final review).
+fn fold_key(k: &str) -> String {
+    k.chars()
+        .flat_map(|c| c.to_uppercase())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 /// Parser-differential guard. `serde_json::Value` keeps the LAST of a repeated
 /// key, but the original bytes are forwarded verbatim and the upstream may honour
 /// the FIRST, so a duplicate `model`/`max_tokens` could pass the allow-list and
-/// cap here yet run differently there. Any repeated TOP-LEVEL key is refused.
+/// cap here yet run differently there. Any repeated TOP-LEVEL key is refused, and so are
+/// two keys that differ only by Unicode case folding (`model` / `MODEL` / `MAX_TOKENS`;
+/// see `fold_key`), which case-insensitive upstreams treat as the same field.
 /// With `CHECK_PARAMS` (the `/mcp` variant) a repeated key inside the top-level
 /// `params` object is refused too, since it carries the authorization-relevant
 /// `name`. Every other nested object (e.g. inside `messages` or `tools`) is
@@ -88,7 +101,7 @@ impl<'de, const CHECK_PARAMS: bool> serde::Deserialize<'de> for UniqueTopLevelKe
                 let mut seen = std::collections::HashSet::new();
                 while let Some(k) = m.next_key::<String>()? {
                     let is_params = P && k == "params";
-                    if !seen.insert(k) {
+                    if !seen.insert(fold_key(&k)) {
                         return Err(serde::de::Error::custom("duplicate key"));
                     }
                     if is_params {
@@ -394,6 +407,36 @@ mod tests {
     use super::*;
     use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
     use std::fmt;
+
+    /// Case-fold parser differential (G4b final review): Go-style upstreams match keys
+    /// case-insensitively (Unicode simple folding) with last-wins. Any two top-level keys equal
+    /// under folding are refused. Mutation: make `fold_key` the identity.
+    #[test]
+    fn keys_equal_under_case_folding_are_refused_at_the_top_level() {
+        for raw in [
+            r#"{"model":"a","MODEL":"b"}"#,
+            r#"{"MODEL":"a","model":"b"}"#,
+            r#"{"max_tokens":1,"Max_Tokens":9}"#,
+            "{\"max_tokens\":1,\"MAX_TOKEN\u{17F}\":9}",
+            "{\"mo\u{212A}\":1,\"mok\":2}",
+            "{\"\u{17F}tream\":true,\"stream\":false}",
+            "{\"Stream\":true,\"\u{17F}tream\":false}",
+        ] {
+            assert!(has_duplicate_top_level_key(raw.as_bytes()), "{raw}");
+        }
+        // positive controls: distinct names, and a mixed-case key with no folded twin
+        assert!(!has_duplicate_top_level_key(
+            br#"{"model":"a","Temperature":1,"max_tokens":2}"#
+        ));
+        assert!(!has_duplicate_top_level_key(
+            "{\"mo\u{212A}\":1,\"model\":2}".as_bytes()
+        ));
+        // nested folded twins stay uninspected; /mcp shares the top-level fold
+        assert!(!has_duplicate_top_level_key(br#"{"a":{"k":1,"K":2}}"#));
+        assert!(has_duplicate_key_in_request_or_params(
+            br#"{"id":1,"ID":2}"#
+        ));
+    }
 
     #[test]
     fn duplicate_detector_checks_only_the_top_level() {
