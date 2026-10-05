@@ -349,25 +349,51 @@ async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) 
         Err(e) => return error_result(format!("gateway unreachable: {e}")),
     };
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let raw = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            return error_result(format!("gateway {}: unreadable body: {e}", status.as_u16()))
+        }
+    };
     if !status.is_success() {
-        let code = body["error"]["code"].as_str().unwrap_or("unknown");
-        return error_result(format!("gateway {}: {code}", status.as_u16()));
+        // The gateway's JSON error carries a code; a non-JSON body (e.g. the upstream's
+        // pass-through 500) is reported as a bounded raw snippet, never as "unknown".
+        let detail = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|b| b["error"]["code"].as_str().map(str::to_string))
+            .unwrap_or_else(|| raw.chars().take(200).collect());
+        return error_result(format!("gateway {}: {detail}", status.as_u16()));
     }
-    let data = body["data"].as_array().cloned().unwrap_or_default();
-    let first = data.first().and_then(|d| d["embedding"].as_array());
-    let dim = first.map_or(0, Vec::len);
-    let head: Vec<String> = first
-        .map(|a| {
-            a.iter()
-                .take(4)
-                .map(|f| format!("{:.4}", f.as_f64().unwrap_or(f64::NAN)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let malformed = |why: &str| {
+        error_result(format!(
+            "gateway returned a malformed embeddings response: {why}"
+        ))
+    };
+    let Ok(body) = serde_json::from_str::<Value>(&raw) else {
+        return malformed("body is not JSON");
+    };
+    let Some(data) = body["data"].as_array().filter(|d| !d.is_empty()) else {
+        return malformed("data is missing or empty");
+    };
+    let mut vectors: Vec<Vec<f64>> = Vec::with_capacity(data.len());
+    for d in data {
+        let Some(vec) = d["embedding"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>())
+        else {
+            return malformed("an embedding is missing, empty or non-numeric");
+        };
+        vectors.push(vec);
+    }
+    let head: Vec<String> = vectors[0]
+        .iter()
+        .take(4)
+        .map(|f| format!("{f:.4}"))
+        .collect();
     json!({
         "content": [{"type": "text",
-            "text": format!("embedded {} vectors, dim {dim}, first={}", data.len(), head.join(","))}],
+            "text": format!("embedded {} vectors, dim {}, first={}", vectors.len(), vectors[0].len(), head.join(","))}],
         "isError": false
     })
 }
@@ -853,5 +879,89 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"embed".to_string()), "{names:?}");
+    }
+
+    fn ok_body(body: Value) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    async fn embed_against(resp: wiremock::ResponseTemplate) -> Value {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(resp)
+            .mount(&server)
+            .await;
+        embed(
+            &embed_state(&server.uri()),
+            Some("T".into()),
+            &json!({"input": "x"}),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn embed_fails_closed_on_a_malformed_2xx_body() {
+        let good = json!({"data": [{"embedding": [0.1, 0.2]}]});
+        let r = embed_against(ok_body(good)).await;
+        assert_eq!(r["isError"], false, "positive control: {r}");
+        assert_eq!(
+            r["content"][0]["text"],
+            "embedded 1 vectors, dim 2, first=0.1000,0.2000"
+        );
+        let bad: Vec<(&str, wiremock::ResponseTemplate)> = vec![
+            (
+                "unparseable",
+                wiremock::ResponseTemplate::new(200).set_body_string("not json"),
+            ),
+            ("missing data", ok_body(json!({"object": "list"}))),
+            ("empty data", ok_body(json!({"data": []}))),
+            (
+                "empty embedding",
+                ok_body(json!({"data": [{"embedding": []}]})),
+            ),
+            (
+                "non-numeric",
+                ok_body(json!({"data": [{"embedding": [0.1, "x"]}]})),
+            ),
+            (
+                "non-numeric later vector",
+                ok_body(json!({"data": [{"embedding": [0.1]}, {"embedding": [null]}]})),
+            ),
+            (
+                "missing embedding",
+                ok_body(json!({"data": [{"index": 0}]})),
+            ),
+        ];
+        for (name, resp) in bad {
+            let r = embed_against(resp).await;
+            assert_eq!(r["isError"], true, "{name}: {r}");
+            let t = r["content"][0]["text"].as_str().unwrap();
+            assert!(
+                t.starts_with("gateway returned a malformed embeddings response"),
+                "{name}: {t}"
+            );
+            assert!(
+                !t.contains("NaN") && !t.contains("embedded 0"),
+                "{name}: {t}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_reports_status_and_a_bounded_snippet_for_a_non_json_error_body() {
+        let r = embed_against(
+            wiremock::ResponseTemplate::new(500).set_body_string("embedding backend exploded"),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert_eq!(
+            r["content"][0]["text"],
+            "gateway 500: embedding backend exploded"
+        );
+        let long = "z".repeat(1000);
+        let r = embed_against(wiremock::ResponseTemplate::new(502).set_body_string(long)).await;
+        let t = r["content"][0]["text"].as_str().unwrap();
+        assert!(t.starts_with("gateway 502: zzz"), "{t}");
+        assert!(t.len() <= "gateway 502: ".len() + 200, "{}", t.len());
     }
 }

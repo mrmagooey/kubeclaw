@@ -673,7 +673,10 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// TEST-ONLY: `{"count": n, "calls": [{"path", "headers": {name: value}}...]}`.
+/// TEST-ONLY (test vehicle, never for real deployments): records ALL request headers of
+/// each call, including any credential the broker injected (e.g. `x-api-key`), and serves
+/// them unauthenticated here.
+/// `{"count": n, "calls": [{"path", "headers": {name: value}}...]}`.
 async fn debug_calls(State(state): State<AppState>) -> Json<Value> {
     let calls = state.calls.lock().unwrap().clone();
     Json(json!({ "count": calls.len(), "calls": calls }))
