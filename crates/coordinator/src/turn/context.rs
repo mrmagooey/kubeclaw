@@ -652,11 +652,13 @@ mod tests {
         );
         attach_turn_images(&mut rendered, &messages, &images, 3);
         assert_eq!(
-            rendered[2].content[0]["content"],
-            "[image: image/png, 12 bytes]",
+            rendered[2].content[0]["content"], "[image: image/png, 12 bytes]",
             "the older row stays a placeholder"
         );
-        assert_eq!(rendered[4].content[0]["content"][1]["type"], "kubeclaw_image");
+        assert_eq!(
+            rendered[4].content[0]["content"][1]["type"],
+            "kubeclaw_image"
+        );
     }
 
     #[test]

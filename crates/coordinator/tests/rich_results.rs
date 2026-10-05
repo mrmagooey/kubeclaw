@@ -1187,8 +1187,11 @@ async fn a_capability_returning_a_string_is_error_delivers_nothing_and_the_model
                 .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": result})),
         )
     };
-    rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
-                             "serverInfo": {"name": "fake", "version": "1"}}))
+    rpc(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                             "serverInfo": {"name": "fake", "version": "1"}}),
+    )
     .mount(&server)
     .await;
     rpc(
@@ -1223,7 +1226,9 @@ async fn a_capability_returning_a_string_is_error_delivers_nothing_and_the_model
     let deps = rich_deps(
         pool.clone(),
         llm.clone(),
-        Arc::new(kubeclaw_coordinator::HttpMcpClient::new(Duration::from_secs(5))),
+        Arc::new(kubeclaw_coordinator::HttpMcpClient::new(
+            Duration::from_secs(5),
+        )),
         sink.clone(),
     );
     run(&deps, ctx).await;
@@ -1243,7 +1248,7 @@ async fn a_reused_tool_use_id_attaches_the_image_only_to_the_current_turns_row()
     let (alice, ctx) = setup(&pool, "t-reuse").await;
     let llm = Arc::new(FakeLlm::scripted(vec![
         tool_call("c1", "rich__show", json!({})),
-        done(), // turn 1
+        done(),                                   // turn 1
         tool_call("c1", "rich__show", json!({})), // same id again in turn 2
         done(),
     ]));
@@ -1264,7 +1269,10 @@ async fn a_reused_tool_use_id_attaches_the_image_only_to_the_current_turns_row()
         .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "c1")
         .collect();
     assert_eq!(rows.len(), 2, "both turns' c1 rows are in history");
-    assert_eq!(rows[0]["content"], IMAGE_PLACEHOLDER, "older row stays a placeholder");
+    assert_eq!(
+        rows[0]["content"], IMAGE_PLACEHOLDER,
+        "older row stays a placeholder"
+    );
     assert_eq!(
         rows[1]["content"][1]["type"], "kubeclaw_image",
         "this turn's row carries the image"
