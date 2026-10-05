@@ -308,8 +308,8 @@ for an unverified channel they must widen `unverified-ceiling` deliberately.
 
 ```rust
 // crates/coordinator/src/jobs/mod.rs (pub, shared with admin validation)
-pub const RESERVED_DELEGATION_ENVS: [&str; 3] =
-    ["ANTHROPIC_API_KEY", "KUBECLAW_DELEGATION_TOKEN", "KUBECLAW_EMBEDDINGS_BASE_URL"];
+pub const RESERVED_DELEGATION_ENVS: &[&str] =
+    &["ANTHROPIC_API_KEY", "KUBECLAW_DELEGATION_TOKEN", "KUBECLAW_EMBEDDINGS_BASE_URL"];
 ```
 
 For a tool Job with a delegation mounted:
@@ -493,9 +493,10 @@ row with resource `llm:embeddings` and the token's `via`.
   `cookie`, `host`, `content-length`, `content-type` header is refused with
   `Err` and nothing is sent (positive control: an allowed extra is sent);
   a 302 is returned, not followed; a down broker is `Err`.
-- `gateway/operation.rs`: `bounded_request_id` (moved test); a `Messages`
-  contract test pinning route, target, quota kind, default and caller
-  `anthropic-version`, oversize reason.
+- `gateway/operation.rs`: `bounded_request_id` (moved test). `gateway/messages.rs`: a `Messages`
+  contract test pinning route, buffered cap, target, quota kind, default and caller
+  `anthropic-version`, oversize reason. `gateway/mod.rs`: `extract_token` with `Authorization`
+  beside a real credential is ignored (no conflict) and alone is `no_token`.
 - `gateway/mod.rs`: embeddings config — unset ⇒ `None`; defaults; overrides;
   upstream without models ⇒ error; stray `…_PATH`/`…_MODELS`/`…_MAX…` without
   upstream ⇒ error naming it; upstream id rules (`kubeclaw-gateway`, uppercase,
@@ -518,7 +519,8 @@ row with resource `llm:embeddings` and the token's `via`.
   `is_empty` is false for embeddings-only.
 - `proto` schemas: both manifest schemas accept `uses.embeddings: true`, reject
   `"yes"` and still reject an unknown `uses` key.
-- `jobs/k8s.rs`: Job env for each row of §3.9 (token by secretKeyRef, never a
+- Startup (`tests/gateway_startup.rs`): a bad embeddings config, an upstream missing from the catalog and a non-`Host` entry each abort; a good config passes both checks.
+- `jobs/k8s.rs`: Job env for each row of §3.9 (and, on a Job built by `attempt`, `KUBECLAW_EMBEDDINGS_BASE_URL` = the computed value with NO `ANTHROPIC_BASE_URL` for an embeddings-only tool) (token by secretKeyRef, never a
   literal; same secret key for both names; base URL literal; embeddings-only
   has no `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`); reserved names refused at run
   time with no Secret created (positive control: the same tool without the
@@ -582,7 +584,7 @@ not run it; the controller runs e2e at the gate.
 7. Remove `KUBECLAW_DELEGATION_TOKEN` from `RESERVED_DELEGATION_ENVS` ⇒ the reserved-env run-time and registration tests fail.
 8. Make `operation_not_configured` run after authentication ⇒ the unconfigured test fails (no credentials ⇒ 401 instead of 404).
 9. Make the Anthropic route render OpenAI-shaped errors (swap `Messages::ERROR_SHAPE`) ⇒ `embeddings_errors_are_openai_shaped_and_messages_errors_stay_anthropic_shaped` and the existing `body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped` fail.
-10. Drop `EmbeddingCall` from the CHECK constraint in migration 0028 (test against a scratch copy of the SQL, never edit an applied migration in place) ⇒ the migration test fails.
+10. Drop `EmbeddingCall` from the CHECK constraint in migration 0028 (a test-time transient: atomic backup/restore of the migration file with `touch crates/store/src/lib.rs` before each run, because `sqlx::migrate!` embeds the SQL at compile time; never committed) ⇒ the migration test fails.
 
 ## 10. Accepted risks (continue PROJECT-STATE §4 numbering; highest today is 152)
 
