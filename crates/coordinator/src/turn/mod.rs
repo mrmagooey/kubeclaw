@@ -183,9 +183,12 @@ fn map_attachment_append_error(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// A Job's `Ok` value is MCP-wrapped when it is not already MCP-shaped
+/// (`rich::wrap_non_mcp`), so the model never sees `null`; errors and timeouts
+/// are built MCP-shaped here.
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
     match result {
-        JobResult::Ok(v) => v,
+        JobResult::Ok(v) => rich::wrap_non_mcp(v),
         JobResult::Error {
             exit_code,
             stderr_tail,
@@ -200,61 +203,15 @@ fn job_result_to_content(result: JobResult) -> serde_json::Value {
     }
 }
 
-/// A built-in's `Ok` value reaches `tool_result_block`, which only reads the
-/// MCP `CallToolResult` shape; anything else (e.g. `schedule_turn`'s
-/// `{"schedule_id": ...}`) would be rendered to the model as `null`. Wraps a
-/// non-MCP-shaped value (an object whose `content` is not an array) as one
-/// compact-JSON text block; an already MCP-shaped result (`read_message`) is
-/// returned untouched. Caveat: that check is structural, so a plain result
-/// with a top-level array-valued `content` field is a false positive and would
-/// be passed through unwrapped (see `BuiltinTool::call`).
-fn mcp_wrap_builtin_result(v: serde_json::Value) -> serde_json::Value {
-    if v.get("content").is_some_and(|c| c.is_array()) {
-        return v;
-    }
-    serde_json::json!({
-        "content": [{"type": "text", "text": v.to_string()}],
-        "isError": false,
-    })
-}
-
-/// Builds one Anthropic `tool_result` content block from `result` --
-/// `run_one_tool_call`'s return value, which is always the MCP
-/// `CallToolResult` shape (`{"content": [...], "isError": bool}`), whether
-/// it came from `job_result_to_content`, a builtin's own `Ok`/`Err`, or one
-/// of the deny-path literals in `run_one_tool_call` itself. Every one of
-/// those producers emits exactly one `{"type": "text", "text": ...}`
-/// content block in practice, so this extracts that single string for the
-/// wire's `content` field -- Anthropic accepts a plain string here just as
-/// well as a nested block array, and a plain string is what `reference/
-/// fake-llm`'s `first_tool_result_text` (and a real model) can read
-/// directly, rather than a re-serialized JSON blob. Falls back to
-/// stringifying the whole `content` array for any other shape, so an
-/// unexpected result still round-trips as *something* rather than being
-/// silently dropped.
-fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_json::Value {
-    let content = result
-        .get("content")
-        .and_then(|c| c.as_array())
-        .and_then(|blocks| blocks.first())
-        .and_then(|block| block.get("text"))
-        .and_then(|t| t.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            result
-                .get("content")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-                .to_string()
-        });
-    let is_error = result
-        .get("isError")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+/// Builds one Anthropic `tool_result` block. `text` is the already-normalised
+/// model-visible string (`rich::normalize_tool_content`) -- the history row
+/// stores exactly this string, so it contains image PLACEHOLDERS, never image
+/// bytes (spec §5.2).
+fn tool_result_block(tool_use_id: &str, text: &str, is_error: bool) -> serde_json::Value {
     serde_json::json!({
         "type": "tool_result",
         "tool_use_id": tool_use_id,
-        "content": content,
+        "content": text,
         "is_error": is_error,
     })
 }
@@ -269,17 +226,6 @@ fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_jso
 /// `pub` so tests can assert against this exact string rather than
 /// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
 pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
-
-/// The MCP-shaped `isError` result persisted for every `tool_use` id that
-/// is left unanswered when `run_one_tool_call` errors mid-batch -- same
-/// `{"content": [...], "isError": true}` shape `run_one_tool_call`'s own
-/// deny paths return, so `tool_result_block` handles it identically.
-fn synthetic_tool_error_result() -> serde_json::Value {
-    serde_json::json!({
-        "content": [{"type": "text", "text": TOOL_CALL_FAILED_MESSAGE}],
-        "isError": true,
-    })
-}
 
 /// Persists a synthetic `isError` `tool_result` for every id in
 /// `remaining` -- a suffix of the current batch's `tool_calls` -- pushing
@@ -301,7 +247,7 @@ async fn persist_synthetic_error_results(
 ) {
     for (rem_id, _, _) in remaining {
         let synthetic_content =
-            serde_json::json!([tool_result_block(rem_id, &synthetic_tool_error_result())]);
+            serde_json::json!([tool_result_block(rem_id, TOOL_CALL_FAILED_MESSAGE, true)]);
         match append_message(
             &deps.pool,
             ctx.conversation,
@@ -399,7 +345,7 @@ async fn run_one_tool_call(
 
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
-            Ok(v) => Ok(mcp_wrap_builtin_result(v)),
+            Ok(v) => Ok(rich::wrap_non_mcp(v)),
             Err(e) => {
                 // The model still sees the raw text (accepted risk 142);
                 // log it so an internal error (e.g. sqlx) is not invisible.
@@ -1168,6 +1114,9 @@ async fn run_turn_body(
         })
         .collect();
 
+    // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
+    let images_enabled = false; // Task 4: deps.llm.supports_images()
+    let mut rich = rich::TurnRichState::default();
     let mut final_text = String::new();
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
@@ -1324,7 +1273,9 @@ async fn run_turn_body(
             // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
-            let tool_content = serde_json::json!([tool_result_block(id, &result)]);
+            let normalized = rich::normalize_tool_content(id, &result, &mut rich, images_enabled);
+            let tool_content =
+                serde_json::json!([tool_result_block(id, &normalized.text, normalized.is_error)]);
             match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {
                 Ok(tool_id) => ctxw.messages.push(StoredMessage {
                     id: tool_id,
@@ -1977,48 +1928,5 @@ mod claims_site_tests {
         assert!(tool_job_identity(&no_keyring, &ctx_for(on), &declared)
             .await
             .is_err());
-    }
-}
-
-#[cfg(test)]
-mod mcp_wrap_tests {
-    use super::mcp_wrap_builtin_result as wrap;
-    use serde_json::json;
-
-    fn wrapped(text: &str) -> serde_json::Value {
-        json!({"content": [{"type": "text", "text": text}], "isError": false})
-    }
-
-    #[test]
-    fn a_plain_object_is_wrapped_as_compact_json_text() {
-        assert_eq!(
-            wrap(json!({"schedule_id": "abc"})),
-            wrapped(r#"{"schedule_id":"abc"}"#)
-        );
-    }
-
-    #[test]
-    fn a_non_array_content_field_is_still_wrapped() {
-        assert_eq!(
-            wrap(json!({"content": "hi"})),
-            wrapped(r#"{"content":"hi"}"#)
-        );
-        assert_eq!(
-            wrap(json!({"content": null})),
-            wrapped(r#"{"content":null}"#)
-        );
-    }
-
-    #[test]
-    fn null_is_wrapped() {
-        assert_eq!(wrap(serde_json::Value::Null), wrapped("null"));
-    }
-
-    #[test]
-    fn mcp_shaped_results_pass_through_unchanged() {
-        let err = json!({"content": [{"type": "text", "text": "boom"}], "isError": true});
-        assert_eq!(wrap(err.clone()), err);
-        let empty = json!({"content": []});
-        assert_eq!(wrap(empty.clone()), empty);
     }
 }

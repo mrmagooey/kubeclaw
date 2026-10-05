@@ -1,0 +1,253 @@
+//! Turn-loop tests for rich tool results (docs/specs/2026-10-05-v2-rich-results.md §11.2).
+//! Every test drives `run_turn` + `FakeLlm` and asserts on the recorded
+//! `CompletionRequest`s / the sink's recorded `send_end` -- NOT on the handler
+//! (the G2 lesson: the rendering bug lived in the turn loop).
+
+mod common;
+
+use base64::Engine;
+use common::{
+    done, grant_both, insert_channel, insert_tool, insert_user, result_text, rich_deps,
+    seed_capability, tool, tool_call, turn_ctx, RecordingSink,
+};
+use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+use kubeclaw_coordinator::llm::FakeLlm;
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
+use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
+use kubeclaw_coordinator::{CallResult, FakeCapability};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+const CHAN: &str = "chan-rich";
+pub const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+
+fn b64(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+/// alice + a verified channel + capability `rich` (tool `show`) + a registry
+/// tool `rich_job`, all granted through grants ∩ ceiling.
+async fn setup(pool: &PgPool, conversation: &str) -> (PrincipalId, TurnContext) {
+    let alice = insert_user(pool, "alice").await;
+    insert_channel(pool, CHAN).await;
+    seed_capability(pool, "rich", "http://rich.test/mcp", &[]).await;
+    insert_tool(pool, "rich_job").await;
+    for res in ["capability:rich", "tool:rich_job", "tool:rich_builtin"] {
+        grant_both(pool, &alice, CHAN, res).await;
+    }
+    let ctx = turn_ctx(pool, alice, CHAN, conversation).await;
+    (alice, ctx)
+}
+
+/// A second turn context in another conversation for the SAME principal.
+async fn ctx_in(pool: &PgPool, p: PrincipalId, conversation: &str) -> TurnContext {
+    turn_ctx(pool, p, CHAN, conversation).await
+}
+
+/// The MCP content every parity test returns: two text blocks and a user-only PNG.
+fn mixed_content() -> Value {
+    json!([
+        {"type": "text", "text": "first"},
+        {"type": "text", "text": "second"},
+        {"type": "image", "data": b64(PNG), "mimeType": "image/png",
+         "annotations": {"audience": ["user"]}},
+    ])
+}
+
+const EXPECTED_MIXED_TEXT: &str = "first\nsecond\n[user-facing attachment: image/png, 12 bytes]";
+
+struct StaticBuiltin(Value);
+
+#[async_trait::async_trait]
+impl BuiltinTool for StaticBuiltin {
+    fn name(&self) -> &'static str {
+        "rich_builtin"
+    }
+    fn description(&self) -> &'static str {
+        "returns a fixed MCP result"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn call(&self, _: &TurnContext, _: Value, _: CallMeta) -> anyhow::Result<Value> {
+        Ok(self.0.clone())
+    }
+}
+
+fn capability_with(content: Value, is_error: bool) -> Arc<FakeCapability> {
+    let mut results = HashMap::new();
+    results.insert("show".to_string(), CallResult { content, is_error });
+    Arc::new(FakeCapability::new(vec![tool("show")], results))
+}
+
+async fn run(deps: &TurnDeps, ctx: TurnContext) {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_turn(deps, ctx, Some("go".to_string()), Vec::new()),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error");
+}
+
+#[tokio::test]
+async fn a_capability_a_builtin_and_a_job_render_the_same_text_to_the_model() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx_cap) = setup(&pool, "t-cap").await;
+    let mcp = json!({"content": mixed_content(), "isError": false});
+
+    // capability
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(mixed_content(), false),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx_cap).await;
+    let from_capability = result_text(&llm.requests()[1], "c1");
+
+    // built-in
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich_builtin", json!({})),
+        done(),
+    ]));
+    let mut deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(json!([]), false),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.builtins = vec![Arc::new(StaticBuiltin(mcp.clone()))];
+    run(&deps, ctx_in(&pool, alice, "t-builtin").await).await;
+    let from_builtin = result_text(&llm.requests()[1], "c1");
+
+    // registry Job
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich_job", json!({})),
+        done(),
+    ]));
+    let mut deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(json!([]), false),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([(
+        "rich_job".to_string(),
+        JobResult::Ok(mcp),
+    )])));
+    run(&deps, ctx_in(&pool, alice, "t-job").await).await;
+    let from_job = result_text(&llm.requests()[1], "c1");
+
+    assert_eq!(
+        from_capability, EXPECTED_MIXED_TEXT,
+        "the second text block must not be dropped"
+    );
+    assert_eq!(from_builtin, from_capability, "built-in parity");
+    assert_eq!(from_job, from_capability, "registry Job parity");
+}
+
+#[tokio::test]
+async fn a_non_mcp_job_result_renders_as_json_text_not_null() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-plain").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich_job", json!({})),
+        done(),
+    ]));
+    let mut deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(json!([]), false),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([(
+        "rich_job".to_string(),
+        JobResult::Ok(json!({"answer": 42})),
+    )])));
+    run(&deps, ctx).await;
+    assert_eq!(result_text(&llm.requests()[1], "c1"), r#"{"answer":42}"#);
+}
+
+#[tokio::test]
+async fn a_multi_block_capability_result_keeps_every_text_block() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-multi").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let cap = capability_with(
+        json!([{"type":"text","text":"alpha"},{"type":"text","text":"beta"}]),
+        false,
+    );
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        cap,
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    assert_eq!(result_text(&llm.requests()[1], "c1"), "alpha\nbeta");
+}
+
+#[tokio::test]
+async fn an_empty_and_a_non_array_capability_content_render_fixed_text() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, _setup_ctx) = setup(&pool, "t-empty-setup").await;
+    for (conv, content, want) in [
+        ("t-e1", json!([]), "[no content]"),
+        (
+            "t-e2",
+            json!("oops"),
+            "[tool result had an unsupported shape]",
+        ),
+    ] {
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "rich__show", json!({})),
+            done(),
+        ]));
+        let deps = rich_deps(
+            pool.clone(),
+            llm.clone(),
+            capability_with(content, false),
+            Arc::new(RecordingSink::default()),
+        );
+        run(&deps, ctx_in(&pool, alice, conv).await).await;
+        assert_eq!(result_text(&llm.requests()[1], "c1"), want);
+    }
+}
+
+#[tokio::test]
+async fn an_error_result_keeps_is_error_and_its_text_reaches_the_model() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-err").await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(json!([{"type":"text","text":"boom"}]), true),
+        Arc::new(RecordingSink::default()),
+    );
+    run(&deps, ctx).await;
+    let req = &llm.requests()[1];
+    let block = req
+        .messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .find(|b| b["type"] == "tool_result")
+        .unwrap();
+    assert_eq!(block["content"], "boom");
+    assert_eq!(block["is_error"], true);
+}

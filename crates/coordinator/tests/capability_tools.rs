@@ -7,6 +7,9 @@
 //! token a capability receives is bound to the pinned `TurnContext`, not to
 //! anything the model could supply, and is scoped to that ONE capability.
 
+mod common;
+
+use common::{seed_capability, tool};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
@@ -70,64 +73,7 @@ async fn insert_channel(pool: &PgPool, id: &str) {
     .expect("insert channel_instance");
 }
 
-async fn grant_role(
-    pool: &PgPool,
-    subject_kind: &str,
-    subject_id: &str,
-    verb: &str,
-    resource: &str,
-) {
-    let role_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
-        .bind(role_id)
-        .bind(format!("test-role-{role_id}"))
-        .execute(pool)
-        .await
-        .expect("insert role");
-    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
-        .bind(role_id)
-        .bind(verb)
-        .bind(resource)
-        .execute(pool)
-        .await
-        .expect("insert role_permission");
-    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
-        .bind(role_id)
-        .bind(subject_kind)
-        .bind(subject_id)
-        .execute(pool)
-        .await
-        .expect("insert role_binding");
-}
-
-/// Grants `resource` to `principal` AND to `channel_instance`'s ceiling --
-/// effective access is grants ∩ ceiling (architecture §7 step 6), so a user
-/// grant alone is never enough (`SqlPolicyEngine::authorize`).
-async fn grant(pool: &PgPool, principal: &PrincipalId, channel_instance: &str, resource: &str) {
-    grant_role(pool, "user", &principal.0.to_string(), "invoke", resource).await;
-    grant_role(
-        pool,
-        "channel_instance",
-        channel_instance,
-        "invoke",
-        resource,
-    )
-    .await;
-}
-
-async fn seed_capability(pool: &PgPool, name: &str, endpoint: &str, hooks: &[&str]) {
-    sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
-         VALUES ($1, $2, $3, '{}', $4)",
-    )
-    .bind(name)
-    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
-    .bind(endpoint)
-    .bind(hooks)
-    .execute(pool)
-    .await
-    .expect("insert capability_manifest");
-}
+use common::grant_both as grant;
 
 async fn seed_tool_manifest(pool: &PgPool, name: &str) {
     sqlx::query(
@@ -153,14 +99,6 @@ fn test_ctx(
         channel_instance: channel_instance.to_string(),
         conversation_ref: "thread-1".to_string(),
         turn_id: TurnId("t-1".to_string()),
-    }
-}
-
-fn tool(name: &str) -> McpTool {
-    McpTool {
-        name: name.to_string(),
-        description: "d".to_string(),
-        input_schema: serde_json::json!({"type": "object"}),
     }
 }
 
