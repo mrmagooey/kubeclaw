@@ -2,7 +2,7 @@
 //! Postgres, the real policy engine and a wiremock stand-in for the broker.
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_coordinator::capability::{CallResult, CapabilityClient, McpTool};
-use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+use kubeclaw_coordinator::gateway::{router, EmbeddingsConfig, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_policy::SqlPolicyEngine;
 use serde_json::{json, Value};
@@ -13,6 +13,26 @@ use uuid::Uuid;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
 const MODEL: &str = "test-model";
+const EMB_MODEL: &str = "test-embed";
+const EMB_RESPONSE: &str = r#"{"object":"list","data":[{"object":"embedding","embedding":[0.5,0.25],"index":0}],"model":"test-embed","usage":{"prompt_tokens":5,"total_tokens":5}}"#;
+
+fn emb_cfg() -> EmbeddingsConfig {
+    EmbeddingsConfig {
+        upstream: "embeddings".into(),
+        path: "/v1/embeddings".into(),
+        models: vec![EMB_MODEL.into()],
+        max_response_bytes: 8 * 1024 * 1024,
+    }
+}
+fn cfg_emb() -> GatewayConfig {
+    GatewayConfig {
+        embeddings: Some(emb_cfg()),
+        ..cfg()
+    }
+}
+fn emb_body() -> Value {
+    json!({"model": EMB_MODEL, "input": ["alpha", "beta"]})
+}
 
 /// Captures every tracing event of this test binary (global subscriber,
 /// installed once) so refusals' log lines can be asserted on.
@@ -111,6 +131,12 @@ async fn start_full(
             r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#,
             "application/json",
         ))
+        .with_priority(10)
+        .mount(&upstream)
+        .await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/embeddings/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(EMB_RESPONSE, "application/json"))
         .with_priority(10)
         .mount(&upstream)
         .await;
@@ -234,13 +260,14 @@ fn body() -> Value {
     json!({"model": MODEL, "max_tokens": 10, "messages": []})
 }
 
-async fn post(
+async fn post_to(
     gw: &Gw,
+    path: &str,
     headers: &[(&str, &str)],
     body: &Value,
 ) -> (u16, Value, reqwest::header::HeaderMap) {
     let mut req = reqwest::Client::new()
-        .post(format!("http://{}/v1/messages", gw.addr))
+        .post(format!("http://{}{path}", gw.addr))
         .json(body);
     for (k, v) in headers {
         req = req.header(*k, *v);
@@ -251,9 +278,30 @@ async fn post(
     let v = resp.json::<Value>().await.unwrap_or(Value::Null);
     (status, v, headers)
 }
+async fn post(
+    gw: &Gw,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> (u16, Value, reqwest::header::HeaderMap) {
+    post_to(gw, "/v1/messages", headers, body).await
+}
+async fn post_emb(
+    gw: &Gw,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> (u16, Value, reqwest::header::HeaderMap) {
+    post_to(gw, "/v1/embeddings", headers, body).await
+}
 async fn post_tok(gw: &Gw, token: &str, body: &Value) -> (u16, Value) {
     let (s, v, _) = post(gw, &[("x-api-key", token)], body).await;
     (s, v)
+}
+async fn post_emb_tok(gw: &Gw, token: &str, body: &Value) -> (u16, Value) {
+    let (s, v, _) = post_emb(gw, &[("x-api-key", token)], body).await;
+    (s, v)
+}
+fn code_of(v: &Value) -> String {
+    v["error"]["code"].as_str().unwrap_or("").to_string()
 }
 fn msg(v: &Value) -> String {
     v["error"]["message"].as_str().unwrap_or("").to_string()
@@ -689,21 +737,11 @@ async fn llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent() 
             .await
             .unwrap();
     assert_eq!(audit_after, audit_before + 1);
-    // Channel bucket: exhaust chan2's bucket independently of the principal's (a fresh user, no principal bucket).
-    let user2 = insert_user(&gw.pool, "u2", "human").await;
-    grant(&gw.pool, "user", &user2.to_string(), "llm:messages").await;
-    sqlx::query("INSERT INTO quota_bucket (channel_instance_id, kind, tokens, capacity, refill_per_second) VALUES ('chan2', 'llm_call', 1, 1, 0)").execute(&gw.pool).await.unwrap();
-    let _g2 = gw.live.register("t2").unwrap();
-    let tok2 = mint(
-        &gw.ring,
-        &turn_claims(user2, "capability:rag", "t2", "chan2"),
-    );
-    assert_eq!(post_tok(&gw, &tok2, &body()).await.0, PASSED);
-    assert_eq!(
-        post_tok(&gw, &tok2, &body()).await.0,
-        429,
-        "chan2's own bucket ran dry"
-    );
+    let gwr = &gw;
+    assert_channel_bucket_is_independent(&gw, "llm_call", "llm:messages", |t: String| async move {
+        post_tok(gwr, &t, &body()).await.0
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1198,12 +1236,45 @@ fn captured(buf: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
 }
 
 async fn rag_with_llm(gw: &Gw) -> (Uuid, String) {
+    rag_with(gw, json!({"llm": true}), &["llm:messages"]).await
+}
+
+/// A service principal `svc:rag` whose capability `rag` declares `uses`, granted `resources`
+/// (service mode: no channel ceiling). GENERALISES the existing `rag_with_llm` (which stays as a
+/// one-line wrapper so its callers are untouched):
+/// `rag_with_llm(gw) = rag_with(gw, json!({"llm": true}), &["llm:messages"])`.
+async fn rag_with(gw: &Gw, uses: Value, resources: &[&str]) -> (Uuid, String) {
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
-    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
-    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    insert_capability(&gw.pool, "rag", uses).await;
+    for res in resources {
+        grant(&gw.pool, "user", &svc.to_string(), res).await;
+    }
     (
         svc,
         mint(&gw.ring, &service_claims(svc, "capability:rag", 0)),
+    )
+}
+
+/// Turn mode: channel `chan` (`verification`), human `u`, capability `rag` with `uses`, the
+/// given resources granted to BOTH the user and the channel, a live turn `t1` kept alive
+/// for the whole test. Returns the user and its turn token.
+async fn turn_world(
+    gw: &Gw,
+    verification: &str,
+    uses: Value,
+    resources: &[&str],
+) -> (Uuid, String) {
+    insert_channel(&gw.pool, "chan", verification).await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", uses).await;
+    for res in resources {
+        grant(&gw.pool, "user", &user.to_string(), res).await;
+        grant(&gw.pool, "channel_instance", "chan", res).await;
+    }
+    std::mem::forget(gw.live.register("t1").unwrap()); // live for the whole test
+    (
+        user,
+        mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan")),
     )
 }
 
@@ -3231,4 +3302,840 @@ async fn a_callee_declaring_only_embeddings_gets_a_child_delegation_through_mcp(
         .unwrap();
     assert_eq!((child.via.as_str(), child.depth), ("capability:emb", 2));
     assert_eq!(child.sub, svc.to_string());
+}
+
+#[tokio::test]
+async fn embeddings_happy_path_is_byte_identical_and_the_upstream_sees_only_the_coordinators_token()
+{
+    let gw = start(cfg_emb(), None).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    let upstream_body = "{ \"object\":\"list\",  \"data\":[{\"object\":\"embedding\",\"embedding\":[0.5,0.25],\"index\":0}],\n \"model\":\"test-embed\",\"usage\":{\"prompt_tokens\":2,\"total_tokens\":2} }";
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/embeddings/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(upstream_body, "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw_req = "{\"model\":\"test-embed\",   \"input\": [\"a\",\"b\"],\"encoding_format\":\"float\",\"x_unknown\":{\"k\":1}}";
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/embeddings", gw.addr))
+        .header("x-api-key", &tok)
+        .header("x-kubeclaw-delegation", &tok)
+        .header("openai-organization", "org-secret")
+        .header("x-custom-leak", "secret-ish")
+        .header("content-type", "application/json")
+        .body(raw_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        upstream_body,
+        "response returned unchanged"
+    );
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    let up = reqs
+        .iter()
+        .find(|r| r.url.path() == "/embeddings/v1/embeddings" && r.body == raw_req.as_bytes())
+        .expect("the upstream received the caller's body byte-for-byte");
+    let broker_tok = up
+        .headers
+        .get(kubeclaw_proto::TOKEN_HEADER)
+        .expect("coordinator token header")
+        .to_str()
+        .unwrap();
+    let claims = gw.ring.verify(broker_tok).expect("a real broker token");
+    assert_eq!(
+        (claims.workload.as_str(), claims.creds),
+        ("coordinator", vec!["embeddings".to_string()]),
+        "the token names the configured upstream entry"
+    );
+    assert_eq!(up.headers.get("content-type").unwrap(), "application/json");
+    for forbidden in [
+        "x-api-key",
+        "x-kubeclaw-delegation",
+        "authorization",
+        "openai-organization",
+        "x-custom-leak",
+    ] {
+        assert!(
+            up.headers.get(forbidden).is_none(),
+            "{forbidden} must not be forwarded"
+        );
+    }
+    for (name, value) in up.headers.iter() {
+        assert!(
+            !value.to_str().unwrap_or("").contains(&tok),
+            "header {name} leaks the delegation token"
+        );
+    }
+}
+
+/// D6 (unchanged): `Authorization` is never a credential on ANY gateway route and is never
+/// forwarded. Alone it is `no_token`; beside a real credential it is neither a conflict nor
+/// forwarded. Traced to the wire: the upstream's received requests are inspected.
+#[tokio::test(flavor = "current_thread")]
+async fn authorization_is_ignored_on_every_gateway_route_and_never_forwarded() {
+    let (buf, _guard) = capture();
+    let gw = start(cfg_emb(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "embeddings": true})).await;
+    for res in ["llm:messages", "llm:embeddings"] {
+        grant(&gw.pool, "user", &svc.to_string(), res).await;
+    }
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let bearer = format!("Bearer {tok}");
+    for (path, b) in [("/v1/messages", body()), ("/v1/embeddings", emb_body())] {
+        let (s, v, _) = post_to(&gw, path, &[("authorization", &bearer)], &b).await;
+        assert_eq!(s, 401, "{path}: {v}");
+        assert!(msg(&v).starts_with("no_token"), "{path}: {v}");
+        // beside a real credential it is ignored: no conflict, and never forwarded
+        let (s, v, _) = post_to(
+            &gw,
+            path,
+            &[("authorization", "Bearer garbage"), ("x-api-key", &tok)],
+            &b,
+        )
+        .await;
+        assert_eq!(s, PASSED, "positive control {path}: {v}");
+    }
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("authorization", &bearer)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "/mcp ignores Authorization too"
+    );
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "positive control: exactly the two accepted calls reached the upstream"
+    );
+    for r in &reqs {
+        assert!(
+            r.headers.get("authorization").is_none(),
+            "Authorization must never be forwarded"
+        );
+        assert!(r.headers.get(kubeclaw_proto::TOKEN_HEADER).is_some());
+    }
+    let logs = captured(&buf);
+    assert!(
+        logs.contains("gateway.embeddings") && logs.contains("gateway.llm"),
+        "capture is live"
+    );
+    assert!(!logs.contains(&tok), "no token value in the logs");
+}
+
+/// §3.3 over HTTP, row by row: the existing two-header rule, now also on the embeddings route.
+#[tokio::test]
+async fn embeddings_credential_headers_follow_the_two_header_rule() {
+    let gw = start(cfg_emb(), None).await;
+    let (svc, a) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    let mut other = service_claims(svc, "capability:rag", 0);
+    other.depth = 2;
+    let d = mint(&gw.ring, &other); // valid, different bytes
+    let (a, d) = (a.as_str(), d.as_str());
+    let cases = vec![
+        (vec![], 401, "no_token"),
+        (vec![("x-api-key", a)], 200, ""),
+        (vec![("x-kubeclaw-delegation", a)], 200, ""),
+        (
+            vec![("x-api-key", a), ("x-kubeclaw-delegation", a)],
+            200,
+            "",
+        ),
+        (
+            vec![("x-api-key", a), ("x-kubeclaw-delegation", d)],
+            400,
+            "conflicting_credentials",
+        ),
+        (vec![("authorization", "Bearer x")], 401, "no_token"),
+        (
+            vec![("x-api-key", a), ("authorization", "Bearer other")],
+            200,
+            "",
+        ),
+        (
+            vec![
+                ("x-kubeclaw-delegation", a),
+                ("authorization", "Bearer other"),
+            ],
+            200,
+            "",
+        ),
+    ];
+    let mut accepted = 0;
+    for (headers, want, code) in &cases {
+        let (s, v, _) = post_emb(&gw, headers, &emb_body()).await;
+        assert_eq!(s, *want, "{headers:?}: {v}");
+        if *want == 200 {
+            accepted += 1;
+        } else {
+            assert_eq!(code_of(&v), *code, "{headers:?}: {v}");
+        }
+    }
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        accepted,
+        "exactly the accepted rows reached the upstream"
+    );
+    let (s, v, _) = post_emb(&gw, &[("x-api-key", "garbage")], &emb_body()).await;
+    assert_eq!((s, code_of(&v).as_str()), (401, "invalid_token"));
+}
+
+/// Mutation 3 (skip the declared check) must make this fail.
+#[tokio::test]
+async fn embeddings_undeclared_is_not_declared_and_audited() {
+    let gw = start(cfg_emb(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await; // declares llm ONLY
+    grant(&gw.pool, "user", &svc.to_string(), "llm:embeddings").await; // granted but not declared
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(code_of(&v), "not_declared");
+    assert_eq!(v["error"]["type"], "permission_error");
+    assert_eq!(
+        audit_count(&gw.pool, svc, "llm:embeddings", "deny", "capability:rag").await,
+        1
+    );
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 0);
+    // positive control: declaring it lets the SAME token through (the manifest is re-read live)
+    sqlx::query("UPDATE capability_manifest SET uses = '{\"llm\":true,\"embeddings\":true}' WHERE name = 'rag'")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, PASSED);
+}
+
+/// Mutation 5 (skip authorize) must make this fail.
+#[tokio::test]
+async fn embeddings_without_the_grant_is_not_permitted_and_the_grants_are_independent() {
+    let gw = start(cfg_emb(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "embeddings": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await; // NOT llm:embeddings
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    assert_eq!(
+        post_tok(&gw, &tok, &body()).await.0,
+        PASSED,
+        "control: messages is granted"
+    );
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(code_of(&v), "not_permitted");
+    assert_eq!(
+        audit_count(&gw.pool, svc, "llm:embeddings", "deny", "capability:rag").await,
+        1
+    );
+    grant(&gw.pool, "user", &svc.to_string(), "llm:embeddings").await;
+    assert_eq!(
+        post_emb_tok(&gw, &tok, &emb_body()).await.0,
+        PASSED,
+        "positive control"
+    );
+    assert_eq!(
+        audit_count(&gw.pool, svc, "llm:embeddings", "allow", "capability:rag").await,
+        1
+    );
+    // the reverse: llm:embeddings alone does not open /v1/messages
+    let svc2 = insert_user(&gw.pool, "svc:rag2", "service").await;
+    insert_capability(&gw.pool, "rag2", json!({"llm": true, "embeddings": true})).await;
+    grant(&gw.pool, "user", &svc2.to_string(), "llm:embeddings").await;
+    let tok2 = mint(&gw.ring, &service_claims(svc2, "capability:rag2", 0));
+    assert_eq!(post_emb_tok(&gw, &tok2, &emb_body()).await.0, PASSED);
+    let (s, v) = post_tok(&gw, &tok2, &body()).await;
+    assert_eq!(
+        (s, msg(&v).starts_with("not_permitted")),
+        (403, true),
+        "{v}"
+    );
+}
+
+/// The channel ceiling for the new resource: an unverified channel gets no embeddings until
+/// the operator widens `unverified-ceiling` (spec D5).
+#[tokio::test]
+async fn embeddings_unverified_channel_is_denied_until_the_ceiling_is_widened() {
+    let gw = start(cfg_emb(), None).await;
+    let (user, tok) = turn_world(
+        &gw,
+        "none",
+        json!({"embeddings": true}),
+        &["llm:embeddings"],
+    )
+    .await;
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!(s, 403, "{v}");
+    let (reason, via): (String, Option<String>) = sqlx::query_as(
+        "SELECT reason, via FROM authz_audit WHERE principal = $1 AND resource = 'llm:embeddings' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert!(
+        reason.contains("unverified"),
+        "the operator must see WHY: {reason}"
+    );
+    assert_eq!(via.as_deref(), Some("capability:rag"));
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = 'unverified-ceiling'")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'llm:embeddings')")
+        .bind(role)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_emb_tok(&gw, &tok, &emb_body()).await.0,
+        PASSED,
+        "positive control"
+    );
+}
+
+/// Mutation 1 (allow-list bypass) must make this fail. Traced through the listener: the
+/// upstream must receive NOTHING for a near-miss model.
+#[tokio::test]
+async fn embeddings_model_must_match_exactly() {
+    let gw = start(cfg_emb(), None).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    for bad in [
+        "Test-Embed",
+        " test-embed",
+        "test-embed ",
+        "test-embed\n",
+        "TEST-EMBED",
+        "",
+        "test-embed2",
+    ] {
+        let (s, v) = post_emb_tok(&gw, &tok, &json!({"model": bad, "input": "x"})).await;
+        assert_eq!(s, 400, "{bad:?}: {v}");
+        assert_eq!(code_of(&v), "model_not_allowed", "{bad:?}");
+    }
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        0,
+        "nothing reached the upstream"
+    );
+    assert_eq!(
+        post_emb_tok(&gw, &tok, &json!({"model": EMB_MODEL, "input": "x"}))
+            .await
+            .0,
+        PASSED
+    );
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        1,
+        "positive control"
+    );
+}
+
+/// Mutation 6 (drop the duplicate-key guard) must make this fail: the FIRST `model` is the
+/// allow-listed one, the LAST (what `Value` keeps) is not; the bytes go upstream verbatim.
+#[tokio::test]
+async fn embeddings_duplicate_keys_never_reach_the_upstream() {
+    let gw = start(cfg_emb(), None).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    for raw in [
+        r#"{"model":"test-embed","input":"x","model":"evil"}"#,
+        r#"{"model":"evil","input":"x","model":"test-embed"}"#,
+        r#"{"model":"test-embed","input":"a","input":"b"}"#,
+    ] {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}/v1/embeddings", gw.addr))
+            .header("x-api-key", &tok)
+            .header("content-type", "application/json")
+            .body(raw)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400, "{raw}");
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(code_of(&v), "invalid_request_error");
+    }
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 0);
+    assert_eq!(
+        post_emb_tok(&gw, &tok, &emb_body()).await.0,
+        PASSED,
+        "positive control"
+    );
+}
+
+/// Step 3a runs BEFORE any DB work: a bad body with a token whose `via` has no manifest is
+/// 400, not 403 `via_unknown` (positive control: a valid body reaches step 6).
+#[tokio::test]
+async fn embeddings_input_validation_runs_before_the_database_steps() {
+    let gw = start(cfg_emb(), None).await;
+    let svc = insert_user(&gw.pool, "svc:ghost", "service").await;
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:ghost", 0));
+    for bad in [
+        json!({"model": EMB_MODEL}),
+        json!({"model": EMB_MODEL, "input": ""}),
+        json!({"model": EMB_MODEL, "input": vec!["x"; 257]}),
+        json!({"model": EMB_MODEL, "input": [1, 2, 3]}),
+    ] {
+        let (s, v) = post_emb_tok(&gw, &tok, &bad).await;
+        assert_eq!(
+            (s, code_of(&v).as_str()),
+            (400, "invalid_request_error"),
+            "{bad}: {v}"
+        );
+    }
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!((s, code_of(&v).as_str()), (403, "via_unknown"), "{v}");
+}
+
+/// Mutation 2 (charge `llm_call` instead) must make this fail.
+/// Shared by the `llm_call` and `embedding_call` tests: a channel-keyed bucket of `kind`
+/// (here on `chan2`, 1 token) exhausts independently of any principal bucket. Extracted from the
+/// inline tail of `llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent`, which
+/// now calls it with `("llm_call", "llm:messages", |t| post_tok(..))` -- same assertions.
+async fn assert_channel_bucket_is_independent<F, Fut>(gw: &Gw, kind: &str, resource: &str, call: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = u16>,
+{
+    let user2 = insert_user(&gw.pool, &format!("u2-{kind}"), "human").await;
+    grant(&gw.pool, "user", &user2.to_string(), resource).await;
+    sqlx::query("INSERT INTO quota_bucket (channel_instance_id, kind, tokens, capacity, refill_per_second) VALUES ('chan2', $1, 1, 1, 0)")
+        .bind(kind)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let turn = format!("t2-{kind}");
+    let _g = gw.live.register(&turn).unwrap();
+    let tok = mint(
+        &gw.ring,
+        &turn_claims(user2, "capability:rag", &turn, "chan2"),
+    );
+    assert_eq!(call(tok.clone()).await, PASSED);
+    assert_eq!(call(tok).await, 429, "chan2's own bucket ran dry");
+}
+
+#[tokio::test]
+async fn embedding_call_is_charged_not_llm_call_and_the_channel_bucket_is_independent() {
+    let gw = start(cfg_emb(), None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    insert_channel(&gw.pool, "chan2", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "embeddings": true})).await;
+    for res in ["llm:messages", "llm:embeddings"] {
+        grant(&gw.pool, "user", &user.to_string(), res).await;
+        for ch in ["chan", "chan2"] {
+            grant(&gw.pool, "channel_instance", ch, res).await;
+        }
+    }
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'embedding_call', 2, 2, 0), ($1, 'llm_call', 5, 5, 0)")
+        .bind(user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let _g = gw.live.register("t1").unwrap();
+    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let llm_tokens = || async {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_call'",
+        )
+        .bind(user)
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, PASSED);
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, PASSED);
+    let (s, v, h) = post_emb(&gw, &[("x-api-key", &tok)], &emb_body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert_eq!(code_of(&v), "quota_exceeded");
+    assert_eq!(v["error"]["type"], "rate_limit_error");
+    assert!(
+        h.get("retry-after").is_some(),
+        "quota refusals carry retry-after"
+    );
+    assert_eq!(
+        llm_tokens().await,
+        5.0,
+        "embedding calls never touch the llm_call bucket"
+    );
+    assert_eq!(
+        post_tok(&gw, &tok, &body()).await.0,
+        PASSED,
+        "an exhausted embedding bucket does not block messages"
+    );
+    assert_eq!(
+        llm_tokens().await,
+        4.0,
+        "positive control: llm_call is live and charged by messages"
+    );
+    let denies: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny'",
+    )
+    .bind(user)
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(denies, 0, "a quota refusal is not audited");
+    // channel bucket: shared with the llm_call test (see the helper below)
+    let gwr = &gw;
+    assert_channel_bucket_is_independent(
+        &gw,
+        "embedding_call",
+        "llm:embeddings",
+        |t: String| async move { post_emb_tok(gwr, &t, &emb_body()).await.0 },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn embeddings_share_the_per_turn_nested_budget_with_llm_calls() {
+    let gw = start(
+        GatewayConfig {
+            max_nested_calls_per_turn: 2,
+            ..cfg_emb()
+        },
+        None,
+    )
+    .await;
+    let (_user, tok) = turn_world(
+        &gw,
+        "oidc_jwt",
+        json!({"llm": true, "embeddings": true}),
+        &["llm:messages", "llm:embeddings"],
+    )
+    .await;
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, PASSED);
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!(
+        (s, code_of(&v).as_str()),
+        (429, "nested_budget_exceeded"),
+        "{v}"
+    );
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(
+        (s, msg(&v).starts_with("nested_budget_exceeded")),
+        (429, true),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn embeddings_in_service_mode_are_charged_to_the_service_principal() {
+    let gw = start(cfg_emb(), None).await;
+    let (svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    kubeclaw_coordinator::quota::ensure_principal_bucket(
+        &gw.pool,
+        svc,
+        kubeclaw_coordinator::quota::QuotaKind::EmbeddingCall,
+        3.0,
+        0.0,
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, PASSED);
+    }
+    let (s, v, h) = post_emb(&gw, &[("x-api-key", &tok)], &emb_body()).await;
+    assert_eq!((s, code_of(&v).as_str()), (429, "quota_exceeded"), "{v}");
+    assert!(h.get("retry-after").is_some());
+}
+
+/// Mutation 4 (cap disabled) must make this fail; the permit is released after the 502.
+#[tokio::test]
+async fn embeddings_response_over_the_cap_is_a_502_upstream_response_too_large() {
+    let cfg = GatewayConfig {
+        embeddings: Some(EmbeddingsConfig {
+            max_response_bytes: 4096,
+            ..emb_cfg()
+        }),
+        ..cfg()
+    };
+    let gw = start(cfg, Some(1)).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/embeddings/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b'x'; 4096], "application/json"))
+        .up_to_n_times(1)
+        .mount(&gw.upstream)
+        .await;
+    assert_eq!(
+        post_emb_tok(&gw, &tok, &emb_body()).await.0,
+        200,
+        "positive control: exactly at the cap"
+    );
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/embeddings/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b'x'; 4097], "application/json"))
+        .up_to_n_times(1)
+        .mount(&gw.upstream)
+        .await;
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!(s, 502, "{v}");
+    assert_eq!(code_of(&v), "upstream_response_too_large");
+    assert_eq!(v["error"]["type"], "server_error");
+    // the single in-flight permit was released: the next request is served (default mock)
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, 200);
+}
+
+/// Mutation 8 (answer after authentication) must make this fail.
+#[tokio::test]
+async fn embeddings_unconfigured_is_a_404_operation_not_configured_before_authentication() {
+    let gw = start(cfg(), None).await; // no embeddings configured
+    let audits_before: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v, _) = post_emb(&gw, &[], &emb_body()).await; // no credentials at all
+    assert_eq!(s, 404, "{v}");
+    assert_eq!(code_of(&v), "operation_not_configured");
+    assert_eq!(v["error"]["type"], "not_found_error");
+    assert!(
+        v.get("type").is_none(),
+        "OpenAI shape, not the Anthropic envelope"
+    );
+    // also with a (valid) token: still 404, nothing audited, upstream untouched
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, 404);
+    let audits_after: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        audits_after, audits_before,
+        "an unconfigured operation audits nothing"
+    );
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 0);
+    // positive control: the same credential-less request on a configured route is a 401, so
+    // the 404 above is the unconfigured-operation answer, not a generic one
+    assert_eq!(post(&gw, &[], &body()).await.0, 401);
+}
+
+/// Mutation 9 (swap the Messages shape) must make this and the existing Anthropic-shape test fail.
+#[tokio::test]
+async fn embeddings_errors_are_openai_shaped_and_messages_errors_stay_anthropic_shaped() {
+    let gw = start(cfg_emb(), None).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    let cases = vec![
+        ("/v1/embeddings", vec![], emb_body(), "no_token"),
+        (
+            "/v1/embeddings",
+            vec![("x-api-key", "garbage")],
+            emb_body(),
+            "invalid_token",
+        ),
+        (
+            "/v1/embeddings",
+            vec![("x-api-key", tok.as_str())],
+            json!({"model": EMB_MODEL}),
+            "invalid_request_error",
+        ),
+        (
+            "/v1/embeddings",
+            vec![("x-api-key", tok.as_str())],
+            json!({"model": "nope", "input": "x"}),
+            "model_not_allowed",
+        ),
+    ];
+    for (path, headers, b, code) in &cases {
+        let (_, v, _) = post_to(&gw, path, headers, b).await;
+        assert!(
+            v.get("type").is_none(),
+            "{code}: no Anthropic envelope: {v}"
+        );
+        assert_eq!(code_of(&v), *code, "{v}");
+        assert!(v["error"]["type"].as_str().is_some_and(|t| !t.is_empty()));
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{code}: ")));
+    }
+    for (headers, b, prefix) in [
+        (vec![], body(), "no_token"),
+        (vec![("x-api-key", "garbage")], body(), "invalid_token"),
+        (
+            vec![("x-api-key", tok.as_str())],
+            json!({"model": MODEL}),
+            "invalid_request_error",
+        ),
+    ] {
+        let (_, v, _) = post(&gw, &headers, &b).await;
+        assert_eq!(v["type"], "error", "{prefix}: {v}");
+        assert!(
+            v["error"].get("code").is_none(),
+            "{prefix}: Anthropic errors carry no code member: {v}"
+        );
+        assert!(msg(&v).starts_with(prefix), "{v}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn embeddings_completion_log_has_usage_when_present_and_omits_it_when_absent() {
+    let (buf, _guard) = capture();
+    let gw = start(cfg_emb(), None).await;
+    let (svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, 200); // default mock: 5 / 5
+    let log = captured(&buf);
+    let line = log
+        .lines()
+        .find(|l| l.contains("gateway.embeddings"))
+        .expect("a gateway.embeddings line");
+    for want in [
+        format!("sub={svc}"),
+        "via=capability:rag".into(),
+        "mode=service".into(),
+        format!("model={EMB_MODEL}"),
+        "status=200".into(),
+        "prompt_tokens=5".into(),
+        "total_tokens=5".into(),
+    ] {
+        assert!(line.contains(&want), "missing {want}: {line}");
+    }
+    assert!(
+        !line.contains(&tok) && !line.contains("alpha") && !line.contains('['),
+        "no token, input text or vector (a vector would carry '[') in the log: {line}"
+    );
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/embeddings/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("{\"object\":\"list\"}", "application/json"),
+        )
+        .mount(&gw.upstream)
+        .await;
+    buf.lock().unwrap().clear();
+    assert_eq!(post_emb_tok(&gw, &tok, &emb_body()).await.0, 200);
+    let line2 = captured(&buf)
+        .lines()
+        .find(|l| l.contains("gateway.embeddings"))
+        .expect("line")
+        .to_string();
+    assert!(
+        !line2.contains("prompt_tokens") && !line2.contains("total_tokens"),
+        "absent usage must be omitted, never 0: {line2}"
+    );
+}
+
+#[tokio::test]
+async fn embeddings_upstream_non_2xx_passes_through_unchanged_and_is_never_retried() {
+    let gw = start(cfg_emb(), None).await;
+    let (_svc, tok) = rag_with(&gw, json!({"embeddings": true}), &["llm:embeddings"]).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/embeddings/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "7")
+                .insert_header("x-request-id", "req-abc")
+                .insert_header("set-cookie", "leak=1")
+                .set_body_raw(
+                    "{\"error\":{\"message\":\"slow down\"}}",
+                    "application/json",
+                ),
+        )
+        .mount(&gw.upstream)
+        .await;
+    let (s, v, h) = post_emb(&gw, &[("x-api-key", &tok)], &emb_body()).await;
+    assert_eq!(s, 429);
+    assert_eq!(
+        v["error"]["message"], "slow down",
+        "the upstream body is returned as-is"
+    );
+    assert_eq!(h.get("retry-after").unwrap(), "7");
+    assert_eq!(h.get("x-request-id").unwrap(), "req-abc");
+    assert!(
+        h.get("set-cookie").is_none(),
+        "only content-type, retry-after, x-request-id pass"
+    );
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        1,
+        "exactly one attempt"
+    );
+}
+
+/// The pre-auth refusals (429 concurrency cap, 408 body timeout, 413 body cap) on the
+/// embeddings route render in the OpenAI shape; unknown routes and wrong methods stay
+/// Anthropic-shaped (the router fallbacks are not operation-specific).
+#[tokio::test]
+async fn embeddings_pre_auth_refusals_are_openai_shaped_and_unknown_routes_stay_anthropic() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gw = start_with(cfg_emb(), Some(1), Some(Duration::from_millis(800))).await;
+    let openai = |v: &Value, ty: &str, code: &str| {
+        assert!(
+            v.get("type").is_none(),
+            "{code}: no Anthropic envelope: {v}"
+        );
+        assert_eq!(
+            (v["error"]["type"].as_str(), v["error"]["code"].as_str()),
+            (Some(ty), Some(code)),
+            "{v}"
+        );
+    };
+    // 408 + 429: a stalled body pins the only permit.
+    let mut sock = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    sock.write_all(b"POST /v1/embeddings HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n{\"mo")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (s, v, _) = post_emb(&gw, &[], &emb_body()).await;
+    assert_eq!(s, 429, "{v}");
+    openai(&v, "rate_limit_error", "concurrency_cap");
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&out).contains("request_timeout") {
+                break;
+            }
+        }
+    })
+    .await;
+    let raw = String::from_utf8_lossy(&out).to_string();
+    assert!(read.is_ok() && raw.starts_with("HTTP/1.1 408"), "{raw}");
+    let j: Value =
+        serde_json::from_str(&raw[raw.find('{').unwrap()..=raw.rfind('}').unwrap()]).unwrap();
+    openai(&j, "invalid_request_error", "request_timeout");
+    // 413: over-cap Content-Length declared, no body sent, no token.
+    let raw = raw_http(
+        gw.addr,
+        &format!(
+            "POST /v1/embeddings HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1
+        ),
+        None,
+    )
+    .await;
+    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
+    let j: Value =
+        serde_json::from_str(&raw[raw.find('{').unwrap()..=raw.rfind('}').unwrap()]).unwrap();
+    openai(&j, "invalid_request_error", "request_too_large");
+    // Unknown routes and wrong methods stay Anthropic-shaped, even next to the new route.
+    let client = reqwest::Client::new();
+    for resp in [
+        client
+            .post(format!("http://{}/v1/embeddingz", gw.addr))
+            .send()
+            .await
+            .unwrap(),
+        client
+            .get(format!("http://{}/v1/embeddings", gw.addr))
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        let status = resp.status().as_u16();
+        let v: Value = resp.json().await.unwrap();
+        assert!(matches!(status, 404 | 405), "{status}");
+        assert_eq!(
+            (v["type"].as_str(), v["error"]["type"].as_str()),
+            (Some("error"), Some("not_found_error")),
+            "{v}"
+        );
+        assert!(v["error"].get("code").is_none(), "{v}");
+    }
 }

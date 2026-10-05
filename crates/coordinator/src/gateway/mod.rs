@@ -4,6 +4,7 @@
 //! pipeline in `admit` (spec §4.7); any failure ends the request with an
 //! Anthropic-shape error and NO later step runs.
 
+pub mod embeddings;
 pub mod error;
 pub mod mcp;
 pub mod messages;
@@ -371,6 +372,7 @@ pub(crate) fn authenticate(
 
 pub(crate) enum Target {
     Llm,
+    Embeddings,
     Capability(String),
 }
 
@@ -378,6 +380,7 @@ impl Target {
     pub(crate) fn resource(&self) -> String {
         match self {
             Target::Llm => "llm:messages".to_string(),
+            Target::Embeddings => "llm:embeddings".to_string(),
             Target::Capability(y) => format!("capability:{y}"),
         }
     }
@@ -536,6 +539,7 @@ pub(crate) async fn admit_target(
     };
     let declared = match target {
         Target::Llm => uses.llm,
+        Target::Embeddings => uses.embeddings,
         Target::Capability(y) => uses.capabilities.iter().any(|c| c == y),
     };
     if !declared {
@@ -627,13 +631,17 @@ async fn method_not_allowed() -> Response {
     Reason::MethodNotAllowed.into_response()
 }
 
-/// Routes exactly `POST /v1/messages`, `GET /healthz` (and, in cycle 2, `POST /mcp`);
+/// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `GET /healthz` and `POST /mcp`;
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route(
             "/v1/messages",
             post(operation::handler::<messages::Messages>).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/embeddings",
+            post(operation::handler::<embeddings::Embeddings>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
         .route("/healthz", get(healthz).fallback(method_not_allowed))
