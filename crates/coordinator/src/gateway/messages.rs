@@ -1,6 +1,6 @@
 //! `POST /v1/messages` (spec §4.8). Task 9: request validation (§4.7 step 3a)
 //! and the handler; the upstream call is a verbatim pass-through (§4.8).
-use super::error::Reason;
+use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
 use super::{GatewayConfig, GatewayState, Target, BODY_CAP_BYTES};
 use crate::llm::anthropic::{ANTHROPIC_API_VERSION, ANTHROPIC_CREDENTIAL};
@@ -278,6 +278,7 @@ impl Operation for Messages {
     type Parsed = ParsedRequest;
     type Usage = Usage;
     const NAME: &'static str = "messages";
+    const ERROR_SHAPE: ErrorShape = ErrorShape::Anthropic;
     const REQUEST_ID_HEADER: HeaderName = REQUEST_ID;
     // An over-cap response on this route has always been `upstream_unavailable`.
     const OVERSIZE: Reason = Reason::UpstreamTransport;

@@ -3,7 +3,7 @@
 //! in-flight permit, the capped body read, authentication, `admit` (steps 4-9), the
 //! generic upstream forward, the response pass-through, the buffered cap, the SSE tee and
 //! the completion log. An operation supplies only what differs (`Operation`).
-use super::error::Reason;
+use super::error::{ErrorShape, Reason};
 use super::messages::read_capped_body;
 use super::{admit, authenticate, GatewayConfig, GatewayState, Target};
 use crate::llm::upstream::{UpstreamError, UpstreamRoute};
@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures::StreamExt;
 use kubeclaw_broker::DelegationMode;
 use std::sync::Arc;
@@ -45,6 +45,8 @@ pub(crate) trait Operation: Send + Sync + 'static {
 
     /// Names the operation in the gateway's own diagnostics (the upstream-failure warning).
     const NAME: &'static str;
+    /// How this operation's refusals are rendered.
+    const ERROR_SHAPE: ErrorShape;
     /// Which upstream response header is echoed to the caller and logged.
     const REQUEST_ID_HEADER: HeaderName;
     /// The refusal for a buffered upstream response over the operation's cap.
@@ -79,7 +81,7 @@ pub(crate) async fn handler<Op: Operation>(
 ) -> Response {
     match run::<Op>(&state, headers, body).await {
         Ok(resp) => resp,
-        Err(reason) => reason.into_response(),
+        Err(reason) => reason.render(Op::ERROR_SHAPE),
     }
 }
 
