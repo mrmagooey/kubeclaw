@@ -5,7 +5,7 @@
 //! pipeline in `operation.rs`.
 use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
-use super::wire::{self, has_duplicate_top_level_key, Scalar, Walked};
+use super::wire::{self, bad, has_duplicate_top_level_key, top_level_usage, Scalar, Walked};
 use super::{GatewayConfig, GatewayState, Target, UpstreamConfig};
 use crate::llm::upstream::UpstreamRoute;
 use crate::quota::QuotaKind;
@@ -25,16 +25,7 @@ pub(crate) struct ParsedEmbeddings {
     pub model: String,
 }
 
-/// Usage for the log line only (never metering, risk 154): absent => omitted, never invented.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Usage {
-    pub prompt_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-}
-
-fn bad(msg: &'static str) -> Reason {
-    Reason::InvalidRequest(msg)
-}
+pub(crate) use super::wire::Usage;
 
 const TOO_MANY_MSG: &str = "invalid_request_error: input must have between 1 and 256 items";
 /// The visitor's early-abort marker. Only `InputShape`'s visitor ever raises it, so no wire
@@ -305,19 +296,7 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedEmbe
 
 /// Usage for the log line only; typed, never panics, absent or ill-typed => omitted.
 pub(crate) fn usage_from_embeddings_json(body: &[u8]) -> Usage {
-    #[derive(serde::Deserialize)]
-    struct Resp {
-        usage: Option<wire::UsageShape>,
-        #[allow(dead_code)]
-        data: Option<wire::Skip>,
-    }
-    match serde_json::from_slice::<Resp>(body) {
-        Ok(Resp { usage: Some(u), .. }) => Usage {
-            prompt_tokens: u.prompt_tokens,
-            total_tokens: u.total_tokens,
-        },
-        _ => Usage::default(),
-    }
+    top_level_usage(body).unwrap_or_default()
 }
 
 /// `POST /v1/embeddings` as a gateway operation (spec §4).
@@ -594,7 +573,8 @@ mod tests {
             ),
             Usage {
                 prompt_tokens: Some(5),
-                total_tokens: None
+                total_tokens: None,
+                ..Default::default()
             }
         );
     }
@@ -639,14 +619,16 @@ mod tests {
             usage_from_embeddings_json(br#"{"usage":{"prompt_tokens":5,"total_tokens":7}}"#),
             Usage {
                 prompt_tokens: Some(5),
-                total_tokens: Some(7)
+                total_tokens: Some(7),
+                ..Default::default()
             }
         );
         assert_eq!(
             usage_from_embeddings_json(br#"{"usage":{"prompt_tokens":5}}"#),
             Usage {
                 prompt_tokens: Some(5),
-                total_tokens: None
+                total_tokens: None,
+                ..Default::default()
             }
         );
         for none in [

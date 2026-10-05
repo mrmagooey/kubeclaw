@@ -6,7 +6,7 @@
 use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
 use super::wire::{
-    self, has_duplicate_top_level_key, other_scalars, Scalar, Skip, UsageShape, Walked,
+    self, bad, has_duplicate_top_level_key, other_scalars, top_level_usage, Scalar, Skip, Walked,
 };
 use super::{GatewayConfig, GatewayState, Target, UpstreamConfig};
 use crate::llm::upstream::UpstreamRoute;
@@ -23,34 +23,7 @@ pub(crate) struct ParsedChat {
     pub stream: bool,
 }
 
-/// Usage for the log line only (never metering, risk 164): absent => omitted, never invented.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Usage {
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-}
-
-impl From<UsageShape> for Usage {
-    fn from(u: UsageShape) -> Self {
-        Usage {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.completion_tokens,
-            total_tokens: u.total_tokens,
-        }
-    }
-}
-impl Usage {
-    fn any(&self) -> bool {
-        self.prompt_tokens.is_some()
-            || self.completion_tokens.is_some()
-            || self.total_tokens.is_some()
-    }
-}
-
-fn bad(msg: &'static str) -> Reason {
-    Reason::InvalidRequest(msg)
-}
+pub(crate) use super::wire::Usage;
 
 const MESSAGES_MSG: &str = "invalid_request_error: messages must be a non-empty array of objects";
 const TOKENS_REQUIRED_MSG: &str =
@@ -198,29 +171,9 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedChat
     Ok(ParsedChat { model, stream })
 }
 
-/// The one thing read from a response or an SSE event: its top-level `usage`. `null` and absent
-/// are both `None` (serde's `Option` maps `null` to `None` before the visitor runs).
-#[derive(serde::Deserialize)]
-struct Chunk {
-    usage: Option<UsageShape>,
-}
-
-/// Parses ONLY a JSON object. serde's derive would also read a positional ARRAY as the struct
-/// (`[{"total_tokens":4}]` would "have" usage), which is data the upstream never meant as usage:
-/// anything that does not start with `{` is not a chunk (spec §3.4, never invent usage).
-fn parse_chunk(bytes: &[u8]) -> Option<Chunk> {
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return None;
-    }
-    serde_json::from_slice(bytes).ok()
-}
-
 /// Usage out of a buffered 2xx body; typed, never panics, absent or ill-typed => omitted.
 pub(crate) fn usage_from_chat_json(body: &[u8]) -> Usage {
-    match parse_chunk(body) {
-        Some(Chunk { usage: Some(u) }) => u.into(),
-        _ => Usage::default(),
-    }
+    top_level_usage(body).unwrap_or_default()
 }
 
 /// Usage out of one OpenAI SSE event block (spec §3.4); LOG LINE only.
@@ -232,12 +185,9 @@ pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
     if data == "[DONE]" {
         return;
     }
-    if let Some(Chunk { usage: Some(u) }) = parse_chunk(data.as_bytes()) {
-        let u = Usage::from(u);
-        // A chunk whose usage carries no well-typed count never erases a good earlier value.
-        if u.any() {
-            *usage = u;
-        }
+    // A chunk whose usage carries no well-typed count never erases a good earlier value.
+    if let Some(u) = top_level_usage(data.as_bytes()).filter(Usage::any) {
+        *usage = u;
     }
 }
 

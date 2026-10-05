@@ -307,42 +307,74 @@ impl<'de> Deserialize<'de> for Scalar {
     }
 }
 
-/// A response's `usage` object read leniently: any non-integer count is simply absent.
-#[derive(Default, Debug, PartialEq, Eq)]
-pub(crate) struct UsageShape {
+/// Token usage for a log line only (never metering, risks 154/164): a response's `usage`
+/// object read leniently, any non-integer count simply absent. Absent => omitted, never invented.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
 }
+impl Usage {
+    /// True when at least one well-typed count was read.
+    pub(crate) fn any(&self) -> bool {
+        self.prompt_tokens.is_some()
+            || self.completion_tokens.is_some()
+            || self.total_tokens.is_some()
+    }
+}
+
+/// The one thing read from a response or an SSE event: its top-level `usage`. `null` and absent
+/// are both `None` (serde's `Option` maps `null` to `None` before the visitor runs).
+#[derive(serde::Deserialize)]
+struct UsageCarrier {
+    usage: Option<Usage>,
+}
+
+/// The top-level `usage` of a JSON OBJECT, else `None`. serde's derive would also read a
+/// positional ARRAY as the struct (`[{"total_tokens":4},null]` would "have" usage), which is
+/// data the upstream never meant as usage: anything that does not start with `{` carries none
+/// (never invent usage). Shared by every operation's usage read.
+pub(crate) fn top_level_usage(bytes: &[u8]) -> Option<Usage> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice::<UsageCarrier>(bytes).ok()?.usage
+}
+
+/// The refusal every operation's validator raises for a bad field.
+pub(crate) fn bad(msg: &'static str) -> Reason {
+    Reason::InvalidRequest(msg)
+}
 struct UsageV;
 impl<'de> Visitor<'de> for UsageV {
-    type Value = UsageShape;
+    type Value = Usage;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("any JSON value")
     }
-    fn visit_str<E>(self, _: &str) -> Result<UsageShape, E> {
-        Ok(UsageShape::default())
+    fn visit_str<E>(self, _: &str) -> Result<Usage, E> {
+        Ok(Usage::default())
     }
-    fn visit_u64<E>(self, _: u64) -> Result<UsageShape, E> {
-        Ok(UsageShape::default())
+    fn visit_u64<E>(self, _: u64) -> Result<Usage, E> {
+        Ok(Usage::default())
     }
-    fn visit_i64<E>(self, _: i64) -> Result<UsageShape, E> {
-        Ok(UsageShape::default())
+    fn visit_i64<E>(self, _: i64) -> Result<Usage, E> {
+        Ok(Usage::default())
     }
-    fn visit_f64<E>(self, _: f64) -> Result<UsageShape, E> {
-        Ok(UsageShape::default())
+    fn visit_f64<E>(self, _: f64) -> Result<Usage, E> {
+        Ok(Usage::default())
     }
-    fn visit_bool<E>(self, _: bool) -> Result<UsageShape, E> {
-        Ok(UsageShape::default())
+    fn visit_bool<E>(self, _: bool) -> Result<Usage, E> {
+        Ok(Usage::default())
     }
-    fn visit_unit<E>(self) -> Result<UsageShape, E> {
-        Ok(UsageShape::default())
+    fn visit_unit<E>(self) -> Result<Usage, E> {
+        Ok(Usage::default())
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<UsageShape, A::Error> {
-        drain_seq(a).map(|()| UsageShape::default())
+    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Usage, A::Error> {
+        drain_seq(a).map(|()| Usage::default())
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<UsageShape, A::Error> {
-        let mut u = UsageShape::default();
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Usage, A::Error> {
+        let mut u = Usage::default();
         while let Some(k) = m.next_key::<String>()? {
             let n = |s: Scalar| {
                 if let Scalar::U64(n) = s {
@@ -363,7 +395,7 @@ impl<'de> Visitor<'de> for UsageV {
         Ok(u)
     }
 }
-impl<'de> Deserialize<'de> for UsageShape {
+impl<'de> Deserialize<'de> for Usage {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         d.deserialize_any(UsageV)
     }
@@ -611,13 +643,13 @@ mod tests {
 
     #[test]
     fn usage_shape_keeps_the_well_typed_counts_and_drops_the_rest() {
-        let u: UsageShape = serde_json::from_str(
+        let u: Usage = serde_json::from_str(
             r#"{"prompt_tokens":3,"completion_tokens":"x","total_tokens":7,"details":{"a":[1]}}"#,
         )
         .unwrap();
         assert_eq!(
             u,
-            UsageShape {
+            Usage {
                 prompt_tokens: Some(3),
                 completion_tokens: None,
                 total_tokens: Some(7)
@@ -625,8 +657,8 @@ mod tests {
         );
         for none in ["5", "\"x\"", "[1]", "true"] {
             assert_eq!(
-                serde_json::from_str::<UsageShape>(none).unwrap(),
-                UsageShape::default(),
+                serde_json::from_str::<Usage>(none).unwrap(),
+                Usage::default(),
                 "{none}"
             );
         }
