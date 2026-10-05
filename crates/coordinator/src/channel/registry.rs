@@ -153,14 +153,27 @@ impl ConnectionRegistry {
 
     /// Drains `state.pending` into `sender`, in queue order, each delivered at
     /// most once. Shared by `attach` (a new session) and `promote` (G8). The
-    /// redelivery hook fires only for a terminal `OutboundEnd`.
+    /// redelivery hook fires only for a terminal `OutboundEnd`. A FULL channel
+    /// stops the drain and leaves the rest queued, in order; the retry trigger
+    /// is the next `route` call (which drains before sending anything new).
     fn drain_pending(&self, state: &mut InstanceState, sender: &mpsc::Sender<Reply>) {
         while let Some((key, msg)) = state.pending.pop_front() {
             // best-effort: try_send rather than an async send while holding
             // the lock. A full channel here means the session is already
             // overwhelmed; the message stays dropped rather than this call
             // blocking every other instance's routing.
-            if sender.try_send(Ok(msg)).is_ok() {
+            match sender.try_send(Ok(msg)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(Ok(msg))) => {
+                    // Receiver alive but full: keep the message and its
+                    // order. The next `route` retries the drain first.
+                    state.pending.push_front((key, msg));
+                    break;
+                }
+                // Closed: this session's stream is gone; dropped as before.
+                Err(_) => continue,
+            }
+            {
                 // Fix A: this is *redelivery* of a message this instance
                 // was already disconnected for -- the immediate-delivery
                 // path in `route`/`route_end` never reaches this loop at
@@ -191,11 +204,15 @@ impl ConnectionRegistry {
         // `is_cancelled()` is defence in depth: the `retain` in `cancel_sessions`
         // already removed revoked sessions, but a token cancelled by any other
         // route must never become the routing target either.
+        // Window: a session revoked in the DB whose `cancel_sessions` has not
+        // run yet can be promoted here; `cancel_sessions` then removes it and
+        // re-promotes, so it is not routed to once the revoke lands.
         let Some(idx) = state
             .sessions
             .iter()
             .rposition(|s| !s.sender.is_closed() && !s.token.is_cancelled())
         else {
+            state.cancel = None;
             return false;
         };
         let s = &state.sessions[idx];
@@ -501,8 +518,13 @@ impl ConnectionRegistry {
         if state.delivered.contains(&key) || state.pending.iter().any(|(k, _)| k == &key) {
             return RouteOutcome::Deduped;
         }
-        if let Some(sender) = &state.sender {
-            if sender.try_send(Ok(msg.clone())).is_ok() {
+        // Retry any backlog first (a full channel earlier left it queued) so
+        // a new message can never overtake queued ones.
+        if let Some(sender) = state.sender.clone() {
+            if !state.pending.is_empty() && !sender.is_closed() {
+                self.drain_pending(state, &sender);
+            }
+            if state.pending.is_empty() && sender.try_send(Ok(msg.clone())).is_ok() {
                 state.delivered.insert(key);
                 return RouteOutcome::Delivered;
             }
@@ -1227,5 +1249,92 @@ mod tests {
             1,
             "A stays until its own disconnect"
         );
+    }
+
+    fn turn_of(m: Reply) -> String {
+        match m.unwrap().payload {
+            Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id,
+            other => panic!("expected OutboundEnd, got {other:?}"),
+        }
+    }
+
+    /// A full channel at attach must not lose the overflow: it stays queued in
+    /// order and the next `route` retries the drain before sending anything new.
+    #[test]
+    fn attach_into_a_full_channel_keeps_the_overflow_queued_in_order() {
+        let registry = ConnectionRegistry::new();
+        let (tx0, rx0) = mpsc::channel(1);
+        let t0 = registry.attach("chan-1".into(), features(), tx0, "h".into());
+        registry.disconnect("chan-1", &t0);
+        drop(rx0);
+        assert_eq!(
+            registry.route_end("chan-1", end("t1")),
+            RouteOutcome::Buffered
+        );
+        assert_eq!(
+            registry.route_end("chan-1", end("t2")),
+            RouteOutcome::Buffered
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        registry.attach("chan-1".into(), features(), tx, "h".into());
+        assert_eq!(turn_of(rx.try_recv().unwrap()), "t1");
+        // t2 hit Full: still queued (not lost, not marked delivered).
+        assert_eq!(
+            registry.route_end("chan-1", end("t2")),
+            RouteOutcome::Deduped
+        );
+        // Retry trigger: the next route drains first, so t3 cannot overtake t2.
+        assert_eq!(
+            registry.route_end("chan-1", end("t3")),
+            RouteOutcome::Buffered
+        );
+        assert_eq!(turn_of(rx.try_recv().unwrap()), "t2");
+        assert_eq!(
+            registry.route_end("chan-1", end("t4")),
+            RouteOutcome::Buffered
+        );
+        assert_eq!(turn_of(rx.try_recv().unwrap()), "t3");
+    }
+
+    /// Same for a promoted session whose channel is full.
+    #[test]
+    fn promotion_into_a_full_channel_keeps_the_overflow_queued_in_order() {
+        let registry = ConnectionRegistry::new();
+        let (ta, mut ra) = mpsc::channel(1);
+        registry.attach("chan-1".into(), features(), ta, "h".into());
+        let (tb, rb) = mpsc::channel(4);
+        let b = registry.attach("chan-1".into(), features(), tb, "h".into());
+        drop(rb);
+        assert_eq!(
+            registry.route_end("chan-1", end("t1")),
+            RouteOutcome::Buffered
+        );
+        assert_eq!(
+            registry.route_end("chan-1", end("t2")),
+            RouteOutcome::Buffered
+        );
+        registry.disconnect("chan-1", &b);
+        assert_eq!(turn_of(ra.try_recv().unwrap()), "t1");
+        assert_eq!(
+            registry.route_end("chan-1", end("t3")),
+            RouteOutcome::Buffered
+        );
+        assert_eq!(turn_of(ra.try_recv().unwrap()), "t2");
+        assert_eq!(
+            registry.route_end("chan-1", end("t4")),
+            RouteOutcome::Buffered
+        );
+        assert_eq!(turn_of(ra.try_recv().unwrap()), "t3");
+    }
+
+    /// With no survivor, the slot's token is cleared too (no stale `cancel`).
+    #[test]
+    fn disconnect_with_no_survivor_clears_the_current_token() {
+        let registry = ConnectionRegistry::new();
+        let (a, _ra) = attach_one(&registry);
+        registry.disconnect("chan-1", &a);
+        let instances = registry.instances.lock().unwrap();
+        let st = instances.get("chan-1").unwrap();
+        assert!(st.cancel.is_none() && st.sender.is_none());
     }
 }

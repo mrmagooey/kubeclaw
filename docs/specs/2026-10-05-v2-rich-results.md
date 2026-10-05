@@ -668,6 +668,10 @@ Rules (the contract the tests pin):
 
 PROJECT-STATE risk 130 is rewritten as resolved (§12).
 
+Accepted risks (pre-existing, unchanged by G8): the per-instance `delivered`
+dedup set is unbounded. A full session channel during a drain leaves the
+overflow queued in order; the next `route` retries it.
+
 ## 9. Reference vehicles and conformance
 
 ### 9.1 `reference/channel-http`
