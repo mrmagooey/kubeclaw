@@ -2,8 +2,9 @@
 
 Audience: authors of capabilities (MCP servers the coordinator dials) and tool
 images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
-(§6, §13 C10). It covers LLM calls (`POST /v1/messages`) and calling other
-capabilities through the aggregated `/mcp` endpoint (section 5a).
+(§6, §13 C10). It covers LLM calls (`POST /v1/messages`), embeddings
+(`POST /v1/embeddings`, section 3a) and calling other capabilities through the
+aggregated `/mcp` endpoint (section 5a).
 
 ## How it works
 
@@ -20,10 +21,11 @@ Add the optional `uses` property to your tool or capability manifest (absent
 means nothing is declared):
 
 ```json
-"uses": { "llm": true, "capabilities": ["other_capability"] }
+"uses": { "llm": true, "embeddings": true, "capabilities": ["other_capability"] }
 ```
 
 - `llm`: boolean, allows `POST /v1/messages`.
+- `embeddings`: boolean, allows `POST /v1/embeddings` (section 3a).
 - `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
@@ -31,8 +33,10 @@ means nothing is declared):
   sets a `base_url_envs` key that the gateway entry also sets (for example
   `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key.
 - At run time ANY tool (not only `uses.llm` ones) whose resolved
-  `base_url_envs` would set `ANTHROPIC_API_KEY` is refused (`tool_job_failed`),
-  since that name is reserved for the token.
+  `base_url_envs` would set `ANTHROPIC_API_KEY`, `KUBECLAW_DELEGATION_TOKEN` or
+  `KUBECLAW_EMBEDDINGS_BASE_URL` is refused (`tool_job_failed`), since those
+  names are reserved for the token and the gateway URL; `put` also refuses a
+  `uses.llm`/`uses.embeddings` tool whose declared credential sets one of them.
 
 `uses` changes only through a re-`put`. Operators review it at registration:
 declaring `uses` asks for spend authority.
@@ -100,11 +104,67 @@ A stock Anthropic SDK needs only two settings:
   `http://broker.<namespace>.svc.cluster.local:8443/kubeclaw-gateway`). The SDK
   appends `/v1/messages`.
 - `api_key`: the delegation token. The SDK sends it as `x-api-key`; the gateway
-  also accepts `x-kubeclaw-delegation`. `Authorization: Bearer` is **not** read.
+  also accepts `x-kubeclaw-delegation`. `Authorization` is **not** read on
+  any gateway route (the broker strips it anyway): use `x-api-key` or `x-kubeclaw-delegation`.
 
 No custom client code is required. Set `max_tokens` (the gateway refuses a
 missing value or one above its cap) and use a model from the install's
 allow-list.
+
+## 3a. Embeddings (`POST /v1/embeddings`)
+
+Declare `"uses": {"embeddings": true}`. The call is OpenAI-compatible and goes through the same
+gateway as `/v1/messages`: the user needs `invoke llm:embeddings` (NOT seeded onto any role: the
+operator grants it; an unverified channel gets it only if the operator widens
+`unverified-ceiling`), the per-turn nested-call budget is shared with LLM and `/mcp` calls (one
+embedding call = one nested call), and the `embedding_call` quota is charged to the principal and,
+in a turn, the channel instance. If the operator has not configured embeddings the route answers
+`404 operation_not_configured`, before authentication.
+
+```
+POST {gateway_url}/v1/embeddings
+x-kubeclaw-delegation: <the inbound x-kubeclaw-delegation value>
+content-type: application/json
+
+{"model": "<an allowed embeddings model>", "input": ["text one", "text two"]}
+```
+
+- `model` must equal, exactly, one entry of the operator's
+  `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` (no case-folding, no trimming).
+- `input` is a non-empty string, or 1 to 256 items each a non-empty string or a non-empty array
+  of integers (`0..=4294967295`); a flat integer array is refused. `encoding_format` (`float` or
+  `base64`), `dimensions` (1 to 65536) and `user` (string) are type-checked when present; every
+  other field passes through to the upstream untouched. Duplicate top-level keys are refused.
+  The body cap is 4 MiB.
+- The body is forwarded byte-for-byte; the reply (status, body, `content-type`, `retry-after`,
+  `x-request-id`) is the upstream's. A reply over `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES`
+  (default 8 MiB) is `502 upstream_response_too_large`. There is no streaming. Nothing the caller
+  sent (in particular no credential header) is forwarded upstream.
+- **Credential headers (same rule as `/v1/messages`).** `x-api-key` or `x-kubeclaw-delegation`;
+  two present values that differ are `400 conflicting_credentials`; `Authorization` is never read
+  (the broker strips it on every route, so it cannot arrive). **With a stock OpenAI SDK** set a
+  placeholder `api_key` (the SDK requires one; the gateway ignores it), point `base_url` at the
+  gateway (`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway/v1`; the SDK appends
+  `/embeddings`) and pass the token as `default_headers={"x-kubeclaw-delegation": token}`:
+
+  ```python
+  client = OpenAI(api_key="placeholder",
+                  base_url=os.environ["KUBECLAW_EMBEDDINGS_BASE_URL"] + "/v1",
+                  default_headers={"x-kubeclaw-delegation": token})
+  client.embeddings.create(model="<an allowed model>", input=["text one"])
+  ```
+- **Errors are OpenAI-shaped**: `{"error":{"message":"<code>: ...","type":T,"code":"<code>"}}`
+  with the same statuses and codes as section 6 (`401 authentication_error`,
+  `400 invalid_request_error`, `403 permission_error`, `404 not_found_error`
+  `operation_not_configured` when the operator has not enabled embeddings,
+  `429 rate_limit_error`, `502 api_error`; an internal gateway failure, including a failure to
+  mint the upstream credential, is `500 api_error` `internal_error`). Upstream errors pass
+  through verbatim.
+- Capabilities (tool calls AND hooks) receive the delegation whenever `uses` is non-empty, so a
+  hook can embed. A tool **Job** with `uses.embeddings` gets `KUBECLAW_EMBEDDINGS_BASE_URL` (the
+  gateway base; append `/v1/embeddings`) and `KUBECLAW_DELEGATION_TOKEN` (the same token as
+  `ANTHROPIC_API_KEY` when both are declared), plus the token file of section 4.
+- Reference: `reference/capability-echo`'s `embed` tool, `reference/fake-llm`'s `/v1/embeddings`.
 
 ## 4. In a tool Job
 
@@ -115,7 +175,8 @@ just works. The token is also available as a file at
 `/var/run/kubeclaw/delegation` (the canonical channel; a tool with a non-empty
 `uses` that is not `llm` gets only the file). The token is valid for the tool's
 timeout plus a small slack. A tool that declares `identity_claims` also gets
-`/var/run/kubeclaw/identity` beside it (section 5c).
+`/var/run/kubeclaw/identity` beside it (section 5c). A tool with `uses.embeddings` gets
+`KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_EMBEDDINGS_BASE_URL` the same way (section 3a).
 
 ## 5. Background work (service mode)
 
@@ -125,9 +186,9 @@ a Secret, mount it into your Deployment and present it exactly like a turn
 token (`x-api-key` or `x-kubeclaw-delegation`).
 
 - The principal is `svc:<capability>` and it starts with **no grants**. The
-  operator must bind `invoke llm:messages` and any `capability:<Y>` you call
+  operator must bind `invoke llm:messages` and/or `invoke llm:embeddings` and any `capability:<Y>` you call
   (otherwise every call is 403 `not_permitted`). It has default 60/h
-  `llm_call` and `tool_invocation` buckets.
+  `llm_call`, `tool_invocation` and `embedding_call` buckets.
 - Your manifest's `uses` still applies: anything not declared is refused even
   if the principal is granted it.
 - There is no turn, so there is no `turn_ended`. After `rotate`, older tokens
@@ -447,7 +508,8 @@ consulted": unverified, not citations, and never fetched by KubeClaw. See
 
 ## 6. What to expect
 
-All refusals have the Anthropic error shape
+`/v1/embeddings` renders the same refusals in the OpenAI shape (section 3a).
+All other refusals have the Anthropic error shape
 `{"type":"error","error":{"type":T,"message":M}}`. Upstream model errors pass
 through verbatim.
 
@@ -476,6 +538,9 @@ Common causes:
 |---|---|
 | 403 `not_declared` | the manifest lacks `uses` (or the target): re-`put` the manifest with `uses` |
 | 403 `not_permitted` on `llm:messages` | the **user** (or `svc:<cap>`) lacks `invoke llm:messages`: grant it in a role they hold |
+| 403 `not_permitted` on `llm:embeddings` | the user (or `svc:<cap>`) lacks `invoke llm:embeddings`: grant it in a role they hold; on an unverified channel also widen `unverified-ceiling` |
+| 404 `operation_not_configured` on `/v1/embeddings` | the operator has not set `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` |
+| 429 quota on embeddings | the `embedding_call` bucket is empty (`kubeclaw-admin quota set --kind embedding_call`) |
 | 403 for a user on a `verification: none` channel | the unverified-ceiling role lacks `invoke llm:messages`: add it deliberately, or use a verified channel |
 | 400 model not allowed | the model is not in `KUBECLAW_GATEWAY_ALLOWED_MODELS` |
 | 400 `max_tokens` | missing, or above `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` (default 8192) |
