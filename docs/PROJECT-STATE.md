@@ -1798,6 +1798,8 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      `Incorrect API key provided: sk-...abcd`) or provider internals. The
      gateway does not scrub provider text; an operator who cannot accept that
      should not point the embeddings upstream at a provider that echoes it.
+     The same holds for chat: a provider non-2xx body passes through verbatim
+     on `/v1/chat/completions` as on `/v1/embeddings`.
 163. **Chat requests and responses are not inspected beyond §3.2.** `messages`
      content, images, audio, `tools`, `tool_choice`, `response_format`,
      `web_search_options`, `modalities`, `service_tier`, `store`, `metadata`,

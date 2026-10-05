@@ -446,14 +446,15 @@ upstream at `/chat/v1/chat/completions`):
    delegation nor an `eyJ` value.
 2. `a_service_token_chats_through_the_gateway_without_a_turn` — `svc:summarise` with `uses.chat`
    and the grant: 200 JSON through the broker route (usage present), then a streamed call with
-   `include_usage` whose body ends with `data: [DONE]` and contains the usage chunk; two upstream
-   chat calls, zero `/v1/messages`; audit rows attributed `svc:summarise via capability:summarise`.
+   `include_usage` whose body ends with `data: [DONE]` and contains the usage chunk, and a second streamed
+   call without it (no usage chunk: the gateway never injects it); three upstream
+   chat calls (one JSON, two streamed), zero `/v1/messages`; audit rows attributed `svc:summarise via capability:summarise`.
 3. `chat_is_refused_when_not_granted_and_the_upstream_is_never_called` (positive control: grant it).
 4. `chat_is_refused_not_declared_when_the_capability_omits_uses_chat` (positive control: declare it).
 5. `the_llm_call_quota_is_shared_by_chat_for_a_service_principal` — the `llm_call` bucket at 0 ⇒ chat
    429 with `retry-after` (and the `embedding_call` bucket untouched); refilled ⇒ 200.
 
-Every chat e2e test first calls `chat_configured()` (fails fast with the `kubectl apply -k
+Every chat e2e test first checks the operation is configured (`CHAT.configured()` on the `GatewayOp` descriptor) (fails fast with the `kubectl apply -k
 e2e/manifests` instruction). The implementer compiles the e2e crate but does not run it.
 
 ## 9. Mutation checks (atomic mutate/test/restore; mktemp backup + `cp` restore + `touch`; every one a PAIR: green unmutated, red mutated)

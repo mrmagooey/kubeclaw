@@ -186,7 +186,8 @@ Declare `"uses": {"chat": true}`. The call is OpenAI-compatible and goes through
 the operator grants it; `llm:messages` and `llm:embeddings` never open it; an unverified channel gets it only if the
 operator widens `unverified-ceiling`), one chat call counts as one nested call in the per-turn budget shared with LLM,
 embedding and `/mcp` calls, and it is charged the **`llm_call` quota, the same bucket as `/v1/messages`** (a capability
-that mixes Anthropic and OpenAI calls spends one budget; `kubeclaw-admin quota set --kind llm_call` bounds both). If the
+that mixes Anthropic and OpenAI calls spends one budget; `kubeclaw-admin quota set --kind llm_call` bounds both). As
+for embeddings (section 3a), the quota is charged to the principal and, in a turn, also to the channel instance. If the
 operator has not configured chat the route answers `404 operation_not_configured`, before authentication.
 
 ```
@@ -204,13 +205,24 @@ content-type: application/json
   larger than the gateway cap (`KUBECLAW_GATEWAY_MAX_TOKENS_CAP`, default 8192, the same cap as `/v1/messages`); a request
   with neither, a `null`, a string or a value over the cap is `400`. Sending both is fine when both are within the cap.
 - `n` must be absent or exactly `1`. `stream` and `stream_options`, when present, must be a boolean and an object.
-  `messages` must be a non-empty array of objects. Duplicate top-level keys are refused. The body cap is 4 MiB.
+  `messages` must be a non-empty array of objects. Duplicate top-level keys are refused, and so are two top-level keys
+  that differ only by case (`model` and `MODEL`). The body cap is 4 MiB.
 - Everything else (`tools`, `tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`, `web_search_options`,
   `service_tier`, `store`, `user`, ...) passes through to the upstream untouched and is priced and judged there.
 - **Streaming.** `"stream": true` streams the upstream's SSE back unchanged (the in-flight permit is held until the stream
   ends or you disconnect). The gateway does not rewrite your body: ask for usage yourself with
   `"stream_options": {"include_usage": true}` (the final chunk then carries `usage` and an empty `choices`; the stream ends
   with `data: [DONE]`). Usage is logged by the gateway only when the upstream sent it; nothing is metered from it.
+
+  ```python
+  stream = client.chat.completions.create(
+      model="<an allowed model>", max_completion_tokens=256,
+      messages=[{"role": "user", "content": "hi"}],
+      stream=True, stream_options={"include_usage": True})
+  for chunk in stream:
+      if chunk.choices:
+          print(chunk.choices[0].delta.content or "", end="")
+  ```
 - The body is forwarded byte-for-byte; the reply (status, body, `content-type`, `retry-after`, `x-request-id`) is the
   upstream's. A buffered reply over `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` (default 8 MiB) is
   `502 upstream_response_too_large`. Nothing the caller sent (in particular no credential header, and no
