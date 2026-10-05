@@ -223,6 +223,65 @@ pub async fn bind_attachments(
     Ok(())
 }
 
+/// One outbound (tool-produced) blob to store and link (spec §6.1).
+pub struct NewOutboundBlob<'a> {
+    pub sha256: &'a str,
+    pub mime: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// Stores each blob under (`channel_instance_id`, sha256) and binds all of
+/// them to `message_id` (the final assistant message), in input order, in ONE
+/// transaction -- `bind_attachments`' `FOR UPDATE` locks make the orphan sweep
+/// unable to see them unreferenced, and any failure rolls everything back.
+/// Dedupe follows `insert_blob`: an existing row keeps its `mime`/`size` (the
+/// A5 rule) and has its GC clock refreshed; the returned rows carry the STORED
+/// values. The stored `size` is always `octet_length(bytes)`. Callers pass
+/// distinct hashes (`rich::TurnRichState` guarantees it). Empty input is
+/// `Ok(vec![])` with no transaction.
+pub async fn store_outbound_attachments(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    message_id: i64,
+    blobs: &[NewOutboundBlob<'_>],
+) -> anyhow::Result<Vec<BlobRow>> {
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = pool.begin().await?;
+    let mut rows = Vec::with_capacity(blobs.len());
+    for b in blobs {
+        sqlx::query(
+            "INSERT INTO blob (channel_instance_id, sha256, mime, size, bytes) \
+             VALUES ($1, $2, $3, octet_length($4), $4) \
+             ON CONFLICT (channel_instance_id, sha256) DO UPDATE SET created_at = now()",
+        )
+        .bind(channel_instance_id)
+        .bind(b.sha256)
+        .bind(b.mime)
+        .bind(b.bytes)
+        .execute(&mut *tx)
+        .await?;
+        let (mime, size): (String, i64) = sqlx::query_as(
+            "SELECT mime, size FROM blob WHERE channel_instance_id = $1 AND sha256 = $2",
+        )
+        .bind(channel_instance_id)
+        .bind(b.sha256)
+        .fetch_one(&mut *tx)
+        .await?;
+        rows.push(BlobRow {
+            channel_instance_id: channel_instance_id.to_string(),
+            sha256: b.sha256.to_string(),
+            mime,
+            size,
+        });
+    }
+    let shas: Vec<String> = rows.iter().map(|r| r.sha256.clone()).collect();
+    bind_attachments(&mut tx, message_id, channel_instance_id, &shas).await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
 /// A7: deletes every blob older than the 1 hour orphan grace with no
 /// surviving `message_attachment` reference. One `DELETE`, run
 /// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --

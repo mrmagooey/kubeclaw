@@ -167,3 +167,176 @@ async fn a_bad_credential_is_401_positive_control_the_real_one_succeeds() {
         .unwrap();
     assert_eq!(resp_ok.status(), reqwest::StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn get_returns_the_owners_bytes_with_the_four_security_headers() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-own", "secret-own").await;
+    let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let sha = format!("{:x}", sha2::Sha256::digest(png));
+    kubeclaw_store::attachment::insert_blob(
+        &pool,
+        "chan-own",
+        &sha,
+        "image/png",
+        png.len() as i64,
+        png,
+    )
+    .await
+    .unwrap();
+    let base = spawn_blob_server(pool).await;
+    let r = reqwest::Client::new()
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-instance", "chan-own")
+        .header("authorization", "Bearer secret-own")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let h = r.headers().clone();
+    assert_eq!(h["content-type"], "image/png");
+    assert_eq!(h["content-disposition"], "attachment");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["cache-control"], "private, no-store");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), png);
+}
+
+#[tokio::test]
+async fn get_of_unknown_and_of_another_instances_blob_are_the_identical_empty_404() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-a", "secret-a").await;
+    insert_channel_with_credential(&pool, "chan-b", "secret-b").await;
+    let bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9];
+    let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+    kubeclaw_store::attachment::insert_blob(
+        &pool,
+        "chan-a",
+        &sha,
+        "image/png",
+        bytes.len() as i64,
+        bytes,
+    )
+    .await
+    .unwrap();
+    let base = spawn_blob_server(pool).await;
+    let client = reqwest::Client::new();
+    let get = |inst: &'static str, cred: &'static str, sha: String| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .get(format!("{base}/v1/blobs/{sha}"))
+                .header("x-kubeclaw-instance", inst)
+                .header("authorization", format!("Bearer {cred}"))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    // Positive control: the owner gets it.
+    assert_eq!(get("chan-a", "secret-a", sha.clone()).await.status(), 200);
+    // The other instance (valid credential) gets the SAME 404 as for an unknown hash.
+    let foreign = get("chan-b", "secret-b", sha.clone()).await;
+    let unknown = get("chan-b", "secret-b", "d".repeat(64)).await;
+    assert_eq!(
+        (foreign.status().as_u16(), unknown.status().as_u16()),
+        (404, 404)
+    );
+    assert_eq!(foreign.headers().len(), unknown.headers().len());
+    assert!(foreign.bytes().await.unwrap().is_empty());
+    assert!(unknown.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn get_without_a_valid_credential_is_401_and_a_bad_hash_shape_is_404() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-auth", "secret-auth").await;
+    let base = spawn_blob_server(pool).await;
+    let client = reqwest::Client::new();
+    let sha = "e".repeat(64);
+    let no_cred = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-instance", "chan-auth")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cred.status(), 401);
+    let bad_cred = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-instance", "chan-auth")
+        .header("authorization", "Bearer wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cred.status(), 401);
+    let no_instance = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("authorization", "Bearer secret-auth")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_instance.status(), 401);
+    // Positive control for the shape check: a well-formed unknown hash and a
+    // malformed one are BOTH 404 with a valid credential (no format oracle).
+    for path in [sha.as_str(), "not-a-hash", "ABCDEF"] {
+        let r = client
+            .get(format!("{base}/v1/blobs/{path}"))
+            .header("x-kubeclaw-instance", "chan-auth")
+            .header("authorization", "Bearer secret-auth")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn get_of_an_existing_blob_with_a_wrong_or_foreign_credential_is_401_and_returns_no_bytes() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-a", "secret-a").await;
+    insert_channel_with_credential(&pool, "chan-b", "secret-b").await;
+    let bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 5];
+    let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+    kubeclaw_store::attachment::insert_blob(
+        &pool,
+        "chan-a",
+        &sha,
+        "image/png",
+        bytes.len() as i64,
+        bytes,
+    )
+    .await
+    .unwrap();
+    let base = spawn_blob_server(pool).await;
+    let client = reqwest::Client::new();
+    let get = |inst: &'static str, cred: &'static str| {
+        let (client, url) = (client.clone(), format!("{base}/v1/blobs/{sha}"));
+        async move {
+            client
+                .get(url)
+                .header("x-kubeclaw-instance", inst)
+                .header("authorization", format!("Bearer {cred}"))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    // The blob EXISTS and belongs to chan-a; each of these presents a credential that is not chan-a's.
+    for (inst, cred) in [
+        ("chan-a", "wrong"),
+        ("chan-a", "secret-b"),
+        ("chan-b", "secret-a"),
+    ] {
+        let r = get(inst, cred).await;
+        assert_eq!(r.status(), 401, "{inst}/{cred}");
+        let body = r.bytes().await.unwrap();
+        assert!(
+            body.len() < 100 && body.as_ref() != bytes,
+            "no blob bytes on a refused request"
+        );
+    }
+    // Positive control: the right credential returns exactly the bytes.
+    let ok = get("chan-a", "secret-a").await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.bytes().await.unwrap().as_ref(), bytes);
+}

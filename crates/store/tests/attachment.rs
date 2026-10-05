@@ -2,11 +2,11 @@
 //! blob storage, ownership lookup, message binding, orphan sweep.
 
 use kubeclaw_store::attachment::{
-    bind_attachments, fetch_blob_bytes, fetch_owned_blob, insert_blob, sweep_orphaned_blobs,
-    BlobGone,
+    bind_attachments, fetch_blob_bytes, fetch_owned_blob, insert_blob, store_outbound_attachments,
+    sweep_orphaned_blobs, BlobGone, NewOutboundBlob,
 };
 use kubeclaw_store::conversation::{
-    append_user_message_with_attachments, load_or_create_conversation,
+    append_message, append_user_message_with_attachments, load_or_create_conversation,
 };
 use sqlx::PgPool;
 
@@ -428,5 +428,224 @@ async fn re_uploading_an_old_unreferenced_blob_survives_the_sweep_that_follows()
         fetch_blob_bytes(&pool, "chan-reup", SHA_A).await.unwrap(),
         Some(b"abc".to_vec()),
         "the stored bytes are not overwritten"
+    );
+}
+
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// An assistant message in a fresh conversation of `chan`, returning (conv, message id).
+async fn assistant_message(
+    pool: &PgPool,
+    chan: &str,
+) -> (kubeclaw_store::conversation::ConversationId, i64) {
+    let conv = load_or_create_conversation(pool, chan, "conv-out")
+        .await
+        .unwrap();
+    let id = append_message(
+        pool,
+        conv,
+        "assistant",
+        &serde_json::json!([{"type": "text", "text": "done"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    (conv, id)
+}
+
+#[tokio::test]
+async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-out").await;
+    let (_conv, msg) = assistant_message(&pool, "chan-out").await;
+    let rows = store_outbound_attachments(
+        &pool,
+        "chan-out",
+        msg,
+        &[
+            NewOutboundBlob {
+                sha256: SHA_A,
+                mime: "image/png",
+                bytes: b"abc",
+            },
+            NewOutboundBlob {
+                sha256: SHA_B,
+                mime: "text/plain",
+                bytes: b"hello",
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.sha256.as_str(), r.size))
+            .collect::<Vec<_>>(),
+        vec![(SHA_A, 3), (SHA_B, 5)]
+    );
+    let linked: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT sha256, ord FROM message_attachment WHERE message_id = $1 ORDER BY ord",
+    )
+    .bind(msg)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, vec![(SHA_A.to_string(), 0), (SHA_B.to_string(), 1)]);
+
+    // A sweep that is old enough to reap an UNLINKED blob must not touch these.
+    // Positive control: an unlinked blob of the same age IS reaped.
+    insert_blob(&pool, "chan-out", &"c".repeat(64), "image/png", 1, b"z")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE blob SET created_at = now() - interval '2 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_orphaned_blobs(&pool).await.unwrap(),
+        1,
+        "only the unlinked control is swept"
+    );
+    assert!(fetch_owned_blob(&pool, "chan-out", SHA_A)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(fetch_owned_blob(&pool, "chan-out", SHA_B)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn an_existing_blob_keeps_its_stored_mime_and_size() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-keep").await;
+    insert_blob(&pool, "chan-keep", SHA_A, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let (_conv, msg) = assistant_message(&pool, "chan-keep").await;
+    let rows = store_outbound_attachments(
+        &pool,
+        "chan-keep",
+        msg,
+        &[NewOutboundBlob {
+            sha256: SHA_A,
+            mime: "image/gif",
+            bytes: b"xyz",
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (rows[0].mime.as_str(), rows[0].size),
+        ("image/png", 3),
+        "A5: the stored row wins"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-rb").await;
+    let (_conv, msg) = assistant_message(&pool, "chan-rb").await;
+    // 5 MiB + 1 violates the blob size CHECK: the second insert fails.
+    let oversized = vec![7u8; 5 * 1024 * 1024 + 1];
+    let err = store_outbound_attachments(
+        &pool,
+        "chan-rb",
+        msg,
+        &[
+            NewOutboundBlob {
+                sha256: SHA_A,
+                mime: "image/png",
+                bytes: b"abc",
+            },
+            NewOutboundBlob {
+                sha256: SHA_B,
+                mime: "image/png",
+                bytes: &oversized,
+            },
+        ],
+    )
+    .await;
+    assert!(err.is_err());
+    let blobs: i64 = sqlx::query_scalar("SELECT count(*) FROM blob")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM message_attachment")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (blobs, links),
+        (0, 0),
+        "nothing from the failed call survives"
+    );
+    // Positive control: the same call without the poison blob stores and links.
+    let ok = store_outbound_attachments(
+        &pool,
+        "chan-rb",
+        msg,
+        &[NewOutboundBlob {
+            sha256: SHA_A,
+            mime: "image/png",
+            bytes: b"abc",
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.len(), 1);
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM message_attachment")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 1);
+}
+
+#[tokio::test]
+async fn an_empty_batch_is_a_noop_and_deleting_the_conversation_frees_the_bytes() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-del").await;
+    let (conv, msg) = assistant_message(&pool, "chan-del").await;
+    assert!(store_outbound_attachments(&pool, "chan-del", msg, &[])
+        .await
+        .unwrap()
+        .is_empty());
+    store_outbound_attachments(
+        &pool,
+        "chan-del",
+        msg,
+        &[NewOutboundBlob {
+            sha256: SHA_A,
+            mime: "image/png",
+            bytes: b"abc",
+        }],
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE blob SET created_at = now() - interval '2 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_orphaned_blobs(&pool).await.unwrap(),
+        0,
+        "linked: kept"
+    );
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM message_attachment")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 0, "the links cascade with the conversation");
+    assert_eq!(
+        sweep_orphaned_blobs(&pool).await.unwrap(),
+        1,
+        "the now-unreferenced bytes are reclaimed"
     );
 }
