@@ -464,6 +464,7 @@ mod tests {
             threads: false,
             reactions: false,
             max_message_bytes: 65_536,
+            ..Default::default()
         }
     }
 
@@ -473,6 +474,7 @@ mod tests {
             text: format!("reply for {turn_id}"),
             attachments: vec![],
             error: None,
+            ..Default::default()
         }
     }
 
@@ -707,6 +709,7 @@ mod tests {
                     text: "x".to_string(),
                     attachments: vec![],
                     error: None,
+                    ..Default::default()
                 },
             ),
             RouteOutcome::Buffered,
@@ -746,6 +749,7 @@ mod tests {
                     text: "x".to_string(),
                     attachments: vec![],
                     error: None,
+                    ..Default::default()
                 },
             ),
             RouteOutcome::Delivered,
@@ -796,6 +800,7 @@ mod tests {
                     text: "x".to_string(),
                     attachments: vec![],
                     error: None,
+                    ..Default::default()
                 },
             ),
             RouteOutcome::Buffered,
@@ -835,6 +840,7 @@ mod tests {
                     text: "x".to_string(),
                     attachments: vec![],
                     error: None,
+                    ..Default::default()
                 },
             ),
             RouteOutcome::Delivered,

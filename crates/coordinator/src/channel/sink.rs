@@ -127,6 +127,7 @@ impl OutboundSink for RegistryOutboundSink {
                     code: "turn_error".to_string(),
                     message,
                 }),
+                ..Default::default()
             },
         ))
     }
@@ -145,6 +146,7 @@ mod tests {
             threads: false,
             reactions: false,
             max_message_bytes: 65_536,
+            ..Default::default()
         }
     }
 

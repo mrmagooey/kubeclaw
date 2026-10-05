@@ -121,6 +121,7 @@ impl Config {
                 threads: false,
                 reactions: false,
                 max_message_bytes: 4096,
+                ..Default::default()
             }),
         }
     }
@@ -665,6 +666,7 @@ mod tests {
                     text: text.to_string(),
                     attachments: vec![],
                     error,
+                    ..Default::default()
                 },
             )),
         }

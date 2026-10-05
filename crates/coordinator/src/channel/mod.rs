@@ -1037,6 +1037,7 @@ fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, messa
                 code: "turn_setup_failed".to_string(),
                 message: message.to_string(),
             }),
+            ..Default::default()
         },
     );
 }
@@ -1230,6 +1231,7 @@ mod session_guard_tests {
                 text: "x".into(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         );
         assert_eq!(outcome, RouteOutcome::Buffered);

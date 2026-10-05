@@ -161,6 +161,7 @@ impl ChannelService for FakeCoordinator {
                 text: REPLY_TEXT.to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             };
             let _ = tx
                 .send(Ok(CoordinatorMsg {

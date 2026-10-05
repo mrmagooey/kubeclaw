@@ -475,6 +475,7 @@ async fn handle_inbound(
             text: reply_text,
             attachments: vec![],
             error: None,
+            ..Default::default()
         }))))
         .await
         .is_ok();

@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
             threads: false,
             reactions: false,
             max_message_bytes: 65_536,
+            ..Default::default()
         }),
     };
 

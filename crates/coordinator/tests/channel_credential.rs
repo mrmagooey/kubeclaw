@@ -143,6 +143,7 @@ fn features() -> Features {
         threads: false,
         reactions: false,
         max_message_bytes: 65_536,
+        ..Default::default()
     }
 }
 
@@ -152,6 +153,7 @@ fn end(turn_id: &str) -> OutboundEnd {
         text: "x".to_string(),
         attachments: vec![],
         error: None,
+        ..Default::default()
     }
 }
 

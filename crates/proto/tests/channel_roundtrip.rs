@@ -1,4 +1,7 @@
-use kubeclaw_proto::channel::{channel_msg, ChannelMsg, Inbound, SignedRequest};
+use kubeclaw_proto::channel::{
+    channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, CoordinatorMsg, Features, Inbound,
+    Link, OutboundEnd, SignedRequest,
+};
 use prost::Message;
 use std::collections::HashMap;
 
@@ -103,3 +106,57 @@ fn inbound_without_a_signed_request_still_roundtrips_to_none() {
 // `native_identity` through the actual gRPC `handle_inbound` path (e.g.
 // `an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dropped`),
 // so a regression in the prefixing logic itself is caught there, not here.
+
+/// G3: `OutboundEnd.consulted_links` (field 5) and `attachments` survive a
+/// round trip with every member intact, in order.
+#[test]
+fn outbound_end_with_links_and_attachments_survives_a_roundtrip() {
+    let msg = CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::OutboundEnd(OutboundEnd {
+            turn_id: "t1".into(),
+            text: "done".into(),
+            attachments: vec![AttachmentRef {
+                uri: format!("blob:sha256:{}", "ab".repeat(32)),
+                mime: "image/png".into(),
+                size: 70,
+                sha256: "ab".repeat(32),
+            }],
+            error: None,
+            consulted_links: vec![
+                Link {
+                    uri: "https://example.com/a".into(),
+                    title: "A".into(),
+                },
+                Link {
+                    uri: "http://example.org/b?x=1#f".into(),
+                    title: String::new(),
+                },
+            ],
+        })),
+    };
+    let back = CoordinatorMsg::decode(&msg.encode_to_vec()[..]).expect("decode");
+    assert_eq!(msg, back);
+}
+
+/// G3: an OLD adapter's `Features` (fields 1-5 only, no field 6) decodes with
+/// `consulted_links == false` — "not declared". The bytes are hand-built so the
+/// test cannot be satisfied by the new encoder: streaming=true (0x08 0x01),
+/// attachments=true (0x10 0x01), max_message_bytes=65536 (0x28 0x80 0x80 0x04).
+#[test]
+fn features_from_an_old_adapter_decode_as_consulted_links_false() {
+    let old: [u8; 8] = [0x08, 0x01, 0x10, 0x01, 0x28, 0x80, 0x80, 0x04];
+    let f = Features::decode(&old[..]).expect("decode old-shape Features");
+    assert!(f.streaming && f.attachments, "fields 1-2 still decode");
+    assert_eq!(f.max_message_bytes, 65_536);
+    assert!(
+        !f.consulted_links,
+        "an undeclared feature must read as false"
+    );
+    // Positive control: a new adapter that declares it round-trips as true.
+    let new = Features {
+        consulted_links: true,
+        ..f
+    };
+    let back = Features::decode(&new.encode_to_vec()[..]).unwrap();
+    assert!(back.consulted_links);
+}
