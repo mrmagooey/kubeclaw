@@ -1738,6 +1738,16 @@ docs/plans/2026-10-05-v2-rich-results.md); gates and merge pending.
      session of an instance (and anyone holding its credential) can fetch every
      blob of that instance by hash. An adapter serving several conversations
      must authorize by conversation itself before handing bytes to a user.
+151. **`finish_turn` stores up to 10 MiB per turn even for channels that never
+     declared `Features.attachments`.** Blobs are stored and linked before the
+     features gate (which only drops the refs from the end), and there is no
+     per-principal storage quota yet (links risk 84), so any granted tool can
+     grow the database this way. Cheap follow-up: thread the features into
+     `finish_turn` and skip storage when the channel cannot render attachments.
+152. **A backlog behind a live-but-full session drains only on the next
+     route/attach/promotion.** There is no wake when the receiver drains, so
+     pending replies queued behind a full channel wait for the next event that
+     runs the drain loop.
 
 ---
 

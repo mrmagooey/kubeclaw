@@ -197,7 +197,9 @@ are presented raw; the coordinator verifies. A channel whose verification is
 `register_first`, `native_identity_unnamespaced`, `feature_negotiation_honoured`,
 `idempotency_dedup`, `reconnect_after_drop`, `max_message_bytes_respected`,
 `missing_credential_rejected`, `attachments_feature_honoured`,
-`consulted_links_feature_honoured`. It is passive: it proves protocol survival
+`consulted_links_feature_honoured`. It is passive (the last two only prove your
+adapter survived a reply carrying an attachment ref / a consulted link, not that
+it rendered them): it proves protocol survival
 (for the feature checks, only that the harness's reply could still be sent), not
 rendering. The rendering proof for your own surface is yours to write; see
 `conformance/channel/tests/reference_adapter.rs` for how the reference adapter

@@ -80,8 +80,10 @@ pub const IDEMPOTENCY_DEDUP: &str = "idempotency_dedup";
 pub const RECONNECT_AFTER_DROP: &str = "reconnect_after_drop";
 pub const MAX_MESSAGE_BYTES: &str = "max_message_bytes_respected";
 pub const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
-/// Like `FEATURE_NEGOTIATION`, these two only prove the harness could still
-/// deliver the reply (R12); rendering is proven in `tests/reference_adapter.rs`.
+/// PASSIVE, like `FEATURE_NEGOTIATION`: these two only prove the adapter
+/// SURVIVED a reply whose `OutboundEnd` carried an attachment / consulted link
+/// (the harness could still deliver it, R12). They do NOT prove the adapter
+/// rendered either; that proof is yours, see `tests/reference_adapter.rs`.
 pub const ATTACHMENTS_NEGOTIATION: &str = "attachments_feature_honoured";
 pub const CONSULTED_LINKS_NEGOTIATION: &str = "consulted_links_feature_honoured";
 

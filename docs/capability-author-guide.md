@@ -425,6 +425,12 @@ fails closed) delivers nothing.
 | Links per turn | 20 |
 | Link URI / title | 2048 bytes / 200 characters |
 
+These are the coordinator's ceilings. A capability (MCP) tool response is
+additionally capped at 1 MiB in total by the coordinator's capability MCP
+client, base64 and JSON framing included, so an image returned by a capability
+is at most about 768 KiB decoded. The 5 MiB per-attachment and 16 MiB
+per-result figures are reachable only by registry Job tools.
+
 **What the model sees.** All text blocks, in order, joined by newlines. An
 `image/png|jpeg|gif|webp` the model may see is passed to a vision-capable model
 as an image **for that turn only**; in later turns the history shows

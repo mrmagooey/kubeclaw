@@ -915,6 +915,16 @@ directive and the real `capability-echo` `rich` tool (`echo__rich`):
      session of an instance (and anyone holding its credential) can fetch every
      blob of that instance by hash. An adapter serving several conversations
      must authorize by conversation itself before handing bytes to a user.
+151. **`finish_turn` stores up to 10 MiB per turn even for channels that never
+     declared `Features.attachments`.** Blobs are stored and linked before the
+     features gate (which only drops the refs from the end), and there is no
+     per-principal storage quota yet (links risk 84), so any granted tool can
+     grow the database this way. Cheap follow-up: thread the features into
+     `finish_turn` and skip storage when the channel cannot render attachments.
+152. **A backlog behind a live-but-full session drains only on the next
+     route/attach/promotion.** There is no wake when the receiver drains, so
+     pending replies queued behind a full channel wait for the next event that
+     runs the drain loop.
 
 Risk 130 is **resolved** by G8 (§8) and rewritten in place; risk 143 is
 **resolved** (registry Job results are wrapped by `wrap_non_mcp`).
@@ -947,3 +957,20 @@ Review-time evolutions of the implementation (the code is authoritative):
   channel keeps the remaining pending replies in order.
 - **C6.** Link URIs also reject backslashes; titles also convert whitespace to
   spaces and drop Unicode format/bidi characters.
+- **C7.** C4 now also holds for capability (MCP) tools: the capability client
+  parses `isError` fail-closed (only absent or JSON `false` is success); it
+  previously coerced a non-boolean to `false` before normalisation.
+- **C8.** An image on an `isError` result is never attached for the model (the
+  placeholder text only), and `attach_turn_images` attaches only to
+  `tool_result` rows persisted in the current turn (id after the turn-start
+  boundary), so a reused `tool_use_id` cannot reach an older history row.
+- **C9.** When an outbound blob dedupes onto an existing row whose stored mime
+  is outside `ALLOWED_MIME` (e.g. an earlier inbound upload), the returned
+  `AttachmentRef.mime` is `application/octet-stream`, matching what the blob
+  GET serves.
+- **C10.** `drain_pending`, on a session channel that closes mid-drain,
+  re-queues the unsent message at the front and stops, keeping the backlog
+  (instead of discarding it).
+- **C11.** The fake-llm reference provider reports an unmeasurable tool-result
+  image as an explicit `image:INVALID(<reason>)` marker, never as a plausible
+  length or mime.
