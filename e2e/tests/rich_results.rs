@@ -209,9 +209,7 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
     let via_b = adapter_b.say(NATIVE_USER, "conv-rich-7", "hello via b", "rich-7")?;
     assert!(via_b.contains("hello via b"), "{via_b}");
     let promoted = |l: &str| {
-        l.contains("promoted live channel session")
-            && l.contains("instance_id=rich-http")
-            && !l.contains("rich-http-noatt")
+        l.contains("promoted live channel session") && l.contains("instance_id=\"rich-http\"")
     };
     let before = count_matching_log_lines("coordinator", promoted)?;
     drop(adapter_b); // kills the process: the coordinator sees its stream end
