@@ -1,5 +1,6 @@
-//! `POST /v1/messages` (spec §4.8). Task 9: request validation (§4.7 step 3a)
-//! and the handler; the upstream call is a verbatim pass-through (§4.8).
+//! `POST /v1/messages` (spec §4.8): request validation (§4.7 step 3a), the `Messages` operation
+//! (the shared handler, forward, pass-through and SSE tee live in `operation.rs`), the capped
+//! body read and the duplicate-key guards shared with `/v1/embeddings` and `/mcp`.
 use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
 use super::{GatewayConfig, GatewayState, Target, BODY_CAP_BYTES};

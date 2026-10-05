@@ -326,6 +326,29 @@ async fn raw_http(addr: std::net::SocketAddr, head: &str, chunked_len: Option<us
 /// 200 is the "passed every check" status.
 const PASSED: u16 = 200;
 
+/// Shared by the `/v1/messages` and `/v1/embeddings` pre-auth tests: the JSON object inside a
+/// raw HTTP response (works for chunked framing too).
+fn json_in(raw: &str) -> Value {
+    serde_json::from_str(&raw[raw.find('{').expect("a JSON body")..=raw.rfind('}').unwrap()])
+        .unwrap()
+}
+
+/// Declares an over-cap Content-Length on `path` (no body byte is ever sent, no token) and
+/// returns the raw response, asserted to be a 413.
+async fn declared_over_cap_413(gw: &Gw, path: &str) -> String {
+    let raw = raw_http(
+        gw.addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1
+        ),
+        None,
+    )
+    .await;
+    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
+    raw
+}
+
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     kubeclaw_test_support::fresh_db().await
 }
@@ -858,16 +881,7 @@ async fn body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped() {
     // Deterministic: the over-cap Content-Length is declared in the headers
     // and no body byte is ever sent.
     let too_large_logged = log_count("request_too_large");
-    let raw = raw_http(
-        gw.addr,
-        &format!(
-            "POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1
-        ),
-        None,
-    )
-    .await;
-    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
+    let raw = declared_over_cap_413(&gw, "/v1/messages").await;
     assert!(raw.contains("request_too_large"), "{raw}");
     assert_eq!(
         log_count("request_too_large"),
@@ -882,17 +896,7 @@ async fn body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped() {
     )
     .await;
     assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
-    let body413: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}").trim())
-        .or_else(|_| {
-            // chunked response framing: take the JSON object between the braces
-            let t = raw
-                .find('{')
-                .zip(raw.rfind('}'))
-                .map(|(i, j)| &raw[i..=j])
-                .unwrap_or("{}");
-            serde_json::from_str::<Value>(t)
-        })
-        .unwrap();
+    let body413 = json_in(&raw);
     assert_eq!(
         (body413["type"].as_str(), body413["error"]["type"].as_str()),
         (Some("error"), Some("request_too_large"))
@@ -3688,7 +3692,6 @@ async fn embeddings_input_validation_runs_before_the_database_steps() {
     assert_eq!((s, code_of(&v).as_str()), (403, "via_unknown"), "{v}");
 }
 
-/// Mutation 2 (charge `llm_call` instead) must make this fail.
 /// Shared by the `llm_call` and `embedding_call` tests: a channel-keyed bucket of `kind`
 /// (here on `chan2`, 1 token) exhausts independently of any principal bucket. Extracted from the
 /// inline tail of `llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent`, which
@@ -3715,6 +3718,7 @@ where
     assert_eq!(call(tok).await, 429, "chan2's own bucket ran dry");
 }
 
+/// Mutation 2 (charge `llm_call` instead) must make this fail.
 #[tokio::test]
 async fn embedding_call_is_charged_not_llm_call_and_the_channel_bucket_is_independent() {
     let gw = start(cfg_emb(), None).await;
@@ -4162,23 +4166,10 @@ async fn embeddings_pre_auth_refusals_are_openai_shaped_and_unknown_routes_stay_
     .await;
     let raw = String::from_utf8_lossy(&out).to_string();
     assert!(read.is_ok() && raw.starts_with("HTTP/1.1 408"), "{raw}");
-    let j: Value =
-        serde_json::from_str(&raw[raw.find('{').unwrap()..=raw.rfind('}').unwrap()]).unwrap();
-    openai(&j, "invalid_request_error", "request_timeout");
+    openai(&json_in(&raw), "invalid_request_error", "request_timeout");
     // 413: over-cap Content-Length declared, no body sent, no token.
-    let raw = raw_http(
-        gw.addr,
-        &format!(
-            "POST /v1/embeddings HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1
-        ),
-        None,
-    )
-    .await;
-    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
-    let j: Value =
-        serde_json::from_str(&raw[raw.find('{').unwrap()..=raw.rfind('}').unwrap()]).unwrap();
-    openai(&j, "invalid_request_error", "request_too_large");
+    let raw = declared_over_cap_413(&gw, "/v1/embeddings").await;
+    openai(&json_in(&raw), "invalid_request_error", "request_too_large");
     // Unknown routes and wrong methods stay Anthropic-shaped, even next to the new route.
     let client = reqwest::Client::new();
     for resp in [

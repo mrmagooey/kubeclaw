@@ -3,6 +3,8 @@
 -- every EXISTING service principal the default embedding_call bucket (a named
 -- principal without a bucket is unrestricted; mint/rotate only ensures the
 -- bucket on the NEXT call). Defaults mirror llm_call: capacity 60, refill 60/h.
+-- Locking: the DROP/ADD CONSTRAINT pair takes a brief ACCESS EXCLUSIVE lock on quota_bucket and
+-- ADD re-validates every row (a small table); quota admission waits for it, nothing else does.
 ALTER TABLE quota_bucket DROP CONSTRAINT quota_bucket_kind_check;
 ALTER TABLE quota_bucket ADD CONSTRAINT quota_bucket_kind_check CHECK (kind IN
   ('llm_turn','tool_invocation','schedule_create','schedule_fire','llm_call','embedding_call'));

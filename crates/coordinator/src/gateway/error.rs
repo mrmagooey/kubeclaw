@@ -558,6 +558,45 @@ mod tests {
                 "gateway_timeout",
             ),
         ];
+        // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
+        // compile here until it is given an index AND a row in the table above.
+        let index = |r: &Reason| match r {
+            Reason::NoToken => 0,
+            Reason::ConflictingCredentials => 1,
+            Reason::BadToken => 2,
+            Reason::TurnEnded => 3,
+            Reason::TokenRevoked => 4,
+            Reason::DepthExceeded => 5,
+            Reason::PrincipalDisabled => 6,
+            Reason::ViaUnknown => 7,
+            Reason::NotDeclared => 8,
+            Reason::NotPermitted => 9,
+            Reason::HookNotCallable => 10,
+            Reason::WrongKind => 11,
+            Reason::AnonymousDenied => 12,
+            Reason::TargetUnknown => 13,
+            Reason::BudgetExceeded => 14,
+            Reason::QuotaExceeded { .. } => 15,
+            Reason::ConcurrencyCap => 16,
+            Reason::BodyTooLarge => 17,
+            Reason::BodyReadTimeout => 18,
+            Reason::InvalidRequest(_) => 19,
+            Reason::ModelNotAllowed => 20,
+            Reason::UpstreamTransport => 21,
+            Reason::GatewayTimeout => 22,
+            Reason::Internal => 23,
+            Reason::NotFound => 24,
+            Reason::MethodNotAllowed => 25,
+            Reason::OperationNotConfigured => 26,
+            Reason::UpstreamResponseTooLarge => 27,
+        };
+        let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
+        covered.sort_unstable();
+        assert_eq!(
+            covered,
+            (0..28).collect::<Vec<_>>(),
+            "every Reason has exactly one row"
+        );
         for (reason, status, ty, code) in rows {
             let resp = reason.render(ErrorShape::OpenAi);
             assert_eq!(resp.status(), *status, "{reason:?}");

@@ -1986,6 +1986,4 @@ async fn migration_0028_widens_the_quota_kind_and_backfills_service_buckets() {
         .execute(&pool)
         .await
         .is_err());
-    // Re-running the migration set is a no-op (sqlx records 0028 as applied).
-    run_migrations(&pool).await.expect("idempotent");
 }

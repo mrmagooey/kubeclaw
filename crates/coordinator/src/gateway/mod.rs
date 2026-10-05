@@ -117,14 +117,7 @@ fn embeddings_from_lookup(
         valid_upstream_path(&path),
         "{EMBEDDINGS_PATH_ENV} must start with one '/', be at most 256 bytes of [A-Za-z0-9/_.~-] and have no '..', empty or '.' segment"
     );
-    let models: Vec<String> = set(EMBEDDINGS_MODELS_ENV)
-        .map(|s| {
-            s.split(',')
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let models = parse_models(set(EMBEDDINGS_MODELS_ENV));
     anyhow::ensure!(
         !models.is_empty(),
         "{EMBEDDINGS_MODELS_ENV} must list at least one model when {EMBEDDINGS_UPSTREAM_ENV} is set"
@@ -162,7 +155,18 @@ pub struct GatewayConfig {
     pub embeddings: Option<EmbeddingsConfig>,
 }
 
-fn parse_num<T: std::str::FromStr + PartialOrd>(
+/// A comma-separated model list: trimmed, empty entries dropped.
+fn parse_models(raw: Option<String>) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_num<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
     name: &str,
     raw: Option<String>,
     default: T,
@@ -179,7 +183,7 @@ where
                 .parse()
                 .map_err(|e| anyhow::anyhow!("{name} must be a positive integer: {e}"))?;
             if v < min {
-                anyhow::bail!("{name} must be at least the minimum allowed value");
+                anyhow::bail!("{name} must be at least {min}");
             }
             Ok(v)
         }
@@ -188,14 +192,7 @@ where
 
 impl GatewayConfig {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
-        let allowed_models = get("KUBECLAW_GATEWAY_ALLOWED_MODELS")
-            .map(|s| {
-                s.split(',')
-                    .map(|m| m.trim().to_string())
-                    .filter(|m| !m.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let allowed_models = parse_models(get("KUBECLAW_GATEWAY_ALLOWED_MODELS"));
         Ok(GatewayConfig {
             allowed_models,
             max_tokens_cap: parse_num(
@@ -905,7 +902,13 @@ mod tests {
             with(PATH, format!("/{}", "a".repeat(256)).as_str()).is_err(),
             ">256 bytes"
         );
-        assert!(with(MAXB, "1023").is_err());
+        assert!(
+            with(MAXB, "1023")
+                .unwrap_err()
+                .to_string()
+                .contains("at least 1024"),
+            "the floor error names the floor"
+        );
         assert!(with(MAXB, "1024").is_ok());
         assert!(with(MAXB, "16777216").is_ok());
         assert!(with(MAXB, "16777217").is_err());
