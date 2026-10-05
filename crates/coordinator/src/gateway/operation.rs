@@ -4,7 +4,7 @@
 //! generic upstream forward, the response pass-through, the buffered cap, the SSE tee and
 //! the completion log. An operation supplies only what differs (`Operation`).
 use super::error::{ErrorShape, Reason};
-use super::messages::read_capped_body;
+use super::wire::read_capped_body;
 use super::{admit, authenticate, GatewayConfig, GatewayState, Target};
 use crate::llm::upstream::{UpstreamError, UpstreamRoute};
 use crate::quota::QuotaKind;

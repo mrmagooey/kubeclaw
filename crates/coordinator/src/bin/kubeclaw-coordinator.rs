@@ -406,7 +406,7 @@ async fn run_server_inner(
     config
         .gateway
         .check_catalog(&catalog)
-        .context("checking the gateway embeddings upstream against the broker catalog")?;
+        .context("checking the gateway operation upstreams against the broker catalog")?;
 
     let drifted = kubeclaw_coordinator::admin::catalog_drift::find_catalog_drift(&pool, &catalog)
         .await

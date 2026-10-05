@@ -3,11 +3,11 @@
 //! body read and the duplicate-key guards shared with `/v1/embeddings` and `/mcp`.
 use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
-use super::{GatewayConfig, GatewayState, Target, BODY_CAP_BYTES};
+use super::wire::has_duplicate_top_level_key;
+use super::{GatewayConfig, GatewayState, Target};
 use crate::llm::anthropic::{ANTHROPIC_API_VERSION, ANTHROPIC_CREDENTIAL};
 use crate::llm::upstream::UpstreamRoute;
 use crate::quota::QuotaKind;
-use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
@@ -15,110 +15,6 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 pub(crate) struct ParsedRequest {
     pub model: String,
     pub stream: bool,
-}
-
-/// Parser-differential guard. `serde_json::Value` keeps the LAST of a repeated
-/// key, but the original bytes are forwarded verbatim and the upstream may honour
-/// the FIRST, so a duplicate `model`/`max_tokens` could pass the allow-list and
-/// cap here yet run differently there. Any repeated TOP-LEVEL key is refused.
-/// With `CHECK_PARAMS` (the `/mcp` variant) a repeated key inside the top-level
-/// `params` object is refused too, since it carries the authorization-relevant
-/// `name`. Every other nested object (e.g. inside `messages` or `tools`) is
-/// never inspected by the gateway, so repeats there cannot change an
-/// authorization decision. The body is not re-serialized.
-struct UniqueTopLevelKeys<const CHECK_PARAMS: bool>;
-
-/// A nested value checked for repeated keys when it is an object (anything else passes).
-struct UniqueKeysIfObject;
-
-macro_rules! accept_scalars {
-    ($($f:ident($t:ty)),*) => {$(
-        fn $f<E>(self, _: $t) -> Result<Self::Value, E> { Ok(UniqueKeysIfObject) }
-    )*};
-}
-
-impl<'de> serde::Deserialize<'de> for UniqueKeysIfObject {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = UniqueKeysIfObject;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            accept_scalars!(
-                visit_bool(bool),
-                visit_i64(i64),
-                visit_u64(u64),
-                visit_f64(f64),
-                visit_str(&str)
-            );
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueKeysIfObject)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut s: A,
-            ) -> Result<Self::Value, A::Error> {
-                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(UniqueKeysIfObject)
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut m: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut seen = std::collections::HashSet::new();
-                while let Some(k) = m.next_key::<String>()? {
-                    if !seen.insert(k) {
-                        return Err(serde::de::Error::custom("duplicate key"));
-                    }
-                    m.next_value::<serde::de::IgnoredAny>()?;
-                }
-                Ok(UniqueKeysIfObject)
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-impl<'de, const CHECK_PARAMS: bool> serde::Deserialize<'de> for UniqueTopLevelKeys<CHECK_PARAMS> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V<const P: bool>;
-        impl<'de, const P: bool> serde::de::Visitor<'de> for V<P> {
-            type Value = UniqueTopLevelKeys<P>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut m: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut seen = std::collections::HashSet::new();
-                while let Some(k) = m.next_key::<String>()? {
-                    let is_params = P && k == "params";
-                    if !seen.insert(k) {
-                        return Err(serde::de::Error::custom("duplicate key"));
-                    }
-                    if is_params {
-                        m.next_value::<UniqueKeysIfObject>()?;
-                    } else {
-                        m.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(UniqueTopLevelKeys)
-            }
-        }
-        d.deserialize_map(V::<CHECK_PARAMS>)
-    }
-}
-
-pub(crate) fn has_duplicate_top_level_key(body: &[u8]) -> bool {
-    serde_json::from_slice::<UniqueTopLevelKeys<false>>(body).is_err()
-}
-
-/// `/mcp` variant: also refuses a repeated key inside the `params` object, which
-/// carries the authorization-relevant `name` (same parser-differential reasoning).
-pub(crate) fn has_duplicate_key_in_request_or_params(body: &[u8]) -> bool {
-    serde_json::from_slice::<UniqueTopLevelKeys<true>>(body).is_err()
 }
 
 /// §4.7 step 3a / §4.8: the body must parse as a JSON object; `model` a
@@ -165,62 +61,6 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequ
         model: model.to_string(),
         stream: obj.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
     })
-}
-
-/// `to_bytes` reports over-cap as a `LengthLimitError` somewhere in the source
-/// chain; everything else is the client's transport failing.
-fn classify_read_error(e: &axum::Error) -> Reason {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(err) = cur {
-        if err.to_string().contains("length limit exceeded") {
-            return Reason::BodyTooLarge;
-        }
-        cur = err.source();
-    }
-    Reason::InvalidRequest("invalid_request_error: the request body could not be read")
-}
-
-/// Step 1's body read, shared with `/mcp`. A declared Content-Length over the cap is
-/// refused without reading a byte. The caller's in-flight permit is held across the
-/// read, so it has a deadline (slowloris). Over-cap -> 413; a stalled client -> 408;
-/// any other read error (client abort, malformed framing) -> 400. No whole-request
-/// timeout: SSE streams.
-pub(crate) async fn read_capped_body(
-    state: &GatewayState,
-    headers: &HeaderMap,
-    body: Body,
-) -> Result<bytes::Bytes, Reason> {
-    let declared_len = headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if declared_len.is_some_and(|n| n > BODY_CAP_BYTES as u64) {
-        tracing::warn!(
-            reason = Reason::BodyTooLarge.code(),
-            "gateway request refused"
-        );
-        return Err(Reason::BodyTooLarge);
-    }
-    match tokio::time::timeout(
-        state.body_read_timeout,
-        axum::body::to_bytes(body, BODY_CAP_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(b)) => Ok(b),
-        Ok(Err(e)) => {
-            let reason = classify_read_error(&e);
-            tracing::warn!(reason = reason.code(), "gateway request refused");
-            Err(reason)
-        }
-        Err(_elapsed) => {
-            tracing::warn!(
-                reason = Reason::BodyReadTimeout.code(),
-                "gateway request refused"
-            );
-            Err(Reason::BodyReadTimeout)
-        }
-    }
 }
 
 pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -340,31 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_detector_checks_only_the_top_level() {
-        assert!(has_duplicate_top_level_key(br#"{"a":1,"a":2}"#));
-        assert!(has_duplicate_top_level_key(
-            br#"{"model":"x","b":{"c":1},"model":"y"}"#
-        ));
-        assert!(!has_duplicate_top_level_key(br#"{"a":1,"b":2}"#));
-        assert!(has_duplicate_key_in_request_or_params(
-            br#"{"params":{"name":1,"name":2}}"#
-        ));
-        assert!(has_duplicate_key_in_request_or_params(
-            br#"{"params":1,"params":2}"#
-        ));
-        assert!(!has_duplicate_key_in_request_or_params(
-            br#"{"params":{"name":1},"x":{"k":1,"k":2}}"#
-        ));
-        assert!(!has_duplicate_key_in_request_or_params(
-            br#"{"params":[1,{"a":1}],"id":null}"#
-        ));
-        assert!(!has_duplicate_top_level_key(
-            br#"{"params":{"name":1,"name":2}}"#
-        ));
-        // nested repeats are allowed (top-level only)
-        assert!(!has_duplicate_top_level_key(
-            br#"{"m":[{"k":1,"k":2}],"o":{"x":1,"x":2}}"#
-        ));
+    fn a_repeated_top_level_key_is_refused_by_the_messages_validator() {
         assert!(matches!(
             validate(
                 &cfg(),
@@ -436,6 +252,7 @@ mod tests {
             max_depth: 3,
             identity_token_max_bytes: 4096,
             embeddings: None,
+            chat: None,
         }
     }
     fn check(v: serde_json::Value) -> Result<ParsedRequest, Reason> {
@@ -443,24 +260,6 @@ mod tests {
     }
     fn is_invalid(r: Result<ParsedRequest, Reason>) -> bool {
         matches!(r, Err(Reason::InvalidRequest(_)))
-    }
-
-    #[tokio::test]
-    async fn read_errors_are_413_only_for_over_cap_and_400_otherwise() {
-        let over = axum::body::to_bytes(Body::from(vec![0u8; 10]), 5)
-            .await
-            .unwrap_err();
-        assert_eq!(classify_read_error(&over), Reason::BodyTooLarge);
-        // Positive control: the other branch is reachable (a body stream that errors).
-        let broken = Body::from_stream(futures::stream::iter(vec![
-            Ok(bytes::Bytes::from_static(b"ab")),
-            Err(std::io::Error::other("client aborted")),
-        ]));
-        let err = axum::body::to_bytes(broken, 1000).await.unwrap_err();
-        assert!(matches!(
-            classify_read_error(&err),
-            Reason::InvalidRequest(_)
-        ));
     }
 
     #[test]

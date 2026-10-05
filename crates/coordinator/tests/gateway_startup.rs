@@ -134,3 +134,125 @@ fn a_verify_entry_is_not_a_valid_embeddings_upstream() {
         .check_catalog(&catalog(serde_json::json!([verify])))
         .is_err());
 }
+
+const CUP: (&str, &str) = ("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "chat");
+const CMODELS: (&str, &str) = ("KUBECLAW_GATEWAY_CHAT_MODELS", "m");
+
+#[test]
+fn a_bad_chat_config_aborts_startup_and_a_good_one_passes_both_checks() {
+    assert!(cfg(&[CMODELS]).is_err(), "models without an upstream");
+    assert!(cfg(&[CUP]).is_err(), "upstream without models");
+    assert!(cfg(&[
+        ("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "kubeclaw-gateway"),
+        CMODELS
+    ])
+    .is_err());
+    assert!(cfg(&[("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "Bad/Id"), CMODELS]).is_err());
+    assert!(cfg(&[CUP, CMODELS, ("KUBECLAW_GATEWAY_CHAT_PATH", "/a?b=c")]).is_err());
+    let good = cfg(&[CUP, CMODELS]).unwrap();
+    good.check_catalog(&catalog(serde_json::json!([host("chat")])))
+        .unwrap();
+}
+
+#[test]
+fn a_chat_upstream_missing_from_the_catalog_or_not_a_host_entry_aborts_startup() {
+    let good = cfg(&[CUP, CMODELS]).unwrap();
+    let missing = good.check_catalog(&catalog(serde_json::json!([host("other")])));
+    let e = missing.unwrap_err().to_string();
+    assert!(
+        e.contains("names no entry") && e.contains("KUBECLAW_GATEWAY_CHAT_UPSTREAM"),
+        "{e}"
+    );
+    let tunnel = serde_json::json!({"id": "chat", "tunnel_host": "192.0.2.1", "tunnel_port": 9});
+    assert!(good
+        .check_catalog(&catalog(serde_json::json!([tunnel])))
+        .is_err());
+    let verify = serde_json::json!({"id":"chat","algorithm":"hmac_sha256","credential_ref":{"kind":"Secret","name":"n","key":"k"}});
+    assert!(good
+        .check_catalog(&catalog(serde_json::json!([verify])))
+        .is_err());
+    // an embeddings entry present does not satisfy chat: each operation is checked on its own
+    let both = cfg(&[UP, MODELS, CUP, CMODELS]).unwrap();
+    assert!(both
+        .check_catalog(&catalog(serde_json::json!([host("embeddings")])))
+        .is_err());
+    assert!(both
+        .check_catalog(&catalog(serde_json::json!([
+            host("embeddings"),
+            host("chat")
+        ])))
+        .is_ok());
+}
+
+#[test]
+fn one_catalog_entry_may_serve_embeddings_and_chat() {
+    let c = cfg(&[
+        ("KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM", "openai"),
+        MODELS,
+        ("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "openai"),
+        CMODELS,
+    ])
+    .unwrap();
+    c.check_catalog(&catalog(serde_json::json!([host("openai")])))
+        .unwrap();
+}
+
+/// The credential-less warning names the operation (unique ids keep lines apart).
+#[test]
+fn a_chat_upstream_without_a_credential_ref_warns_naming_chat_and_one_with_it_does_not() {
+    let logged = || String::from_utf8(LOGS.0.lock().unwrap().clone()).unwrap();
+    let _ = &*LOGS;
+    let c = |id: &'static str| {
+        GatewayConfig::from_lookup(|k| match k {
+            "KUBECLAW_GATEWAY_CHAT_UPSTREAM" => Some(id.to_string()),
+            "KUBECLAW_GATEWAY_CHAT_MODELS" => Some("m".into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let mut with_ref = host("chat-authed");
+    with_ref["credential_ref"] = serde_json::json!({"kind":"Secret","name":"n","key":"k"});
+    c("chat-authed")
+        .check_catalog(&catalog(serde_json::json!([with_ref])))
+        .unwrap();
+    assert!(
+        !logged().contains("chat-authed"),
+        "positive control: authenticated is silent: {}",
+        logged()
+    );
+    c("chat-bare")
+        .check_catalog(&catalog(serde_json::json!([host("chat-bare")])))
+        .expect("a warning, never an error");
+    let out = logged();
+    let line = out
+        .lines()
+        .find(|l| l.contains("chat-bare"))
+        .unwrap_or_else(|| panic!("no warning: {out}"));
+    assert!(
+        line.contains("WARN") && line.contains("credential_ref"),
+        "{line}"
+    );
+    // The operation is named by a FIELD the entry id cannot satisfy (tracing Debug-quotes it);
+    // positive control: an embeddings upstream reports its own name through the same code.
+    assert!(
+        line.contains(r#"operation="chat""#) && !line.contains(r#"operation="embeddings""#),
+        "{line}"
+    );
+    let emb = GatewayConfig::from_lookup(|k| match k {
+        "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM" => Some("emb-bare-ctl".to_string()),
+        "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS" => Some("m".into()),
+        _ => None,
+    })
+    .unwrap();
+    emb.check_catalog(&catalog(serde_json::json!([host("emb-bare-ctl")])))
+        .unwrap();
+    let out = logged();
+    let eline = out
+        .lines()
+        .find(|l| l.contains("emb-bare-ctl"))
+        .unwrap_or_else(|| panic!("no warning: {out}"));
+    assert!(
+        eline.contains(r#"operation="embeddings""#) && !eline.contains(r#"operation="chat""#),
+        "{eline}"
+    );
+}
