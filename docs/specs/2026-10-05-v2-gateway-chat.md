@@ -149,7 +149,7 @@ retry, redirects never followed.
 
 **Buffered responses** (non-stream, and any non-2xx): read up to
 `max_response_bytes`; over cap ⇒ `502 upstream_response_too_large` and reading
-stops at the cap. For a 2xx body usage is read with a typed lenient parse of
+stops at the cap. For a 2xx body that is a JSON object (an array, even of objects, yields no usage) usage is read with a typed lenient parse of
 the top-level `usage` object: `prompt_tokens`, `completion_tokens` and
 `total_tokens`, each only when a non-negative JSON integer (an ill-typed count
 is omitted, its well-typed siblings kept; a missing or null `usage` omits all).
@@ -162,7 +162,7 @@ splitter (events end at a blank line `\n\n`), and for each event block:
 |---|---|
 | block with no `data:` line (comment `: keep-alive`, `event:`/`id:`/`retry:` only) | ignored |
 | `data: [DONE]` (the sentinel; optional space after the colon; surrounding whitespace trimmed) | ignored: it is not JSON, never parsed, never an error, never usage |
-| `data:` payload that is not a JSON object (garbage, an array, a string) | ignored; never panics, never aborts the caller's stream |
+| `data:` payload that is not a JSON OBJECT (garbage, a string, a number, an array, **including an array of objects such as `[{"total_tokens":4}]`**) | ignored; never panics, never aborts the caller's stream. Only a payload whose first non-blank byte is `{` is parsed, because a derived deserialiser would otherwise read a positional array as the usage struct and invent usage |
 | JSON object whose `usage` is absent or `null` (every content chunk of a stream that requested usage) | ignored |
 | JSON object whose `usage` is an object (the final usage chunk, whose `choices` is `[]`; a provider that repeats usage on every chunk) | the three counts are read as for buffered bodies; if **at least one** is well-typed the event REPLACES the usage seen so far (last wins), otherwise it is ignored |
 | `choices`, `delta`, `finish_reason`, `id`, `model` | never inspected |
@@ -314,8 +314,9 @@ pass-through, usage log. Every refusal after step 3 writes the existing
   `model` (default `fake-chat-1`), a non-empty `messages` array of objects, optional `stream`
   (boolean) and `stream_options.include_usage`; anything else malformed is `400` with a fixed
   text (a loud rejection, never a defaulted reply). Reply text `fake chat reply to: <last
-  message's text>` (a string `content`, or the concatenated `text` parts; a message with neither
-  is `400`). Usage: `prompt_tokens` = 3 × the number of messages, `completion_tokens` = the
+  message's text>`, echoed EXACTLY (no whitespace normalisation), where a message's text is its string `content`, or the
+  `text` parts joined with one space; EVERY message must have one or the other, a message with neither is `400` even when it
+  is not the last. `completion_tokens` counts whitespace-separated words of the reply. Usage: `prompt_tokens` = 3 × the number of messages, `completion_tokens` = the
   number of whitespace-separated words of the reply, `total_tokens` = their sum. Non-stream:
   `{"id":"chatcmpl-fake","object":"chat.completion","created":0,"model":M,"choices":[{"index":0,
   "message":{"role":"assistant","content":R},"finish_reason":"stop"}],"usage":{…}}`. Stream
@@ -423,8 +424,18 @@ upstream at `/chat/v1/chat/completions`):
   `chat_pre_auth_refusals_are_openai_shaped`.
 - `a_callee_declaring_only_chat_gets_a_child_delegation_through_mcp` and `delegation_delivery.rs`
   rows for chat-only `uses`.
+- Listener-level tests of the untrusted UPSTREAM: `chat_junk_upstream_events_still_stream_to_the_client_and_log_no_usage`
+  (junk, non-JSON, non-object, array-of-objects and ill-typed events stream through byte for byte and log no usage;
+  positive control: the same junk plus a usage chunk logs it),
+  `chat_stream_true_with_a_non_2xx_upstream_passes_the_error_through_buffered` (verbatim, never retried, an error body's
+  `usage` never read; control: a 200 streams) and `chat_oversize_response_stops_reading_at_the_cap_and_logs_completion`.
 - The existing `GatewayConfig` struct literals gain `chat: None`; **every other existing gateway test
   must pass unchanged** (the embeddings tests are the regression gate of the generalisation).
+  **Extraction ruling:** an existing embeddings test may be turned into a shared `assert_*` helper (so chat runs the
+  identical assertions) ONLY if every assertion is preserved verbatim (same macros, same expected values, same messages;
+  the parameter substitutions `op.path`/`op.upstream_path`/`op.resource`/`op.log_target`/`(op.body)()`/`(op.cfg)()` are the
+  only edits) and the original test remains as a one-line caller. The plan lists each rewritten test and states
+  "assertions unchanged"; a chat-only strengthening is an ADDITION, never a weakening.
 
 ### 8.3 End to end (minikube; `e2e/tests/capability_composition.rs`, the embeddings tests' helpers generalised)
 
@@ -479,6 +490,8 @@ e2e/manifests` instruction). The implementer compiles the e2e crate but does not
     embeddings and again for chat ⇒ the both-declared Job env test fails.
 15. **Config rules drift.** The chat env path rule is bypassed (the shared `valid_upstream_path` call
     skipped when `env.name == "chat"`) ⇒ the both-operations rule matrix fails.
+16. **Positional array read as usage.** The object-only guard of the usage parser is removed ⇒ the scanner and
+    buffered-usage unit tests and the junk-upstream listener test fail (`[{"total_tokens":4}]` would "have" usage).
 
 ## 10. Accepted risks (continue PROJECT-STATE §4 numbering; highest today is 162)
 
