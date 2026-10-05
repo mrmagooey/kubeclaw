@@ -1116,7 +1116,7 @@ async fn run_turn_body(
 
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = false; // Task 4: deps.llm.supports_images()
-    let mut rich = rich::TurnRichState::default();
+    let mut turn_rich = rich::TurnRichState::default();
     let mut final_text = String::new();
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
@@ -1273,7 +1273,8 @@ async fn run_turn_body(
             // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
-            let normalized = rich::normalize_tool_content(id, &result, &mut rich, images_enabled);
+            let normalized =
+                rich::normalize_tool_content(id, &result, &mut turn_rich, images_enabled);
             let tool_content =
                 serde_json::json!([tool_result_block(id, &normalized.text, normalized.is_error)]);
             match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {

@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{seed_capability, tool};
+use common::{grant_both as grant, seed_capability, tool};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
@@ -72,8 +72,6 @@ async fn insert_channel(pool: &PgPool, id: &str) {
     .await
     .expect("insert channel_instance");
 }
-
-use common::grant_both as grant;
 
 async fn seed_tool_manifest(pool: &PgPool, name: &str) {
     sqlx::query(

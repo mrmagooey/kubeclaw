@@ -7,8 +7,8 @@ mod common;
 
 use base64::Engine;
 use common::{
-    done, grant_both, insert_channel, insert_tool, insert_user, result_text, rich_deps,
-    seed_capability, tool, tool_call, turn_ctx, RecordingSink,
+    done, grant_both, insert_channel, insert_tool, insert_user, result_block, result_text,
+    rich_deps, seed_capability, tool, tool_call, turn_ctx, RecordingSink,
 };
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::FakeLlm;
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const CHAN: &str = "chan-rich";
-pub const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
 
 fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
@@ -241,13 +241,43 @@ async fn an_error_result_keeps_is_error_and_its_text_reaches_the_model() {
         Arc::new(RecordingSink::default()),
     );
     run(&deps, ctx).await;
-    let req = &llm.requests()[1];
-    let block = req
-        .messages
-        .iter()
-        .flat_map(|m| m.content.as_array().into_iter().flatten())
-        .find(|b| b["type"] == "tool_result")
-        .unwrap();
+    let block = result_block(&llm.requests()[1], "c1");
     assert_eq!(block["content"], "boom");
     assert_eq!(block["is_error"], true);
+}
+
+#[tokio::test]
+async fn a_job_error_and_a_job_timeout_keep_is_error_through_the_normaliser() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, _setup_ctx) = setup(&pool, "t-jerr-setup").await;
+    for (conv, result, want) in [
+        (
+            "t-j1",
+            JobResult::Error {
+                exit_code: 3,
+                stderr_tail: "bad".to_string(),
+            },
+            "tool exited 3: bad",
+        ),
+        ("t-j2", JobResult::Timeout, "tool timed out"),
+    ] {
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "rich_job", json!({})),
+            done(),
+        ]));
+        let mut deps = rich_deps(
+            pool.clone(),
+            llm.clone(),
+            capability_with(json!([]), false),
+            Arc::new(RecordingSink::default()),
+        );
+        deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([(
+            "rich_job".to_string(),
+            result,
+        )])));
+        run(&deps, ctx_in(&pool, alice, conv).await).await;
+        let block = result_block(&llm.requests()[1], "c1");
+        assert_eq!(block["content"], want);
+        assert_eq!(block["is_error"], true);
+    }
 }

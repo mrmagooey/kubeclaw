@@ -606,7 +606,8 @@ pub fn normalize_tool_content(
 /// Moved from `turn/mod.rs::mcp_wrap_builtin_result` (G2), behaviour unchanged.
 /// Caveat: the check is structural, so a plain result with a top-level
 /// array-valued `content` field is passed through unwrapped (see
-/// `BuiltinTool::call`).
+/// `BuiltinTool::call`). A Job result of that shape is likewise passed through
+/// unwrapped, so its `content` array is rendered as MCP blocks.
 pub fn wrap_non_mcp(v: Value) -> Value {
     if v.get("content").is_some_and(|c| c.is_array()) {
         return v;
