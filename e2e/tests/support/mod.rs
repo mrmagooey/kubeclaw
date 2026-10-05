@@ -504,8 +504,11 @@ pub fn deployment_logs(name: &str) -> Result<String> {
 /// rise, rather than a bare post-action content match, which a stale line
 /// left over from a prior run of the same test (against a persistent,
 /// not-restarted-between-runs cluster) could otherwise satisfy for free.
+/// Lines are ANSI-stripped first: `tracing`'s default formatter colours
+/// field names (`instance_id\x1b[2m=\x1b[0m"x"`), so a raw `field="x"`
+/// substring never matches a coordinator log line.
 pub fn count_matching_log_lines(deployment: &str, matches: impl Fn(&str) -> bool) -> Result<usize> {
-    Ok(deployment_logs(deployment)?
+    Ok(strip_ansi_codes(&deployment_logs(deployment)?)
         .lines()
         .filter(|l| matches(l))
         .count())
