@@ -1782,10 +1782,12 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      starve its own LLM calls in that turn. Batch inputs (≤ 256 per call) or
      raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
      are not built.
-161. **Gateway body validation parses the whole body into a `serde_json::Value`
-     (pre-existing).** `/v1/messages` and `/v1/embeddings` validation memory-amplify
-     large numeric arrays (a 4 MiB body of small integers becomes far more as
-     `Value` nodes); bounded by the 4 MiB body cap x 64 in-flight permits.
+161. **`/v1/messages` and `/mcp` validation parse the whole body into a
+     `serde_json::Value` (pre-existing).** A 4 MiB body of small integers becomes
+     far more as `Value` nodes; bounded by the 4 MiB body cap x 64 in-flight
+     permits. `/v1/embeddings` does NOT: its validation is typed and streaming
+     (serde visitors record only field shapes, the `input` walk stops at the 257th
+     item), so its memory cost is independent of the body's element count.
 
 ---
 
