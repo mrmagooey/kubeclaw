@@ -1170,3 +1170,67 @@ async fn a_store_failure_through_the_real_sink_has_one_undeliverable_note_and_ke
     assert_eq!(end.consulted_links.len(), 1, "links still delivered");
     assert_eq!(blob_count(&pool).await, 0);
 }
+
+/// A capability whose `isError` is the STRING "true" (not a JSON bool), reached
+/// through the real `HttpMcpClient`. The flag must fail closed: the user-audience
+/// PNG and link are withheld and the model sees `is_error: true`.
+#[tokio::test]
+async fn a_capability_returning_a_string_is_error_delivers_nothing_and_the_model_sees_an_error() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let server = wiremock::MockServer::start().await;
+    let rpc = |method: &str, result: Value| {
+        wiremock::Mock::given(wiremock::matchers::body_partial_json(
+            json!({ "method": method }),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": result})),
+        )
+    };
+    rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                             "serverInfo": {"name": "fake", "version": "1"}}))
+    .mount(&server)
+    .await;
+    rpc(
+        "tools/list",
+        json!({"tools": [{"name": "show", "description": "d", "inputSchema": {"type": "object"}}]}),
+    )
+    .mount(&server)
+    .await;
+    rpc(
+        "tools/call",
+        json!({"content": [
+            {"type": "text", "text": "boom"},
+            image_block(PNG, "image/png", Some(json!(["user"]))),
+            {"type": "resource_link", "uri": "https://example.com/a", "title": "A",
+             "annotations": {"audience": ["user"]}},
+        ], "isError": "true"}),
+    )
+    .mount(&server)
+    .await;
+
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, CHAN).await;
+    seed_capability(&pool, "rich", &server.uri(), &[]).await;
+    grant_both(&pool, &alice, CHAN, "capability:rich").await;
+    let ctx = turn_ctx(&pool, alice, CHAN, "t-strerr").await;
+
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        Arc::new(kubeclaw_coordinator::HttpMcpClient::new(Duration::from_secs(5))),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+
+    let block = result_block(&llm.requests()[1], "c1");
+    assert_eq!(block["is_error"], true, "a non-boolean isError is an error");
+    let end = sink.last_end();
+    assert!(end.rich.attachments.is_empty() && end.rich.consulted_links.is_empty());
+    assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
+}

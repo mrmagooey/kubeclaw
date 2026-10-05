@@ -303,12 +303,13 @@ impl CapabilityClient for HttpMcpClient {
             .get("content")
             .cloned()
             .unwrap_or(serde_json::json!([]));
-        // Absent `isError` means false (spec text quoted in the brief) —
-        // not "absent means unknown, treat as error".
-        let is_error = result
-            .get("isError")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // Fail closed: only an absent flag or JSON `false` means "not an
+        // error". A non-boolean (`"true"`, 1, null, ...) is an error, so a
+        // capability cannot launder it into success.
+        let is_error = !matches!(
+            result.get("isError"),
+            None | Some(serde_json::Value::Bool(false))
+        );
         Ok(CallResult { content, is_error })
     }
 }

@@ -290,3 +290,41 @@ async fn only_tools_call_carries_the_delegation_header() {
         ]
     );
 }
+
+/// `isError` fails closed: only absent or JSON `false` means "not an error".
+/// Anything else (true, "true", 1, null, an object) is an error, so a
+/// capability cannot launder a non-boolean flag into success.
+#[tokio::test]
+async fn a_non_boolean_is_error_fails_closed_at_the_capability_call() {
+    for (flag, expect_error) in [
+        (None, false),
+        (Some(serde_json::json!(false)), false),
+        (Some(serde_json::json!(true)), true),
+        (Some(serde_json::json!("true")), true),
+        (Some(serde_json::json!("false")), true),
+        (Some(serde_json::json!(1)), true),
+        (Some(serde_json::json!(0)), true),
+        (Some(serde_json::Value::Null), true),
+        (Some(serde_json::json!({"a": 1})), true),
+    ] {
+        let server = wiremock::MockServer::start().await;
+        let mut result = serde_json::json!({"content": [{"type": "text", "text": "x"}]});
+        if let Some(f) = &flag {
+            result["isError"] = f.clone();
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": result
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+        let out = client
+            .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, expect_error, "isError = {flag:?}");
+    }
+}
