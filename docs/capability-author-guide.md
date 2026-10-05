@@ -122,7 +122,7 @@ in a turn, the channel instance. If the operator has not configured embeddings t
 `404 operation_not_configured`, before authentication.
 
 ```
-POST {gateway_url}/v1/embeddings
+POST {gateway_url}/v1/embeddings   # gateway_url: see section 2
 x-kubeclaw-delegation: <the inbound x-kubeclaw-delegation value>
 content-type: application/json
 
@@ -144,12 +144,17 @@ content-type: application/json
   two present values that differ are `400 conflicting_credentials`; `Authorization` is never read
   (the broker strips it on every route, so it cannot arrive). **With a stock OpenAI SDK** set a
   placeholder `api_key` (the SDK requires one; the gateway ignores it), point `base_url` at the
-  gateway (`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway/v1`; the SDK appends
-  `/embeddings`) and pass the token as `default_headers={"x-kubeclaw-delegation": token}`:
+  gateway plus `/v1` (the SDK appends `/embeddings`) and pass the token as
+  `default_headers={"x-kubeclaw-delegation": token}`. The two sources differ:
+  - **Tool Job:** `base_url = os.environ["KUBECLAW_EMBEDDINGS_BASE_URL"] + "/v1"`, token from
+    `KUBECLAW_DELEGATION_TOKEN`.
+  - **Capability Deployment:** `base_url = <your operator-configured gateway URL> + "/v1"` (see
+    section 2, "Where the gateway URL comes from"; `reference/capability-echo` reads
+    `KUBECLAW_GATEWAY_URL`, defaulting to `$KUBECLAW_BROKER_URL/kubeclaw-gateway`), token from the
+    `x-kubeclaw-delegation` header of the `tools/call` or hook request you received.
 
   ```python
-  client = OpenAI(api_key="placeholder",
-                  base_url=os.environ["KUBECLAW_EMBEDDINGS_BASE_URL"] + "/v1",
+  client = OpenAI(api_key="placeholder", base_url=gateway_base + "/v1",
                   default_headers={"x-kubeclaw-delegation": token})
   client.embeddings.create(model="<an allowed model>", input=["text one"])
   ```
@@ -157,8 +162,8 @@ content-type: application/json
   with the same statuses and codes as section 6 (`401 authentication_error`,
   `400 invalid_request_error`, `403 permission_error`, `404 not_found_error`
   `operation_not_configured` when the operator has not enabled embeddings,
-  `429 rate_limit_error`, `502 api_error`; an internal gateway failure, including a failure to
-  mint the upstream credential, is `500 api_error` `internal_error`). Upstream errors pass
+  `429 rate_limit_error`, `502 server_error`; an internal gateway failure, including a failure to
+  mint the upstream credential, is `500 server_error` `internal_error`). Upstream errors pass
   through verbatim.
 - Capabilities (tool calls AND hooks) receive the delegation whenever `uses` is non-empty, so a
   hook can embed. A tool **Job** with `uses.embeddings` gets `KUBECLAW_EMBEDDINGS_BASE_URL` (the

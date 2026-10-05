@@ -1786,8 +1786,6 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      (pre-existing).** `/v1/messages` and `/v1/embeddings` validation memory-amplify
      large numeric arrays (a 4 MiB body of small integers becomes far more as
      `Value` nodes); bounded by the 4 MiB body cap x 64 in-flight permits.
-     Embeddings is being switched to typed validation in the final fix wave;
-     `/v1/messages` remains as is.
 
 ---
 
