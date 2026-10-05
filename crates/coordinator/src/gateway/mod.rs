@@ -7,9 +7,10 @@
 pub mod error;
 pub mod mcp;
 pub mod messages;
+pub mod operation;
 
 use crate::capability::{CapabilityClient, HttpMcpClient};
-use crate::llm::AnthropicProvider;
+use crate::llm::upstream::UpstreamClient;
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::live::{BudgetOutcome, LiveTurns};
 use axum::http::HeaderMap;
@@ -130,7 +131,7 @@ pub struct GatewayState {
     pub keyring: KeyRing,
     pub live_turns: Arc<LiveTurns>,
     pub config: GatewayConfig,
-    pub upstream: Arc<AnthropicProvider>,
+    pub upstream: Arc<UpstreamClient>,
     /// The client `/mcp tools/list` and `tools/call` dial capabilities with.
     pub capabilities: Arc<dyn CapabilityClient>,
     pub(crate) permits: Arc<Semaphore>,
@@ -154,9 +155,10 @@ impl GatewayState {
         if broker_base_url.trim().is_empty() {
             anyhow::bail!("the workload gateway requires a broker base URL");
         }
-        let upstream = Arc::new(
-            AnthropicProvider::new(broker_base_url.to_string()).with_keyring(keyring.clone()),
-        );
+        let upstream = Arc::new(UpstreamClient::new(
+            broker_base_url.to_string(),
+            keyring.clone(),
+        ));
         Ok(GatewayState {
             pool,
             policy,
@@ -494,7 +496,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route(
             "/v1/messages",
-            post(messages::handler).fallback(method_not_allowed),
+            post(operation::handler::<messages::Messages>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
         .route("/healthz", get(healthz).fallback(method_not_allowed))
@@ -593,6 +595,26 @@ mod tests {
             "depth is a u8"
         );
         assert!(bad("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN", "0").is_err());
+    }
+
+    #[test]
+    fn authorization_is_ignored_beside_a_real_credential_and_alone_is_no_token() {
+        assert_eq!(
+            extract_token(&hdrs(&[("x-api-key", "a"), ("authorization", "Bearer b")])),
+            Ok("a".into()),
+            "ignored, not a conflict"
+        );
+        assert_eq!(
+            extract_token(&hdrs(&[
+                ("x-kubeclaw-delegation", "d"),
+                ("authorization", "Bearer b")
+            ])),
+            Ok("d".into())
+        );
+        assert_eq!(
+            extract_token(&hdrs(&[("authorization", "Bearer b")])),
+            Err(Reason::NoToken)
+        );
     }
 }
 
