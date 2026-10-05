@@ -8,6 +8,7 @@ pub(crate) mod delegation;
 pub mod hooks;
 pub mod live;
 pub mod read_message;
+pub mod rich;
 pub mod tools;
 pub(crate) mod workspace;
 
