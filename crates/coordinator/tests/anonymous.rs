@@ -245,6 +245,7 @@ async fn seed_bucket_for_principal(pool: &PgPool, principal: Uuid, kind: QuotaKi
         QuotaKind::ScheduleCreate => "schedule_create",
         QuotaKind::ScheduleFire => "schedule_fire",
         QuotaKind::LlmCall => "llm_call",
+        QuotaKind::EmbeddingCall => "embedding_call",
     };
     sqlx::query(
         "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \

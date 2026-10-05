@@ -403,6 +403,10 @@ async fn run_server_inner(
     let catalog_json: serde_json::Value =
         serde_json::from_str(&catalog_raw).context("catalog file was not valid JSON")?;
     let catalog = Catalog::from_json(&catalog_json).context("validating catalog")?;
+    config
+        .gateway
+        .check_catalog(&catalog)
+        .context("checking the gateway embeddings upstream against the broker catalog")?;
 
     let drifted = kubeclaw_coordinator::admin::catalog_drift::find_catalog_drift(&pool, &catalog)
         .await

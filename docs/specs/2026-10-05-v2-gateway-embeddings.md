@@ -216,10 +216,12 @@ Anthropic-shaped (D9); the OpenAI row exists because the mapping is total.
 
 | Env var | Default | Rule (a violation aborts coordinator start) |
 |---|---|---|
-| `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset (operation disabled: `404 operation_not_configured`) | Blank = unset. Set ⇒ must match `^[a-z0-9-]{1,63}$` (the catalog id pattern) and must not equal `kubeclaw-gateway`; at startup it must name a `Host` entry of the loaded catalog (`GatewayConfig::check_catalog`). |
-| `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Starts with `/`; ≤ 256 bytes; characters `[A-Za-z0-9/_.~-]`; at least one segment; no empty, `.` or `..` segment. |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset (operation disabled: `404 operation_not_configured`) | Blank = unset. Set ⇒ must match `^[a-z0-9_-]{1,63}$` (a conservative charset) and must not equal `kubeclaw-gateway`; at startup it must name a `Host` entry of the loaded catalog (`GatewayConfig::check_catalog`). |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Starts with exactly one `/`; ≤ 256 bytes; characters `[A-Za-z0-9/_.~-]` only (so no `?`, `#`, `\`, whitespace or control character); at least one segment; no `..` anywhere, no `//`, no empty or `.` segment. |
 | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` | none — **required** when the upstream is set | Comma list, items trimmed, blanks dropped; must be non-empty after that. Matching a request is exact (D3). |
 | `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | `8388608` (8 MiB) | Integer in `[1024, 16777216]`. |
+
+An operator-named entry id is a credential the coordinator will spend (the operator is trusted); the id and path rules above keep a typo from naming another credential or escaping the upstream URL.
 
 Setting `…_PATH`, `…_MODELS` or `…_MAX_RESPONSE_BYTES` (non-blank) without
 `…_UPSTREAM` is a config error naming the stray variable (R5). The existing
@@ -643,4 +645,4 @@ not run it; the controller runs e2e at the gate.
 
 Review-time evolutions of the implementation (the code is authoritative):
 
-(none yet)
+- **Config validation (Task 1 review ruling).** The embeddings upstream entry id is restricted to lowercase ASCII alphanumerics, `-` and `_` (non-empty, ≤ 63), and the path must start with exactly one `/` and contain no `?`, `#`, `\`, `..`, `//`, whitespace or control characters; a violation is a config error (§3.6 amended; implemented in `valid_catalog_id` / `valid_upstream_path`). `Reason::OperationNotConfigured` (404 `not_found_error`) was added in Task 2.

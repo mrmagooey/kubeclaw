@@ -36,6 +36,116 @@ pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// timeout plus slack): a hung callee must not pin an in-flight permit.
 pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
 
+pub const EMBEDDINGS_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
+pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
+pub const EMBEDDINGS_MODELS_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS";
+pub const EMBEDDINGS_MAX_RESPONSE_BYTES_ENV: &str =
+    "KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES";
+pub const DEFAULT_EMBEDDINGS_PATH: &str = "/v1/embeddings";
+pub const DEFAULT_EMBEDDINGS_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// 64 in flight x 16 MiB bounds the worst-case buffered memory at 1 GiB (spec R5, risk 158).
+pub const EMBEDDINGS_MAX_RESPONSE_BYTES_CEILING: usize = 16 * 1024 * 1024;
+const EMBEDDINGS_MAX_RESPONSE_BYTES_FLOOR: usize = 1024;
+
+/// The embeddings operation's settings (spec §3.6). Present only when the upstream is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingsConfig {
+    /// A broker catalog entry id; also the credential id minted into the coordinator token.
+    /// Operator-named, hence a credential the coordinator will spend (the operator is trusted).
+    pub upstream: String,
+    pub path: String,
+    /// Exact-match allow-list; never empty.
+    pub models: Vec<String>,
+    pub max_response_bytes: usize,
+}
+
+/// A conservative catalog id: lowercase ASCII letters, digits, `-` and `_`; 1..=63 characters.
+fn valid_catalog_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Starts with exactly one `/`, at most 256 bytes, `[A-Za-z0-9/_.~-]` only (so no `?`, `#`,
+/// `\\`, whitespace or control character), and no `..` anywhere, no `//`, no empty or `.`
+/// segment. The path is appended to a credentialed upstream URL, so a typo must not escape it.
+fn valid_upstream_path(p: &str) -> bool {
+    p.len() > 1
+        && p.len() <= 256
+        && p.starts_with('/')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'~' | b'-'))
+        && p[1..].split('/').all(|s| !s.is_empty() && s != ".")
+}
+
+fn embeddings_from_lookup(
+    get: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<EmbeddingsConfig>> {
+    let set = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(upstream) = set(EMBEDDINGS_UPSTREAM_ENV) else {
+        // A typo in ONE of the names must not silently leave the operation disabled.
+        for stray in [
+            EMBEDDINGS_PATH_ENV,
+            EMBEDDINGS_MODELS_ENV,
+            EMBEDDINGS_MAX_RESPONSE_BYTES_ENV,
+        ] {
+            if set(stray).is_some() {
+                anyhow::bail!(
+                    "{stray} is set but {EMBEDDINGS_UPSTREAM_ENV} is not: the embeddings operation would stay disabled"
+                );
+            }
+        }
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        valid_catalog_id(&upstream),
+        "{EMBEDDINGS_UPSTREAM_ENV} must be a catalog entry id (lowercase letters, digits, '-' and '_', at most 63 characters)"
+    );
+    anyhow::ensure!(
+        upstream != kubeclaw_proto::GATEWAY_CATALOG_ID,
+        "{EMBEDDINGS_UPSTREAM_ENV} must not be the gateway's own catalog entry (a request loop)"
+    );
+    let path = set(EMBEDDINGS_PATH_ENV).unwrap_or_else(|| DEFAULT_EMBEDDINGS_PATH.to_string());
+    anyhow::ensure!(
+        valid_upstream_path(&path),
+        "{EMBEDDINGS_PATH_ENV} must start with one '/', be at most 256 bytes of [A-Za-z0-9/_.~-] and have no '..', empty or '.' segment"
+    );
+    let models: Vec<String> = set(EMBEDDINGS_MODELS_ENV)
+        .map(|s| {
+            s.split(',')
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    anyhow::ensure!(
+        !models.is_empty(),
+        "{EMBEDDINGS_MODELS_ENV} must list at least one model when {EMBEDDINGS_UPSTREAM_ENV} is set"
+    );
+    let max_response_bytes = parse_num(
+        EMBEDDINGS_MAX_RESPONSE_BYTES_ENV,
+        set(EMBEDDINGS_MAX_RESPONSE_BYTES_ENV),
+        DEFAULT_EMBEDDINGS_MAX_RESPONSE_BYTES,
+        EMBEDDINGS_MAX_RESPONSE_BYTES_FLOOR,
+    )?;
+    anyhow::ensure!(
+        max_response_bytes <= EMBEDDINGS_MAX_RESPONSE_BYTES_CEILING,
+        "{EMBEDDINGS_MAX_RESPONSE_BYTES_ENV} must be at most {EMBEDDINGS_MAX_RESPONSE_BYTES_CEILING}"
+    );
+    Ok(Some(EmbeddingsConfig {
+        upstream,
+        path,
+        models,
+        max_response_bytes,
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayConfig {
     /// Empty means "default to the turn model" -- see `with_default_model`.
@@ -47,6 +157,8 @@ pub struct GatewayConfig {
     /// encoded identity token. Read here because this is where the coordinator's env
     /// parsing lives; the turn loop gets the same value through `TurnDeps`.
     pub identity_token_max_bytes: usize,
+    /// `None` = the embeddings operation is not configured (`404 operation_not_configured`).
+    pub embeddings: Option<EmbeddingsConfig>,
 }
 
 fn parse_num<T: std::str::FromStr + PartialOrd>(
@@ -109,11 +221,36 @@ impl GatewayConfig {
                 crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
                 1usize,
             )?,
+            embeddings: embeddings_from_lookup(&get)?,
         })
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Startup check (spec §3.6): the embeddings upstream must name a `Host` entry of the
+    /// loaded broker catalog, or the operation could never work. A no-op when not configured.
+    pub fn check_catalog(&self, catalog: &kubeclaw_broker::Catalog) -> anyhow::Result<()> {
+        let Some(e) = &self.embeddings else {
+            return Ok(());
+        };
+        let entry = catalog
+            .entries
+            .iter()
+            .find(|c| c.id == e.upstream)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{EMBEDDINGS_UPSTREAM_ENV}={:?} names no entry of the broker catalog",
+                    e.upstream
+                )
+            })?;
+        anyhow::ensure!(
+            matches!(entry.destination, kubeclaw_broker::Destination::Host { .. }),
+            "{EMBEDDINGS_UPSTREAM_ENV}={:?} must name a Host catalog entry (not a Range, Tunnel or Verify entry)",
+            e.upstream
+        );
+        Ok(())
     }
 
     /// The default allow-list is `[TurnDeps.model]` (spec §4.4).
@@ -449,7 +586,7 @@ pub(crate) async fn admit_target(
     // Step 9: quota. LLM calls charge the principal AND (turn mode) the channel;
     // `/mcp tools/call` charges `tool_invocation` against `sub` only.
     if let Some(kind) = charge {
-        let ch = if kind == QuotaKind::LlmCall {
+        let ch = if kind.charges_channel() {
             channel.as_ref().map(|c| c.0.as_str())
         } else {
             None
@@ -615,6 +752,179 @@ mod tests {
             extract_token(&hdrs(&[("authorization", "Bearer b")])),
             Err(Reason::NoToken)
         );
+    }
+
+    const UP: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
+    const PATH: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
+    const MODELS: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS";
+    const MAXB: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES";
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+    fn emb(pairs: &[(&str, &str)]) -> anyhow::Result<Option<EmbeddingsConfig>> {
+        GatewayConfig::from_lookup(env(pairs)).map(|c| c.embeddings)
+    }
+
+    #[test]
+    fn embeddings_are_off_when_unset_and_have_defaults_when_set() {
+        assert_eq!(
+            GatewayConfig::from_lookup(|_| None).unwrap().embeddings,
+            None
+        );
+        assert_eq!(emb(&[(UP, "  ")]).unwrap(), None, "blank is unset");
+        let c = emb(&[(UP, "embeddings"), (MODELS, " m1 , m2,,")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c,
+            EmbeddingsConfig {
+                upstream: "embeddings".into(),
+                path: "/v1/embeddings".into(),
+                models: vec!["m1".into(), "m2".into()],
+                max_response_bytes: 8 * 1024 * 1024,
+            }
+        );
+        let o = emb(&[
+            (UP, "emb-2"),
+            (MODELS, "m"),
+            (PATH, "/openai/v1/embeddings"),
+            (MAXB, "4096"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (o.upstream.as_str(), o.path.as_str(), o.max_response_bytes),
+            ("emb-2", "/openai/v1/embeddings", 4096)
+        );
+    }
+
+    #[test]
+    fn embeddings_upstream_requires_models_and_stray_settings_are_errors() {
+        assert!(
+            emb(&[(UP, "embeddings")]).is_err(),
+            "upstream without models"
+        );
+        assert!(emb(&[(UP, "embeddings"), (MODELS, " , ,")]).is_err());
+        for (k, v) in [(MODELS, "m"), (PATH, "/p"), (MAXB, "2048")] {
+            let e = emb(&[(k, v)]).unwrap_err().to_string();
+            assert!(e.contains(k) && e.contains(UP), "{e}");
+        }
+        // positive control: the same settings WITH the upstream are fine
+        assert!(emb(&[
+            (UP, "embeddings"),
+            (MODELS, "m"),
+            (PATH, "/p"),
+            (MAXB, "2048")
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn embeddings_upstream_id_path_and_size_rules() {
+        let with = |k: &str, v: &str| {
+            let pairs = [(UP, "embeddings"), (MODELS, "m"), (k, v)];
+            emb(&pairs).map(|_| ())
+        };
+        let long64 = "a".repeat(64);
+        for bad in [
+            "kubeclaw-gateway",
+            "Embeddings",
+            "a/b",
+            "a b",
+            "",
+            long64.as_str(),
+            "a.b",
+            "a?b",
+            "a#b",
+            "a\\b",
+            "a\nb",
+            "é",
+        ] {
+            let r = emb(&[(UP, bad), (MODELS, "m")]);
+            // "" is blank == unset, which with MODELS set is the stray-setting error
+            assert!(r.is_err(), "upstream {bad:?} must be refused");
+        }
+        let long63 = "a".repeat(63);
+        assert!(
+            emb(&[(UP, long63.as_str()), (MODELS, "m")]).is_ok(),
+            "63 chars ok"
+        );
+        assert!(
+            emb(&[(UP, "emb_2-x"), (MODELS, "m")]).is_ok(),
+            "'_' and '-' are allowed"
+        );
+        for bad in [
+            "v1/embeddings",
+            "/",
+            "//a",
+            "/a//b",
+            "/a/./b",
+            "/a/../b",
+            "/a/",
+            "/a?x=1",
+            "/a#f",
+            "/a\\b",
+            "/a..b/../c",
+            "/a\u{0}b",
+            "/a b",
+            "/a\tb",
+            "/a\u{7f}b",
+            "/\u{e9}",
+        ] {
+            assert!(with(PATH, bad).is_err(), "path {bad:?} must be refused");
+        }
+        assert!(with(PATH, "/openai/v1/embeddings").is_ok());
+        assert!(
+            with(PATH, "/a..b").is_err(),
+            "no '..' anywhere (operator ruling)"
+        );
+        assert!(
+            with(PATH, format!("/{}", "a".repeat(256)).as_str()).is_err(),
+            ">256 bytes"
+        );
+        assert!(with(MAXB, "1023").is_err());
+        assert!(with(MAXB, "1024").is_ok());
+        assert!(with(MAXB, "16777216").is_ok());
+        assert!(with(MAXB, "16777217").is_err());
+        assert!(with(MAXB, "lots").is_err());
+    }
+
+    #[test]
+    fn check_catalog_requires_a_host_entry_for_the_embeddings_upstream() {
+        let catalog = |entries: serde_json::Value| {
+            kubeclaw_broker::Catalog::from_json(&serde_json::json!({ "entries": entries })).unwrap()
+        };
+        let host = serde_json::json!({"id":"embeddings","host":"h.example","port":8080,"scheme":"http","position":"header","base_url_envs":{}});
+        let tunnel =
+            serde_json::json!({"id":"embeddings","tunnel_host":"192.0.2.1","tunnel_port":9});
+        let verify = serde_json::json!({"id":"embeddings","algorithm":"hmac_sha256","credential_ref":{"kind":"Secret","name":"n","key":"k"}});
+        let cfg = GatewayConfig::from_lookup(env(&[(UP, "embeddings"), (MODELS, "m")])).unwrap();
+        assert!(cfg
+            .check_catalog(&catalog(serde_json::json!([host])))
+            .is_ok());
+        assert!(
+            cfg.check_catalog(&catalog(serde_json::json!([]))).is_err(),
+            "missing"
+        );
+        assert!(
+            cfg.check_catalog(&catalog(serde_json::json!([tunnel])))
+                .is_err(),
+            "tunnel"
+        );
+        assert!(
+            cfg.check_catalog(&catalog(serde_json::json!([verify])))
+                .is_err(),
+            "verify"
+        );
+        // no embeddings configured: nothing to check, even against an empty catalog
+        let off = GatewayConfig::from_lookup(|_| None).unwrap();
+        assert!(off.check_catalog(&catalog(serde_json::json!([]))).is_ok());
     }
 }
 

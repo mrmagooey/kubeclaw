@@ -445,7 +445,7 @@ struct ServiceTokenArgs {
 
 #[derive(Subcommand)]
 enum ServiceTokenAction {
-    /// Creates `svc:<cap>` (and default 60/h llm_call + tool_invocation buckets) if absent.
+    /// Creates `svc:<cap>` (and default 60/h llm_call + tool_invocation + embedding_call buckets) if absent.
     Mint {
         capability: String,
         /// Default 2592000 (30 d), max 7776000 (90 d).
@@ -511,7 +511,7 @@ enum QuotaAction {
     Set {
         #[command(flatten)]
         subject: QuotaSubjectArg,
-        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire.
+        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call.
         #[arg(long)]
         kind: String,
         #[arg(long)]
@@ -1941,6 +1941,38 @@ async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_set_accepts_the_embedding_call_kind() {
+        let parsed = Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "set",
+            "--user",
+            "alice",
+            "--kind",
+            "embedding_call",
+            "--capacity",
+            "5",
+            "--refill-per-second",
+            "1",
+            "--token",
+            "t",
+        ]);
+        assert!(parsed.is_ok());
+        let body = quota_subject_request(
+            &QuotaSubjectArg {
+                user: Some("alice".into()),
+                channel_instance: None,
+            },
+            Some("embedding_call"),
+            Some(5.0),
+            Some(1.0),
+        );
+        assert_eq!(body["kind"], "embedding_call");
+    }
 
     #[test]
     fn schedule_list_and_cancel_parse() {

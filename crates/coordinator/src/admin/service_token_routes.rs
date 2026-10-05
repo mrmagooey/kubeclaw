@@ -98,7 +98,11 @@ async fn ensure_default_buckets(
     state: &AdminState,
     id: uuid::Uuid,
 ) -> Result<(), (StatusCode, String)> {
-    for kind in [QuotaKind::LlmCall, QuotaKind::ToolInvocation] {
+    for kind in [
+        QuotaKind::LlmCall,
+        QuotaKind::ToolInvocation,
+        QuotaKind::EmbeddingCall,
+    ] {
         quota::ensure_principal_bucket(
             &state.pool,
             id,

@@ -37,6 +37,8 @@ pub enum Reason {
     Internal,
     NotFound,
     MethodNotAllowed,
+    /// An optional gateway operation (embeddings) that the operator has not configured.
+    OperationNotConfigured,
 }
 
 impl Reason {
@@ -120,6 +122,11 @@ impl Reason {
                 "target_unknown: the target capability is not registered",
             ),
             Reason::NotFound => (S::NOT_FOUND, "not_found_error", "not_found: unknown path"),
+            Reason::OperationNotConfigured => (
+                S::NOT_FOUND,
+                "not_found_error",
+                "operation_not_configured: this operation is not configured on the gateway",
+            ),
             Reason::MethodNotAllowed => (
                 S::METHOD_NOT_ALLOWED,
                 "not_found_error",
@@ -309,5 +316,13 @@ mod tests {
     fn code_is_the_message_prefix_used_in_audit_rows() {
         assert_eq!(Reason::NotDeclared.code(), "not_declared");
         assert_eq!(Reason::TurnEnded.code(), "turn_ended");
+    }
+
+    #[test]
+    fn operation_not_configured_is_a_404_not_found_error() {
+        let r = Reason::OperationNotConfigured;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(r.error_type(), "not_found_error");
+        assert_eq!(r.code(), "operation_not_configured");
     }
 }

@@ -1874,3 +1874,118 @@ async fn migration_0025_kind_is_immutable_and_updates_onto_a_service_principal_a
         .await
         .expect("positive control: moving it onto another human works");
 }
+
+/// Migration 0028 (G4): the quota kind CHECK accepts `embedding_call` without losing a
+/// kind, and EVERY existing service principal (and no human) gets one default
+/// embedding_call bucket (60 / 60 per h); a tuned pre-existing bucket is untouched.
+#[tokio::test]
+async fn migration_0028_widens_the_quota_kind_and_backfills_service_buckets() {
+    let (url, _container) = test_database_url().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .unwrap();
+    // Bring the schema to 0027 first so the principals below are "pre-existing".
+    let mut up_to_0027 = sqlx::migrate!("./migrations");
+    up_to_0027.migrations = up_to_0027
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 27)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0027
+        .run(&pool)
+        .await
+        .expect("migrations through 0027");
+
+    let svc_a: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:a', 'service') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let svc_b: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:b', 'service') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let human: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('h') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // The pre-0028 constraint refuses the new kind (positive control for the widening below).
+    assert!(sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'embedding_call', 1, 1, 0)")
+        .bind(human)
+        .execute(&pool)
+        .await
+        .is_err());
+    // Tune svc:b's llm_call bucket to prove buckets of other kinds are untouched.
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'llm_call', 3, 7, 0.5)")
+        .bind(svc_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    run_migrations(&pool)
+        .await
+        .expect("migration 0028 applies on a populated database");
+
+    let buckets = |p: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, f64, f64, f64)>(
+                "SELECT kind, tokens::float8, capacity::float8, refill_per_second::float8 \
+                 FROM quota_bucket WHERE principal = $1 ORDER BY kind",
+            )
+            .bind(p)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for svc in [svc_a, svc_b] {
+        let rows = buckets(svc).await;
+        let emb: Vec<_> = rows.iter().filter(|r| r.0 == "embedding_call").collect();
+        assert_eq!(
+            emb.len(),
+            1,
+            "exactly one embedding_call bucket per service principal: {rows:?}"
+        );
+        assert_eq!((emb[0].1, emb[0].2), (60.0, 60.0));
+        assert!((emb[0].3 - 60.0 / 3600.0).abs() < 1e-9);
+    }
+    let llm = buckets(svc_b)
+        .await
+        .into_iter()
+        .find(|r| r.0 == "llm_call")
+        .unwrap();
+    assert_eq!(
+        (llm.1, llm.2),
+        (3.0, 7.0),
+        "an existing bucket of another kind is untouched"
+    );
+    assert!(
+        buckets(human).await.is_empty(),
+        "a human gets no backfilled bucket"
+    );
+    // The widened CHECK: the new kind and the old kinds are accepted, an unknown kind refused.
+    for kind in ["embedding_call", "llm_call", "llm_turn"] {
+        sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, $2, 1, 1, 0)")
+            .bind(human)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("kind {kind} must be accepted: {e}"));
+    }
+    assert!(sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'bogus', 1, 1, 0)")
+        .bind(human)
+        .execute(&pool)
+        .await
+        .is_err());
+    // Re-running the migration set is a no-op (sqlx records 0028 as applied).
+    run_migrations(&pool).await.expect("idempotent");
+}
