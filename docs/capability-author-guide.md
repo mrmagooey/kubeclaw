@@ -3,8 +3,9 @@
 Audience: authors of capabilities (MCP servers the coordinator dials) and tool
 images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
 (§6, §13 C10). It covers LLM calls (`POST /v1/messages`), embeddings
-(`POST /v1/embeddings`, section 3a) and calling other capabilities through the
-aggregated `/mcp` endpoint (section 5a).
+(`POST /v1/embeddings`, section 3a), OpenAI-compatible chat
+(`POST /v1/chat/completions`, section 3b) and calling other capabilities through
+the aggregated `/mcp` endpoint (section 5a).
 
 ## How it works
 
@@ -21,11 +22,12 @@ Add the optional `uses` property to your tool or capability manifest (absent
 means nothing is declared):
 
 ```json
-"uses": { "llm": true, "embeddings": true, "capabilities": ["other_capability"] }
+"uses": { "llm": true, "embeddings": true, "chat": true, "capabilities": ["other_capability"] }
 ```
 
 - `llm`: boolean, allows `POST /v1/messages`.
 - `embeddings`: boolean, allows `POST /v1/embeddings` (section 3a).
+- `chat`: boolean, allows `POST /v1/chat/completions` (section 3b).
 - `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
@@ -33,8 +35,8 @@ means nothing is declared):
   sets a `base_url_envs` key that the gateway entry also sets (for example
   `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key.
 - At run time ANY tool (not only `uses.llm` ones) whose resolved
-  `base_url_envs` would set `ANTHROPIC_API_KEY`, `KUBECLAW_DELEGATION_TOKEN` or
-  `KUBECLAW_EMBEDDINGS_BASE_URL` is refused (`tool_job_failed`), since those
+  `base_url_envs` would set `ANTHROPIC_API_KEY`, `KUBECLAW_DELEGATION_TOKEN`,
+  `KUBECLAW_EMBEDDINGS_BASE_URL` or `KUBECLAW_CHAT_BASE_URL` is refused (`tool_job_failed`), since those
   names are reserved for the token and the gateway URL; `put` refuses
   (400) ANY tool whose declared credential sets one of them.
 
@@ -113,10 +115,8 @@ allow-list.
 
 ## 3a. Embeddings (`POST /v1/embeddings`)
 
-Declare `"uses": {"embeddings": true}`. **`/v1/embeddings` is the only OpenAI-shaped route.**
-`/v1/messages` stays Anthropic-shaped, and OpenAI chat (`/v1/chat/completions`) is **not available
-yet** (gap G4b: it is blocked on the broker `forward_authorization` decision, see spec
-[`2026-10-05-v2-gateway-embeddings.md`](specs/2026-10-05-v2-gateway-embeddings.md) section 11).
+Declare `"uses": {"embeddings": true}`. **`/v1/embeddings` and `/v1/chat/completions` (section 3b) are the OpenAI-shaped routes**;
+`/v1/messages` stays Anthropic-shaped.
 The embeddings call goes through the same gateway as `/v1/messages`: the user needs `invoke llm:embeddings` (NOT seeded onto any role: the
 operator grants it; an unverified channel gets it only if the operator widens
 `unverified-ceiling`), the per-turn nested-call budget is shared with LLM and `/mcp` calls (one
@@ -179,6 +179,63 @@ content-type: application/json
   `ANTHROPIC_API_KEY` when both are declared), plus the token file of section 4.
 - Reference: `reference/capability-echo`'s `embed` tool, `reference/fake-llm`'s `/v1/embeddings`.
 
+## 3b. Chat (`POST /v1/chat/completions`)
+
+Declare `"uses": {"chat": true}`. The call is OpenAI-compatible and goes through the same gateway as
+`/v1/messages` and `/v1/embeddings`: the user needs `invoke llm:chat` (an independent grant, NOT seeded onto any role:
+the operator grants it; `llm:messages` and `llm:embeddings` never open it; an unverified channel gets it only if the
+operator widens `unverified-ceiling`), one chat call counts as one nested call in the per-turn budget shared with LLM,
+embedding and `/mcp` calls, and it is charged the **`llm_call` quota, the same bucket as `/v1/messages`** (a capability
+that mixes Anthropic and OpenAI calls spends one budget; `kubeclaw-admin quota set --kind llm_call` bounds both). If the
+operator has not configured chat the route answers `404 operation_not_configured`, before authentication.
+
+```
+POST {gateway_url}/v1/chat/completions   # gateway_url: see section 2
+x-kubeclaw-delegation: <the inbound x-kubeclaw-delegation value>
+content-type: application/json
+
+{"model": "<an allowed chat model>", "max_completion_tokens": 256,
+ "messages": [{"role": "user", "content": "hello"}]}
+```
+
+- `model` must equal, exactly, one entry of the operator's `KUBECLAW_GATEWAY_CHAT_MODELS` (no case-folding, no trimming).
+- **You MUST set `max_tokens` or `max_completion_tokens`** (the stock OpenAI SDKs do not set either by default, so a
+  bare `client.chat.completions.create(...)` is refused with `400`). Every one you send must be a non-negative integer no
+  larger than the gateway cap (`KUBECLAW_GATEWAY_MAX_TOKENS_CAP`, default 8192, the same cap as `/v1/messages`); a request
+  with neither, a `null`, a string or a value over the cap is `400`. Sending both is fine when both are within the cap.
+- `n` must be absent or exactly `1`. `stream` and `stream_options`, when present, must be a boolean and an object.
+  `messages` must be a non-empty array of objects. Duplicate top-level keys are refused. The body cap is 4 MiB.
+- Everything else (`tools`, `tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`, `web_search_options`,
+  `service_tier`, `store`, `user`, ...) passes through to the upstream untouched and is priced and judged there.
+- **Streaming.** `"stream": true` streams the upstream's SSE back unchanged (the in-flight permit is held until the stream
+  ends or you disconnect). The gateway does not rewrite your body: ask for usage yourself with
+  `"stream_options": {"include_usage": true}` (the final chunk then carries `usage` and an empty `choices`; the stream ends
+  with `data: [DONE]`). Usage is logged by the gateway only when the upstream sent it; nothing is metered from it.
+- The body is forwarded byte-for-byte; the reply (status, body, `content-type`, `retry-after`, `x-request-id`) is the
+  upstream's. A buffered reply over `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` (default 8 MiB) is
+  `502 upstream_response_too_large`. Nothing the caller sent (in particular no credential header, and no
+  `anthropic-version`) is forwarded upstream.
+- **Which header carries the token, and why `Authorization` is not read** are exactly as in section 3a: `x-api-key` or
+  `x-kubeclaw-delegation`; the broker strips `Authorization`, so there is no `Authorization: Bearer` path (a broker
+  `forward_authorization` flag was considered for chat and dropped).
+- **Stock OpenAI SDK.** Pass a placeholder `api_key`, point `base_url` at the gateway plus `/v1` and send the real token as
+  a default header. A client library that cannot set default headers cannot use the gateway.
+
+  ```python
+  client = OpenAI(api_key="placeholder", base_url=gateway_base + "/v1",
+                  default_headers={"x-kubeclaw-delegation": token})
+  client.chat.completions.create(model="<an allowed model>", max_completion_tokens=256,
+                                 messages=[{"role": "user", "content": "hi"}])
+  ```
+- **Where `gateway_base` and the token come from:** a tool Job reads `KUBECLAW_CHAT_BASE_URL` (the gateway root; append
+  `/v1`) and `KUBECLAW_DELEGATION_TOKEN` (one env entry, shared with embeddings); a capability Deployment uses its
+  operator-configured gateway URL (section 2) and the `x-kubeclaw-delegation` header of the request it received.
+- **Errors are OpenAI-shaped** exactly as in section 3a (`404 not_found_error operation_not_configured`,
+  `403 permission_error not_declared`/`not_permitted`, `429 rate_limit_error quota_exceeded`, ...); upstream errors pass
+  through verbatim.
+- Reference: `reference/capability-echo`'s `chat` tool (it fails closed: a non-2xx or a malformed 2xx is an error result,
+  never a reply), `reference/fake-llm`'s `/v1/chat/completions`.
+
 ## 4. In a tool Job
 
 When the tool's `uses.llm` is true the Job gets `ANTHROPIC_API_KEY` (the
@@ -190,6 +247,8 @@ just works. The token is also available as a file at
 timeout plus a small slack. A tool that declares `identity_claims` also gets
 `/var/run/kubeclaw/identity` beside it (section 5c). A tool with `uses.embeddings` gets
 `KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_EMBEDDINGS_BASE_URL` the same way (section 3a).
+A tool with `uses.chat` gets `KUBECLAW_DELEGATION_TOKEN` (once, even with embeddings) and
+`KUBECLAW_CHAT_BASE_URL` (section 3b).
 
 ## 5. Background work (service mode)
 
@@ -199,9 +258,10 @@ a Secret, mount it into your Deployment and present it exactly like a turn
 token (`x-api-key` or `x-kubeclaw-delegation`).
 
 - The principal is `svc:<capability>` and it starts with **no grants**. The
-  operator must bind `invoke llm:messages` and/or `invoke llm:embeddings` and any `capability:<Y>` you call
+  operator must bind `invoke llm:messages` and/or `invoke llm:embeddings` and/or `invoke llm:chat` and any `capability:<Y>` you call
   (otherwise every call is 403 `not_permitted`). It has default 60/h
-  `llm_call`, `tool_invocation` and `embedding_call` buckets.
+  `llm_call`, `tool_invocation` and `embedding_call` buckets (`llm_call` is also what
+  `/v1/chat/completions` spends).
 - Your manifest's `uses` still applies: anything not declared is refused even
   if the principal is granted it.
 - There is no turn, so there is no `turn_ended`. After `rotate`, older tokens
@@ -521,7 +581,7 @@ consulted": unverified, not citations, and never fetched by KubeClaw. See
 
 ## 6. What to expect
 
-`/v1/embeddings` renders the same refusals in the OpenAI shape (section 3a).
+`/v1/embeddings` and `/v1/chat/completions` render the same refusals in the OpenAI shape (sections 3a, 3b).
 All other refusals have the Anthropic error shape
 `{"type":"error","error":{"type":T,"message":M}}`. Upstream model errors pass
 through verbatim.
@@ -551,6 +611,10 @@ Common causes:
 |---|---|
 | 403 `not_declared` | the manifest lacks `uses` (or the target): re-`put` the manifest with `uses` |
 | 403 `not_permitted` on `llm:messages` | the **user** (or `svc:<cap>`) lacks `invoke llm:messages`: grant it in a role they hold |
+| 403 `not_permitted` on `llm:chat` | the user (or `svc:<cap>`) lacks `invoke llm:chat`: grant it in a role they hold (`llm:messages` and `llm:embeddings` never open it); on an unverified channel also widen `unverified-ceiling` |
+| 403 `not_declared` on `llm:chat` | set `uses.chat` in the manifest and re-`put` it |
+| 404 `operation_not_configured` on `/v1/chat/completions` | the operator has not set `KUBECLAW_GATEWAY_CHAT_UPSTREAM` |
+| 400 "max_tokens or max_completion_tokens is required" | set one of them (every one you send must be within `KUBECLAW_GATEWAY_MAX_TOKENS_CAP`) |
 | 403 `not_permitted` on `llm:embeddings` | the user (or `svc:<cap>`) lacks `invoke llm:embeddings`: grant it in a role they hold; on an unverified channel also widen `unverified-ceiling` |
 | 404 `operation_not_configured` on `/v1/embeddings` | the operator has not set `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` |
 | 429 quota on embeddings | the `embedding_call` bucket is empty (`kubeclaw-admin quota set --kind embedding_call`) |

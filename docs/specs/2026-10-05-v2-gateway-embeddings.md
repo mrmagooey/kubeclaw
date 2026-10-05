@@ -72,7 +72,7 @@ use embeddings.
 
 | # | Resolution |
 |---|------------|
-| R1 | **Bearer is not implemented (ruling after design approval).** The broker strips `Authorization` on every route, passthroughs included (`crates/broker/src/proxy.rs` `strip_inbound_auth_headers`, unconditional), and workloads reach the gateway only through the broker, so a Bearer path would be dead code with its own risk. The gateway keeps ignoring `Authorization` exactly as `/v1/messages` does today (`extract_token` never reads it); a regression test pins that for every route. A broker opt-in (`forward_authorization` on the catalog entry) is the G4b prerequisite (§11). |
+| R1 | **Bearer is not implemented (ruling after design approval).** The broker strips `Authorization` on every route, passthroughs included (`crates/broker/src/proxy.rs` `strip_inbound_auth_headers`, unconditional), and workloads reach the gateway only through the broker, so a Bearer path would be dead code with its own risk. The gateway keeps ignoring `Authorization` exactly as `/v1/messages` does today (`extract_token` never reads it); a regression test pins that for every route. (Withdrawn, see §12: G4b needed no broker change.) |
 | R2 | **Job base URL.** `KUBECLAW_EMBEDDINGS_BASE_URL` is the value of the `kubeclaw-gateway` catalog entry's `base_url_envs["ANTHROPIC_BASE_URL"]` (the one gateway base URL every install ships). It is computed by the coordinator, not folded from the entry's other env keys, so an embeddings-only tool does not receive `ANTHROPIC_BASE_URL` (which would suggest `uses.llm`). A missing entry or key fails only that tool call, like a missing gateway entry for `uses.llm`. The value is the gateway base without `/v1`: the tool appends `/v1/embeddings`. |
 | R3 | **OpenAI error types.** 5xx ⇒ `server_error`; 408 and 413 ⇒ `invalid_request_error`; quota, budget and concurrency 429 ⇒ `rate_limit_error`. Table in §3.5. No `param` member (the approved shape has none; SDKs tolerate its absence). |
 | R4 | **Input strictness.** Array items must be non-empty (an empty string, or an empty integer array, is refused 400), integers must be JSON integers in `0..=u32::MAX`; `encoding_format`, `dimensions` and `user` are type-checked when present (§3.2). Everything else is a pass-through. |
@@ -632,10 +632,8 @@ not run it; the controller runs e2e at the gate.
 
 ## 11. Out of scope
 
-- **G4b — OpenAI-compatible chat completions** through the same abstraction
-  (PREREQUISITE: a broker `forward_authorization` catalog flag, because the
-  broker strips `Authorization` on every route today (R1) and an OpenAI SDK
-  sends its key there; plus a stream usage extractor); tracked in the roadmap.
+- **G4b — OpenAI-compatible chat completions** through the same abstraction: SHIPPED, see
+  `docs/specs/2026-10-05-v2-gateway-chat.md` (the `forward_authorization` prerequisite named here was withdrawn).
 - Multiple upstreams per operation, per-model routing or fallback.
 - Token metering (risk 115) and cost accounting.
 - Any use of embeddings by the turn loop (context retrieval, memory); chunking,
@@ -655,3 +653,4 @@ Review-time evolutions of the implementation (the code is authoritative):
 - **Upstream id / path charsets.** Id `[a-z0-9_-]{1,63}`; path starts with one `/`, at most 256 bytes of `[A-Za-z0-9/_.~-]`, no `..`, empty or `.` segment (`valid_catalog_id` / `valid_upstream_path`). The upstream must name a `Host` catalog entry.
 - **Risk 161 added** (PROJECT-STATE §4): whole-body `Value` parse in validation. `Embeddings::validate` is typed and streaming (final fix wave): serde visitors record only the shape of `model`, `input`, `encoding_format`, `dimensions`, `user`; unknown fields are skipped under the same 128-deep recursion limit as before; the walk stops at the 257th `input` item. Ordering consequence: for an over-cap `input` the rest of the body is never read, so the verdict is `model_not_allowed`/invalid model when `model` precedes `input` and is bad, otherwise "input must have between 1 and 256 items", and the duplicate-key pass is skipped for such a body (refused either way). The embeddings usage read is typed too (an ill-typed count is omitted, its well-typed sibling kept).
 - **Final fix wave (whole-branch review).** (a) The oversize-response 502 writes the completion line (`status=502`, the upstream's request id, no usage) and reading stops at the cap. (b) A startup `WARN` (not an error: unauthenticated local providers are legitimate) when the embeddings upstream catalog entry has no `credential_ref`. (c) The registration-time reserved-env guard (R15) covers every tool, as the run-time guard always did. (d) §3.4/§8.1 describe the allow-list `UpstreamClient` (not the earlier denylist), and a failure to mint the upstream credential or a refused header on `/v1/messages` is `500 internal_error` where it was `502 upstream_unavailable` (the one wire difference of the `Messages` refactor; unreachable with a loaded keyring). (e) The `MAX_RESPONSE_BYTES` floor error names the floor (1024).
+- **G4b correction (2026-10-05).** The broker `forward_authorization` catalog flag that §11 and R1 named as a prerequisite for OpenAI chat is WITHDRAWN: chat authenticates with `x-kubeclaw-delegation` exactly like embeddings (`docs/specs/2026-10-05-v2-gateway-chat.md` D6/R1), so no broker change was built.

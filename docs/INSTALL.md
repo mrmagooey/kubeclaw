@@ -608,6 +608,10 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` (comma list) | none: **required** when the upstream is set |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
+   | `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset: `/v1/chat/completions` answers `404 operation_not_configured` |
+   | `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` |
+   | `KUBECLAW_GATEWAY_CHAT_MODELS` (comma list) | none: **required** when the upstream is set |
+   | `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
 | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
 
    `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` must be a positive integer; an invalid value
@@ -616,10 +620,10 @@ none` channels is denied by default.
 
    Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
 
-   **Embeddings (`POST /v1/embeddings`).** Only this route is OpenAI-shaped; OpenAI chat
-   (`/v1/chat/completions`) is not available yet (gap G4b, blocked on the broker
-   `forward_authorization` decision: spec `docs/specs/2026-10-05-v2-gateway-embeddings.md` §11).
-   Nothing is seeded and no grant migration runs. Set it up in this order:
+   **Embeddings and chat (`POST /v1/embeddings`, `POST /v1/chat/completions`).** Both are
+   OpenAI-shaped and configured the same way, in this order (the steps below name embeddings;
+   the chat paragraph after them gives the chat equivalents). Nothing is seeded and no grant
+   migration runs.
 
    - **Catalog entry.** Add a broker catalog `Host` entry for the provider, following §8
      ("Populate the catalog"): the `broker-catalog` ConfigMap entry, the matching `broker-egress`
@@ -661,6 +665,25 @@ none` channels is denied by default.
      --kind embedding_call --capacity N --refill-per-second R`. The quota counts calls, not tokens.
    - **Rollout.** Roll all coordinators before registering a manifest with `uses.embeddings` (an
      older coordinator treats it as declaring nothing).
+
+   **Chat** repeats those steps with chat names:
+
+   - **Catalog entry.** Add a `Host` entry for the chat provider exactly as above, with
+     `"id": "chat"` (same example shape). One entry id may serve both operations: then set both
+     `..._UPSTREAM` variables to it.
+   - **Coordinator environment.** `KUBECLAW_GATEWAY_CHAT_UPSTREAM=chat` must equal the catalog id
+     and `KUBECLAW_GATEWAY_CHAT_MODELS=<comma list>` is required. A bad value, an id with no `Host`
+     entry, an empty model list, a bad `..._PATH` or `..._MAX_RESPONSE_BYTES`, or any of the other
+     three chat variables set without the upstream aborts coordinator start.
+   - **Grant `invoke llm:chat`** (`{"verb": "invoke", "resource": "llm:chat"}`, in a role of your
+     own as in the embeddings example). It is never on an existing role and neither `llm:messages`
+     nor `llm:embeddings` opens it. For an unverified channel widen `unverified-ceiling`
+     deliberately (§11).
+   - **Quota.** Chat spends **`llm_call`, shared with `/v1/messages`**: no new bucket and no
+     migration. A named human without an `llm_call` bucket is unrestricted.
+     `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` bounds both `max_tokens` and `max_completion_tokens`
+     (callers must send one of them).
+   - **Rollout.** Roll all coordinators before registering a manifest with `uses.chat`.
 4. **Review `uses` at registration — granting `uses` is granting spend
    authority.** A capability or tool that declares `uses.llm` can spend LLM
    calls on its users' behalf, bounded by the user's `llm:messages` grant,

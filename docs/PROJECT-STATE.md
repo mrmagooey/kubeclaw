@@ -1798,6 +1798,38 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      `Incorrect API key provided: sk-...abcd`) or provider internals. The
      gateway does not scrub provider text; an operator who cannot accept that
      should not point the embeddings upstream at a provider that echoes it.
+163. **Chat requests and responses are not inspected beyond §3.2.** `messages`
+     content, images, audio, `tools`, `tool_choice`, `response_format`,
+     `web_search_options`, `modalities`, `service_tier`, `store`, `metadata`,
+     `user` and every other field pass to the operator-chosen upstream untouched
+     and are priced there. A granted capability can therefore spend on provider
+     tools (search, code interpreter style features), ask the provider to store
+     the exchange (`store: true`), or stamp an end-user id of its choosing into
+     the provider's abuse monitoring (`user`). Completions come back
+     uninspected. Third-party data handling is the operator's choice of upstream.
+164. **Chat shares the `llm_call` budget and the per-turn nested budget.** The
+     quota is count-based, not token-metered (restates 115/154): one call with a
+     4 MiB prompt and the maximum `max_completion_tokens` costs one `llm_call`.
+     A capability that mixes Anthropic and OpenAI calls spends one bucket and one
+     per-turn budget of 32 (risk 160 restated); a named human without an
+     `llm_call` bucket is unrestricted (risk 155 restated). No separate
+     `chat_call` kind exists (R6).
+165. **Stream usage is best-effort and only as good as the upstream.** The
+     gateway does not inject `stream_options.include_usage` (the body is
+     forwarded verbatim), so a caller that does not request it produces no usage
+     line. An upstream that frames events with `\r\n\r\n`, or a stream whose
+     scan buffer exceeds `MAX_SSE_BUFFER_BYTES`, also yields none. Absent usage
+     is omitted, never invented or zeroed. Usage never meters anything.
+166. **The output-token cap is validated, not enforced.** The gateway proves a
+     bounded `max_tokens`/`max_completion_tokens` and `n = 1` were SENT; an
+     upstream that ignores the field, counts it differently (reasoning tokens),
+     or rejects the legacy spelling is not policed. `max_tokens: 0` passes the
+     gateway like it passes `/v1/messages`.
+167. **A stream holds an in-flight permit for its whole life.** The 64-permit
+     pool is shared by every route, and a chat stream may run until the 300 s
+     upstream client timeout (no byte cap on a 2xx stream, R9), so a burst of
+     long streams can starve messages, embeddings and `/mcp` (restates 158; there
+     are no per-operation pools).
 
 ---
 
@@ -2361,6 +2393,20 @@ vehicles. `Authorization` is never read on any gateway route. Spec
 `docs/specs/2026-10-05-v2-gateway-embeddings.md`, plan
 `docs/plans/2026-10-05-v2-gateway-embeddings.md`; e2e is run by the controller at the gate.
 Follow-up: G4b (OpenAI-compatible chat) in the roadmap.
+
+### 5n. Gateway chat completions (G4b) — MERGED <date at merge>
+
+Shipped: `POST /v1/chat/completions` (OpenAI-compatible; resource `llm:chat`, manifest `uses.chat`,
+quota `llm_call` shared with `/v1/messages`, an SSE usage scanner, a typed streaming validator that
+requires and caps `max_tokens`/`max_completion_tokens` and pins `n` to 1, tool-Job
+`KUBECLAW_CHAT_BASE_URL` plus the one shared `KUBECLAW_DELEGATION_TOKEN` entry). The shared
+plumbing is `gateway/wire.rs` and `UpstreamConfig`, so embeddings and chat are two configurations
+of one upstream abstraction. Authentication is `x-kubeclaw-delegation`, like embeddings: the broker
+`forward_authorization` flag the G4 spec named as a prerequisite was withdrawn. Vehicles:
+`reference/fake-llm` chat completions and `reference/capability-echo`'s `chat` tool. e2e tests
+cover turn and service mode, grants, declaration and the shared quota. Spec
+`docs/specs/2026-10-05-v2-gateway-chat.md`, plan `docs/plans/2026-10-05-v2-gateway-chat.md`; e2e
+is run by the controller at the gate.
 
 ---
 
