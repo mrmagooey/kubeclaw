@@ -985,6 +985,11 @@ mod tests {
             .collect();
         let (n, s) = norm(&res(blocks));
         assert_eq!(s.deliveries().len(), 10);
+        let expected_bytes: usize = (0..10).map(|n| png_n(n).len()).sum();
+        assert_eq!(
+            s.delivery_bytes, expected_bytes,
+            "the refused eleventh must not change the byte counter"
+        );
         let segs: Vec<&str> = n.text.split('\n').collect();
         assert!(segs[..10]
             .iter()
@@ -1039,6 +1044,37 @@ mod tests {
             11,
             "all 11 still have a placeholder"
         );
+    }
+
+    #[test]
+    fn model_images_are_capped_at_10_mib_per_turn_by_bytes() {
+        let big = |n: u8| {
+            let mut v = PNG.to_vec();
+            v.resize(4 * 1024 * 1024, n);
+            v
+        };
+        let blocks: Vec<Value> = (1..=3)
+            .map(|n| bin("image", "image/png", &big(n), None))
+            .collect();
+        let (n, s) = norm(&res(blocks));
+        assert_eq!(
+            s.model_images()["t1"].len(),
+            2,
+            "12 MiB > 10 MiB: the third is refused"
+        );
+        let segs: Vec<&str> = n.text.split('\n').collect();
+        assert_eq!(segs.len(), 3);
+        let ph = image_placeholder("image/png", 4 * 1024 * 1024);
+        assert!(
+            segs.iter().all(|x| *x == ph),
+            "all three still render the placeholder: {segs:?}"
+        );
+        // Positive control: two such images fit and both attach.
+        let two: Vec<Value> = (1..=2)
+            .map(|n| bin("image", "image/png", &big(n), None))
+            .collect();
+        let (_, s2) = norm(&res(two));
+        assert_eq!(s2.model_images()["t1"].len(), 2);
     }
 
     #[test]
