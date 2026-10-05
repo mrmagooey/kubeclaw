@@ -362,7 +362,7 @@ fn is_format_char(c: char) -> bool {
 pub fn valid_link_uri(u: &str) -> bool {
     if u.len() > MAX_LINK_URI_BYTES
         || u.chars()
-            .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
+            .any(|c| c == '\\' || c.is_control() || c.is_whitespace() || is_format_char(c))
     {
         return false;
     }
@@ -375,7 +375,29 @@ pub fn valid_link_uri(u: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty() && !authority.contains('@')
+    !authority.contains('@') && valid_host_port(authority)
+}
+
+/// Non-empty host with balanced IPv6 brackets, then an optional `:digits` port.
+fn valid_host_port(authority: &str) -> bool {
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((host, after)) = inner.split_once(']') else {
+            return false;
+        };
+        (
+            host,
+            after.strip_prefix(':').or(after.is_empty().then_some("")),
+        )
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, Some("")),
+        }
+    };
+    let Some(port) = port else {
+        return false;
+    };
+    !host.is_empty() && !host.contains(['[', ']']) && port.chars().all(|c| c.is_ascii_digit())
 }
 
 fn link_title(block: &Value) -> String {
@@ -386,7 +408,13 @@ fn link_title(block: &Value) -> String {
         .unwrap_or("");
     raw.chars()
         .filter(|c| !is_format_char(*c)) // bidi / zero-width: dropped, not spaced
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(MAX_LINK_TITLE_CHARS)
         .collect::<String>()
         .trim()
@@ -883,6 +911,12 @@ mod tests {
         assert!(!magic_ok("text/plain", b"a\0b"));
         assert!(!magic_ok("text/plain", &[0xFF, 0xFE, 0xFD]));
         assert!(!magic_ok("image/png", &PNG[..7]), "truncated header");
+        assert!(
+            !magic_ok("audio/mpeg", &[0xFF, 0x00, 0x90, 0x00]),
+            "bad frame sync"
+        );
+        assert!(!magic_ok("audio/mpeg", &[0xFF, 0xDF]), "sync bits short");
+        assert!(!magic_ok("audio/mpeg", &[0xFF]), "too short");
         assert!(!magic_ok(
             "image/svg+xml",
             b"<svg xmlns='http://www.w3.org/2000/svg'/>"
@@ -1115,6 +1149,8 @@ mod tests {
             "http://example.org/b?x=1#f",
             "HTTPS://Example.COM",
             "https://example.com:8443/p",
+            "https://[::1]/x",
+            "https://[2001:db8::1]:8443/x",
         ];
         for u in good {
             assert!(valid_link_uri(u), "{u}");
@@ -1132,6 +1168,15 @@ mod tests {
             "https:///path",
             "https://trusted.com@evil.example/x", // userinfo deception
             "https://exa mple.com/",
+            "https://:80",
+            "https://:80/x",
+            "https://[::1/x",
+            "https://::1]/x",
+            "https://[]/x",
+            "https://[::1]x/",
+            "https://example.com\\@evil.example/",
+            "https://example.com/a\\b",
+            "https://exa[mple.com/",
             "https://example.com/a\nb",
             "https://example.com/\u{7f}",
             "",
@@ -1171,6 +1216,34 @@ mod tests {
             n.text.split('\n').next().unwrap(),
             "[link: https://example.com/a]"
         );
+    }
+
+    #[test]
+    fn unicode_whitespace_in_titles_becomes_a_space() {
+        let b = json!({"type":"resource_link","uri":"https://example.com/a",
+            "title":"A\u{2028}B\u{2029}C\u{A0}D"});
+        let (_, s) = norm(&res(vec![b]));
+        assert_eq!(s.links()[0].title, "A B C D");
+    }
+
+    #[test]
+    fn a_block_whose_estimate_exceeds_the_per_block_cap_is_rejected_before_decoding() {
+        // Valid PNG, exactly cap+3 decoded bytes: the estimate (len/4*3) is over cap+2.
+        let mut over = PNG.to_vec();
+        over.resize(MAX_ATTACHMENT_BYTES + 3, 7);
+        let data = b64(&over);
+        assert!(estimated_decoded_len(&data) > MAX_ATTACHMENT_BYTES + 2);
+        assert!(matches!(
+            accept_binary("image", Some("image/png"), Some(&data)),
+            Binary::Rejected
+        ));
+        // Positive control: exactly the cap is accepted by the same function.
+        let mut ok = PNG.to_vec();
+        ok.resize(MAX_ATTACHMENT_BYTES, 7);
+        assert!(matches!(
+            accept_binary("image", Some("image/png"), Some(&b64(&ok))),
+            Binary::Accepted { .. }
+        ));
     }
 
     #[test]
