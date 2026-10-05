@@ -72,12 +72,83 @@ pub trait OutboundSink: Send + Sync {
     /// not. Callers that care whether a result truly reached its channel
     /// (currently only `schedule::fire_one`) read this instead of inventing
     /// a second delivery-tracking mechanism.
+    ///
+    /// `rich` is gated by the sink (declared `Features`), not by the caller.
     async fn send_end(
         &self,
         turn_id: &str,
         text: &str,
         error: Option<String>,
+        rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome>;
+}
+
+/// What a turn hands the channel besides its text (spec §6.3, R5): the
+/// attachments the turn produced (already stored and linked) and the links its
+/// successful tool calls reported. `RegistryOutboundSink::send_end` gates both
+/// by the channel's declared `Features`. `Default` = nothing extra, which is
+/// what every error path passes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutboundRich {
+    pub attachments: Vec<AttachmentRef>,
+    pub consulted_links: Vec<kubeclaw_proto::channel::Link>,
+}
+
+/// A successful turn's terminal content.
+pub struct TurnOutput {
+    pub text: String,
+    pub rich: OutboundRich,
+}
+
+/// Spec §6.1: stores the turn's user-audience blobs under the channel instance
+/// and links them to the final assistant message in ONE transaction, then
+/// builds the `OutboundRich`. Called only on the successful path, so an error
+/// or a dropped (cancelled) turn never reaches it and stores nothing. A store
+/// failure propagates as an error (the turn ends in error, nothing delivered).
+async fn finish_turn(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    assistant_id: i64,
+    final_text: String,
+    state: rich::TurnRichState,
+) -> anyhow::Result<TurnOutput> {
+    let (blobs, links) = state.into_parts();
+    let new: Vec<kubeclaw_store::attachment::NewOutboundBlob<'_>> = blobs
+        .iter()
+        .map(|b| kubeclaw_store::attachment::NewOutboundBlob {
+            sha256: &b.sha256,
+            mime: &b.mime,
+            bytes: &b.bytes,
+        })
+        .collect();
+    let rows = kubeclaw_store::attachment::store_outbound_attachments(
+        &deps.pool,
+        &ctx.channel_instance,
+        assistant_id,
+        &new,
+    )
+    .await?;
+    Ok(TurnOutput {
+        text: final_text,
+        rich: OutboundRich {
+            attachments: rows
+                .iter()
+                .map(|r| AttachmentRef {
+                    uri: format!("blob:sha256:{}", r.sha256),
+                    mime: r.mime.clone(),
+                    size: r.size as u64,
+                    sha256: r.sha256.clone(),
+                })
+                .collect(),
+            consulted_links: links
+                .into_iter()
+                .map(|l| kubeclaw_proto::channel::Link {
+                    uri: l.uri,
+                    title: l.title,
+                })
+                .collect(),
+        },
+    })
 }
 
 pub struct TurnDeps {
@@ -850,7 +921,7 @@ async fn run_turn_body(
     ctx: &TurnContext,
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
     // conversation_ref` binding (e.g. `reference/channel-matrix`'s
@@ -1219,7 +1290,7 @@ async fn run_turn_body(
         });
 
         if tool_calls.is_empty() {
-            return Ok(final_text);
+            return finish_turn(deps, ctx, assistant_id, final_text, turn_rich).await;
         }
 
         // Step 9: sequential within a turn (architecture spec §5) -- a
@@ -1420,7 +1491,12 @@ pub async fn run_turn(
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
             return deps
                 .outbound
-                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
+                .send_end(
+                    &ctx.turn_id.0,
+                    "",
+                    Some(TURN_ERROR_MESSAGE.to_string()),
+                    OutboundRich::default(),
+                )
                 .await;
         }
     };
@@ -1430,9 +1506,9 @@ pub async fn run_turn(
     // after `send_end`, on every exit path, and can never be skipped by a
     // future edit adding an early return here.
     let outcome = match run_turn_body(deps, &ctx, user_message, attachments).await {
-        Ok(final_text) => {
+        Ok(out) => {
             deps.outbound
-                .send_end(&ctx.turn_id.0, &final_text, None)
+                .send_end(&ctx.turn_id.0, &out.text, None, out.rich)
                 .await
         }
         Err(e) => {
@@ -1451,7 +1527,9 @@ pub async fn run_turn(
             // unit test on the pure mapping is the only practical way to
             // cover every arm (spec review round 2).
             let wire = wire_error_text(&e);
-            deps.outbound.send_end(&ctx.turn_id.0, "", Some(wire)).await
+            deps.outbound
+                .send_end(&ctx.turn_id.0, "", Some(wire), OutboundRich::default())
+                .await
         }
     };
 
@@ -1741,6 +1819,7 @@ mod claims_site_tests {
             _t: &str,
             _text: &str,
             _error: Option<String>,
+            _rich: crate::turn::OutboundRich,
         ) -> anyhow::Result<crate::RouteOutcome> {
             Ok(crate::RouteOutcome::Delivered)
         }

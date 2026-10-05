@@ -7,20 +7,23 @@ mod common;
 
 use base64::Engine;
 use common::{
-    done, grant_both, insert_channel, insert_tool, insert_user, result_block, result_text,
-    rich_deps, seed_capability, tool, tool_call, turn_ctx, RecordingSink,
+    done, grant_both, insert_channel, insert_tool, insert_user, next_outbound_end, result_block,
+    result_text, rich_deps, seed_capability, tool, tool_call, turn_ctx, RecordingSink,
 };
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
-use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
-use kubeclaw_coordinator::{CallResult, FakeCapability};
+use kubeclaw_coordinator::turn::{run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::{CallResult, ConnectionRegistry, FakeCapability, RegistryOutboundSink};
+use kubeclaw_proto::channel::{CoordinatorMsg, Features};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
+use sha2::Digest;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 const CHAN: &str = "chan-rich";
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
@@ -416,4 +419,701 @@ async fn a_user_only_png_never_reaches_the_model_and_a_model_png_does() {
     assert!(serde_json::to_string(&llm2.requests()[1].messages)
         .unwrap()
         .contains(&b64(PNG)));
+}
+
+fn sha_hex(b: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(b))
+}
+
+fn png_n(n: u8) -> Vec<u8> {
+    let mut v = PNG.to_vec();
+    v.extend_from_slice(&[n; 4]);
+    v
+}
+
+fn image_block(bytes: &[u8], mime: &str, aud: Option<Value>) -> Value {
+    let mut b = json!({"type": "image", "data": b64(bytes), "mimeType": mime});
+    if let Some(a) = aud {
+        b["annotations"] = json!({"audience": a});
+    }
+    b
+}
+
+async fn blob_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blob")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn link_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM message_attachment")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A live in-process channel with the given declared features, behind the REAL
+/// `RegistryOutboundSink`. Returns the sink and the receiver the adapter would read.
+fn live_channel(
+    features: Features,
+) -> (
+    Arc<RegistryOutboundSink>,
+    mpsc::Receiver<Result<CoordinatorMsg, tonic::Status>>,
+) {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let (tx, rx) = mpsc::channel(32);
+    registry.attach(CHAN.to_string(), features, tx, "h".to_string());
+    (Arc::new(RegistryOutboundSink::new(registry)), rx)
+}
+
+fn caps(attachments: bool, consulted_links: bool) -> Features {
+    Features {
+        streaming: true,
+        attachments,
+        consulted_links,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_user_only_png_is_stored_linked_delivered_and_never_shown_to_the_model() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-del").await;
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(
+            json!([image_block(PNG, "image/png", Some(json!(["user"])))]),
+            false,
+        ),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+
+    let end = sink.last_end();
+    assert!(end.error.is_none());
+    assert_eq!(end.rich.attachments.len(), 1);
+    let a = &end.rich.attachments[0];
+    assert_eq!(a.sha256, sha_hex(PNG));
+    assert_eq!(a.uri, format!("blob:sha256:{}", sha_hex(PNG)));
+    assert_eq!((a.mime.as_str(), a.size), ("image/png", PNG.len() as u64));
+    // Stored, owned by the channel instance, linked to the FINAL assistant message.
+    let owner: String =
+        sqlx::query_scalar("SELECT channel_instance_id FROM blob WHERE sha256 = $1")
+            .bind(&a.sha256)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(owner, CHAN);
+    let (linked_msg, role): (i64, String) = sqlx::query_as(
+        "SELECT m.id, m.role FROM message_attachment ma JOIN message m ON m.id = ma.message_id WHERE ma.sha256 = $1",
+    )
+    .bind(&a.sha256)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let last_assistant: i64 =
+        sqlx::query_scalar("SELECT max(id) FROM message WHERE role = 'assistant'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((role.as_str(), linked_msg), ("assistant", last_assistant));
+    // The model saw only the placeholder.
+    let wire = serde_json::to_string(&llm.requests()[1].messages).unwrap();
+    assert!(!wire.contains(&b64(PNG)) && !wire.contains("kubeclaw_image"));
+
+    // Positive control: a model-only PNG is shown to the model and delivers NOTHING.
+    let sink2 = Arc::new(RecordingSink::default());
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2.clone(),
+        capability_with(json!([image_block(PNG, "image/png", None)]), false),
+        sink2.clone(),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-del-2").await).await;
+    assert!(sink2.last_end().rich.attachments.is_empty());
+    assert!(serde_json::to_string(&llm2.requests()[1].messages)
+        .unwrap()
+        .contains(&b64(PNG)));
+}
+
+#[tokio::test]
+async fn a_channel_without_the_attachments_feature_gets_the_note_not_the_attachment() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-gate-a").await;
+    let script = || {
+        Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "rich__show", json!({})),
+            done(),
+        ]))
+    };
+    let content = json!([image_block(PNG, "image/png", Some(json!(["user"])))]);
+
+    let (sink, mut rx) = live_channel(caps(false, false));
+    let deps = rich_deps(
+        pool.clone(),
+        script(),
+        capability_with(content.clone(), false),
+        sink.clone(),
+    );
+    sink.bind_turn(&ctx.turn_id.0, CHAN);
+    run(&deps, ctx).await;
+    let end = next_outbound_end(&mut rx).expect("an OutboundEnd reached the channel");
+    assert!(
+        end.attachments.is_empty(),
+        "undeclared feature: no attachment on the wire"
+    );
+    assert_eq!(
+        end.text,
+        "done\n\n[1 attachment(s) not shown: this channel does not support attachments]"
+    );
+
+    // Positive control: a channel that DECLARES attachments gets the ref and no note.
+    let (sink2, mut rx2) = live_channel(caps(true, false));
+    let deps2 = rich_deps(
+        pool.clone(),
+        script(),
+        capability_with(content, false),
+        sink2.clone(),
+    );
+    let ctx2 = ctx_in(&pool, alice, "t-gate-b").await;
+    sink2.bind_turn(&ctx2.turn_id.0, CHAN);
+    run(&deps2, ctx2).await;
+    let end2 = next_outbound_end(&mut rx2).expect("an OutboundEnd reached the channel");
+    assert_eq!(end2.attachments.len(), 1);
+    assert_eq!(end2.text, "done");
+}
+
+#[tokio::test]
+async fn an_error_turn_stores_nothing_and_delivers_nothing() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-fail").await;
+    let content = json!([image_block(PNG, "image/png", Some(json!(["user"])))]);
+    // Only ONE scripted LLM turn: the second `complete()` errors, so the turn
+    // fails AFTER the tool delivered a PNG into the turn's state.
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![tool_call(
+        "c1",
+        "rich__show",
+        json!({}),
+    )]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm,
+        capability_with(content.clone(), false),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+    let end = sink.last_end();
+    assert!(end.error.is_some(), "the turn must have failed");
+    assert!(end.rich.attachments.is_empty() && end.rich.consulted_links.is_empty());
+    assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
+
+    // Positive control: the identical script that completes DOES store and link.
+    let sink2 = Arc::new(RecordingSink::default());
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2,
+        capability_with(content, false),
+        sink2.clone(),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-fail-ok").await).await;
+    assert_eq!(sink2.last_end().rich.attachments.len(), 1);
+    assert_eq!((blob_count(&pool).await, link_count(&pool).await), (1, 1));
+}
+
+/// A provider whose first call emits a tool call and whose second SIGNALS that it
+/// was reached and then never returns (so cancellation is driven by the signal,
+/// not by a timer).
+struct StallLlm {
+    calls: std::sync::atomic::AtomicUsize,
+    first: Vec<kubeclaw_coordinator::llm::StreamEvent>,
+    reached: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::llm::LlmProvider for StallLlm {
+    async fn complete(
+        &self,
+        _req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            let evs = self.first.clone();
+            return Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))));
+        }
+        self.reached.notify_one(); // stores a permit if nobody is waiting yet
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_stores_nothing() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-cancel").await;
+    let sink = Arc::new(RecordingSink::default());
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let llm = Arc::new(StallLlm {
+        calls: Default::default(),
+        first: tool_call("c1", "rich__show", json!({})),
+        reached: reached.clone(),
+    });
+    let cap = capability_with(
+        json!([image_block(PNG, "image/png", Some(json!(["user"])))]),
+        false,
+    );
+    let deps = rich_deps(pool.clone(), llm, cap.clone(), sink.clone());
+    // Cancel exactly when the turn is stalled on its SECOND LLM call (what a
+    // /cancel preemption does: the turn future is dropped). The 30 s timeout
+    // is only a hang guard, never the cancellation trigger.
+    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            _ = run_turn(&deps, ctx, Some("go".into()), Vec::new()) => "finished",
+            _ = reached.notified() => "cancelled",
+        }
+    })
+    .await
+    .expect("hang guard");
+    assert_eq!(
+        outcome, "cancelled",
+        "the turn must have been stalled, not finished"
+    );
+    // Positive control: the tool really ran (and produced a user PNG) before the cancel.
+    assert!(cap.calls().iter().any(|(_, _, t)| t == "show"));
+    assert!(sink.ends().is_empty());
+    assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
+}
+
+#[tokio::test]
+async fn mismatched_and_unsafe_media_are_withheld_and_the_matching_png_is_stored() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-mime").await;
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+    let html = b"<html><script>alert(1)</script></html>";
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let bad = json!([
+        image_block(PNG, "image/jpeg", Some(json!(["user"]))), // PNG bytes claimed as JPEG
+        image_block(svg, "image/svg+xml", Some(json!(["user"]))),
+        image_block(html, "text/html", Some(json!(["user"]))),
+    ]);
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(bad, false),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+    assert_eq!(
+        result_text(&llm.requests()[1], "c1"),
+        ["[attachment withheld: type or size not allowed]"; 3].join("\n")
+    );
+    assert!(sink.last_end().rich.attachments.is_empty());
+    assert_eq!(blob_count(&pool).await, 0);
+    // Positive control: the matching PNG is stored.
+    let sink2 = Arc::new(RecordingSink::default());
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let ok = json!([image_block(PNG, "image/png", Some(json!(["user"])))]);
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2,
+        capability_with(ok, false),
+        sink2.clone(),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-mime-ok").await).await;
+    assert_eq!(sink2.last_end().rich.attachments.len(), 1);
+    assert_eq!(blob_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn the_per_turn_attachment_cap_delivers_ten_and_withholds_the_eleventh() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-cap11").await;
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let blocks: Vec<Value> = (0..11)
+        .map(|n| image_block(&png_n(n), "image/png", Some(json!(["user"]))))
+        .collect();
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(json!(blocks), false),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+    assert_eq!(sink.last_end().rich.attachments.len(), 10);
+    assert_eq!(blob_count(&pool).await, 10);
+    let text = result_text(&llm.requests()[1], "c1");
+    assert_eq!(
+        text.split('\n').next_back().unwrap(),
+        "[attachment withheld: type or size not allowed]"
+    );
+}
+
+#[tokio::test]
+async fn the_per_turn_byte_cap_is_ten_mib_at_the_turn_level() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-bytes").await;
+    let big = |n: u8| {
+        let mut v = PNG.to_vec();
+        v.resize(4 * 1024 * 1024, n);
+        v
+    };
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let blocks = json!([
+        image_block(&big(1), "image/png", Some(json!(["user"]))),
+        image_block(&big(2), "image/png", Some(json!(["user"]))),
+        image_block(&big(3), "image/png", Some(json!(["user"]))), // 12 MiB cumulative > 10 MiB
+    ]);
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        capability_with(blocks, false),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+    assert_eq!(
+        sink.last_end().rich.attachments.len(),
+        2,
+        "two 4 MiB blobs fit, the third does not"
+    );
+    assert_eq!(blob_count(&pool).await, 2);
+    assert_eq!(
+        result_text(&llm.requests()[1], "c1")
+            .split('\n')
+            .next_back()
+            .unwrap(),
+        "[attachment withheld: type or size not allowed]"
+    );
+}
+
+#[tokio::test]
+async fn the_same_user_png_from_a_capability_a_builtin_and_a_job_delivers_the_identical_attachment()
+{
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, _ctx) = setup(&pool, "t-parity-setup").await;
+    let content = json!([image_block(PNG, "image/png", Some(json!(["user"])))]);
+    let mcp = json!({"content": content, "isError": false});
+
+    let run_source =
+        |conv: &'static str, tool_name: &'static str, build: Box<dyn Fn(&mut TurnDeps)>| {
+            let (pool, content) = (pool.clone(), content.clone());
+            let sink = Arc::new(RecordingSink::default());
+            let llm = Arc::new(FakeLlm::scripted(vec![
+                tool_call("c1", tool_name, json!({})),
+                done(),
+            ]));
+            async move {
+                let mut deps = rich_deps(
+                    pool.clone(),
+                    llm,
+                    capability_with(content, false),
+                    sink.clone(),
+                );
+                build(&mut deps);
+                run(&deps, ctx_in(&pool, alice, conv).await).await;
+                sink.last_end().rich.attachments
+            }
+        };
+    let from_cap = run_source("t-par-cap", "rich__show", Box::new(|_| {})).await;
+    let m = mcp.clone();
+    let from_builtin = run_source(
+        "t-par-builtin",
+        "rich_builtin",
+        Box::new(move |d| {
+            d.builtins = vec![Arc::new(StaticBuiltin(m.clone()))];
+        }),
+    )
+    .await;
+    let m = mcp.clone();
+    let from_job = run_source(
+        "t-par-job",
+        "rich_job",
+        Box::new(move |d| {
+            d.jobs = Arc::new(FakeJobRunner::new(HashMap::from([(
+                "rich_job".to_string(),
+                JobResult::Ok(m.clone()),
+            )])));
+        }),
+    )
+    .await;
+    assert_eq!(
+        from_cap.len(),
+        1,
+        "positive control: the capability delivered it"
+    );
+    assert_eq!(
+        from_builtin, from_cap,
+        "built-in delivers the identical AttachmentRef"
+    );
+    assert_eq!(
+        from_job, from_cap,
+        "registry Job delivers the identical AttachmentRef"
+    );
+}
+
+fn link(uri: &str, title: &str) -> Value {
+    json!({"type": "resource_link", "uri": uri, "title": title})
+}
+
+#[tokio::test]
+async fn links_are_delivered_from_successful_calls_only_and_filtered_and_deduplicated() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-links").await;
+    let sink = Arc::new(RecordingSink::default());
+    // Two tools: `ok` succeeds (link A, a duplicate of A, a javascript: link),
+    // `bad` reports isError with link B.
+    let mut results = HashMap::new();
+    results.insert(
+        "ok".to_string(),
+        CallResult {
+            content: json!([
+                link("https://example.com/a", "A"),
+                link("https://example.com/a", "dup"),
+                link("javascript:alert(1)", "evil")
+            ]),
+            is_error: false,
+        },
+    );
+    results.insert("bad".to_string(), CallResult {
+        content: json!([{"type": "text", "text": "failed"}, link("https://example.com/b", "B")]),
+        is_error: true,
+    });
+    let cap = Arc::new(FakeCapability::new(vec![tool("ok"), tool("bad")], results));
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__ok", json!({})),
+        tool_call("c2", "rich__bad", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(pool.clone(), llm, cap, sink.clone());
+    run(&deps, ctx).await;
+    let links = sink.last_end().rich.consulted_links;
+    assert_eq!(
+        links.len(),
+        1,
+        "only A: B is from a failed call, dup collapsed, javascript: dropped"
+    );
+    assert_eq!(
+        (links[0].uri.as_str(), links[0].title.as_str()),
+        ("https://example.com/a", "A")
+    );
+}
+
+#[tokio::test]
+async fn consulted_links_reach_only_channels_that_declared_the_feature() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-lgate-a").await;
+    let content = json!([link("https://example.com/a", "A")]);
+    let script = || {
+        Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "rich__show", json!({})),
+            done(),
+        ]))
+    };
+
+    let (sink, mut rx) = live_channel(caps(false, false));
+    let deps = rich_deps(
+        pool.clone(),
+        script(),
+        capability_with(content.clone(), false),
+        sink.clone(),
+    );
+    sink.bind_turn(&ctx.turn_id.0, CHAN);
+    run(&deps, ctx).await;
+    assert!(next_outbound_end(&mut rx)
+        .expect("an OutboundEnd reached the channel")
+        .consulted_links
+        .is_empty());
+
+    let (sink2, mut rx2) = live_channel(caps(false, true));
+    let deps2 = rich_deps(
+        pool.clone(),
+        script(),
+        capability_with(content, false),
+        sink2.clone(),
+    );
+    let ctx2 = ctx_in(&pool, alice, "t-lgate-b").await;
+    sink2.bind_turn(&ctx2.turn_id.0, CHAN);
+    run(&deps2, ctx2).await;
+    let got = next_outbound_end(&mut rx2)
+        .expect("an OutboundEnd reached the channel")
+        .consulted_links;
+    assert_eq!(
+        got.len(),
+        1,
+        "positive control: the declaring channel receives the link"
+    );
+    assert_eq!(got[0].uri, "https://example.com/a");
+}
+
+#[tokio::test]
+async fn hook_output_never_yields_a_delivery() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-hook").await;
+    // A capability that offers `kubeclaw/on_turn_pre` and returns a user-audience PNG.
+    // (Seed and grant exactly as `capability_hooks.rs` does for its on_turn_pre tests;
+    // adjust the grant resource if that file's fixture differs.)
+    seed_capability(
+        &pool,
+        "hooky",
+        "http://hooky.test/mcp",
+        &["kubeclaw/on_turn_pre"],
+    )
+    .await;
+    grant_both(&pool, &alice, CHAN, "capability:hooky").await;
+    let mut results = HashMap::new();
+    results.insert(
+        "kubeclaw/on_turn_pre".to_string(),
+        CallResult {
+            content: json!([image_block(PNG, "image/png", Some(json!(["user"])))]),
+            is_error: false,
+        },
+    );
+    let cap = Arc::new(FakeCapability::new(
+        vec![tool("kubeclaw/on_turn_pre")],
+        results,
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    let deps = rich_deps(pool.clone(), llm.clone(), cap.clone(), sink.clone());
+    run(&deps, ctx).await;
+    assert!(
+        cap.calls()
+            .iter()
+            .any(|(_, _, t)| t == "kubeclaw/on_turn_pre"),
+        "the hook must actually have run (positive control for the absence below)"
+    );
+    assert!(sink.last_end().rich.attachments.is_empty());
+    assert_eq!(blob_count(&pool).await, 0);
+    // Positive control: the same block from a TOOL call is delivered.
+    let sink2 = Arc::new(RecordingSink::default());
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2,
+        capability_with(
+            json!([image_block(PNG, "image/png", Some(json!(["user"])))]),
+            false,
+        ),
+        sink2.clone(),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-hook-2").await).await;
+    assert_eq!(sink2.last_end().rich.attachments.len(), 1);
+}
+
+#[tokio::test]
+async fn a_store_failure_ends_the_turn_in_error_and_stores_nothing() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, mut ctx) = setup(&pool, "t-storefail").await;
+    // The turn's channel instance does not own the conversation: the store's
+    // ownership check refuses, exactly as a real store failure would surface.
+    insert_channel(&pool, "chan-other").await;
+    ctx.channel_instance = "chan-other".to_string();
+    grant_both(&pool, &alice, "chan-other", "capability:rich").await;
+    let content = json!([image_block(PNG, "image/png", Some(json!(["user"])))]);
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm,
+        capability_with(content.clone(), false),
+        sink.clone(),
+    );
+    run(&deps, ctx).await;
+    let end = sink.last_end();
+    // Spec §6.1: a store failure is an error end -- fail closed, nothing delivered.
+    assert!(end.error.is_some(), "the turn must end in error: {end:?}");
+    assert!(end.rich.attachments.is_empty() && end.text.is_empty());
+    assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
+
+    // Positive control: with the real instance the identical script delivers.
+    let sink2 = Arc::new(RecordingSink::default());
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2,
+        capability_with(content, false),
+        sink2.clone(),
+    );
+    run(&deps2, ctx_in(&pool, alice, "t-storefail-ok").await).await;
+    assert_eq!(sink2.last_end().rich.attachments.len(), 1);
+}
+
+#[tokio::test]
+async fn attachments_and_links_never_leak_into_the_next_turn() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-iso").await;
+    let sink = Arc::new(RecordingSink::default());
+    let mut results = HashMap::new();
+    results.insert(
+        "show".to_string(),
+        CallResult {
+            content: json!([
+                image_block(PNG, "image/png", Some(json!(["user"]))),
+                link("https://example.com/a", "A")
+            ]),
+            is_error: false,
+        },
+    );
+    let cap = Arc::new(FakeCapability::new(vec![tool("show")], results));
+    // Turn 1 calls the tool; turn 2 (same deps, same conversation) does not.
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+        done(),
+    ]));
+    let deps = rich_deps(pool.clone(), llm, cap, sink.clone());
+    let ctx2 = ctx_in(&pool, alice, "t-iso").await; // same conversation, new turn id
+    run(&deps, ctx).await;
+    run(&deps, ctx2).await;
+    let ends = sink.ends();
+    assert_eq!(ends.len(), 2);
+    assert_eq!(
+        (
+            ends[0].rich.attachments.len(),
+            ends[0].rich.consulted_links.len()
+        ),
+        (1, 1),
+        "positive control: turn 1 delivered both"
+    );
+    assert_eq!(
+        ends[1].rich,
+        OutboundRich::default(),
+        "turn 2 carries nothing from turn 1"
+    );
 }

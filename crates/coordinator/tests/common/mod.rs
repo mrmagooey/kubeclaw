@@ -5,7 +5,7 @@ use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::load_or_create_conversation;
@@ -123,6 +123,7 @@ impl OutboundSink for NoopSink {
         _turn_id: &str,
         _text: &str,
         _error: Option<String>,
+        _rich: OutboundRich,
     ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
         Ok(kubeclaw_coordinator::RouteOutcome::UnknownInstance)
     }
@@ -490,10 +491,10 @@ pub struct EndRecord {
     pub turn_id: String,
     pub text: String,
     pub error: Option<String>,
+    pub rich: OutboundRich,
 }
 
 /// An `OutboundSink` that records every `send_end` (and answers `Delivered`).
-/// Task 6 extends `EndRecord`/`send_end` with the `OutboundRich` it receives.
 #[derive(Default)]
 pub struct RecordingSink {
     ends: std::sync::Mutex<Vec<EndRecord>>,
@@ -522,11 +523,13 @@ impl OutboundSink for RecordingSink {
         turn_id: &str,
         text: &str,
         error: Option<String>,
+        rich: OutboundRich,
     ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
         self.ends.lock().unwrap().push(EndRecord {
             turn_id: turn_id.to_string(),
             text: text.to_string(),
             error,
+            rich,
         });
         Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
     }
@@ -547,4 +550,20 @@ pub fn rich_deps(
         keyring: Some(KeyRing::generate("rich")),
         ..test_deps(pool)
     }
+}
+
+/// The next `OutboundEnd` on an adapter-side receiver, skipping starts/chunks.
+pub fn next_outbound_end(
+    rx: &mut tokio::sync::mpsc::Receiver<
+        Result<kubeclaw_proto::channel::CoordinatorMsg, tonic::Status>,
+    >,
+) -> Option<kubeclaw_proto::channel::OutboundEnd> {
+    while let Ok(m) = rx.try_recv() {
+        if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(e)) =
+            m.unwrap().payload
+        {
+            return Some(e);
+        }
+    }
+    None
 }

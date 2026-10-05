@@ -401,7 +401,12 @@ async fn handle_inbound(
             // reconnaissance material that must not reach a party outside
             // the coordinator.
             let _ = sink
-                .send_end(&turn_id, "", Some("internal error".to_string()))
+                .send_end(
+                    &turn_id,
+                    "",
+                    Some("internal error".to_string()),
+                    crate::turn::OutboundRich::default(),
+                )
                 .await;
         }
     }

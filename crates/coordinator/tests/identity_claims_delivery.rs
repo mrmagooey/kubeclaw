@@ -42,6 +42,7 @@ impl OutboundSink for Sink {
         _t: &str,
         text: &str,
         error: Option<String>,
+        _rich: kubeclaw_coordinator::turn::OutboundRich,
     ) -> anyhow::Result<RouteOutcome> {
         *self.ended.lock().unwrap() = Some((text.to_string(), error));
         Ok(RouteOutcome::Delivered)
