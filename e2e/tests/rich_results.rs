@@ -140,10 +140,16 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
         "a model-only image is not delivered: {done}"
     );
 
-    // 3. bad_mime: rejected with the fixed note; no attachment; no NEW blob row.
-    let before = psql_scalar(&format!(
-        "SELECT count(*) FROM blob WHERE channel_instance_id = '{CHANNEL}'"
-    ))?;
+    // 3. bad_mime: rejected with the fixed note; no attachment; no message_attachment link.
+    // (A blob-count check would be vacuous: the same PNG bytes dedupe onto step 1's row.)
+    let links_of = |conversation: &str| -> Result<String> {
+        psql_scalar(&format!(
+            "SELECT count(*) FROM message_attachment ma \
+             JOIN message m ON m.id = ma.message_id \
+             JOIN conversation c ON c.id = m.conversation_id \
+             WHERE c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conversation}'"
+        ))
+    };
     let done = adapter.say_done(NATIVE_USER, "conv-rich-3", &call("bad_mime"), "rich-3")?;
     assert!(
         text_of(&done).contains("[attachment withheld: type or size not allowed]"),
@@ -151,11 +157,14 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
     );
     assert!(done.get("attachments").is_none(), "{done}");
     assert_eq!(
-        psql_scalar(&format!(
-            "SELECT count(*) FROM blob WHERE channel_instance_id = '{CHANNEL}'"
-        ))?,
-        before,
-        "a rejected block stores nothing (positive control: step 1 stored one)"
+        links_of("conv-rich-1")?,
+        "1",
+        "positive control: the accepted PNG is linked to conv-rich-1"
+    );
+    assert_eq!(
+        links_of("conv-rich-3")?,
+        "0",
+        "a rejected block is linked to no message"
     );
 
     // 4. links: delivered from a successful call, never from a failed one.
@@ -199,7 +208,11 @@ fn rich_results_reach_the_user_and_the_model_and_a_dead_newest_session_falls_bac
     // Control: with B attached (the newest) a turn through B completes.
     let via_b = adapter_b.say(NATIVE_USER, "conv-rich-7", "hello via b", "rich-7")?;
     assert!(via_b.contains("hello via b"), "{via_b}");
-    let promoted = |l: &str| l.contains("promoted live channel session");
+    let promoted = |l: &str| {
+        l.contains("promoted live channel session")
+            && l.contains("instance_id=rich-http")
+            && !l.contains("rich-http-noatt")
+    };
     let before = count_matching_log_lines("coordinator", promoted)?;
     drop(adapter_b); // kills the process: the coordinator sees its stream end
     wait_for_a_new_matching_log_line("coordinator", before, promoted, Duration::from_secs(45))?;
