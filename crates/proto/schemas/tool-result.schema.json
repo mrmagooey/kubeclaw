@@ -12,15 +12,31 @@
         "type": "object",
         "required": ["type"],
         "properties": {
-          "type": { "enum": ["text", "image", "audio", "resource"] },
+          "type": { "enum": ["text", "image", "audio", "resource", "resource_link"] },
           "text": { "type": "string" },
           "data": { "type": "string" },
-          "mimeType": { "type": "string" }
+          "mimeType": { "type": "string" },
+          "uri": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "resource": { "type": "object" },
+          "annotations": {
+            "type": "object",
+            "properties": {
+              "audience": {
+                "type": "array",
+                "items": { "enum": ["user", "assistant"] }
+              },
+              "priority": { "type": "number" }
+            }
+          }
         },
-        "allOf": [{
-          "if": { "properties": { "type": { "const": "text" } } },
-          "then": { "required": ["text"] }
-        }]
+        "allOf": [
+          { "if": { "properties": { "type": { "const": "text" } } },
+            "then": { "required": ["text"] } },
+          { "if": { "properties": { "type": { "const": "resource_link" } } },
+            "then": { "required": ["uri"] } }
+        ]
       }
     }
   }

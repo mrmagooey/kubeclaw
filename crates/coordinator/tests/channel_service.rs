@@ -372,6 +372,7 @@ fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg
                 threads: false,
                 reactions: false,
                 max_message_bytes: 65_536,
+                ..Default::default()
             }),
         })),
     }
@@ -431,6 +432,7 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
                 text: "x".to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         ),
         RouteOutcome::UnknownInstance,
@@ -462,6 +464,7 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
                     text: "x".to_string(),
                     attachments: vec![],
                     error: None,
+                    ..Default::default()
                 },
             ),
             RouteOutcome::Delivered,
@@ -587,6 +590,7 @@ async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
             text: "the fare dropped".to_string(),
             attachments: vec![],
             error: None,
+            ..Default::default()
         },
     );
     assert_eq!(outcome, RouteOutcome::Buffered);
@@ -657,6 +661,7 @@ async fn an_older_sessions_end_does_not_detach_the_newer_session() {
             text: "still reaches the new session".to_string(),
             attachments: vec![],
             error: None,
+            ..Default::default()
         },
     );
     assert_eq!(outcome, RouteOutcome::Delivered);
@@ -775,6 +780,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
                 text: "replay".to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         ),
         RouteOutcome::Deduped

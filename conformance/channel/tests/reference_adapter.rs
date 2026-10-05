@@ -14,7 +14,7 @@
 
 use std::{net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
 
-use kubeclaw_conformance_channel::run_channel_suite_on;
+use kubeclaw_conformance_channel::{run_channel_suite_on, HARNESS_ATTACHMENT_SHA256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -104,7 +104,7 @@ async fn wait_for_healthy(client: &reqwest::Client, url: &str) {
 /// two `#[tokio::test]` functions below so both feature-negotiation branches
 /// of check 3 run against a real adapter process, each on its own ephemeral
 /// ports.
-async fn run_reference_adapter_conformance(declare_streaming: &str) {
+async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich: &str) {
     let adapter_bin = reference_adapter_binary();
 
     // Bound once, here, and handed straight to the suite -- never closed
@@ -139,6 +139,8 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
         // suite sends no attachments, so nothing ever dials this address.
         .env("KUBECLAW_BLOB_BASE_URL", "http://127.0.0.1:1")
         .env("KUBECLAW_CHANNEL_DECLARE_STREAMING", declare_streaming)
+        .env("KUBECLAW_CHANNEL_DECLARE_ATTACHMENTS", declare_rich)
+        .env("KUBECLAW_CHANNEL_DECLARE_CONSULTED_LINKS", declare_rich)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -262,6 +264,31 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
         );
     }
 
+    let done_event = events.last().expect("turn 2 produced a done event");
+    if declare_rich == "true" {
+        assert_eq!(
+            done_event["attachments"].as_array().map(Vec::len),
+            Some(1),
+            "a declared attachments feature must render the harness's attachment: {done_event:#?}"
+        );
+        assert_eq!(done_event["attachments"][0]["mime"], "image/png");
+        assert_eq!(
+            done_event["attachments"][0]["sha256"],
+            HARNESS_ATTACHMENT_SHA256
+        );
+        assert_eq!(
+            done_event["consulted_links"][0]["uri"],
+            "https://example.com/source"
+        );
+        assert_eq!(done_event["consulted_links"][0]["title"], "Example source");
+    } else {
+        // The old-adapter case: nothing declared, nothing sent, nothing rendered.
+        assert!(
+            done_event.get("attachments").is_none() && done_event.get("consulted_links").is_none(),
+            "an adapter that declared neither feature rendered rich fields: {done_event:#?}"
+        );
+    }
+
     // Turns 3 and 4: the identical idempotency_key sent twice in a row must
     // reach the coordinator as a single Inbound (check 4).
     let dup_body = serde_json::json!({
@@ -314,7 +341,7 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
 /// `OutboundEnd`.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_true() {
-    run_reference_adapter_conformance("true").await;
+    run_reference_adapter_conformance("true", "true").await;
 }
 
 /// Check 3, non-streaming half: the adapter declares `streaming: false`, so
@@ -323,5 +350,12 @@ async fn reference_http_adapter_conforms_streaming_true() {
 /// final message from that single message.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_false() {
-    run_reference_adapter_conformance("false").await;
+    run_reference_adapter_conformance("false", "true").await;
+}
+
+/// The old-adapter case: neither rich feature declared. The harness must send
+/// none (`rich_extras_for`), and the adapter must render none.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_with_the_rich_features_undeclared() {
+    run_reference_adapter_conformance("true", "false").await;
 }

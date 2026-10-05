@@ -5,8 +5,11 @@
 
 mod common;
 
-use common::{grant_role, insert_channel, insert_user, test_deps, turn_ctx};
-use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use common::{
+    done, grant_role, insert_channel, insert_tool, insert_user, result_text, test_deps, tool_call,
+    turn_ctx,
+};
+use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::schedule::{ListSchedulesBuiltin, ScheduleTurnBuiltin};
 use kubeclaw_coordinator::turn::read_message::ReadMessageBuiltin;
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
@@ -17,19 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const CHAN: &str = "chan-a";
-
-async fn insert_tool(pool: &PgPool, name: &str) {
-    sqlx::query(
-        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
-         VALUES ($1, $2, $3, '{}'::jsonb, '{}', '{}'::jsonb, 30, false)",
-    )
-    .bind(name)
-    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
-    .bind(format!("test tool {name}"))
-    .execute(pool)
-    .await
-    .expect("insert tool_manifest");
-}
 
 /// Grants `invoke` on `resource` to the user and to the channel (effective
 /// access is grants intersected with the channel ceiling).
@@ -64,41 +54,6 @@ async fn run(deps: &TurnDeps, ctx: TurnContext) {
     .await
     .expect("run_turn must not hang")
     .expect("run_turn itself must not error");
-}
-
-fn tool_call(id: &str, name: &str, args: serde_json::Value) -> Vec<StreamEvent> {
-    vec![
-        StreamEvent::ToolCall {
-            id: id.to_string(),
-            name: name.to_string(),
-            arguments: args,
-        },
-        StreamEvent::End {
-            stop_reason: "tool_use".into(),
-        },
-    ]
-}
-
-fn done() -> Vec<StreamEvent> {
-    vec![
-        StreamEvent::TextDelta("done".to_string()),
-        StreamEvent::End {
-            stop_reason: "end_turn".into(),
-        },
-    ]
-}
-
-/// The text of the `tool_result` block answering `tool_use_id` in `req`.
-fn result_text(req: &kubeclaw_coordinator::llm::CompletionRequest, tool_use_id: &str) -> String {
-    req.messages
-        .iter()
-        .flat_map(|m| m.content.as_array().into_iter().flatten())
-        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == tool_use_id)
-        .unwrap_or_else(|| panic!("no tool_result for {tool_use_id}: {:?}", req.messages))
-        ["content"]
-        .as_str()
-        .expect("tool_result content is a string")
-        .to_string()
 }
 
 #[tokio::test]

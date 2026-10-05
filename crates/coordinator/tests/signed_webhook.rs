@@ -400,6 +400,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
                 threads: false,
                 reactions: false,
                 max_message_bytes: 65_536,
+                ..Default::default()
             }),
         })),
     }

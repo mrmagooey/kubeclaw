@@ -267,6 +267,7 @@ fn test_features() -> kubeclaw_proto::channel::Features {
         threads: false,
         reactions: false,
         max_message_bytes: 65_536,
+        ..Default::default()
     }
 }
 

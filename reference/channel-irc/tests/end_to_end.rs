@@ -204,6 +204,7 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
             text: "hello back".to_string(),
             attachments: vec![],
             error: None,
+            ..Default::default()
         })))
         .await
         .unwrap();
@@ -244,6 +245,7 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
                 code: "boom".to_string(),
                 message: "stack trace or secret-shaped detail".to_string(),
             }),
+            ..Default::default()
         })))
         .await
         .unwrap();

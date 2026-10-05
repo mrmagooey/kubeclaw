@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use kubeclaw_proto::channel::{Error as WireError, OutboundChunk, OutboundEnd, OutboundStart};
 
 use super::registry::{ConnectionRegistry, RouteOutcome};
-use crate::turn::OutboundSink;
+use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
 
 pub struct RegistryOutboundSink {
     registry: Arc<ConnectionRegistry>,
@@ -104,6 +104,7 @@ impl OutboundSink for RegistryOutboundSink {
         turn_id: &str,
         text: &str,
         error: Option<String>,
+        rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome> {
         // Released here, not resolved via `instance_for`: this is the
         // turn's terminal message, so there is nothing left for this
@@ -117,18 +118,52 @@ impl OutboundSink for RegistryOutboundSink {
             // names on the registry's own side of this call.
             return Ok(RouteOutcome::UnknownInstance);
         };
+        // An error end never carries rich content, whatever the caller passed
+        // (spec §6.3): attachments, links and the note are all dropped.
+        let rich = if error.is_some() {
+            OutboundRich::default()
+        } else {
+            rich
+        };
+        // Spec §6.3 / R8: the ONE place declared Features decide what extras a
+        // channel receives. No recorded features == none declared (fail closed;
+        // `send_chunk`'s legacy default is deliberately not shared).
+        let features = self.registry.features(&instance_id).unwrap_or_default();
+        let (attachments, text) = match (rich.attachments.is_empty(), features.attachments) {
+            (true, _) => (vec![], text.to_string()),
+            (false, true) => (rich.attachments, text.to_string()),
+            (false, false) => (
+                vec![],
+                append_note(text, &no_attachments_note(rich.attachments.len())),
+            ),
+        };
+        let consulted_links = if features.consulted_links {
+            rich.consulted_links
+        } else {
+            vec![]
+        };
         Ok(self.registry.route_end(
             &instance_id,
             OutboundEnd {
                 turn_id: turn_id.to_string(),
-                text: text.to_string(),
-                attachments: vec![],
+                text,
+                attachments,
                 error: error.map(|message| WireError {
                     code: "turn_error".to_string(),
                     message,
                 }),
+                consulted_links,
             },
         ))
+    }
+}
+
+/// The note alone when there is no text, else the text, a blank line, the note.
+fn append_note(text: &str, note: &str) -> String {
+    if text.is_empty() {
+        note.to_string()
+    } else {
+        format!("{text}\n\n{note}")
     }
 }
 
@@ -145,6 +180,7 @@ mod tests {
             threads: false,
             reactions: false,
             max_message_bytes: 65_536,
+            ..Default::default()
         }
     }
 
@@ -163,7 +199,9 @@ mod tests {
         sink.bind_turn("turn-1", "chan-1");
         sink.send_start("turn-1", "conv-a").await.unwrap();
         sink.send_chunk("turn-1", "hello").await.unwrap();
-        sink.send_end("turn-1", "hello world", None).await.unwrap();
+        sink.send_end("turn-1", "hello world", None, OutboundRich::default())
+            .await
+            .unwrap();
 
         let mut kinds = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -186,7 +224,7 @@ mod tests {
         let sink = RegistryOutboundSink::new(registry);
         // Never bound -- must be a quiet no-op, not a panic on an
         // unwrap()'d missing map entry.
-        sink.send_end("turn-never-bound", "text", None)
+        sink.send_end("turn-never-bound", "text", None, OutboundRich::default())
             .await
             .unwrap();
     }
@@ -204,7 +242,172 @@ mod tests {
 
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("turn-1", "chan-1");
-        sink.send_end("turn-1", "done", None).await.unwrap();
+        sink.send_end("turn-1", "done", None, OutboundRich::default())
+            .await
+            .unwrap();
         assert!(sink.instance_for("turn-1").is_none());
     }
+
+    use kubeclaw_proto::channel::{AttachmentRef, Link};
+
+    fn rich_fixture() -> OutboundRich {
+        OutboundRich {
+            attachments: vec![
+                AttachmentRef {
+                    uri: format!("blob:sha256:{}", "a".repeat(64)),
+                    mime: "image/png".into(),
+                    size: 3,
+                    sha256: "a".repeat(64),
+                },
+                AttachmentRef {
+                    uri: format!("blob:sha256:{}", "b".repeat(64)),
+                    mime: "text/plain".into(),
+                    size: 5,
+                    sha256: "b".repeat(64),
+                },
+            ],
+            consulted_links: vec![Link {
+                uri: "https://example.com/a".into(),
+                title: "A".into(),
+            }],
+        }
+    }
+
+    fn next_end(
+        rx: &mut mpsc::Receiver<Result<kubeclaw_proto::channel::CoordinatorMsg, tonic::Status>>,
+    ) -> OutboundEnd {
+        loop {
+            match rx
+                .try_recv()
+                .expect("an OutboundEnd was sent")
+                .unwrap()
+                .payload
+            {
+                Some(CoordinatorPayload::OutboundEnd(e)) => return e,
+                _ => continue,
+            }
+        }
+    }
+
+    const NOTE: &str = "[2 attachment(s) not shown: this channel does not support attachments]";
+
+    /// The whole gating table: (attachments feature) x (links feature).
+    #[tokio::test]
+    async fn features_gate_attachments_links_and_the_note() {
+        for (att, lnk) in [(false, false), (true, false), (false, true), (true, true)] {
+            let registry = Arc::new(ConnectionRegistry::new());
+            let (tx, mut rx) = mpsc::channel(8);
+            registry.attach(
+                "chan-1".to_string(),
+                Features {
+                    attachments: att,
+                    consulted_links: lnk,
+                    ..features()
+                },
+                tx,
+                "h".to_string(),
+            );
+            let sink = RegistryOutboundSink::new(registry);
+            sink.bind_turn("t", "chan-1");
+            sink.send_end("t", "body", None, rich_fixture())
+                .await
+                .unwrap();
+            let end = next_end(&mut rx);
+            assert_eq!(end.attachments.len(), if att { 2 } else { 0 }, "att={att}");
+            assert_eq!(
+                end.consulted_links.len(),
+                if lnk { 1 } else { 0 },
+                "lnk={lnk}"
+            );
+            let want_text = if att {
+                "body".to_string()
+            } else {
+                format!("body\n\n{NOTE}")
+            };
+            assert_eq!(end.text, want_text, "att={att}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_note_stands_alone_on_empty_text_and_is_absent_without_attachments() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach(
+            "chan-1".into(),
+            Features {
+                attachments: false,
+                ..features()
+            },
+            tx,
+            "h".into(),
+        );
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t1", "chan-1");
+        sink.send_end("t1", "", None, rich_fixture()).await.unwrap();
+        assert_eq!(next_end(&mut rx).text, NOTE);
+        // Positive control: the same channel, no attachments => no note at all.
+        sink.bind_turn("t2", "chan-1");
+        sink.send_end("t2", "plain", None, OutboundRich::default())
+            .await
+            .unwrap();
+        assert_eq!(next_end(&mut rx).text, "plain");
+    }
+
+    /// An error end DROPS rich content the caller passed (attachments, links and the note),
+    /// on a channel that would otherwise receive all three.
+    #[tokio::test]
+    async fn an_error_end_drops_rich_content_and_adds_no_note() {
+        for att in [true, false] {
+            let registry = Arc::new(ConnectionRegistry::new());
+            let (tx, mut rx) = mpsc::channel(8);
+            registry.attach(
+                "chan-1".into(),
+                Features {
+                    attachments: att,
+                    consulted_links: true,
+                    ..features()
+                },
+                tx,
+                "h".into(),
+            );
+            let sink = RegistryOutboundSink::new(registry);
+            sink.bind_turn("t", "chan-1");
+            sink.send_end("t", "", Some("boom".into()), rich_fixture())
+                .await
+                .unwrap();
+            let end = next_end(&mut rx);
+            assert!(
+                end.attachments.is_empty() && end.consulted_links.is_empty(),
+                "att={att}"
+            );
+            assert_eq!(end.text, "", "no note on an error end (att={att})");
+            assert_eq!(end.error.unwrap().message, "boom");
+        }
+        // Positive control: the same channel, same rich content, NO error: delivered.
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach(
+            "chan-1".into(),
+            Features {
+                attachments: true,
+                consulted_links: true,
+                ..features()
+            },
+            tx,
+            "h".into(),
+        );
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t2", "chan-1");
+        sink.send_end("t2", "ok", None, rich_fixture())
+            .await
+            .unwrap();
+        let end = next_end(&mut rx);
+        assert_eq!((end.attachments.len(), end.consulted_links.len()), (2, 1));
+    }
+
+    // R8's `unwrap_or_default()` on the instance's features is DEFENSIVE only:
+    // an instance with no recorded features has never attached, so `route_end`
+    // answers `UnknownInstance` and nothing is sent either way. A channel that
+    // registered with `features` absent decodes to the all-false default, which
+    // the (false, false) row of the gating table above already pins.
 }

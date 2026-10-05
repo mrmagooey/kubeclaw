@@ -605,3 +605,27 @@ fn identity_claims_invalid_shapes_are_refused_each_with_the_positive_control_abo
         );
     }
 }
+
+#[test]
+fn accepts_annotations_and_a_resource_link() {
+    let v = json!({"content":[
+        {"type":"text","text":"hi","annotations":{"audience":["user","assistant"],"priority":0.5}},
+        {"type":"image","data":"AAAA","mimeType":"image/png","annotations":{"audience":["user"]}},
+        {"type":"resource_link","uri":"https://example.com/x","title":"X"}
+    ],"isError":false});
+    assert!(validate(SchemaKind::ToolResult, &v).is_ok());
+}
+
+#[test]
+fn rejects_an_unknown_audience_item_and_a_resource_link_without_uri() {
+    let bad_audience = json!({"content":[
+        {"type":"text","text":"hi","annotations":{"audience":["everyone"]}}]});
+    assert!(validate(SchemaKind::ToolResult, &bad_audience).is_err());
+    let no_uri = json!({"content":[{"type":"resource_link","title":"X"}]});
+    assert!(validate(SchemaKind::ToolResult, &no_uri).is_err());
+    // Positive control: the same shapes, corrected, are valid.
+    let ok = json!({"content":[
+        {"type":"text","text":"hi","annotations":{"audience":["user"]}},
+        {"type":"resource_link","uri":"https://example.com/x"}]});
+    assert!(validate(SchemaKind::ToolResult, &ok).is_ok());
+}

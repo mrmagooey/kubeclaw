@@ -68,6 +68,7 @@ impl Config {
                 threads: true,
                 reactions: false,
                 max_message_bytes: 65_536,
+                ..Default::default()
             }),
         }
     }

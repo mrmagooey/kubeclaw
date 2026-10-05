@@ -5,7 +5,7 @@ use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::load_or_create_conversation;
@@ -123,6 +123,7 @@ impl OutboundSink for NoopSink {
         _turn_id: &str,
         _text: &str,
         _error: Option<String>,
+        _rich: OutboundRich,
     ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
         Ok(kubeclaw_coordinator::RouteOutcome::UnknownInstance)
     }
@@ -374,4 +375,195 @@ pub async fn http_login(addr: std::net::SocketAddr, username: &str, password: &s
         .as_str()
         .expect("login must return a token")
         .to_string()
+}
+
+/// Grants `resource` to `principal` AND to `channel_instance`'s ceiling --
+/// effective access is grants ∩ ceiling (architecture §7 step 6). MOVED from
+/// `capability_tools.rs`.
+pub async fn grant_both(
+    pool: &PgPool,
+    principal: &PrincipalId,
+    channel_instance: &str,
+    resource: &str,
+) {
+    grant_role(pool, "user", &principal.0.to_string(), "invoke", resource).await;
+    grant_role(
+        pool,
+        "channel_instance",
+        channel_instance,
+        "invoke",
+        resource,
+    )
+    .await;
+}
+
+/// MOVED from `capability_tools.rs`.
+pub async fn seed_capability(pool: &PgPool, name: &str, endpoint: &str, hooks: &[&str]) {
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+         VALUES ($1, $2, $3, '{}', $4)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(endpoint)
+    .bind(hooks)
+    .execute(pool)
+    .await
+    .expect("insert capability_manifest");
+}
+
+/// An `McpTool` named `name`. MOVED from `capability_tools.rs`.
+pub fn tool(name: &str) -> kubeclaw_coordinator::McpTool {
+    kubeclaw_coordinator::McpTool {
+        name: name.to_string(),
+        description: "d".to_string(),
+        input_schema: serde_json::json!({"type": "object"}),
+    }
+}
+
+/// A registry tool row (no workspace, 30 s timeout). MOVED from
+/// `builtin_result_shape.rs`.
+pub async fn insert_tool(pool: &PgPool, name: &str) {
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
+         VALUES ($1, $2, $3, '{}'::jsonb, '{}', '{}'::jsonb, 30, false)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("test tool {name}"))
+    .execute(pool)
+    .await
+    .expect("insert tool_manifest");
+}
+
+/// One scripted `tool_use` LLM turn. MOVED from `builtin_result_shape.rs`.
+pub fn tool_call(id: &str, name: &str, args: serde_json::Value) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args,
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]
+}
+
+/// The closing text turn. MOVED from `builtin_result_shape.rs`.
+pub fn done() -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta("done".to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]
+}
+
+/// The whole `tool_result` block answering `tool_use_id` in `req`.
+pub fn result_block(
+    req: &kubeclaw_coordinator::llm::CompletionRequest,
+    tool_use_id: &str,
+) -> serde_json::Value {
+    req.messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == tool_use_id)
+        .unwrap_or_else(|| panic!("no tool_result for {tool_use_id}: {:?}", req.messages))
+        .clone()
+}
+
+/// The string content of the `tool_result` block answering `tool_use_id` in
+/// `req`. MOVED from `builtin_result_shape.rs` (now built on `result_block`).
+pub fn result_text(
+    req: &kubeclaw_coordinator::llm::CompletionRequest,
+    tool_use_id: &str,
+) -> String {
+    result_block(req, tool_use_id)["content"]
+        .as_str()
+        .expect("tool_result content is a string")
+        .to_string()
+}
+
+/// What a turn's terminal `send_end` carried.
+#[derive(Debug, Clone)]
+pub struct EndRecord {
+    pub turn_id: String,
+    pub text: String,
+    pub error: Option<String>,
+    pub rich: OutboundRich,
+}
+
+/// An `OutboundSink` that records every `send_end` (and answers `Delivered`).
+#[derive(Default)]
+pub struct RecordingSink {
+    ends: std::sync::Mutex<Vec<EndRecord>>,
+}
+
+impl RecordingSink {
+    pub fn ends(&self) -> Vec<EndRecord> {
+        self.ends.lock().unwrap().clone()
+    }
+    pub fn last_end(&self) -> EndRecord {
+        self.ends().pop().expect("the turn never reached send_end")
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for RecordingSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
+    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, _text_delta: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        turn_id: &str,
+        text: &str,
+        error: Option<String>,
+        rich: OutboundRich,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.ends.lock().unwrap().push(EndRecord {
+            turn_id: turn_id.to_string(),
+            text: text.to_string(),
+            error,
+            rich,
+        });
+        Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
+    }
+}
+
+/// `test_deps` with a real keyring (capability tools need one), the given
+/// LLM, capability client and sink. Registry tools: set `deps.jobs` after.
+pub fn rich_deps(
+    pool: PgPool,
+    llm: Arc<dyn kubeclaw_coordinator::llm::LlmProvider>,
+    capabilities: Arc<dyn kubeclaw_coordinator::CapabilityClient>,
+    outbound: Arc<dyn OutboundSink>,
+) -> TurnDeps {
+    TurnDeps {
+        llm,
+        capabilities,
+        outbound,
+        keyring: Some(KeyRing::generate("rich")),
+        ..test_deps(pool)
+    }
+}
+
+/// The next `OutboundEnd` on an adapter-side receiver, skipping starts/chunks.
+pub fn next_outbound_end(
+    rx: &mut tokio::sync::mpsc::Receiver<
+        Result<kubeclaw_proto::channel::CoordinatorMsg, tonic::Status>,
+    >,
+) -> Option<kubeclaw_proto::channel::OutboundEnd> {
+    while let Ok(m) = rx.try_recv() {
+        if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(e)) =
+            m.unwrap().payload
+        {
+            return Some(e);
+        }
+    }
+    None
 }

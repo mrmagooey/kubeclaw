@@ -20,7 +20,8 @@ use kubeclaw_proto::channel::{
     channel_service_client::ChannelServiceClient,
     channel_service_server::{ChannelService, ChannelServiceServer},
     coordinator_msg::Payload as CoordinatorPayload,
-    ChannelMsg, CoordinatorMsg, Inbound, OutboundChunk, OutboundEnd, OutboundStart,
+    AttachmentRef, ChannelMsg, CoordinatorMsg, Features, Inbound, Link, OutboundChunk, OutboundEnd,
+    OutboundStart,
 };
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
@@ -79,8 +80,45 @@ pub const IDEMPOTENCY_DEDUP: &str = "idempotency_dedup";
 pub const RECONNECT_AFTER_DROP: &str = "reconnect_after_drop";
 pub const MAX_MESSAGE_BYTES: &str = "max_message_bytes_respected";
 pub const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
+/// PASSIVE, like `FEATURE_NEGOTIATION`: these two only prove the adapter
+/// SURVIVED a reply whose `OutboundEnd` carried an attachment / consulted link
+/// (the harness could still deliver it, R12). They do NOT prove the adapter
+/// rendered either; that proof is yours, see `tests/reference_adapter.rs`.
+pub const ATTACHMENTS_NEGOTIATION: &str = "attachments_feature_honoured";
+pub const CONSULTED_LINKS_NEGOTIATION: &str = "consulted_links_feature_honoured";
 
-const ALL_CHECKS: [&str; 7] = [
+/// The SHA-256 the harness's fixture attachment names. Not a real blob (the
+/// harness has no blob server): it exists so a reference test can see the
+/// adapter render exactly what the harness sent.
+pub const HARNESS_ATTACHMENT_SHA256: &str =
+    "abababababababababababababababababababababababababababababababab";
+
+/// The extras the harness puts on a reply's `OutboundEnd`: ONLY what the
+/// adapter declared at `Register` (a conformant coordinator never sends an
+/// undeclared extra), pure so its own unit test pins that.
+pub fn rich_extras_for(f: &Features) -> (Vec<AttachmentRef>, Vec<Link>) {
+    let attachments = if f.attachments {
+        vec![AttachmentRef {
+            uri: format!("blob:sha256:{HARNESS_ATTACHMENT_SHA256}"),
+            mime: "image/png".to_string(),
+            size: 12,
+            sha256: HARNESS_ATTACHMENT_SHA256.to_string(),
+        }]
+    } else {
+        vec![]
+    };
+    let links = if f.consulted_links {
+        vec![Link {
+            uri: "https://example.com/source".to_string(),
+            title: "Example source".to_string(),
+        }]
+    } else {
+        vec![]
+    };
+    (attachments, links)
+}
+
+const ALL_CHECKS: [&str; 9] = [
     REGISTER_FIRST,
     NATIVE_IDENTITY,
     FEATURE_NEGOTIATION,
@@ -88,6 +126,8 @@ const ALL_CHECKS: [&str; 7] = [
     RECONNECT_AFTER_DROP,
     MAX_MESSAGE_BYTES,
     MISSING_CREDENTIAL_REJECTED,
+    ATTACHMENTS_NEGOTIATION,
+    CONSULTED_LINKS_NEGOTIATION,
 ];
 
 /// Bound on any single wait for a protocol event. A hung adapter fails the
@@ -252,6 +292,7 @@ async fn handle_connection(
     };
     pass_shared(&state, REGISTER_FIRST);
 
+    let declared = register.features.unwrap_or_default();
     let streaming = register
         .features
         .as_ref()
@@ -302,7 +343,7 @@ async fn handle_connection(
         let Some(ChannelPayload::Inbound(inb)) = msg.payload else {
             continue; // Ack/Error frames carry nothing this suite checks
         };
-        let should_drop = handle_inbound(&state, &tx, inb, streaming, max_bytes).await;
+        let should_drop = handle_inbound(&state, &tx, inb, streaming, max_bytes, &declared).await;
         if should_drop {
             break; // deliberate mid-turn disconnect for check 5
         }
@@ -330,6 +371,7 @@ async fn handle_inbound(
     inb: Inbound,
     streaming: bool,
     max_bytes: u32,
+    declared: &Features,
 ) -> bool {
     // Check 2 — the structural defence against v1's spoofable identity bug.
     // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
@@ -439,7 +481,9 @@ async fn handle_inbound(
     // parses the real adapter's SSE body because it already knows that
     // adapter's concrete HTTP contract. Treat `feature_negotiation_honoured`
     // here as "the harness could still talk to the adapter", not as "the
-    // adapter rendered the reply correctly".
+    // adapter rendered the reply correctly". The same limit applies to
+    // `attachments_feature_honoured` and `consulted_links_feature_honoured`
+    // (R12).
     let turn_id = uuid::Uuid::new_v4().to_string();
     let reply_text = format!("echo: {}", inb.text);
     let mut ok = true;
@@ -469,24 +513,34 @@ async fn handle_inbound(
                 .is_ok();
         }
     }
+    let (attachments, consulted_links) = rich_extras_for(declared);
     ok &= tx
         .send(Ok(wrap(CoordinatorPayload::OutboundEnd(OutboundEnd {
             turn_id,
             text: reply_text,
-            attachments: vec![],
+            attachments,
             error: None,
+            consulted_links,
         }))))
         .await
         .is_ok();
 
     if ok {
         pass_shared(state, FEATURE_NEGOTIATION);
+        pass_shared(state, ATTACHMENTS_NEGOTIATION);
+        pass_shared(state, CONSULTED_LINKS_NEGOTIATION);
     } else {
-        fail_shared(
-            state,
+        for check in [
             FEATURE_NEGOTIATION,
-            "the coordinator->channel stream closed while delivering the reply",
-        );
+            ATTACHMENTS_NEGOTIATION,
+            CONSULTED_LINKS_NEGOTIATION,
+        ] {
+            fail_shared(
+                state,
+                check,
+                "the coordinator->channel stream closed while delivering the reply",
+            );
+        }
     }
     false
 }
@@ -613,5 +667,43 @@ mod tests {
         assert!(!is_pre_namespaced("some/path-shaped-id"));
         // "channel" without the colon is not the forbidden prefix either.
         assert!(!is_pre_namespaced("channel-U1"));
+    }
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    use kubeclaw_proto::channel::Features;
+
+    #[test]
+    fn the_harness_sends_only_the_extras_the_adapter_declared() {
+        for (att, lnk) in [(false, false), (true, false), (false, true), (true, true)] {
+            let f = Features {
+                attachments: att,
+                consulted_links: lnk,
+                ..Default::default()
+            };
+            let (a, l) = rich_extras_for(&f);
+            assert_eq!(a.len(), usize::from(att), "attachments declared={att}");
+            assert_eq!(l.len(), usize::from(lnk), "links declared={lnk}");
+        }
+        let (a, l) = rich_extras_for(&Features {
+            attachments: true,
+            consulted_links: true,
+            ..Default::default()
+        });
+        assert_eq!(a[0].sha256, HARNESS_ATTACHMENT_SHA256);
+        assert_eq!(a[0].uri, format!("blob:sha256:{HARNESS_ATTACHMENT_SHA256}"));
+        assert_eq!(l[0].uri, "https://example.com/source");
+    }
+
+    #[test]
+    fn there_are_nine_checks_and_the_new_names_are_stable() {
+        assert_eq!(ALL_CHECKS.len(), 9);
+        assert_eq!(ATTACHMENTS_NEGOTIATION, "attachments_feature_honoured");
+        assert_eq!(
+            CONSULTED_LINKS_NEGOTIATION,
+            "consulted_links_feature_honoured"
+        );
     }
 }

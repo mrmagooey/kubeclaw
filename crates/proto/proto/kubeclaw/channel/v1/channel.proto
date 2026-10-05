@@ -20,6 +20,9 @@ message Features {
   bool threads = 3;
   bool reactions = 4;
   uint32 max_message_bytes = 5;
+  // The adapter can render `OutboundEnd.consulted_links`. A coordinator
+  // never sends links to an adapter that did not declare this.
+  bool consulted_links = 6;
 }
 
 message Register {
@@ -80,11 +83,32 @@ message ChannelMsg {
 
 message OutboundStart { string turn_id = 1; string conversation_ref = 2; }
 message OutboundChunk { string turn_id = 1; string text_delta = 2; }
+// A web link a tool reported the turn consulted.
+//
+// TOOL-SUPPLIED and UNVERIFIED: the coordinator checks only that `uri` is a
+// well-formed http(s) URL (no whitespace, no userinfo, <= 2048 bytes) and
+// that `title` is at most 200 characters with control characters removed.
+// It does NOT fetch the URL, does NOT check that the page says what the
+// model claimed, and does NOT check that the model used it. A Link is
+// NOT a citation and NOT an endorsement: render it as "links the tools
+// consulted", never as proof of a statement. Adapters must treat `uri` and
+// `title` as untrusted input (escape for the target surface, never
+// auto-fetch, never auto-open, never unfurl without the user's action).
+message Link {
+  string uri = 1;
+  string title = 2;
+}
+
 message OutboundEnd {
   string turn_id = 1;
   string text = 2;
   repeated AttachmentRef attachments = 3;
   Error error = 4;
+  // Links the turn's successful tool calls reported as consulted, at most
+  // 20, deduplicated by uri. Present only for adapters that declared
+  // `Features.consulted_links`. See `Link`: tool-supplied, UNVERIFIED, not
+  // citations.
+  repeated Link consulted_links = 5;
 }
 message Presence { string conversation_ref = 1; bool typing = 2; }
 

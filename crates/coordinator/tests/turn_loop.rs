@@ -139,6 +139,7 @@ impl OutboundSink for RecordingSink {
         _turn_id: &str,
         text: &str,
         error: Option<String>,
+        _rich: kubeclaw_coordinator::turn::OutboundRich,
     ) -> anyhow::Result<RouteOutcome> {
         *self.ended.lock().unwrap() = Some((text.to_string(), error));
         self.call_order.lock().unwrap().push("end");
@@ -162,6 +163,10 @@ impl<L: LlmProvider + Send + Sync> LlmProvider for CapturingLlm<L> {
         let names = req.tools.iter().map(|t| t.name.clone()).collect();
         self.seen_tool_names.lock().unwrap().push(names);
         self.inner.complete(req).await
+    }
+
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
     }
 }
 

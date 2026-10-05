@@ -78,7 +78,8 @@ pub const IMAGE_BLOCK_TOKENS: u64 = 1_600;
 /// `CHARS_PER_TOKEN - 1` chars, and an estimator that undercounts risks
 /// missing the compaction threshold rather than tripping it early.
 ///
-/// UNLESS `v` contains a resolved `{"type":"image"}` block anywhere, in
+/// UNLESS `v` contains a resolved `image` or `kubeclaw_image` block anywhere
+/// (including one nested in a `tool_result`), in
 /// which case each block in `v`'s own top-level array is priced
 /// individually (an image block at the fixed `IMAGE_BLOCK_TOKENS`,
 /// everything else at its own chars/4) rather than serializing the whole
@@ -93,30 +94,90 @@ pub fn tokens_of(v: &serde_json::Value) -> u64 {
     v.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
 }
 
+fn is_image_block(b: &serde_json::Value) -> bool {
+    matches!(
+        b.get("type").and_then(|t| t.as_str()),
+        Some("image" | "kubeclaw_image")
+    )
+}
+
 fn contains_image_block(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Array(items) => items.iter().any(contains_image_block),
-        serde_json::Value::Object(map) => map.get("type").and_then(|t| t.as_str()) == Some("image"),
+        serde_json::Value::Object(map) => {
+            is_image_block(v)
+                || (map.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                    && map.get("content").is_some_and(contains_image_block))
+        }
         _ => false,
     }
 }
 
+fn block_tokens(b: &serde_json::Value) -> u64 {
+    if is_image_block(b) {
+        return IMAGE_BLOCK_TOKENS;
+    }
+    if let (Some("tool_result"), Some(parts)) = (
+        b.get("type").and_then(|t| t.as_str()),
+        b.get("content").and_then(|c| c.as_array()),
+    ) {
+        // The wrapper (type / id / is_error) by length, each inner part on its own.
+        let mut shell = b.clone();
+        shell["content"] = serde_json::Value::Null;
+        return shell.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
+            + parts.iter().map(block_tokens).sum::<u64>();
+    }
+    b.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
+}
+
 fn image_aware_tokens(v: &serde_json::Value) -> u64 {
     match v.as_array() {
-        Some(blocks) => blocks
-            .iter()
-            .map(|b| {
-                if b.get("type").and_then(|t| t.as_str()) == Some("image") {
-                    IMAGE_BLOCK_TOKENS
-                } else {
-                    b.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
-                }
-            })
-            .sum(),
-        // `content` is always an array of blocks in this codebase; a bare
-        // image object is not a shape anything produces, kept as a safe
-        // fallback rather than unreachable!().
+        Some(blocks) => blocks.iter().map(block_tokens).sum(),
         None => IMAGE_BLOCK_TOKENS,
+    }
+}
+
+/// Spec §5.2: for each `Tool` row whose `tool_result.tool_use_id` has images
+/// collected THIS turn, rewrites that block's `content` from the string `S`
+/// to `[{"type":"text","text":S}, <kubeclaw_image part>…]`. `rendered` is
+/// `render(messages, …)`'s output (index-aligned 1:1). Runs after `render`
+/// (so the text was already capped and the base64 is never char-capped) and
+/// before `estimate`. The images exist only in memory: history rows are never
+/// touched, which IS the replay rule.
+pub fn attach_turn_images(
+    rendered: &mut [Message],
+    messages: &[StoredMessage],
+    images: &HashMap<String, Vec<crate::turn::rich::ModelImage>>,
+    after_id: i64,
+) {
+    debug_assert_eq!(rendered.len(), messages.len());
+    if images.is_empty() {
+        return;
+    }
+    for (msg, stored) in rendered.iter_mut().zip(messages) {
+        // Only THIS turn's rows (id > the turn-start boundary): a reused
+        // tool_use_id must never attach to an older history row.
+        if !matches!(stored.role, StoreRole::Tool) || stored.id <= after_id {
+            continue;
+        }
+        let Some(parts) = tool_result_id(&stored.content).and_then(|id| images.get(id)) else {
+            continue;
+        };
+        let Some(blocks) = msg.content.as_array_mut() else {
+            continue;
+        };
+        for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+            let text = b["content"].as_str().unwrap_or_default().to_string();
+            let mut arr = vec![crate::llm::ContentPart::Text(text).to_block()];
+            arr.extend(parts.iter().map(|i| {
+                crate::llm::ContentPart::Image {
+                    mime: i.mime.clone(),
+                    data_b64: i.data_b64.clone(),
+                }
+                .to_block()
+            }));
+            b["content"] = serde_json::Value::Array(arr);
+        }
     }
 }
 
@@ -524,6 +585,98 @@ pub fn choose_cut(messages: &[StoredMessage], rendered: &[Message], window: u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::turn::rich::ModelImage;
+
+    #[test]
+    fn attach_turn_images_rewrites_only_the_matching_tool_result() {
+        let messages = vec![
+            user(1, "q"),
+            asst_tools(2, &["c1", "c2"], None),
+            tool(3, "c1", "[image: image/png, 12 bytes]"),
+            tool(4, "c2", "plain"),
+        ];
+        let (mut rendered, _) = render(&messages, 200_000);
+        let mut images = HashMap::new();
+        images.insert(
+            "c1".to_string(),
+            vec![ModelImage {
+                mime: "image/png".into(),
+                data_b64: "QUJD".into(),
+                size: 3,
+            }],
+        );
+        attach_turn_images(&mut rendered, &messages, &images, 0);
+        let c1 = &rendered[2].content[0]["content"];
+        assert_eq!(
+            c1[0],
+            serde_json::json!({"type": "text", "text": "[image: image/png, 12 bytes]"})
+        );
+        assert_eq!(
+            c1[1],
+            serde_json::json!({"type": "kubeclaw_image", "mime": "image/png", "data": "QUJD"})
+        );
+        assert_eq!(
+            rendered[3].content[0]["content"], "plain",
+            "an unmatched tool_result is untouched"
+        );
+        assert_eq!(rendered[0].content, serde_json::json!("q"));
+        // Control: with no images at all nothing changes.
+        let (mut again, _) = render(&messages, 200_000);
+        attach_turn_images(&mut again, &messages, &HashMap::new(), 0);
+        assert_eq!(
+            again[2].content[0]["content"],
+            "[image: image/png, 12 bytes]"
+        );
+    }
+
+    #[test]
+    fn attach_turn_images_skips_rows_at_or_before_the_turn_boundary() {
+        // Two rows share a tool_use_id; only the one after `after_id` is this turn's.
+        let messages = vec![
+            user(1, "q"),
+            asst_tools(2, &["c1"], None),
+            tool(3, "c1", "[image: image/png, 12 bytes]"),
+            asst_tools(4, &["c1"], None),
+            tool(5, "c1", "[image: image/png, 12 bytes]"),
+        ];
+        let (mut rendered, _) = render(&messages, 200_000);
+        let mut images = HashMap::new();
+        images.insert(
+            "c1".to_string(),
+            vec![ModelImage {
+                mime: "image/png".into(),
+                data_b64: "QUJD".into(),
+                size: 3,
+            }],
+        );
+        attach_turn_images(&mut rendered, &messages, &images, 3);
+        assert_eq!(
+            rendered[2].content[0]["content"], "[image: image/png, 12 bytes]",
+            "the older row stays a placeholder"
+        );
+        assert_eq!(
+            rendered[4].content[0]["content"][1]["type"],
+            "kubeclaw_image"
+        );
+    }
+
+    #[test]
+    fn a_nested_kubeclaw_image_is_priced_at_the_fixed_constant_not_by_its_length() {
+        let huge = "A".repeat(1_000_000);
+        let with_image = serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false,
+            "content": [{"type": "text", "text": "t"},
+                        {"type": "kubeclaw_image", "mime": "image/png", "data": huge}]}]);
+        let t = tokens_of(&with_image);
+        assert!(
+            (IMAGE_BLOCK_TOKENS..IMAGE_BLOCK_TOKENS + 100).contains(&t),
+            "got {t}"
+        );
+        // Control: the same bytes as TEXT are priced by length.
+        let as_text = serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "is_error": false,
+            "content": "A".repeat(1_000_000)}]);
+        assert!(tokens_of(&as_text) > 200_000);
+    }
 
     fn user(id: i64, text: &str) -> StoredMessage {
         StoredMessage {

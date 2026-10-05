@@ -8,6 +8,7 @@ pub(crate) mod delegation;
 pub mod hooks;
 pub mod live;
 pub mod read_message;
+pub mod rich;
 pub mod tools;
 pub(crate) mod workspace;
 
@@ -71,12 +72,107 @@ pub trait OutboundSink: Send + Sync {
     /// not. Callers that care whether a result truly reached its channel
     /// (currently only `schedule::fire_one`) read this instead of inventing
     /// a second delivery-tracking mechanism.
+    ///
+    /// `rich` is gated by the sink (declared `Features`), not by the caller.
     async fn send_end(
         &self,
         turn_id: &str,
         text: &str,
         error: Option<String>,
+        rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome>;
+}
+
+/// What a turn hands the channel besides its text (spec §6.3, R5): the
+/// attachments the turn produced (already stored and linked) and the links its
+/// successful tool calls reported. `RegistryOutboundSink::send_end` gates both
+/// by the channel's declared `Features`. `Default` = nothing extra, which is
+/// what every error path passes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutboundRich {
+    pub attachments: Vec<AttachmentRef>,
+    pub consulted_links: Vec<kubeclaw_proto::channel::Link>,
+}
+
+/// A successful turn's terminal content.
+pub struct TurnOutput {
+    pub text: String,
+    pub rich: OutboundRich,
+}
+
+/// Spec §6.1: stores the turn's user-audience blobs under the channel instance
+/// and links them to the final assistant message in ONE transaction, then
+/// builds the `OutboundRich`. Called only on the successful path, so an error
+/// or a dropped (cancelled) turn never reaches it and stores nothing. A store
+/// failure is NOT a turn error: text + the not-shown note, no refs (spec §6.1).
+async fn finish_turn(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    assistant_id: i64,
+    final_text: String,
+    state: rich::TurnRichState,
+) -> anyhow::Result<TurnOutput> {
+    let (blobs, links) = state.into_parts();
+    let new: Vec<kubeclaw_store::attachment::NewOutboundBlob<'_>> = blobs
+        .iter()
+        .map(|b| kubeclaw_store::attachment::NewOutboundBlob {
+            sha256: &b.sha256,
+            mime: &b.mime,
+            bytes: &b.bytes,
+        })
+        .collect();
+    let consulted_links: Vec<kubeclaw_proto::channel::Link> = links
+        .into_iter()
+        .map(|l| kubeclaw_proto::channel::Link {
+            uri: l.uri,
+            title: l.title,
+        })
+        .collect();
+    let rows = match kubeclaw_store::attachment::store_outbound_attachments(
+        &deps.pool,
+        &ctx.channel_instance,
+        assistant_id,
+        &new,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            // The assistant message is already persisted, so an error end would
+            // contradict history: deliver the text with no refs and the fixed
+            // note (appended HERE, so the sink -- which sees no attachments --
+            // never doubles it). Links are still delivered per features.
+            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the undeliverable note");
+            let note = rich::attachments_undeliverable_note(new.len());
+            let text = if final_text.is_empty() {
+                note
+            } else {
+                format!("{final_text}\n\n{note}")
+            };
+            return Ok(TurnOutput {
+                text,
+                rich: OutboundRich {
+                    attachments: Vec::new(),
+                    consulted_links,
+                },
+            });
+        }
+    };
+    Ok(TurnOutput {
+        text: final_text,
+        rich: OutboundRich {
+            attachments: rows
+                .iter()
+                .map(|r| AttachmentRef {
+                    uri: format!("blob:sha256:{}", r.sha256),
+                    mime: r.mime.clone(),
+                    size: r.size as u64,
+                    sha256: r.sha256.clone(),
+                })
+                .collect(),
+            consulted_links,
+        },
+    })
 }
 
 pub struct TurnDeps {
@@ -182,9 +278,12 @@ fn map_attachment_append_error(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// A Job's `Ok` value is MCP-wrapped when it is not already MCP-shaped
+/// (`rich::wrap_non_mcp`), so the model never sees `null`; errors and timeouts
+/// are built MCP-shaped here.
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
     match result {
-        JobResult::Ok(v) => v,
+        JobResult::Ok(v) => rich::wrap_non_mcp(v),
         JobResult::Error {
             exit_code,
             stderr_tail,
@@ -199,61 +298,15 @@ fn job_result_to_content(result: JobResult) -> serde_json::Value {
     }
 }
 
-/// A built-in's `Ok` value reaches `tool_result_block`, which only reads the
-/// MCP `CallToolResult` shape; anything else (e.g. `schedule_turn`'s
-/// `{"schedule_id": ...}`) would be rendered to the model as `null`. Wraps a
-/// non-MCP-shaped value (an object whose `content` is not an array) as one
-/// compact-JSON text block; an already MCP-shaped result (`read_message`) is
-/// returned untouched. Caveat: that check is structural, so a plain result
-/// with a top-level array-valued `content` field is a false positive and would
-/// be passed through unwrapped (see `BuiltinTool::call`).
-fn mcp_wrap_builtin_result(v: serde_json::Value) -> serde_json::Value {
-    if v.get("content").is_some_and(|c| c.is_array()) {
-        return v;
-    }
-    serde_json::json!({
-        "content": [{"type": "text", "text": v.to_string()}],
-        "isError": false,
-    })
-}
-
-/// Builds one Anthropic `tool_result` content block from `result` --
-/// `run_one_tool_call`'s return value, which is always the MCP
-/// `CallToolResult` shape (`{"content": [...], "isError": bool}`), whether
-/// it came from `job_result_to_content`, a builtin's own `Ok`/`Err`, or one
-/// of the deny-path literals in `run_one_tool_call` itself. Every one of
-/// those producers emits exactly one `{"type": "text", "text": ...}`
-/// content block in practice, so this extracts that single string for the
-/// wire's `content` field -- Anthropic accepts a plain string here just as
-/// well as a nested block array, and a plain string is what `reference/
-/// fake-llm`'s `first_tool_result_text` (and a real model) can read
-/// directly, rather than a re-serialized JSON blob. Falls back to
-/// stringifying the whole `content` array for any other shape, so an
-/// unexpected result still round-trips as *something* rather than being
-/// silently dropped.
-fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_json::Value {
-    let content = result
-        .get("content")
-        .and_then(|c| c.as_array())
-        .and_then(|blocks| blocks.first())
-        .and_then(|block| block.get("text"))
-        .and_then(|t| t.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            result
-                .get("content")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-                .to_string()
-        });
-    let is_error = result
-        .get("isError")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+/// Builds one Anthropic `tool_result` block. `text` is the already-normalised
+/// model-visible string (`rich::normalize_tool_content`) -- the history row
+/// stores exactly this string, so it contains image PLACEHOLDERS, never image
+/// bytes (spec §5.2).
+fn tool_result_block(tool_use_id: &str, text: &str, is_error: bool) -> serde_json::Value {
     serde_json::json!({
         "type": "tool_result",
         "tool_use_id": tool_use_id,
-        "content": content,
+        "content": text,
         "is_error": is_error,
     })
 }
@@ -268,17 +321,6 @@ fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_jso
 /// `pub` so tests can assert against this exact string rather than
 /// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
 pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
-
-/// The MCP-shaped `isError` result persisted for every `tool_use` id that
-/// is left unanswered when `run_one_tool_call` errors mid-batch -- same
-/// `{"content": [...], "isError": true}` shape `run_one_tool_call`'s own
-/// deny paths return, so `tool_result_block` handles it identically.
-fn synthetic_tool_error_result() -> serde_json::Value {
-    serde_json::json!({
-        "content": [{"type": "text", "text": TOOL_CALL_FAILED_MESSAGE}],
-        "isError": true,
-    })
-}
 
 /// Persists a synthetic `isError` `tool_result` for every id in
 /// `remaining` -- a suffix of the current batch's `tool_calls` -- pushing
@@ -300,7 +342,7 @@ async fn persist_synthetic_error_results(
 ) {
     for (rem_id, _, _) in remaining {
         let synthetic_content =
-            serde_json::json!([tool_result_block(rem_id, &synthetic_tool_error_result())]);
+            serde_json::json!([tool_result_block(rem_id, TOOL_CALL_FAILED_MESSAGE, true)]);
         match append_message(
             &deps.pool,
             ctx.conversation,
@@ -398,7 +440,7 @@ async fn run_one_tool_call(
 
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
-            Ok(v) => Ok(mcp_wrap_builtin_result(v)),
+            Ok(v) => Ok(rich::wrap_non_mcp(v)),
             Err(e) => {
                 // The model still sees the raw text (accepted risk 142);
                 // log it so an internal error (e.g. sqlx) is not invisible.
@@ -771,13 +813,16 @@ async fn build_prompt(
     tool_defs: &[ToolDef],
     current_message_id: Option<i64>,
     resolved_images: &HashMap<String, String>,
+    model_images: &HashMap<String, Vec<rich::ModelImage>>,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
         let source_messages = match current_message_id {
             Some(id) => context::resolve_attachment_blocks(&ctxw.messages, id, resolved_images),
             None => ctxw.messages.clone(),
         };
-        let (rendered, _elided) = context::render(&source_messages, window);
+        let (mut rendered, _elided) = context::render(&source_messages, window);
+        // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
+        context::attach_turn_images(&mut rendered, &ctxw.messages, model_images, hook_mark);
         let summary_msg = ctxw
             .summary
             .as_ref()
@@ -900,7 +945,7 @@ async fn run_turn_body(
     ctx: &TurnContext,
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
     // conversation_ref` binding (e.g. `reference/channel-matrix`'s
@@ -1167,6 +1212,9 @@ async fn run_turn_body(
         })
         .collect();
 
+    // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
+    let images_enabled = deps.llm.supports_images();
+    let mut turn_rich = rich::TurnRichState::default();
     let mut final_text = String::new();
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
@@ -1183,6 +1231,7 @@ async fn run_turn_body(
             &tool_defs,
             current_message_id,
             &resolved,
+            turn_rich.model_images(),
         )
         .await?;
         let req = CompletionRequest {
@@ -1265,7 +1314,7 @@ async fn run_turn_body(
         });
 
         if tool_calls.is_empty() {
-            return Ok(final_text);
+            return finish_turn(deps, ctx, assistant_id, final_text, turn_rich).await;
         }
 
         // Step 9: sequential within a turn (architecture spec §5) -- a
@@ -1323,7 +1372,10 @@ async fn run_turn_body(
             // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
-            let tool_content = serde_json::json!([tool_result_block(id, &result)]);
+            let normalized =
+                rich::normalize_tool_content(id, &result, &mut turn_rich, images_enabled);
+            let tool_content =
+                serde_json::json!([tool_result_block(id, &normalized.text, normalized.is_error)]);
             match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {
                 Ok(tool_id) => ctxw.messages.push(StoredMessage {
                     id: tool_id,
@@ -1463,7 +1515,12 @@ pub async fn run_turn(
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
             return deps
                 .outbound
-                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
+                .send_end(
+                    &ctx.turn_id.0,
+                    "",
+                    Some(TURN_ERROR_MESSAGE.to_string()),
+                    OutboundRich::default(),
+                )
                 .await;
         }
     };
@@ -1473,9 +1530,9 @@ pub async fn run_turn(
     // after `send_end`, on every exit path, and can never be skipped by a
     // future edit adding an early return here.
     let outcome = match run_turn_body(deps, &ctx, user_message, attachments).await {
-        Ok(final_text) => {
+        Ok(out) => {
             deps.outbound
-                .send_end(&ctx.turn_id.0, &final_text, None)
+                .send_end(&ctx.turn_id.0, &out.text, None, out.rich)
                 .await
         }
         Err(e) => {
@@ -1494,7 +1551,9 @@ pub async fn run_turn(
             // unit test on the pure mapping is the only practical way to
             // cover every arm (spec review round 2).
             let wire = wire_error_text(&e);
-            deps.outbound.send_end(&ctx.turn_id.0, "", Some(wire)).await
+            deps.outbound
+                .send_end(&ctx.turn_id.0, "", Some(wire), OutboundRich::default())
+                .await
         }
     };
 
@@ -1784,6 +1843,7 @@ mod claims_site_tests {
             _t: &str,
             _text: &str,
             _error: Option<String>,
+            _rich: crate::turn::OutboundRich,
         ) -> anyhow::Result<crate::RouteOutcome> {
             Ok(crate::RouteOutcome::Delivered)
         }
@@ -1976,48 +2036,5 @@ mod claims_site_tests {
         assert!(tool_job_identity(&no_keyring, &ctx_for(on), &declared)
             .await
             .is_err());
-    }
-}
-
-#[cfg(test)]
-mod mcp_wrap_tests {
-    use super::mcp_wrap_builtin_result as wrap;
-    use serde_json::json;
-
-    fn wrapped(text: &str) -> serde_json::Value {
-        json!({"content": [{"type": "text", "text": text}], "isError": false})
-    }
-
-    #[test]
-    fn a_plain_object_is_wrapped_as_compact_json_text() {
-        assert_eq!(
-            wrap(json!({"schedule_id": "abc"})),
-            wrapped(r#"{"schedule_id":"abc"}"#)
-        );
-    }
-
-    #[test]
-    fn a_non_array_content_field_is_still_wrapped() {
-        assert_eq!(
-            wrap(json!({"content": "hi"})),
-            wrapped(r#"{"content":"hi"}"#)
-        );
-        assert_eq!(
-            wrap(json!({"content": null})),
-            wrapped(r#"{"content":null}"#)
-        );
-    }
-
-    #[test]
-    fn null_is_wrapped() {
-        assert_eq!(wrap(serde_json::Value::Null), wrapped("null"));
-    }
-
-    #[test]
-    fn mcp_shaped_results_pass_through_unchanged() {
-        let err = json!({"content": [{"type": "text", "text": "boom"}], "isError": true});
-        assert_eq!(wrap(err.clone()), err);
-        let empty = json!({"content": []});
-        assert_eq!(wrap(empty.clone()), empty);
     }
 }

@@ -401,7 +401,12 @@ async fn handle_inbound(
             // reconnaissance material that must not reach a party outside
             // the coordinator.
             let _ = sink
-                .send_end(&turn_id, "", Some("internal error".to_string()))
+                .send_end(
+                    &turn_id,
+                    "",
+                    Some("internal error".to_string()),
+                    crate::turn::OutboundRich::default(),
+                )
                 .await;
         }
     }
@@ -1037,6 +1042,7 @@ fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, messa
                 code: "turn_setup_failed".to_string(),
                 message: message.to_string(),
             }),
+            ..Default::default()
         },
     );
 }
@@ -1230,6 +1236,7 @@ mod session_guard_tests {
                 text: "x".into(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         );
         assert_eq!(outcome, RouteOutcome::Buffered);

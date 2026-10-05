@@ -206,6 +206,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
                 threads: false,
                 reactions: false,
                 max_message_bytes: 65_536,
+                ..Default::default()
             }),
         })),
     }
@@ -352,6 +353,7 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
                 text: "x".to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         ),
         RouteOutcome::Delivered,
@@ -429,6 +431,7 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
                 text: "y".to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         ),
         RouteOutcome::Delivered,
@@ -446,6 +449,7 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
                 text: "z".to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         ),
         RouteOutcome::Delivered,
@@ -487,6 +491,7 @@ async fn deleting_a_channel_instance_ends_its_live_session() {
                 text: "x".to_string(),
                 attachments: vec![],
                 error: None,
+                ..Default::default()
             },
         ),
         RouteOutcome::Delivered,

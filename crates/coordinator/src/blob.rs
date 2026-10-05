@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde_json::{json, Value};
@@ -252,6 +252,114 @@ async fn upload_blob(
     (StatusCode::CREATED, Json(body)).into_response()
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `GET /v1/blobs/:sha256` (spec §6.4, R4): an adapter fetches a blob the
+/// coordinator named in an `AttachmentRef`. Same credential check as upload,
+/// BEFORE any blob read; the lookup is scoped to the CREDENTIAL's instance --
+/// unknown and other-instance-owned are the identical empty 404. The response
+/// is always an attachment with nosniff: the coordinator never renders content.
+async fn fetch_blob(
+    State(state): State<Arc<BlobState>>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(instance_id) = headers
+        .get(INSTANCE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing x-kubeclaw-instance header",
+        )
+            .into_response();
+    };
+    let Some(credential) = bearer_credential(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing authorization: Bearer <credential> header",
+        )
+            .into_response();
+    };
+    match crate::channel::auth::verify_channel_credential(&state.pool, &instance_id, &credential)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(instance_id = ?instance_id, "rejecting blob fetch: credential did not match this channel instance");
+            return (
+                StatusCode::UNAUTHORIZED,
+                "credential did not match this channel instance",
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "blob fetch credential verification failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "credential verification failed",
+            )
+                .into_response();
+        }
+    }
+    if !is_sha256_hex(&sha256) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let row = match kubeclaw_store::attachment::fetch_owned_blob(&state.pool, &instance_id, &sha256)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "blob fetch lookup failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let bytes = match kubeclaw_store::attachment::fetch_blob_bytes(
+        &state.pool,
+        &instance_id,
+        &sha256,
+    )
+    .await
+    {
+        Ok(Some(b)) => b,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "blob fetch read failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    use axum::http::header::{
+        CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+    };
+    // Defence in depth: only a type either allow-list knows (outbound
+    // `ALLOWED_MIME`, or the inbound upload rule: images + audio/*) is echoed;
+    // anything else is served as opaque bytes.
+    let content_type = if kubeclaw_store::attachment::ALLOWED_MIME.contains(&row.mime.as_str())
+        || mime_allowed(&row.mime)
+    {
+        row.mime
+    } else {
+        "application/octet-stream".to_string()
+    };
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, content_type),
+            (CONTENT_DISPOSITION, "attachment".to_string()),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (CACHE_CONTROL, "private, no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// F1 follow-up: rejects a request outright (503) once
 /// `state.max_concurrent_uploads` uploads are already being read, rather
 /// than queuing it -- see `DEFAULT_MAX_CONCURRENT_UPLOADS`'s doc comment
@@ -278,6 +386,7 @@ pub fn router(state: Arc<BlobState>) -> Router {
     let permits = Arc::new(Semaphore::new(state.max_concurrent_uploads));
     Router::new()
         .route("/v1/blobs", post(upload_blob))
+        .route("/v1/blobs/:sha256", get(fetch_blob))
         // Outermost first: the concurrency gate runs before the
         // per-request timer starts, so a 503 never counts against
         // `request_timeout`'s budget.

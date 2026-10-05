@@ -384,6 +384,67 @@ schedules".
   principal, and the quota buckets that come with it. Do not ask the operator
   for a turn schedule on your behalf.
 
+## 5e. Returning content: what the model and the user each see
+
+A tool result is MCP `CallToolResult` content. KubeClaw reads these blocks
+(`type`): `text`, `image`, `audio`, `resource` (embedded), `resource_link`; an
+unknown block shows the model `[unsupported content block]`. Everything below
+applies to capability tools, registry tool Jobs and coordinator built-ins alike
+(a Job result that is not MCP-shaped is shown to the model as compact JSON text).
+
+**Audience.** Put `annotations.audience` on any block:
+
+| audience | model sees it | user receives it |
+|---|---|---|
+| absent, `[]`, `["assistant"]`, anything malformed | yes | no |
+| `["user"]` exactly | **no** — it sees `[user-facing attachment: <mime>, <n> bytes]` | yes |
+| contains `"user"` and more (`["user","assistant"]`) | yes | yes |
+
+For a `["user"]`-only block the model sees a different text when delivery is
+refused: `[not delivered: the tool reported an error]` when the result has
+`isError: true`, and `[attachment withheld: type or size not allowed]` when the
+type, bytes or size (or a per-turn cap) are rejected.
+
+`resource_link` is the one exception: an absent or malformed audience still
+delivers the link to the user. Annotations on **hook** results are ignored.
+
+**What the user receives** is delivered with the model's reply, on a successful
+turn only, as attachments (a `text` block with audience `user` becomes a
+`text/plain` file). Allowed types: `image/png`, `image/jpeg`, `image/gif`,
+`image/webp`, `audio/mpeg`, `audio/ogg`, `audio/wav`, `application/pdf`,
+`text/plain`. The claimed `mimeType` must match the bytes (magic-byte check);
+SVG, HTML and mismatches are replaced by `[attachment withheld: type or size not
+allowed]`. A result with `isError: true` (or a non-boolean `isError`, which
+fails closed) delivers nothing.
+
+| Limit | Value |
+|---|---|
+| Per attachment | 5 MiB |
+| Per turn | 10 MiB and 10 attachments |
+| Per result (decoded) | 16 MiB; over that the whole result becomes an error |
+| Links per turn | 20 |
+| Link URI / title | 2048 bytes / 200 characters |
+
+These are the coordinator's ceilings. A capability (MCP) tool response is
+additionally capped at 1 MiB in total by the coordinator's capability MCP
+client, base64 and JSON framing included, so an image returned by a capability
+is at most about 768 KiB decoded. The 5 MiB per-attachment and 16 MiB
+per-result figures are reachable only by registry Job tools.
+
+**What the model sees.** All text blocks, in order, joined by newlines. An
+`image/png|jpeg|gif|webp` the model may see is passed to a vision-capable model
+as an image **for that turn only**; in later turns the history shows
+`[image: <mime>, <n> bytes]` (the model cannot re-inspect it — return it again
+if it matters). An image inside a `resource` blob is handled exactly like an
+`image` block. Audio and PDF blobs (as `audio`/`resource` blocks) are never
+inlined: the model sees `[attachment: <mime>, <n> bytes]`.
+
+**Links.** A `{"type":"resource_link","uri":"https://...","title":"..."}` block from
+a **successful** call is offered to channels that can render it (max 20, `http`
+and `https` only, no userinfo, deduplicated). They are shown as "links the tools
+consulted": unverified, not citations, and never fetched by KubeClaw. See
+`docs/channel-adapter-guide.md` for how adapters render them.
+
 ## 6. What to expect
 
 All refusals have the Anthropic error shape

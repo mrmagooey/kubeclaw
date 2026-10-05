@@ -158,6 +158,7 @@ impl OutboundSink for NoopSink {
         _turn_id: &str,
         _text: &str,
         _error: Option<String>,
+        _rich: kubeclaw_coordinator::turn::OutboundRich,
     ) -> anyhow::Result<RouteOutcome> {
         Ok(RouteOutcome::Delivered)
     }

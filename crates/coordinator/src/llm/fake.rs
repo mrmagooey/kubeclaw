@@ -22,6 +22,7 @@ pub struct FakeLlm {
     /// on. Recorded unconditionally in `complete()`, even for the call that
     /// then finds the script empty and errors.
     requests: Mutex<Vec<CompletionRequest>>,
+    images: bool,
 }
 
 impl FakeLlm {
@@ -29,7 +30,14 @@ impl FakeLlm {
         FakeLlm {
             turns: Mutex::new(turns.into()),
             requests: Mutex::new(Vec::new()),
+            images: true,
         }
+    }
+
+    /// A fake whose `supports_images` is false (the "provider without vision" case).
+    pub fn without_images(mut self) -> Self {
+        self.images = false;
+        self
     }
 
     pub fn requests(&self) -> Vec<CompletionRequest> {
@@ -42,6 +50,10 @@ impl FakeLlm {
 
 #[async_trait]
 impl LlmProvider for FakeLlm {
+    fn supports_images(&self) -> bool {
+        self.images
+    }
+
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         self.requests
             .lock()
@@ -74,6 +86,12 @@ mod tests {
     use super::*;
     use crate::llm::FakeLlm;
     use futures::StreamExt;
+
+    #[test]
+    fn images_are_supported_by_default_and_can_be_disabled() {
+        assert!(FakeLlm::scripted(vec![]).supports_images());
+        assert!(!FakeLlm::scripted(vec![]).without_images().supports_images());
+    }
 
     #[tokio::test]
     async fn scripted_turns_are_delivered_in_order() {
