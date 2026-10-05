@@ -170,10 +170,37 @@ pub(crate) async fn read_capped_body(
     }
 }
 
-/// A scalar field's shape; anything else (bool, null, float, negative, array, object) is `Other`.
+/// Implements the scalar `visit_*` methods of a visitor so each returns `$other`.
+macro_rules! other_scalars {
+    ($v:ty, $other:expr) => {
+        fn visit_str<E>(self, _: &str) -> Result<$v, E> {
+            Ok($other)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<$v, E> {
+            Ok($other)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<$v, E> {
+            Ok($other)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<$v, E> {
+            Ok($other)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<$v, E> {
+            Ok($other)
+        }
+        fn visit_unit<E>(self) -> Result<$v, E> {
+            Ok($other)
+        }
+    };
+}
+pub(crate) use other_scalars;
+
+/// A scalar field's shape; anything else (null, float, negative, array) is `Other`.
 pub(crate) enum Scalar {
     Str(String),
     U64(u64),
+    Bool(bool),
+    Obj,
     Other,
 }
 
@@ -248,8 +275,8 @@ impl<'de> Visitor<'de> for ScalarV {
     fn visit_f64<E>(self, _: f64) -> Result<Scalar, E> {
         Ok(Scalar::Other)
     }
-    fn visit_bool<E>(self, _: bool) -> Result<Scalar, E> {
-        Ok(Scalar::Other)
+    fn visit_bool<E>(self, v: bool) -> Result<Scalar, E> {
+        Ok(Scalar::Bool(v))
     }
     fn visit_unit<E>(self) -> Result<Scalar, E> {
         Ok(Scalar::Other)
@@ -258,7 +285,7 @@ impl<'de> Visitor<'de> for ScalarV {
         drain_seq(a).map(|()| Scalar::Other)
     }
     fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Scalar, A::Error> {
-        drain_map(a).map(|()| Scalar::Other)
+        drain_map(a).map(|()| Scalar::Obj)
     }
 }
 impl<'de> Deserialize<'de> for Scalar {
@@ -268,9 +295,10 @@ impl<'de> Deserialize<'de> for Scalar {
 }
 
 /// A response's `usage` object read leniently: any non-integer count is simply absent.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct UsageShape {
     pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
 }
 struct UsageV;
@@ -312,6 +340,7 @@ impl<'de> Visitor<'de> for UsageV {
             };
             match k.as_str() {
                 "prompt_tokens" => u.prompt_tokens = n(m.next_value()?),
+                "completion_tokens" => u.completion_tokens = n(m.next_value()?),
                 "total_tokens" => u.total_tokens = n(m.next_value()?),
                 _ => {
                     m.next_value::<Skip>()?;
@@ -327,6 +356,8 @@ impl<'de> Deserialize<'de> for UsageShape {
     }
 }
 
+/// The outcome of [`walk`]. A visitor error that is not the abort sentinel, on well-formed
+/// JSON, is `NotObject` (see [`walk`]).
 pub(crate) enum Walked {
     Done,
     /// The seed raised the caller's abort sentinel (embeddings' 257th `input` item).
@@ -338,6 +369,11 @@ pub(crate) enum Walked {
 /// Walks `body` with `seed` (a `DeserializeSeed` over a top-level object). `abort` names the
 /// custom error message an operation's own visitor raises to stop reading early; no wire input
 /// can forge it because only that visitor ever creates it.
+///
+/// ANY error the seed raises on well-formed JSON that is not the `abort` sentinel is reported as
+/// `Walked::NotObject` (the generic "body must be a JSON object"). A visitor that wants its own
+/// specific refusal message must therefore NOT fail inside the walk: record the shape and judge
+/// it afterwards (chat, embeddings), or raise the `abort` sentinel and map `Walked::Aborted`.
 pub(crate) fn walk<S>(body: &[u8], seed: S, abort: Option<&str>) -> Walked
 where
     S: for<'de> DeserializeSeed<'de, Value = ()>,
@@ -482,5 +518,74 @@ mod tests {
         // an over-deep body is "not JSON" (the recursion limit), never a panic
         let deep = format!(r#"{{"a":{}{}}}"#, "[".repeat(200), "]".repeat(200));
         assert_eq!(walked(deep.as_bytes(), None).0, "not_json");
+    }
+
+    #[test]
+    fn scalar_classifies_booleans_objects_and_everything_else() {
+        struct S(Vec<Scalar>);
+        impl<'de> Deserialize<'de> for S {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = S;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a list")
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<S, A::Error> {
+                        let mut v = vec![];
+                        while let Some(x) = a.next_element::<Scalar>()? {
+                            v.push(x);
+                        }
+                        Ok(S(v))
+                    }
+                }
+                d.deserialize_seq(V)
+            }
+        }
+        let S(v) =
+            serde_json::from_str(r#"["s", 5, true, {"a":[1]}, null, 1.5, -1, [1]]"#).unwrap();
+        let kinds: Vec<&str> = v
+            .iter()
+            .map(|s| match s {
+                Scalar::Str(_) => "str",
+                Scalar::U64(_) => "u64",
+                Scalar::Bool(b) => {
+                    if *b {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                }
+                Scalar::Obj => "obj",
+                Scalar::Other => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["str", "u64", "true", "obj", "other", "other", "other", "other"]
+        );
+    }
+
+    #[test]
+    fn usage_shape_keeps_the_well_typed_counts_and_drops_the_rest() {
+        let u: UsageShape = serde_json::from_str(
+            r#"{"prompt_tokens":3,"completion_tokens":"x","total_tokens":7,"details":{"a":[1]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            u,
+            UsageShape {
+                prompt_tokens: Some(3),
+                completion_tokens: None,
+                total_tokens: Some(7)
+            }
+        );
+        for none in ["5", "\"x\"", "[1]", "true"] {
+            assert_eq!(
+                serde_json::from_str::<UsageShape>(none).unwrap(),
+                UsageShape::default(),
+                "{none}"
+            );
+        }
     }
 }
