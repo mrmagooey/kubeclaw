@@ -55,3 +55,82 @@ fn an_upstream_missing_from_the_catalog_or_not_a_host_entry_aborts_startup() {
         .check_catalog(&catalog(serde_json::json!([])))
         .is_ok());
 }
+
+#[derive(Clone, Default)]
+struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+    type Writer = Buf;
+    fn make_writer(&'a self) -> Buf {
+        self.clone()
+    }
+}
+
+static LOGS: std::sync::LazyLock<Buf> = std::sync::LazyLock::new(|| {
+    let buf = Buf::default();
+    // Global, not per-thread: tracing caches a callsite's interest, and the other tests in this
+    // binary reach the same `warn!` on other threads.
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    buf
+});
+
+/// An unauthenticated local provider is legitimate (so no error), but an embeddings upstream
+/// without a `credential_ref` sends every call unauthenticated: warn once at startup.
+/// (Unique upstream ids keep this test's lines apart from other tests' warnings.)
+#[test]
+fn an_embeddings_upstream_without_a_credential_ref_warns_and_one_with_it_does_not() {
+    let logged = || String::from_utf8(LOGS.0.lock().unwrap().clone()).unwrap();
+    let _ = &*LOGS;
+    let c = |id: &'static str| {
+        GatewayConfig::from_lookup(|k| match k {
+            "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM" => Some(id.to_string()),
+            "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS" => Some("m".into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let mut with_ref = host("emb-authed");
+    with_ref["credential_ref"] = serde_json::json!({"kind":"Secret","name":"n","key":"k"});
+    c("emb-authed")
+        .check_catalog(&catalog(serde_json::json!([with_ref])))
+        .unwrap();
+    assert!(
+        !logged().contains("emb-authed"),
+        "positive control: an authenticated entry is silent: {}",
+        logged()
+    );
+    c("emb-bare")
+        .check_catalog(&catalog(serde_json::json!([host("emb-bare")])))
+        .expect("a warning, never an error");
+    let out = logged();
+    let line = out
+        .lines()
+        .find(|l| l.contains("emb-bare"))
+        .unwrap_or_else(|| panic!("no warning logged: {out}"));
+    assert!(
+        line.contains("WARN") && line.contains("credential_ref"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_verify_entry_is_not_a_valid_embeddings_upstream() {
+    let verify = serde_json::json!({"id":"embeddings","algorithm":"hmac_sha256","credential_ref":{"kind":"Secret","name":"n","key":"k"}});
+    assert!(cfg(&[UP, MODELS])
+        .unwrap()
+        .check_catalog(&catalog(serde_json::json!([verify])))
+        .is_err());
+}

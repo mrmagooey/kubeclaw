@@ -251,6 +251,15 @@ impl GatewayConfig {
             "{EMBEDDINGS_UPSTREAM_ENV}={:?} must name a Host catalog entry (not a Range, Tunnel or Verify entry)",
             e.upstream
         );
+        // Not an error: an unauthenticated local provider is legitimate. But an operator who
+        // forgot the credential sends every embeddings call upstream with no key at all.
+        if entry.credential_ref.is_none() {
+            tracing::warn!(
+                upstream = %e.upstream,
+                "the embeddings upstream catalog entry has no credential_ref: calls are sent \
+                 to the provider unauthenticated (fine for a local provider, a mistake for a hosted one)"
+            );
+        }
         Ok(())
     }
 
@@ -901,38 +910,6 @@ mod tests {
         assert!(with(MAXB, "16777216").is_ok());
         assert!(with(MAXB, "16777217").is_err());
         assert!(with(MAXB, "lots").is_err());
-    }
-
-    #[test]
-    fn check_catalog_requires_a_host_entry_for_the_embeddings_upstream() {
-        let catalog = |entries: serde_json::Value| {
-            kubeclaw_broker::Catalog::from_json(&serde_json::json!({ "entries": entries })).unwrap()
-        };
-        let host = serde_json::json!({"id":"embeddings","host":"h.example","port":8080,"scheme":"http","position":"header","base_url_envs":{}});
-        let tunnel =
-            serde_json::json!({"id":"embeddings","tunnel_host":"192.0.2.1","tunnel_port":9});
-        let verify = serde_json::json!({"id":"embeddings","algorithm":"hmac_sha256","credential_ref":{"kind":"Secret","name":"n","key":"k"}});
-        let cfg = GatewayConfig::from_lookup(env(&[(UP, "embeddings"), (MODELS, "m")])).unwrap();
-        assert!(cfg
-            .check_catalog(&catalog(serde_json::json!([host])))
-            .is_ok());
-        assert!(
-            cfg.check_catalog(&catalog(serde_json::json!([]))).is_err(),
-            "missing"
-        );
-        assert!(
-            cfg.check_catalog(&catalog(serde_json::json!([tunnel])))
-                .is_err(),
-            "tunnel"
-        );
-        assert!(
-            cfg.check_catalog(&catalog(serde_json::json!([verify])))
-                .is_err(),
-            "verify"
-        );
-        // no embeddings configured: nothing to check, even against an empty catalog
-        let off = GatewayConfig::from_lookup(|_| None).unwrap();
-        assert!(off.check_catalog(&catalog(serde_json::json!([]))).is_ok());
     }
 }
 
