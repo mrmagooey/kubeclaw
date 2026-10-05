@@ -933,4 +933,17 @@ Risk 130 is **resolved** by G8 (§8) and rewritten in place; risk 143 is
 
 ## 14. Plan-time corrections
 
-(none yet)
+Review-time evolutions of the implementation (the code is authoritative):
+
+- **C1.** A failure storing outbound attachments does not turn the end into an
+  error: the text is delivered followed by `[{n} attachment(s) could not be
+  delivered]`. Supersedes the §6 error-end behaviour.
+- **C2.** The persisted placeholder for a user-only block is
+  `[user-facing attachment: {mime}, {size} bytes]`.
+- **C3.** `GET /v1/blobs/:sha256` serves `application/octet-stream` when the
+  stored mime is outside both `ALLOWED_MIME` and the inbound upload rule.
+- **C4.** A non-boolean `isError` fails closed (treated as an error).
+- **C5.** Promotion (G8) skips revoked, cancelled and closed sessions; a full
+  channel keeps the remaining pending replies in order.
+- **C6.** Link URIs also reject backslashes; titles also convert whitespace to
+  spaces and drop Unicode format/bidi characters.

@@ -384,6 +384,49 @@ schedules".
   principal, and the quota buckets that come with it. Do not ask the operator
   for a turn schedule on your behalf.
 
+## 5e. Returning content: what the model and the user each see
+
+A tool result is MCP `CallToolResult` content. KubeClaw reads these blocks
+(`type`): `text`, `image`, `audio`, `resource` (embedded), `resource_link`; an
+unknown block shows the model `[unsupported content block]`. Everything below
+applies to capability tools, registry tool Jobs and coordinator built-ins alike
+(a Job result that is not MCP-shaped is shown to the model as compact JSON text).
+
+**Audience.** Put `annotations.audience` on any block:
+
+| audience | model sees it | user receives it |
+|---|---|---|
+| absent, `[]`, `["assistant"]`, anything malformed | yes | no |
+| `["user"]` exactly | **no** - it sees `[user-facing attachment: <mime>, <n> bytes]` | yes |
+| contains `"user"` and more (`["user","assistant"]`) | yes | yes |
+
+`resource_link` is the one exception: an absent or malformed audience still
+delivers the link to the user. Annotations on **hook** results are ignored.
+
+**What the user receives** is delivered with the model's reply, on a successful
+turn only, as attachments (a `text` block with audience `user` becomes a
+`text/plain` file). Allowed types: `image/png`, `image/jpeg`, `image/gif`,
+`image/webp`, `audio/mpeg`, `audio/ogg`, `audio/wav`, `application/pdf`,
+`text/plain`. The claimed `mimeType` must match the bytes (magic-byte check);
+SVG, HTML and mismatches are replaced by `[attachment withheld: type or size not
+allowed]`. Limits: 5 MiB per attachment, 10 MiB and 10 attachments per turn, 16
+MiB decoded per result (over that the whole result becomes an error). A result
+with `isError: true` (or a non-boolean `isError`, which fails closed) delivers
+nothing.
+
+**What the model sees.** All text blocks, in order, joined by newlines. An
+`image/png|jpeg|gif|webp` the model may see is passed to a vision-capable model
+as an image **for that turn only**; in later turns the history shows
+`[image: <mime>, <n> bytes]` (the model cannot re-inspect it - return it again
+if it matters). Audio, PDF and `resource` blobs are never inlined: the model
+sees `[attachment: <mime>, <n> bytes]`.
+
+**Links.** A `{"type":"resource_link","uri":"https://...","title":"..."}` block from
+a **successful** call is offered to channels that can render it (max 20, `http`
+and `https` only, no userinfo, deduplicated). They are shown as "links the tools
+consulted": unverified, not citations, and never fetched by KubeClaw. See
+`docs/channel-adapter-guide.md` for how adapters render them.
+
 ## 6. What to expect
 
 All refusals have the Anthropic error shape

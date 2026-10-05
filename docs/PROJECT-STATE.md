@@ -1584,10 +1584,12 @@ against a real Conduit homeserver:
      from the guard's `Drop`) uses `lock().unwrap()`; if another task already
      poisoned the `ConnectionRegistry` mutex, a panicking session aborts the
      process. Pre-existing hazard class. Follow-up: `into_inner()` on poison.
-130. **Routing never falls back to an older live session.** If the newest
-     session for an instance is revoked or disconnects while an older valid
-     one is still connected, replies buffer until the next attach (then
-     redeliver). Documented; acceptable while adapters reconnect promptly.
+130. **Routing never falls back to an older live session.** RESOLVED by G8
+     (`docs/specs/2026-10-05-v2-rich-results.md` §8): when the current session
+     ends or is revoked the most recently attached SURVIVING session is promoted
+     and buffered replies are flushed to it; a revoked session is never promoted,
+     instance delete promotes nothing. Residual: features follow the session
+     current at send time (risk 148).
 131. **No per-instance upload quota (restates risk 84).** A channel
      credential can upload unbounded distinct blobs (5 MiB each); a re-upload
      of identical bytes now also refreshes the blob's GC clock.
@@ -1698,6 +1700,44 @@ ids, and no Job (hence no broker token) is created.
      verbatim; built-ins are now MCP-wrapped (G2) but registry tools are not. The tool contract
      (`tool-result.schema.json`) requires MCP shape, so a conforming tool is unaffected.
      Follow-up: validate or wrap non-conforming registry results the same way.
+     RESOLVED by G3 (spec §4.1): registry Job results go through `rich::wrap_non_mcp`.
+
+### From rich results and routing fallback (G3 + G8), `docs/specs/2026-10-05-v2-rich-results.md` §12
+
+Status: G3 + G8 implemented on branch feat/rich-results (plan
+docs/plans/2026-10-05-v2-rich-results.md); gates and merge pending.
+
+144. **Consulted links are tool-supplied and unverified.** The coordinator
+     checks scheme/shape only; a tool can report any http(s) URL and title. A
+     link is not a citation and does not prove the model used it. Adapters
+     must render with that caveat. Follow-up: citation verification (out of
+     scope).
+145. **Outbound blobs share the missing upload quota (restates 84/131).**
+     Produced attachments are stored for the life of the conversation; storage
+     grows across turns bounded only by the per-turn caps (10 MiB, 10 files).
+     They will join the per-instance quota when it lands.
+146. **A tool-result image is visible to the model only in the turn that
+     produced it.** Replay shows a text placeholder; the model cannot
+     re-inspect the image in a later turn (it must call the tool again).
+     Conscious trade: bounds context-window cost.
+147. **Audience is tool-controlled.** A tool that marks a block `["user"]`
+     hides it from the model; a tool that marks text `["user"]` makes the user
+     receive a `text/plain` file. The coordinator enforces the matrix, not the
+     tool's honesty.
+148. **Features are evaluated at send time.** A buffered `OutboundEnd`
+     redelivered (reconnect or G8 promotion) to a session with different
+     features keeps the shape it was built with: an attachment the new session
+     cannot render is ignored by it, with no note. Likewise a buffered end keeps
+     the gating of the features known at send time: a reconnect with different
+     features gets the old gating.
+149. **Magic bytes are a prefix check.** A polyglot that starts with a valid
+     PNG header passes. Defence in depth is the adapter guide's
+     serve-as-attachment + `nosniff` rule and that images are never rendered
+     by the coordinator.
+150. **Blob fetch is instance-wide, not conversation-scoped.** Any live
+     session of an instance (and anyone holding its credential) can fetch every
+     blob of that instance by hash. An adapter serving several conversations
+     must authorize by conversation itself before handing bytes to a user.
 
 ---
 
@@ -2238,6 +2278,17 @@ workspace_frame.rs,bin/kubeclaw-coordinator.rs}`,
 `crates/coordinator/tests/{attachments_turn.rs,unpack_workspace_cli.rs}`,
 `crates/coordinator/Cargo.toml` and `Cargo.lock` (the dev-deps `tower`,
 `http` and `http-body-util`, all already resolved), plus this file.
+
+### 5l. Rich results (G3) + routing fallback (G8) — implemented, merge pending
+
+Shipped: tool-result normalisation (audience matrix, MIME allowlist with
+magic-byte checks, `resource_link`), outbound attachments stored and served via
+`GET /v1/blobs/:sha256`, consulted links gated on `Features.consulted_links`,
+turn-scoped model images, and promotion of the most recent surviving session
+when the current one ends or is revoked. Spec
+`docs/specs/2026-10-05-v2-rich-results.md`, plan
+`docs/plans/2026-10-05-v2-rich-results.md`, adapter guide
+`docs/channel-adapter-guide.md`; e2e is run by the controller at the gate.
 
 ---
 
