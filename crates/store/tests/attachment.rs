@@ -547,6 +547,51 @@ async fn an_existing_blob_keeps_its_stored_mime_and_size() {
 }
 
 #[tokio::test]
+async fn a_deduped_row_with_a_disallowed_stored_mime_is_returned_as_octet_stream() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-mime").await;
+    // Inbound earlier stored the same bytes under a mime outside the outbound allowlist.
+    insert_blob(&pool, "chan-mime", &sha(b"abc"), "text/html", 3, b"abc")
+        .await
+        .unwrap();
+    let (_conv, msg) = assistant_message(&pool, "chan-mime").await;
+    let rows = store_outbound_attachments(
+        &pool,
+        "chan-mime",
+        msg,
+        &[NewOutboundBlob {
+            sha256: &sha(b"abc"),
+            mime: "image/png",
+            bytes: b"abc",
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows[0].mime, "application/octet-stream",
+        "the ref must not advertise a mime GET would not serve"
+    );
+    // Control: an allowed stored mime is returned unchanged.
+    insert_blob(&pool, "chan-mime", &sha(b"xyz"), "image/png", 3, b"xyz")
+        .await
+        .unwrap();
+    let (_conv2, msg2) = assistant_message(&pool, "chan-mime").await;
+    let rows = store_outbound_attachments(
+        &pool,
+        "chan-mime",
+        msg2,
+        &[NewOutboundBlob {
+            sha256: &sha(b"xyz"),
+            mime: "image/png",
+            bytes: b"xyz",
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].mime, "image/png");
+}
+
+#[tokio::test]
 async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-rb").await;

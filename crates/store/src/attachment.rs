@@ -252,7 +252,8 @@ pub struct NewOutboundBlob<'a> {
 /// unable to see them unreferenced, and any failure rolls everything back.
 /// Dedupe follows `insert_blob`: an existing row keeps its `mime`/`size` (the
 /// A5 rule) and has its GC clock refreshed; the returned rows carry the STORED
-/// values. The stored `size` is always `octet_length(bytes)`. Callers pass
+/// values (a stored mime outside `ALLOWED_MIME` is reported as
+/// `application/octet-stream`). The stored `size` is always `octet_length(bytes)`. Callers pass
 /// distinct hashes (`rich::TurnRichState` guarantees it). Empty input is
 /// `Ok(vec![])` with no transaction.
 pub async fn store_outbound_attachments(
@@ -310,6 +311,14 @@ pub async fn store_outbound_attachments(
         .bind(b.sha256)
         .fetch_one(&mut *tx)
         .await?;
+        // A deduped row keeps its stored mime, which may be outside the
+        // outbound allowlist (e.g. an earlier inbound upload); the ref must
+        // not advertise a mime GET would not serve (it falls back the same way).
+        let mime = if ALLOWED_MIME.contains(&mime.as_str()) {
+            mime
+        } else {
+            "application/octet-stream".to_string()
+        };
         rows.push(BlobRow {
             channel_instance_id: channel_instance_id.to_string(),
             sha256: b.sha256.to_string(),
