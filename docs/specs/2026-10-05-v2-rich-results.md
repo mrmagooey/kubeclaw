@@ -485,10 +485,9 @@ pub struct TurnOutput { pub text: String, pub rich: OutboundRich }
 ```
 
 `run_turn_body` returns `anyhow::Result<TurnOutput>`; `run_turn` passes
-`out.rich` to `send_end`. On any error path (`Err` from `run_turn_body`, a
-store failure inside `finish_turn`, a cancelled/preempted turn future that is
+`out.rich` to `send_end`. On any error path (`Err` from `run_turn_body`, a cancelled/preempted turn future that is
 dropped before `finish_turn`) **nothing is stored**: the transaction never
-began or rolled back, and `TurnRichState` is dropped with the turn.
+began or rolled back, and `TurnRichState` is dropped with the turn. A store failure inside `finish_turn` is NOT an error end (the assistant message is already persisted): it is logged at warn and the reply is delivered as text plus the fixed attachments-not-shown note, with no `AttachmentRef`s (links still per features).
 
 ### 6.2 Ownership, linking, retention, cascade
 

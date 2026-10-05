@@ -104,7 +104,7 @@ pub struct TurnOutput {
 /// and links them to the final assistant message in ONE transaction, then
 /// builds the `OutboundRich`. Called only on the successful path, so an error
 /// or a dropped (cancelled) turn never reaches it and stores nothing. A store
-/// failure propagates as an error (the turn ends in error, nothing delivered).
+/// failure is NOT a turn error: text + the not-shown note, no refs (spec §6.1).
 async fn finish_turn(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -121,13 +121,43 @@ async fn finish_turn(
             bytes: &b.bytes,
         })
         .collect();
-    let rows = kubeclaw_store::attachment::store_outbound_attachments(
+    let consulted_links: Vec<kubeclaw_proto::channel::Link> = links
+        .into_iter()
+        .map(|l| kubeclaw_proto::channel::Link {
+            uri: l.uri,
+            title: l.title,
+        })
+        .collect();
+    let rows = match kubeclaw_store::attachment::store_outbound_attachments(
         &deps.pool,
         &ctx.channel_instance,
         assistant_id,
         &new,
     )
-    .await?;
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            // The assistant message is already persisted, so an error end would
+            // contradict history: deliver the text with no refs and the fixed
+            // note (appended HERE, so the sink -- which sees no attachments --
+            // never doubles it). Links are still delivered per features.
+            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "storing outbound attachments failed; delivering text with the not-shown note");
+            let note = rich::no_attachments_note(new.len());
+            let text = if final_text.is_empty() {
+                note
+            } else {
+                format!("{final_text}\n\n{note}")
+            };
+            return Ok(TurnOutput {
+                text,
+                rich: OutboundRich {
+                    attachments: Vec::new(),
+                    consulted_links,
+                },
+            });
+        }
+    };
     Ok(TurnOutput {
         text: final_text,
         rich: OutboundRich {
@@ -140,13 +170,7 @@ async fn finish_turn(
                     sha256: r.sha256.clone(),
                 })
                 .collect(),
-            consulted_links: links
-                .into_iter()
-                .map(|l| kubeclaw_proto::channel::Link {
-                    uri: l.uri,
-                    title: l.title,
-                })
-                .collect(),
+            consulted_links,
         },
     })
 }

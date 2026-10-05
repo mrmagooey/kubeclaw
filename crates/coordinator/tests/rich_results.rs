@@ -1031,7 +1031,7 @@ async fn hook_output_never_yields_a_delivery() {
 }
 
 #[tokio::test]
-async fn a_store_failure_ends_the_turn_in_error_and_stores_nothing() {
+async fn a_store_failure_delivers_text_and_the_note_not_an_error() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let (alice, mut ctx) = setup(&pool, "t-storefail").await;
     // The turn's channel instance does not own the conversation: the store's
@@ -1053,10 +1053,21 @@ async fn a_store_failure_ends_the_turn_in_error_and_stores_nothing() {
     );
     run(&deps, ctx).await;
     let end = sink.last_end();
-    // Spec §6.1: a store failure is an error end -- fail closed, nothing delivered.
-    assert!(end.error.is_some(), "the turn must end in error: {end:?}");
-    assert!(end.rich.attachments.is_empty() && end.text.is_empty());
+    // Spec §6.1: a store failure is NOT an error end: text + the fixed note, no refs.
+    assert!(end.error.is_none(), "must be a success end: {end:?}");
+    assert!(end.rich.attachments.is_empty());
+    assert_eq!(
+        end.text,
+        "done\n\n[1 attachment(s) not shown: this channel does not support attachments]"
+    );
     assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message WHERE role = 'assistant' AND content::text LIKE '%done%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, 1, "history keeps the assistant message");
 
     // Positive control: with the real instance the identical script delivers.
     let sink2 = Arc::new(RecordingSink::default());
