@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use kubeclaw_broker::KeyRing;
 use serde_json::{json, Value};
@@ -359,6 +359,25 @@ fn audit_rows(turn: &Turn, resource: &str, verdict: &str, via: &str) -> Result<i
     .parse()?)
 }
 
+/// Asserts exactly `want` audit rows for this turn, naming the principal, resource, verdict and
+/// the turn's SSE body in the failure so an audit miss is diagnosable (`why` says what it pins).
+fn assert_audit_rows(
+    turn: &Turn,
+    resource: &str,
+    verdict: &str,
+    via: &str,
+    want: i64,
+    why: &str,
+) -> Result<()> {
+    let got = audit_rows(turn, resource, verdict, via)?;
+    assert_eq!(
+        got, want,
+        "{why}: {got} `{verdict}` audit row(s) for principal {} on {resource} via {via} (want {want}); SSE body: {}",
+        turn.principal, turn.body
+    );
+    Ok(())
+}
+
 /// Same for a principal not tied to a `Turn` (service mode): rows after `after_id`.
 fn audit_rows_since(
     after_id: i64,
@@ -512,10 +531,18 @@ impl Admin {
                                                      // Refill svc:summarise's gateway buckets (every kind) to full: the defaults are 60/h and
                                                      // ~8 reruns an hour would otherwise turn the 200 controls into 429s. The admin `quota set`
                                                      // CLI cannot do this (an update keeps the current token count), so it is a direct UPDATE.
-        psql_scalar(
+        let tag = psql_scalar(
             "UPDATE quota_bucket SET tokens = capacity, updated_at = now() \
              WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:summarise')",
         )?;
+        let refilled: u64 = tag
+            .strip_prefix("UPDATE ")
+            .and_then(|n| n.parse().ok())
+            .with_context(|| format!("unexpected psql tag for the bucket refill: {tag:?}"))?;
+        ensure!(
+            refilled >= 1,
+            "the mint ensures svc:summarise's buckets, so the refill must hit at least one row (psql tag {tag:?})"
+        );
         // `binding create` is create-only; an "already bound" failure on a re-run is fine.
         let _ = self.cli_raw(&[
             "binding",
@@ -1596,25 +1623,59 @@ fn gateway_env_configured(var: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn embeddings_configured() -> Result<()> {
-    gateway_env_configured("KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM", "embeddings")
+/// One OpenAI-shaped gateway operation under e2e: everything that differs between the embeddings
+/// and chat tests, so the shared helpers take ONE descriptor instead of positional strings and fn
+/// pointers (a third operation is one more const).
+struct GatewayOp {
+    /// The coordinator env var only the e2e overlay sets for this operation.
+    env_var: &'static str,
+    /// Names the operation in the "cluster predates the overlay" message.
+    what: &'static str,
+    /// The `uses` JSON `summarise` is registered with (service mode).
+    uses_json: &'static str,
+    /// The `--capability-uses` value `echo` is registered with (turn mode).
+    uses_flag: &'static str,
+    /// The role granted to `svc:summarise`.
+    role: &'static str,
+    /// The resources that role grants.
+    grants: &'static [&'static str],
 }
 
-fn chat_configured() -> Result<()> {
-    gateway_env_configured("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "chat")
+impl GatewayOp {
+    fn configured(&self) -> Result<()> {
+        gateway_env_configured(self.env_var, self.what)
+    }
 }
 
-/// A turn in which the model calls `echo__embed`; `uses` is the `--capability-uses` value the
-/// `echo` capability is registered with, always passed explicitly (`USES_ECHO_EMBEDDINGS` or
+const EMBEDDINGS: GatewayOp = GatewayOp {
+    env_var: "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM",
+    what: "embeddings",
+    uses_json: r#"{"embeddings":true}"#,
+    uses_flag: USES_ECHO_EMBEDDINGS,
+    role: "comp-svc-emb",
+    grants: &["llm:embeddings"],
+};
+
+const CHAT: GatewayOp = GatewayOp {
+    env_var: "KUBECLAW_GATEWAY_CHAT_UPSTREAM",
+    what: "chat",
+    uses_json: r#"{"chat":true}"#,
+    uses_flag: USES_ECHO_CHAT,
+    role: "comp-svc-chat",
+    grants: &["llm:chat"],
+};
+
+/// A turn in which the model calls one of `echo`'s gateway tools; `uses` is the `--capability-uses`
+/// value `echo` is registered with, passed explicitly (the operation's `uses_flag` or
 /// `USES_ECHO_LLM_ONLY`).
 fn drive_gateway_turn(
+    op: &GatewayOp,
     tag: &str,
     grants: &[&str],
     uses: &str,
     text: &str,
-    configured: fn() -> Result<()>,
 ) -> Result<Turn> {
-    configured()?;
+    op.configured()?;
     echo_ready()?;
     drive_turn_with(
         tag,
@@ -1626,64 +1687,110 @@ fn drive_gateway_turn(
 }
 
 fn drive_embed_turn(tag: &str, grants: &[&str], uses: &str, text: &str) -> Result<Turn> {
-    drive_gateway_turn(tag, grants, uses, text, embeddings_configured)
+    drive_gateway_turn(&EMBEDDINGS, tag, grants, uses, text)
 }
 
 fn drive_chat_turn(tag: &str, grants: &[&str], uses: &str, text: &str) -> Result<Turn> {
-    drive_gateway_turn(tag, grants, uses, text, chat_configured)
+    drive_gateway_turn(&CHAT, tag, grants, uses, text)
 }
 
 /// `svc:summarise` registered with the given `uses` only and granted `grants`, plus its minted
-/// token. Dropping it re-registers `summarise` with `uses: {llm: true}` (like `RestoreSummarise`),
-/// so the operation-only manifest does not leak into later tests.
+/// token. Dropping it removes the role binding it created and re-registers `summarise` with
+/// `uses: {llm: true}` (like `RestoreSummarise`), so neither the operation-only manifest nor the
+/// operation's grant leaks into later tests.
 struct GatewayService {
     admin: Admin,
     token: String,
     /// `svc:summarise`'s principal id.
     svc: String,
+    /// The role this service bound to `svc:summarise` (unbound on drop).
+    role: String,
 }
-
-type EmbeddingsService = GatewayService;
 
 impl Drop for GatewayService {
     fn drop(&mut self) {
+        // A failed unbind only leaves a grant behind (best effort, like RestoreSummarise).
+        let _ = self.admin.cli_raw(&[
+            "binding",
+            "delete",
+            "--role",
+            &self.role,
+            "--subject-kind",
+            "user",
+            "--subject",
+            "svc:summarise",
+        ]);
         drop(RestoreSummarise(&self.admin));
     }
 }
 
-fn gateway_service(
+/// The service for ONE operation (`op`'s uses, role and grants).
+fn gateway_service(op: &GatewayOp, tag: &str) -> Result<GatewayService> {
+    let uses = serde_json::from_str(op.uses_json).context("the operation's uses_json")?;
+    gateway_service_with(&[op], tag, uses, op.role, op.grants)
+}
+
+/// The service for several operations at once (`ops` are all checked configured).
+fn gateway_service_with(
+    ops: &[&GatewayOp],
     tag: &str,
     uses: Value,
     role: &str,
     grants: &[&str],
-    configured: fn() -> Result<()>,
 ) -> Result<GatewayService> {
-    configured()?;
+    for op in ops {
+        op.configured()?;
+    }
     summarise_ready()?;
     let admin = Admin::start(tag)?;
-    admin.prepare_summarise_service_with(uses, role, grants)?;
-    let token = admin.service_token("mint", tag)?;
-    let svc = principal_uuid("svc:summarise")?;
-    Ok(GatewayService { admin, token, svc })
+    // The guard exists BEFORE the first mutation, so a failure anywhere below (registry put, mint,
+    // principal lookup) still restores `summarise` and unbinds the role.
+    let mut svc = GatewayService {
+        admin,
+        token: String::new(),
+        svc: String::new(),
+        role: role.to_string(),
+    };
+    svc.admin
+        .prepare_summarise_service_with(uses, role, grants)?;
+    svc.token = svc.admin.service_token("mint", tag)?;
+    svc.svc = principal_uuid("svc:summarise")?;
+    Ok(svc)
 }
 
-fn embeddings_service(tag: &str) -> Result<EmbeddingsService> {
-    gateway_service(
-        tag,
-        json!({"embeddings": true}),
-        "comp-svc-emb",
-        &["llm:embeddings"],
-        embeddings_configured,
-    )
+fn embeddings_service(tag: &str) -> Result<GatewayService> {
+    gateway_service(&EMBEDDINGS, tag)
 }
 
-/// Sets the service principal's `embedding_call` bucket to `0` or to its capacity
-/// (`tokens` is the SQL expression), refreshing `updated_at` so no refill races the next call.
+/// Sets one of the service principal's buckets to `0` or to its capacity (`tokens` is the SQL
+/// expression), refreshing `updated_at` so no refill races the next call. Asserts the UPDATE hit
+/// exactly one row (psql `-tAc` prints the command tag): a no-op would otherwise blame the product.
 fn set_bucket_tokens(svc: &str, kind: &str, tokens: &str) -> Result<()> {
-    psql_scalar(&format!(
+    let sql = format!(
         "UPDATE quota_bucket SET tokens = {tokens}, updated_at = now() WHERE principal = '{svc}' AND kind = '{kind}'"
-    ))?;
+    );
+    let tag = psql_scalar(&sql)?;
+    ensure!(
+        tag == "UPDATE 1",
+        "expected the {kind} bucket of {svc} to be updated (psql tag {tag:?}): {sql}"
+    );
     Ok(())
+}
+
+fn bucket_column(svc: &str, kind: &str, column: &str) -> Result<f64> {
+    let raw = psql_scalar(&format!(
+        "SELECT {column}::float8 FROM quota_bucket WHERE principal = '{svc}' AND kind = '{kind}'"
+    ))?;
+    raw.parse()
+        .with_context(|| format!("no {kind} bucket {column} for {svc} (psql returned {raw:?})"))
+}
+
+fn bucket_tokens(svc: &str, kind: &str) -> Result<f64> {
+    bucket_column(svc, kind, "tokens")
+}
+
+fn bucket_tokens_capacity(svc: &str, kind: &str) -> Result<f64> {
+    bucket_column(svc, kind, "capacity")
 }
 
 fn set_embedding_tokens(svc: &str, tokens: &str) -> Result<()> {
@@ -1704,7 +1811,7 @@ fn a_capability_embeds_through_the_gateway_in_turn_mode() -> Result<()> {
     let turn = drive_embed_turn(
         "emb-pos",
         &["capability:echo", "llm:embeddings"],
-        USES_ECHO_EMBEDDINGS,
+        EMBEDDINGS.uses_flag,
         r#"CALL_TOOL:echo__embed:{"input":["alpha","beta"]}"#,
     )?;
     assert!(
@@ -1714,11 +1821,14 @@ fn a_capability_embeds_through_the_gateway_in_turn_mode() -> Result<()> {
         turn.status,
         turn.body
     );
-    assert_eq!(
-        audit_rows(&turn, "llm:embeddings", "allow", "capability:echo")?,
+    assert_audit_rows(
+        &turn,
+        "llm:embeddings",
+        "allow",
+        "capability:echo",
         1,
-        "exactly one embeddings decision, attributed user-via-capability"
-    );
+        "exactly one embeddings decision, attributed user-via-capability",
+    )?;
     let delta = calls_since(before)?;
     assert_eq!(
         calls_to(&delta, "/v1/messages").len(),
@@ -1750,7 +1860,7 @@ fn a_capability_embeds_through_the_gateway_in_turn_mode() -> Result<()> {
 /// Service mode: a minted token, no turn; the mint created the default `embedding_call` bucket.
 #[test]
 fn a_service_token_embeds_through_the_gateway_without_a_turn() -> Result<()> {
-    let EmbeddingsService { token, svc, .. } = &embeddings_service("emb-bg")?;
+    let GatewayService { token, svc, .. } = &embeddings_service("emb-bg")?;
     assert!(
         token.starts_with("eyJ"),
         "premise of the `eyJ` scans: a minted delegation is a JWT"
@@ -1809,7 +1919,7 @@ fn embeddings_are_refused_when_not_granted_and_the_upstream_is_never_called() ->
     let denied = drive_embed_turn(
         "emb-deny",
         &["capability:echo"],
-        USES_ECHO_EMBEDDINGS,
+        EMBEDDINGS.uses_flag,
         r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
     )?;
     assert!(
@@ -1818,10 +1928,14 @@ fn embeddings_are_refused_when_not_granted_and_the_upstream_is_never_called() ->
         denied.text,
         denied.body
     );
-    assert_eq!(
-        audit_rows(&denied, "llm:embeddings", "deny", "capability:echo")?,
-        1
-    );
+    assert_audit_rows(
+        &denied,
+        "llm:embeddings",
+        "deny",
+        "capability:echo",
+        1,
+        "one audit row",
+    )?;
     let delta = calls_since(before)?;
     assert_eq!(
         calls_to(&delta, "/v1/embeddings").len(),
@@ -1832,7 +1946,7 @@ fn embeddings_are_refused_when_not_granted_and_the_upstream_is_never_called() ->
     let allowed = drive_embed_turn(
         "emb-allow",
         &["capability:echo", "llm:embeddings"],
-        USES_ECHO_EMBEDDINGS,
+        EMBEDDINGS.uses_flag,
         r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
     )?;
     assert!(
@@ -1870,11 +1984,14 @@ fn embeddings_are_refused_not_declared_when_the_capability_omits_uses_embeddings
         undeclared.text,
         undeclared.body
     );
-    assert_eq!(
-        audit_rows(&undeclared, "llm:embeddings", "deny", "capability:echo")?,
+    assert_audit_rows(
+        &undeclared,
+        "llm:embeddings",
+        "deny",
+        "capability:echo",
         1,
-        "the gateway audits a not_declared refusal as one deny row (same as not_permitted)"
-    );
+        "the gateway audits a not_declared refusal as one deny row (same as not_permitted)",
+    )?;
     let delta = calls_since(before)?;
     assert_eq!(
         calls_to(&delta, "/v1/embeddings").len(),
@@ -1885,7 +2002,7 @@ fn embeddings_are_refused_not_declared_when_the_capability_omits_uses_embeddings
     let ctl = drive_embed_turn(
         "emb-undecl-ctl",
         &grants,
-        USES_ECHO_EMBEDDINGS,
+        EMBEDDINGS.uses_flag,
         r#"CALL_TOOL:echo__embed:{"input":"hello"}"#,
     )?;
     assert!(
@@ -1907,7 +2024,7 @@ fn embeddings_are_refused_not_declared_when_the_capability_omits_uses_embeddings
 /// refill restores service.
 #[test]
 fn the_embedding_call_quota_is_enforced_for_a_service_principal() -> Result<()> {
-    let EmbeddingsService { token, svc, .. } = &embeddings_service("emb-quota")?;
+    let GatewayService { token, svc, .. } = &embeddings_service("emb-quota")?;
     let hdr = [("x-kubeclaw-delegation", token.as_str())];
     set_embedding_tokens(svc, "0")?;
     let (status, v, h) = gateway_post_embeddings(&hdr, &embed_request())?;
@@ -1929,13 +2046,7 @@ const CHAT_MODEL: &str = "fake-chat-1";
 const USES_ECHO_CHAT: &str = r#"echo:{"chat":true}"#;
 
 fn chat_service(tag: &str) -> Result<GatewayService> {
-    gateway_service(
-        tag,
-        json!({"chat": true}),
-        "comp-svc-chat",
-        &["llm:chat"],
-        chat_configured,
-    )
+    gateway_service(&CHAT, tag)
 }
 
 fn chat_request(prompt: &str, stream: bool, include_usage: bool) -> Value {
@@ -1950,34 +2061,18 @@ fn chat_request(prompt: &str, stream: bool, include_usage: bool) -> Value {
     b
 }
 
-fn bucket_column(svc: &str, kind: &str, column: &str) -> Result<f64> {
-    let raw = psql_scalar(&format!(
-        "SELECT {column}::float8 FROM quota_bucket WHERE principal = '{svc}' AND kind = '{kind}'"
-    ))?;
-    raw.parse()
-        .with_context(|| format!("no {kind} bucket {column} for {svc} (psql returned {raw:?})"))
-}
-
-fn bucket_tokens(svc: &str, kind: &str) -> Result<f64> {
-    bucket_column(svc, kind, "tokens")
-}
-
-fn bucket_tokens_capacity(svc: &str, kind: &str) -> Result<f64> {
-    bucket_column(svc, kind, "capacity")
-}
-
 /// Turn mode: the capability chats with its delegation; one `llm:chat` allow row attributed
 /// user-via-capability; fake-llm saw the turn's two LLM calls plus exactly ONE chat call carrying the
 /// broker-stamped key and no delegation.
 #[test]
 fn a_capability_chats_through_the_gateway_in_turn_mode() -> Result<()> {
-    chat_configured()?;
+    CHAT.configured()?;
     echo_ready()?;
     let before = llm_calls()?;
     let turn = drive_chat_turn(
         "chat-pos",
         &["capability:echo", "llm:chat"],
-        USES_ECHO_CHAT,
+        CHAT.uses_flag,
         r#"CALL_TOOL:echo__chat:{"prompt":"ping"}"#,
     )?;
     assert!(
@@ -1988,11 +2083,14 @@ fn a_capability_chats_through_the_gateway_in_turn_mode() -> Result<()> {
         turn.status,
         turn.body
     );
-    assert_eq!(
-        audit_rows(&turn, "llm:chat", "allow", "capability:echo")?,
+    assert_audit_rows(
+        &turn,
+        "llm:chat",
+        "allow",
+        "capability:echo",
         1,
-        "exactly one chat decision, attributed user-via-capability"
-    );
+        "exactly one chat decision, attributed user-via-capability",
+    )?;
     let delta = calls_since(before)?;
     assert_eq!(
         calls_to(&delta, "/v1/messages").len(),
@@ -2118,13 +2216,13 @@ fn a_service_token_chats_through_the_gateway_without_a_turn() -> Result<()> {
 /// and `llm:embeddings` granted (the grants are independent); control: grant it.
 #[test]
 fn chat_is_refused_when_not_granted_and_the_upstream_is_never_called() -> Result<()> {
-    chat_configured()?;
+    CHAT.configured()?;
     echo_ready()?;
     let before = llm_calls()?;
     let denied = drive_chat_turn(
         "chat-deny",
         &["capability:echo", "llm:messages", "llm:embeddings"],
-        USES_ECHO_CHAT,
+        CHAT.uses_flag,
         r#"CALL_TOOL:echo__chat:{"prompt":"hello"}"#,
     )?;
     assert!(
@@ -2133,10 +2231,14 @@ fn chat_is_refused_when_not_granted_and_the_upstream_is_never_called() -> Result
         denied.text,
         denied.body
     );
-    assert_eq!(
-        audit_rows(&denied, "llm:chat", "deny", "capability:echo")?,
-        1
-    );
+    assert_audit_rows(
+        &denied,
+        "llm:chat",
+        "deny",
+        "capability:echo",
+        1,
+        "one audit row",
+    )?;
     let delta = calls_since(before)?;
     assert_eq!(
         calls_to(&delta, "/v1/chat/completions").len(),
@@ -2147,7 +2249,7 @@ fn chat_is_refused_when_not_granted_and_the_upstream_is_never_called() -> Result
     let allowed = drive_chat_turn(
         "chat-allow",
         &["capability:echo", "llm:chat"],
-        USES_ECHO_CHAT,
+        CHAT.uses_flag,
         r#"CALL_TOOL:echo__chat:{"prompt":"hello"}"#,
     )?;
     assert!(
@@ -2168,7 +2270,7 @@ fn chat_is_refused_when_not_granted_and_the_upstream_is_never_called() -> Result
 /// though the user holds the grant; control: declaring `chat` works.
 #[test]
 fn chat_is_refused_not_declared_when_the_capability_omits_uses_chat() -> Result<()> {
-    chat_configured()?;
+    CHAT.configured()?;
     echo_ready()?;
     let grants = ["capability:echo", "llm:chat"];
     let before = llm_calls()?;
@@ -2184,10 +2286,14 @@ fn chat_is_refused_not_declared_when_the_capability_omits_uses_chat() -> Result<
         undeclared.text,
         undeclared.body
     );
-    assert_eq!(
-        audit_rows(&undeclared, "llm:chat", "deny", "capability:echo")?,
-        1
-    );
+    assert_audit_rows(
+        &undeclared,
+        "llm:chat",
+        "deny",
+        "capability:echo",
+        1,
+        "one audit row",
+    )?;
     assert_eq!(
         calls_to(&calls_since(before)?, "/v1/chat/completions").len(),
         0,
@@ -2197,7 +2303,7 @@ fn chat_is_refused_not_declared_when_the_capability_omits_uses_chat() -> Result<
     let ctl = drive_chat_turn(
         "chat-undecl-ctl",
         &grants,
-        USES_ECHO_CHAT,
+        CHAT.uses_flag,
         r#"CALL_TOOL:echo__chat:{"prompt":"hello"}"#,
     )?;
     assert!(
@@ -2214,23 +2320,18 @@ fn chat_is_refused_not_declared_when_the_capability_omits_uses_chat() -> Result<
     Ok(())
 }
 
-fn chat_and_embeddings_configured() -> Result<()> {
-    chat_configured()?;
-    embeddings_configured()
-}
-
 /// R6: chat is charged `llm_call`, the bucket messages uses. At 0 chat is refused with `retry-after`
 /// and `embedding_call` is untouched; a refill restores service. Positive control for the "untouched"
 /// reading: an embeddings call by the SAME principal DOES lower `embedding_call`, so the measurement
 /// can see a decrement.
 #[test]
 fn the_llm_call_quota_is_shared_by_chat_for_a_service_principal() -> Result<()> {
-    let GatewayService { token, svc, .. } = &gateway_service(
+    let GatewayService { token, svc, .. } = &gateway_service_with(
+        &[&CHAT, &EMBEDDINGS],
         "chat-quota",
         json!({"chat": true, "embeddings": true}),
         "comp-svc-chat-emb",
         &["llm:chat", "llm:embeddings"],
-        chat_and_embeddings_configured,
     )?;
     let hdr = [("x-kubeclaw-delegation", token.as_str())];
     let emb_before = bucket_tokens(svc, "embedding_call")?;
