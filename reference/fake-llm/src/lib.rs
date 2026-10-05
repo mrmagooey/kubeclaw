@@ -1782,6 +1782,54 @@ mod tests {
         );
     }
 
+    /// `fake-chat-fail` answers a plain 500 BEFORE any streaming starts, even when the caller asked
+    /// for a stream (the gateway then sees a non-2xx, not a stream). Control: the same stream
+    /// request with another model streams.
+    #[tokio::test]
+    async fn fake_chat_fail_is_a_500_before_streaming_even_when_a_stream_is_requested() {
+        let req = |model: &str| {
+            format!(
+                r#"{{"model":"{model}","messages":[{{"content":"x"}}],"stream":true,"stream_options":{{"include_usage":true}}}}"#
+            )
+        };
+        let (s, b, ct) = post_chat(app(), &req("fake-chat-fail")).await;
+        assert_eq!((s, b.as_str()), (500, "chat backend exploded"));
+        assert!(
+            !ct.unwrap_or_default().starts_with("text/event-stream"),
+            "not an event stream"
+        );
+        let (s, b, ct) = post_chat(app(), &req("fake-chat-1")).await;
+        assert_eq!(s, 200);
+        assert!(ct.unwrap().starts_with("text/event-stream"));
+        assert!(b.ends_with("data: [DONE]\n\n"));
+    }
+
+    /// The stream is one chunk PER WORD of the reply (whitespace kept), between the role chunk and
+    /// the finish chunk: "fake chat reply to: one two" is 6 words -> 6 content chunks.
+    #[tokio::test]
+    async fn the_chat_stream_has_one_content_chunk_per_reply_word() {
+        let (_, b, _) = post_chat(
+            app(),
+            r#"{"model":"m","messages":[{"content":"one two"}],"stream":true}"#,
+        )
+        .await;
+        let chunks: Vec<Value> = b
+            .split("\n\n")
+            .filter_map(|e| e.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let content: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content.len(), 6, "{content:?}");
+        assert_eq!(content[0], "fake ");
+        assert_eq!(content[5], "two");
+        // role + 6 content + finish, no usage chunk unless asked
+        assert_eq!(chunks.len(), 8);
+    }
+
     /// A malformed request is a LOUD 400 -- never defaulted into a plausible reply.
     #[tokio::test]
     async fn malformed_chat_requests_are_rejected_not_defaulted() {
