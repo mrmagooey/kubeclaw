@@ -89,7 +89,6 @@ async fn main() -> anyhow::Result<()> {
                     mime: "text/plain".to_string(),
                     size: 1,
                     sha256: "aa".to_string(),
-                    ..Default::default()
                 }],
                 ..cancel.clone()
             },
