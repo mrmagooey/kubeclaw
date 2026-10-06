@@ -2395,6 +2395,63 @@ impl ChannelHttpProcess {
     ) -> Result<serde_json::Value> {
         final_event(self.post(user, conversation, text, idempotency_key)?)
     }
+
+    /// `POST /cancel`: returns the adapter's reply `{cancelled, text, error}` (the coordinator's own
+    /// answer to the CANCEL, see the spec's R4).
+    pub fn cancel(&self, user: &str, conversation: &str) -> Result<serde_json::Value> {
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("http://{}/cancel", self.http_addr))
+            .json(&serde_json::json!({"user": user, "conversation": conversation}))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("POST /cancel failed")?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("POST /cancel returned {status}: {body}");
+        }
+        serde_json::from_str(&body)
+            .with_context(|| format!("POST /cancel body was not JSON: {body}"))
+    }
+
+    /// Starts `POST /message` on a background thread and returns a handle yielding the final SSE text,
+    /// so a test can act (cancel, post another message) while the turn runs.
+    pub fn say_in_background(
+        &self,
+        user: &str,
+        conversation: &str,
+        text: &str,
+        idempotency_key: &str,
+    ) -> std::thread::JoinHandle<Result<String>> {
+        let addr = self.http_addr.clone();
+        let body = serde_json::json!({
+            "user": user,
+            "conversation": conversation,
+            "text": text,
+            "idempotency_key": idempotency_key,
+        });
+        std::thread::spawn(move || {
+            let resp = reqwest::blocking::Client::new()
+                .post(format!("http://{addr}/message"))
+                .json(&body)
+                .timeout(Duration::from_secs(180))
+                .send()
+                .context("background POST /message failed")?;
+            final_text(resp)
+        })
+    }
+}
+
+/// Fails fast with the instruction when the cluster's coordinator predates G5a (its image has no
+/// `/admin/turns`), so a stale cluster is a one-line diagnosis, not a cancel that silently never
+/// stops anything.
+pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
+    session.json(&["turn", "list"]).map(|_| ()).map_err(|e| {
+        anyhow::anyhow!(
+            "PRECONDITION: the coordinator does not serve /admin/turns ({e:#}); the cluster \
+             predates G5a: rebuild and re-apply with `cd e2e && ./cluster-up.sh`"
+        )
+    })
 }
 
 /// A logged-in `kubeclaw-admin` session against the deployed coordinator: an

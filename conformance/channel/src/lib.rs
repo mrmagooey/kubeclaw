@@ -20,8 +20,8 @@ use kubeclaw_proto::channel::{
     channel_service_client::ChannelServiceClient,
     channel_service_server::{ChannelService, ChannelServiceServer},
     coordinator_msg::Payload as CoordinatorPayload,
-    AttachmentRef, ChannelMsg, CoordinatorMsg, Features, Inbound, Link, OutboundChunk, OutboundEnd,
-    OutboundStart,
+    AttachmentRef, ChannelMsg, Control, CoordinatorMsg, Error as WireError, Features, Inbound,
+    Link, OutboundChunk, OutboundEnd, OutboundStart,
 };
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
@@ -86,6 +86,17 @@ pub const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
 /// rendered either; that proof is yours, see `tests/reference_adapter.rs`.
 pub const ATTACHMENTS_NEGOTIATION: &str = "attachments_feature_honoured";
 pub const CONSULTED_LINKS_NEGOTIATION: &str = "consulted_links_feature_honoured";
+
+/// OPTIONAL (not in `ALL_CHECKS`): decided only if the adapter sends a control `Inbound`. An adapter
+/// without cancel support is conformant; one that sends a CANCEL must send it well-formed
+/// (`control = CONTROL_CANCEL`, no attachments). The harness answers like a coordinator with
+/// nothing to cancel (Start, then an `OutboundEnd` error `nothing_to_cancel`).
+pub const CANCEL_CONTROL: &str = "cancel_control_wellformed";
+
+/// Pure, so its own unit test pins the rule.
+pub fn cancel_is_wellformed(inb: &Inbound) -> bool {
+    inb.control == Control::Cancel as i32 && inb.attachments.is_empty()
+}
 
 /// The SHA-256 the harness's fixture attachment names. Not a real blob (the
 /// harness has no blob server): it exists so a reference test can see the
@@ -373,6 +384,46 @@ async fn handle_inbound(
     max_bytes: u32,
     declared: &Features,
 ) -> bool {
+    // G5a: a control Inbound is not a user message: the message checks (identity prefix, size,
+    // idempotency, feature-negotiated reply) do not apply to it. Decide its own optional check and
+    // reply like a coordinator with nothing to cancel.
+    if inb.control != 0 {
+        if cancel_is_wellformed(&inb) {
+            pass_shared(state, CANCEL_CONTROL);
+        } else {
+            fail_shared(
+                state,
+                CANCEL_CONTROL,
+                format!(
+                    "Inbound.control = {} with {} attachment(s): a CANCEL must be control = \
+                     CONTROL_CANCEL (1) and carry no attachments",
+                    inb.control,
+                    inb.attachments.len()
+                ),
+            );
+        }
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let _ = tx
+            .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
+                turn_id: turn_id.clone(),
+                conversation_ref: inb.conversation_ref.clone(),
+            }))))
+            .await;
+        let _ = tx
+            .send(Ok(wrap(CoordinatorPayload::OutboundEnd(OutboundEnd {
+                turn_id,
+                text: String::new(),
+                attachments: vec![],
+                error: Some(WireError {
+                    code: "nothing_to_cancel".to_string(),
+                    message: "there is nothing to cancel".to_string(),
+                }),
+                consulted_links: vec![],
+            }))))
+            .await;
+        return false;
+    }
+
     // Check 2 — the structural defence against v1's spoofable identity bug.
     // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
     // itself; `native_identity` must arrive un-namespaced. An adapter that
@@ -652,6 +703,26 @@ pub async fn run_channel_suite_on(listener: tokio::net::TcpListener) -> Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancel_is_wellformed_only_as_control_one_without_attachments() {
+        let base = Inbound::default();
+        assert!(cancel_is_wellformed(&Inbound {
+            control: Control::Cancel as i32,
+            ..base.clone()
+        }));
+        // control 0 is a message, not a cancel; an unknown value and attachments are malformed.
+        assert!(!cancel_is_wellformed(&base));
+        assert!(!cancel_is_wellformed(&Inbound {
+            control: 7,
+            ..base.clone()
+        }));
+        assert!(!cancel_is_wellformed(&Inbound {
+            control: Control::Cancel as i32,
+            attachments: vec![AttachmentRef::default()],
+            ..base
+        }));
+    }
 
     #[test]
     fn a_channel_prefixed_identity_is_rejected_control_an_mxid_shaped_identity_is_accepted() {

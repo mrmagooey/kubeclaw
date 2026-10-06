@@ -322,6 +322,33 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         .expect("oversized request");
     assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
 
+    // Turn 6 (G5a): `POST /cancel` makes the adapter send a CANCEL. The fake coordinator answers
+    // like a coordinator with nothing to cancel, and the adapter must report exactly that.
+    let resp = client
+        .post(format!("http://127.0.0.1:{http_port}/cancel"))
+        .json(&serde_json::json!({"user": "U126", "conversation": "C4"}))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .expect("cancel request");
+    assert!(
+        resp.status().is_success(),
+        "cancel should be answered: {}",
+        resp.status()
+    );
+    let v: serde_json::Value = resp.json().await.expect("cancel reply is JSON");
+    assert_eq!(
+        v["cancelled"], false,
+        "the harness answered nothing_to_cancel: {v}"
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing_to_cancel"),
+        "the adapter must surface the coordinator's coded error: {v}"
+    );
+
     let _ = adapter.kill().await;
 
     let report = suite
@@ -333,6 +360,13 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         report.failed.is_empty(),
         "conformance findings (KUBECLAW_CHANNEL_DECLARE_STREAMING={declare_streaming}): {:#?}",
         report.failed
+    );
+    assert!(
+        report
+            .passed
+            .iter()
+            .any(|p| p == kubeclaw_conformance_channel::CANCEL_CONTROL),
+        "the adapter's CANCEL must have been observed and judged well-formed: {report:#?}"
     );
 }
 
