@@ -159,7 +159,8 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
    keeps its current fixed wire text and code `turn_setup_failed`). Result:
    principal (+ the verified signed-webhook context). Failure ⇒ **Refuse**.
 5. `Owner::new(principal, native_identity)` (R3).
-6. CANCEL ⇒ **Cancel{owner}**. A message ⇒ compute `dedupe_key` exactly as
+6. `dedupe_key` is computed for CANCEL too (only `none`-scheme channels reach here, so it is
+   the adapter's key; empty ⇒ none, §14 C2). CANCEL ⇒ **Cancel{owner, idem}**. A message ⇒ compute `dedupe_key` exactly as
    today (not yet recorded; `matrix_event` keys on the verified event id,
    `signed_webhook` on `sha256(credential ‖ signature)`, others on the adapter
    key, empty ⇒ none); the message text is the verified `text_pointer` value
@@ -169,8 +170,11 @@ SEQUENCED (`slot.wait_turn().await`; every wire effect for this `Inbound`
 happens here, in arrival order):
 
 7. **Refuse**: bind the turn id, `OutboundStart`, `OutboundEnd` (coded error).
-8. **Cancel**: `TurnControl::cancel_for_owner(key, owner, Canceller::Principal)`.
-   Anything cancelled ⇒ reply ack (R4); nothing ⇒ `nothing_to_cancel`.
+8. **Cancel**: with a key, `mark_inbound_seen` FIRST: already seen ⇒ reply
+   `nothing_to_cancel`, no effect; `Err` ⇒ reply `turn_setup_failed`
+   `checking inbound deduplication failed`, no effect (fail closed). Otherwise
+   `TurnControl::cancel_for_owner(key, owner, Canceller::Principal)`. Anything
+   cancelled ⇒ reply ack (R4); nothing ⇒ `nothing_to_cancel`.
 9. **Message**: `TurnControl::enter(key, Admission{turn_id, owner, idem})`:
    - `Duplicate` ⇒ debug log, drop (no Start).
    - `Busy` ⇒ bind, Start, End `conversation_busy`.
@@ -777,3 +781,11 @@ set:
 C1. **Queued messages vs a revoked credential (risk 181).** Dequeue (§4.2 step 10) re-checks
     the admitting session's credential hash; failure ⇒ `OutboundEnd` `session_revoked` with the
     fixed text `the channel credential that sent this message was revoked`.
+C2. **CANCEL deduplication (ruling).** A CANCEL with a NON-EMPTY `idempotency_key` is deduplicated
+    like any `Inbound`: the key is recorded when the cancel is applied, and a replay has no effect
+    and gets exactly one reply, `nothing_to_cancel` (chosen over repeating the original ack: the
+    coordinator does not remember the original outcome, and "this delivery cancelled nothing" is
+    true and byte-identical to every other no-op cancel, so it is no oracle). An EMPTY key is not
+    deduplicated (today's behaviour). Reason: an adapter's at-least-once replay of a delivered cancel
+    must not cancel the owner's NEXT turn. `reference/channel-http` `POST /cancel` sends a fresh key
+    per cancel. This supersedes D7/R4 wherever they say a CANCEL is "never deduplicated".

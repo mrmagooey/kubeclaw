@@ -563,7 +563,7 @@ async fn verify_inbound(
 /// registry or wire effect yet.
 enum Admit {
     Refuse { code: &'static str, message: String },
-    Cancel { owner: Owner },
+    Cancel { owner: Owner, idem: Option<String> },
     Message(Accepted),
 }
 
@@ -642,11 +642,6 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         Err(message) => return Admit::refuse(SETUP_FAILED_CODE, message),
     };
     let owner = Owner::new(verified.principal, &inbound.native_identity);
-    if control == Control::Cancel {
-        // `text`, `attachments` and any idempotency key are ignored on a CANCEL, and it is
-        // never deduplicated (cancelling twice is harmless and idempotent).
-        return Admit::Cancel { owner };
-    }
     let idem = match dedupe_key(verification, inbound, verified.signed_webhook.as_ref()) {
         Ok(k) => k,
         Err(e) => {
@@ -654,6 +649,12 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
         }
     };
+    if control == Control::Cancel {
+        // `text` and `attachments` are ignored on a CANCEL. A NON-EMPTY idempotency key is
+        // deduplicated like any Inbound (an adapter's at-least-once replay of a delivered cancel
+        // must not cancel the owner's NEXT turn); an empty key is not (spec §14 C2).
+        return Admit::Cancel { owner, idem };
+    }
     // V7: for signed_webhook the text is always the VERIFIED body's `text_pointer`
     // value; every other scheme keeps the adapter's claim.
     let text = verified
@@ -838,23 +839,35 @@ async fn handle_inbound_body(
             .await;
             return;
         }
-        Admit::Cancel { owner } => {
+        Admit::Cancel { owner, idem } => {
             let key = SlotKey::new(&instance_id, &conversation_ref);
-            // Same code path the admin cancel uses for a queued turn (spec D11): the owner's
-            // running turn is cancelled, the owner's queued messages are removed.
-            let report = deps.turn_control.cancel_for_owner(
-                &key,
-                &owner,
-                Canceller::Principal(owner.principal()),
-            );
+            let nothing = Reply::Error {
+                code: NOTHING_TO_CANCEL_CODE,
+                message: NOTHING_TO_CANCEL_MESSAGE,
+            };
             // Exactly one reply to every CANCEL, on its own turn id (spec R4). Silence is never
-            // success; a stranger and "nothing running" get the identical error.
-            let reply = if report.any() {
-                Reply::Ack(CANCEL_ACK_TEXT)
-            } else {
-                Reply::Error {
-                    code: NOTHING_TO_CANCEL_CODE,
-                    message: NOTHING_TO_CANCEL_MESSAGE,
+            // success; a stranger and "nothing running" get the identical error. The key (if
+            // any) is recorded BEFORE the cancel is applied; a replay of an already-seen key is
+            // answered `nothing_to_cancel` (this delivery cancelled nothing) and has no effect.
+            let reply = match record_seen(&deps, &instance_id, &idem).await {
+                Seen::Duplicate => nothing,
+                Seen::Failed => Reply::Error {
+                    code: SETUP_FAILED_CODE,
+                    message: DEDUPE_FAILED_MESSAGE,
+                },
+                Seen::Proceed => {
+                    // Same code path the admin cancel uses for a queued turn (spec D11): the
+                    // owner's running turn is cancelled, the owner's queued messages removed.
+                    let report = deps.turn_control.cancel_for_owner(
+                        &key,
+                        &owner,
+                        Canceller::Principal(owner.principal()),
+                    );
+                    if report.any() {
+                        Reply::Ack(CANCEL_ACK_TEXT)
+                    } else {
+                        nothing
+                    }
                 }
             };
             respond(

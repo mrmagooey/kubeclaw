@@ -165,9 +165,23 @@ fn build_inbound(
 /// How long `POST /cancel` waits for the coordinator's single reply to a CANCEL.
 const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The CANCEL `Inbound` (docs/specs/2026-10-05-v2-turn-control.md §3): `text`, attachments and the
-/// idempotency key are empty (the coordinator ignores them and never deduplicates a CANCEL);
-/// `native_identity` is the raw platform id, exactly as `build_inbound` sends it.
+/// A key no earlier or later cancel shares. The coordinator deduplicates a CANCEL carrying a
+/// non-empty key (a replay must not cancel the sender's next turn), so every `POST /cancel` is a
+/// distinct request and needs its own.
+fn fresh_cancel_key() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("cancel-{nanos}-{n}")
+}
+
+/// The CANCEL `Inbound` (docs/specs/2026-10-05-v2-turn-control.md §3): `text` and attachments are
+/// empty (the coordinator ignores them) and the idempotency key is FRESH per cancel (a non-empty
+/// key is deduplicated, spec §14 C2); `native_identity` is the raw platform id, exactly as
+/// `build_inbound` sends it.
 fn build_cancel(conversation: &str, user: &str) -> Inbound {
     Inbound {
         conversation_ref: conversation.to_string(),
@@ -175,7 +189,7 @@ fn build_cancel(conversation: &str, user: &str) -> Inbound {
         text: String::new(),
         attachments: Vec::new(),
         reply_to: String::new(),
-        idempotency_key: String::new(),
+        idempotency_key: fresh_cancel_key(),
         ts: now_millis(),
         signed_payload: Vec::new(),
         signed_request: None,
@@ -967,8 +981,16 @@ mod tests {
             (i.conversation_ref.as_str(), i.native_identity.as_str()),
             ("conv-1", "U1")
         );
-        assert!(i.text.is_empty() && i.attachments.is_empty() && i.idempotency_key.is_empty());
+        assert!(i.text.is_empty() && i.attachments.is_empty());
         assert!(i.signed_payload.is_empty() && i.signed_request.is_none());
+    }
+
+    #[test]
+    fn every_cancel_carries_its_own_non_empty_idempotency_key() {
+        let a = build_cancel("conv-1", "U1");
+        let b = build_cancel("conv-1", "U1");
+        assert!(!a.idempotency_key.is_empty() && !b.idempotency_key.is_empty());
+        assert_ne!(a.idempotency_key, b.idempotency_key);
     }
 
     #[test]

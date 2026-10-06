@@ -249,13 +249,15 @@ all of the sender's queued messages in `conversation_ref`. Send `text` and attac
 Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
 not ignored.
 
-- **Idempotency key.** The coordinator ignores a CANCEL's `idempotency_key` and does not
-  deduplicate a CANCEL. Leave it empty; if your adapter stamps every Inbound, use a FRESH key
-  per cancel and never reuse one. **Never blind-retry a cancel with a new key**: a retry acts on
-  whatever the sender has running or queued when it arrives, so it can cancel a message sent after
-  the first cancel. Wait for the End of the first CANCEL (below) instead. A replayed cancel
-  carrying a key the coordinator has already recorded is not guaranteed to be treated as a
-  new request; do not depend on either behaviour.
+- **Idempotency key.** A CANCEL carrying a NON-EMPTY `idempotency_key` is deduplicated exactly
+  like a message: the coordinator records the key when it applies the cancel, and a replay of the
+  same key has no effect (it still gets its one reply, `nothing_to_cancel`, because that delivery
+  cancelled nothing). This is what makes an at-least-once replay of a delivered cancel safe: it
+  cannot cancel the sender's NEXT turn. Use a FRESH key per cancel the user makes (the reference
+  `channel-http` does) and reuse it only when re-delivering that same cancel. An EMPTY key is not
+  deduplicated: every such CANCEL is applied. **Never blind-retry a cancel with a new key**: a
+  retry acts on whatever the sender has running or queued when it arrives, so it can cancel a
+  message sent after the first cancel. Wait for the End of the first CANCEL (below) instead.
 - **Every CANCEL is answered by exactly one End on its own `turn_id`.** `text = "cancelled"`
   with no error means something of the sender's was cancelled; an error `nothing_to_cancel`
   means nothing was. The cancelled turns separately end with their own `turn_cancelled`, so

@@ -3069,3 +3069,98 @@ async fn a_queued_message_still_runs_after_a_plain_disconnect() {
     assert!(seen);
     assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
 }
+
+// ---------- G5a final fix B: CANCEL deduplication by idempotency key ----------
+
+fn cancel_with_key(conversation_ref: &str, native: &str, key: &str) -> Inbound {
+    Inbound {
+        idempotency_key: key.to_string(),
+        ..cancel_inbound(conversation_ref, native, vec![])
+    }
+}
+
+/// alice: m1 runs and is cancelled by `first_cancel`; m2 then runs; `second_cancel` is sent and its
+/// reply returned together with m2's outcome after releasing the LLM (`None` = m2 was cancelled).
+async fn cancel_twice(
+    first_cancel: Inbound,
+    second_cancel: Inbound,
+) -> (OutboundEnd, Option<OutboundEnd>, bool) {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-cd", "cred").await;
+    link_identity_with_grants(&pool, "chan-cd", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-cd", "cred").await;
+    send_in(&tx, inbound_from("alice-native", "conv", "m1")).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1));
+    send_in(&tx, first_cancel).await;
+    let (_, ends) = collect(&mut stream, 1, 2).await;
+    assert!(
+        ends.iter().any(|e| e.text == CANCEL_ACK_TEXT),
+        "first cancel acked"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        deps.turn_control
+            .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+                "chan-cd", "conv",
+            )),
+    )
+    .await
+    .expect("idle after the first cancel");
+
+    send_in(&tx, inbound_from("alice-native", "conv", "m2")).await;
+    let m2 = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(2));
+    send_in(&tx, second_cancel).await;
+    // Exactly one reply to the second cancel (a Start + an End on its own id); if it applied, m2's
+    // own turn_cancelled End arrives too, in either order.
+    let first = recv_end(&mut stream).await;
+    release.add_permits(1); // harmless when m2 was cancelled; lets it finish when it was not
+    let second = recv_end(&mut stream).await;
+    let (reply, m2_end) = if first.turn_id == m2.turn_id {
+        (second, Some(first))
+    } else {
+        (first, Some(second))
+    };
+    assert_eq!(m2_end.as_ref().unwrap().turn_id, m2.turn_id);
+    let m2_end =
+        m2_end.filter(|e| e.error.as_ref().map(|x| x.code.as_str()) != Some(TURN_CANCELLED_CODE));
+    let c1_recorded = inbound_seen_row_exists(&pool, "chan-cd", "c1").await;
+    (reply, m2_end, c1_recorded)
+}
+
+#[tokio::test]
+async fn a_replayed_cancel_with_the_same_key_does_not_cancel_the_owners_next_turn() {
+    let (reply, m2_end, recorded) = cancel_twice(
+        cancel_with_key("conv", "alice-native", "c1"),
+        cancel_with_key("conv", "alice-native", "c1"),
+    )
+    .await;
+    assert_eq!(
+        coded(&reply),
+        (
+            NOTHING_TO_CANCEL_CODE.to_string(),
+            NOTHING_TO_CANCEL_MESSAGE.to_string()
+        ),
+        "the replay gets exactly one reply: nothing_to_cancel"
+    );
+    let m2_end = m2_end.expect("m2 was NOT cancelled by the replay");
+    assert!(m2_end.error.is_none(), "m2 finished normally: {m2_end:?}");
+    assert!(recorded, "the applied CANCEL's key is recorded seen");
+}
+
+#[tokio::test]
+async fn a_cancel_with_an_empty_key_is_never_deduplicated() {
+    let (reply, m2_end, _) = cancel_twice(
+        cancel_inbound("conv", "alice-native", vec![]),
+        cancel_inbound("conv", "alice-native", vec![]),
+    )
+    .await;
+    assert_eq!(
+        reply.text, CANCEL_ACK_TEXT,
+        "the second empty-key cancel is applied: {reply:?}"
+    );
+    assert!(m2_end.is_none(), "m2 was cancelled by it");
+}
