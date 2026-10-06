@@ -591,6 +591,34 @@ and `https` only, no userinfo, deduplicated). They are shown as "links the tools
 consulted": unverified, not citations, and never fetched by KubeClaw. See
 `docs/channel-adapter-guide.md` for how adapters render them.
 
+## 5f. Cancellation, the turn deadline and long work
+
+A turn can be stopped while your capability or tool is working: the user cancels, an operator
+cancels, or the install's turn deadline (`KUBECLAW_TURN_MAX_SECONDS`, default one hour from the
+turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
+
+- **Your connection is dropped.** The coordinator abandons the in-flight HTTP request. Treat a
+  dropped connection as "the caller gave up".
+- **Best-effort `notifications/cancelled`.** For a `tools/call` (and a hook call) the coordinator
+  also sends one JSON-RPC notification to your endpoint,
+  `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":<id of that request>,"reason":"turn cancelled"}}`,
+  with the same bearer identity token and `Mcp-Session-Id` and no delegation header. It may arrive
+  while your handler is still mid-call. You MAY stop the work. You are NOT guaranteed to receive it
+  (a timeout, a restart, a network failure), and you cannot rely on it to release resources.
+- **Tool Jobs** are deleted (the pod is killed); nothing is sent to them.
+- **Side effects already in flight can still complete** (an upload, a purchase). The model never
+  sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn
+  was cancelled or timed out)`. Make tools idempotent or compensating.
+- **The turn's gateway token** (`x-kubeclaw-delegation`) stops working when the turn's cleanup ends,
+  up to a few seconds after the cancel (401 `turn_ended`, section 6).
+- **`on_turn_post` still runs** after a cancelled or timed-out turn, bounded by its usual 10 s budget.
+- **One turn per conversation.** A capability never sees two concurrent turns of one conversation; it
+  does see concurrent turns across conversations.
+- **Long work is not a turn.** A call that needs more than the turn deadline (a multi-hour scan, a
+  re-index) belongs in your own deployment with service-mode gateway access (section 5), not in a long
+  turn. Background tasks with a handle whose completion delivers a follow-up turn are a later cycle (G5b,
+  coming).
+
 ## 6. What to expect
 
 `/v1/embeddings` and `/v1/chat/completions` render the same refusals in the OpenAI shape (sections 3a, 3b).

@@ -98,6 +98,7 @@ Plus a follow-up that shaped the whole security design:
 | **Capability composition (cycles 1+2)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, aggregated stateless `POST /mcp` (`<Y>__<tool>`, child delegations, depth bound), D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Merged to `v2`** (`c21dc2cb`, 2026-10-03) |
 | **Principal claims (G1)** | Optional signed claims (channel_verified, username, email, groups with provenance) on capability, hook, gateway-callee identity tokens and a tool-Job identity file, declared per manifest (`docs/specs/2026-10-04-v2-principal-claims.md`) | **Implemented on branch `feat/principal-claims`** (plan `docs/plans/2026-10-04-v2-principal-claims.md`); gates and merge pending |
 | **Schedule lifecycle (G2)** | Model tools `kubeclaw/list_schedules` / `kubeclaw/cancel_schedule`, admin `GET /admin/schedules` + `DELETE /admin/schedules/:id` (`admin:schedules`), `kubeclaw-admin schedule list\|cancel`; soft cancel (migration 0027), cancelled wins over failed (`docs/specs/2026-10-05-v2-schedule-lifecycle.md`) | **Implemented on branch `feat/schedule-lifecycle`** (plan `docs/plans/2026-10-05-v2-schedule-lifecycle.md`); gates and merge pending. Resolved defect: built-in tool results were not MCP-wrapped, so the model saw `null` for schedule_turn (pre-existing) -- fixed by wrapping in the turn loop (`mcp_wrap_builtin_result`) |
+| **Turn control (G5a)** | One running turn per conversation with a FIFO queue (cap 8, at most 4 per owner, `conversation_busy`), `Inbound.control = CANCEL` (owner-only, refused on verified schemes), admin `GET /admin/turns` + `DELETE /admin/turns/:id` (`admin:turns`) and `kubeclaw-admin turn list\|cancel`, wall-clock turn deadline `KUBECLAW_TURN_MAX_SECONDS`, best-effort MCP `notifications/cancelled`, schedules that never await a turn (`docs/specs/2026-10-05-v2-turn-control.md`) | **Implemented on branch `feat/turn-control`** (plan `docs/plans/2026-10-05-v2-turn-control.md`); gates and merge pending |
 
 ### Current numbers
 
@@ -1678,7 +1679,7 @@ ids, and no Job (hence no broker token) is created.
 138. **Cancel leaves an in-flight turn running.** A scheduled turn that has started completes and
      delivers; only later occurrences are stopped. A fire racing a cancel can also spend one
      `schedule_fire` quota token and leave one allow audit row.
-     Follow-up: turn cancellation (roadmap G5).
+     Follow-up: delivered by G5a (risk 178): a running scheduled turn can now be cancelled by its principal or an operator (`kubeclaw-admin turn cancel`); `cancel_schedule` still does NOT cancel a running scheduled turn, and a turn cancel does not stop the schedule's later occurrences, so use both to stop a schedule fully.
 139. **Cancelled rows are retained.** The model list orders non-cancelled rows first, so cancelled rows
      never crowd out live ones; with more than 50 live rows the oldest are omitted (`truncated: true`)
      and the operator uses the admin list.
@@ -1843,6 +1844,71 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      decision. A top-level key that a folding upstream would treat as a checked
      field but that is not a fold of its name (e.g. a provider alias) is not
      detectable here.
+169. **Ordering and the queue are in memory and single-replica.** Two
+     coordinator replicas would each hold their own slots, so two turns of one
+     conversation could run at once and a CANCEL or admin cancel only reaches the
+     replica that holds the turn. `deploy/base/coordinator.yaml` stays at
+     `replicas: 1` and INSTALL says scaling the coordinator breaks the guarantee.
+170. **CANCEL is refused on every verified channel scheme.** `oidc_jwt`,
+     `matrix_event` and `signed_webhook` authenticate identity (and for two of them
+     the text) but not `control`; honouring it would let a captured signed message
+     be replayed as a cancel. On those channels only the admin route cancels, until
+     a per-scheme binding exists.
+171. **Cancellation is cooperative toward the outside world.** Dropping a tool
+     future deletes the Job and drops capability HTTP, and a best-effort MCP
+     `notifications/cancelled` is sent, but a capability or tool may ignore it, and
+     a side effect already in flight (an upload, a purchase) may still complete. The
+     model sees only the synthetic "interrupted" result. Tools with side effects
+     must be idempotent or compensating; the capability author guide says so.
+172. **A dropped in-flight INSERT can commit after cleanup reads.** The body is
+     dropped mid-query; sqlx finishes the already-sent statement server-side. If
+     the interrupted statement is the assistant row or a tool row and it commits
+     after `reconcile` has read, an unanswered `tool_use` could remain (the
+     follow-up #18 wedge). The window is the cleanup's first read after the drop;
+     no mitigation beyond idempotent reconcile. Conversely a dropped in-flight tool
+     row that commits after the synthetic row's `INSERT .. WHERE NOT EXISTS`
+     snapshot yields a second `tool_result` for one id (the API rejects it); that
+     window is one statement wide. Reconcile closes only the assistant rows THIS turn
+     persisted (tracked in `run_turn`), so a slot-less scheduled turn timing out never
+     writes results for a concurrent user turn's `tool_use`s.
+173. **A schedule can be starved by a continuously busy conversation.** A
+     deferred schedule is retried every 5 s with no cap, and a freed slot goes to
+     the next queued message first. A conversation that is always busy never lets
+     its schedule fire; the operator sees the single deferral line and can cancel
+     the turn or the schedule.
+174. **Queued messages are lost from memory on restart.** They run again only
+     if the adapter replays unacknowledged messages (D4). An adapter without
+     replay loses them silently; this is the same loss as a crash before the turn
+     starts today, now for up to 8 more messages per conversation.
+175. **A cancelled turn's gateway tokens live a little longer.** The live-turn
+     guard drops after cleanup and `on_turn_post` (bounded by the 10 s hook
+     budget), so a cancelled turn's delegation token can still be used by a
+     straggling workload until then; the Job deletion has already been issued, so
+     the window is the Job's termination grace.
+176. **The deadline is one global value.** No per-conversation, per-channel or
+     per-tool deadline, and `on_turn_post` keeps its own 10 s budget and holds the
+     slot for it. A turn that needs more than the deadline is the G5b use case.
+177. **Arrival order is guaranteed per session only.** The sequencer orders one
+     session's `Inbound`s; an adapter that reconnects mid-burst can interleave the
+     old and new session's tasks. A slow verification (a broker verify call, up to
+     10 s) delays later messages of the same session from being accepted
+     (head-of-line); verification still runs in parallel.
+178. **Cancelling a running scheduled turn does not stop the schedule.** A
+     scheduled turn's owner is the schedule's principal, so that principal's CANCEL
+     in the conversation (or an admin cancel) stops the running turn, but the
+     schedule's next occurrence still fires. A schedule fire does not queue, so
+     there is no queued fire to cancel. To stop the schedule itself use G2's
+     `cancel_schedule`.
+179. **`OutboundStart` no longer means "the turn is running".** It is emitted at
+     accept time (R2); a queued message's Start can precede its first token by the
+     whole queue wait. Adapters that start a typing indicator at Start should
+     expect that.
+180. **The per-owner queue cap is only as strong as the owner's identity.** One owner holds at most 4 of a
+     conversation's 8 queue slots, so one member cannot lock the others out of a busy conversation. On a
+     `none` channel the adapter's claimed identity decides who the owner is, and an adapter (or a user the
+     adapter lets mint many native identities, all anonymous) that presents many identities can still fill all
+     8; a group of linked principals can too. The cap bounds accidents and a single abusive member, not a
+     hostile adapter.
 
 ---
 

@@ -779,6 +779,48 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 - Audit: each admin cancel logs `admin schedule cancel` naming the operator, and
   stores `cancelled_by = 'admin:<operator-uuid>'`.
 
+## Operating turn control (G5a)
+
+Turns in one conversation run one at a time, in order; a message that arrives while the conversation
+is busy is queued (up to 8, at most 4 per sender, then `conversation_busy` for that sender); a running or queued turn can be cancelled; a
+turn that runs longer than the deadline is stopped. There is no migration. Spec:
+`docs/specs/2026-10-05-v2-turn-control.md`.
+
+- **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`). The
+  ordering, the queue and the cancel registry are in memory; a second replica would run its own, so two
+  turns of one conversation could run at once and a cancel would only reach the replica that holds the turn.
+  Do not scale the coordinator Deployment.
+- **`KUBECLAW_TURN_MAX_SECONDS`** (default `3600`, allowed `1` to `604800`): the wall-clock limit of one
+  turn, from when it starts running (queue wait is excluded). An invalid value stops the coordinator at
+  startup naming the variable. A stopped turn ends with `turn_timed_out`.
+- **Grant `admin:turns`** for the operator verbs (the bootstrap admin's `admin:*` covers it; for a narrower
+  role bind `{"verb":"admin","resource":"admin:turns"}` with `kubeclaw-admin role put`):
+
+```bash
+kubeclaw-admin turn list                  # running and queued turns, oldest first
+kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
+```
+
+- `list` shows `turn_id`, channel instance, conversation, principal and username, `state`
+  (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
+- `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
+  conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
+  turn that is already stopping answers `already_cancelling: true`; an unknown id is `not found`. It
+  writes an audit row (`resource turn:<id>`, `verb admin`) and logs `admin turn cancel` naming the operator.
+  **This is the recovery for a stuck conversation**, and the only way to cancel on a channel whose
+  verification scheme does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`).
+- **User cancel** needs an adapter that sends `Inbound.control = CANCEL` (the reference `channel-http`
+  exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none`-verified
+  channels only, for the same principal that owns the turn.
+- **Schedules** are serialised with the conversation's other turns and can be cancelled like them: a due
+  schedule whose conversation is busy is deferred (one `schedule fire deferred: conversation busy` log
+  line per episode, nothing consumed) and fires once the conversation is free, at most once per occurrence.
+  A cron schedule deferred across several occurrences fires once, not once per missed occurrence.
+  Cancelling a running scheduled turn does not cancel the schedule (use `kubeclaw-admin schedule cancel`).
+- A queued message is lost from memory if the coordinator restarts; the adapter's replay of unacknowledged
+  messages runs it. Adapters without replay lose it (risk 174).
+- Existing installs need no change: adapters that never send `control` behave as before.
+
 ## Open items carried from the design
 
 See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.
