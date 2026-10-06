@@ -36,6 +36,8 @@ pub const VERIFIED_IDENTITY_UNAVAILABLE: &str =
     "this channel requires verified identity, which is not available";
 pub const CONVERSATION_BUSY_CODE: &str = "conversation_busy";
 pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pending messages; wait for the current turn to finish and try again";
+/// The wire text when one message's PREPARE phase exceeded `TurnControl::prepare_timeout`.
+pub const SETUP_TIMED_OUT_MESSAGE: &str = "setting up this turn took too long";
 pub const DUPLICATE_DELIVERY_CODE: &str = "duplicate_delivery";
 pub const DUPLICATE_DELIVERY_MESSAGE: &str = "duplicate delivery ignored";
 pub const NOTHING_TO_CANCEL_CODE: &str = "nothing_to_cancel";
@@ -818,7 +820,25 @@ async fn handle_inbound_body(
     slot: gate::SeqSlot,
 ) {
     // PREPARE (parallel): no registry or wire effect.
-    let admit = prepare(&deps, &instance_id, &inbound).await;
+    // Bounded: this runs while this message holds its session ordering slot, so a stuck
+    // verifier or database call must not block every later message of the session forever.
+    let admit = match tokio::time::timeout(
+        deps.turn_control.prepare_timeout(),
+        prepare(&deps, &instance_id, &inbound),
+    )
+    .await
+    {
+        Ok(admit) => admit,
+        Err(_) => {
+            tracing::error!(
+                instance_id = %instance_id,
+                turn_id = %turn_id,
+                timeout_secs = deps.turn_control.prepare_timeout().as_secs_f64(),
+                "refusing an inbound: its verification/setup did not finish in time"
+            );
+            Admit::refuse(SETUP_FAILED_CODE, SETUP_TIMED_OUT_MESSAGE)
+        }
+    };
     let conversation_ref = inbound.conversation_ref;
 
     // SEQUENCED: every effect below happens in arrival order (spec R1).

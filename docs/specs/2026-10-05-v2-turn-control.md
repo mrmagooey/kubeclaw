@@ -746,7 +746,9 @@ set:
      session's `Inbound`s; an adapter that reconnects mid-burst can interleave the
      old and new session's tasks. A slow verification (a broker verify call, up to
      10 s) delays later messages of the same session from being accepted
-     (head-of-line); verification still runs in parallel.
+     (head-of-line); verification still runs in parallel. PREPARE is bounded at
+     30 s (§14 C6): a stuck verifier or database call delays the session by at
+     most that, then the message is refused `turn_setup_failed`.
 178. **Cancelling a running scheduled turn does not stop the schedule.** A
      scheduled turn's owner is the schedule's principal, so that principal's CANCEL
      in the conversation (or an admin cancel) stops the running turn, but the
@@ -814,3 +816,9 @@ C5. **Cancelled scheduled turns and `pending_delivery` (risk 178 finding).** Tra
     cancel, a non-owner is refused, the schedule fires again). The one residual: a PANIC in a
     detached scheduled turn sends no End at all, so `pending_delivery` stays set (the result is
     genuinely undelivered); that is the pre-G5a behaviour and is left as is.
+C6. **PREPARE is bounded (risk 177 head-of-line).** `handle_inbound_body` wraps `prepare` in
+    `tokio::time::timeout(TurnControl::prepare_timeout())`, default `DEFAULT_PREPARE_TIMEOUT` = 30 s (above
+    the broker verify call's own 10 s client timeout plus the database round trips around it). On expiry the
+    message is refused `turn_setup_failed` with the fixed text `setting up this turn took too long`, releases
+    its ordering slot, and the session's later messages proceed. Not configurable in production (tests use
+    `TurnControl::with_prepare_timeout`). The cancelled future drops any in-flight verifier call.

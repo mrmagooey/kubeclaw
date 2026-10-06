@@ -29,6 +29,12 @@ pub const MAX_QUEUED_PER_OWNER: usize = 4;
 /// `KUBECLAW_TURN_MAX_SECONDS`' default (spec D13).
 pub const DEFAULT_TURN_MAX: Duration = Duration::from_secs(3600);
 
+/// The bound on one `Inbound`'s PREPARE phase (verification, scheme and identity lookups; spec
+/// §14 C6). Generous: it must exceed the slowest legitimate verification (a broker verify call has
+/// its own 10 s client timeout) plus the database round trips around it, yet finite, so a stuck
+/// verifier or database call cannot hold a session's ordering gate (head-of-line) forever.
+pub const DEFAULT_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The ordering key: one running turn per conversation of one channel instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SlotKey {
@@ -327,6 +333,7 @@ pub struct TurnControl {
     /// Notified whenever a key goes idle (`wait_idle`).
     idle: Notify,
     max_turn: Duration,
+    prepare_timeout: Duration,
 }
 
 impl Default for TurnControl {
@@ -341,7 +348,19 @@ impl TurnControl {
             inner: Mutex::new(Inner::default()),
             idle: Notify::new(),
             max_turn,
+            prepare_timeout: DEFAULT_PREPARE_TIMEOUT,
         }
+    }
+
+    /// Overrides the PREPARE bound (tests; production uses `DEFAULT_PREPARE_TIMEOUT`).
+    pub fn with_prepare_timeout(mut self, prepare_timeout: Duration) -> Self {
+        self.prepare_timeout = prepare_timeout;
+        self
+    }
+
+    /// The bound `handle_inbound_body` puts on one `Inbound`'s PREPARE phase.
+    pub fn prepare_timeout(&self) -> Duration {
+        self.prepare_timeout
     }
 
     /// The wall-clock turn deadline `run_turn` applies (spec D13).
@@ -721,6 +740,17 @@ impl TurnControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prepare_bound_defaults_to_thirty_seconds_and_can_be_overridden() {
+        assert_eq!(
+            TurnControl::default().prepare_timeout(),
+            DEFAULT_PREPARE_TIMEOUT
+        );
+        assert_eq!(DEFAULT_PREPARE_TIMEOUT, Duration::from_secs(30));
+        let c = TurnControl::default().with_prepare_timeout(Duration::from_millis(5));
+        assert_eq!(c.prepare_timeout(), Duration::from_millis(5));
+    }
 
     fn p(n: u128) -> PrincipalId {
         PrincipalId(uuid::Uuid::from_u128(n))

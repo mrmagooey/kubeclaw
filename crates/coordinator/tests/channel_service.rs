@@ -295,9 +295,20 @@ async fn spawn_server_with(
     canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
     oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
 ) -> (Arc<TurnDeps>, Arc<ConnectionRegistry>, SocketAddr) {
+    spawn_server_configured(pool, llm, canned_jobs, oidc, |_| {}).await
+}
+
+/// `spawn_server_with`, letting the test adjust the `TurnDeps` before they are shared.
+async fn spawn_server_configured(
+    pool: PgPool,
+    llm: Arc<dyn kubeclaw_coordinator::LlmProvider>,
+    canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
+    oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
+    configure: impl FnOnce(&mut TurnDeps),
+) -> (Arc<TurnDeps>, Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
-    let deps = Arc::new(TurnDeps {
+    let mut deps = TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
         llm,
@@ -319,7 +330,9 @@ async fn spawn_server_with(
         oidc,
         matrix: None,
         signed_webhook: None,
-    });
+    };
+    configure(&mut deps);
+    let deps = Arc::new(deps);
     let service = ChannelServiceImpl::new(registry.clone(), deps.clone(), sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -3163,4 +3176,55 @@ async fn a_cancel_with_an_empty_key_is_never_deduplicated() {
         "the second empty-key cancel is applied: {reply:?}"
     );
     assert!(m2_end.is_none(), "m2 was cancelled by it");
+}
+
+// ---------- G5a final fix G: PREPARE is bounded ----------
+
+#[tokio::test]
+async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_forever() {
+    let (pool, _g) = test_pool().await;
+    insert_channel_requiring_matrix_event(&pool, "chan-hang", "cred").await;
+    // A "homeserver" that accepts the connection and never answers: the verify call hangs.
+    let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_url = format!("http://{}", hang.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = hang.accept().await {
+            held.push(sock); // never read, never reply, never close
+        }
+    });
+    let (llm, _started, _release) = gated();
+    let (_deps, _registry, addr) =
+        spawn_server_configured(pool.clone(), llm, HashMap::new(), None, |d| {
+            d.matrix = Some(Arc::new(kubeclaw_coordinator::MatrixVerifier::new(
+                hang_url, None,
+            )));
+            d.turn_control = Arc::new(
+                kubeclaw_coordinator::turn::control::TurnControl::default()
+                    .with_prepare_timeout(Duration::from_millis(500)),
+            );
+        })
+        .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-hang", "cred").await;
+
+    // m1's verification hangs; m2 (no signed_payload) would be refused at once, but only after
+    // m1 releases the session's ordering gate.
+    send_in(&tx, test_inbound("native", b"$hanging-event".to_vec())).await;
+    send_in(&tx, test_inbound("native", vec![])).await;
+    let e1 = recv_end(&mut stream).await;
+    assert_eq!(
+        coded(&e1),
+        (
+            "turn_setup_failed".to_string(),
+            "setting up this turn took too long".to_string()
+        ),
+        "the hung PREPARE ends as a setup failure with the fixed text"
+    );
+    let e2 = recv_end(&mut stream).await;
+    assert_eq!(
+        coded(&e2).0,
+        "turn_setup_failed",
+        "the next message of the session was sequenced after the cut-off, not held forever"
+    );
+    assert_ne!(e1.turn_id, e2.turn_id);
 }
