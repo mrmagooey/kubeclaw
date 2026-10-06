@@ -35,6 +35,7 @@ mod registry_routes;
 mod role_routes;
 mod schedule_routes;
 mod service_token_routes;
+mod task_routes;
 mod turn_routes;
 mod user_routes;
 mod validation;
@@ -360,6 +361,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route(
             "/admin/schedules/:id",
             delete(schedule_routes::cancel_schedule_route),
+        )
+        .route("/admin/tasks", get(task_routes::list_tasks_route))
+        .route(
+            "/admin/tasks/:id",
+            get(task_routes::get_task_route).delete(task_routes::cancel_task_route),
         )
         .route("/admin/turns", get(turn_routes::list_turns_route))
         .route(

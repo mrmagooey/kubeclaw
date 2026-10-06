@@ -7,6 +7,7 @@ pub mod create;
 pub mod delivery;
 pub mod meta;
 pub mod sweep;
+pub mod tools;
 
 pub use create::attach_task;
 pub use meta::{parse_task_meta, MetaError, TaskMeta, META_KEY};
