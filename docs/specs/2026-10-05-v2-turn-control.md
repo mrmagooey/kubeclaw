@@ -185,7 +185,11 @@ DEQUEUE (after the sequencer slot is dropped):
 
 10. `Queued` only: `waiter.wait().await`. `Denied::Cancelled(by)` ⇒ record the key
     seen (R5), audit (R8), End `turn_cancelled`, return. `Denied::Shutdown` ⇒
-    End `turn_error` (generic). `Ok(guard)` ⇒ continue.
+    End `turn_error` (generic). `Ok(guard)` ⇒ re-check that the channel credential that
+    admitted the message is still current (`verified_hash_still_current`, as the session
+    attach does); revoked, rotated, deleted or not verifiable (query error, fail closed) ⇒
+    End `session_revoked` (§14 correction C1), guard drops, nothing else runs (no
+    `mark_inbound_seen`, quota or hooks). Otherwise continue.
 11. `Queued` only: `mark_inbound_seen(pool, instance, key)` when a key exists: `false`
     ⇒ End `duplicate_delivery` (R6), return (guard drops, next starts); `Err` ⇒ End
     `turn_setup_failed` `checking inbound deduplication failed`, return.
@@ -297,6 +301,7 @@ All are `pub const` (tests assert against the constants, not literals).
 | `UNSUPPORTED_CONTROL_*` | `unsupported_control` | `unsupported control request` |
 | `CANCEL_NOT_SUPPORTED_*` | `cancel_not_supported` | `cancel is not available on this channel` |
 | `DUPLICATE_DELIVERY_*` | `duplicate_delivery` | `duplicate delivery ignored` |
+| `SESSION_REVOKED_*` | `session_revoked` | `the channel credential that sent this message was revoked` |
 | `CANCEL_ACK_TEXT` | (none) | `cancelled` |
 | `TOOL_CALL_INTERRUPTED_MESSAGE` | (model-visible) | `tool call interrupted before completing (the turn was cancelled or timed out)` |
 
@@ -756,6 +761,19 @@ set:
      8; a group of linked principals can too. The cap bounds accidents and a single abusive member, not a
      hostile adapter.
 
+181. **A queued message dies with the credential that admitted it, but a plain
+     disconnect does not.** Revoking, rotating or deleting a channel credential only
+     ends the read loop; messages already queued are re-checked at dequeue and end
+     `session_revoked` (no quota, no hooks, key not recorded). A plain disconnect (a
+     network blip) leaves the credential current, so queued messages still run and their
+     replies buffer for redelivery. The re-check precedes `run_turn` only: a credential
+     revoked after it lets that one turn finish (bounded by the deadline), as a revoke
+     during any running turn always has.
+
 ## 14. Plan-time corrections
 
-(none yet)
+(Final-fix wave, from the whole-branch review; each supersedes any earlier section it contradicts.)
+
+C1. **Queued messages vs a revoked credential (risk 181).** Dequeue (§4.2 step 10) re-checks
+    the admitting session's credential hash; failure ⇒ `OutboundEnd` `session_revoked` with the
+    fixed text `the channel credential that sent this message was revoked`.

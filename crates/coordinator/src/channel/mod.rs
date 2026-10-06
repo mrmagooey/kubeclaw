@@ -44,6 +44,11 @@ pub const UNSUPPORTED_CONTROL_CODE: &str = "unsupported_control";
 pub const UNSUPPORTED_CONTROL_MESSAGE: &str = "unsupported control request";
 pub const CANCEL_NOT_SUPPORTED_CODE: &str = "cancel_not_supported";
 pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this channel";
+/// A queued message whose admitting channel credential was revoked/rotated before it got its
+/// turn (G5a final review): it is ended, never run.
+pub const SESSION_REVOKED_CODE: &str = "session_revoked";
+pub const SESSION_REVOKED_MESSAGE: &str =
+    "the channel credential that sent this message was revoked";
 /// The success ack of a CANCEL (R4): a plain End, no error.
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
 
@@ -353,6 +358,7 @@ async fn handle_connection_body(
                                 deps.clone(),
                                 sink.clone(),
                                 instance_id.clone(),
+                                verified_hash.clone(),
                                 inbound_msg,
                                 slot,
                             ));
@@ -757,6 +763,7 @@ async fn handle_inbound(
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
     instance_id: String,
+    verified_hash: String,
     inbound: Inbound,
     slot: gate::SeqSlot,
 ) {
@@ -767,6 +774,7 @@ async fn handle_inbound(
         deps,
         sink.clone(),
         instance_id.clone(),
+        verified_hash,
         inbound,
         turn_id.clone(),
         bound.clone(),
@@ -802,6 +810,7 @@ async fn handle_inbound_body(
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
     instance_id: String,
+    verified_hash: String,
     inbound: Inbound,
     turn_id: String,
     bound: Arc<AtomicBool>,
@@ -949,6 +958,31 @@ async fn handle_inbound_body(
             drop(slot);
             // DEQUEUE: wait for the slot (FIFO).
             match waiter.wait().await {
+                // A queued message outlives a revoked credential's session unless re-checked
+                // here, BEFORE record_seen, quota or hooks (G5a final review): the credential
+                // that admitted it must still be current. Fail closed on a query error too.
+                Ok(guard)
+                    if !matches!(
+                        auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash)
+                            .await,
+                        Ok(true)
+                    ) =>
+                {
+                    tracing::warn!(
+                        instance_id = %instance_id,
+                        turn_id = %turn_id,
+                        "ending a queued message: the channel credential that admitted it is no \
+                         longer current (revoked, rotated, or not verifiable); slot released"
+                    );
+                    drop(guard);
+                    end_coded(
+                        &sink,
+                        &turn_id,
+                        SESSION_REVOKED_CODE,
+                        SESSION_REVOKED_MESSAGE,
+                    )
+                    .await;
+                }
                 Ok(guard) => match record_seen(&deps, &instance_id, &m.idem).await {
                     Seen::Proceed => {
                         run_accepted(

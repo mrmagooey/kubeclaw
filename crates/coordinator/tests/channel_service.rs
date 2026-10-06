@@ -2981,3 +2981,91 @@ async fn an_unknown_control_value_is_refused_before_any_verification_and_no_turn
         "positive control: the normal message was verified"
     );
 }
+
+// ---------- G5a final fix A: queued messages vs a revoked credential ----------
+
+/// Queues `k2` behind a running `k1` (gated LLM), ends the first session via `end_session`, then
+/// releases the LLM and reconnects under `cred2` to collect both buffered Ends.
+/// Returns `(k1 end, k2 end, k2 key recorded, user rows, extra LLM calls seen)`.
+async fn queued_behind_running_then(
+    revoke: bool,
+) -> (OutboundEnd, OutboundEnd, bool, Vec<String>, bool) {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-rv", "cred").await;
+    link_identity_with_grants(&pool, "chan-rv", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (_deps, registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-rv", "cred").await;
+    send_in(&tx, inbound_from("alice-native", "conv", "k1")).await;
+    let s1 = recv_start(&mut stream).await;
+    send_in(&tx, inbound_from("alice-native", "conv", "k2")).await;
+    let s2 = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1), "k1 reached the LLM");
+
+    let cred2 = if revoke {
+        // Rotate exactly as the admin path does: commit the new hash, then revoke the sessions.
+        let new_hash = kubeclaw_store::registry::hash_credential("cred2");
+        sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-rv'")
+            .bind(&new_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(registry.revoke("chan-rv", Some(&new_hash), "test"));
+        "cred2"
+    } else {
+        // A plain disconnect: the credential is untouched.
+        drop(tx);
+        "cred"
+    };
+    // The old session is over (deterministic: its stream errors or ends).
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("the first session ended")
+    {}
+    release.add_permits(2);
+    // Both turns end while no session is attached (or only after reconnect): their Ends buffer.
+    let (_tx2, mut stream2) = connect_and_register(addr, "chan-rv", cred2).await;
+    let mut ends = collect(&mut stream2, 0, 2).await.1;
+    let take = |ends: &mut Vec<OutboundEnd>, id: &str| {
+        let i = ends
+            .iter()
+            .position(|e| e.turn_id == id)
+            .expect("an End per turn");
+        ends.remove(i)
+    };
+    let e1 = take(&mut ends, &s1.turn_id);
+    let e2 = take(&mut ends, &s2.turn_id);
+    let extra_llm_call = started.try_recv().is_ok();
+    let seen = inbound_seen_row_exists(&pool, "chan-rv", "k2").await;
+    let roles = conv_roles(&pool, "chan-rv", "conv").await;
+    (e1, e2, seen, roles, extra_llm_call)
+}
+
+#[tokio::test]
+async fn a_queued_message_whose_credential_was_revoked_ends_session_revoked_and_never_runs() {
+    let (e1, e2, seen, roles, extra_llm_call) = queued_behind_running_then(true).await;
+    assert!(e1.error.is_none(), "the running turn finished normally");
+    assert_eq!(
+        coded(&e2),
+        (
+            "session_revoked".to_string(),
+            "the channel credential that sent this message was revoked".to_string()
+        )
+    );
+    assert!(!extra_llm_call, "the model never saw the revoked message");
+    assert!(!seen, "its key is not recorded seen");
+    assert_eq!(roles, vec!["user", "assistant"], "only k1 ran");
+}
+
+#[tokio::test]
+async fn a_queued_message_still_runs_after_a_plain_disconnect() {
+    let (e1, e2, seen, roles, extra_llm_call) = queued_behind_running_then(false).await;
+    assert!(e1.error.is_none());
+    assert!(
+        e2.error.is_none(),
+        "control: no revoke, the queued message ran: {e2:?}"
+    );
+    assert!(extra_llm_call, "the model saw the queued message");
+    assert!(seen);
+    assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+}
