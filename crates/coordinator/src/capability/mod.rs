@@ -94,7 +94,24 @@ pub trait CapabilityClient: Send + Sync {
             .await
             .map(|result| CallOutcome { result, meta: None })
     }
+
+    /// Tells a capability that a task it reported ended WITHOUT its completion (`cancelled` or `timed_out`),
+    /// best effort (spec R19). The capability learns the rest from the 409 of a late completion. The default
+    /// does nothing.
+    async fn notify_task_ended(
+        &self,
+        endpoint: &str,
+        token: &str,
+        external_id: &str,
+        status: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (endpoint, token, external_id, status);
+        Ok(())
+    }
 }
+
+/// One notification a fake capability received: `(endpoint, bearer token, external_id, status)`.
+pub type TaskNotice = (String, String, String, String);
 
 #[cfg(test)]
 mod tests {

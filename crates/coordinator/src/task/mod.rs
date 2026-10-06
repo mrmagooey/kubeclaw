@@ -6,6 +6,7 @@
 pub mod create;
 pub mod delivery;
 pub mod meta;
+pub mod sweep;
 
 pub use create::attach_task;
 pub use meta::{parse_task_meta, MetaError, TaskMeta, META_KEY};
@@ -44,9 +45,21 @@ pub fn task_header(id: &str, capability: &str, status: &str) -> String {
 }
 
 /// One task tick: delivery of the results that are due. Called by `schedule::scheduler_tick` after the schedule
-/// pass, in its own `catch_unwind`, so a panic here never stops the scheduler (Task 6 adds the sweeper before it).
+/// pass, in its own `catch_unwind`, so a panic here never stops the scheduler (the sweeper runs first).
 pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
     use futures::FutureExt;
+    let swept = std::panic::AssertUnwindSafe(sweep::sweep(deps))
+        .catch_unwind()
+        .await;
+    match swept {
+        Ok(Ok(report)) if report == sweep::SweepReport::default() => {}
+        Ok(Ok(report)) => tracing::info!(?report, "task sweep"),
+        Ok(Err(e)) => tracing::error!(error = %e, "task sweep failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in the task sweeper -- recovered; the sweep resumes on the next tick"
+        ),
+    }
     let tick = std::panic::AssertUnwindSafe(delivery::deliver_pending(deps, chrono::Utc::now()))
         .catch_unwind()
         .await;
@@ -74,6 +87,7 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
 pub async fn task_tick_and_wait(
     deps: &std::sync::Arc<crate::turn::TurnDeps>,
 ) -> Vec<(kubeclaw_store::task::TaskId, delivery::DeliveryOutcome)> {
+    let _ = sweep::sweep(deps).await;
     match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
         Ok(outcomes) => outcomes,
         Err(e) => {

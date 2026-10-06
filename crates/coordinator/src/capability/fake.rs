@@ -19,6 +19,8 @@ pub struct FakeCapability {
     /// is empty (and the delegation `None`) for a `list_tools` call. Read
     /// through `calls()`, `delegations()` or `calls_with_delegation()`.
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
+    notices: Mutex<Vec<crate::capability::TaskNotice>>,
+    notices_failing: std::sync::atomic::AtomicBool,
 }
 
 /// (endpoint, token, tool) of one recorded call.
@@ -32,6 +34,8 @@ impl FakeCapability {
             unreachable: false,
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            notices_failing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -45,6 +49,8 @@ impl FakeCapability {
             unreachable: true,
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            notices_failing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -62,6 +68,20 @@ impl FakeCapability {
                 (endpoint.to_string(), token.to_string(), tool.to_string()),
                 delegation.map(str::to_string),
             ));
+    }
+
+    /// Every `notify_task_ended` this fake received (recorded even when it then fails).
+    pub fn task_notices(&self) -> Vec<crate::capability::TaskNotice> {
+        self.notices
+            .lock()
+            .expect("FakeCapability notices mutex poisoned")
+            .clone()
+    }
+
+    /// Makes every `notify_task_ended` fail (the fake's analogue of a capability that is down) or work again.
+    pub fn set_notices_failing(&self, failing: bool) {
+        self.notices_failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Every (endpoint, token, tool) this fake was called with, so tests
@@ -134,6 +154,32 @@ impl CapabilityClient for FakeCapability {
             result,
             meta: self.metas.get(tool).cloned(),
         })
+    }
+
+    async fn notify_task_ended(
+        &self,
+        endpoint: &str,
+        token: &str,
+        external_id: &str,
+        status: &str,
+    ) -> anyhow::Result<()> {
+        self.notices
+            .lock()
+            .expect("FakeCapability notices mutex poisoned")
+            .push((
+                endpoint.to_string(),
+                token.to_string(),
+                external_id.to_string(),
+                status.to_string(),
+            ));
+        if self.unreachable
+            || self
+                .notices_failing
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
+        }
+        Ok(())
     }
 }
 
