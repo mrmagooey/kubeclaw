@@ -59,7 +59,7 @@ Steering is partially delivered by this cycle as **cancel + new message**
 | # | Decision |
 |---|----------|
 | D1 | Scope: per-conversation turn ordering, turn cancellation (channel + admin), a wall-clock turn deadline. G5b (background tasks with a handle) is the next cycle and is where multi-hour work belongs. |
-| D2 | **Ordering.** One running turn per key `(channel_instance_id, conversation_ref)`. The slot is acquired BEFORE conversation load/create, so two first messages cannot create two conversations. Later `Inbound`s queue FIFO in memory, at most `MAX_QUEUED_PER_KEY = 8` per key (a constant, not configurable); overflow ⇒ immediate `OutboundStart` + `OutboundEnd` error `conversation_busy` (fixed text, §5). Each `Inbound`'s turn id is minted when its task is spawned (before verification, as today) and is the id used for its Start/End, audit and `/admin/turns`. |
+| D2 | **Ordering.** One running turn per key `(channel_instance_id, conversation_ref)`. The slot is acquired BEFORE conversation load/create, so two first messages cannot create two conversations. Later `Inbound`s queue FIFO in memory, at most `MAX_QUEUED_PER_KEY = 8` per key (a constant, not configurable) and **each owner (R3: the principal; the anonymous principal split by native identity) may hold at most `MAX_QUEUED_PER_OWNER = 4` of those queue slots**, so one group member or one anonymous user cannot fill the queue and lock the others out; overflow of either cap ⇒ immediate `OutboundStart` + `OutboundEnd` error `conversation_busy` (fixed text, §5; for the per-owner cap it is that owner's message only that is refused). Each `Inbound`'s turn id is minted when its task is spawned (before verification, as today) and is the id used for its Start/End, audit and `/admin/turns`. |
 | D3 | **Pipeline split.** At ENQUEUE: control parse, identity verification (every scheme), signed verification, in-memory duplicate check. At DEQUEUE (turn start): `mark_inbound_seen`, conversation load/create, then `run_turn`, whose existing first steps re-check the principal's status, consume quota and run `on_attachment`/`on_turn_pre` hooks (§4: these steps are not moved). **Quota is therefore never consumed** for a message that is refused, deduplicated, or cancelled while queued. |
 | D4 | **Delivery guarantee (documented, §6).** Before a turn starts, a message exists only in coordinator memory; its dedup key is not yet recorded, so a coordinator restart loses it from memory and the adapter's replay of unacknowledged messages runs it: at-least-once before start. A message whose turn started is recorded seen: a replay is deduplicated, at-most-once after start (a crash mid-turn loses that turn, as today). |
 | D5 | The slot is released by a drop guard (`SlotGuard`), so it is released on panic, on cancel and on every early return. |
@@ -218,6 +218,7 @@ at-least-once window of D4.
    │       │   (FIFO; owner-matching cancel removes entries)
    └───────┘
    enter() while running and queue.len() == 8 ⇒ Busy (not stored)
+   enter() while running and this owner already holds 4 queue slots ⇒ Busy (not stored)
    enter() with an idempotency key equal to the running or any queued key ⇒ Duplicate
 ```
 
@@ -418,7 +419,7 @@ CLI (`kubeclaw-admin`, `Command::Turn`): `turn list --token T`, `turn cancel
 |---|---|---|
 | `KUBECLAW_TURN_MAX_SECONDS` | `3600` | positive integer, `1..=604800`; unset ⇒ default; anything else is a startup error naming the variable (fail closed, like `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`) |
 
-Constants (not configurable): `MAX_QUEUED_PER_KEY = 8`. `CoordinatorConfig`
+Constants (not configurable): `MAX_QUEUED_PER_KEY = 8`, `MAX_QUEUED_PER_OWNER = 4`. `CoordinatorConfig`
 gains `turn_max: Duration`; `bin/kubeclaw-coordinator.rs` builds
 `Arc::new(TurnControl::new(config.turn_max))` into `TurnDeps.turn_control`
 and `AdminState`. `deploy/base/coordinator.yaml` keeps `replicas: 1` and gains a
@@ -447,8 +448,10 @@ Three levels (the user's rule); a level that cannot apply is named.
 and barriers, never sleeps):
 - FIFO: running + 3 queued, each guard's drop hands the slot to the next in
   arrival order; positive control: each waiter resolves `Ok`.
-- Overflow: 8 queued, the 9th is `Busy` (positive control: the 8th queued);
-  the cap counts only queued entries.
+- Overflow: 8 queued (two owners, four each), the 9th (a third owner) is `Busy` (positive control: the 8th
+  queued); the cap counts only queued entries.
+- Fairness: one owner queues 4 and its 5th is `Busy` while a second owner still queues (positive control);
+  the running turn does not count against its owner's 4; an owner's slot frees when its entry is cancelled.
 - Duplicate: the key of the running and of a queued entry is `Duplicate`
   (positive control: a distinct key is accepted); a released key is accepted
   again.
@@ -514,9 +517,11 @@ Ordering and queue:
 - Six rapid messages in one conversation end in send order (their Ends, and their `message` rows, follow
   the order sent); the sequencer's own ordering under a slow earlier verification is proven by its unit
   tests (`channel/gate.rs`), where the order can be forced without a clock.
-- Overflow: 1 running + 8 queued, the 10th gets `conversation_busy` with Start
-  + End and no turn id of a real turn; positive control: after one completes a
-  new message queues.
+- Overflow: 1 running + 8 queued (alice 1 running + 4 queued, bob 4 queued), carol's message gets
+  `conversation_busy` with Start + End and no turn id of a real turn, and its key is NOT recorded as seen
+  (positive control: the running turn's key is); after one completes carol's message queues.
+- Fairness: alice's 5th queued message is refused `conversation_busy` while bob's still queues (positive
+  control); the refusal consumed nothing and stored nothing.
 - In-memory dedup: a duplicate key of a queued message is dropped silently (no
   Start); a DB-duplicate (key pre-inserted into `inbound_seen`) of a message that
   gets the slot immediately is dropped silently with no Start (R6; positive control:
@@ -680,6 +685,7 @@ set:
 21. **`admin:turns` constant wrong** ⇒ the admin grant tests fail.
 22. **Start not emitted at accept** (R2) ⇒ the integration test asserting
     Start-before-End in arrival order for a queued message fails.
+23. **Per-owner queue cap removed** ⇒ the fairness unit and integration tests fail.
 
 ## 13. Accepted risks (continue PROJECT-STATE §4 numbering; highest today is 168)
 
@@ -737,6 +743,13 @@ set:
      accept time (R2); a queued message's Start can precede its first token by the
      whole queue wait. Adapters that start a typing indicator at Start should
      expect that.
+
+180. **The per-owner queue cap is only as strong as the owner's identity.** One owner holds at most 4 of a
+     conversation's 8 queue slots, so one member cannot lock the others out of a busy conversation. On a
+     `none` channel the adapter's claimed identity decides who the owner is, and an adapter (or a user the
+     adapter lets mint many native identities, all anonymous) that presents many identities can still fill all
+     8; a group of linked principals can too. The cap bounds accidents and a single abusive member, not a
+     hostile adapter.
 
 ## 14. Plan-time corrections
 
