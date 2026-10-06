@@ -81,22 +81,23 @@ fn parse_completion(body: &[u8]) -> Result<Completion, Reason> {
             "invalid_request_error: duplicate keys in the request body",
         ));
     }
-    let v: Value = serde_json::from_slice(body)
+    let mut v: Value = serde_json::from_slice(body)
         .map_err(|_| Reason::InvalidRequest("invalid_request_error: body is not valid JSON"))?;
-    let obj = v.as_object().ok_or(Reason::InvalidRequest(
+    let obj = v.as_object_mut().ok_or(Reason::InvalidRequest(
         "invalid_request_error: body must be a JSON object",
     ))?;
+    // Moved out of the owned map (no copy of a possibly 16 MiB value).
+    let is_error_value = obj.get("isError").cloned();
     let content = obj
-        .get("content")
-        .filter(|c| c.is_array())
+        .remove("content")
+        .filter(Value::is_array)
         .ok_or(Reason::InvalidRequest(
             "invalid_request_error: content must be an array",
-        ))?
-        .clone();
+        ))?;
     // `isError` is never coerced either way: a non-boolean is a malformed request.
-    let is_error = match obj.get("isError") {
+    let is_error = match is_error_value {
         None => false,
-        Some(Value::Bool(b)) => *b,
+        Some(Value::Bool(b)) => b,
         Some(_) => {
             return Err(Reason::InvalidRequest(
                 "invalid_request_error: isError must be a boolean",
@@ -225,20 +226,14 @@ async fn complete_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Refusal> {
-    // 1. The shared in-flight permit AND the completion semaphore (R17): both released when this returns.
+    // 1. The shared in-flight permit (cheap: no body is read while it is held without authentication).
     let _permit = state
         .permits
         .clone()
         .try_acquire_owned()
         .map_err(|_| Reason::ConcurrencyCap)?;
-    let _completion = state
-        .completion_permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
-    // 2. The body, under the slowloris deadline.
-    let bytes = read_capped_body_with(state, &headers, body, COMPLETE_BODY_CAP_BYTES).await?;
-    // 3. Authentication, then the untrusted inputs, all BEFORE any database access.
+    // 2. Authentication (header-only crypto) and the path value, BEFORE the scarce completion permit and the
+    // 24 MiB body read: an unauthenticated peer must never hold a completion permit or force a body read.
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),
@@ -246,6 +241,13 @@ async fn complete_run(
         );
     })?;
     check_id(external_id)?;
+    // 3. The completion semaphore (R17), then the body under the slowloris deadline.
+    let _completion = state
+        .completion_permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Reason::ConcurrencyCap)?;
+    let bytes = read_capped_body_with(state, &headers, body, COMPLETE_BODY_CAP_BYTES).await?;
     let completion = parse_completion(&bytes)?;
     // 4. Authority.
     let caller = admit_caller(state, &claims, external_id).await?;
@@ -308,8 +310,6 @@ async fn delegation_run(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Reason::ConcurrencyCap)?;
-    // The body is read (slowloris deadline, normal cap) and ignored.
-    let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),
@@ -317,6 +317,8 @@ async fn delegation_run(
         );
     })?;
     check_id(external_id)?;
+    // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.
+    let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
     let caller = admit_caller(state, &claims, external_id).await?;
     let Some(row) = task::find_by_external_id(&state.pool, &caller.capability, external_id)
         .await

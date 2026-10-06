@@ -642,6 +642,57 @@ async fn a_second_concurrent_completion_is_429_until_the_first_finishes() {
     );
 }
 
+/// An unauthenticated peer never holds a completion permit nor forces a body read: it is answered 401 at once,
+/// while its (stalled, declared-large) body is never read.
+#[tokio::test]
+async fn an_unauthenticated_stalled_body_takes_no_completion_permit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gw = world(None).await;
+    new_task(&gw, "echo", "legit").await;
+    let before = gw.state.completion_permits_available();
+    assert!(before >= 4, "the production semaphore is 4 wide");
+    let mut held = Vec::new();
+    // More stalled connections than there are permits: no token, a garbage token.
+    for token in [
+        None,
+        Some("garbage"),
+        None,
+        Some("garbage"),
+        None,
+        Some("garbage"),
+    ] {
+        let mut c = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+        let auth = token
+            .map(|t| format!("x-kubeclaw-delegation: {t}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "POST /v1/tasks/legit/complete HTTP/1.1\r\nhost: x\r\n{auth}content-type: application/json\r\ncontent-length: 1000000\r\n\r\n{{\"cont"
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        // The refusal arrives although the body is withheld: nothing waited for it.
+        let mut buf = vec![0u8; 12];
+        tokio::time::timeout(HANG, c.read_exact(&mut buf))
+            .await
+            .expect("answered without the body")
+            .unwrap();
+        assert_eq!(&buf[..], b"HTTP/1.1 401", "unauthenticated is 401");
+        assert_eq!(
+            gw.state.completion_permits_available(),
+            before,
+            "no permit was taken"
+        );
+        held.push(c);
+    }
+    // Positive control: a legitimate completion still succeeds while the stalled connections stay open.
+    assert_eq!(
+        complete(&gw, &gw.svc_token, "legit", &ok_body("fine"))
+            .await
+            .0,
+        202
+    );
+    drop(held);
+}
+
 #[tokio::test]
 async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadline() {
     let gw = world(None).await;

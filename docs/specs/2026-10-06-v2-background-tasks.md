@@ -339,10 +339,10 @@ shape `{"type":"error","error":{"type":"…","message":"<code>: …"}}` (R1).
 
 ### 7.1 Pipeline (both endpoints), in this order
 
-1. In-flight permit (`429 concurrency_cap`); for `complete` also the 4-wide completion permit (R17).
-2. Body read under the slowloris deadline: `complete` 24 MiB, `delegation` the normal 4 MiB cap. `413 request_too_large`.
-3. `authenticate` (401 `no_token` / `invalid_token`).
-4. `external_id` path value validated against §3.2 ⇒ `400` — BEFORE the first audited step, so no attacker-chosen string reaches the audit table or a log line.
+1. In-flight permit (`429 concurrency_cap`). (Amended, C2: the body is NOT read yet.)
+2. `authenticate` (401 `no_token` / `invalid_token`; header-only crypto, no database).
+3. `external_id` path value validated against §3.2 ⇒ `400` — BEFORE the first audited step, so no attacker-chosen string reaches the audit table or a log line.
+4. Body read under the slowloris deadline: `complete` first takes the 4-wide completion permit (R17, `429 concurrency_cap`), then reads up to 24 MiB; `delegation` reads the normal 4 MiB cap. `413 request_too_large`. Only an authenticated caller ever holds a completion permit or forces a body read (C2).
 5. `complete` only: body validated (§7.2) ⇒ `400` / `413`.
 6. Token must be `mode: service` else `403 wrong_kind`; `via` must be `capability:<name>` else `403 via_unknown` (both audited deny rows via `refuse`).
 7. `admit_session(.., "task:<external_id>", false)`: depth, service principal kind/status/epoch (`principal_disabled`, `token_revoked`, `wrong_kind`).
@@ -784,3 +784,4 @@ set:
 (Findings made while writing or executing the plan are recorded here, each superseding any earlier section it contradicts.)
 
 - **C1 (Task 1 review).** `task_conversation_running_idx` is NOT partial (§4 amended): the `ON DELETE SET NULL` referential action on `task.conversation_id` runs `UPDATE task SET conversation_id = NULL WHERE conversation_id = $1` with no status predicate, which a `WHERE status = 'running'` partial index cannot serve (a sequential scan of a never-shrinking table per deleted conversation). The conversation trigger's own statement is served by the full index too.
+- **C2 (Task 4 review).** §7.1 steps 1-4 are reordered: shared in-flight permit, `authenticate`, `external_id` check, then (for `complete`) the completion permit and the body read. The original order (permits and a 24 MiB body read before `authenticate`) let an unauthenticated peer hold all four completion permits for the slowloris window, 429-ing every legitimate completion (whose tasks can time out meanwhile), and force up to 4 x 24 MiB of buffering. Test: `an_unauthenticated_stalled_body_takes_no_completion_permit`.
