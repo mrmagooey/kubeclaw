@@ -2629,3 +2629,5 @@ for a notification only the *controller* receives. Consequences:
   tool-level timeout, not a shell one.
 
 Note (2026-10-05): `kubectl apply -k e2e/manifests` always reports conduit-egress, dex-egress and postgres-egress as "configured" — they declare `egress: []`, which the API server drops on storage, so client-side apply re-patches every time. Benign (deny-all egress either way); not drift.
+
+Note (G5a merge, 2026-10-06): the e2e suite (e2e/tests/turn_control.rs) covers ordering, owner-only cancel, Job reaping and admin cancel live; two behaviours are pinned at integration level only — gateway turn tokens dying after a cancel (crates/coordinator/tests/turn_control.rs) and cancelling a schedule-fired turn (schedule_lifecycle cancel tests). Risk 172 addendum: the turn-start orphan heal appends a synthetic tool_result at the END of history; if later rows already follow the orphaned tool_use, the pair is not adjacent and a provider may still reject that history (rare: needs a dropped-but-committed assistant INSERT followed by further rows).
