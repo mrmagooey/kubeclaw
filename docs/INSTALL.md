@@ -793,8 +793,23 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
   rolling update, which would start the new pod before the old one stops and so run two coordinators at
   once): an upgrade stops the old pod first, so expect a short gap in service while it restarts.
 - **`KUBECLAW_TURN_MAX_SECONDS`** (default `3600`, allowed `1` to `604800`): the wall-clock limit of one
-  turn, from when it starts running (queue wait is excluded). An invalid value stops the coordinator at
-  startup naming the variable. A stopped turn ends with `turn_timed_out`.
+  turn, from when it starts running (queue wait is excluded). A stopped turn ends with `turn_timed_out`
+  and the coordinator logs `turn exceeded its deadline and was stopped` (a `warn` line with the turn id
+  and `max_seconds`). How to set it:
+  1. It is an environment variable of the `coordinator` Deployment's container. In the production
+     overlay add it with a patch; for a one-off, `kubectl -n kubeclaw set env deploy/coordinator
+     KUBECLAW_TURN_MAX_SECONDS=7200`. It is read once at startup, so changing it restarts the
+     coordinator (with `strategy: Recreate` there is a short gap while the pod restarts).
+  2. Choose a value comfortably above your slowest legitimate turn (a long tool call, a slow model),
+     and no higher: it is also the longest a stuck turn can hold its conversation. Multi-hour work is
+     not a turn (it is a background task, a later cycle).
+  3. It applies to schedule-fired turns too, and is global (one value for every conversation).
+  4. It bounds the turn itself, including `on_attachment` and `on_turn_pre`. `on_turn_post` runs after
+     the turn ends under its own budget of about 10 s, so a stopped turn holds its conversation up to
+     about 10 s past the deadline.
+  5. An invalid value (empty, non-numeric, signed, `0`, above `604800`) is not ignored: the coordinator
+     refuses to start and **crash-loops** with a message naming the variable. Check
+     `kubectl -n kubeclaw logs deploy/coordinator` after changing it.
 - **Grant `admin:turns`** for the operator verbs (the bootstrap admin's `admin:*` covers it; for a narrower
   role bind `{"verb":"admin","resource":"admin:turns"}` with `kubeclaw-admin role put`):
 
@@ -811,6 +826,9 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   writes an audit row (`resource turn:<id>`, `verb admin`) and logs `admin turn cancel` naming the operator.
   **This is the recovery for a stuck conversation**, and the only way to cancel on a channel whose
   verification scheme does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`).
+  The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
+  (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
+  answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.
 - **User cancel** needs an adapter that sends `Inbound.control = CANCEL` (the reference `channel-http`
   exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none`-verified
   channels only, for the same principal that owns the turn.
@@ -821,6 +839,14 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   Cancelling a running scheduled turn does not cancel the schedule (use `kubeclaw-admin schedule cancel`).
 - A queued message is lost from memory if the coordinator restarts; the adapter's replay of unacknowledged
   messages runs it. Adapters without replay lose it (risk 174).
+- A queued message ends `session_revoked` (no quota, no hooks) if the channel credential that sent it is
+  rotated or deleted before it gets its turn; a plain disconnect does not (it still runs, and its reply
+  is buffered for redelivery). Rotating a credential therefore discards that session's waiting messages
+  (risk 181).
+- **Shutdown and restarts.** On shutdown (a restart or upgrade) new messages are refused with `turn_error`
+  and queued ones end `turn_error`; a RUNNING turn, including a detached scheduled one, is cut when the
+  process exits with no `OutboundEnd`. Adapters replay what they never saw an End for. During the short
+  gRPC grace period (5 s) an incoming message is already refused with `turn_error`.
 - Existing installs need no change: adapters that never send `control` behave as before.
 
 ## Open items carried from the design

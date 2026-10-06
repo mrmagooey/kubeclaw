@@ -610,8 +610,11 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn
   was cancelled or timed out)`. Make tools idempotent or compensating.
 - **The turn's gateway token** (`x-kubeclaw-delegation`) stops working when the turn's cleanup ends,
-  up to a few seconds after the cancel (401 `turn_ended`, section 6).
+  which includes `on_turn_post`: up to about 10 s after the cancel (401 `turn_ended`, section 6), so a
+  straggling workload of a cancelled turn can still use its token for that long.
 - **`on_turn_post` still runs** after a cancelled or timed-out turn, bounded by its usual 10 s budget.
+  It runs even when the cancel landed BEFORE `on_turn_pre` ran: your post hook can fire for a turn whose
+  pre hook never did, so do not assume the two are paired.
 - **One turn per conversation.** A capability never sees two concurrent turns of one conversation; it
   does see concurrent turns across conversations.
 - **Long work is not a turn.** A call that needs more than the turn deadline (a multi-hour scan, a

@@ -284,6 +284,10 @@ also sends it. A capability may ignore it; the connection is dropped either way.
 
 ### 4.5 Hooks after an interruption
 
+(`on_turn_post` runs even when a cancel landed before `on_turn_pre` ran: the post hook can fire for a
+turn whose pre hook never did. Documented in the capability author guide §5f; capabilities must not
+assume the hooks are paired. Final-fix wave.)
+
 `on_turn_post` runs after the cancel/timeout End exactly as after a normal End:
 `hooks::run_hooks(.., HookKind::OnTurnPost, ..)`, fail-open, bounded by the
 existing `HOOK_PHASE_BUDGET` (10 s, `turn/hooks.rs`) on the capability calls

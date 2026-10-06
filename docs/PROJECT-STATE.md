@@ -1870,7 +1870,13 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      snapshot yields a second `tool_result` for one id (the API rejects it); that
      window is one statement wide. Reconcile closes only the assistant rows THIS turn
      persisted (tracked in `run_turn`), so a slot-less scheduled turn timing out never
-     writes results for a concurrent user turn's `tool_use`s.
+     writes results for a concurrent user turn's `tool_use`s. Scoping by the trail
+     narrows one thing: an assistant INSERT dropped in flight that commits is in NO trail
+     (its id is only known when the INSERT returns), so neither cleanup closes it. Two
+     defences close the wedge: a panic in the turn body reconciles the turn's own rows,
+     and the NEXT turn's start closes any unanswered `tool_use` in the loaded history
+     (persisted synthetic result, `warn` log), so the wedge lasts at most until that next
+     turn begins (spec §14 C3, C4).
 173. **A schedule can be starved by a continuously busy conversation.** A
      deferred schedule is retried every 5 s with no cap, and a freed slot goes to
      the next queued message first. A conversation that is always busy never lets
@@ -1892,13 +1898,20 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      session's `Inbound`s; an adapter that reconnects mid-burst can interleave the
      old and new session's tasks. A slow verification (a broker verify call, up to
      10 s) delays later messages of the same session from being accepted
-     (head-of-line); verification still runs in parallel.
+     (head-of-line); verification still runs in parallel. Each message's PREPARE phase
+     is bounded at 30 s (then refused `turn_setup_failed`, the session proceeds). A
+     message's owner is fixed when it is accepted: a message queued as anonymous stays
+     anonymous-owned if its identity is linked meanwhile, so the newly linked principal's
+     CANCEL does not reach it.
 178. **Cancelling a running scheduled turn does not stop the schedule.** A
      scheduled turn's owner is the schedule's principal, so that principal's CANCEL
      in the conversation (or an admin cancel) stops the running turn, but the
      schedule's next occurrence still fires. A schedule fire does not queue, so
      there is no queued fire to cancel. To stop the schedule itself use G2's
-     `cancel_schedule`.
+     `cancel_schedule`. A cancelled, timed-out or errored scheduled turn's End clears
+     `pending_delivery` like any End (on delivery, or on redelivery when it was buffered),
+     so the schedule is not suppressed by a cancel; only a PANIC in the detached turn
+     (no End is ever sent) leaves it set.
 179. **`OutboundStart` no longer means "the turn is running".** It is emitted at
      accept time (R2); a queued message's Start can precede its first token by the
      whole queue wait. Adapters that start a typing indicator at Start should
@@ -1909,6 +1922,12 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      adapter lets mint many native identities, all anonymous) that presents many identities can still fill all
      8; a group of linked principals can too. The cap bounds accidents and a single abusive member, not a
      hostile adapter.
+181. **A queued message dies with the credential that admitted it, but a plain disconnect does not.**
+     Revoking, rotating or deleting a channel credential only ends the session's read loop; messages
+     already queued are re-checked at dequeue (`verified_hash_still_current`, fail closed) and end
+     `session_revoked` (no quota, no hooks, key not recorded). A plain disconnect leaves the credential
+     current, so queued messages still run and their replies buffer for redelivery. The re-check precedes
+     `run_turn` only: a credential revoked after it lets that one turn finish (bounded by the deadline).
 
 ---
 

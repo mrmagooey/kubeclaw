@@ -32,6 +32,10 @@ protocol handling, not its HTTP surface.
   or unfurl, and neutralise your surface's markup and mention syntax in titles
   (section 6).
 - **Never decide who a user is**: send `native_identity` un-namespaced.
+- **Do not offer cancel on a verified channel.** The coordinator refuses `CONTROL_CANCEL` on
+  `oidc_jwt`, `matrix_event` and `signed_webhook` channels (`cancel_not_supported`), so a captured
+  signed message cannot be replayed as a cancel. See section 10, "Where it works", for how to know
+  your scheme and what to tell the user.
 
 ## 1. What an adapter is
 
@@ -91,7 +95,9 @@ An old adapter that never heard of field 6 simply does not declare it.
   `text` at the end.
 - Exactly one `OutboundEnd` closes the turn. If it carries `error`
   (`{code, message}`; the code says why, see section 10), the turn failed: `text` is empty and
-  no attachments or links are present; show the user the error message.
+  no attachments or links are present. Show the user the error message, EXCEPT for the codes
+  section 10's table marks as not rendered (`duplicate_delivery`, and `unsupported_control`, which
+  is a bug in your adapter to fix, not to show).
 - `Presence` exists in the proto (typing indicator) but the coordinator does
   not send it today; ignoring it is correct.
 - `Ack` and `Error` frames from the adapter are read and discarded by the
@@ -191,7 +197,8 @@ same features.
 `signed_payload` / `signed_request` (OIDC JWT, Matrix event id, signed webhook)
 are presented raw; the coordinator verifies. A channel whose verification is
 `none` is capped by the unverified ceiling
-(`docs/specs/2026-09-29-v2-unverified-ceiling.md`).
+(`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
+coordinator honours a CANCEL from you: only `none` does (section 10, "Where it works").
 
 ## 9. Conformance
 
@@ -213,12 +220,20 @@ An adapter that never sends one is conformant.
 
 ## 10. Ordering, cancel and the turn deadline
 
-Spec: `docs/specs/2026-10-05-v2-turn-control.md`. Risks 169-180.
+Spec: `docs/specs/2026-10-05-v2-turn-control.md`. Risks 169-181.
 
 **One turn at a time per conversation.** The coordinator runs one turn per
 `(channel instance, conversation_ref)`. A further message in a busy conversation is
 accepted and queued, first in first out, up to 8, of which any ONE sender (principal; an unlinked user per
-native identity) may hold at most 4; the queue is in coordinator memory.
+native identity) may hold at most 4; the queue is in coordinator memory. A message's owner is fixed
+when it is accepted: if its sender is linked to a user while it waits, it stays owned as before and
+the newly linked user's CANCEL does not reach it.
+
+**Arrival order is per session.** The coordinator orders the messages of one session (one gRPC stream) in
+the order you sent them. If you reconnect in the middle of a burst, messages of the old and the new
+session can interleave; do not rely on cross-session order. A message whose verification is slow also
+delays later messages of the same session from being accepted, at most 30 s, after which it is refused
+`turn_setup_failed` and the next one proceeds (risk 177).
 
 - **`OutboundStart` means "accepted", not "running".** It is sent when a message is accepted,
   in the order you sent your messages, so a queued message's Start can arrive long before its
@@ -241,11 +256,13 @@ native identity) may hold at most 4; the queue is in coordinator memory.
   | `cancel_not_supported` | CANCEL is not available on this channel (see below) | yes |
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
   | `duplicate_delivery` | a queued message turned out to be a replay already handled | **no** |
+  | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
 
 **Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
-`native_identity` and `conversation_ref` are as for a message, and the same `signed_payload` /
-`signed_request` rules apply. Old adapters never set the field and behave exactly as before.
+`native_identity` and `conversation_ref` are as for a message. CANCEL is only honoured on `none`
+channels, and there `signed_payload` MUST stay empty: a `none` channel refuses any message carrying
+one (`turn_setup_failed`), a CANCEL included. Old adapters never set the field and behave exactly as before.
 Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
 not ignored.
 
@@ -277,16 +294,37 @@ not ignored.
   | `signed_webhook` | refused (the HMAC covers the request body, not `control`) |
 
   On the refused schemes only the operator can cancel: `kubeclaw-admin turn cancel` (INSTALL,
-  "Operating turn control (G5a)").
+  "Operating turn control (G5a)"). What to do about it as an adapter author:
+  - **Learn your scheme from your own configuration.** The coordinator does not tell you at `Register`.
+    The operator chose the channel's `verification` when creating the instance, so give your adapter a
+    setting for it (the reference `channel-http` is a `none` channel and always offers cancel).
+  - **Do not offer cancel on `oidc_jwt`, `matrix_event` or `signed_webhook` channels**: hide or disable the
+    control rather than sending a CANCEL you know will be refused.
+  - **If you send one anyway** (or the operator changed the scheme), the reply is an End with
+    `cancel_not_supported` and the text `cancel is not available on this channel`. Show it, and tell the
+    user to ask an operator, who can cancel the turn with `kubeclaw-admin turn cancel <turn-id>`.
+- **Edge cases.** A second CANCEL that arrives while the first one's turn is still winding down
+  (cleanup, `on_turn_post`) gets `nothing_to_cancel`: benign, the first cancel is already in effect, so
+  do not treat it as a failure. An operator's `turn cancel` of a turn that is already ending is `404`
+  and an id that is not a UUID is `400` (INSTALL).
 - **Steering is cancel plus a new message.** Mid-turn injection is not supported (G5b).
 
 **Delivery guarantees.** Before a turn starts, a message lives only in coordinator memory and its
 `idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
 messages with the same keys: a message that had not started runs (at-least-once before start); one
-whose turn had started is dropped silently (at-most-once after start; a crash mid-turn loses that
-turn). A message the user explicitly cancelled while queued is recorded and will not run again.
-A message refused as `conversation_busy` is not recorded: resending it with the same key later works.
+whose turn had started is dropped (at-most-once after start; a crash mid-turn loses that turn). How a
+replay looks on the wire depends on where the message was:
+- one that gets the conversation immediately and whose key is already recorded is dropped silently:
+  no Start, no End;
+- one that was QUEUED (you had already seen its Start) and then turns out to be a replay of a recorded
+  key ends with an `OutboundEnd` `duplicate_delivery` after its Start (do not render it), and the next
+  queued message starts.
+
+A message the user explicitly cancelled while queued is recorded and will not run again. A message
+refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued
+message whose session credential was revoked ends `session_revoked` and is not recorded either.
 
 **Deadline.** A turn is limited to `KUBECLAW_TURN_MAX_SECONDS` (default 3600), measured from when
 it starts running (queue time excluded); it then ends with `turn_timed_out`. Work that needs
-hours is not a turn.
+hours is not a turn. The operator sets the limit (INSTALL, "Operating turn control (G5a)"); it applies
+to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to about 10 s more.
