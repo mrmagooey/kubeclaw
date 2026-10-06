@@ -1101,6 +1101,10 @@ async fn run_turn_body(
         );
     }
 
+    // Before this turn's user message is appended (a synthetic result must directly follow its
+    // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
+    close_orphan_tool_uses(deps, ctx).await;
+
     let mut current_message_id: Option<i64> = None;
     if let Some(text) = &user_message {
         if owned_blobs.is_empty() {
@@ -1682,6 +1686,57 @@ async fn end_interrupted(
         ),
     }
     outcome
+}
+
+/// Assistant rows of `messages` with at least one `tool_use` that no later `tool` row answers.
+fn assistant_rows_with_unanswered_tool_use(messages: &[StoredMessage]) -> Vec<i64> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == StoreRole::Assistant)
+        .filter(|(pos, m)| {
+            let answered: HashSet<&str> = messages[pos + 1..]
+                .iter()
+                .filter(|x| x.role == StoreRole::Tool)
+                .filter_map(|x| context::tool_result_id(&x.content))
+                .collect();
+            context::tool_use_ids(&m.content)
+                .into_iter()
+                .any(|id| !answered.contains(id))
+        })
+        .map(|(_, m)| m.id)
+        .collect()
+}
+
+/// Defence in depth for the dropped-INSERT window (spec risk 172): an assistant row whose INSERT
+/// was dropped in flight but committed anyway is in no turn's `TurnTrail`, so neither cleanup path
+/// reconciled it and every later prompt would carry an orphan `tool_use` (the follow-up #18 wedge).
+/// At the start of a turn the slot guarantees no other turn runs on this conversation, so every
+/// unanswered `tool_use` in the loaded history belongs to a dead turn: close it (persisted,
+/// idempotent, in `tool_use` order). Best-effort: a failure is logged and the turn proceeds
+/// exactly as it would have before.
+async fn close_orphan_tool_uses(deps: &TurnDeps, ctx: &TurnContext) {
+    let loaded = match load_context(&deps.pool, ctx.conversation).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "checking history for orphan tool_use rows failed");
+            return;
+        }
+    };
+    let rows = assistant_rows_with_unanswered_tool_use(&loaded.messages);
+    if rows.is_empty() {
+        return;
+    }
+    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &rows).await {
+        Ok(n) => tracing::warn!(
+            turn_id = %ctx.turn_id.0, assistant_rows = rows.len(), synthetic_results = n,
+            "closed orphan tool_use rows left by an earlier turn"
+        ),
+        Err(e) => tracing::error!(
+            error = ?e, turn_id = %ctx.turn_id.0,
+            "closing orphan tool_use rows left by an earlier turn failed"
+        ),
+    }
 }
 
 /// Closes the history of an interrupted turn (spec §4.4): for each of the turn's OWN assistant

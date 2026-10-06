@@ -1018,3 +1018,55 @@ async fn a_panicking_tool_after_a_persisted_tool_use_leaves_a_paired_history() {
         TOOL_CALL_INTERRUPTED_MESSAGE
     );
 }
+
+// G5a final fix D: an assistant INSERT dropped in flight can commit AFTER the cleanup read, so it
+// is in no turn's trail and nothing reconciled it. The next turn must still not be wedged: at its
+// start, any unanswered tool_use in the loaded history (its owner is dead, the slot guarantees no
+// other turn is running) is closed, persisted, before the prompt is built.
+#[tokio::test]
+async fn an_orphan_tool_use_in_no_trail_is_closed_when_the_next_turn_starts() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, CHAN).await;
+    let conv = seeded(
+        &pool,
+        alice,
+        "conv-orphan",
+        &[
+            ("user", json!("earlier")),
+            ("assistant", assistant(&["c1", "c2"])),
+            ("tool", tool_row("c1", "real result")),
+        ],
+    )
+    .await;
+    let llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = rich_deps(
+        pool.clone(),
+        llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink.clone(),
+    );
+    let ctx = turn_ctx(&pool, alice, CHAN, "conv-orphan").await;
+    assert_eq!(ctx.conversation, conv);
+    run_turn(&deps, ctx, Some("next".into()), vec![])
+        .await
+        .unwrap();
+    assert_eq!(sink.last_end().text, "done");
+    let req = &llm.requests()[0];
+    assert_eq!(
+        result_text(req, "c1"),
+        "real result",
+        "a real result is untouched"
+    );
+    assert_eq!(
+        result_text(req, "c2"),
+        TOOL_CALL_INTERRUPTED_MESSAGE,
+        "the orphan is paired in the prompt"
+    );
+    assert_eq!(
+        tool_results(&pool, conv).await.len(),
+        2,
+        "exactly one synthetic row was persisted (idempotent heal)"
+    );
+}

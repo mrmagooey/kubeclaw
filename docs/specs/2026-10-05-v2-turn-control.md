@@ -795,3 +795,13 @@ C3. **A body panic reconciles the turn's own rows.** `run_turn` wraps the body r
     recovery handler still logs and sends its generic End. An orphan `tool_use` can therefore no
     longer wedge the conversation after a panic. `on_turn_post` does not run after a panic
     (unchanged).
+C4. **Orphan `tool_use` heal at turn start (risk 172 defence).** `load_context` did NOT pair an
+    unanswered `tool_use` (and cannot synthesise rows: render and compaction are index/id aligned
+    with stored rows). A dropped assistant INSERT that commits after the cleanup read is in no
+    `TurnTrail`, so neither cleanup path closes it. `run_turn_body` therefore calls
+    `close_orphan_tool_uses` BEFORE appending the turn's user message: any assistant row in the
+    loaded history with an unanswered `tool_use` belongs to a dead turn (the slot guarantees no
+    other turn runs on the conversation), so it is closed with the persisted synthetic
+    `tool_result` (idempotent `reconcile_unanswered_tool_uses`, `warn` log). Best-effort: a failure
+    is logged and the turn proceeds as before. This is persisted (visible in history), not a
+    load-time synthetic: the brief's "not persisted" was dropped for the alignment reason above.
