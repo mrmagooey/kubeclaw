@@ -521,3 +521,58 @@ async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
         "only the dropped call was cancelled, never the errored one"
     );
 }
+
+#[tokio::test]
+async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+        })))
+        .mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "tools/call"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"content": [{"type": "text", "text": "started"}], "isError": false,
+                       "_meta": {"kubeclaw/task": {"external_id": "x-1", "deadline_seconds": 60, "description": "d"}}}
+        })))
+        .mount(&server).await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let out = client
+        .call_tool_with_meta(&server.uri(), "tok", "slow", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(out.result.content[0]["text"], "started");
+    assert_eq!(
+        out.meta.as_ref().unwrap()["kubeclaw/task"]["external_id"],
+        "x-1"
+    );
+    // The plain call returns the same result and has nowhere to put the meta (hooks use this one).
+    let plain = client
+        .call_tool(&server.uri(), "tok", "slow", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(plain.content[0]["text"], "started");
+    // A result with no _meta: None, not an empty object (positive control for the Some above).
+    let server2 = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+        })))
+        .mount(&server2).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "tools/call"}),
+    ))
+    .respond_with(
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": {"content": [], "isError": false}
+        })),
+    )
+    .mount(&server2)
+    .await;
+    let none = client
+        .call_tool_with_meta(&server2.uri(), "tok", "slow", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    assert!(none.meta.is_none());
+}

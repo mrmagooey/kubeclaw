@@ -1,0 +1,184 @@
+//! Task creation from a capability `tools/call` result (spec §3.3). Runs in the turn loop's capability arm,
+//! after a successful call. It NEVER returns an error: every failure degrades to a model-visible
+//! `isError` result, so a task problem cannot fail the turn.
+
+use super::meta::{parse_task_meta, TaskMeta};
+use super::{
+    audit_task, TASK_ANONYMOUS_TEXT, TASK_ID_IN_USE_TEXT, TASK_LIMIT_TEXT, TASK_QUOTA_TEXT,
+    TASK_REGISTRATION_FAILED_TEXT,
+};
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::turn::{TurnContext, TurnDeps};
+use kubeclaw_store::capability::CapabilityRow;
+use kubeclaw_store::task::{self, CreateOutcome, NewTask, TaskRow};
+use serde_json::{json, Value};
+
+enum Attach {
+    Started(TaskRow),
+    Existing(TaskRow),
+    Replace(&'static str),
+    Ignore,
+}
+
+fn append_text(result: &mut Value, text: String) {
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({"type": "text", "text": text}));
+    }
+}
+
+fn error_result(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+fn same_conversation(row: &TaskRow, ctx: &TurnContext) -> bool {
+    row.principal == ctx.principal
+        && row.channel_instance == ctx.channel_instance
+        && row.conversation_ref == ctx.conversation_ref
+}
+
+/// `result` is the MCP-shaped `{content, isError}` the loop is about to normalise; `meta` the call's `_meta`.
+pub async fn attach_task(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    capability: &CapabilityRow,
+    result: &mut Value,
+    meta: Option<&Value>,
+) {
+    let Some(meta) = meta else { return };
+    // Only a SUCCESSFUL result may start a task. `isError` is a bool the caller built itself.
+    if result.get("isError") != Some(&Value::Bool(false)) {
+        return;
+    }
+    let parsed = match parse_task_meta(meta) {
+        Ok(None) => return,
+        Ok(Some(m)) => m,
+        Err(e) => {
+            tracing::warn!(
+                capability = ?capability.name, rule = e.rule(),
+                "ignoring a malformed kubeclaw/task _meta (no task created)"
+            );
+            return;
+        }
+    };
+    // Opt-in (D2): the manifest must declare uses.tasks.
+    if !capability.uses.tasks {
+        tracing::warn!(
+            capability = ?capability.name,
+            "ignoring kubeclaw/task _meta: the manifest does not declare uses.tasks"
+        );
+        return;
+    }
+    match run(deps, ctx, capability, parsed).await {
+        Ok(Attach::Started(row)) => append_text(
+            result,
+            format!("task {} started: {}", row.id.0, row.description),
+        ),
+        Ok(Attach::Existing(row)) => append_text(
+            result,
+            format!(
+                "task {} is {}: {}",
+                row.id.0,
+                row.status.as_str(),
+                row.description
+            ),
+        ),
+        Ok(Attach::Replace(text)) => *result = error_result(text),
+        Ok(Attach::Ignore) => {}
+        Err(e) => {
+            tracing::error!(error = ?e, capability = ?capability.name, "registering a background task failed");
+            *result = error_result(TASK_REGISTRATION_FAILED_TEXT);
+        }
+    }
+}
+
+async fn run(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    capability: &CapabilityRow,
+    m: TaskMeta,
+) -> anyhow::Result<Attach> {
+    // (1) The capability must be able to complete the task: an ACTIVE service principal.
+    match kubeclaw_store::identity::service_principal_status(&deps.pool, &capability.name).await? {
+        Some(status) if status == "active" => {}
+        _ => {
+            tracing::warn!(
+                capability = ?capability.name,
+                "ignoring kubeclaw/task _meta: the capability has no active service principal"
+            );
+            return Ok(Attach::Ignore);
+        }
+    }
+    // (2) A duplicate (a retried tools/call): the same conversation gets the CURRENT state, anyone else an error.
+    if let Some(existing) =
+        task::find_by_external_id(&deps.pool, &capability.name, &m.external_id).await?
+    {
+        return Ok(if same_conversation(&existing, ctx) {
+            Attach::Existing(existing)
+        } else {
+            Attach::Replace(TASK_ID_IN_USE_TEXT)
+        });
+    }
+    // (3) Quota is charged to the ORIGINAL principal, never to the service principal.
+    let refuse = match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::TaskCreate,
+    )
+    .await?
+    {
+        QuotaDecision::Allow => None,
+        QuotaDecision::Exceeded { .. } => Some("quota"),
+        QuotaDecision::AnonymousDenied => Some("anonymous"),
+    };
+    // (4) The pinned context, never the capability's `_meta`.
+    let outcome = task::create_task(
+        &deps.pool,
+        &NewTask {
+            capability: &capability.name,
+            external_id: &m.external_id,
+            principal: ctx.principal,
+            channel_instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            conversation_id: ctx.conversation.0,
+            origin_turn_id: &ctx.turn_id.0,
+            description: &m.description,
+            deadline_seconds: m.deadline_seconds,
+            refuse,
+        },
+    )
+    .await?;
+    Ok(match outcome {
+        CreateOutcome::Created(row) => {
+            audit_task(
+                &deps.pool,
+                row.principal,
+                row.id,
+                &row.capability,
+                "allow",
+                "task created",
+            )
+            .await;
+            Attach::Started(row)
+        }
+        // Lost a race with an identical retry: it is the same conversation by construction.
+        CreateOutcome::Existing(row) => Attach::Existing(row),
+        CreateOutcome::InUse => Attach::Replace(TASK_ID_IN_USE_TEXT),
+        CreateOutcome::Refused { row, reason } => {
+            audit_task(
+                &deps.pool,
+                row.principal,
+                row.id,
+                &row.capability,
+                "deny",
+                &format!("task creation refused: {reason}"),
+            )
+            .await;
+            Attach::Replace(match reason {
+                "quota" => TASK_QUOTA_TEXT,
+                "anonymous" => TASK_ANONYMOUS_TEXT,
+                _ => TASK_LIMIT_TEXT,
+            })
+        }
+    })
+}

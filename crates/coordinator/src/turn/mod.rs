@@ -643,7 +643,7 @@ async fn run_one_tool_call(
             // architecture §7.2: a capability outage must not fail the turn.
             match deps
                 .capabilities
-                .call_tool(
+                .call_tool_with_meta(
                     &capability.endpoint,
                     &token,
                     raw_tool_name,
@@ -652,10 +652,24 @@ async fn run_one_tool_call(
                 )
                 .await
             {
-                Ok(result) => Ok(serde_json::json!({
-                    "content": result.content,
-                    "isError": result.is_error,
-                })),
+                Ok(outcome) => {
+                    let mut value = serde_json::json!({
+                        "content": outcome.result.content,
+                        "isError": outcome.result.is_error,
+                    });
+                    // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
+                    // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
+                    // it, so only this model-visible call can start a task (spec R2).
+                    crate::task::attach_task(
+                        deps,
+                        ctx,
+                        capability,
+                        &mut value,
+                        outcome.meta.as_ref(),
+                    )
+                    .await;
+                    Ok(value)
+                }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
                     Ok(serde_json::json!({

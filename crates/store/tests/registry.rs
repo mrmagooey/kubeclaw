@@ -785,6 +785,7 @@ async fn malformed_uses_jsonb_reads_as_empty_while_a_sibling_keeps_its_uses() {
         embeddings: true,
         chat: false,
         capabilities: vec!["x".to_string()],
+        ..Default::default()
     };
     for (n, u) in [("good", declared.clone()), ("bad", declared.clone())] {
         let mut t = a_tool(n, vec![]);

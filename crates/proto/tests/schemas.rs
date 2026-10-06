@@ -662,3 +662,41 @@ fn uses_embeddings_and_chat_are_booleans_on_tools_and_capabilities_and_unknown_u
         }
     }
 }
+
+#[test]
+fn uses_tasks_is_a_boolean_on_capabilities_only() {
+    let with = |m: serde_json::Value, uses: serde_json::Value| {
+        let mut m = m;
+        m["uses"] = uses;
+        m
+    };
+    for ok in [
+        json!({"tasks": true}),
+        json!({"tasks": false, "chat": true}),
+        json!({"tasks": true, "llm": true}),
+    ] {
+        assert!(
+            validate(
+                SchemaKind::ManifestCapability,
+                &with(capability_with(json!({})), ok.clone())
+            )
+            .is_ok(),
+            "{ok}"
+        );
+    }
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &with(capability_with(json!({})), json!({"tasks": "yes"}))
+    )
+    .is_err());
+    // A TOOL cannot report tasks (G5c owns Jobs): the tool schema keeps additionalProperties: false.
+    assert!(
+        validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), json!({"tasks": true}))).is_err(),
+        "uses.tasks is refused on a tool manifest (positive control: the same tool with uses.chat is valid)"
+    );
+    assert!(validate(
+        SchemaKind::ManifestTool,
+        &with(tool_with(json!({})), json!({"chat": true}))
+    )
+    .is_ok());
+}

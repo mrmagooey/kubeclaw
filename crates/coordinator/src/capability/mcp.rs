@@ -10,7 +10,7 @@
 //! real off-the-shelf MCP server, the fallback is the `rmcp` SDK — and
 //! keeping this small is what makes that switch cheap.
 
-use super::{CallResult, CapabilityClient, McpTool};
+use super::{CallOutcome, CallResult, CapabilityClient, McpTool};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -358,14 +358,14 @@ impl CapabilityClient for HttpMcpClient {
             .collect()
     }
 
-    async fn call_tool(
+    async fn call_tool_with_meta(
         &self,
         endpoint: &str,
         token: &str,
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
-    ) -> anyhow::Result<CallResult> {
+    ) -> anyhow::Result<CallOutcome> {
         let session_id = self.initialize(endpoint, token).await?;
         let params = serde_json::json!({ "name": tool, "arguments": arguments });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -403,7 +403,23 @@ impl CapabilityClient for HttpMcpClient {
             result.get("isError"),
             None | Some(serde_json::Value::Bool(false))
         );
-        Ok(CallResult { content, is_error })
+        Ok(CallOutcome {
+            result: CallResult { content, is_error },
+            meta: result.get("_meta").cloned(),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+    ) -> anyhow::Result<CallResult> {
+        self.call_tool_with_meta(endpoint, token, tool, arguments, delegation)
+            .await
+            .map(|o| o.result)
     }
 }
 

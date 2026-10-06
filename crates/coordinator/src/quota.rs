@@ -14,6 +14,7 @@ pub enum QuotaKind {
     ScheduleFire,
     LlmCall,
     EmbeddingCall,
+    TaskCreate,
 }
 
 impl QuotaKind {
@@ -31,13 +32,14 @@ impl QuotaKind {
             QuotaKind::ScheduleFire => "schedule_fire",
             QuotaKind::LlmCall => "llm_call",
             QuotaKind::EmbeddingCall => "embedding_call",
+            QuotaKind::TaskCreate => "task_create",
         }
     }
 
     /// The admin surface's own reverse of `as_str` (S3-T1, quota
     /// administration): every string `quota_bucket.kind`'s CHECK constraint
     /// accepts (`0007_quota_kind_schedule.sql`, widened by
-    /// `0025_workload_gateway.sql` and `0028_gateway_embeddings.sql`), so an operator can
+    /// `0025_workload_gateway.sql` and `0028_gateway_embeddings.sql` and `0029_background_tasks.sql`), so an operator can
     /// provision a bucket for any of the five kinds this process actually
     /// consumes (`turn/mod.rs`, `schedule/mod.rs`), not just the two named
     /// in the original M2a spec text. `None` for anything else -- the admin
@@ -51,6 +53,7 @@ impl QuotaKind {
             "schedule_fire" => Some(QuotaKind::ScheduleFire),
             "llm_call" => Some(QuotaKind::LlmCall),
             "embedding_call" => Some(QuotaKind::EmbeddingCall),
+            "task_create" => Some(QuotaKind::TaskCreate),
             _ => None,
         }
     }
@@ -502,6 +505,13 @@ pub async fn list_buckets(pool: &PgPool) -> anyhow::Result<Vec<QuotaBucketRow>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_create_round_trips_and_is_charged_to_the_principal_only() {
+        assert_eq!(QuotaKind::TaskCreate.as_str(), "task_create");
+        assert_eq!(QuotaKind::parse("task_create"), Some(QuotaKind::TaskCreate));
+        assert!(!QuotaKind::TaskCreate.charges_channel());
+    }
 
     #[test]
     fn llm_call_round_trips_through_as_str_and_parse() {

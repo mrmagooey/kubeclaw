@@ -659,3 +659,157 @@ pub fn gated() -> (
     });
     (llm, started, release)
 }
+
+/// `seed_capability` with a `uses` declaration (e.g. `json!({"tasks": true})`).
+pub async fn seed_capability_with_uses(
+    pool: &PgPool,
+    name: &str,
+    endpoint: &str,
+    uses: serde_json::Value,
+) {
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) \
+         VALUES ($1, $2, $3, '{}', '{}', $4)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(endpoint)
+    .bind(&uses)
+    .execute(pool)
+    .await
+    .expect("insert capability_manifest");
+}
+
+/// The capability's service principal `svc:<capability>` (kind `service`, active).
+pub async fn seed_service_principal(pool: &PgPool, capability: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, kind, status) VALUES ($1, $2, 'service', 'active')"#,
+    )
+    .bind(id)
+    .bind(format!("svc:{capability}"))
+    .execute(pool)
+    .await
+    .expect("insert service principal");
+    PrincipalId(id)
+}
+
+/// A result `_meta` object declaring one task.
+pub fn slow_task_meta(
+    external_id: &str,
+    deadline_seconds: u64,
+    description: &str,
+) -> serde_json::Value {
+    serde_json::json!({"kubeclaw/task": {
+        "external_id": external_id, "deadline_seconds": deadline_seconds, "description": description}})
+}
+
+/// What `task_world` built: alice, her conversation `c1` on `chan-1`, and `svc:echo` (nil when absent).
+pub struct TaskWorld {
+    pub principal: PrincipalId,
+    pub conv: kubeclaw_store::conversation::ConversationId,
+    pub svc: PrincipalId,
+}
+
+/// The shared world of the G5b suites: user `alice` granted `capability:echo` (grants ∩ ceiling), channel
+/// `chan-1`, capability `echo` declaring `uses` (endpoint `http://echo.test/mcp`), its service principal when
+/// `with_svc`, and conversation `c1`.
+pub async fn task_world(pool: &PgPool, uses: serde_json::Value, with_svc: bool) -> TaskWorld {
+    let principal = insert_user(pool, "alice").await;
+    insert_channel(pool, "chan-1").await;
+    seed_capability_with_uses(pool, "echo", "http://echo.test/mcp", uses).await;
+    let svc = if with_svc {
+        seed_service_principal(pool, "echo").await
+    } else {
+        PrincipalId(Uuid::nil())
+    };
+    grant_both(pool, &principal, "chan-1", "capability:echo").await;
+    let conv = load_or_create_conversation(pool, "chan-1", "c1")
+        .await
+        .unwrap();
+    TaskWorld {
+        principal,
+        conv,
+        svc,
+    }
+}
+
+/// Creates a task row through the store (the conversation is created if needed). `refuse = Some(reason)` makes it
+/// born cancelled; the returned row is whatever was stored.
+pub async fn create_task_row(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel: &str,
+    conv_ref: &str,
+    capability: &str,
+    external_id: &str,
+    refuse: Option<&'static str>,
+) -> kubeclaw_store::task::TaskRow {
+    use kubeclaw_store::task::{create_task, CreateOutcome, NewTask};
+    let conv = load_or_create_conversation(pool, channel, conv_ref)
+        .await
+        .unwrap();
+    match create_task(
+        pool,
+        &NewTask {
+            capability,
+            external_id,
+            principal,
+            channel_instance: channel,
+            conversation_ref: conv_ref,
+            conversation_id: conv.0,
+            origin_turn_id: "turn-0",
+            description: &format!("task {external_id}"),
+            deadline_seconds: 3600,
+            refuse,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        CreateOutcome::Created(r) => r,
+        CreateOutcome::Refused { row, .. } => row,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A running task of `echo` on `chan-1`.
+pub async fn running_task(
+    pool: &PgPool,
+    principal: PrincipalId,
+    conv_ref: &str,
+    ext: &str,
+) -> kubeclaw_store::task::TaskRow {
+    create_task_row(pool, principal, "chan-1", conv_ref, "echo", ext, None).await
+}
+
+/// A task of `echo` on `chan-1` completed with `content`: delivery pending, due now.
+pub async fn completed_task(
+    pool: &PgPool,
+    principal: PrincipalId,
+    conv_ref: &str,
+    ext: &str,
+    content: serde_json::Value,
+    is_error: bool,
+) -> kubeclaw_store::task::TaskRow {
+    running_task(pool, principal, conv_ref, ext).await;
+    match kubeclaw_store::task::complete_task(pool, "echo", ext, &content, is_error)
+        .await
+        .unwrap()
+    {
+        kubeclaw_store::task::CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The code of a gateway error body: the message prefix before the first `:` (both shapes carry it in `message`).
+pub fn gateway_code(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["error"]["message"]
+                .as_str()
+                .map(|m| m.split(':').next().unwrap_or("").to_string())
+        })
+        .unwrap_or_default()
+}
