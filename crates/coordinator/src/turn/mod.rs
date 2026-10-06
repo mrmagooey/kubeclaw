@@ -4,6 +4,7 @@
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
 pub mod context;
+pub mod control;
 pub(crate) mod delegation;
 pub mod hooks;
 pub mod live;
@@ -203,6 +204,10 @@ pub struct TurnDeps {
     /// its whole duration, through `on_turn_post`; the workload gateway
     /// (shares this same `Arc`) honours a turn delegation only while live.
     pub live_turns: Arc<live::LiveTurns>,
+    /// Per-conversation turn ordering, cancellation and the deadline
+    /// (docs/specs/2026-10-05-v2-turn-control.md). Shared with the channel service, the
+    /// scheduler and the admin surface (one registry per process).
+    pub turn_control: Arc<control::TurnControl>,
     pub model: String,
     /// The context window (in tokens) this turn's prompts are sized
     /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
@@ -1867,6 +1872,7 @@ mod claims_site_tests {
             model: "m".into(),
             context_window_tokens: 200_000,
             live_turns: Default::default(),
+            turn_control: Default::default(),
             oidc: None,
             matrix: None,
             signed_webhook: None,

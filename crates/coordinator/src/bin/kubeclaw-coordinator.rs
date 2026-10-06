@@ -578,6 +578,7 @@ async fn run_server_inner(
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         live_turns: live_turns.clone(),
+        turn_control: Default::default(),
         oidc,
         matrix,
         signed_webhook,

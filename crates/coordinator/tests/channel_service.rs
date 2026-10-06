@@ -309,6 +309,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
+        turn_control: Default::default(),
         oidc,
         matrix: None,
         signed_webhook: None,

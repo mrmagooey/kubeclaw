@@ -1,0 +1,1017 @@
+//! Per-conversation turn ordering, cancellation and deadline state
+//! (docs/specs/2026-10-05-v2-turn-control.md). One running turn per
+//! `(channel_instance, conversation_ref)` key; later messages queue FIFO (at most
+//! `MAX_QUEUED_PER_KEY`); every admitted turn owns a `CancellationToken` that
+//! `run_turn` races its body against. In memory and single-replica by design (spec
+//! D14, risk 169): a restart empties it, and a second coordinator replica would have
+//! its own, so it could not order turns across replicas.
+//!
+//! Locking rule: the one `Mutex` is never held across an `.await`, and a `SlotGuard`
+//! is never dropped or sent while it is held (`SlotGuard::drop` takes the lock).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use kubeclaw_store::PrincipalId;
+use tokio::sync::{oneshot, Notify};
+use tokio_util::sync::CancellationToken;
+
+/// Queued messages per conversation key beyond the running turn (spec D2). A constant,
+/// not configurable (spec §10).
+pub const MAX_QUEUED_PER_KEY: usize = 8;
+
+/// Queue slots one owner may hold within a key's `MAX_QUEUED_PER_KEY` (spec D2 fairness): one
+/// member (or one anonymous native identity) cannot lock the others out.
+pub const MAX_QUEUED_PER_OWNER: usize = 4;
+
+/// `KUBECLAW_TURN_MAX_SECONDS`' default (spec D13).
+pub const DEFAULT_TURN_MAX: Duration = Duration::from_secs(3600);
+
+/// The ordering key: one running turn per conversation of one channel instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SlotKey {
+    pub channel_instance: String,
+    pub conversation_ref: String,
+}
+
+impl SlotKey {
+    pub fn new(channel_instance: &str, conversation_ref: &str) -> Self {
+        SlotKey {
+            channel_instance: channel_instance.to_string(),
+            conversation_ref: conversation_ref.to_string(),
+        }
+    }
+}
+
+/// Who may cancel a turn (spec D9, R3). For every non-anonymous principal the owner is
+/// the principal alone. Every unlinked identity resolves to the ONE shared
+/// `ANONYMOUS_PRINCIPAL`, so for it the owner also carries the channel `native_identity`:
+/// one unlinked user must not be able to cancel another's turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    principal: PrincipalId,
+    anon_subject: Option<String>,
+}
+
+impl Owner {
+    pub fn new(principal: PrincipalId, native_identity: &str) -> Self {
+        let anon_subject = (principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL)
+            .then(|| native_identity.to_string());
+        Owner {
+            principal,
+            anon_subject,
+        }
+    }
+
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+}
+
+/// Who cancelled a turn: recorded with the cancel, used for the audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Canceller {
+    Principal(PrincipalId),
+    Admin(PrincipalId),
+}
+
+impl Canceller {
+    pub fn principal(&self) -> PrincipalId {
+        match self {
+            Canceller::Principal(p) | Canceller::Admin(p) => *p,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Canceller::Principal(_) => "principal",
+            Canceller::Admin(_) => "admin",
+        }
+    }
+}
+
+/// What a caller asks `enter`/`try_start` to admit.
+pub struct Admission {
+    pub turn_id: String,
+    pub owner: Owner,
+    /// The verified dedupe key (`channel::dedupe_key`); `None` for schedules and for
+    /// adapters that send no key.
+    pub idempotency_key: Option<String>,
+}
+
+/// Why a queued message did not get the slot.
+#[derive(Debug)]
+pub enum Denied {
+    Cancelled(Canceller),
+    /// `TurnControl::shutdown` ran (process shutdown) while the message waited.
+    Shutdown,
+}
+
+type Grant = Result<SlotGuard, Denied>;
+
+pub enum Entered {
+    /// The key was idle: this turn runs now, holding the guard.
+    Running(SlotGuard),
+    /// The key is busy: wait on the `Waiter` for the slot (FIFO).
+    Queued(Waiter),
+    /// The idempotency key equals the running or a queued one: drop silently.
+    Duplicate,
+    /// The key is busy and the queue is full (or the caller may not queue).
+    Busy,
+}
+
+struct Running {
+    turn_id: String,
+    owner: Owner,
+    idem: Option<String>,
+    enqueued_at: DateTime<Utc>,
+    started_at: DateTime<Utc>,
+    cancel: CancellationToken,
+    cancelled_by: Option<Canceller>,
+    ending: bool,
+}
+
+impl Running {
+    /// Records the canceller and fires the token. `false` when the turn is already
+    /// ending or already cancelled (nothing to cancel).
+    fn begin_cancel(&mut self, by: &Canceller) -> bool {
+        if self.ending || self.cancel.is_cancelled() {
+            return false;
+        }
+        self.cancelled_by = Some(by.clone());
+        self.cancel.cancel();
+        true
+    }
+}
+
+struct Queued {
+    turn_id: String,
+    owner: Owner,
+    idem: Option<String>,
+    enqueued_at: DateTime<Utc>,
+    cancel: CancellationToken,
+    grant: oneshot::Sender<Grant>,
+}
+
+#[derive(Default)]
+struct Slot {
+    running: Option<Running>,
+    queue: VecDeque<Queued>,
+}
+
+impl Slot {
+    fn has_key(&self, key: &str) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.idem.as_deref() == Some(key))
+            || self.queue.iter().any(|q| q.idem.as_deref() == Some(key))
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    slots: HashMap<SlotKey, Slot>,
+    /// turn id -> its key, for running AND queued turns (admin cancel, `running_token`).
+    by_turn: HashMap<String, SlotKey>,
+    /// Schedules currently in a deferral episode (spec R9), for the one-line log.
+    deferred: HashSet<uuid::Uuid>,
+}
+
+/// The slot held by a running turn. Dropping it (every exit path, including panic)
+/// releases the key and hands it to the next queued message.
+pub struct SlotGuard {
+    control: Arc<TurnControl>,
+    key: SlotKey,
+    turn_id: String,
+}
+
+impl SlotGuard {
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    pub fn key(&self) -> &SlotKey {
+        &self.key
+    }
+}
+
+impl std::fmt::Debug for SlotGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotGuard")
+            .field("turn_id", &self.turn_id)
+            .finish()
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.control.release(&self.key, &self.turn_id);
+    }
+}
+
+/// A queued message's claim on the slot. Dropping it before it is granted removes the
+/// queue entry (a task that panicked or was aborted while waiting must not leave a
+/// phantom entry that would later swallow the slot).
+pub struct Waiter {
+    rx: oneshot::Receiver<Grant>,
+    _entry: WaiterEntry,
+}
+
+struct WaiterEntry {
+    control: Arc<TurnControl>,
+    turn_id: String,
+}
+
+impl Drop for WaiterEntry {
+    fn drop(&mut self) {
+        self.control.remove_queued(&self.turn_id);
+    }
+}
+
+impl Waiter {
+    pub async fn wait(self) -> Grant {
+        // `_entry` stays bound (not `_`) so it lives until this fn returns: dropping the
+        // future while waiting removes the queue entry.
+        let Waiter { rx, _entry } = self;
+        match rx.await {
+            Ok(grant) => grant,
+            // The sender is dropped only by `shutdown` (which sends first) or by this waiter's
+            // own drop, so this arm cannot run while we wait; it fails closed as a shutdown.
+            Err(_) => Err(Denied::Shutdown),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CancelReport {
+    pub running: bool,
+    pub queued: usize,
+}
+
+impl CancelReport {
+    pub fn any(&self) -> bool {
+        self.running || self.queued > 0
+    }
+}
+
+/// Outcome of an admin cancel by turn id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnCancel {
+    Running,
+    /// The turn's cancel was already recorded and its cleanup is in progress.
+    AlreadyCancelling,
+    Queued,
+    /// Unknown, or already ending (past the point a cancel can win).
+    NotFound,
+}
+
+/// What `run_turn` learns when its race resolves (spec R7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndDecision {
+    Natural,
+    Cancelled(Canceller),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TurnState {
+    Running,
+    Queued,
+}
+
+/// One row of the admin view.
+#[derive(Debug, Clone)]
+pub struct TurnInfo {
+    pub turn_id: String,
+    pub key: SlotKey,
+    pub principal: PrincipalId,
+    pub state: TurnState,
+    pub enqueued_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub cancelling: bool,
+}
+
+pub struct TurnControl {
+    inner: Mutex<Inner>,
+    /// Notified whenever a key goes idle (`wait_idle`).
+    idle: Notify,
+    max_turn: Duration,
+}
+
+impl Default for TurnControl {
+    fn default() -> Self {
+        Self::new(DEFAULT_TURN_MAX)
+    }
+}
+
+impl TurnControl {
+    pub fn new(max_turn: Duration) -> Self {
+        TurnControl {
+            inner: Mutex::new(Inner::default()),
+            idle: Notify::new(),
+            max_turn,
+        }
+    }
+
+    /// The wall-clock turn deadline `run_turn` applies (spec D13).
+    pub fn max_turn(&self) -> Duration {
+        self.max_turn
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic while holding the lock must not wedge every conversation.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Admits a message: runs now (idle key), queues FIFO (busy key, room), or is a
+    /// duplicate / busy refusal. One lock, so the duplicate check and the insert are atomic.
+    pub fn enter(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
+        self.admit(key, adm, true)
+    }
+
+    /// The scheduler's admission: never waits, never queues. `None` = the key is busy.
+    pub fn try_start(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Option<SlotGuard> {
+        match self.admit(key, adm, false) {
+            Entered::Running(guard) => Some(guard),
+            _ => None,
+        }
+    }
+
+    fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool) -> Entered {
+        let now = Utc::now();
+        let mut inner = self.lock();
+        if let (Some(k), Some(slot)) = (adm.idempotency_key.as_deref(), inner.slots.get(&key)) {
+            if slot.has_key(k) {
+                return Entered::Duplicate;
+            }
+        }
+        let Admission {
+            turn_id,
+            owner,
+            idempotency_key,
+        } = adm;
+        let busy = inner.slots.get(&key).is_some_and(|s| s.running.is_some());
+        if !busy {
+            inner.by_turn.insert(turn_id.clone(), key.clone());
+            inner.slots.entry(key.clone()).or_default().running = Some(Running {
+                turn_id: turn_id.clone(),
+                owner,
+                idem: idempotency_key,
+                enqueued_at: now,
+                started_at: now,
+                cancel: CancellationToken::new(),
+                cancelled_by: None,
+                ending: false,
+            });
+            drop(inner);
+            return Entered::Running(SlotGuard {
+                control: self.clone(),
+                key,
+                turn_id,
+            });
+        }
+        let queued_len = inner.slots.get(&key).map_or(0, |s| s.queue.len());
+        let owner_queued = inner
+            .slots
+            .get(&key)
+            .map_or(0, |s| s.queue.iter().filter(|q| q.owner == owner).count());
+        if !may_queue || queued_len >= MAX_QUEUED_PER_KEY || owner_queued >= MAX_QUEUED_PER_OWNER {
+            return Entered::Busy;
+        }
+        let (grant, rx) = oneshot::channel();
+        inner.by_turn.insert(turn_id.clone(), key.clone());
+        if let Some(slot) = inner.slots.get_mut(&key) {
+            slot.queue.push_back(Queued {
+                turn_id: turn_id.clone(),
+                owner,
+                idem: idempotency_key,
+                enqueued_at: now,
+                cancel: CancellationToken::new(),
+                grant,
+            });
+        }
+        drop(inner);
+        Entered::Queued(Waiter {
+            rx,
+            _entry: WaiterEntry {
+                control: self.clone(),
+                turn_id,
+            },
+        })
+    }
+
+    /// Called by `SlotGuard::drop`. Pops the next queued message under the lock, drops the
+    /// lock, THEN hands it a fresh guard (a failed hand-off drops that guard, which
+    /// re-enters this function with the lock free).
+    fn release(self: &Arc<Self>, key: &SlotKey, turn_id: &str) {
+        let next = {
+            let mut inner = self.lock();
+            inner.by_turn.remove(turn_id);
+            let Some(slot) = inner.slots.get_mut(key) else {
+                return;
+            };
+            match slot.running.take() {
+                Some(r) if r.turn_id == turn_id => {}
+                other => {
+                    // Not this turn's slot (cannot happen): put it back untouched.
+                    slot.running = other;
+                    return;
+                }
+            }
+            let next = slot.queue.pop_front();
+            match next {
+                Some(q) => {
+                    slot.running = Some(Running {
+                        turn_id: q.turn_id.clone(),
+                        owner: q.owner,
+                        idem: q.idem,
+                        enqueued_at: q.enqueued_at,
+                        started_at: Utc::now(),
+                        cancel: q.cancel,
+                        cancelled_by: None,
+                        ending: false,
+                    });
+                    Some((q.turn_id, q.grant))
+                }
+                None => {
+                    inner.slots.remove(key);
+                    None
+                }
+            }
+        };
+        match next {
+            Some((next_turn, grant)) => {
+                let guard = SlotGuard {
+                    control: self.clone(),
+                    key: key.clone(),
+                    turn_id: next_turn,
+                };
+                // A dead receiver returns the guard in `Err(Ok(guard))`: dropping it
+                // releases the slot onward (bounded by the queue length).
+                if let Err(Ok(guard)) = grant.send(Ok(guard)) {
+                    drop(guard);
+                }
+            }
+            None => self.idle.notify_waiters(),
+        }
+    }
+
+    fn remove_queued(&self, turn_id: &str) {
+        let mut inner = self.lock();
+        let Some(key) = inner.by_turn.get(turn_id).cloned() else {
+            return;
+        };
+        let removed = inner.slots.get_mut(&key).and_then(|s| {
+            let pos = s.queue.iter().position(|q| q.turn_id == turn_id)?;
+            s.queue.remove(pos)
+        });
+        if removed.is_some() {
+            inner.by_turn.remove(turn_id);
+        }
+    }
+
+    /// Channel cancel (spec D9, D11): cancels the running turn of `key` if `owner` owns it,
+    /// and removes every queued message of `key` that `owner` owns (each waiter is told
+    /// `Denied::Cancelled`). A turn that is already ending, or already cancelled, is not
+    /// counted: the caller then answers `nothing_to_cancel`.
+    pub fn cancel_for_owner(&self, key: &SlotKey, owner: &Owner, by: Canceller) -> CancelReport {
+        let mut inner = self.lock();
+        let mut report = CancelReport::default();
+        let mut gone: Vec<String> = Vec::new();
+        if let Some(slot) = inner.slots.get_mut(key) {
+            if let Some(r) = slot.running.as_mut() {
+                if r.owner == *owner && r.begin_cancel(&by) {
+                    report.running = true;
+                }
+            }
+            let mut keep = VecDeque::with_capacity(slot.queue.len());
+            for q in slot.queue.drain(..) {
+                if q.owner == *owner {
+                    gone.push(q.turn_id.clone());
+                    // The send only carries `Denied`, never a guard: safe under the lock.
+                    let _ = q.grant.send(Err(Denied::Cancelled(by.clone())));
+                    report.queued += 1;
+                } else {
+                    keep.push_back(q);
+                }
+            }
+            slot.queue = keep;
+        }
+        for id in gone {
+            inner.by_turn.remove(&id);
+        }
+        report
+    }
+
+    /// Admin cancel by turn id (spec D12): no owner check.
+    pub fn cancel_turn(&self, turn_id: &str, by: Canceller) -> TurnCancel {
+        let mut inner = self.lock();
+        let Some(key) = inner.by_turn.get(turn_id).cloned() else {
+            return TurnCancel::NotFound;
+        };
+        let Some(slot) = inner.slots.get_mut(&key) else {
+            return TurnCancel::NotFound;
+        };
+        if let Some(r) = slot.running.as_mut() {
+            if r.turn_id == turn_id {
+                if r.ending {
+                    return TurnCancel::NotFound;
+                }
+                return if r.begin_cancel(&by) {
+                    TurnCancel::Running
+                } else {
+                    TurnCancel::AlreadyCancelling
+                };
+            }
+        }
+        let removed = slot
+            .queue
+            .iter()
+            .position(|q| q.turn_id == turn_id)
+            .and_then(|pos| slot.queue.remove(pos));
+        match removed {
+            Some(q) => {
+                let _ = q.grant.send(Err(Denied::Cancelled(by)));
+                inner.by_turn.remove(turn_id);
+                TurnCancel::Queued
+            }
+            None => TurnCancel::NotFound,
+        }
+    }
+
+    /// The token `run_turn` races its body against. `None` = this turn holds no slot
+    /// (a direct `run_turn` call): it cannot be cancelled, and `run_turn` says so by
+    /// racing a future that never resolves, not by inventing a token.
+    pub fn running_token(&self, turn_id: &str) -> Option<CancellationToken> {
+        let inner = self.lock();
+        let key = inner.by_turn.get(turn_id)?;
+        let r = inner.slots.get(key)?.running.as_ref()?;
+        (r.turn_id == turn_id).then(|| r.cancel.clone())
+    }
+
+    /// Called by `run_turn` the moment its race resolves (spec R7). Marks the turn
+    /// `ending` (a later cancel reports nothing) and says whether a cancel had already
+    /// been RECORDED: a recorded cancel is always honoured. An unregistered turn is
+    /// `Natural` (nothing could have cancelled it).
+    pub fn begin_end(&self, turn_id: &str) -> EndDecision {
+        let mut inner = self.lock();
+        let Some(key) = inner.by_turn.get(turn_id).cloned() else {
+            return EndDecision::Natural;
+        };
+        let Some(r) = inner
+            .slots
+            .get_mut(&key)
+            .and_then(|s| s.running.as_mut())
+            .filter(|r| r.turn_id == turn_id)
+        else {
+            return EndDecision::Natural;
+        };
+        r.ending = true;
+        match &r.cancelled_by {
+            Some(by) => EndDecision::Cancelled(by.clone()),
+            None => EndDecision::Natural,
+        }
+    }
+
+    /// Running then queued turns, oldest first (the admin view).
+    pub fn snapshot(&self) -> Vec<TurnInfo> {
+        let inner = self.lock();
+        let mut out = Vec::new();
+        for (key, slot) in &inner.slots {
+            if let Some(r) = &slot.running {
+                out.push(TurnInfo {
+                    turn_id: r.turn_id.clone(),
+                    key: key.clone(),
+                    principal: r.owner.principal(),
+                    state: TurnState::Running,
+                    enqueued_at: r.enqueued_at,
+                    started_at: Some(r.started_at),
+                    cancelling: r.cancel.is_cancelled(),
+                });
+            }
+            for q in &slot.queue {
+                out.push(TurnInfo {
+                    turn_id: q.turn_id.clone(),
+                    key: key.clone(),
+                    principal: q.owner.principal(),
+                    state: TurnState::Queued,
+                    enqueued_at: q.enqueued_at,
+                    started_at: None,
+                    cancelling: false,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.enqueued_at
+                .cmp(&b.enqueued_at)
+                .then(a.state.cmp(&b.state))
+        });
+        out
+    }
+
+    /// Process shutdown (spec D14): every QUEUED message's waiter is told `Denied::Shutdown`
+    /// (its task ends it with a generic terminal End instead of leaving the adapter's Start
+    /// orphaned); running turns are untouched. Senders are only dropped HERE or by a waiter's own
+    /// drop, so `Waiter::wait` can never observe a vanished sender while it waits.
+    pub fn shutdown(&self) {
+        let mut inner = self.lock();
+        let mut gone: Vec<String> = Vec::new();
+        for slot in inner.slots.values_mut() {
+            for q in slot.queue.drain(..) {
+                gone.push(q.turn_id.clone());
+                // Only `Denied` travels under the lock, never a guard.
+                let _ = q.grant.send(Err(Denied::Shutdown));
+            }
+        }
+        for id in gone {
+            inner.by_turn.remove(&id);
+        }
+    }
+
+    fn is_busy(&self, key: &SlotKey) -> bool {
+        self.lock().slots.contains_key(key)
+    }
+
+    /// Resolves once `key` has no running turn and no queue. (`#[doc(hidden)]` users:
+    /// tests, which need "the detached scheduled turn finished" without a sleep.)
+    #[doc(hidden)]
+    pub async fn wait_idle(&self, key: &SlotKey) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_busy(key) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// `true` the first time a schedule is deferred in an episode (the caller logs once).
+    pub fn note_deferred(&self, schedule: uuid::Uuid) -> bool {
+        self.lock().deferred.insert(schedule)
+    }
+
+    pub fn clear_deferred(&self, schedule: uuid::Uuid) {
+        self.lock().deferred.remove(&schedule);
+    }
+
+    /// Drops deferral markers of schedules that are no longer due (cancelled, failed).
+    pub fn retain_deferred(&self, due: &HashSet<uuid::Uuid>) {
+        self.lock().deferred.retain(|id| due.contains(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(n: u128) -> PrincipalId {
+        PrincipalId(uuid::Uuid::from_u128(n))
+    }
+
+    fn adm(id: &str, who: u128, idem: Option<&str>) -> Admission {
+        Admission {
+            turn_id: id.to_string(),
+            owner: Owner::new(p(who), ""),
+            idempotency_key: idem.map(str::to_string),
+        }
+    }
+
+    fn key() -> SlotKey {
+        SlotKey::new("chan", "conv")
+    }
+
+    fn running(e: Entered) -> SlotGuard {
+        match e {
+            Entered::Running(g) => g,
+            _ => panic!("expected Running"),
+        }
+    }
+
+    fn queued(e: Entered) -> Waiter {
+        match e {
+            Entered::Queued(w) => w,
+            _ => panic!("expected Queued"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_turn_in_one_conversation_queues_and_runs_after_the_first_in_fifo_order() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let w2 = queued(c.enter(key(), adm("t2", 1, None)));
+        let w3 = queued(c.enter(key(), adm("t3", 1, None)));
+        // Positive control: another conversation is independent and runs now.
+        let other = running(c.enter(SlotKey::new("chan", "other"), adm("t9", 1, None)));
+
+        drop(g1);
+        let g2 = w2.wait().await.expect("t2 is granted the slot");
+        assert_eq!(g2.turn_id(), "t2");
+        let still_queued = c
+            .snapshot()
+            .iter()
+            .filter(|t| t.state == TurnState::Queued)
+            .count();
+        assert_eq!(still_queued, 1, "t3 is still waiting behind t2");
+        drop(g2);
+        let g3 = w3.wait().await.expect("t3 is granted the slot");
+        assert_eq!(g3.turn_id(), "t3");
+        drop((g3, other));
+        tokio::time::timeout(Duration::from_secs(5), c.wait_idle(&key()))
+            .await
+            .expect("the key went idle");
+        assert!(c.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_queue_holds_eight_and_the_ninth_is_busy() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("run", 1, None)));
+        let mut waiters = Vec::new();
+        // Two owners, four each: the whole key cap, within every owner's own cap.
+        for i in 0..MAX_QUEUED_PER_KEY {
+            let who = 1 + (i as u128 % 2);
+            // Positive control: each of the first eight is accepted.
+            waiters.push(queued(c.enter(key(), adm(&format!("q{i}"), who, None))));
+        }
+        assert!(matches!(
+            c.enter(key(), adm("q-overflow", 3, None)),
+            Entered::Busy
+        ));
+        // The running turn is not counted against the cap, and the refused one stored nothing.
+        assert_eq!(c.snapshot().len(), 1 + MAX_QUEUED_PER_KEY);
+        drop(waiters);
+    }
+
+    #[tokio::test]
+    async fn one_owner_holds_at_most_four_queue_slots_and_the_others_still_queue() {
+        let c = Arc::new(TurnControl::default());
+        // The running turn is owner 1's and does NOT count against its four queue slots.
+        let _g = running(c.enter(key(), adm("run", 1, None)));
+        let mut mine = Vec::new();
+        for i in 0..MAX_QUEUED_PER_OWNER {
+            mine.push(queued(c.enter(key(), adm(&format!("a{i}"), 1, None))));
+        }
+        assert!(
+            matches!(c.enter(key(), adm("a-extra", 1, None)), Entered::Busy),
+            "the fifth queued message of one owner is refused"
+        );
+        // Positive control: another owner still queues, up to its own four.
+        let mut theirs = Vec::new();
+        for i in 0..MAX_QUEUED_PER_OWNER {
+            theirs.push(queued(c.enter(key(), adm(&format!("b{i}"), 2, None))));
+        }
+        assert_eq!(c.snapshot().len(), 1 + MAX_QUEUED_PER_KEY);
+        // An owner's slot frees when its entry goes away.
+        drop(mine.pop());
+        assert!(matches!(
+            c.enter(key(), adm("a-again", 1, None)),
+            Entered::Queued(_)
+        ));
+        drop((mine, theirs));
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_every_queued_waiter_and_leaves_running_turns_alone() {
+        let c = Arc::new(TurnControl::default());
+        let g = running(c.enter(key(), adm("run", 1, None)));
+        let w = queued(c.enter(key(), adm("wait", 2, None)));
+        let token = c.running_token("run").unwrap();
+        c.shutdown();
+        assert!(matches!(w.wait().await, Err(Denied::Shutdown)));
+        assert!(!token.is_cancelled(), "a running turn is not touched");
+        assert_eq!(c.snapshot().len(), 1, "only the running turn remains");
+        drop(g);
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_key_equal_to_the_running_or_a_queued_one_is_a_duplicate() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, Some("k1"))));
+        let w2 = queued(c.enter(key(), adm("t2", 1, Some("k2"))));
+        assert!(matches!(
+            c.enter(key(), adm("t3", 1, Some("k1"))),
+            Entered::Duplicate
+        ));
+        assert!(matches!(
+            c.enter(key(), adm("t4", 1, Some("k2"))),
+            Entered::Duplicate
+        ));
+        // Positive control: a distinct key queues, and a duplicate stored nothing.
+        let w5 = queued(c.enter(key(), adm("t5", 1, Some("k5"))));
+        assert_eq!(c.snapshot().len(), 3);
+        // A released key is accepted again.
+        drop(g1);
+        let g2 = w2.wait().await.unwrap();
+        drop(g2);
+        let g5 = w5.wait().await.unwrap();
+        drop(g5);
+        assert!(matches!(
+            c.enter(key(), adm("t6", 1, Some("k1"))),
+            Entered::Running(_)
+        ));
+    }
+
+    #[test]
+    fn the_slot_is_released_when_the_holder_panics() {
+        let c = Arc::new(TurnControl::default());
+        let g = running(c.enter(key(), adm("t1", 1, None)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = g;
+            panic!("boom");
+        }));
+        assert!(r.is_err());
+        assert!(
+            matches!(c.enter(key(), adm("t2", 1, None)), Entered::Running(_)),
+            "the key must be free after the panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_for_owner_cancels_only_that_owners_running_and_queued_turns() {
+        let c = Arc::new(TurnControl::default());
+        let a = Owner::new(p(1), "");
+        let b = Owner::new(p(2), "");
+        let g1 = running(c.enter(key(), adm("a-run", 1, None)));
+        let wa = queued(c.enter(key(), adm("a-q", 1, None)));
+        let wb = queued(c.enter(key(), adm("b-q", 2, None)));
+        let token = c.running_token("a-run").expect("running turn has a token");
+
+        // A different owner cancels nothing (and the token is untouched).
+        let none = c.cancel_for_owner(&key(), &b, Canceller::Principal(p(2)));
+        // B owns only its queued entry: that one IS removed; A's turns are not touched.
+        assert_eq!(
+            none,
+            CancelReport {
+                running: false,
+                queued: 1
+            }
+        );
+        assert!(!token.is_cancelled(), "B cannot cancel A's running turn");
+
+        let wb_result = wb.wait().await;
+        assert!(matches!(
+            wb_result,
+            Err(Denied::Cancelled(Canceller::Principal(_)))
+        ));
+
+        // A cancels its own running turn and its own queued entry.
+        let report = c.cancel_for_owner(&key(), &a, Canceller::Principal(p(1)));
+        assert_eq!(
+            report,
+            CancelReport {
+                running: true,
+                queued: 1
+            }
+        );
+        assert!(token.is_cancelled());
+        assert!(matches!(wa.wait().await, Err(Denied::Cancelled(_))));
+        drop(g1);
+        assert!(c.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_different_owners_cancel_leaves_a_running_turn_alone_positive_control_the_owner_cancels(
+    ) {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("t1", 1, None)));
+        let token = c.running_token("t1").unwrap();
+        let stranger =
+            c.cancel_for_owner(&key(), &Owner::new(p(2), ""), Canceller::Principal(p(2)));
+        assert_eq!(stranger, CancelReport::default());
+        assert!(!stranger.any());
+        assert!(!token.is_cancelled());
+        let owner = c.cancel_for_owner(&key(), &Owner::new(p(1), ""), Canceller::Principal(p(1)));
+        assert!(owner.running);
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn the_anonymous_principal_is_split_by_native_identity_and_linked_principals_are_not() {
+        let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+        assert_ne!(Owner::new(anon, "mallory"), Owner::new(anon, "alice"));
+        assert_eq!(Owner::new(anon, "alice"), Owner::new(anon, "alice"));
+        // A linked principal ignores the native identity (the same user on two nicks).
+        assert_eq!(Owner::new(p(7), "nick-a"), Owner::new(p(7), "nick-b"));
+        assert_ne!(Owner::new(p(7), "x"), Owner::new(p(8), "x"));
+    }
+
+    #[tokio::test]
+    async fn begin_end_honours_a_recorded_cancel_and_a_later_cancel_loses() {
+        let c = Arc::new(TurnControl::default());
+        let owner = Owner::new(p(1), "");
+        // Cancel recorded first: begin_end reports it.
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        assert!(
+            c.cancel_for_owner(&key(), &owner, Canceller::Principal(p(1)))
+                .running
+        );
+        assert_eq!(
+            c.begin_end("t1"),
+            EndDecision::Cancelled(Canceller::Principal(p(1)))
+        );
+        drop(g1);
+        // begin_end first: the cancel then reports nothing and the decision stays Natural.
+        let _g2 = running(c.enter(key(), adm("t2", 1, None)));
+        assert_eq!(c.begin_end("t2"), EndDecision::Natural);
+        assert_eq!(
+            c.cancel_for_owner(&key(), &owner, Canceller::Principal(p(1))),
+            CancelReport::default(),
+            "a turn that is already ending cannot be cancelled"
+        );
+        // An unregistered turn is Natural, not an invented cancel.
+        assert_eq!(c.begin_end("never-registered"), EndDecision::Natural);
+        assert!(c.running_token("never-registered").is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_cancel_covers_running_queued_repeated_ending_and_unknown() {
+        let c = Arc::new(TurnControl::default());
+        let admin = Canceller::Admin(p(99));
+        let _g = running(c.enter(key(), adm("run", 1, None)));
+        let w = queued(c.enter(key(), adm("wait", 2, None)));
+        assert_eq!(c.cancel_turn("run", admin.clone()), TurnCancel::Running);
+        assert_eq!(
+            c.cancel_turn("run", admin.clone()),
+            TurnCancel::AlreadyCancelling
+        );
+        assert_eq!(c.cancel_turn("wait", admin.clone()), TurnCancel::Queued);
+        assert!(matches!(
+            w.wait().await,
+            Err(Denied::Cancelled(Canceller::Admin(_)))
+        ));
+        assert_eq!(c.cancel_turn("nope", admin.clone()), TurnCancel::NotFound);
+        let _other = running(c.enter(SlotKey::new("chan", "c2"), adm("end", 1, None)));
+        assert_eq!(c.begin_end("end"), EndDecision::Natural);
+        assert_eq!(c.cancel_turn("end", admin), TurnCancel::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_waiter_removes_its_entry_and_the_slot_skips_it() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let w2 = queued(c.enter(key(), adm("t2", 1, None)));
+        let w3 = queued(c.enter(key(), adm("t3", 1, None)));
+        drop(w2); // the waiting task died
+        assert_eq!(c.snapshot().len(), 2, "t2's entry is gone");
+        drop(g1);
+        let g3 = w3.wait().await.expect("t3, not the dead t2, gets the slot");
+        assert_eq!(g3.turn_id(), "t3");
+    }
+
+    #[tokio::test]
+    async fn try_start_never_queues_and_reports_busy_as_none() {
+        let c = Arc::new(TurnControl::default());
+        let g = c.try_start(key(), adm("s1", 1, None));
+        assert!(g.is_some(), "positive control: an idle key starts");
+        assert!(c.try_start(key(), adm("s2", 1, None)).is_none());
+        assert_eq!(c.snapshot().len(), 1, "the refused schedule was not queued");
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_running_then_queued_and_deferral_markers_work() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("r", 1, None)));
+        let _w = queued(c.enter(key(), adm("q", 2, None)));
+        let snap = c.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(
+            (snap[0].turn_id.as_str(), snap[0].state),
+            ("r", TurnState::Running)
+        );
+        assert_eq!(
+            (snap[1].turn_id.as_str(), snap[1].state),
+            ("q", TurnState::Queued)
+        );
+        assert!(snap[0].started_at.is_some() && snap[1].started_at.is_none());
+
+        let id = uuid::Uuid::from_u128(5);
+        assert!(c.note_deferred(id), "first deferral of the episode");
+        assert!(!c.note_deferred(id), "the same episode logs once");
+        c.clear_deferred(id);
+        assert!(
+            c.note_deferred(id),
+            "a new episode after the schedule fired"
+        );
+        c.retain_deferred(&HashSet::new());
+        assert!(
+            c.note_deferred(id),
+            "a schedule no longer due loses its marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_idle_resolves_after_the_last_release() {
+        let c = Arc::new(TurnControl::default());
+        let g = running(c.enter(key(), adm("t1", 1, None)));
+        let c2 = c.clone();
+        let waiter = tokio::spawn(async move { c2.wait_idle(&key()).await });
+        drop(g);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("hang guard")
+            .unwrap();
+    }
+}
