@@ -82,6 +82,25 @@ pub trait OutboundSink: Send + Sync {
         error: Option<String>,
         rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome>;
+    /// The terminal message with an explicit error CODE (spec R12). `send_end`'s
+    /// `error: Option<String>` always renders the code `turn_error`; the turn-control
+    /// refusals and cancellations need their own. The default keeps every other sink
+    /// working (it drops the code); `RegistryOutboundSink` overrides it.
+    async fn send_end_coded(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<RouteOutcome> {
+        let _ = code;
+        self.send_end(
+            turn_id,
+            "",
+            Some(message.to_string()),
+            OutboundRich::default(),
+        )
+        .await
+    }
 }
 
 /// What a turn hands the channel besides its text (spec §6.3, R5): the
@@ -1707,6 +1726,44 @@ impl std::fmt::Display for PrincipalDisabled {
 impl std::error::Error for PrincipalDisabled {}
 
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
+
+/// Spec §5. Asserted against by name in tests, never by literal.
+pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
+pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
+pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
+pub const TURN_TIMED_OUT_MESSAGE: &str = "this turn exceeded its time limit and was stopped";
+/// The model-visible text of the synthetic `tool_result` a cancelled/timed-out turn
+/// persists for an unanswered `tool_use` (spec §4.4).
+pub const TOOL_CALL_INTERRUPTED_MESSAGE: &str =
+    "tool call interrupted before completing (the turn was cancelled or timed out)";
+
+/// One `authz_audit` row naming who cancelled a turn (spec R8). Best-effort: a failed
+/// insert is logged and never blocks the turn's End.
+pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control::Canceller) {
+    let verb = match by {
+        control::Canceller::Principal(_) => "invoke",
+        control::Canceller::Admin(_) => "admin",
+    };
+    let reason = format!("turn cancelled by {} {}", by.kind(), by.principal().0);
+    if let Err(e) = sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \
+         VALUES ($1, $2, $3, 'allow', $4, $5)",
+    )
+    .bind(by.principal().0)
+    .bind(format!("turn:{turn_id}"))
+    .bind(verb)
+    .bind(reason)
+    .bind(turn_id)
+    .execute(pool)
+    .await
+    {
+        tracing::error!(error = %e, turn_id = %turn_id, "writing the turn-cancel audit row failed");
+    }
+    tracing::info!(
+        turn_id = %turn_id, canceller = by.kind(), principal = %by.principal().0,
+        "turn cancelled"
+    );
+}
 
 #[cfg(test)]
 mod wire_error_tests {

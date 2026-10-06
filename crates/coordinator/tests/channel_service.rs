@@ -3,11 +3,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+use common::gated;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
-use kubeclaw_coordinator::channel::ChannelServiceImpl;
-use kubeclaw_coordinator::turn::TurnDeps;
+use kubeclaw_coordinator::channel::{
+    ChannelServiceImpl, CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE, DUPLICATE_DELIVERY_CODE,
+};
+use kubeclaw_coordinator::turn::control::{Canceller, TurnCancel, TurnState};
+use kubeclaw_coordinator::turn::{TurnDeps, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE};
 use kubeclaw_coordinator::{
     ConnectionRegistry, FakeJobRunner, FakeLlm, OidcVerifier, RegistryOutboundSink, RouteOutcome,
 };
@@ -15,7 +21,7 @@ use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, Inbound, OutboundEnd,
-    Register,
+    OutboundStart, Register,
 };
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
@@ -279,22 +285,19 @@ async fn link_identity_with_grants(
 /// listener is already accepting connections before this function
 /// returns, so callers need no separate "wait for the port" step.
 ///
-/// Generic over `LlmProvider`, not hardcoded to `FakeLlm`: every existing
-/// call site passes a `FakeLlm` and keeps compiling unchanged, but Task
-/// 10's panic-recovery test below needs a provider that panics instead of
-/// answering, which `FakeLlm` cannot do.
-async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
+/// Takes a boxed LLM and hands back the `TurnDeps` (so a test can read `turn_control`).
+async fn spawn_server_with(
     pool: PgPool,
-    llm: L,
+    llm: Arc<dyn kubeclaw_coordinator::LlmProvider>,
     canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
     oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
-) -> (Arc<ConnectionRegistry>, SocketAddr) {
+) -> (Arc<TurnDeps>, Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
-        llm: Arc::new(llm),
+        llm,
         jobs: Arc::new(FakeJobRunner::new(canned_jobs)),
         outbound: sink.clone(),
         builtins: vec![],
@@ -314,7 +317,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         matrix: None,
         signed_webhook: None,
     });
-    let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
+    let service = ChannelServiceImpl::new(registry.clone(), deps.clone(), sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind an ephemeral loopback port");
@@ -328,6 +331,20 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
             .await
             .unwrap();
     });
+    (deps, registry, addr)
+}
+
+/// Generic over `LlmProvider`, not hardcoded to `FakeLlm`: every existing
+/// call site passes a `FakeLlm` and keeps compiling unchanged, but Task
+/// 10's panic-recovery test below needs a provider that panics instead of
+/// answering, which `FakeLlm` cannot do.
+async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
+    pool: PgPool,
+    llm: L,
+    canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
+    oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
+) -> (Arc<ConnectionRegistry>, SocketAddr) {
+    let (_deps, registry, addr) = spawn_server_with(pool, Arc::new(llm), canned_jobs, oidc).await;
     (registry, addr)
 }
 
@@ -2066,4 +2083,557 @@ async fn a_turn_that_errors_never_releases_its_dedupe_key() {
     );
     drop(tx);
     let _ = registry;
+}
+
+// ---------- G5a task 2: ordering, busy, dedup split (docs/specs/2026-10-05-v2-turn-control.md) ----------
+
+fn inbound_from(native: &str, conversation_ref: &str, key: &str) -> Inbound {
+    Inbound {
+        native_identity: native.to_string(),
+        ..dedupe_test_inbound(conversation_ref, key, vec![])
+    }
+}
+
+async fn send_in(tx: &mpsc::Sender<ChannelMsg>, inbound: Inbound) {
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(inbound)),
+    })
+    .await
+    .unwrap();
+}
+
+/// The next message on `stream` that `pick` accepts, within a 10 s HANG GUARD.
+async fn recv_matching<T>(
+    stream: &mut tonic::Streaming<CoordinatorMsg>,
+    pick: impl Fn(coordinator_msg::Payload) -> Option<T>,
+) -> T {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end");
+            if let Some(found) = msg.payload.and_then(&pick) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("the expected message never arrived")
+}
+
+async fn recv_start(stream: &mut tonic::Streaming<CoordinatorMsg>) -> OutboundStart {
+    recv_matching(stream, |p| match p {
+        coordinator_msg::Payload::OutboundStart(s) => Some(s),
+        _ => None,
+    })
+    .await
+}
+
+async fn recv_end(stream: &mut tonic::Streaming<CoordinatorMsg>) -> OutboundEnd {
+    recv_matching(stream, |p| match p {
+        coordinator_msg::Payload::OutboundEnd(e) => Some(e),
+        _ => None,
+    })
+    .await
+}
+
+/// Reads messages until `starts` Starts and `ends` Ends have arrived, IN ANY ORDER (a cancelled
+/// queued turn's End can precede the cancel's own Start), within a 10 s hang guard. Chunks are
+/// ignored.
+async fn collect(
+    stream: &mut tonic::Streaming<CoordinatorMsg>,
+    starts: usize,
+    ends: usize,
+) -> (Vec<OutboundStart>, Vec<OutboundEnd>) {
+    let mut got_starts = Vec::new();
+    let mut got_ends = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while got_starts.len() < starts || got_ends.len() < ends {
+            let msg = stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end");
+            match msg.payload {
+                Some(coordinator_msg::Payload::OutboundStart(s)) => got_starts.push(s),
+                Some(coordinator_msg::Payload::OutboundEnd(e)) => got_ends.push(e),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the expected messages never arrived");
+    (got_starts, got_ends)
+}
+
+async fn conv_roles(pool: &PgPool, channel: &str, conv: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT m.role FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = $1 AND c.conversation_ref = $2 ORDER BY m.id",
+    )
+    .bind(channel)
+    .bind(conv)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn messages_in_one_conversation_run_in_order_but_another_conversation_runs_concurrently() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-ord", "cred").await;
+    link_identity_with_grants(&pool, "chan-ord", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-ord", "cred").await;
+
+    send_in(&tx, dedupe_test_inbound("conv-a", "m1", vec![])).await;
+    send_in(&tx, dedupe_test_inbound("conv-a", "m2", vec![])).await;
+    // Both are ACCEPTED in arrival order (an OutboundStart each, spec R2).
+    let s1 = recv_start(&mut stream).await;
+    let s2 = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1), "m1's turn reached the LLM");
+    let snap = deps.turn_control.snapshot();
+    let state_of = |id: &str| snap.iter().find(|t| t.turn_id == id).map(|t| t.state);
+    assert_eq!(state_of(&s1.turn_id), Some(TurnState::Running));
+    assert_eq!(
+        state_of(&s2.turn_id),
+        Some(TurnState::Queued),
+        "m2 waits behind m1"
+    );
+    assert!(
+        started.try_recv().is_err(),
+        "the queued message's LLM call has not begun"
+    );
+
+    // Positive control: a message in ANOTHER conversation runs while m1 is still blocked.
+    send_in(&tx, dedupe_test_inbound("conv-b", "m3", vec![])).await;
+    assert_eq!(
+        started.recv().await,
+        Some(2),
+        "conv-b's turn started while conv-a's m1 is still blocked"
+    );
+
+    release.add_permits(3);
+    let mut ends = Vec::new();
+    for _ in 0..3 {
+        ends.push(recv_end(&mut stream).await);
+    }
+    let pos = |id: &str| {
+        ends.iter()
+            .position(|e| e.turn_id == id)
+            .expect("an End for the turn")
+    };
+    assert!(
+        pos(&s1.turn_id) < pos(&s2.turn_id),
+        "m1's reply precedes m2's"
+    );
+    assert!(ends.iter().all(|e| e.error.is_none()));
+    assert_eq!(
+        conv_roles(&pool, "chan-ord", "conv-a").await,
+        ["user", "assistant", "user", "assistant"],
+        "history is not interleaved"
+    );
+}
+
+#[tokio::test]
+async fn six_rapid_messages_in_one_conversation_end_in_send_order() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-six", "cred").await;
+    link_identity_with_grants(&pool, "chan-six", "alice-native", &[]).await;
+    // Two senders alternate: five queued messages from ONE owner would exceed the per-owner cap of 4.
+    link_identity_with_grants(&pool, "chan-six", "bob-native", &[]).await;
+    let script = |n: usize| {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta(format!("r{n}")),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let llm = Arc::new(FakeLlm::scripted((1..=6).map(script).collect()));
+    let (_deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-six", "cred").await;
+    for n in 1..=6 {
+        let who = if n % 2 == 1 {
+            "alice-native"
+        } else {
+            "bob-native"
+        };
+        send_in(&tx, inbound_from(who, "conv", &format!("six-{n}"))).await;
+    }
+    let (starts, ends) = collect(&mut stream, 6, 6).await;
+    let start_ids: Vec<&str> = starts.iter().map(|s| s.turn_id.as_str()).collect();
+    let end_ids: Vec<&str> = ends.iter().map(|e| e.turn_id.as_str()).collect();
+    assert_eq!(
+        end_ids, start_ids,
+        "replies end in the order the messages were accepted"
+    );
+    assert_eq!(
+        ends.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        ["r1", "r2", "r3", "r4", "r5", "r6"],
+        "and the turns ran in that order (the scripted replies are consumed in run order)"
+    );
+}
+
+#[tokio::test]
+async fn two_first_messages_of_a_new_conversation_create_one_conversation_and_both_run() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-first", "cred").await;
+    link_identity_with_grants(&pool, "chan-first", "alice-native", &[]).await;
+    let script = |t: &str| {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta(t.to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let llm = Arc::new(FakeLlm::scripted(vec![script("r1"), script("r2")]));
+    let (_deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-first", "cred").await;
+    send_in(&tx, dedupe_test_inbound("brand-new", "f1", vec![])).await;
+    send_in(&tx, dedupe_test_inbound("brand-new", "f2", vec![])).await;
+    let e1 = recv_end(&mut stream).await;
+    let e2 = recv_end(&mut stream).await;
+    assert_eq!((e1.text.as_str(), e2.text.as_str()), ("r1", "r2"));
+    let convs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation WHERE channel_instance_id = 'chan-first' \
+         AND conversation_ref = 'brand-new'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(convs, 1);
+    assert_eq!(
+        user_message_count(&pool, "chan-first", "brand-new").await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn the_per_owner_cap_and_the_key_cap_refuse_with_conversation_busy_and_record_nothing() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-busy", "cred").await;
+    for who in ["alice-native", "bob-native", "carol-native"] {
+        link_identity_with_grants(&pool, "chan-busy", who, &[]).await;
+    }
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-busy", "cred").await;
+
+    // Alice: 1 running + 4 queued (her whole share of the queue).
+    let mut starts = Vec::new();
+    for i in 0..5 {
+        send_in(
+            &tx,
+            inbound_from("alice-native", "conv", &format!("k-a{i}")),
+        )
+        .await;
+        starts.push(recv_start(&mut stream).await);
+    }
+    assert_eq!(started.recv().await, Some(1));
+
+    // (1) Alice's fifth QUEUED message exceeds her own cap of 4: refused, Start + End busy.
+    send_in(&tx, inbound_from("alice-native", "conv", "k-a5")).await;
+    let (s, e) = collect(&mut stream, 1, 1).await;
+    assert_eq!(e[0].turn_id, s[0].turn_id);
+    let err = e[0].error.clone().expect("a coded error");
+    assert_eq!(
+        (err.code.as_str(), err.message.as_str()),
+        (CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE)
+    );
+    // Positive control: Bob is NOT locked out; he queues four, filling the key's cap of 8.
+    for i in 0..4 {
+        send_in(&tx, inbound_from("bob-native", "conv", &format!("k-b{i}"))).await;
+        starts.push(recv_start(&mut stream).await);
+    }
+    assert_eq!(
+        deps.turn_control.snapshot().len(),
+        9,
+        "1 running + 8 queued"
+    );
+
+    // (2) The key's cap: Carol (within her own cap) is refused because 8 already wait.
+    send_in(&tx, inbound_from("carol-native", "conv", "k-c0")).await;
+    let (s, e) = collect(&mut stream, 1, 1).await;
+    assert_eq!(e[0].turn_id, s[0].turn_id);
+    assert_eq!(
+        e[0].error.clone().expect("coded").code,
+        CONVERSATION_BUSY_CODE
+    );
+    assert!(starts.iter().all(|x| x.turn_id != s[0].turn_id));
+    assert_eq!(
+        deps.turn_control.snapshot().len(),
+        9,
+        "refused messages stored nothing"
+    );
+
+    // A refused message's key is NOT recorded (the identical key may be resent); the running one is.
+    assert!(inbound_seen_row_exists(&pool, "chan-busy", "k-a0").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-busy", "k-a5").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-busy", "k-c0").await);
+
+    // Positive control: once the running turn ends there is room again, and Carol's resend queues.
+    release.add_permits(1);
+    let first_end = recv_end(&mut stream).await;
+    assert_eq!(first_end.turn_id, starts[0].turn_id);
+    send_in(&tx, inbound_from("carol-native", "conv", "k-c0")).await;
+    let again = recv_start(&mut stream).await;
+    assert!(deps
+        .turn_control
+        .snapshot()
+        .iter()
+        .any(|t| t.turn_id == again.turn_id && t.state == TurnState::Queued));
+}
+
+#[tokio::test]
+async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_terminal_end() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-dup", "cred").await;
+    link_identity_with_grants(&pool, "chan-dup", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-dup", "cred").await;
+
+    // A key already recorded by an earlier delivery (as after a replay).
+    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", "k-db")
+        .await
+        .unwrap();
+
+    // (1) An idle conversation + a recorded key: silent, no Start; the marker that follows
+    // IS the first message we see start.
+    send_in(&tx, dedupe_test_inbound("conv-1", "k-db", vec![])).await;
+    send_in(&tx, dedupe_test_inbound("conv-1", "marker", vec![])).await;
+    let marker_start = recv_start(&mut stream).await;
+    let snap = deps.turn_control.snapshot();
+    assert_eq!(snap.len(), 1, "the DB duplicate never held a slot");
+    assert_eq!(snap[0].turn_id, marker_start.turn_id);
+    assert_eq!(started.recv().await, Some(1));
+    release.add_permits(1);
+    assert!(recv_end(&mut stream).await.error.is_none());
+
+    // (2) In-memory duplicate of a RUNNING and of a QUEUED key: dropped silently.
+    send_in(&tx, dedupe_test_inbound("conv-2", "r1", vec![])).await;
+    send_in(&tx, dedupe_test_inbound("conv-2", "q1", vec![])).await;
+    send_in(&tx, dedupe_test_inbound("conv-2", "r1", vec![])).await; // dup of running
+    send_in(&tx, dedupe_test_inbound("conv-2", "q1", vec![])).await; // dup of queued
+    send_in(&tx, dedupe_test_inbound("conv-2", "q2", vec![])).await; // positive control
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(recv_start(&mut stream).await.turn_id);
+    }
+    let live: Vec<String> = deps
+        .turn_control
+        .snapshot()
+        .into_iter()
+        .map(|t| t.turn_id)
+        .collect();
+    assert_eq!(live.len(), 3);
+    assert!(
+        ids.iter().all(|id| live.contains(id)),
+        "every Start that was sent belongs to an admitted turn: a duplicate emitted none"
+    );
+    started.recv().await; // r1 (call #2)
+
+    // (3) A QUEUED message whose key was recorded meanwhile: Start (at accept), then End
+    // `duplicate_delivery` at dequeue; the next message still runs.
+    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", "q1")
+        .await
+        .unwrap();
+    release.add_permits(1); // r1 finishes
+    let r1_end = recv_end(&mut stream).await;
+    assert!(r1_end.error.is_none());
+    let q1_end = recv_end(&mut stream).await;
+    assert_eq!(q1_end.error.expect("coded").code, DUPLICATE_DELIVERY_CODE);
+    assert_eq!(
+        started.recv().await,
+        Some(3),
+        "q2 ran after the duplicate released the slot"
+    );
+    release.add_permits(1);
+    assert!(recv_end(&mut stream).await.error.is_none());
+}
+
+#[tokio::test]
+async fn a_queued_message_is_not_recorded_seen_so_a_replay_after_a_restart_runs_it() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-restart", "cred").await;
+    link_identity_with_grants(&pool, "chan-restart", "alice-native", &[]).await;
+    let (llm, mut started, _release) = gated();
+    let (_deps1, _registry1, addr1) =
+        spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx1, mut stream1) = connect_and_register(addr1, "chan-restart", "cred").await;
+    send_in(&tx1, dedupe_test_inbound("conv", "k1", vec![])).await;
+    send_in(&tx1, dedupe_test_inbound("conv", "k2", vec![])).await;
+    recv_start(&mut stream1).await;
+    recv_start(&mut stream1).await;
+    assert_eq!(started.recv().await, Some(1));
+    // k1's turn started: recorded. k2 is only queued: NOT recorded.
+    assert!(inbound_seen_row_exists(&pool, "chan-restart", "k1").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-restart", "k2").await);
+
+    // "Restart": a new server (empty TurnControl) on the same database; the adapter
+    // replays both unacknowledged messages.
+    let llm2 = Arc::new(FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("replayed".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]));
+    let (_deps2, _registry2, addr2) =
+        spawn_server_with(pool.clone(), llm2, HashMap::new(), None).await;
+    let (tx2, mut stream2) = connect_and_register(addr2, "chan-restart", "cred").await;
+    send_in(&tx2, dedupe_test_inbound("conv", "k1", vec![])).await; // started before: deduplicated
+    send_in(&tx2, dedupe_test_inbound("conv", "k2", vec![])).await; // never started: runs
+    let end = recv_end(&mut stream2).await;
+    assert_eq!(end.text, "replayed", "the replayed k2 ran");
+    assert_eq!(
+        user_message_count(&pool, "chan-restart", "conv").await,
+        2,
+        "k1 (first server) + k2 (replay); k1's replay was deduplicated"
+    );
+}
+
+async fn llm_turn_tokens(pool: &PgPool, principal: uuid::Uuid) -> f64 {
+    sqlx::query_scalar(
+        "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_turn'",
+    )
+    .bind(principal)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_cancelled_queued_message_consumes_no_quota_and_its_key_is_recorded_seen() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-qc", "cred").await;
+    let user = link_identity_with_grants(&pool, "chan-qc", "alice-native", &[]).await;
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, \
+         refill_per_second, updated_at) VALUES ($1, NULL, 'llm_turn', 10.0, 10.0, 0.000001, now())",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-qc", "cred").await;
+
+    for k in ["k1", "k2", "k3"] {
+        send_in(&tx, dedupe_test_inbound("conv", k, vec![])).await;
+    }
+    let _s1 = recv_start(&mut stream).await;
+    let s2 = recv_start(&mut stream).await;
+    let _s3 = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1)); // k1 passed its quota check
+    let before = llm_turn_tokens(&pool, user).await;
+    assert!(
+        (9.0..9.01).contains(&before),
+        "k1 consumed one token: {before}"
+    );
+
+    // Cancel the queued k2 through the admin path (same code path as the channel cancel).
+    let admin = Canceller::Admin(kubeclaw_store::PrincipalId(user));
+    assert_eq!(
+        deps.turn_control.cancel_turn(&s2.turn_id, admin),
+        TurnCancel::Queued
+    );
+    let end = recv_end(&mut stream).await;
+    assert_eq!(end.turn_id, s2.turn_id);
+    let err = end.error.expect("coded");
+    assert_eq!(
+        (err.code.as_str(), err.message.as_str()),
+        (TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE)
+    );
+    let after = llm_turn_tokens(&pool, user).await;
+    assert!(
+        (after - before).abs() < 0.01,
+        "a cancelled queued message consumes no quota: {before} -> {after}"
+    );
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-qc", "k2").await,
+        "R5: the cancelled key is recorded"
+    );
+    assert!(
+        !inbound_seen_row_exists(&pool, "chan-qc", "k3").await,
+        "k3 is still only queued"
+    );
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM authz_audit WHERE resource = $1 AND verb = 'admin'",
+    )
+    .bind(format!("turn:{}", s2.turn_id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, 1, "the cancel names its canceller in the audit log");
+
+    // Positive control: the two messages that were not cancelled run and consume one token each.
+    release.add_permits(2);
+    assert!(recv_end(&mut stream).await.error.is_none());
+    assert!(recv_end(&mut stream).await.error.is_none());
+    let done = llm_turn_tokens(&pool, user).await;
+    assert!(
+        (8.0..8.01).contains(&done),
+        "k1 and k3 consumed one token each (10 - 2): {done}"
+    );
+}
+
+/// An LLM that panics on its first call and answers on the second.
+struct PanicThenText(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for PanicThenText {
+    async fn complete(
+        &self,
+        _req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            panic!("synthetic llm panic");
+        }
+        let events = vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("second ran".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ];
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_turn_releases_the_slot_so_the_queued_message_runs() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-pan", "cred").await;
+    link_identity_with_grants(&pool, "chan-pan", "alice-native", &[]).await;
+    let llm = Arc::new(PanicThenText(Default::default()));
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-pan", "cred").await;
+    send_in(&tx, dedupe_test_inbound("conv", "p1", vec![])).await;
+    send_in(&tx, dedupe_test_inbound("conv", "p2", vec![])).await;
+    let first = recv_end(&mut stream).await;
+    assert!(
+        first.error.is_some(),
+        "the panicking turn is released with an error"
+    );
+    let second = recv_end(&mut stream).await;
+    assert_eq!(
+        second.text, "second ran",
+        "the queued message got the slot after the panic"
+    );
+    // The slot is released only after the turn's cleanup: wait for it, never assume it.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        deps.turn_control
+            .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+                "chan-pan", "conv",
+            )),
+    )
+    .await
+    .expect("the conversation went idle");
+    assert!(deps.turn_control.snapshot().is_empty());
 }

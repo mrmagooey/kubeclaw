@@ -568,3 +568,51 @@ pub fn next_outbound_end(
     }
     None
 }
+
+/// An LLM whose every `complete` call announces its number on `started`, then waits for a permit
+/// on `release` before answering "reply N" -- so a test decides exactly when each turn may finish
+/// (no sleeps). With no permit ever added it is a STALLED LLM: `started.recv()` is "the turn
+/// reached the LLM", and nothing completes.
+pub struct GatedLlm {
+    pub started: tokio::sync::mpsc::UnboundedSender<usize>,
+    pub release: Arc<tokio::sync::Semaphore>,
+    pub calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for GatedLlm {
+    async fn complete(
+        &self,
+        _req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let _ = self.started.send(n);
+        self.release
+            .acquire()
+            .await
+            .expect("semaphore open")
+            .forget();
+        let events = vec![
+            StreamEvent::TextDelta(format!("reply {n}")),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ];
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+pub fn gated() -> (
+    Arc<GatedLlm>,
+    tokio::sync::mpsc::UnboundedReceiver<usize>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let (started_tx, started) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let llm = Arc::new(GatedLlm {
+        started: started_tx,
+        release: release.clone(),
+        calls: Default::default(),
+    });
+    (llm, started, release)
+}
