@@ -95,6 +95,7 @@ async fn spawn_admin_server_with_policy(
         Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
         KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

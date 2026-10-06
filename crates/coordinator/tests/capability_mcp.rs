@@ -328,3 +328,196 @@ async fn a_non_boolean_is_error_fails_closed_at_the_capability_call() {
         assert_eq!(out.is_error, expect_error, "isError = {flag:?}");
     }
 }
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::{extract::State, routing::post, Json, Router};
+use serde_json::{json, Value};
+
+/// A recording MCP server: every POST (body and headers) is stored and `changed` is notified, so a
+/// test WAITS ON AN EVENT and never polls with a sleep. `initialize` and `notifications/cancelled`
+/// answer at once; `tools/call` answers at once, or (`hold`) never.
+struct RecordingMcp {
+    seen: Mutex<Vec<(Value, HeaderMap)>>,
+    changed: tokio::sync::Notify,
+    hold: bool,
+}
+
+impl RecordingMcp {
+    /// Waits (10 s hang guard) until `pick` finds something among the recorded requests.
+    async fn wait_for<T>(&self, pick: impl Fn(&[(Value, HeaderMap)]) -> Option<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let found = pick(&self.seen.lock().unwrap());
+                if let Some(found) = found {
+                    return found;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the expected request never reached the server")
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(b, _)| b["method"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+}
+
+async fn mcp_handler(
+    State(s): State<Arc<RecordingMcp>>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, Json<Value>) {
+    let v: Value = serde_json::from_str(&body).unwrap_or_default();
+    let method = v["method"].as_str().unwrap_or("").to_string();
+    let id = v["id"].clone();
+    let v_name = v["params"]["name"].as_str().unwrap_or("").to_string();
+    s.seen.lock().unwrap().push((v, headers));
+    s.changed.notify_waiters();
+    match method.as_str() {
+        "initialize" => (
+            StatusCode::OK,
+            Json(json!({"jsonrpc": "2.0", "id": id,
+                "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "serverInfo": {"name": "fake", "version": "1"}}})),
+        ),
+        "tools/call" if v_name == "bad" => (
+            StatusCode::OK,
+            Json(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32000, "message": "boom"}})),
+        ),
+        "tools/call" => {
+            if s.hold {
+                std::future::pending::<()>().await;
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"jsonrpc": "2.0", "id": id,
+                    "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}})),
+            )
+        }
+        _ => (StatusCode::ACCEPTED, Json(json!({}))),
+    }
+}
+
+async fn spawn_mcp(hold: bool) -> (String, Arc<RecordingMcp>) {
+    let state = Arc::new(RecordingMcp {
+        seen: Mutex::new(Vec::new()),
+        changed: tokio::sync::Notify::new(),
+        hold,
+    });
+    let app = Router::new()
+        .route("/", post(mcp_handler))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/"), state)
+}
+
+#[tokio::test]
+async fn dropping_an_in_flight_call_sends_notifications_cancelled_naming_the_held_request() {
+    // Positive control first: a call that COMPLETES sends no cancellation.
+    let (ok_uri, ok_server) = spawn_mcp(false).await;
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(60)));
+    let out = client
+        .call_tool(&ok_uri, "tok", "fast", json!({}), None)
+        .await
+        .expect("the completing call succeeds");
+    assert!(!out.is_error);
+
+    // The held call: the turn is cancelled while the server is still working on it.
+    let (held_uri, held) = spawn_mcp(true).await;
+    let c = client.clone();
+    let call = tokio::spawn(async move {
+        c.call_tool(
+            &held_uri,
+            "tok",
+            "slow",
+            json!({}),
+            Some("delegation-secret"),
+        )
+        .await
+    });
+    let held_id = held
+        .wait_for(|seen| {
+            seen.iter()
+                .find(|(b, _)| b["method"] == "tools/call")
+                .map(|(b, _)| b["id"].clone())
+        })
+        .await;
+    call.abort(); // the future is dropped, as run_turn drops a cancelled body
+
+    let (notif, headers) = held
+        .wait_for(|seen| {
+            seen.iter()
+                .find(|(b, _)| b["method"] == "notifications/cancelled")
+                .cloned()
+        })
+        .await;
+    assert_eq!(notif["params"]["requestId"], held_id);
+    assert_eq!(notif["params"]["reason"], "turn cancelled");
+    assert!(
+        notif.get("id").is_none(),
+        "a JSON-RPC notification carries no id"
+    );
+    // The bearer token is forwarded, the delegation header is not.
+    assert_eq!(headers.get("authorization").unwrap(), "Bearer tok");
+    assert!(headers.get("x-kubeclaw-delegation").is_none());
+
+    // By now (the held server saw its notification) the completing call's server has had every
+    // chance to see a stray one: it saw only initialize and tools/call.
+    assert_eq!(ok_server.methods(), vec!["initialize", "tools/call"]);
+}
+
+#[tokio::test]
+async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
+    let (uri, server) = spawn_mcp(true).await;
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(60)));
+    // The server answers `bad` with a JSON-RPC error: `send` returns Err, the guard is disarmed.
+    let err = client
+        .call_tool(&uri, "tok", "bad", json!({}), None)
+        .await
+        .expect_err("a JSON-RPC error is an Err");
+    assert!(err.to_string().contains("boom"), "{err}");
+    // Positive control on the SAME server: a held call that is dropped DOES notify.
+    let c = client.clone();
+    let u = uri.clone();
+    let call = tokio::spawn(async move { c.call_tool(&u, "tok", "slow", json!({}), None).await });
+    let slow_id = server
+        .wait_for(|seen| {
+            seen.iter()
+                .find(|(b, _)| b["method"] == "tools/call" && b["params"]["name"] == "slow")
+                .map(|(b, _)| b["id"].clone())
+        })
+        .await;
+    call.abort();
+    let notif = server
+        .wait_for(|seen| {
+            seen.iter()
+                .find(|(b, _)| b["method"] == "notifications/cancelled")
+                .map(|(b, _)| b.clone())
+        })
+        .await;
+    assert_eq!(notif["params"]["requestId"], slow_id);
+    let cancels = server
+        .methods()
+        .iter()
+        .filter(|m| *m == "notifications/cancelled")
+        .count();
+    assert_eq!(
+        cancels, 1,
+        "only the dropped call was cancelled, never the errored one"
+    );
+}

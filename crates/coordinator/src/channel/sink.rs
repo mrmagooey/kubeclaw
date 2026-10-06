@@ -106,6 +106,47 @@ impl OutboundSink for RegistryOutboundSink {
         error: Option<String>,
         rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome> {
+        Ok(self.finish(
+            turn_id,
+            text,
+            error.map(|message| WireError {
+                code: crate::turn::TURN_ERROR_CODE.to_string(),
+                message,
+            }),
+            rich,
+        ))
+    }
+
+    async fn send_end_coded(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<RouteOutcome> {
+        Ok(self.finish(
+            turn_id,
+            "",
+            Some(WireError {
+                code: code.to_string(),
+                message: message.to_string(),
+            }),
+            OutboundRich::default(),
+        ))
+    }
+}
+
+impl RegistryOutboundSink {
+    /// The shared terminal step: releases the turn's binding (so a second End for the
+    /// same turn is unroutable: one End by construction), gates rich content by the
+    /// declared `Features`, routes. This is the former body of `send_end`, moved verbatim
+    /// apart from taking an already-built `WireError`.
+    fn finish(
+        &self,
+        turn_id: &str,
+        text: &str,
+        error: Option<WireError>,
+        rich: OutboundRich,
+    ) -> RouteOutcome {
         // Released here, not resolved via `instance_for`: this is the
         // turn's terminal message, so there is nothing left for this
         // `turn_id` to route after it -- leaving the entry behind would
@@ -116,7 +157,7 @@ impl OutboundSink for RegistryOutboundSink {
             // `turn_id`) -- there is no instance to route to, which is the
             // same "nothing received this" fact `UnknownInstance` already
             // names on the registry's own side of this call.
-            return Ok(RouteOutcome::UnknownInstance);
+            return RouteOutcome::UnknownInstance;
         };
         // An error end never carries rich content, whatever the caller passed
         // (spec §6.3): attachments, links and the note are all dropped.
@@ -142,19 +183,16 @@ impl OutboundSink for RegistryOutboundSink {
         } else {
             vec![]
         };
-        Ok(self.registry.route_end(
+        self.registry.route_end(
             &instance_id,
             OutboundEnd {
                 turn_id: turn_id.to_string(),
                 text,
                 attachments,
-                error: error.map(|message| WireError {
-                    code: "turn_error".to_string(),
-                    message,
-                }),
+                error,
                 consulted_links,
             },
-        ))
+        )
     }
 }
 
@@ -410,4 +448,38 @@ mod tests {
     // answers `UnknownInstance` and nothing is sent either way. A channel that
     // registered with `features` absent decodes to the all-false default, which
     // the (false, false) row of the gating table above already pins.
+
+    #[tokio::test]
+    async fn send_end_coded_carries_its_code_and_a_second_end_for_the_turn_is_unroutable() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".to_string(), features(), tx, "h".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t1", "chan-1");
+        let first = sink
+            .send_end_coded("t1", "turn_cancelled", "this turn was cancelled")
+            .await
+            .unwrap();
+        assert_eq!(first, RouteOutcome::Delivered);
+        let end = next_end(&mut rx);
+        let err = end.error.expect("a coded error");
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            ("turn_cancelled", "this turn was cancelled")
+        );
+        assert!(end.text.is_empty());
+        // The binding was released: a second End for the same turn goes nowhere.
+        let second = sink
+            .send_end_coded("t1", "turn_timed_out", "x")
+            .await
+            .unwrap();
+        assert_eq!(second, RouteOutcome::UnknownInstance);
+        assert!(rx.try_recv().is_err(), "nothing further was delivered");
+        // The plain `send_end` error still renders the legacy code (regression).
+        sink.bind_turn("t2", "chan-1");
+        sink.send_end("t2", "", Some("boom".into()), OutboundRich::default())
+            .await
+            .unwrap();
+        assert_eq!(next_end(&mut rx).error.unwrap().code, "turn_error");
+    }
 }

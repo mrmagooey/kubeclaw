@@ -73,6 +73,9 @@ pub struct CoordinatorConfig {
     /// against an attachment-bearing turn, so it must fail at startup,
     /// not at first use.
     pub workspace_init_image: String,
+    /// `KUBECLAW_TURN_MAX_SECONDS` (docs/specs/2026-10-05-v2-turn-control.md §10): the
+    /// wall-clock bound of one turn, measured from turn start.
+    pub turn_max: std::time::Duration,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -129,6 +132,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
             .field("restricted_dns_ip", &self.restricted_dns_ip)
             .field("workspace_init_image", &self.workspace_init_image)
+            .field("turn_max", &self.turn_max)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
@@ -187,6 +191,7 @@ impl CoordinatorConfig {
         // deployment with no `signed_webhook` channel configured simply
         // never wires a `SignedWebhookVerifier`, and must still start.
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
+        let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -200,6 +205,7 @@ impl CoordinatorConfig {
             broker_anthropic_base_url,
             restricted_dns_ip,
             workspace_init_image,
+            turn_max,
             oidc_issuer,
             oidc_audience,
             broker_oidc_jwks_url,
@@ -207,6 +213,30 @@ impl CoordinatorConfig {
             broker_verify_base_url,
         })
     }
+}
+
+/// Parses `KUBECLAW_TURN_MAX_SECONDS`: unset = 3600 s; otherwise ASCII digits only (no sign, no
+/// whitespace, no non-UTF-8: a lossy read would silently become the default or another number)
+/// with a value in `1..=604800`. Anything else is a startup error naming the variable
+/// (fail closed, never a default).
+pub fn parse_turn_max(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    let Some(raw) = raw else {
+        return Ok(crate::turn::control::DEFAULT_TURN_MAX);
+    };
+    let bad = || {
+        anyhow::anyhow!(
+            "KUBECLAW_TURN_MAX_SECONDS must be an integer number of seconds between 1 and 604800, got {raw:?}"
+        )
+    };
+    let s = raw.to_str().ok_or_else(bad)?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let secs: u64 = s.parse().map_err(|_| bad())?; // overflow is a startup error too
+    if !(1..=604_800).contains(&secs) {
+        return Err(bad());
+    }
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 #[cfg(test)]
@@ -219,6 +249,7 @@ mod tests {
     /// five vars and would otherwise leak state into this one (or vice
     /// versa) depending on test execution order.
     const ALL_VARS: &[&str] = &[
+        "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
         "KUBECLAW_BLOB_BIND",
@@ -378,6 +409,7 @@ mod tests {
             broker_anthropic_base_url: "http://broker/anthropic".to_string(),
             restricted_dns_ip: "10.96.0.53".to_string(),
             workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
+            turn_max: std::time::Duration::from_secs(3600),
             oidc_issuer: None,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
@@ -578,6 +610,73 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+        clear_all();
+    }
+
+    #[test]
+    fn turn_max_defaults_and_validates() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+        assert_eq!(parse_turn_max(None).unwrap(), Duration::from_secs(3600));
+        assert_eq!(
+            parse_turn_max(Some(OsStr::new("1"))).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            parse_turn_max(Some(OsStr::new("604800"))).unwrap(),
+            Duration::from_secs(604_800)
+        );
+        for bad in [
+            "0",
+            "604801",
+            "abc",
+            "-5",
+            "+5",
+            "",
+            " 5",
+            "5 ",
+            "1.5",
+            "0x10",
+            "\u{663}",
+            "99999999999999999999999",
+        ] {
+            let err = parse_turn_max(Some(OsStr::new(bad)))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("KUBECLAW_TURN_MAX_SECONDS"), "{bad}: {err}");
+        }
+        // Non-UTF-8 is an error, not the default.
+        let err = parse_turn_max(Some(OsStr::from_bytes(&[0x35, 0xff]))).unwrap_err();
+        assert!(err.to_string().contains("KUBECLAW_TURN_MAX_SECONDS"));
+    }
+
+    #[test]
+    fn from_env_refuses_a_non_utf8_or_signed_turn_max_and_accepts_a_plain_one() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+        std::env::set_var(
+            "KUBECLAW_TURN_MAX_SECONDS",
+            std::ffi::OsString::from_vec(vec![0x35, 0xff]),
+        );
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_TURN_MAX_SECONDS"), "{err}");
+        std::env::set_var("KUBECLAW_TURN_MAX_SECONDS", "+5");
+        assert!(CoordinatorConfig::from_env().is_err());
+        // Positive control: the same environment with a plain value starts.
+        std::env::set_var("KUBECLAW_TURN_MAX_SECONDS", "5");
+        assert_eq!(
+            CoordinatorConfig::from_env().unwrap().turn_max,
+            std::time::Duration::from_secs(5)
+        );
         clear_all();
     }
 }

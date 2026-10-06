@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod gate;
 pub mod registry;
 pub mod sink;
 
@@ -9,8 +10,8 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use kubeclaw_proto::channel::{
-    channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, ChannelMsg,
-    CoordinatorMsg, Error as WireError, Inbound, OutboundEnd,
+    channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, AttachmentRef,
+    ChannelMsg, Control, CoordinatorMsg, Inbound,
 };
 use registry::ConnectionRegistry;
 use sink::RegistryOutboundSink;
@@ -19,10 +20,39 @@ use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ids::TurnId;
-use crate::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
+use crate::turn::control::{Admission, Canceller, Denied, Entered, Owner, SlotGuard, SlotKey};
+use crate::turn::{
+    audit_turn_cancel, run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps,
+    TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE,
+};
 
 pub type SessionStream =
     Pin<Box<dyn Stream<Item = Result<CoordinatorMsg, Status>> + Send + 'static>>;
+
+/// The code every setup failure has always carried (verification, dedupe store, conversation).
+pub const SETUP_FAILED_CODE: &str = "turn_setup_failed";
+/// The one generic text for "this channel's verification could not be satisfied".
+pub const VERIFIED_IDENTITY_UNAVAILABLE: &str =
+    "this channel requires verified identity, which is not available";
+pub const CONVERSATION_BUSY_CODE: &str = "conversation_busy";
+pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pending messages; wait for the current turn to finish and try again";
+/// The wire text when one message's PREPARE phase exceeded `TurnControl::prepare_timeout`.
+pub const SETUP_TIMED_OUT_MESSAGE: &str = "setting up this turn took too long";
+pub const DUPLICATE_DELIVERY_CODE: &str = "duplicate_delivery";
+pub const DUPLICATE_DELIVERY_MESSAGE: &str = "duplicate delivery ignored";
+pub const NOTHING_TO_CANCEL_CODE: &str = "nothing_to_cancel";
+pub const NOTHING_TO_CANCEL_MESSAGE: &str = "there is nothing to cancel";
+pub const UNSUPPORTED_CONTROL_CODE: &str = "unsupported_control";
+pub const UNSUPPORTED_CONTROL_MESSAGE: &str = "unsupported control request";
+pub const CANCEL_NOT_SUPPORTED_CODE: &str = "cancel_not_supported";
+pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this channel";
+/// A queued message whose admitting channel credential was revoked/rotated before it got its
+/// turn (G5a final review): it is ended, never run.
+pub const SESSION_REVOKED_CODE: &str = "session_revoked";
+pub const SESSION_REVOKED_MESSAGE: &str =
+    "the channel credential that sent this message was revoked";
+/// The success ack of a CANCEL (R4): a plain End, no error.
+pub const CANCEL_ACK_TEXT: &str = "cancelled";
 
 pub struct ChannelServiceImpl {
     registry: Arc<ConnectionRegistry>,
@@ -278,6 +308,7 @@ async fn handle_connection_body(
         }
     }
 
+    let gate = gate::SeqGate::default();
     // W2 (review follow-up): a rotated/deleted channel instance's live
     // session must not keep processing frames on the old credential
     // forever -- `registry::revoke` cancels `cancel` after such a write
@@ -320,17 +351,20 @@ async fn handle_connection_body(
                 match msg {
                     Some(Ok(msg)) => {
                         if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
-                            // Each Inbound runs its own turn concurrently --
-                            // this loop's only job is reading the next frame
-                            // off the wire, never blocking on one turn's
-                            // completion before the next Inbound (possibly
-                            // for a different conversation) can start.
+                            // Each Inbound still runs in its own task (verification runs in
+                            // parallel, and this loop never blocks on a turn), but its ordering
+                            // slot is reserved HERE, in arrival order, so everything with a wire
+                            // or registry effect happens in arrival order (spec R1).
+                            let slot = gate.reserve();
                             tokio::spawn(handle_inbound(
-                                registry.clone(),
                                 deps.clone(),
                                 sink.clone(),
-                                instance_id.clone(),
+                                Origin {
+                                    instance_id: instance_id.clone(),
+                                    verified_hash: verified_hash.clone(),
+                                },
                                 inbound_msg,
+                                slot,
                             ));
                         }
                         // Ack/Error: read and discarded, matching Task 1's
@@ -345,122 +379,29 @@ async fn handle_connection_body(
     // only clears the sender if this session is still the attached one).
 }
 
-/// Architecture §7 steps 1-4: resolve the principal from the channel-native
-/// identity, load-or-create the conversation, then hand off to `run_turn`
-/// for steps 5-10. A principal with no linked `identity` row, or a
-/// conversation the store fails to load/create, ends the turn with an
-/// error delivered straight to the channel -- never a silent drop -- but
-/// neither ever reaches `run_turn` (there is no `TurnContext` to give it
-/// yet), so both are reported directly through the registry instead of
-/// through `sink`.
-///
-/// Task 10 fix: wrapped in `catch_unwind`. If a panic happens after
-/// `sink.bind_turn` but before `run_turn` sends its `OutboundEnd`, the
-/// adapter would otherwise get no `OutboundStart`, no `OutboundEnd` and no
-/// error -- it would simply wait forever, which is exactly the "silent
-/// drop" this codebase's design forbids. `bound` records whether
-/// `bind_turn` was reached before the panic; if so, this releases the
-/// adapter with a terminal error itself, in the same
-/// `turn_error`/`turn_setup_failed` wire shape `sink.rs` already uses.
-async fn handle_inbound(
-    registry: Arc<ConnectionRegistry>,
-    deps: Arc<TurnDeps>,
-    sink: Arc<RegistryOutboundSink>,
+/// The session an `Inbound` arrived on: its channel instance and the credential hash that session
+/// verified with (re-checked at dequeue, so a queued message dies with a revoked credential).
+struct Origin {
     instance_id: String,
-    inbound: Inbound,
-) {
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    let bound = Arc::new(AtomicBool::new(false));
-
-    let result = AssertUnwindSafe(handle_inbound_body(
-        registry,
-        deps,
-        sink.clone(),
-        instance_id.clone(),
-        inbound,
-        turn_id.clone(),
-        bound.clone(),
-    ))
-    .catch_unwind()
-    .await;
-
-    if let Err(panic) = result {
-        let message = crate::panic_message(&*panic);
-        tracing::error!(
-            turn_id = %turn_id,
-            instance_id = %instance_id,
-            panic = %message,
-            "PANIC in handle_inbound -- recovered; this is an operational emergency: investigate the root cause."
-        );
-        if bound.load(Ordering::SeqCst) {
-            // Generic on the wire, detail in the log above -- the same rule
-            // `run_turn` and the identity/conversation failure paths follow,
-            // and that `broker::proxy`'s `opaque_error` enforces. A panic
-            // payload is arbitrary internal text (file paths, struct
-            // contents, assertion messages) and is exactly the kind of
-            // reconnaissance material that must not reach a party outside
-            // the coordinator.
-            let _ = sink
-                .send_end(
-                    &turn_id,
-                    "",
-                    Some("internal error".to_string()),
-                    crate::turn::OutboundRich::default(),
-                )
-                .await;
-        }
-    }
+    verified_hash: String,
 }
 
-async fn handle_inbound_body(
-    registry: Arc<ConnectionRegistry>,
-    deps: Arc<TurnDeps>,
-    sink: Arc<RegistryOutboundSink>,
-    instance_id: String,
-    inbound: Inbound,
-    turn_id: String,
-    bound: Arc<AtomicBool>,
-) {
-    // Architecture spec §7 step 2 / M2c spec §2, superseded by M2d spec
-    // §3-§4 (risk 13): the channel's manifest declares an explicit
-    // `verification` scheme (`none` | `oidc_jwt` | `matrix_event`) instead
-    // of a `verified_identity` boolean, and the coordinator dispatches on
-    // that scheme directly -- it never infers a scheme from whether a
-    // `signed_payload` happens to be present. Previously a presented
-    // signed_payload was always run through OIDC verification, even on a
-    // channel that didn't require it, on the theory that a deliberately
-    // broken token was a signal worth rejecting for; that binding rule is
-    // now expressed per-scheme instead: a `none` channel has no scheme to
-    // check a payload against at all, so it rejects outright rather than
-    // guessing `oidc_jwt`.
-    //
-    // This retired M2a's fail-closed placeholder guard, which refused every
-    // turn on a verified_identity=true channel outright because no
-    // verification existed at all. See git history for that guard's own
-    // comment; `verify_and_resolve_oidc_principal` below is the
-    // verification it was standing in for.
-    let verification = match kubeclaw_store::channel_verification(&deps.pool, &instance_id).await {
-        Ok(v) => v,
-        Err(e) => {
-            // Fail closed here too: if we cannot determine this channel's
-            // verification scheme, we must not assume it is `none`.
-            tracing::error!(
-                error = %e,
-                instance_id = %instance_id,
-                "could not determine this channel's verification scheme; \
-                 refusing the turn rather than assuming it does not require one"
-            );
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                "this channel requires verified identity, which is not available",
-            );
-            return;
-        }
-    };
+/// What `verify_inbound` proved about an `Inbound`.
+struct Verified {
+    principal: kubeclaw_store::PrincipalId,
+    signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook>,
+}
 
-    let mut signed_webhook_ctx: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
+/// Architecture §7 steps 2-3, unchanged: resolves the principal for `verification`'s
+/// scheme or refuses. Every `Err` is a fixed, wire-safe text (the detail went to the log
+/// at the failure site, exactly as before this was split out of `handle_inbound_body`).
+async fn verify_inbound(
+    deps: &TurnDeps,
+    instance_id: &str,
+    verification: kubeclaw_store::Verification,
+    inbound: &Inbound,
+) -> Result<Verified, &'static str> {
+    let mut signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
     let principal = match verification {
         kubeclaw_store::Verification::None => {
             if !inbound.signed_payload.is_empty() {
@@ -472,13 +413,7 @@ async fn handle_inbound_body(
                     "rejecting turn: a signed_payload was presented on a channel with no \
                      verification scheme"
                 );
-                reject(
-                    &registry,
-                    &instance_id,
-                    &turn_id,
-                    "this channel does not accept signed payloads",
-                );
-                return;
+                return Err("this channel does not accept signed payloads");
             }
             let provider = format!("channel:{instance_id}");
             match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
@@ -500,18 +435,12 @@ async fn handle_inbound_body(
                     // to a party outside the coordinator -- send a generic,
                     // stable message instead.
                     tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
-                    reject(
-                        &registry,
-                        &instance_id,
-                        &turn_id,
-                        "looking up identity failed",
-                    );
-                    return;
+                    return Err("looking up identity failed");
                 }
             }
         }
         kubeclaw_store::Verification::OidcJwt => {
-            match verify_and_resolve_oidc_principal(&deps, &inbound.signed_payload).await {
+            match verify_and_resolve_oidc_principal(deps, &inbound.signed_payload).await {
                 Ok(p) => p,
                 Err(e) => {
                     // A failed verification never downgrades to anonymous --
@@ -525,13 +454,7 @@ async fn handle_inbound_body(
                         instance_id = %instance_id,
                         "rejecting turn: identity verification failed"
                     );
-                    reject(
-                        &registry,
-                        &instance_id,
-                        &turn_id,
-                        "this channel requires verified identity, which is not available",
-                    );
-                    return;
+                    return Err(VERIFIED_IDENTITY_UNAVAILABLE);
                 }
             }
         }
@@ -555,13 +478,7 @@ async fn handle_inbound_body(
                     instance_id = %instance_id,
                     "rejecting turn: no matrix event_id (signed_payload) was presented"
                 );
-                reject(
-                    &registry,
-                    &instance_id,
-                    &turn_id,
-                    "this channel requires verified identity, which is not available",
-                );
-                return;
+                return Err(VERIFIED_IDENTITY_UNAVAILABLE);
             }
             let event_id = match std::str::from_utf8(&inbound.signed_payload) {
                 Ok(s) => s,
@@ -571,13 +488,7 @@ async fn handle_inbound_body(
                         instance_id = %instance_id,
                         "rejecting turn: matrix signed_payload is not valid UTF-8"
                     );
-                    reject(
-                        &registry,
-                        &instance_id,
-                        &turn_id,
-                        "this channel requires verified identity, which is not available",
-                    );
-                    return;
+                    return Err(VERIFIED_IDENTITY_UNAVAILABLE);
                 }
             };
             let Some(verifier) = deps.matrix.as_deref() else {
@@ -585,13 +496,7 @@ async fn handle_inbound_body(
                     instance_id = %instance_id,
                     "rejecting turn: no Matrix verifier is configured for this coordinator"
                 );
-                reject(
-                    &registry,
-                    &instance_id,
-                    &turn_id,
-                    "this channel requires verified identity, which is not available",
-                );
-                return;
+                return Err(VERIFIED_IDENTITY_UNAVAILABLE);
             };
 
             let claim = crate::auth::matrix::MatrixClaim {
@@ -608,8 +513,7 @@ async fn handle_inbound_body(
                     instance_id = %instance_id,
                     "rejecting turn: matrix event verification failed"
                 );
-                reject(&registry, &instance_id, &turn_id, "verification failed");
-                return;
+                return Err("verification failed");
             }
 
             // M14: the principal is the linked user or anonymous -- never
@@ -623,13 +527,7 @@ async fn handle_inbound_body(
                 Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
                 Err(e) => {
                     tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
-                    reject(
-                        &registry,
-                        &instance_id,
-                        &turn_id,
-                        "looking up identity failed",
-                    );
-                    return;
+                    return Err("looking up identity failed");
                 }
             }
         }
@@ -646,12 +544,12 @@ async fn handle_inbound_body(
         // put on the wire, so a captured/forged delivery (or a
         // misconfigured instance, R-SW7) cannot learn why it was refused.
         kubeclaw_store::Verification::SignedWebhook => {
-            match crate::auth::signed_webhook::verify_signed_webhook(&deps, &instance_id, &inbound)
+            match crate::auth::signed_webhook::verify_signed_webhook(deps, instance_id, inbound)
                 .await
             {
                 Ok(v) => {
                     let p = v.principal;
-                    signed_webhook_ctx = Some(v);
+                    signed_webhook = Some(v);
                     p
                 }
                 Err(reject_reason) => {
@@ -660,122 +558,567 @@ async fn handle_inbound_body(
                         instance_id = %instance_id,
                         "rejecting turn: signed_webhook verification failed"
                     );
-                    reject(
-                        &registry,
-                        &instance_id,
-                        &turn_id,
-                        "this channel requires verified identity, which is not available",
-                    );
-                    return;
+                    return Err(VERIFIED_IDENTITY_UNAVAILABLE);
                 }
             }
         }
     };
 
-    // M2d spec §3-§4 (M7): dedupe only after verification has succeeded --
-    // never before, so a rejected/forged delivery can never burn a real
-    // key (every failure path above already `return`ed). `dedupe_key`
-    // returning `Ok(None)` (a non-matrix channel with no idempotency_key)
-    // means there is nothing to gate on at all: preserves current
-    // behaviour for adapters that never send one, rather than treating an
-    // empty string as a real, collidable key. `Err` (fix round 1: an
-    // unreadable `matrix_event` signed_payload) fails closed -- reject,
-    // same as every other verification failure above, never let it
-    // through ungated.
-    //
-    // Fix round 1 (quality review, Critical): what happens between here and
-    // the turn starting matters just as much as the gate itself --
-    // `dedupe_key_for_release` stays in scope past this block precisely so
-    // the conversation-load failure path below can undo the insert.
-    //   (a) pre-turn failure (e.g. `load_or_create_conversation` errors,
-    //       below): the key is released. Nothing observable happened for
-    //       this delivery -- no reply was sent, no tool ran -- so a future
-    //       redelivery of the same key must be free to try again.
-    //   (b) the turn has started (`sink.bind_turn`/`run_turn`, further
-    //       below), even if it then errors: the key is never released. By
-    //       then tools may already have executed and the caller has
-    //       already received a reply (a normal result or `run_turn`'s own
-    //       generic error) -- that delivery is handled, permanently, and
-    //       an automatic redelivery must not replay it and risk
-    //       double-executing those side effects. Resending requires a new
-    //       message (a new dedupe key), not a bare retry.
-    //   (c) the residual gap: a coordinator crash strictly between the
-    //       `mark_inbound_seen` insert and the turn actually starting
-    //       (before `sink.bind_turn`) leaves the key burned with nothing
-    //       ever having run for it -- a redelivery in that exact window is
-    //       dropped forever. Accepted risk: no observable action was lost
-    //       (nothing ran), only the chance to retry automatically: an
-    //       operator/adapter-level resend with a new idempotency_key still
-    //       recovers it.
-    let dedupe_key_for_release = match dedupe_key(
-        verification,
-        &inbound,
-        signed_webhook_ctx.as_ref(),
-    ) {
+    Ok(Verified {
+        principal,
+        signed_webhook,
+    })
+}
+
+/// The outcome of the parallel PREPARE phase (spec §4.2 steps 1-6): data only, no
+/// registry or wire effect yet.
+enum Admit {
+    Refuse { code: &'static str, message: String },
+    Cancel { owner: Owner, idem: Option<String> },
+    Message(Accepted),
+}
+
+struct Accepted {
+    owner: Owner,
+    principal: kubeclaw_store::PrincipalId,
+    /// The verified dedupe key; `None` = nothing to gate on.
+    idem: Option<String>,
+    text: String,
+    attachments: Vec<AttachmentRef>,
+}
+
+impl Admit {
+    fn refuse(code: &'static str, message: &str) -> Admit {
+        Admit::Refuse {
+            code,
+            message: message.to_string(),
+        }
+    }
+}
+
+/// May a CANCEL be honoured on a channel with this verification scheme? Only where `control`
+/// is bound to what the scheme authenticates (spec D8, §7). Exhaustive on purpose: a new
+/// scheme is a compile error here, never a silent default.
+fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
+    match verification {
+        // No signed message exists to capture and replay; the adapter is already the authority
+        // for identity and text on a `none` channel.
+        kubeclaw_store::Verification::None => true,
+        // oidc_jwt: the ID token authenticates identity only; matrix_event: the event id
+        // authenticates room, sender and body; signed_webhook: the HMAC covers the signed
+        // request body. `control` is part of none of them, so a captured signed message could
+        // be replayed as a cancel.
+        kubeclaw_store::Verification::OidcJwt
+        | kubeclaw_store::Verification::MatrixEvent
+        | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
+fn unsupported_control(instance_id: &str, raw: i32) -> Admit {
+    // debug, not warn: any adapter (or user it relays for) can send arbitrary values, so this
+    // must not be a log-flooding lever; the refusal itself is the visible signal.
+    tracing::debug!(
+        instance_id = %instance_id, control = raw,
+        "refusing an inbound with an unknown control value"
+    );
+    Admit::refuse(UNSUPPORTED_CONTROL_CODE, UNSUPPORTED_CONTROL_MESSAGE)
+}
+
+async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit {
+    // Spec D7: a value we do not know is refused BEFORE any verification or lookup (fail
+    // closed); it is never treated as NONE.
+    let control = match Control::try_from(inbound.control) {
+        Ok(c) => c,
+        Err(_) => return unsupported_control(instance_id, inbound.control),
+    };
+    let verification = match kubeclaw_store::channel_verification(&deps.pool, instance_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            // Fail closed: if we cannot determine this channel's verification scheme we
+            // must not assume it is `none`.
+            tracing::error!(
+                error = %e,
+                instance_id = %instance_id,
+                "could not determine this channel's verification scheme; \
+                 refusing the turn rather than assuming it does not require one"
+            );
+            return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
+        }
+    };
+    // Spec D8, §7: decided from the scheme alone, before any broker call and before any lookup
+    // of turns, so the refusal is identical for every caller and cannot be used to probe turns.
+    if control == Control::Cancel && !cancel_covered(verification) {
+        return Admit::refuse(CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE);
+    }
+    let verified = match verify_inbound(deps, instance_id, verification, inbound).await {
+        Ok(v) => v,
+        Err(message) => return Admit::refuse(SETUP_FAILED_CODE, message),
+    };
+    let owner = Owner::new(verified.principal, &inbound.native_identity);
+    let idem = match dedupe_key(verification, inbound, verified.signed_webhook.as_ref()) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, instance_id = %instance_id, "computing the inbound dedupe key failed");
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                "this channel requires verified identity, which is not available",
-            );
-            return;
+            return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
         }
     };
-    if let Some(key) = &dedupe_key_for_release {
-        match kubeclaw_store::inbound::mark_inbound_seen(&deps.pool, &instance_id, key).await {
-            Ok(true) => {}
-            Ok(false) => {
-                // Ack by doing nothing further: no reject, no turn. The
-                // adapter already got (or will get, on its own retry/redelivery
-                // logic) whatever ack it needs from the transport layer --
-                // this is not that ack, it is simply "there is nothing left
-                // to do for this frame".
-                tracing::debug!(
-                    instance_id = %instance_id,
-                    dedupe_key = %key,
-                    "dropping duplicate inbound delivery"
-                );
-                return;
-            }
-            Err(e) => {
-                // Fail closed: an inbound we cannot prove is new must not
-                // start a turn, exactly like every other failure path in
-                // this function. Detail to the log, a generic message on
-                // the wire (same rule as the identity/conversation errors
-                // below).
-                tracing::error!(error = %e, instance_id = %instance_id, "inbound dedupe check failed");
-                reject(
-                    &registry,
+    if control == Control::Cancel {
+        // `text` and `attachments` are ignored on a CANCEL. A NON-EMPTY idempotency key is
+        // deduplicated like any Inbound (an adapter's at-least-once replay of a delivered cancel
+        // must not cancel the owner's NEXT turn); an empty key is not (spec §14 C2).
+        return Admit::Cancel { owner, idem };
+    }
+    // V7: for signed_webhook the text is always the VERIFIED body's `text_pointer`
+    // value; every other scheme keeps the adapter's claim.
+    let text = verified
+        .signed_webhook
+        .as_ref()
+        .map(|c| c.text.clone())
+        .unwrap_or_else(|| inbound.text.clone());
+    Admit::Message(Accepted {
+        owner,
+        principal: verified.principal,
+        idem,
+        text,
+        attachments: inbound.attachments.clone(),
+    })
+}
+
+/// How one reply ends.
+enum Reply<'a> {
+    Error { code: &'a str, message: &'a str },
+    Ack(&'a str),
+}
+
+/// Binds `turn_id` to the instance and emits its `OutboundStart` (spec R2). Called inside
+/// the sequenced section, so the Start of every accepted/refused `Inbound` is emitted in
+/// arrival order. `bound` tells `handle_inbound`'s panic handler the turn is now the
+/// sink's concern.
+async fn accept(
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: &str,
+    bound: &AtomicBool,
+) {
+    sink.bind_turn(turn_id, instance_id);
+    bound.store(true, Ordering::SeqCst);
+    if let Err(e) = sink.send_start(turn_id, conversation_ref).await {
+        tracing::error!(error = %e, turn_id = %turn_id, "delivering an OutboundStart failed");
+    }
+}
+
+/// Sends the one End of a refused/failed turn; a delivery failure is logged, never propagated.
+async fn end_coded(sink: &RegistryOutboundSink, turn_id: &str, code: &str, message: &str) {
+    log_end_failure(turn_id, sink.send_end_coded(turn_id, code, message).await);
+}
+
+/// Sends the success ack End of a CANCEL (plain text, no error).
+async fn end_ack(sink: &RegistryOutboundSink, turn_id: &str, text: &str) {
+    log_end_failure(
+        turn_id,
+        sink.send_end(turn_id, text, None, OutboundRich::default())
+            .await,
+    );
+}
+
+fn log_end_failure<T>(turn_id: &str, result: anyhow::Result<T>) {
+    if let Err(e) = result {
+        tracing::error!(error = %e, turn_id = %turn_id, "delivering an OutboundEnd failed");
+    }
+}
+
+/// A complete reply for an `Inbound` that never becomes a turn: Start, then End.
+async fn respond(
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: &str,
+    bound: &AtomicBool,
+    reply: Reply<'_>,
+) {
+    accept(sink, instance_id, turn_id, conversation_ref, bound).await;
+    match reply {
+        Reply::Error { code, message } => end_coded(sink, turn_id, code, message).await,
+        Reply::Ack(text) => end_ack(sink, turn_id, text).await,
+    }
+}
+
+/// Spec R6 step: records the dedupe key as seen. `Proceed` also when there is no key.
+enum Seen {
+    Proceed,
+    Duplicate,
+    Failed,
+}
+
+async fn record_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>) -> Seen {
+    let Some(key) = idem else {
+        return Seen::Proceed;
+    };
+    match kubeclaw_store::inbound::mark_inbound_seen(&deps.pool, instance_id, key).await {
+        Ok(true) => Seen::Proceed,
+        Ok(false) => {
+            tracing::debug!(
+                instance_id = %instance_id,
+                dedupe_key = ?key,
+                "dropping duplicate inbound delivery"
+            );
+            Seen::Duplicate
+        }
+        Err(e) => {
+            // Fail closed: an inbound we cannot prove is new must not start a turn.
+            tracing::error!(error = %e, instance_id = %instance_id, "inbound dedupe check failed");
+            Seen::Failed
+        }
+    }
+}
+
+const DEDUPE_FAILED_MESSAGE: &str = "checking inbound deduplication failed";
+
+/// Task 10 fix (kept): wrapped in `catch_unwind`. If a panic happens after `accept` but
+/// before `run_turn` sends its `OutboundEnd`, the adapter would otherwise wait forever
+/// after its `OutboundStart`; `bound` says whether the turn is the sink's concern and, if
+/// so, this releases the adapter with a terminal error itself. The `SeqSlot` and the
+/// `SlotGuard` are dropped by the unwind.
+async fn handle_inbound(
+    deps: Arc<TurnDeps>,
+    sink: Arc<RegistryOutboundSink>,
+    origin: Origin,
+    inbound: Inbound,
+    slot: gate::SeqSlot,
+) {
+    let instance_id = origin.instance_id.clone();
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let bound = Arc::new(AtomicBool::new(false));
+
+    let result = AssertUnwindSafe(handle_inbound_body(
+        deps,
+        sink.clone(),
+        origin,
+        inbound,
+        turn_id.clone(),
+        bound.clone(),
+        slot,
+    ))
+    .catch_unwind()
+    .await;
+
+    if let Err(panic) = result {
+        let message = crate::panic_message(&*panic);
+        tracing::error!(
+            turn_id = %turn_id,
+            instance_id = %instance_id,
+            panic = %message,
+            "PANIC in handle_inbound -- recovered; this is an operational emergency: investigate the root cause."
+        );
+        if bound.load(Ordering::SeqCst) {
+            // Generic on the wire, detail in the log above (a panic payload is arbitrary
+            // internal text). A second End for a turn that already ended is unroutable.
+            let _ = sink
+                .send_end(
+                    &turn_id,
+                    "",
+                    Some("internal error".to_string()),
+                    OutboundRich::default(),
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_inbound_body(
+    deps: Arc<TurnDeps>,
+    sink: Arc<RegistryOutboundSink>,
+    origin: Origin,
+    inbound: Inbound,
+    turn_id: String,
+    bound: Arc<AtomicBool>,
+    slot: gate::SeqSlot,
+) {
+    let Origin {
+        instance_id,
+        verified_hash,
+    } = origin;
+    // PREPARE (parallel): no registry or wire effect.
+    // Bounded: this runs while this message holds its session ordering slot, so a stuck
+    // verifier or database call must not block every later message of the session forever.
+    let admit = match tokio::time::timeout(
+        deps.turn_control.prepare_timeout(),
+        prepare(&deps, &instance_id, &inbound),
+    )
+    .await
+    {
+        Ok(admit) => admit,
+        Err(_) => {
+            tracing::error!(
+                instance_id = %instance_id,
+                turn_id = %turn_id,
+                timeout_secs = deps.turn_control.prepare_timeout().as_secs_f64(),
+                "refusing an inbound: its verification/setup did not finish in time"
+            );
+            Admit::refuse(SETUP_FAILED_CODE, SETUP_TIMED_OUT_MESSAGE)
+        }
+    };
+    let conversation_ref = inbound.conversation_ref;
+
+    // SEQUENCED: every effect below happens in arrival order (spec R1).
+    slot.wait_turn().await;
+    let m = match admit {
+        Admit::Refuse { code, message } => {
+            respond(
+                &sink,
+                &instance_id,
+                &turn_id,
+                &conversation_ref,
+                &bound,
+                Reply::Error {
+                    code,
+                    message: &message,
+                },
+            )
+            .await;
+            return;
+        }
+        Admit::Cancel { owner, idem } => {
+            let key = SlotKey::new(&instance_id, &conversation_ref);
+            let nothing = Reply::Error {
+                code: NOTHING_TO_CANCEL_CODE,
+                message: NOTHING_TO_CANCEL_MESSAGE,
+            };
+            // Exactly one reply to every CANCEL, on its own turn id (spec R4). Silence is never
+            // success; a stranger and "nothing running" get the identical error. The key (if
+            // any) is recorded BEFORE the cancel is applied; a replay of an already-seen key is
+            // answered `nothing_to_cancel` (this delivery cancelled nothing) and has no effect.
+            let reply = match record_seen(&deps, &instance_id, &idem).await {
+                Seen::Duplicate => nothing,
+                Seen::Failed => Reply::Error {
+                    code: SETUP_FAILED_CODE,
+                    message: DEDUPE_FAILED_MESSAGE,
+                },
+                Seen::Proceed => {
+                    // Same code path the admin cancel uses for a queued turn (spec D11): the
+                    // owner's running turn is cancelled, the owner's queued messages removed.
+                    let report = deps.turn_control.cancel_for_owner(
+                        &key,
+                        &owner,
+                        Canceller::Principal(owner.principal()),
+                    );
+                    if report.any() {
+                        Reply::Ack(CANCEL_ACK_TEXT)
+                    } else {
+                        nothing
+                    }
+                }
+            };
+            respond(
+                &sink,
+                &instance_id,
+                &turn_id,
+                &conversation_ref,
+                &bound,
+                reply,
+            )
+            .await;
+            return;
+        }
+        Admit::Message(m) => m,
+    };
+    let key = SlotKey::new(&instance_id, &conversation_ref);
+    let admission = Admission {
+        turn_id: turn_id.clone(),
+        owner: m.owner.clone(),
+        idempotency_key: m.idem.clone(),
+    };
+    match deps.turn_control.enter(key, admission) {
+        // Dropped before any Start exists: silent, exactly like a DB duplicate (spec D3).
+        Entered::Duplicate => {
+            tracing::debug!(
+                instance_id = %instance_id,
+                conversation_ref = ?conversation_ref,
+                "dropping an inbound whose idempotency key is already running or queued"
+            );
+        }
+        Entered::Shutdown => {
+            // The coordinator is shutting down: nothing new is admitted (generic wire text).
+            respond(
+                &sink,
+                &instance_id,
+                &turn_id,
+                &conversation_ref,
+                &bound,
+                Reply::Error {
+                    code: crate::turn::TURN_ERROR_CODE,
+                    message: crate::turn::TURN_ERROR_MESSAGE,
+                },
+            )
+            .await;
+        }
+        Entered::Busy(reason) => {
+            // One wire text for every cause; the cause goes to the log only.
+            tracing::info!(
+                instance_id = %instance_id,
+                conversation_ref = ?conversation_ref,
+                reason = ?reason,
+                "refusing an inbound: conversation busy"
+            );
+            respond(
+                &sink,
+                &instance_id,
+                &turn_id,
+                &conversation_ref,
+                &bound,
+                Reply::Error {
+                    code: CONVERSATION_BUSY_CODE,
+                    message: CONVERSATION_BUSY_MESSAGE,
+                },
+            )
+            .await;
+        }
+        Entered::Running(guard) => match record_seen(&deps, &instance_id, &m.idem).await {
+            // The key was recorded by an earlier delivery: silent, no Start (spec R6).
+            Seen::Duplicate => {}
+            Seen::Failed => {
+                respond(
+                    &sink,
                     &instance_id,
                     &turn_id,
-                    "checking inbound deduplication failed",
-                );
-                return;
+                    &conversation_ref,
+                    &bound,
+                    Reply::Error {
+                        code: SETUP_FAILED_CODE,
+                        message: DEDUPE_FAILED_MESSAGE,
+                    },
+                )
+                .await;
+            }
+            Seen::Proceed => {
+                accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+                drop(slot);
+                run_accepted(
+                    &deps,
+                    &sink,
+                    &instance_id,
+                    &turn_id,
+                    conversation_ref,
+                    m,
+                    guard,
+                )
+                .await;
+            }
+        },
+        Entered::Queued(waiter) => {
+            accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+            drop(slot);
+            // DEQUEUE: wait for the slot (FIFO).
+            match waiter.wait().await {
+                // A queued message outlives a revoked credential's session unless re-checked
+                // here, BEFORE record_seen, quota or hooks (G5a final review): the credential
+                // that admitted it must still be current. Fail closed on a query error too.
+                Ok(guard)
+                    if !matches!(
+                        auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash)
+                            .await,
+                        Ok(true)
+                    ) =>
+                {
+                    tracing::warn!(
+                        instance_id = %instance_id,
+                        turn_id = %turn_id,
+                        "ending a queued message: the channel credential that admitted it is no \
+                         longer current (revoked, rotated, or not verifiable); slot released"
+                    );
+                    drop(guard);
+                    end_coded(
+                        &sink,
+                        &turn_id,
+                        SESSION_REVOKED_CODE,
+                        SESSION_REVOKED_MESSAGE,
+                    )
+                    .await;
+                }
+                Ok(guard) => match record_seen(&deps, &instance_id, &m.idem).await {
+                    Seen::Proceed => {
+                        run_accepted(
+                            &deps,
+                            &sink,
+                            &instance_id,
+                            &turn_id,
+                            conversation_ref,
+                            m,
+                            guard,
+                        )
+                        .await;
+                    }
+                    // The Start already went out (spec R2), so a duplicate is not silent here.
+                    Seen::Duplicate => {
+                        end_coded(
+                            &sink,
+                            &turn_id,
+                            DUPLICATE_DELIVERY_CODE,
+                            DUPLICATE_DELIVERY_MESSAGE,
+                        )
+                        .await;
+                    }
+                    Seen::Failed => {
+                        end_coded(&sink, &turn_id, SETUP_FAILED_CODE, DEDUPE_FAILED_MESSAGE).await;
+                    }
+                },
+                Err(Denied::Cancelled(by)) => {
+                    // An explicitly cancelled message must not be resurrected by an adapter
+                    // replay (spec R5): record its key, best-effort.
+                    if let Some(k) = &m.idem {
+                        if let Err(e) =
+                            kubeclaw_store::inbound::mark_inbound_seen(&deps.pool, &instance_id, k)
+                                .await
+                        {
+                            tracing::error!(error = %e, instance_id = %instance_id, "recording a cancelled queued message's dedupe key failed");
+                        }
+                    }
+                    audit_turn_cancel(&deps.pool, &turn_id, &by).await;
+                    end_coded(&sink, &turn_id, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE).await;
+                }
+                Err(Denied::Shutdown) => {
+                    end_coded(
+                        &sink,
+                        &turn_id,
+                        crate::turn::TURN_ERROR_CODE,
+                        crate::turn::TURN_ERROR_MESSAGE,
+                    )
+                    .await;
+                }
             }
         }
     }
+}
 
+/// Steps 12-13 of spec §4.2: conversation load/create, then `run_turn`, holding the slot
+/// until it returns (the guard is dropped last: after `on_turn_post` and the live-turn
+/// guard). The dedupe-key lifetime rules of M2d (a pre-turn failure releases the key; a
+/// turn that has started never does) are unchanged.
+async fn run_accepted(
+    deps: &Arc<TurnDeps>,
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: String,
+    m: Accepted,
+    guard: SlotGuard,
+) {
+    let _slot = guard;
     let conversation = match kubeclaw_store::conversation::load_or_create_conversation(
         &deps.pool,
-        &instance_id,
-        &inbound.conversation_ref,
+        instance_id,
+        &conversation_ref,
     )
     .await
     {
         Ok(c) => c,
         Err(e) => {
-            // (a) pre-turn failure: release the key (fix round 1) so a
-            // legitimate redelivery isn't permanently dropped -- nothing
-            // observable happened yet for this delivery. If the release
-            // itself fails, log it (never mask the original error) and
-            // still reject: the delivery is refused either way, the log
-            // line is what tells an operator the key may now be stuck.
-            if let Some(key) = &dedupe_key_for_release {
+            // (a) pre-turn failure: release the key so a legitimate redelivery is not
+            // permanently dropped. A failed release is logged, never masks the error.
+            if let Some(key) = &m.idem {
                 if let Err(release_err) =
-                    kubeclaw_store::inbound::release_inbound_seen(&deps.pool, &instance_id, key)
+                    kubeclaw_store::inbound::release_inbound_seen(&deps.pool, instance_id, key)
                         .await
                 {
                     tracing::error!(
@@ -786,52 +1129,26 @@ async fn handle_inbound_body(
                     );
                 }
             }
-            // Same reasoning as the identity-lookup error above: full
-            // detail to the log, a generic message on the wire.
             tracing::error!(error = %e, instance_id = %instance_id, "loading conversation failed");
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
+            end_coded(
+                sink,
+                turn_id,
+                SETUP_FAILED_CODE,
                 "loading conversation failed",
-            );
+            )
+            .await;
             return;
         }
     };
-
-    // Only from here on does this turn_id exist as far as `sink` is
-    // concerned -- bound immediately before the only call that can ever
-    // produce a `send_start`/`send_chunk`/`send_end` for it. `bound` is
-    // set in lockstep so `handle_inbound`'s panic handler above knows
-    // whether it needs to release this turn itself.
-    //
-    // (b) from this line on, the dedupe key (if any) is never released,
-    // even if `run_turn` below returns an error -- see the case (a)/(b)/(c)
-    // comment above the dedupe gate. A turn that has started may already
-    // have run tools or delivered a reply (including `run_turn`'s own
-    // generic error reply); an automatic redelivery must not replay it.
-    sink.bind_turn(&turn_id, &instance_id);
-    bound.store(true, Ordering::SeqCst);
     let ctx = TurnContext {
         conversation,
-        principal,
-        channel_instance: instance_id,
-        conversation_ref: inbound.conversation_ref,
-        turn_id: TurnId(turn_id),
+        principal: m.principal,
+        channel_instance: instance_id.to_string(),
+        conversation_ref,
+        turn_id: TurnId(turn_id.to_string()),
     };
-    // V7: for signed_webhook, the message text is always the VERIFIED
-    // body's `text_pointer` value -- the adapter's own `Inbound.text` is
-    // ignored, so a compromised adapter cannot pair genuinely-signed
-    // identity with forged text. Every other scheme keeps using the
-    // adapter's claim, unchanged.
-    let text = signed_webhook_ctx
-        .as_ref()
-        .map(|c| c.text.clone())
-        .unwrap_or(inbound.text);
-    if let Err(e) = run_turn(&deps, ctx, Some(text), inbound.attachments).await {
-        // `run_turn` itself only ever returns Err if `send_end` (its own
-        // terminal step) failed to send -- the turn's own outcome, success
-        // or failure, was already delivered before this point.
+    if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
+        // `run_turn` only returns Err if its own terminal `send_end` failed to send.
         tracing::error!(error = %e, "run_turn's own terminal delivery failed");
     }
 }
@@ -1028,25 +1345,6 @@ pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
     }
 }
 
-/// Delivers a bare `OutboundEnd` carrying `message` as an error, for the
-/// two failure paths above that occur before a `TurnContext` (and thus
-/// `run_turn`'s own error handling) exists at all.
-fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, message: &str) {
-    registry.route_end(
-        instance_id,
-        OutboundEnd {
-            turn_id: turn_id.to_string(),
-            text: String::new(),
-            attachments: vec![],
-            error: Some(WireError {
-                code: "turn_setup_failed".to_string(),
-                message: message.to_string(),
-            }),
-            ..Default::default()
-        },
-    );
-}
-
 #[cfg(test)]
 mod post_attach_decision_tests {
     use super::{post_attach_decision, PostAttachDecision};
@@ -1104,6 +1402,7 @@ mod dedupe_key_tests {
             ts: 0,
             signed_payload: signed_payload.to_vec(),
             signed_request: None,
+            control: 0,
         }
     }
 
@@ -1263,5 +1562,32 @@ mod session_guard_tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(registry.live_session_count("chan-1"), 0);
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{cancel_covered, Control};
+    use kubeclaw_store::Verification;
+
+    #[test]
+    fn only_a_none_channel_covers_cancel() {
+        assert!(cancel_covered(Verification::None));
+        for v in [
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+        ] {
+            assert!(!cancel_covered(v), "{v:?} must refuse CANCEL");
+        }
+    }
+
+    #[test]
+    fn control_values_parse_and_an_unknown_one_is_an_error_not_none() {
+        assert_eq!(Control::try_from(0), Ok(Control::None));
+        assert_eq!(Control::try_from(1), Ok(Control::Cancel));
+        assert!(Control::try_from(2).is_err());
+        assert!(Control::try_from(7).is_err());
+        assert!(Control::try_from(-1).is_err());
     }
 }

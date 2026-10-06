@@ -158,7 +158,77 @@ fn build_inbound(
         ts: now_millis(),
         signed_payload: Vec::new(),
         signed_request: None,
+        control: 0,
     }
+}
+
+/// How long `POST /cancel` waits for the coordinator's single reply to a CANCEL.
+const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A key no earlier or later cancel shares. The coordinator deduplicates a CANCEL carrying a
+/// non-empty key (a replay must not cancel the sender's next turn), so every `POST /cancel` is a
+/// distinct request and needs its own.
+fn fresh_cancel_key() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("cancel-{nanos}-{n}")
+}
+
+/// The CANCEL `Inbound` (docs/specs/2026-10-05-v2-turn-control.md §3): `text` and attachments are
+/// empty (the coordinator ignores them) and the idempotency key is FRESH per cancel (a non-empty
+/// key is deduplicated, spec §14 C2); `native_identity` is the raw platform id, exactly as
+/// `build_inbound` sends it.
+fn build_cancel(conversation: &str, user: &str) -> Inbound {
+    Inbound {
+        conversation_ref: conversation.to_string(),
+        native_identity: user.to_string(),
+        text: String::new(),
+        attachments: Vec::new(),
+        reply_to: String::new(),
+        idempotency_key: fresh_cancel_key(),
+        ts: now_millis(),
+        signed_payload: Vec::new(),
+        signed_request: None,
+        control: kubeclaw_proto::channel::Control::Cancel as i32,
+    }
+}
+
+/// The coordinator's positive ack text for a CANCEL that cancelled something (spec R4).
+const CANCEL_ACK_TEXT: &str = "cancelled";
+
+/// Success is the positive ack, never merely "no error": an unexpected reply must not read as success.
+fn cancel_succeeded(text: &str, error: &Option<String>) -> bool {
+    error.is_none() && text == CANCEL_ACK_TEXT
+}
+
+/// The coordinator answers EVERY CANCEL with exactly one End on its own turn id (spec R4):
+/// success `text = "cancelled"`, otherwise a coded error. No reply within `timeout` is `None`
+/// -- never inferred as success.
+async fn await_cancel_reply(
+    rx: &mut mpsc::Receiver<TurnEvent>,
+    timeout: Duration,
+) -> Option<(String, String, Option<String>)> {
+    tokio::time::timeout(timeout, async {
+        while let Some(ev) = rx.recv().await {
+            if let TurnEvent::Done {
+                turn_id,
+                text,
+                error,
+                ..
+            } = ev
+            {
+                return Some((turn_id, text, error));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Deserialize)]
@@ -410,12 +480,18 @@ impl TurnBinder {
     fn release(&self, turn_id: &str) {
         self.bound.lock().unwrap().remove(turn_id);
     }
+
+    /// Removes a waiter that will never be served (a `POST /cancel` that timed out), so a stale
+    /// entry cannot claim a LATER turn's first message from the FIFO.
+    fn forget_waiter(&self, tx: &mpsc::Sender<TurnEvent>) {
+        self.waiting.lock().unwrap().retain(|w| !w.same_channel(tx));
+    }
 }
 
 // ---------- HTTP surface ----------
 
 enum Outbox {
-    Inbound(Inbound),
+    Inbound(Box<Inbound>),
     Ack(Ack),
 }
 
@@ -435,6 +511,55 @@ struct MessageRequest {
     idempotency_key: String,
     #[serde(default)]
     attachments: Vec<AttachmentUpload>,
+}
+
+#[derive(Deserialize)]
+struct CancelRequest {
+    user: String,
+    conversation: String,
+}
+
+/// `POST /cancel`: asks the coordinator to cancel `user`'s running turn and queued messages in
+/// `conversation`. The reply says what the coordinator said: `cancelled: true` only on its
+/// positive ack; `false` with the coded error otherwise (e.g. `nothing_to_cancel`,
+/// `cancel_not_supported`); `504` when it never replied.
+async fn post_cancel(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CancelRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
+    state.turns.register_waiter(tx.clone());
+    state
+        .outbox_tx
+        .send(Outbox::Inbound(Box::new(build_cancel(
+            &req.conversation,
+            &req.user,
+        ))))
+        .await
+        .map_err(|_| {
+            state.turns.forget_waiter(&tx);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "coordinator link down".to_string(),
+            )
+        })?;
+    match await_cancel_reply(&mut rx, CANCEL_REPLY_TIMEOUT).await {
+        Some((turn_id, text, error)) => {
+            state.turns.release(&turn_id);
+            Ok(Json(serde_json::json!({
+                "cancelled": cancel_succeeded(&text, &error),
+                "text": text,
+                "error": error,
+            })))
+        }
+        None => {
+            state.turns.forget_waiter(&tx);
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "no reply from the coordinator to the cancel request".to_string(),
+            ))
+        }
+    }
 }
 
 type EventStream = BoxStream<'static, Result<Event, Infallible>>;
@@ -500,6 +625,7 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/message",
             post(post_message).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route("/cancel", post(post_cancel))
         .route("/healthz", get(healthz))
         .with_state(state)
 }
@@ -565,7 +691,7 @@ async fn post_message(
     );
     state
         .outbox_tx
-        .send(Outbox::Inbound(inbound))
+        .send(Outbox::Inbound(Box::new(inbound)))
         .await
         .map_err(|_| {
             (
@@ -734,7 +860,7 @@ async fn connect_once(
         let mut rx = outbox_rx.lock().await;
         while let Some(item) = rx.recv().await {
             yield match item {
-                Outbox::Inbound(i) => ChannelMsg { payload: Some(channel_msg::Payload::Inbound(i)) },
+                Outbox::Inbound(i) => ChannelMsg { payload: Some(channel_msg::Payload::Inbound(*i)) },
                 Outbox::Ack(a) => ChannelMsg { payload: Some(channel_msg::Payload::Ack(a)) },
             };
         }
@@ -844,6 +970,87 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- G5a cancel ----
+
+    #[test]
+    fn build_cancel_is_a_wellformed_cancel_inbound() {
+        let i = build_cancel("conv-1", "U1");
+        assert_eq!(i.control, kubeclaw_proto::channel::Control::Cancel as i32);
+        assert_eq!(
+            (i.conversation_ref.as_str(), i.native_identity.as_str()),
+            ("conv-1", "U1")
+        );
+        assert!(i.text.is_empty() && i.attachments.is_empty());
+        assert!(i.signed_payload.is_empty() && i.signed_request.is_none());
+    }
+
+    #[test]
+    fn every_cancel_carries_its_own_non_empty_idempotency_key() {
+        let a = build_cancel("conv-1", "U1");
+        let b = build_cancel("conv-1", "U1");
+        assert!(!a.idempotency_key.is_empty() && !b.idempotency_key.is_empty());
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+    }
+
+    #[test]
+    fn a_forgotten_waiter_does_not_claim_the_next_turn() {
+        let (tx1, _rx1) = mpsc::channel::<TurnEvent>(1);
+        let (tx2, _rx2) = mpsc::channel::<TurnEvent>(1);
+        // Positive control: without forgetting, the FIFO head claims the first message.
+        let kept = TurnBinder::default();
+        kept.register_waiter(tx1.clone());
+        kept.register_waiter(tx2.clone());
+        assert!(kept.resolve("t").unwrap().same_channel(&tx1));
+        // A waiter that will never be served (a cancel that timed out) is removed.
+        let binder = TurnBinder::default();
+        binder.register_waiter(tx1.clone());
+        binder.register_waiter(tx2.clone());
+        binder.forget_waiter(&tx1);
+        assert!(binder.resolve("t").unwrap().same_channel(&tx2));
+    }
+
+    #[test]
+    fn only_the_positive_ack_text_is_a_successful_cancel() {
+        // R4: success is the coordinator's ack, NOT the absence of an error.
+        assert!(cancel_succeeded("cancelled", &None));
+        assert!(
+            !cancel_succeeded("something else entirely", &None),
+            "no error is not enough"
+        );
+        assert!(!cancel_succeeded("", &None));
+        assert!(!cancel_succeeded(
+            "cancelled",
+            &Some("Error { code: \"nothing_to_cancel\" }".into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_without_a_reply_is_none_and_a_reply_is_returned() {
+        // Silence is NOT success (spec R4): no event within the timeout is `None`.
+        let (_tx, mut rx) = mpsc::channel::<TurnEvent>(1);
+        assert!(await_cancel_reply(&mut rx, Duration::from_millis(50))
+            .await
+            .is_none());
+        // Positive control: the coordinator's single reply End is returned.
+        let (tx, mut rx) = mpsc::channel::<TurnEvent>(1);
+        tx.send(TurnEvent::Done {
+            turn_id: "t1".into(),
+            text: "cancelled".into(),
+            error: None,
+            attachments: vec![],
+            consulted_links: vec![],
+        })
+        .await
+        .unwrap();
+        let (id, text, error) = await_cancel_reply(&mut rx, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            (id.as_str(), text.as_str(), error),
+            ("t1", "cancelled", None)
+        );
+    }
 
     // ---- reconnect backoff ----
 
@@ -1195,7 +1402,7 @@ mod tests {
             .try_recv()
             .expect("exactly one Inbound must have been sent");
         let inbound = match sent {
-            Outbox::Inbound(i) => i,
+            Outbox::Inbound(i) => *i,
             Outbox::Ack(_) => panic!("expected an Inbound, got an Ack"),
         };
         assert_eq!(inbound.attachments.len(), 2);

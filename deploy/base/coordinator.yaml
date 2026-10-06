@@ -37,7 +37,16 @@ metadata:
   labels:
     app: coordinator
 spec:
+  # MUST stay 1: per-conversation turn ordering, the turn queue and turn cancellation are in
+  # coordinator memory (docs/specs/2026-10-05-v2-turn-control.md D14, PROJECT-STATE risk 169).
+  # A second replica would run its own queue and break the one-turn-per-conversation guarantee.
   replicas: 1
+  # Recreate, never the default RollingUpdate: a rolling update starts the new pod BEFORE the old one
+  # stops, so two coordinators would briefly each hold their own (in-memory) turn queue and could run
+  # two turns of one conversation at once (risk 169). Recreate stops the old pod first; the cost is a
+  # short gap in service during an upgrade.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: coordinator

@@ -101,6 +101,7 @@ async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketA
         Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
         KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -698,6 +699,7 @@ fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
+        turn_control: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook: None,

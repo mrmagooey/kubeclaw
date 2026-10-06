@@ -32,6 +32,10 @@ protocol handling, not its HTTP surface.
   or unfurl, and neutralise your surface's markup and mention syntax in titles
   (section 6).
 - **Never decide who a user is**: send `native_identity` un-namespaced.
+- **Do not offer cancel on a verified channel.** The coordinator refuses `CONTROL_CANCEL` on
+  `oidc_jwt`, `matrix_event` and `signed_webhook` channels (`cancel_not_supported`), so a captured
+  signed message cannot be replayed as a cancel. See section 10, "Where it works", for how to know
+  your scheme and what to tell the user.
 
 ## 1. What an adapter is
 
@@ -79,6 +83,8 @@ An old adapter that never heard of field 6 simply does not declare it.
 
 ## 3. A turn on the wire
 
+- `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,
+  which can be long before its turn runs (section 10).
 - `OutboundStart` is always sent, even when `streaming=false`; it carries
   `conversation_ref`.
 - `OutboundChunk` frames are sent only if `Features.streaming` was declared at
@@ -88,8 +94,10 @@ An old adapter that never heard of field 6 simply does not declare it.
   end alone, and a streaming adapter should reconcile its rendered chunks with
   `text` at the end.
 - Exactly one `OutboundEnd` closes the turn. If it carries `error`
-  (`{code, message}`, code `turn_error`), the turn failed: `text` is empty and
-  no attachments or links are present; show the user the error message.
+  (`{code, message}`; the code says why, see section 10), the turn failed: `text` is empty and
+  no attachments or links are present. Show the user the error message, EXCEPT for the codes
+  section 10's table marks as not rendered (`duplicate_delivery`, and `unsupported_control`, which
+  is a bug in your adapter to fix, not to show).
 - `Presence` exists in the proto (typing indicator) but the coordinator does
   not send it today; ignoring it is correct.
 - `Ack` and `Error` frames from the adapter are read and discarded by the
@@ -189,7 +197,8 @@ same features.
 `signed_payload` / `signed_request` (OIDC JWT, Matrix event id, signed webhook)
 are presented raw; the coordinator verifies. A channel whose verification is
 `none` is capped by the unverified ceiling
-(`docs/specs/2026-09-29-v2-unverified-ceiling.md`).
+(`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
+coordinator honours a CANCEL from you: only `none` does (section 10, "Where it works").
 
 ## 9. Conformance
 
@@ -204,3 +213,118 @@ it rendered them): it proves protocol survival
 rendering. The rendering proof for your own surface is yours to write; see
 `conformance/channel/tests/reference_adapter.rs` for how the reference adapter
 does it.
+
+The suite also has one OPTIONAL check, `cancel_control_wellformed`, decided only if your adapter sends a
+control `Inbound` (a CANCEL, section 10): it must be `control = CONTROL_CANCEL` and carry no attachments.
+An adapter that never sends one is conformant.
+
+## 10. Ordering, cancel and the turn deadline
+
+Spec: `docs/specs/2026-10-05-v2-turn-control.md`. Risks 169-181.
+
+**One turn at a time per conversation.** The coordinator runs one turn per
+`(channel instance, conversation_ref)`. A further message in a busy conversation is
+accepted and queued, first in first out, up to 8, of which any ONE sender (principal; an unlinked user per
+native identity) may hold at most 4; the queue is in coordinator memory. A message's owner is fixed
+when it is accepted: if its sender is linked to a user while it waits, it stays owned as before and
+the newly linked user's CANCEL does not reach it.
+
+**Arrival order is per session.** The coordinator orders the messages of one session (one gRPC stream) in
+the order you sent them. If you reconnect in the middle of a burst, messages of the old and the new
+session can interleave; do not rely on cross-session order. A message whose verification is slow also
+delays later messages of the same session from being accepted, at most 30 s, after which it is refused
+`turn_setup_failed` and the next one proceeds (risk 177).
+
+- **`OutboundStart` means "accepted", not "running".** It is sent when a message is accepted,
+  in the order you sent your messages, so a queued message's Start can arrive long before its
+  first chunk. Bind each reply to its message by arrival order (as the reference adapter's
+  `TurnBinder` does) and by `turn_id` afterwards. Do not start a typing indicator at Start and
+  assume it is short.
+- **Every Inbound you send gets a Start and exactly one End**, including refusals and cancels.
+  The exception is a message the coordinator already knows (see Delivery below): it is dropped
+  with no Start, no End.
+- **Error codes** on `OutboundEnd.error.code`:
+
+  | code | meaning | render |
+  |---|---|---|
+  | `turn_error` | the turn failed (message is user-safe) | yes |
+  | `turn_setup_failed` | verification, dedupe store or conversation failed | yes |
+  | `conversation_busy` | the conversation's queue is full (8 waiting) or you already have 4 waiting; try again shortly (one user-facing text for both reasons) | yes |
+  | `turn_cancelled` | this message's turn was cancelled (running or queued) | yes |
+  | `turn_timed_out` | the turn exceeded the install's time limit and was stopped | yes |
+  | `nothing_to_cancel` | your CANCEL found nothing of yours running or queued | yes |
+  | `cancel_not_supported` | CANCEL is not available on this channel (see below) | yes |
+  | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
+  | `duplicate_delivery` | a queued message turned out to be a replay already handled | **no** |
+  | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
+
+**Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
+all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
+`native_identity` and `conversation_ref` are as for a message. CANCEL is only honoured on `none`
+channels, and there `signed_payload` MUST stay empty: a `none` channel refuses any message carrying
+one (`turn_setup_failed`), a CANCEL included. Old adapters never set the field and behave exactly as before.
+Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
+not ignored.
+
+- **Idempotency key.** A CANCEL carrying a NON-EMPTY `idempotency_key` is deduplicated exactly
+  like a message: the coordinator records the key when it applies the cancel, and a replay of the
+  same key has no effect (it still gets its one reply, `nothing_to_cancel`, because that delivery
+  cancelled nothing). This is what makes an at-least-once replay of a delivered cancel safe: it
+  cannot cancel the sender's NEXT turn. Use a FRESH key per cancel the user makes (the reference
+  `channel-http` does) and reuse it only when re-delivering that same cancel. An EMPTY key is not
+  deduplicated: every such CANCEL is applied. **Never blind-retry a cancel with a new key**: a
+  retry acts on whatever the sender has running or queued when it arrives, so it can cancel a
+  message sent after the first cancel. Wait for the End of the first CANCEL (below) instead.
+- **Every CANCEL is answered by exactly one End on its own `turn_id`.** `text = "cancelled"`
+  with no error means something of the sender's was cancelled; an error `nothing_to_cancel`
+  means nothing was. The cancelled turns separately end with their own `turn_cancelled`, so
+  render those; you may suppress the "cancelled" ack. Never infer success from silence.
+- **Who may cancel (owner authority).** Only the same verified principal as the turn. In a group
+  channel another member's CANCEL gets `nothing_to_cancel`, identical to "nothing is running" (no
+  oracle). Users the coordinator cannot link all share one anonymous principal, so for them the
+  coordinator also requires the same `native_identity`.
+- **Where it works.** The coordinator honours CANCEL only where the channel's verification
+  scheme covers the `control` field, so a captured signed message cannot be replayed as a cancel:
+
+  | verification | CANCEL |
+  |---|---|
+  | `none` | honoured (there is no signed message to replay) |
+  | `oidc_jwt` | refused, `cancel_not_supported` (the token proves identity only) |
+  | `matrix_event` | refused (the event id covers room, sender, body, not `control`) |
+  | `signed_webhook` | refused (the HMAC covers the request body, not `control`) |
+
+  On the refused schemes only the operator can cancel: `kubeclaw-admin turn cancel` (INSTALL,
+  "Operating turn control (G5a)"). What to do about it as an adapter author:
+  - **Learn your scheme from your own configuration.** The coordinator does not tell you at `Register`.
+    The operator chose the channel's `verification` when creating the instance, so give your adapter a
+    setting for it (the reference `channel-http` is a `none` channel and always offers cancel).
+  - **Do not offer cancel on `oidc_jwt`, `matrix_event` or `signed_webhook` channels**: hide or disable the
+    control rather than sending a CANCEL you know will be refused.
+  - **If you send one anyway** (or the operator changed the scheme), the reply is an End with
+    `cancel_not_supported` and the text `cancel is not available on this channel`. Show it, and tell the
+    user to ask an operator, who can cancel the turn with `kubeclaw-admin turn cancel <turn-id>`.
+- **Edge cases.** A second CANCEL that arrives while the first one's turn is still winding down
+  (cleanup, `on_turn_post`) gets `nothing_to_cancel`: benign, the first cancel is already in effect, so
+  do not treat it as a failure. An operator's `turn cancel` of a turn that is already ending is `404`
+  and an id that is not a UUID is `400` (INSTALL).
+- **Steering is cancel plus a new message.** Mid-turn injection is not supported (G5b).
+
+**Delivery guarantees.** Before a turn starts, a message lives only in coordinator memory and its
+`idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
+messages with the same keys: a message that had not started runs (at-least-once before start); one
+whose turn had started is dropped (at-most-once after start; a crash mid-turn loses that turn). How a
+replay looks on the wire depends on where the message was:
+- one that gets the conversation immediately and whose key is already recorded is dropped silently:
+  no Start, no End;
+- one that was QUEUED (you had already seen its Start) and then turns out to be a replay of a recorded
+  key ends with an `OutboundEnd` `duplicate_delivery` after its Start (do not render it), and the next
+  queued message starts.
+
+A message the user explicitly cancelled while queued is recorded and will not run again. A message
+refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued
+message whose session credential was revoked ends `session_revoked` and is not recorded either.
+
+**Deadline.** A turn is limited to `KUBECLAW_TURN_MAX_SECONDS` (default 3600), measured from when
+it starts running (queue time excluded); it then ends with `turn_timed_out`. Work that needs
+hours is not a turn. The operator sets the limit (INSTALL, "Operating turn control (G5a)"); it applies
+to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to about 10 s more.

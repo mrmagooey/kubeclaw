@@ -186,6 +186,7 @@ fn build_inbound(
         ts: now_millis(),
         signed_payload,
         signed_request: None,
+        control: 0,
     }
 }
 
@@ -483,7 +484,7 @@ impl TurnBinder {
 // ---------- HTTP surface ----------
 
 enum Outbox {
-    Inbound(Inbound),
+    Inbound(Box<Inbound>),
     Ack(Ack),
 }
 
@@ -640,7 +641,7 @@ async fn post_message(
     );
     state
         .outbox_tx
-        .send(Outbox::Inbound(inbound))
+        .send(Outbox::Inbound(Box::new(inbound)))
         .await
         .map_err(|_| {
             (
@@ -755,7 +756,7 @@ async fn connect_once(
         let mut rx = outbox_rx.lock().await;
         while let Some(item) = rx.recv().await {
             yield match item {
-                Outbox::Inbound(i) => ChannelMsg { payload: Some(channel_msg::Payload::Inbound(i)) },
+                Outbox::Inbound(i) => ChannelMsg { payload: Some(channel_msg::Payload::Inbound(*i)) },
                 Outbox::Ack(a) => ChannelMsg { payload: Some(channel_msg::Payload::Ack(a)) },
             };
         }

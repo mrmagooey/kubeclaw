@@ -22,6 +22,69 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 
+/// A cancel notification is best-effort and must never hold anything up.
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Sends `notifications/cancelled` for an in-flight `tools/call` if, and only if, the
+/// `call_tool` future is DROPPED while it is armed (spec R11): the turn was cancelled or hit
+/// its deadline. It is disarmed the moment `send` returns, success or error (the 30 s client
+/// timeout is an error, not a drop), and is never created for `initialize` (which a
+/// notification must not cancel). A capability may ignore the notification; the connection
+/// is dropped either way. The bearer token is the same one the call used (kept in memory
+/// only); the delegation header is NOT sent.
+struct CancelNotifier {
+    http: reqwest::Client,
+    endpoint: String,
+    token: String,
+    session_id: Option<String>,
+    request_id: u64,
+    armed: bool,
+}
+
+impl CancelNotifier {
+    fn body(request_id: u64) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": request_id, "reason": "turn cancelled" },
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelNotifier {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // No runtime (process shutdown): nothing can send it.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let http = self.http.clone();
+        let endpoint = std::mem::take(&mut self.endpoint);
+        let token = std::mem::take(&mut self.token);
+        let session = self.session_id.take();
+        let body = Self::body(self.request_id);
+        handle.spawn(async move {
+            let mut req = http
+                .post(&endpoint)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .timeout(CANCEL_NOTIFY_TIMEOUT)
+                .json(&body);
+            if let Some(sid) = session {
+                req = req.header(MCP_SESSION_HEADER, sid);
+            }
+            // Best-effort: the result is discarded.
+            let _ = req.send().await;
+        });
+    }
+}
+
 /// Ceiling on a single capability response body.
 ///
 /// The request timeout bounds how long a capability can hold the turn; this
@@ -59,12 +122,7 @@ impl HttpMcpClient {
         }
     }
 
-    /// Sends one JSON-RPC request and returns its `result` value plus any
-    /// `Mcp-Session-Id` the server handed back on THIS response — the
-    /// caller decides whether to carry it forward. An `error` member is
-    /// surfaced as an `Err` carrying the server's own message; an absent
-    /// `result` with no `error` either is malformed and also an `Err` —
-    /// never a silent empty value standing in for either case.
+    /// `send_with_id` with a freshly allocated request id.
     async fn send(
         &self,
         endpoint: &str,
@@ -75,6 +133,28 @@ impl HttpMcpClient {
         delegation: Option<&str>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_with_id(id, endpoint, token, method, params, session_id, delegation)
+            .await
+    }
+
+    /// Sends one JSON-RPC request and returns its `result` value plus any
+    /// `Mcp-Session-Id` the server handed back on THIS response — the
+    /// caller decides whether to carry it forward. An `error` member is
+    /// surfaced as an `Err` carrying the server's own message; an absent
+    /// `result` with no `error` either is malformed and also an `Err` —
+    /// never a silent empty value standing in for either case.
+    // ponytail: eight positional arguments is the honest shape here, as `build_job_spec`.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_with_id(
+        &self,
+        id: u64,
+        endpoint: &str,
+        token: &str,
+        method: &str,
+        params: serde_json::Value,
+        session_id: Option<&str>,
+        delegation: Option<&str>,
+    ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -288,8 +368,19 @@ impl CapabilityClient for HttpMcpClient {
     ) -> anyhow::Result<CallResult> {
         let session_id = self.initialize(endpoint, token).await?;
         let params = serde_json::json!({ "name": tool, "arguments": arguments });
-        let (result, _session_id) = self
-            .send(
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // Armed only while the request is in flight (spec R11).
+        let mut notifier = CancelNotifier {
+            http: self.http.clone(),
+            endpoint: endpoint.to_string(),
+            token: token.to_string(),
+            session_id: session_id.clone(),
+            request_id: id,
+            armed: true,
+        };
+        let sent = self
+            .send_with_id(
+                id,
                 endpoint,
                 token,
                 "tools/call",
@@ -297,7 +388,9 @@ impl CapabilityClient for HttpMcpClient {
                 session_id.as_deref(),
                 delegation,
             )
-            .await?;
+            .await;
+        notifier.disarm();
+        let (result, _session_id) = sent?;
 
         let content = result
             .get("content")
@@ -317,6 +410,16 @@ impl CapabilityClient for HttpMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cancel_notification_is_a_json_rpc_notification_naming_the_request() {
+        let b = CancelNotifier::body(42);
+        assert_eq!(b["jsonrpc"], "2.0");
+        assert_eq!(b["method"], "notifications/cancelled");
+        assert_eq!(b["params"]["requestId"], 42);
+        assert_eq!(b["params"]["reason"], "turn cancelled");
+        assert!(b.get("id").is_none(), "a notification has no id");
+    }
 
     #[test]
     fn decode_sse_response_parses_the_first_data_line() {

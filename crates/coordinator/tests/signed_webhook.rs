@@ -367,6 +367,7 @@ async fn spawn_server(
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
+        turn_control: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook,
@@ -604,6 +605,7 @@ fn signed_slack_event(
             ts: 0,
             signed_payload: vec![],
             signed_request: Some(SignedRequest { body, headers }),
+            control: 0,
         },
     }
 }
@@ -910,6 +912,7 @@ async fn a_missing_required_pointer_is_refused() {
         ts: 0,
         signed_payload: vec![],
         signed_request: Some(SignedRequest { body, headers }),
+        control: 0,
     };
     assert_turn_refused(addr, chan, inbound).await;
     let _ = registry;
@@ -1095,6 +1098,7 @@ async fn a_sibling_none_verification_channel_is_still_capped() {
         ts: 0,
         signed_payload: vec![],
         signed_request: None,
+        control: 0,
     };
     let end = run_inbound_and_capture_turn(addr, chan, inbound).await;
     assert!(end.error.is_none(), "expected success: {:?}", end.error);

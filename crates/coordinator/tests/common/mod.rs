@@ -199,6 +199,7 @@ pub fn test_deps(pool: PgPool) -> TurnDeps {
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
+        turn_control: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook: None,
@@ -302,6 +303,30 @@ pub async fn spawn_admin_server_with(
     catalog: Catalog,
     keyring: KeyRing,
 ) -> std::net::SocketAddr {
+    admin_server(
+        pool,
+        catalog,
+        keyring,
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+    )
+    .await
+}
+
+/// Like `spawn_admin_server`, but the admin surface reads/cancels the given `TurnControl`
+/// (the SAME registry a test also drives directly).
+pub async fn spawn_admin_server_with_turns(
+    pool: PgPool,
+    turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
+) -> std::net::SocketAddr {
+    admin_server(pool, Catalog::default(), KeyRing::generate("k1"), turns).await
+}
+
+async fn admin_server(
+    pool: PgPool,
+    catalog: Catalog,
+    keyring: KeyRing,
+    turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
@@ -309,6 +334,7 @@ pub async fn spawn_admin_server_with(
         Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
         keyring,
+        turns,
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -491,6 +517,8 @@ pub struct EndRecord {
     pub turn_id: String,
     pub text: String,
     pub error: Option<String>,
+    /// The wire error code when the End came through `send_end_coded`; `None` for `send_end`.
+    pub code: Option<String>,
     pub rich: OutboundRich,
 }
 
@@ -529,7 +557,23 @@ impl OutboundSink for RecordingSink {
             turn_id: turn_id.to_string(),
             text: text.to_string(),
             error,
+            code: None,
             rich,
+        });
+        Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
+    }
+    async fn send_end_coded(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.ends.lock().unwrap().push(EndRecord {
+            turn_id: turn_id.to_string(),
+            text: String::new(),
+            error: Some(message.to_string()),
+            code: Some(code.to_string()),
+            rich: OutboundRich::default(),
         });
         Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
     }
@@ -566,4 +610,52 @@ pub fn next_outbound_end(
         }
     }
     None
+}
+
+/// An LLM whose every `complete` call announces its number on `started`, then waits for a permit
+/// on `release` before answering "reply N" -- so a test decides exactly when each turn may finish
+/// (no sleeps). With no permit ever added it is a STALLED LLM: `started.recv()` is "the turn
+/// reached the LLM", and nothing completes.
+pub struct GatedLlm {
+    pub started: tokio::sync::mpsc::UnboundedSender<usize>,
+    pub release: Arc<tokio::sync::Semaphore>,
+    pub calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for GatedLlm {
+    async fn complete(
+        &self,
+        _req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let _ = self.started.send(n);
+        self.release
+            .acquire()
+            .await
+            .expect("semaphore open")
+            .forget();
+        let events = vec![
+            StreamEvent::TextDelta(format!("reply {n}")),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ];
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+pub fn gated() -> (
+    Arc<GatedLlm>,
+    tokio::sync::mpsc::UnboundedReceiver<usize>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let (started_tx, started) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let llm = Arc::new(GatedLlm {
+        started: started_tx,
+        release: release.clone(),
+        calls: Default::default(),
+    });
+    (llm, started, release)
 }

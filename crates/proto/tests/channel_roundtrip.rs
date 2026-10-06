@@ -1,6 +1,6 @@
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, CoordinatorMsg, Features, Inbound,
-    Link, OutboundEnd, SignedRequest,
+    channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, CoordinatorMsg, Features,
+    Inbound, Link, OutboundEnd, SignedRequest,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ fn inbound_survives_a_roundtrip() {
             ts: 1_757_000_000,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -53,6 +54,7 @@ fn inbound_with_a_signed_request_survives_a_roundtrip() {
                 body: br#"{"team_id":"T1","event":{"user":"U456","text":"hi"}}"#.to_vec(),
                 headers,
             }),
+            control: 0,
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -77,6 +79,7 @@ fn inbound_without_a_signed_request_still_roundtrips_to_none() {
         ts: 1,
         signed_payload: vec![],
         signed_request: None,
+        control: 0,
     };
     let bytes = msg.encode_to_vec();
     let back = Inbound::decode(&bytes[..]).expect("decode");
@@ -159,4 +162,36 @@ fn features_from_an_old_adapter_decode_as_consulted_links_false() {
     };
     let back = Features::decode(&new.encode_to_vec()[..]).unwrap();
     assert!(back.consulted_links);
+}
+
+#[test]
+fn inbound_control_roundtrips_defaults_to_none_and_an_unknown_value_survives_as_the_raw_integer() {
+    let cancel = Inbound {
+        conversation_ref: "C1".into(),
+        control: Control::Cancel as i32,
+        ..Default::default()
+    };
+    let back = Inbound::decode(&cancel.encode_to_vec()[..]).expect("decode");
+    assert_eq!(Control::try_from(back.control), Ok(Control::Cancel));
+    assert_eq!(cancel, back);
+
+    // Backward compatibility: an adapter that never sets the field sends 0 = None.
+    assert_eq!(Inbound::default().control, Control::None as i32);
+    let plain = Inbound {
+        conversation_ref: "C1".into(),
+        text: "hi".into(),
+        ..Default::default()
+    };
+    let back = Inbound::decode(&plain.encode_to_vec()[..]).expect("decode");
+    assert_eq!(Control::try_from(back.control), Ok(Control::None));
+
+    // An unknown value is NOT mapped to None: it survives as the raw integer so the
+    // coordinator can refuse it (fail closed).
+    let unknown = Inbound {
+        control: 7,
+        ..Default::default()
+    };
+    let back = Inbound::decode(&unknown.encode_to_vec()[..]).expect("decode");
+    assert_eq!(back.control, 7);
+    assert!(Control::try_from(back.control).is_err());
 }

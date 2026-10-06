@@ -97,6 +97,7 @@ async fn spawn_admin_server(
         Arc::new(catalog),
         connections,
         KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -239,6 +240,7 @@ async fn spawn_channel_grpc(
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
+        turn_control: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook: None,
@@ -406,6 +408,7 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     });
     tokio::time::sleep(Duration::from_millis(300)).await;

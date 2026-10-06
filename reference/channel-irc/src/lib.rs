@@ -2361,6 +2361,7 @@ pub fn inbound_from_privmsg(
         ts: 0,
         signed_payload: vec![],
         signed_request: None,
+        control: 0,
     })
 }
 

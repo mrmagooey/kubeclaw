@@ -382,6 +382,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
+        turn_control: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook: None,

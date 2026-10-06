@@ -160,6 +160,27 @@ fn every_tier_deployment_is_selected_by_the_shared_workload_egress_policy() {
     }
 }
 
+#[test]
+fn the_coordinator_runs_one_replica_and_is_replaced_by_recreate_never_a_rolling_update() {
+    // G5a risk 169: the turn queue and cancel registry are in coordinator memory, so a rolling
+    // update (new pod up before the old one stops) would briefly run two coordinators.
+    for overlay in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(overlay);
+        let doc = rendered
+            .split("\n---")
+            .find(|d| d.contains("kind: Deployment") && d.contains("\n  name: coordinator\n"))
+            .unwrap_or_else(|| panic!("no coordinator Deployment in the {overlay} render"));
+        assert!(
+            doc.contains("\n  replicas: 1\n"),
+            "{overlay}: the coordinator must stay at one replica:\n{doc}"
+        );
+        assert!(
+            doc.contains("\n  strategy:\n    type: Recreate\n"),
+            "{overlay}: the coordinator Deployment must use strategy Recreate:\n{doc}"
+        );
+    }
+}
+
 // --- Label-selector matching for the guard below ---------------------
 //
 // Just enough hand-rolled YAML parsing for the fixed shape `kubectl

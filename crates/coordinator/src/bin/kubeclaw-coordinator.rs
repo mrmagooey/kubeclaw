@@ -564,6 +564,11 @@ async fn run_server_inner(
         });
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default());
+    // G5a: one registry per process for per-conversation ordering, cancellation and the turn
+    // deadline; shared with the channel service (via `deps`) and the admin surface.
+    let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
+        config.turn_max,
+    ));
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: policy.clone(),
@@ -578,6 +583,7 @@ async fn run_server_inner(
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         live_turns: live_turns.clone(),
+        turn_control: turn_control.clone(),
         oidc,
         matrix,
         signed_webhook,
@@ -609,6 +615,18 @@ async fn run_server_inner(
         tokio::spawn(async move {
             logged.wait().await;
             tracing::info!("shutdown signal received; draining");
+        });
+    }
+    {
+        // On shutdown `TurnControl::shutdown` refuses every NEW message (`turn_error`) and ends the
+        // queued ones (`turn_error`); it does not touch a RUNNING turn. This task runs on its own,
+        // concurrently with (not after) the gRPC drain below, so an `Inbound` that arrives during
+        // `GRPC_SESSION_GRACE` is already refused with `turn_error`, not run.
+        let tc = turn_control.clone();
+        let s = shutdown.clone();
+        tokio::spawn(async move {
+            s.wait().await;
+            tc.shutdown();
         });
     }
     let gateway_task = tokio::spawn(supervise_gateway(
@@ -650,6 +668,7 @@ async fn run_server_inner(
         Arc::new(catalog.clone()),
         registry_for_admin,
         keyring.clone(),
+        turn_control.clone(),
     ));
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();
@@ -693,9 +712,12 @@ async fn run_server_inner(
         ),
     }
     // The HTTP listeners (admin, blob, gateway) drain their in-flight
-    // requests; background tasks (scheduler, pruner, ...) hold no state that
-    // needs flushing -- every turn/schedule write is already committed to
-    // Postgres -- so process exit ends them.
+    // requests. Nothing here waits for TURNS: a running turn (channel-driven or a detached
+    // scheduled one) is cut at process exit with NO OutboundEnd, queued messages were already
+    // ended `turn_error` by `TurnControl::shutdown` (above), and adapters replay what they
+    // never saw an End for (at-least-once before start, spec D4). Background tasks
+    // (scheduler, pruner, ...) hold no state that needs flushing -- every turn/schedule write
+    // is already committed to Postgres -- so process exit ends them.
     let drain = async {
         let _ = tokio::join!(admin_task, blob_task, gateway_task);
     };

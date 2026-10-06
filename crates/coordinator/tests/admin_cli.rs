@@ -1905,3 +1905,93 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
     assert!(!unknown.status_ok);
     assert_eq!(unknown.stderr, "not found");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_list_and_cancel_drive_the_admin_routes() {
+    use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:turns").await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    let turns = std::sync::Arc::new(TurnControl::default());
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let _guard = match turns.enter(
+        SlotKey::new("chan-a", "conv-1"),
+        Admission {
+            turn_id: turn_id.clone(),
+            owner: Owner::new(kubeclaw_store::PrincipalId(alice), ""),
+            idempotency_key: None,
+        },
+    ) {
+        Entered::Running(g) => g,
+        _ => panic!("idle key"),
+    };
+    let addr = common::spawn_admin_server_with_turns(pool.clone(), turns.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let list = run_cli(&["--url", &url, "turn", "list", "--token", &token], None);
+    assert!(list.status_ok, "{}", list.stderr);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(v["turns"][0]["turn_id"], turn_id);
+    assert_eq!(v["turns"][0]["state"], "running");
+    assert_eq!(v["turns"][0]["username"], "alice");
+
+    let cancel = run_cli(
+        &["--url", &url, "turn", "cancel", &turn_id, "--token", &token],
+        None,
+    );
+    assert!(cancel.status_ok, "{}", cancel.stderr);
+    let v: serde_json::Value = serde_json::from_str(&cancel.stdout).unwrap();
+    assert_eq!(
+        (v["was"].as_str(), v["already_cancelling"].as_bool()),
+        (Some("running"), Some(false))
+    );
+    assert!(turns.running_token(&turn_id).unwrap().is_cancelled());
+
+    // A missing grant is a clear, exact refusal. The login SUCCEEDS (so the refusal is about the
+    // grant, not a failed login); the positive control is the granted admin's `turn list` above.
+    let _nobody = seed_local_user(&pool, "nobody", "nobody password 123").await;
+    let login2 = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "nobody",
+            "--password",
+            "nobody password 123",
+        ],
+        None,
+    );
+    assert!(
+        login2.status_ok,
+        "the grantless user can log in: {}",
+        login2.stderr
+    );
+    let denied = run_cli(
+        &["--url", &url, "turn", "list", "--token", &login2.stdout],
+        None,
+    );
+    assert!(!denied.status_ok);
+    assert!(
+        denied
+            .stderr
+            .contains("not authorized: this account lacks the required admin grant"),
+        "the refusal names the missing grant: {}",
+        denied.stderr
+    );
+}
