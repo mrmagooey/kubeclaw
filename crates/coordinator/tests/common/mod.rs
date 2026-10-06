@@ -526,6 +526,7 @@ pub struct EndRecord {
 #[derive(Default)]
 pub struct RecordingSink {
     ends: std::sync::Mutex<Vec<EndRecord>>,
+    starts: std::sync::Mutex<Vec<String>>,
 }
 
 impl RecordingSink {
@@ -535,12 +536,17 @@ impl RecordingSink {
     pub fn last_end(&self) -> EndRecord {
         self.ends().pop().expect("the turn never reached send_end")
     }
+    /// The turn id of every `send_start`, in order.
+    pub fn starts(&self) -> Vec<String> {
+        self.starts.lock().unwrap().clone()
+    }
 }
 
 #[async_trait::async_trait]
 impl OutboundSink for RecordingSink {
     fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
-    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+    async fn send_start(&self, turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        self.starts.lock().unwrap().push(turn_id.to_string());
         Ok(())
     }
     async fn send_chunk(&self, _turn_id: &str, _text_delta: &str) -> anyhow::Result<()> {

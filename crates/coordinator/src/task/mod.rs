@@ -4,6 +4,7 @@
 //! tests assert against the constants.
 
 pub mod create;
+pub mod delivery;
 pub mod meta;
 
 pub use create::attach_task;
@@ -30,11 +31,56 @@ pub const TASK_REGISTRATION_FAILED_TEXT: &str = "task could not be registered";
 /// Model-visible text limit (characters) of a delivered result.
 pub const MODEL_RESULT_MAX_CHARS: usize = 16_000;
 
+/// The model-visible truncation marker (spec §13): `n` characters were omitted.
+pub fn truncation_marker(n: usize) -> String {
+    format!("\n[truncated: {n} more characters omitted]")
+}
+
 /// The ONE place the framing header is built (spec §9.1).
 pub fn task_header(id: &str, capability: &str, status: &str) -> String {
     format!(
         "[background task {id} from capability {capability} finished: {status}{TASK_HEADER_TAIL}"
     )
+}
+
+/// One task tick: delivery of the results that are due. Called by `schedule::scheduler_tick` after the schedule
+/// pass, in its own `catch_unwind`, so a panic here never stops the scheduler (Task 6 adds the sweeper before it).
+pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
+    use futures::FutureExt;
+    let tick = std::panic::AssertUnwindSafe(delivery::deliver_pending(deps, chrono::Utc::now()))
+        .catch_unwind()
+        .await;
+    match tick {
+        Ok(Ok(outcomes)) => {
+            for (id, outcome) in outcomes {
+                // A deferral logs once per row (the first attempt); a line per tick would be noise.
+                if outcome != delivery::DeliveryOutcome::Deferred {
+                    tracing::info!(task = %id.0, outcome = ?outcome, "task delivery");
+                }
+            }
+        }
+        Ok(Err(e)) => tracing::error!(error = %e, "task delivery tick failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in the task tick -- recovered; task deliveries resume on the next tick. \
+             This is an operational emergency: investigate the root cause."
+        ),
+    }
+}
+
+/// `task_tick` that also awaits the follow-up turns it started and returns the outcomes, so a test waits for
+/// completion deterministically. The scheduler itself never does.
+#[doc(hidden)]
+pub async fn task_tick_and_wait(
+    deps: &std::sync::Arc<crate::turn::TurnDeps>,
+) -> Vec<(kubeclaw_store::task::TaskId, delivery::DeliveryOutcome)> {
+    match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
+        Ok(outcomes) => outcomes,
+        Err(e) => {
+            tracing::error!(error = %e, "task delivery tick failed");
+            Vec::new()
+        }
+    }
 }
 
 /// One `authz_audit` row naming the task as the RESOURCE (`task:<id>`, spec R9), `via` the capability.

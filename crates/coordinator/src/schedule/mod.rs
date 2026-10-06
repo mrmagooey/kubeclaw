@@ -218,6 +218,7 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
              risk of silently going dead. Investigate the root cause."
         ),
     }
+    crate::task::task_tick(deps).await;
 }
 
 /// Polls for and fires due schedules on a fixed interval (M2a spec §6) for

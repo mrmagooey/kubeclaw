@@ -326,7 +326,11 @@ fn job_result_to_content(result: JobResult) -> serde_json::Value {
 /// model-visible string (`rich::normalize_tool_content`) -- the history row
 /// stores exactly this string, so it contains image PLACEHOLDERS, never image
 /// bytes (spec §5.2).
-fn tool_result_block(tool_use_id: &str, text: &str, is_error: bool) -> serde_json::Value {
+pub(crate) fn tool_result_block(
+    tool_use_id: &str,
+    text: &str,
+    is_error: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "type": "tool_result",
         "tool_use_id": tool_use_id,
@@ -984,6 +988,7 @@ async fn run_turn_body(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
     trail: &TurnTrail,
+    injection: Option<TaskInjection>,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -1118,6 +1123,29 @@ async fn run_turn_body(
     // Before this turn's user message is appended (a synthetic result must directly follow its
     // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
     close_orphan_tool_uses(deps, ctx).await;
+
+    // G5b: a task follow-up injects its synthetic pair HERE, where a user message would go: after the
+    // quota check and the orphan heal, in ONE transaction that also flips the task `pending -> delivered`
+    // (spec §9.3, R8). `AlreadyHandled` = another worker or a restart delivered it first: this turn fails
+    // with the fixed generic error and adds nothing.
+    let mut seeded_rich = None;
+    if let Some(inj) = injection {
+        match kubeclaw_store::task::inject_result(
+            &deps.pool,
+            inj.task_id,
+            ctx.conversation,
+            &inj.assistant_content,
+            &inj.tool_content,
+        )
+        .await?
+        {
+            kubeclaw_store::task::InjectOutcome::Injected { .. } => {}
+            kubeclaw_store::task::InjectOutcome::AlreadyHandled => {
+                anyhow::bail!("task result already delivered")
+            }
+        }
+        seeded_rich = Some(inj.rich);
+    }
 
     let mut current_message_id: Option<i64> = None;
     if let Some(text) = &user_message {
@@ -1257,7 +1285,7 @@ async fn run_turn_body(
 
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();
-    let mut turn_rich = rich::TurnRichState::default();
+    let mut turn_rich = seeded_rich.unwrap_or_default();
     let mut final_text = String::new();
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
@@ -1547,6 +1575,27 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
+    run_turn_inner(deps, ctx, user_message, attachments, None).await
+}
+
+/// A background task's follow-up turn (G5b): `run_turn` with NO user message and the task's synthetic
+/// `tool_use`/`tool_result` pair injected where a user message would go. Everything else -- the quota
+/// check, the single end path, the G5a cancel and deadline race, the hooks -- is the ordinary turn.
+pub async fn run_followup_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    injection: TaskInjection,
+) -> anyhow::Result<RouteOutcome> {
+    run_turn_inner(deps, ctx, None, Vec::new(), Some(injection)).await
+}
+
+async fn run_turn_inner(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    user_message: Option<String>,
+    attachments: Vec<AttachmentRef>,
+    injection: Option<TaskInjection>,
+) -> anyhow::Result<RouteOutcome> {
     // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
     // (the guard drops at function end -- every exit path, incl. panic).
     // A duplicate id (a bug upstream) is REFUSED: the gateway's liveness check is
@@ -1579,7 +1628,7 @@ pub async fn run_turn(
     let cancel = deps.turn_control.running_token(&ctx.turn_id.0);
     let trail = TurnTrail::default();
     let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail);
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injection);
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
@@ -1940,6 +1989,16 @@ impl std::error::Error for PrincipalDisabled {}
 pub const TURN_ERROR_CODE: &str = "turn_error";
 
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
+
+/// What a task delivery adds to a follow-up turn (spec §9.3): the synthetic pair, persisted INSIDE the turn
+/// by `store::task::inject_result`, and the rich state (the user-audience blobs of the result) that the
+/// turn's own `finish_turn` stores and links to its final assistant message.
+pub struct TaskInjection {
+    pub task_id: kubeclaw_store::task::TaskId,
+    pub assistant_content: serde_json::Value,
+    pub tool_content: serde_json::Value,
+    pub rich: rich::TurnRichState,
+}
 
 /// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own
 /// `tool_use`s (never another turn's on the same conversation, e.g. a slot-less scheduled turn).

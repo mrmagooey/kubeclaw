@@ -206,6 +206,28 @@ pub async fn check_and_consume(
     channel_instance: Option<&str>,
     kind: QuotaKind,
 ) -> anyhow::Result<QuotaDecision> {
+    evaluate(pool, principal, channel_instance, kind, true).await
+}
+
+/// The decision `check_and_consume` WOULD make, without consuming anything (G5b delivery defers on
+/// `Exceeded` before it sends a single byte to the channel). A failed read is an `Err`, never `Allow`.
+/// Not atomic with a later consume: the turn's own `llm_turn` check still decides (spec risk 187).
+pub async fn would_allow(
+    pool: &PgPool,
+    principal: &PrincipalId,
+    channel_instance: Option<&str>,
+    kind: QuotaKind,
+) -> anyhow::Result<QuotaDecision> {
+    evaluate(pool, principal, channel_instance, kind, false).await
+}
+
+async fn evaluate(
+    pool: &PgPool,
+    principal: &PrincipalId,
+    channel_instance: Option<&str>,
+    kind: QuotaKind,
+    consume: bool,
+) -> anyhow::Result<QuotaDecision> {
     let kind_str = kind.as_str();
     let mut tx = pool.begin().await?;
 
@@ -249,6 +271,12 @@ pub async fn check_and_consume(
         return Ok(QuotaDecision::Exceeded {
             retry_after_secs: secs,
         });
+    }
+
+    if !consume {
+        // A peek (`would_allow`): the decision is made, nothing is written.
+        tx.rollback().await?;
+        return Ok(QuotaDecision::Allow);
     }
 
     if let Some(nt) = principal_new {
