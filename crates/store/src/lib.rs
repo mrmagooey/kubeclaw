@@ -11,6 +11,7 @@ pub mod inbound;
 pub mod rbac;
 pub mod registry;
 pub mod schedule;
+pub mod task;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use seed::seed_admin;

@@ -1987,3 +1987,256 @@ async fn migration_0028_widens_the_quota_kind_and_backfills_service_buckets() {
         .await
         .is_err());
 }
+// ---------- migration 0029 (G5b): background tasks ----------
+
+async fn task_world(pool: &PgPool) -> (uuid::Uuid, uuid::Uuid) {
+    let user: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('task-owner', 'active') RETURNING id"#,
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ('t-type', $1, 'brokered', 'none', '{}'::jsonb)")
+        .bind(format!("registry.example/c@sha256:{}", "0".repeat(64)))
+        .execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('chan-t', 't-type', '{}'::jsonb)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let conv: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO conversation (channel_instance_id, conversation_ref) VALUES ('chan-t', 'c1') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (user, conv)
+}
+
+async fn raw_task(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    conv: Option<uuid::Uuid>,
+    capability: &str,
+    external_id: &str,
+    description: &str,
+) -> Result<uuid::Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at) \
+         VALUES ('capability', $1, $2, $6, $3, 'chan-t', 'c1', $4, 't-1', $5, now() + interval '1 hour') \
+         RETURNING id",
+    )
+    .bind(capability)
+    .bind(external_id)
+    .bind(user)
+    .bind(conv)
+    .bind(description)
+    .bind(external_id.to_ascii_lowercase())
+    .fetch_one(pool)
+    .await
+}
+
+#[tokio::test]
+async fn migration_0029_task_table_checks_unique_index_quota_kind_and_conversation_trigger() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+
+    // Positive control: a well-formed row is accepted.
+    let ok = raw_task(&pool, user, Some(conv), "echo", "Scan-1", "d")
+        .await
+        .unwrap();
+
+    // The external_id CHECK: the same charset as the Rust validator (a leading '.', a slash, a space,
+    // 129 characters and non-ASCII are all refused).
+    for bad in [
+        ".",
+        "..",
+        ".x",
+        "a/b",
+        "a b",
+        "é",
+        &"a".repeat(129),
+        "-x",
+        "",
+    ] {
+        assert!(
+            raw_task(&pool, user, Some(conv), "echo", bad, "d")
+                .await
+                .is_err(),
+            "external_id {bad:?} must be refused by the table"
+        );
+    }
+    assert!(
+        raw_task(&pool, user, Some(conv), "echo", &"a".repeat(128), "d")
+            .await
+            .is_ok()
+    );
+
+    // Case-insensitive, per-capability permanent uniqueness (R3).
+    assert!(
+        raw_task(&pool, user, Some(conv), "echo", "scan-1", "d")
+            .await
+            .is_err(),
+        "scan-1 collides with Scan-1 case-insensitively"
+    );
+    assert!(
+        raw_task(&pool, user, Some(conv), "other", "scan-1", "d")
+            .await
+            .is_ok(),
+        "positive control: the same id under another capability is a different task"
+    );
+
+    // description CHECK: 1..=200 characters, no control character.
+    for bad in ["", &"x".repeat(201), "a\nb", "a\u{0}b"] {
+        assert!(
+            raw_task(
+                &pool,
+                user,
+                Some(conv),
+                "echo",
+                &format!("d-{}", bad.len()),
+                bad
+            )
+            .await
+            .is_err(),
+            "description {bad:?}"
+        );
+    }
+    assert!(
+        raw_task(&pool, user, Some(conv), "echo", "d-ok", &"é".repeat(200))
+            .await
+            .is_ok(),
+        "200 multi-byte characters are within the limit"
+    );
+
+    // Shape CHECKs: a running row has no ended_at; a cancelled row must name who cancelled it;
+    // delivery_status 'none' exactly for running/cancelled; deadline within 7 days.
+    assert!(
+        sqlx::query("UPDATE task SET ended_at = now() WHERE id = $1")
+            .bind(ok)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "running + ended_at"
+    );
+    assert!(
+        sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now() WHERE id = $1")
+            .bind(ok)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "cancelled without cancelled_by"
+    );
+    assert!(
+        sqlx::query("UPDATE task SET status = 'completed', ended_at = now() WHERE id = $1")
+            .bind(ok)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "completed without result / delivery pending"
+    );
+    assert!(
+        sqlx::query("UPDATE task SET deadline_at = created_at + interval '8 days' WHERE id = $1")
+            .bind(ok)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "deadline beyond 7 days"
+    );
+
+    // The quota kind: task_create accepted, an unknown kind still refused, the old kinds intact.
+    for kind in [
+        "llm_turn",
+        "tool_invocation",
+        "schedule_create",
+        "schedule_fire",
+        "llm_call",
+        "embedding_call",
+        "task_create",
+    ] {
+        let r = sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, $2, 1, 1, 0)")
+            .bind(user).bind(kind).execute(&pool).await;
+        assert!(r.is_ok(), "{kind}: {r:?}");
+        sqlx::query("DELETE FROM quota_bucket WHERE principal = $1 AND kind = $2")
+            .bind(user)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert!(sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'bogus', 1, 1, 0)")
+        .bind(user).execute(&pool).await.is_err());
+
+    // The conversation trigger (R6): deleting a conversation cancels ITS running tasks only.
+    let conv2: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO conversation (channel_instance_id, conversation_ref) VALUES ('chan-t', 'c2') RETURNING id",
+    ).fetch_one(&pool).await.unwrap();
+    let doomed = raw_task(&pool, user, Some(conv), "echo", "doomed", "d")
+        .await
+        .unwrap();
+    let survivor = raw_task(&pool, user, Some(conv2), "echo", "survivor", "d")
+        .await
+        .unwrap();
+    // A finished task of the doomed conversation must stay as it is.
+    let finished = raw_task(&pool, user, Some(conv), "echo", "finished", "d")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE task SET status = 'completed', ended_at = now(), delivery_status = 'delivered', \
+                 result_is_error = false, result_preview = 'p' WHERE id = $1",
+    )
+    .bind(finished)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>, Option<uuid::Uuid>)>(
+                "SELECT status, cancelled_by, conversation_id FROM task WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let d = state(doomed).await;
+    assert_eq!(
+        (d.0.as_str(), d.1.as_deref(), d.2),
+        ("cancelled", Some("system:conversation_deleted"), None)
+    );
+    let s = state(survivor).await;
+    assert_eq!(
+        (s.0.as_str(), s.1.as_deref(), s.2),
+        ("running", None, Some(conv2))
+    );
+    assert_eq!(
+        state(finished).await.0,
+        "completed",
+        "a finished task is not rewritten"
+    );
+    // R9: the trigger audits the system cancellation (principal NULL = the coordinator), for the cancelled task only.
+    let audited = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource = $1 AND principal IS NULL AND reason = 'task cancelled by system: conversation_deleted'")
+                .bind(format!("task:{id}")).fetch_one(&pool).await.unwrap()
+        }
+    };
+    assert_eq!((audited(doomed).await, audited(finished).await), (1, 0));
+
+    // A channel-instance delete cascades to its conversations and so cancels the rest.
+    sqlx::query("DELETE FROM channel_instance WHERE id = 'chan-t'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state(survivor).await.0, "cancelled");
+}
