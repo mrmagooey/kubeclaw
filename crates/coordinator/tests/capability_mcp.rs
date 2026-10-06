@@ -382,6 +382,7 @@ async fn mcp_handler(
     let v: Value = serde_json::from_str(&body).unwrap_or_default();
     let method = v["method"].as_str().unwrap_or("").to_string();
     let id = v["id"].clone();
+    let v_name = v["params"]["name"].as_str().unwrap_or("").to_string();
     s.seen.lock().unwrap().push((v, headers));
     s.changed.notify_waiters();
     match method.as_str() {
@@ -390,6 +391,11 @@ async fn mcp_handler(
             Json(json!({"jsonrpc": "2.0", "id": id,
                 "result": {"protocolVersion": "2025-06-18", "capabilities": {},
                            "serverInfo": {"name": "fake", "version": "1"}}})),
+        ),
+        "tools/call" if v_name == "bad" => (
+            StatusCode::OK,
+            Json(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32000, "message": "boom"}})),
         ),
         "tools/call" => {
             if s.hold {
@@ -473,4 +479,45 @@ async fn dropping_an_in_flight_call_sends_notifications_cancelled_naming_the_hel
     // By now (the held server saw its notification) the completing call's server has had every
     // chance to see a stray one: it saw only initialize and tools/call.
     assert_eq!(ok_server.methods(), vec!["initialize", "tools/call"]);
+}
+
+#[tokio::test]
+async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
+    let (uri, server) = spawn_mcp(true).await;
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(60)));
+    // The server answers `bad` with a JSON-RPC error: `send` returns Err, the guard is disarmed.
+    let err = client
+        .call_tool(&uri, "tok", "bad", json!({}), None)
+        .await
+        .expect_err("a JSON-RPC error is an Err");
+    assert!(err.to_string().contains("boom"), "{err}");
+    // Positive control on the SAME server: a held call that is dropped DOES notify.
+    let c = client.clone();
+    let u = uri.clone();
+    let call = tokio::spawn(async move { c.call_tool(&u, "tok", "slow", json!({}), None).await });
+    let slow_id = server
+        .wait_for(|seen| {
+            seen.iter()
+                .find(|(b, _)| b["method"] == "tools/call" && b["params"]["name"] == "slow")
+                .map(|(b, _)| b["id"].clone())
+        })
+        .await;
+    call.abort();
+    let notif = server
+        .wait_for(|seen| {
+            seen.iter()
+                .find(|(b, _)| b["method"] == "notifications/cancelled")
+                .map(|(b, _)| b.clone())
+        })
+        .await;
+    assert_eq!(notif["params"]["requestId"], slow_id);
+    let cancels = server
+        .methods()
+        .iter()
+        .filter(|m| *m == "notifications/cancelled")
+        .count();
+    assert_eq!(
+        cancels, 1,
+        "only the dropped call was cancelled, never the errored one"
+    );
 }

@@ -710,7 +710,12 @@ set:
      the interrupted statement is the assistant row or a tool row and it commits
      after `reconcile` has read, an unanswered `tool_use` could remain (the
      follow-up #18 wedge). The window is the cleanup's first read after the drop;
-     no mitigation beyond idempotent reconcile.
+     no mitigation beyond idempotent reconcile. Conversely a dropped in-flight tool
+     row that commits after the synthetic row's `INSERT .. WHERE NOT EXISTS`
+     snapshot yields a second `tool_result` for one id (the API rejects it); that
+     window is one statement wide. Reconcile closes only the assistant rows THIS turn
+     persisted (tracked in `run_turn`), so a slot-less scheduled turn timing out never
+     writes results for a concurrent user turn's `tool_use`s.
 173. **A schedule can be starved by a continuously busy conversation.** A
      deferred schedule is retried every 5 s with no cap, and a freed slot goes to
      the next queued message first. A conversation that is always busy never lets

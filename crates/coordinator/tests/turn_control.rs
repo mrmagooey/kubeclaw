@@ -449,6 +449,18 @@ fn tool_row(id: &str, text: &str) -> Value {
     json!([{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": false}])
 }
 
+/// The ids of every assistant row of `conv` (what a turn that wrote them would have tracked).
+async fn rows(pool: &PgPool, conv: ConversationId) -> Vec<i64> {
+    load_context(pool, conv)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.id)
+        .collect()
+}
+
 async fn seeded(
     pool: &PgPool,
     alice: PrincipalId,
@@ -478,7 +490,12 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
 
     // (a) no assistant row yet (the body died before the assistant row): nothing to do.
     let a = seeded(&pool, alice, "case-a", &[("user", json!("hi"))]).await;
-    assert_eq!(reconcile_unanswered_tool_uses(&pool, a).await.unwrap(), 0);
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, a, &rows(&pool, a).await)
+            .await
+            .unwrap(),
+        0
+    );
 
     // (b) an assistant row with text only.
     let b = seeded(
@@ -491,7 +508,12 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
         ],
     )
     .await;
-    assert_eq!(reconcile_unanswered_tool_uses(&pool, b).await.unwrap(), 0);
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, b, &rows(&pool, b).await)
+            .await
+            .unwrap(),
+        0
+    );
 
     // (c) three tool_uses, the first already answered (partially persisted results).
     let c = seeded(
@@ -505,7 +527,12 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
         ],
     )
     .await;
-    assert_eq!(reconcile_unanswered_tool_uses(&pool, c).await.unwrap(), 2);
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, c, &rows(&pool, c).await)
+            .await
+            .unwrap(),
+        2
+    );
     assert_eq!(
         tool_results(&pool, c).await,
         vec![
@@ -516,7 +543,9 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
         "c1 keeps its real result; c2, c3 get synthetic ones in tool_use order"
     );
     assert_eq!(
-        reconcile_unanswered_tool_uses(&pool, c).await.unwrap(),
+        reconcile_unanswered_tool_uses(&pool, c, &rows(&pool, c).await)
+            .await
+            .unwrap(),
         0,
         "a second pass adds nothing"
     );
@@ -532,7 +561,12 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
         ],
     )
     .await;
-    assert_eq!(reconcile_unanswered_tool_uses(&pool, d).await.unwrap(), 0);
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, d, &rows(&pool, d).await)
+            .await
+            .unwrap(),
+        0
+    );
 
     // (e) none answered.
     let e = seeded(
@@ -542,7 +576,12 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
         &[("assistant", assistant(&["e1", "e2", "e3"]))],
     )
     .await;
-    assert_eq!(reconcile_unanswered_tool_uses(&pool, e).await.unwrap(), 3);
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, e, &rows(&pool, e).await)
+            .await
+            .unwrap(),
+        3
+    );
     assert_eq!(tool_results(&pool, e).await.len(), 3);
 
     // After reconcile EVERY assistant tool_use of the loaded history is paired with a tool_result
@@ -562,10 +601,345 @@ async fn reconcile_closes_exactly_the_unanswered_tool_uses_in_order_and_is_idemp
         }
     }
 
+    // Scoped to the turn's OWN rows: a foreign assistant row with an unanswered tool_use (another
+    // turn on the same conversation) is never touched, while the same row IS closed when owned.
+    let f = seeded(&pool, alice, "case-f", &[("assistant", assistant(&["f1"]))]).await;
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, f, &[]).await.unwrap(),
+        0,
+        "not this turn's row: untouched"
+    );
+    assert!(tool_results(&pool, f).await.is_empty());
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, f, &rows(&pool, f).await)
+            .await
+            .unwrap(),
+        1,
+        "positive control: the same row, owned, is closed"
+    );
+    // A real result for an id never gets a second (synthetic) one, even if reconcile is handed the row again.
+    assert_eq!(
+        reconcile_unanswered_tool_uses(&pool, f, &rows(&pool, f).await)
+            .await
+            .unwrap(),
+        0
+    );
+
     // A failed READ is an error, never `Ok(0)` (a failed measurement must not look like "nothing to do").
+    let c_rows = rows(&pool, c).await;
     pool.close().await;
     assert!(
-        reconcile_unanswered_tool_uses(&pool, c).await.is_err(),
+        reconcile_unanswered_tool_uses(&pool, c, &c_rows)
+            .await
+            .is_err(),
         "a closed pool must surface as Err"
     );
+}
+
+// ---------- ordering: reconcile before End, on_turn_post after it, cancel-vs-completion ----------
+
+/// Records what the history looked like AT the moment the End went out.
+struct SnapshotSink {
+    inner: Arc<RecordingSink>,
+    pool: PgPool,
+    conversation: ConversationId,
+    at_end: std::sync::Mutex<Option<Vec<(String, String, bool)>>>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::turn::OutboundSink for SnapshotSink {
+    fn bind_turn(&self, t: &str, i: &str) {
+        self.inner.bind_turn(t, i)
+    }
+    async fn send_start(&self, t: &str, c: &str) -> anyhow::Result<()> {
+        self.inner.send_start(t, c).await
+    }
+    async fn send_chunk(&self, t: &str, d: &str) -> anyhow::Result<()> {
+        self.inner.send_chunk(t, d).await
+    }
+    async fn send_end(
+        &self,
+        t: &str,
+        text: &str,
+        error: Option<String>,
+        rich: kubeclaw_coordinator::turn::OutboundRich,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.inner.send_end(t, text, error, rich).await
+    }
+    async fn send_end_coded(
+        &self,
+        t: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        *self.at_end.lock().unwrap() = Some(tool_results(&self.pool, self.conversation).await);
+        self.inner.send_end_coded(t, code, message).await
+    }
+}
+
+#[tokio::test]
+async fn the_history_is_already_closed_when_the_cancelled_end_goes_out() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "conv-1").await;
+    let recording = Arc::new(RecordingSink::default());
+    let sink = Arc::new(SnapshotSink {
+        inner: recording.clone(),
+        pool: pool.clone(),
+        conversation: ctx.conversation,
+        at_end: Default::default(),
+    });
+    let started = Arc::new(Notify::new());
+    let mut deps = rich_deps(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "slow_job", json!({})),
+            done(),
+        ])),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink.clone(),
+    );
+    deps.jobs = Arc::new(BlockingJobs {
+        started: started.clone(),
+        dropped: Default::default(),
+    });
+    let deps = Arc::new(deps);
+    let guard = admit(&deps, &ctx, alice);
+    let d = deps.clone();
+    let run = tokio::spawn(async move {
+        let _slot = guard;
+        run_turn(&d, ctx, Some("go".into()), vec![]).await
+    });
+    tokio::time::timeout(HANG_GUARD, started.notified())
+        .await
+        .expect("tool never started");
+    assert!(
+        deps.turn_control
+            .cancel_for_owner(
+                &SlotKey::new(CHAN, "conv-1"),
+                &owner(alice),
+                Canceller::Principal(alice)
+            )
+            .running
+    );
+    tokio::time::timeout(HANG_GUARD, run)
+        .await
+        .expect("hang guard")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recording.ends().len(),
+        1,
+        "positive control: the End was sent"
+    );
+    assert_eq!(
+        sink.at_end
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the coded End snapshot"),
+        vec![(
+            "c1".to_string(),
+            TOOL_CALL_INTERRUPTED_MESSAGE.to_string(),
+            true
+        )],
+        "the synthetic result existed BEFORE the End went out"
+    );
+}
+
+/// An `on_turn_post` hook capability that records how many Ends had been sent when it ran.
+struct HookProbe {
+    sink: Arc<RecordingSink>,
+    post_saw_ends: std::sync::Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::CapabilityClient for HookProbe {
+    async fn list_tools(
+        &self,
+        _e: &str,
+        _t: &str,
+    ) -> anyhow::Result<Vec<kubeclaw_coordinator::McpTool>> {
+        Ok(vec![])
+    }
+    async fn call_tool(
+        &self,
+        _e: &str,
+        _t: &str,
+        tool: &str,
+        _a: Value,
+        _d: Option<&str>,
+    ) -> anyhow::Result<kubeclaw_coordinator::CallResult> {
+        if tool == "kubeclaw/on_turn_post" {
+            self.post_saw_ends
+                .lock()
+                .unwrap()
+                .push(self.sink.ends().len());
+        }
+        Ok(kubeclaw_coordinator::CallResult {
+            content: json!([{"type": "text", "text": "r"}]),
+            is_error: false,
+        })
+    }
+}
+
+async fn hook_setup(pool: &PgPool, conversation: &str) -> (PrincipalId, TurnContext) {
+    let (alice, ctx) = setup(pool, conversation).await;
+    common::seed_capability(
+        pool,
+        "hooky",
+        "http://hooky:8080/mcp",
+        &["kubeclaw/on_turn_post"],
+    )
+    .await;
+    grant_both(pool, &alice, CHAN, "capability:hooky").await;
+    (alice, ctx)
+}
+
+#[tokio::test]
+async fn on_turn_post_runs_once_after_a_cancel_end_and_after_a_deadline_end() {
+    // --- cancel ---
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = hook_setup(&pool, "conv-1").await;
+    let sink = Arc::new(RecordingSink::default());
+    let probe = Arc::new(HookProbe {
+        sink: sink.clone(),
+        post_saw_ends: Default::default(),
+    });
+    let started = Arc::new(Notify::new());
+    let mut deps = rich_deps(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "slow_job", json!({})),
+            done(),
+        ])),
+        probe.clone(),
+        sink.clone(),
+    );
+    deps.jobs = Arc::new(BlockingJobs {
+        started: started.clone(),
+        dropped: Default::default(),
+    });
+    let deps = Arc::new(deps);
+    let guard = admit(&deps, &ctx, alice);
+    let d = deps.clone();
+    let run = tokio::spawn(async move {
+        let _slot = guard;
+        run_turn(&d, ctx, Some("go".into()), vec![]).await
+    });
+    tokio::time::timeout(HANG_GUARD, started.notified())
+        .await
+        .expect("tool never started");
+    assert!(
+        deps.turn_control
+            .cancel_for_owner(
+                &SlotKey::new(CHAN, "conv-1"),
+                &owner(alice),
+                Canceller::Principal(alice)
+            )
+            .running
+    );
+    tokio::time::timeout(HANG_GUARD, run)
+        .await
+        .expect("hang guard")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sink.ends()[0].code.as_deref(), Some(TURN_CANCELLED_CODE));
+    assert_eq!(
+        *probe.post_saw_ends.lock().unwrap(),
+        vec![1],
+        "on_turn_post ran exactly once, and the cancel End had already been sent"
+    );
+
+    // --- deadline ---
+    let (pool, _g2) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = hook_setup(&pool, "conv-slow").await;
+    let sink = Arc::new(RecordingSink::default());
+    let probe = Arc::new(HookProbe {
+        sink: sink.clone(),
+        post_saw_ends: Default::default(),
+    });
+    let (llm, _started, _never) = gated();
+    let mut deps = rich_deps(pool.clone(), llm, probe.clone(), sink.clone());
+    deps.turn_control = Arc::new(TurnControl::new(Duration::from_millis(300)));
+    let deps = Arc::new(deps);
+    let guard = admit(&deps, &ctx, alice);
+    tokio::time::timeout(HANG_GUARD, run_turn(&deps, ctx, Some("go".into()), vec![]))
+        .await
+        .expect("the deadline must fire on its own")
+        .unwrap();
+    drop(guard);
+    assert_eq!(sink.ends()[0].code.as_deref(), Some(TURN_TIMED_OUT_CODE));
+    assert_eq!(*probe.post_saw_ends.lock().unwrap(), vec![1]);
+}
+
+/// An LLM whose (only) completion records a cancel of its own turn immediately before
+/// returning a normal `done` reply: the cancel is recorded, the body then FINISHES.
+struct CancelThenFinish {
+    inner: FakeLlm,
+    control: Arc<TurnControl>,
+    cancel: Option<(SlotKey, PrincipalId)>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for CancelThenFinish {
+    async fn complete(
+        &self,
+        req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        if let Some((key, who)) = &self.cancel {
+            assert!(
+                self.control
+                    .cancel_for_owner(key, &owner(*who), Canceller::Principal(*who))
+                    .running
+            );
+        }
+        self.inner.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_recorded_while_the_body_finishes_still_ends_cancelled_and_without_one_it_ends_done(
+) {
+    for cancel in [false, true] {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let (alice, ctx) = setup(&pool, "conv-1").await;
+        let turn_id = ctx.turn_id.0.clone();
+        let sink = Arc::new(RecordingSink::default());
+        let control = Arc::new(TurnControl::new(Duration::from_secs(3600)));
+        let llm = Arc::new(CancelThenFinish {
+            inner: FakeLlm::scripted(vec![done()]),
+            control: control.clone(),
+            cancel: cancel.then(|| (SlotKey::new(CHAN, "conv-1"), alice)),
+        });
+        let mut deps = rich_deps(
+            pool.clone(),
+            llm,
+            Arc::new(FakeCapability::new(vec![], HashMap::new())),
+            sink.clone(),
+        );
+        deps.turn_control = control;
+        let deps = Arc::new(deps);
+        let guard = admit(&deps, &ctx, alice);
+        run_turn(&deps, ctx, Some("go".into()), vec![])
+            .await
+            .unwrap();
+        drop(guard);
+        let ends = sink.ends();
+        assert_eq!(ends.len(), 1, "cancel={cancel}");
+        let audit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM authz_audit WHERE resource = $1")
+            .bind(format!("turn:{turn_id}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if cancel {
+            assert_eq!(ends[0].code.as_deref(), Some(TURN_CANCELLED_CODE));
+            assert_eq!(audit, 1, "the recorded cancel is audited");
+        } else {
+            assert!(
+                ends[0].code.is_none() && ends[0].text == "done",
+                "positive control"
+            );
+            assert_eq!(audit, 0);
+        }
+    }
 }

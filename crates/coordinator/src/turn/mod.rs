@@ -969,6 +969,7 @@ async fn run_turn_body(
     ctx: &TurnContext,
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
+    trail: &TurnTrail,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -1330,6 +1331,7 @@ async fn run_turn_body(
         // next call needs both: the id to know this row is a valid anchor
         // (not measured against a now-stale, pre-compaction prompt), and
         // the token count to use as that anchor.
+        trail.record(assistant_id);
         ctxw.messages.push(StoredMessage {
             id: assistant_id,
             role: StoreRole::Assistant,
@@ -1557,8 +1559,9 @@ pub async fn run_turn(
     // everything it owns (tool Jobs, capability HTTP calls, the LLM stream) is DROPPED when
     // this block ends, BEFORE the cleanup below runs.
     let cancel = deps.turn_control.running_token(&ctx.turn_id.0);
+    let trail = TurnTrail::default();
     let step = {
-        let body = run_turn_body(deps, &ctx, user_message, attachments);
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail);
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
@@ -1595,8 +1598,7 @@ pub async fn run_turn(
                 .send_end(&ctx.turn_id.0, "", Some(wire), OutboundRich::default())
                 .await
         }
-        Ending::Cancelled(by) => end_interrupted(deps, &ctx, Interrupt::Cancelled(by)).await,
-        Ending::TimedOut => end_interrupted(deps, &ctx, Interrupt::TimedOut).await,
+        Ending::Interrupted(why) => end_interrupted(deps, &ctx, why, &trail).await,
     };
 
     // Step 10: on_turn_post, after send_end, never before -- and its
@@ -1624,10 +1626,11 @@ async fn end_interrupted(
     deps: &TurnDeps,
     ctx: &TurnContext,
     why: Interrupt,
+    trail: &TurnTrail,
 ) -> anyhow::Result<RouteOutcome> {
     // (1) A persisted assistant `tool_use` with no `tool_result` would wedge the
     // conversation (follow-up #18): the Anthropic API rejects it forever.
-    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation).await {
+    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await {
         Ok(n) => tracing::info!(
             turn_id = %ctx.turn_id.0, synthetic_results = n,
             "turn interrupted: history reconciled"
@@ -1662,44 +1665,58 @@ async fn end_interrupted(
     outcome
 }
 
-/// Closes the history of an interrupted turn (spec §4.4): for the LAST assistant row, every
-/// `tool_use` id not answered by a later `tool` row gets a synthetic erroring `tool_result`,
-/// in `tool_use` order. It reads the database, never the dropped body's memory, so it is
-/// correct however far the body got (before the assistant row, between rows, after every
-/// result) and idempotent. Returns how many rows it wrote; a failed READ is an `Err`, never
-/// `Ok(0)`. A failed single write is logged and the rest still run.
+/// Closes the history of an interrupted turn (spec §4.4): for each of the turn's OWN assistant
+/// rows (`assistant_rows`, the ids it persisted; another turn's rows are never touched), every
+/// `tool_use` id not answered by a later `tool` row gets a synthetic erroring `tool_result`, in
+/// `tool_use` order. It reads the database, never the dropped body's memory, so it is correct
+/// however far the body got and idempotent. Each synthetic row is a single
+/// `INSERT .. WHERE NOT EXISTS` (a real result committed since the read is never doubled). Returns
+/// how many rows it wrote; a failed READ is an `Err`, never `Ok(0)`. A failed single write is
+/// logged and the rest still run. Residual window (spec risk): a body INSERT dropped in flight
+/// that commits only after this statement's snapshot still doubles.
 #[doc(hidden)]
 pub async fn reconcile_unanswered_tool_uses(
     pool: &sqlx::PgPool,
     conversation: ConversationId,
+    assistant_rows: &[i64],
 ) -> anyhow::Result<usize> {
     let loaded = load_context(pool, conversation).await?;
-    let Some(pos) = loaded
-        .messages
-        .iter()
-        .rposition(|m| m.role == StoreRole::Assistant)
-    else {
-        return Ok(0);
-    };
-    let wanted: Vec<String> = context::tool_use_ids(&loaded.messages[pos].content)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let answered: HashSet<String> = loaded.messages[pos + 1..]
-        .iter()
-        .filter(|m| m.role == StoreRole::Tool)
-        .filter_map(|m| context::tool_result_id(&m.content).map(str::to_string))
-        .collect();
     let mut written = 0;
-    for id in wanted.iter().filter(|id| !answered.contains(*id)) {
-        let content =
-            serde_json::json!([tool_result_block(id, TOOL_CALL_INTERRUPTED_MESSAGE, true)]);
-        match append_message(pool, conversation, "tool", &content, None).await {
-            Ok(_) => written += 1,
-            Err(e) => tracing::error!(
-                error = ?e, tool_use_id = %id,
-                "persisting a synthetic interrupted tool_result failed"
-            ),
+    for row in assistant_rows {
+        let Some(pos) = loaded.messages.iter().position(|m| m.id == *row) else {
+            continue;
+        };
+        let wanted: Vec<String> = context::tool_use_ids(&loaded.messages[pos].content)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let answered: HashSet<String> = loaded.messages[pos + 1..]
+            .iter()
+            .filter(|m| m.role == StoreRole::Tool)
+            .filter_map(|m| context::tool_result_id(&m.content).map(str::to_string))
+            .collect();
+        for id in wanted.iter().filter(|id| !answered.contains(*id)) {
+            let content =
+                serde_json::json!([tool_result_block(id, TOOL_CALL_INTERRUPTED_MESSAGE, true)]);
+            let res = sqlx::query(
+                "INSERT INTO message (conversation_id, role, content) \
+                 SELECT $1, 'tool', $2 WHERE NOT EXISTS ( \
+                   SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'tool' \
+                     AND content->0->>'tool_use_id' = $3 AND id > $4)",
+            )
+            .bind(conversation.0)
+            .bind(&content)
+            .bind(id)
+            .bind(row)
+            .execute(pool)
+            .await;
+            match res {
+                Ok(r) => written += r.rows_affected() as usize,
+                Err(e) => tracing::error!(
+                    error = ?e, tool_use_id = %id,
+                    "persisting a synthetic interrupted tool_result failed"
+                ),
+            }
         }
     }
     Ok(written)
@@ -1833,7 +1850,23 @@ impl std::error::Error for PrincipalDisabled {}
 
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
 
-/// Spec §5. Asserted against by name in tests, never by literal.
+/// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own
+/// `tool_use`s (never another turn's on the same conversation, e.g. a slot-less scheduled turn).
+#[derive(Default)]
+struct TurnTrail(std::sync::Mutex<Vec<i64>>);
+
+impl TurnTrail {
+    fn record(&self, assistant_row: i64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(assistant_row);
+    }
+    fn rows(&self) -> Vec<i64> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
 /// How `run_turn`'s race resolved (spec §4.4). The race is advisory: the registry decides
 /// (`TurnControl::begin_end`, spec R7).
 enum Step {
@@ -1845,10 +1878,7 @@ enum Step {
 /// How the turn ends once `begin_end` has been asked. Pure, so every combination is unit
 /// tested.
 enum Ending {
-    /// `None`: the cancel arm fired but no canceller was recorded (cannot happen with a
-    /// real `TurnControl`; logged, never invented).
-    Cancelled(Option<control::Canceller>),
-    TimedOut,
+    Interrupted(Interrupt),
     Finished(anyhow::Result<TurnOutput>),
 }
 
@@ -1856,18 +1886,25 @@ enum Ending {
 /// race (the canceller was told "cancelled"); otherwise the arm decides.
 fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
     match (decision, step) {
-        (control::EndDecision::Cancelled(by), _) => Ending::Cancelled(Some(by)),
-        (control::EndDecision::Natural, Step::Cancelled) => Ending::Cancelled(None),
-        (control::EndDecision::Natural, Step::TimedOut) => Ending::TimedOut,
+        (control::EndDecision::Cancelled(by), _) => {
+            Ending::Interrupted(Interrupt::Cancelled(Some(by)))
+        }
+        (control::EndDecision::Natural, Step::Cancelled) => {
+            Ending::Interrupted(Interrupt::Cancelled(None))
+        }
+        (control::EndDecision::Natural, Step::TimedOut) => Ending::Interrupted(Interrupt::TimedOut),
         (control::EndDecision::Natural, Step::Finished(r)) => Ending::Finished(r),
     }
 }
 
 enum Interrupt {
+    /// `None`: the cancel arm fired but no canceller was recorded (cannot happen with a
+    /// real `TurnControl`; logged, never invented).
     Cancelled(Option<control::Canceller>),
     TimedOut,
 }
 
+/// Spec §5. Asserted against by name in tests, never by literal.
 pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
 pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
 pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
@@ -2259,23 +2296,23 @@ mod end_path_tests {
         // A recorded cancel wins even when the body finished, errored, or hit the deadline.
         assert!(matches!(
             resolve_end(ok(), EndDecision::Cancelled(by.clone())),
-            Ending::Cancelled(Some(_))
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
         ));
         assert!(matches!(
             resolve_end(
                 Step::Finished(Err(anyhow::anyhow!("x"))),
                 EndDecision::Cancelled(by.clone())
             ),
-            Ending::Cancelled(Some(_))
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
         ));
         assert!(matches!(
             resolve_end(Step::TimedOut, EndDecision::Cancelled(by.clone())),
-            Ending::Cancelled(Some(_))
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
         ));
         // The common real path: the cancel arm won AND the cancel was recorded.
         assert!(matches!(
             resolve_end(Step::Cancelled, EndDecision::Cancelled(by.clone())),
-            Ending::Cancelled(Some(_))
+            Ending::Interrupted(Interrupt::Cancelled(Some(_)))
         ));
         // No recorded cancel: the arm decides (positive controls).
         assert!(matches!(
@@ -2284,12 +2321,12 @@ mod end_path_tests {
         ));
         assert!(matches!(
             resolve_end(Step::TimedOut, EndDecision::Natural),
-            Ending::TimedOut
+            Ending::Interrupted(Interrupt::TimedOut)
         ));
         // The cancel arm fired with nothing recorded: still a cancel, never invented.
         assert!(matches!(
             resolve_end(Step::Cancelled, EndDecision::Natural),
-            Ending::Cancelled(None)
+            Ending::Interrupted(Interrupt::Cancelled(None))
         ));
     }
 
