@@ -150,23 +150,28 @@ pub(crate) async fn read_capped_body(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<bytes::Bytes, Reason> {
+    read_capped_body_with(state, headers, body, BODY_CAP_BYTES).await
+}
+
+/// `read_capped_body` with an explicit cap (the task completion route's is larger, spec R17).
+pub(crate) async fn read_capped_body_with(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: Body,
+    cap: usize,
+) -> Result<bytes::Bytes, Reason> {
     let declared_len = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    if declared_len.is_some_and(|n| n > BODY_CAP_BYTES as u64) {
+    if declared_len.is_some_and(|n| n > cap as u64) {
         tracing::warn!(
             reason = Reason::BodyTooLarge.code(),
             "gateway request refused"
         );
         return Err(Reason::BodyTooLarge);
     }
-    match tokio::time::timeout(
-        state.body_read_timeout,
-        axum::body::to_bytes(body, BODY_CAP_BYTES),
-    )
-    .await
-    {
+    match tokio::time::timeout(state.body_read_timeout, axum::body::to_bytes(body, cap)).await {
         Ok(Ok(b)) => Ok(b),
         Ok(Err(e)) => {
             let reason = classify_read_error(&e);

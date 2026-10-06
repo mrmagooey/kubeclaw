@@ -12,6 +12,7 @@ pub mod error;
 pub mod mcp;
 pub mod messages;
 pub mod operation;
+pub mod tasks;
 pub(crate) mod wire;
 
 use crate::capability::{CapabilityClient, HttpMcpClient};
@@ -389,6 +390,7 @@ pub struct GatewayState {
     /// The client `/mcp tools/list` and `tools/call` dial capabilities with.
     pub capabilities: Arc<dyn CapabilityClient>,
     pub(crate) permits: Arc<Semaphore>,
+    pub(crate) completion_permits: Arc<Semaphore>,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
 }
@@ -424,6 +426,7 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
         })
@@ -451,6 +454,18 @@ impl GatewayState {
     pub fn with_max_in_flight(mut self, n: usize) -> Self {
         self.permits = Arc::new(Semaphore::new(n));
         self
+    }
+
+    /// Test hook (the production value is `tasks::MAX_CONCURRENT_COMPLETIONS`).
+    pub fn with_max_concurrent_completions(mut self, n: usize) -> Self {
+        self.completion_permits = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Test hook: free completion permits right now (a test waits until the server holds one).
+    #[doc(hidden)]
+    pub fn completion_permits_available(&self) -> usize {
+        self.completion_permits.available_permits()
     }
 }
 
@@ -819,7 +834,8 @@ async fn method_not_allowed() -> Response {
 }
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
-/// `GET /healthz` and `POST /mcp`;
+/// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
+/// `POST /v1/tasks/:external_id/delegation`;
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
@@ -836,6 +852,14 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(operation::handler::<chat::Chat>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
+        .route(
+            "/v1/tasks/:external_id/complete",
+            post(tasks::complete_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/delegation",
+            post(tasks::delegation_handler).fallback(method_not_allowed),
+        )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
         .with_state(state)
