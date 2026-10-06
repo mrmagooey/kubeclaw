@@ -27,6 +27,7 @@ pub(crate) fn turn_delegation(
                 conversation_ref: Some(ctx.conversation_ref.clone()),
                 depth: 1,
                 epoch: None,
+                task_id: None,
             },
             ttl,
         )

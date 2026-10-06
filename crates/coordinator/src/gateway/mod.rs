@@ -231,6 +231,8 @@ pub struct GatewayConfig {
     pub allowed_models: Vec<String>,
     pub max_tokens_cap: u64,
     pub max_nested_calls_per_turn: u32,
+    /// Per-task nested-call budget (a database counter, spec background-tasks §8 R16).
+    pub max_nested_calls_per_task: u32,
     pub max_depth: u8,
     /// `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` (spec §3.4): the byte budget of one full
     /// encoded identity token. Read here because this is where the coordinator's env
@@ -331,6 +333,12 @@ impl GatewayConfig {
                 "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN",
                 get("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN"),
                 32u32,
+                1,
+            )?,
+            max_nested_calls_per_task: parse_num(
+                "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK",
+                get("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK"),
+                256u32,
                 1,
             )?,
             max_depth: parse_num(
@@ -532,6 +540,15 @@ pub(crate) async fn refuse(
     }
 }
 
+/// The task id of a verified task-mode token (`admit_session` has already refused a malformed one).
+fn task_id_of(claims: &DelegationClaims) -> Option<kubeclaw_store::task::TaskId> {
+    claims
+        .task_id
+        .as_deref()
+        .and_then(|t| uuid::Uuid::parse_str(t).ok())
+        .map(kubeclaw_store::task::TaskId)
+}
+
 fn internal(what: &'static str) -> impl Fn(anyhow::Error) -> Reason {
     move |e| {
         tracing::error!(error = ?e, "{what}");
@@ -555,7 +572,9 @@ pub(crate) async fn admit_session(
         .map_err(|_| Reason::BadToken)?;
     let via = claims.via.clone();
     let channel = match claims.mode {
-        DelegationMode::Turn => claims.channel_instance.clone().map(ChannelInstanceId),
+        DelegationMode::Turn | DelegationMode::Task => {
+            claims.channel_instance.clone().map(ChannelInstanceId)
+        }
         DelegationMode::Service => None,
     };
 
@@ -581,6 +600,27 @@ pub(crate) async fn admit_session(
                 return Err(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded).await,
                 );
+            }
+        }
+        DelegationMode::Task => {
+            // The LIVE row is the authority (spec §8.2): running AND not past its deadline. A database
+            // failure is Internal, never "ended" and never "running".
+            let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+            let live = kubeclaw_store::task::running_task(&state.pool, task_id)
+                .await
+                .map_err(internal("gateway task mode check failed"))?;
+            let Some(task) = live else {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::TaskEnded).await,
+                );
+            };
+            // Defence in depth: the signed claims must agree with the row. At depth 1 `via` is the task's
+            // own capability; a child token minted for a nested hop carries the CALLEE's `via` (R15).
+            let consistent = task.principal == principal
+                && Some(task.channel_instance.as_str()) == claims.channel_instance.as_deref()
+                && (claims.depth != 1 || via == format!("capability:{}", task.capability));
+            if !consistent {
+                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
             }
         }
         DelegationMode::Service => {
@@ -683,6 +723,25 @@ pub(crate) async fn admit_target(
         return Err(Reason::NotPermitted);
     }
 
+    // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).
+    if claims.mode == DelegationMode::Task {
+        if let Some(task_id) = task_id_of(claims) {
+            if let Err(e) = kubeclaw_store::audit::insert_audit(
+                &state.pool,
+                principal.0,
+                "invoke",
+                &format!("task:{}", task_id.0),
+                "allow",
+                &format!("task-mode call to {resource}"),
+                Some(&via),
+            )
+            .await
+            {
+                tracing::warn!(error = ?e, "writing a task-mode audit row failed");
+            }
+        }
+    }
+
     // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
     // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
     // already consumed nested budget, and its `allow` audit row from step 7
@@ -695,6 +754,23 @@ pub(crate) async fn admit_target(
             BudgetOutcome::Allowed { .. } => {}
             BudgetOutcome::Exceeded => return Err(Reason::BudgetExceeded),
             BudgetOutcome::NotLive => return Err(Reason::TurnEnded),
+        }
+    }
+
+    // Step 8 for a task: the per-task counter is a database statement that is also the liveness check (R16).
+    if claims.mode == DelegationMode::Task && charge.is_some() {
+        let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+        match kubeclaw_store::task::consume_task_budget(
+            &state.pool,
+            task_id,
+            state.config.max_nested_calls_per_task,
+        )
+        .await
+        .map_err(internal("gateway task budget failed"))?
+        {
+            kubeclaw_store::task::TaskBudget::Allowed { .. } => {}
+            kubeclaw_store::task::TaskBudget::Exceeded => return Err(Reason::TaskBudgetExceeded),
+            kubeclaw_store::task::TaskBudget::NotRunning => return Err(Reason::TaskEnded),
         }
     }
 
@@ -839,6 +915,25 @@ mod tests {
             vec!["a", "b", "c"],
             "explicit list wins"
         );
+    }
+
+    #[test]
+    fn the_per_task_nested_budget_defaults_to_256_overrides_and_rejects_zero() {
+        assert_eq!(
+            GatewayConfig::from_lookup(|_| None)
+                .unwrap()
+                .max_nested_calls_per_task,
+            256
+        );
+        let k = "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK";
+        let set =
+            |v: &'static str| GatewayConfig::from_lookup(move |n| (n == k).then(|| v.to_string()));
+        assert_eq!(set("5").unwrap().max_nested_calls_per_task, 5);
+        assert!(
+            set("0").is_err(),
+            "a zero budget would refuse every task call"
+        );
+        assert!(set("lots").is_err());
     }
 
     #[test]
@@ -1186,6 +1281,7 @@ mod pipeline_unit_tests {
             conversation_ref: None,
             depth: 1,
             epoch: Some(0),
+            task_id: None,
         };
         let target = Target::Capability("b".into());
         let principal = PrincipalId(user);

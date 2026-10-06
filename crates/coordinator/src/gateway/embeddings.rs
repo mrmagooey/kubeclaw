@@ -361,6 +361,7 @@ mod tests {
             allowed_models: vec![],
             max_tokens_cap: 1,
             max_nested_calls_per_turn: 1,
+            max_nested_calls_per_task: 256,
             max_depth: 1,
             identity_token_max_bytes: 4096,
             embeddings: Some(EmbeddingsConfig {

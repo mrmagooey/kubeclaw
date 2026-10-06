@@ -102,6 +102,7 @@ fn mint_child(
             conversation_ref: claims.conversation_ref.clone(),
             depth: child_depth,
             epoch: claims.epoch,
+            task_id: claims.task_id.clone(),
         },
         ttl,
     )
@@ -297,11 +298,11 @@ async fn callee_identity(
         .map_err(|_| ClaimsMintError::PrincipalUnavailable)?;
     let context = match claims.mode {
         DelegationMode::Service => ClaimsContext::Service,
-        DelegationMode::Turn => match claims.channel_instance.as_deref() {
+        DelegationMode::Turn | DelegationMode::Task => match claims.channel_instance.as_deref() {
             Some(ch) if !ch.is_empty() => ClaimsContext::Channel(ch),
             _ => {
                 return Err(ClaimsMintError::Internal(anyhow::anyhow!(
-                    "turn-mode delegation has no channel instance (refusing: not service mode)"
+                    "turn- or task-mode delegation has no channel instance (refusing: not service mode)"
                 )))
             }
         },
@@ -635,6 +636,7 @@ mod tests {
             conversation_ref: None,
             depth: 1,
             epoch: Some(0),
+            task_id: None,
         }
     }
 
@@ -709,6 +711,7 @@ mod tests {
             conversation_ref: Some("conv".into()),
             depth: 1,
             epoch: None,
+            task_id: None,
         }
     }
 
