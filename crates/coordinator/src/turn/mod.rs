@@ -30,7 +30,7 @@ use kubeclaw_store::conversation::{
     StoredMessage,
 };
 use kubeclaw_store::PrincipalId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
     authorize_capability, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
@@ -1553,32 +1553,50 @@ pub async fn run_turn(
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a
     // future edit adding an early return here.
-    let outcome = match run_turn_body(deps, &ctx, user_message, attachments).await {
-        Ok(out) => {
+    // Spec §4.4: race the body against the cancel token and the deadline. `body` and
+    // everything it owns (tool Jobs, capability HTTP calls, the LLM stream) is DROPPED when
+    // this block ends, BEFORE the cleanup below runs.
+    let cancel = deps.turn_control.running_token(&ctx.turn_id.0);
+    let step = {
+        let body = run_turn_body(deps, &ctx, user_message, attachments);
+        tokio::pin!(body);
+        let cancelled = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                // No slot (a direct `run_turn` call): nothing can cancel this turn.
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let deadline = tokio::time::sleep(deps.turn_control.max_turn());
+        tokio::pin!(deadline);
+        tokio::select! {
+            biased;
+            r = &mut body => Step::Finished(r),
+            _ = &mut cancelled => Step::Cancelled,
+            _ = &mut deadline => Step::TimedOut,
+        }
+    };
+    // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
+    // cancel that was recorded before this call.
+    let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
+    let outcome = match resolve_end(step, decision) {
+        Ending::Finished(Ok(out)) => {
             deps.outbound
                 .send_end(&ctx.turn_id.0, &out.text, None, out.rich)
                 .await
         }
-        Err(e) => {
-            // Never relay `e`'s text to the channel: `run_turn_body` errors
-            // can carry internal detail (catalog config, DB errors, job
-            // failures -- e.g. `resolve_base_url_envs`'s "which has no
-            // catalog entry" message) all the way up via `?`. Same rule
-            // `channel::mod`'s identity/conversation failure paths and
-            // `broker::proxy`'s `opaque_error` already enforce: full detail
-            // to the log, a fixed generic message on the wire.
+        Ending::Finished(Err(e)) => {
+            // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
+            // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
             tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
-            // (fix round 2) The error -> wire-text decision itself lives in
-            // the pure `wire_error_text`, factored out so it is directly
-            // unit-testable -- some arms (`AttachmentGone`, in particular)
-            // need a genuine database race to trigger end-to-end, so a
-            // unit test on the pure mapping is the only practical way to
-            // cover every arm (spec review round 2).
             let wire = wire_error_text(&e);
             deps.outbound
                 .send_end(&ctx.turn_id.0, "", Some(wire), OutboundRich::default())
                 .await
         }
+        Ending::Cancelled(by) => end_interrupted(deps, &ctx, Interrupt::Cancelled(by)).await,
+        Ending::TimedOut => end_interrupted(deps, &ctx, Interrupt::TimedOut).await,
     };
 
     // Step 10: on_turn_post, after send_end, never before -- and its
@@ -1597,6 +1615,94 @@ pub async fn run_turn(
     }
 
     outcome
+}
+
+/// The single cleanup for a turn whose body was dropped (spec §4.4), in this order: close the
+/// history, send exactly ONE coded End (never rich content), audit. `on_turn_post` runs in
+/// `run_turn` afterwards, as after any End.
+async fn end_interrupted(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    why: Interrupt,
+) -> anyhow::Result<RouteOutcome> {
+    // (1) A persisted assistant `tool_use` with no `tool_result` would wedge the
+    // conversation (follow-up #18): the Anthropic API rejects it forever.
+    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation).await {
+        Ok(n) => tracing::info!(
+            turn_id = %ctx.turn_id.0, synthetic_results = n,
+            "turn interrupted: history reconciled"
+        ),
+        Err(e) => tracing::error!(
+            error = ?e, turn_id = %ctx.turn_id.0,
+            "turn interrupted: reconciling unanswered tool_use rows failed"
+        ),
+    }
+    // (2) Exactly one End. No rich storage ran for this turn (it lives in the dropped body).
+    let (code, message) = match &why {
+        Interrupt::Cancelled(_) => (TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE),
+        Interrupt::TimedOut => (TURN_TIMED_OUT_CODE, TURN_TIMED_OUT_MESSAGE),
+    };
+    let outcome = deps
+        .outbound
+        .send_end_coded(&ctx.turn_id.0, code, message)
+        .await;
+    // (3) Audit (spec R8): a cancel names its canceller; a deadline stop is a warn line.
+    match &why {
+        Interrupt::Cancelled(Some(by)) => audit_turn_cancel(&deps.pool, &ctx.turn_id.0, by).await,
+        Interrupt::Cancelled(None) => tracing::warn!(
+            turn_id = %ctx.turn_id.0,
+            "turn cancelled with no recorded canceller"
+        ),
+        Interrupt::TimedOut => tracing::warn!(
+            turn_id = %ctx.turn_id.0,
+            max_seconds = deps.turn_control.max_turn().as_secs(),
+            "turn exceeded its deadline and was stopped"
+        ),
+    }
+    outcome
+}
+
+/// Closes the history of an interrupted turn (spec §4.4): for the LAST assistant row, every
+/// `tool_use` id not answered by a later `tool` row gets a synthetic erroring `tool_result`,
+/// in `tool_use` order. It reads the database, never the dropped body's memory, so it is
+/// correct however far the body got (before the assistant row, between rows, after every
+/// result) and idempotent. Returns how many rows it wrote; a failed READ is an `Err`, never
+/// `Ok(0)`. A failed single write is logged and the rest still run.
+#[doc(hidden)]
+pub async fn reconcile_unanswered_tool_uses(
+    pool: &sqlx::PgPool,
+    conversation: ConversationId,
+) -> anyhow::Result<usize> {
+    let loaded = load_context(pool, conversation).await?;
+    let Some(pos) = loaded
+        .messages
+        .iter()
+        .rposition(|m| m.role == StoreRole::Assistant)
+    else {
+        return Ok(0);
+    };
+    let wanted: Vec<String> = context::tool_use_ids(&loaded.messages[pos].content)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let answered: HashSet<String> = loaded.messages[pos + 1..]
+        .iter()
+        .filter(|m| m.role == StoreRole::Tool)
+        .filter_map(|m| context::tool_result_id(&m.content).map(str::to_string))
+        .collect();
+    let mut written = 0;
+    for id in wanted.iter().filter(|id| !answered.contains(*id)) {
+        let content =
+            serde_json::json!([tool_result_block(id, TOOL_CALL_INTERRUPTED_MESSAGE, true)]);
+        match append_message(pool, conversation, "tool", &content, None).await {
+            Ok(_) => written += 1,
+            Err(e) => tracing::error!(
+                error = ?e, tool_use_id = %id,
+                "persisting a synthetic interrupted tool_result failed"
+            ),
+        }
+    }
+    Ok(written)
 }
 
 /// The fixed, generic message `run_turn` puts on the wire for every
@@ -1728,6 +1834,40 @@ impl std::error::Error for PrincipalDisabled {}
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
 
 /// Spec §5. Asserted against by name in tests, never by literal.
+/// How `run_turn`'s race resolved (spec §4.4). The race is advisory: the registry decides
+/// (`TurnControl::begin_end`, spec R7).
+enum Step {
+    Finished(anyhow::Result<TurnOutput>),
+    Cancelled,
+    TimedOut,
+}
+
+/// How the turn ends once `begin_end` has been asked. Pure, so every combination is unit
+/// tested.
+enum Ending {
+    /// `None`: the cancel arm fired but no canceller was recorded (cannot happen with a
+    /// real `TurnControl`; logged, never invented).
+    Cancelled(Option<control::Canceller>),
+    TimedOut,
+    Finished(anyhow::Result<TurnOutput>),
+}
+
+/// A cancel that was RECORDED before `begin_end` is always honoured, whichever arm won the
+/// race (the canceller was told "cancelled"); otherwise the arm decides.
+fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
+    match (decision, step) {
+        (control::EndDecision::Cancelled(by), _) => Ending::Cancelled(Some(by)),
+        (control::EndDecision::Natural, Step::Cancelled) => Ending::Cancelled(None),
+        (control::EndDecision::Natural, Step::TimedOut) => Ending::TimedOut,
+        (control::EndDecision::Natural, Step::Finished(r)) => Ending::Finished(r),
+    }
+}
+
+enum Interrupt {
+    Cancelled(Option<control::Canceller>),
+    TimedOut,
+}
+
 pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
 pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
 pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
@@ -2099,5 +2239,72 @@ mod claims_site_tests {
         assert!(tool_job_identity(&no_keyring, &ctx_for(on), &declared)
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod end_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_end_honours_a_recorded_cancel_whatever_arm_won_and_otherwise_follows_the_arm() {
+        use control::{Canceller, EndDecision};
+        let by = Canceller::Principal(PrincipalId(uuid::Uuid::from_u128(1)));
+        let ok = || {
+            Step::Finished(Ok(TurnOutput {
+                text: "t".into(),
+                rich: OutboundRich::default(),
+            }))
+        };
+        // A recorded cancel wins even when the body finished, errored, or hit the deadline.
+        assert!(matches!(
+            resolve_end(ok(), EndDecision::Cancelled(by.clone())),
+            Ending::Cancelled(Some(_))
+        ));
+        assert!(matches!(
+            resolve_end(
+                Step::Finished(Err(anyhow::anyhow!("x"))),
+                EndDecision::Cancelled(by.clone())
+            ),
+            Ending::Cancelled(Some(_))
+        ));
+        assert!(matches!(
+            resolve_end(Step::TimedOut, EndDecision::Cancelled(by.clone())),
+            Ending::Cancelled(Some(_))
+        ));
+        // The common real path: the cancel arm won AND the cancel was recorded.
+        assert!(matches!(
+            resolve_end(Step::Cancelled, EndDecision::Cancelled(by.clone())),
+            Ending::Cancelled(Some(_))
+        ));
+        // No recorded cancel: the arm decides (positive controls).
+        assert!(matches!(
+            resolve_end(ok(), EndDecision::Natural),
+            Ending::Finished(Ok(_))
+        ));
+        assert!(matches!(
+            resolve_end(Step::TimedOut, EndDecision::Natural),
+            Ending::TimedOut
+        ));
+        // The cancel arm fired with nothing recorded: still a cancel, never invented.
+        assert!(matches!(
+            resolve_end(Step::Cancelled, EndDecision::Natural),
+            Ending::Cancelled(None)
+        ));
+    }
+
+    #[test]
+    fn the_fixed_texts_are_the_spec_five_ones() {
+        assert_eq!(TURN_CANCELLED_CODE, "turn_cancelled");
+        assert_eq!(TURN_CANCELLED_MESSAGE, "this turn was cancelled");
+        assert_eq!(TURN_TIMED_OUT_CODE, "turn_timed_out");
+        assert_eq!(
+            TURN_TIMED_OUT_MESSAGE,
+            "this turn exceeded its time limit and was stopped"
+        );
+        assert_eq!(
+            TOOL_CALL_INTERRUPTED_MESSAGE,
+            "tool call interrupted before completing (the turn was cancelled or timed out)"
+        );
     }
 }

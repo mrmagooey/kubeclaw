@@ -564,6 +564,11 @@ async fn run_server_inner(
         });
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default());
+    // G5a: one registry per process for per-conversation ordering, cancellation and the turn
+    // deadline; shared with the channel service (via `deps`) and the admin surface.
+    let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
+        config.turn_max,
+    ));
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: policy.clone(),
@@ -578,7 +583,7 @@ async fn run_server_inner(
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         live_turns: live_turns.clone(),
-        turn_control: Default::default(),
+        turn_control: turn_control.clone(),
         oidc,
         matrix,
         signed_webhook,
@@ -610,6 +615,14 @@ async fn run_server_inner(
         tokio::spawn(async move {
             logged.wait().await;
             tracing::info!("shutdown signal received; draining");
+        });
+    }
+    {
+        let tc = turn_control.clone();
+        let s = shutdown.clone();
+        tokio::spawn(async move {
+            s.wait().await;
+            tc.shutdown();
         });
     }
     let gateway_task = tokio::spawn(supervise_gateway(

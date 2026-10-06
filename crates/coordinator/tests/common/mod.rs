@@ -492,6 +492,8 @@ pub struct EndRecord {
     pub turn_id: String,
     pub text: String,
     pub error: Option<String>,
+    /// The wire error code when the End came through `send_end_coded`; `None` for `send_end`.
+    pub code: Option<String>,
     pub rich: OutboundRich,
 }
 
@@ -530,7 +532,23 @@ impl OutboundSink for RecordingSink {
             turn_id: turn_id.to_string(),
             text: text.to_string(),
             error,
+            code: None,
             rich,
+        });
+        Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
+    }
+    async fn send_end_coded(
+        &self,
+        turn_id: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.ends.lock().unwrap().push(EndRecord {
+            turn_id: turn_id.to_string(),
+            text: String::new(),
+            error: Some(message.to_string()),
+            code: Some(code.to_string()),
+            rich: OutboundRich::default(),
         });
         Ok(kubeclaw_coordinator::RouteOutcome::Delivered)
     }

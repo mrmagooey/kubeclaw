@@ -231,7 +231,7 @@ pub(crate) fn extract_text(m: &StoredMessage) -> Option<String> {
     }
 }
 
-fn tool_use_ids(content: &serde_json::Value) -> Vec<&str> {
+pub(crate) fn tool_use_ids(content: &serde_json::Value) -> Vec<&str> {
     content
         .as_array()
         .into_iter()
@@ -251,7 +251,7 @@ pub(crate) fn tool_result_block(content: &serde_json::Value) -> Option<&serde_js
         .find(|b| b["type"] == "tool_result")
 }
 
-fn tool_result_id(content: &serde_json::Value) -> Option<&str> {
+pub(crate) fn tool_result_id(content: &serde_json::Value) -> Option<&str> {
     tool_result_block(content)?["tool_use_id"].as_str()
 }
 

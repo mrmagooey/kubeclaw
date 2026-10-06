@@ -1303,3 +1303,62 @@ async fn an_image_on_an_error_result_is_not_sent_to_the_model() {
         .unwrap()
         .contains("kubeclaw_image"));
 }
+#[tokio::test]
+async fn a_token_cancelled_turn_stores_nothing_and_ends_once_without_attachments() {
+    use kubeclaw_coordinator::turn::control::{Admission, Canceller, Entered, Owner, SlotKey};
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "t-cancel-token").await;
+    let sink = Arc::new(RecordingSink::default());
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let llm = Arc::new(StallLlm {
+        calls: Default::default(),
+        first: tool_call("c1", "rich__show", json!({})),
+        reached: reached.clone(),
+    });
+    let cap = capability_with(
+        json!([image_block(PNG, "image/png", Some(json!(["user"])))]),
+        false,
+    );
+    let deps = Arc::new(rich_deps(pool.clone(), llm, cap.clone(), sink.clone()));
+    let key = SlotKey::new(CHAN, "t-cancel-token");
+    let who = Owner::new(alice, "");
+    let guard = match deps.turn_control.enter(
+        key.clone(),
+        Admission {
+            turn_id: ctx.turn_id.0.clone(),
+            owner: who.clone(),
+            idempotency_key: None,
+        },
+    ) {
+        Entered::Running(g) => g,
+        _ => panic!("idle conversation"),
+    };
+    let d = deps.clone();
+    let run = tokio::spawn(async move {
+        let _slot = guard;
+        run_turn(&d, ctx, Some("go".into()), Vec::new()).await
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("stalled on the second LLM call");
+    assert!(
+        deps.turn_control
+            .cancel_for_owner(&key, &who, Canceller::Principal(alice))
+            .running
+    );
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("hang guard")
+        .unwrap()
+        .unwrap();
+    // Positive control: the tool really ran (and produced a user PNG) before the cancel.
+    assert!(cap.calls().iter().any(|(_, _, t)| t == "show"));
+    let ends = sink.ends();
+    assert_eq!(ends.len(), 1, "exactly one End");
+    assert_eq!(
+        ends[0].code.as_deref(),
+        Some(kubeclaw_coordinator::turn::TURN_CANCELLED_CODE)
+    );
+    assert!(ends[0].rich.attachments.is_empty());
+    assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
+}
