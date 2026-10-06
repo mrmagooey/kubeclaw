@@ -149,7 +149,9 @@ async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_contr
 }
 
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream};
-use kubeclaw_coordinator::schedule::{fire_due_schedules_and_wait, FireOutcome};
+use kubeclaw_coordinator::schedule::{
+    fire_due_schedules, fire_due_schedules_and_wait, FireOutcome,
+};
 use kubeclaw_coordinator::turn::{OutboundSink, TurnDeps};
 use kubeclaw_coordinator::LlmProvider;
 use kubeclaw_policy::SqlPolicyEngine;
@@ -1086,4 +1088,131 @@ async fn a_panic_while_preparing_a_fire_is_caught_by_the_tick_and_releases_the_s
     );
     // Positive control: the tick function is still callable afterwards (no poisoned state).
     kubeclaw_coordinator::schedule::scheduler_tick(&deps).await;
+}
+
+// ---------- G5a final fix F: cancelling a schedule-fired turn ----------
+
+/// Fires the fixture's cron schedule (detached) behind a gated LLM, then cancels the running
+/// scheduled turn as `by`, and checks the whole aftermath: refused for a stranger, cancelled for
+/// the owner or an admin with the coded End delivered, the slot freed and, the finding behind
+/// this test, `pending_delivery` cleared (a delivered cancelled End clears it exactly like any
+/// other delivered End) so the schedule fires again.
+async fn cancel_a_scheduled_turn(admin: bool) {
+    use kubeclaw_coordinator::turn::control::{
+        CancelReport, Canceller, Owner, SlotKey, TurnCancel,
+    };
+    use kubeclaw_proto::channel::coordinator_msg::Payload;
+
+    let (pool, _db) = test_pool().await;
+    let (principal, channel, schedule_id) = due_schedule_fixture_with(
+        &pool,
+        kubeclaw_store::schedule::Trigger::Cron("* * * * * *".to_string()),
+    )
+    .await;
+    let stranger = insert_user(&pool, "stranger").await;
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    registry.attach(channel.clone(), test_features(), tx, "h".to_string());
+    let (llm, mut started, _release) = common::gated();
+    let mut deps = test_deps(pool.clone());
+    deps.llm = llm;
+    deps.outbound = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry));
+    let deps = Arc::new(deps);
+    let key = SlotKey::new(&channel, WATCH_CONV);
+
+    let now = chrono::Utc::now();
+    let outcomes = fire_due_schedules(&deps, now + chrono::Duration::seconds(5))
+        .await
+        .unwrap();
+    assert_eq!(outcomes, vec![(schedule_id, FireOutcome::Ran)]);
+    assert_eq!(
+        started.recv().await,
+        Some(1),
+        "the scheduled turn reached the LLM"
+    );
+    assert!(
+        pending_delivery(&pool, schedule_id).await,
+        "positive control: the fire set pending_delivery"
+    );
+    let turn_id = deps.turn_control.snapshot().remove(0).turn_id;
+
+    // A stranger (another principal) cannot cancel the schedule's turn.
+    assert_eq!(
+        deps.turn_control.cancel_for_owner(
+            &key,
+            &Owner::new(stranger, ""),
+            Canceller::Principal(stranger)
+        ),
+        CancelReport::default()
+    );
+    assert!(deps.turn_control.snapshot().iter().all(|t| !t.cancelling));
+
+    // The schedule's own principal (the owner) or an admin can.
+    if admin {
+        assert_eq!(
+            deps.turn_control
+                .cancel_turn(&turn_id, Canceller::Admin(stranger)),
+            TurnCancel::Running
+        );
+    } else {
+        assert_eq!(
+            deps.turn_control.cancel_for_owner(
+                &key,
+                &Owner::new(principal, ""),
+                Canceller::Principal(principal)
+            ),
+            CancelReport {
+                running: true,
+                queued: 0
+            }
+        );
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deps.turn_control.wait_idle(&key),
+    )
+    .await
+    .expect("the cancelled scheduled turn released its slot");
+
+    let mut end = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(Payload::OutboundEnd(e)) = msg.unwrap().payload {
+            end = Some(e);
+        }
+    }
+    let end = end.expect("the cancelled scheduled turn's End was delivered");
+    assert_eq!(end.turn_id, turn_id);
+    assert_eq!(
+        end.error.expect("coded").code,
+        kubeclaw_coordinator::turn::TURN_CANCELLED_CODE
+    );
+    assert!(
+        !pending_delivery(&pool, schedule_id).await,
+        "a cancelled scheduled turn must not leave pending_delivery set forever"
+    );
+    // The schedule is not suppressed: it fires again.
+    let again = fire_due_schedules(&deps, now + chrono::Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_eq!(again, vec![(schedule_id, FireOutcome::Ran)]);
+    assert_eq!(started.recv().await, Some(2));
+    let second = deps.turn_control.snapshot().remove(0).turn_id;
+    deps.turn_control
+        .cancel_turn(&second, Canceller::Admin(stranger));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deps.turn_control.wait_idle(&key),
+    )
+    .await
+    .expect("idle");
+}
+
+#[tokio::test]
+async fn the_owner_cancelling_a_scheduled_turn_ends_it_and_the_schedule_fires_again() {
+    cancel_a_scheduled_turn(false).await;
+}
+
+#[tokio::test]
+async fn an_admin_cancelling_a_scheduled_turn_ends_it_and_the_schedule_fires_again() {
+    cancel_a_scheduled_turn(true).await;
 }

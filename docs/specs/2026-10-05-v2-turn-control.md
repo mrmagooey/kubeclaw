@@ -805,3 +805,12 @@ C4. **Orphan `tool_use` heal at turn start (risk 172 defence).** `load_context` 
     `tool_result` (idempotent `reconcile_unanswered_tool_uses`, `warn` log). Best-effort: a failure
     is logged and the turn proceeds as before. This is persisted (visible in history), not a
     load-time synthetic: the brief's "not persisted" was dropped for the alignment reason above.
+C5. **Cancelled scheduled turns and `pending_delivery` (risk 178 finding).** Traced: a cancelled,
+    timed-out or errored detached scheduled turn ends through `run_turn`'s one coded End, whose
+    `RouteOutcome` `run_scheduled` already maps like any other End: `Delivered` clears
+    `pending_delivery` on the spot, and a `Buffered` End clears it when the redelivery hook sees it
+    reach the channel (`clear_pending_delivery_by_last_turn_id`). So the schedule is NOT left
+    suppressed by a cancel; no code change, and `origination.rs` now pins it (owner and admin
+    cancel, a non-owner is refused, the schedule fires again). The one residual: a PANIC in a
+    detached scheduled turn sends no End at all, so `pending_delivery` stays set (the result is
+    genuinely undelivered); that is the pre-G5a behaviour and is left as is.
