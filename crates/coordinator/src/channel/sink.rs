@@ -110,7 +110,7 @@ impl OutboundSink for RegistryOutboundSink {
             turn_id,
             text,
             error.map(|message| WireError {
-                code: "turn_error".to_string(),
+                code: crate::turn::TURN_ERROR_CODE.to_string(),
                 message,
             }),
             rich,

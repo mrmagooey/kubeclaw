@@ -359,8 +359,10 @@ async fn handle_connection_body(
                             tokio::spawn(handle_inbound(
                                 deps.clone(),
                                 sink.clone(),
-                                instance_id.clone(),
-                                verified_hash.clone(),
+                                Origin {
+                                    instance_id: instance_id.clone(),
+                                    verified_hash: verified_hash.clone(),
+                                },
                                 inbound_msg,
                                 slot,
                             ));
@@ -375,6 +377,13 @@ async fn handle_connection_body(
     }
     // `_session_guard` disconnects this session on drop (token-aware: it
     // only clears the sender if this session is still the attached one).
+}
+
+/// The session an `Inbound` arrived on: its channel instance and the credential hash that session
+/// verified with (re-checked at dequeue, so a queued message dies with a revoked credential).
+struct Origin {
+    instance_id: String,
+    verified_hash: String,
 }
 
 /// What `verify_inbound` proved about an `Inbound`.
@@ -606,7 +615,9 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
 }
 
 fn unsupported_control(instance_id: &str, raw: i32) -> Admit {
-    tracing::warn!(
+    // debug, not warn: any adapter (or user it relays for) can send arbitrary values, so this
+    // must not be a log-flooding lever; the refusal itself is the visible signal.
+    tracing::debug!(
         instance_id = %instance_id, control = raw,
         "refusing an inbound with an unknown control value"
     );
@@ -697,8 +708,22 @@ async fn accept(
     }
 }
 
+/// Sends the one End of a refused/failed turn; a delivery failure is logged, never propagated.
 async fn end_coded(sink: &RegistryOutboundSink, turn_id: &str, code: &str, message: &str) {
-    if let Err(e) = sink.send_end_coded(turn_id, code, message).await {
+    log_end_failure(turn_id, sink.send_end_coded(turn_id, code, message).await);
+}
+
+/// Sends the success ack End of a CANCEL (plain text, no error).
+async fn end_ack(sink: &RegistryOutboundSink, turn_id: &str, text: &str) {
+    log_end_failure(
+        turn_id,
+        sink.send_end(turn_id, text, None, OutboundRich::default())
+            .await,
+    );
+}
+
+fn log_end_failure<T>(turn_id: &str, result: anyhow::Result<T>) {
+    if let Err(e) = result {
         tracing::error!(error = %e, turn_id = %turn_id, "delivering an OutboundEnd failed");
     }
 }
@@ -715,14 +740,7 @@ async fn respond(
     accept(sink, instance_id, turn_id, conversation_ref, bound).await;
     match reply {
         Reply::Error { code, message } => end_coded(sink, turn_id, code, message).await,
-        Reply::Ack(text) => {
-            if let Err(e) = sink
-                .send_end(turn_id, text, None, OutboundRich::default())
-                .await
-            {
-                tracing::error!(error = %e, turn_id = %turn_id, "delivering an OutboundEnd failed");
-            }
-        }
+        Reply::Ack(text) => end_ack(sink, turn_id, text).await,
     }
 }
 
@@ -765,19 +783,18 @@ const DEDUPE_FAILED_MESSAGE: &str = "checking inbound deduplication failed";
 async fn handle_inbound(
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
-    instance_id: String,
-    verified_hash: String,
+    origin: Origin,
     inbound: Inbound,
     slot: gate::SeqSlot,
 ) {
+    let instance_id = origin.instance_id.clone();
     let turn_id = uuid::Uuid::new_v4().to_string();
     let bound = Arc::new(AtomicBool::new(false));
 
     let result = AssertUnwindSafe(handle_inbound_body(
         deps,
         sink.clone(),
-        instance_id.clone(),
-        verified_hash,
+        origin,
         inbound,
         turn_id.clone(),
         bound.clone(),
@@ -812,13 +829,16 @@ async fn handle_inbound(
 async fn handle_inbound_body(
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
-    instance_id: String,
-    verified_hash: String,
+    origin: Origin,
     inbound: Inbound,
     turn_id: String,
     bound: Arc<AtomicBool>,
     slot: gate::SeqSlot,
 ) {
+    let Origin {
+        instance_id,
+        verified_hash,
+    } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
     // verifier or database call must not block every later message of the session forever.
@@ -927,7 +947,7 @@ async fn handle_inbound_body(
                 &conversation_ref,
                 &bound,
                 Reply::Error {
-                    code: "turn_error",
+                    code: crate::turn::TURN_ERROR_CODE,
                     message: crate::turn::TURN_ERROR_MESSAGE,
                 },
             )
@@ -1061,7 +1081,7 @@ async fn handle_inbound_body(
                     end_coded(
                         &sink,
                         &turn_id,
-                        "turn_error",
+                        crate::turn::TURN_ERROR_CODE,
                         crate::turn::TURN_ERROR_MESSAGE,
                     )
                     .await;

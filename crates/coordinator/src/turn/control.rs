@@ -175,7 +175,6 @@ struct Queued {
     owner: Owner,
     idem: Option<String>,
     enqueued_at: DateTime<Utc>,
-    cancel: CancellationToken,
     grant: oneshot::Sender<Grant>,
 }
 
@@ -453,7 +452,6 @@ impl TurnControl {
                 owner,
                 idem: idempotency_key,
                 enqueued_at: now,
-                cancel: CancellationToken::new(),
                 grant,
             });
         }
@@ -499,7 +497,9 @@ impl TurnControl {
                         idem: q.idem,
                         enqueued_at: q.enqueued_at,
                         started_at: Utc::now(),
-                        cancel: q.cancel,
+                        // A queued turn is never cancelled through a token (a cancel removes the
+                        // entry and sends `Denied`); its token exists from promotion on.
+                        cancel: CancellationToken::new(),
                         cancelled_by: None,
                         ending: false,
                     });

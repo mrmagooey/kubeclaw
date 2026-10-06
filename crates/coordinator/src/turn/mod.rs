@@ -1922,6 +1922,9 @@ impl std::fmt::Display for PrincipalDisabled {
 
 impl std::error::Error for PrincipalDisabled {}
 
+/// The wire code every generic turn failure carries (`send_end`'s `error: Some(..)` renders it).
+pub const TURN_ERROR_CODE: &str = "turn_error";
+
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
 
 /// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own

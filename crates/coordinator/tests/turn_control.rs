@@ -904,6 +904,7 @@ async fn a_cancel_recorded_while_the_body_finishes_still_ends_cancelled_and_with
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         let (alice, ctx) = setup(&pool, "conv-1").await;
         let turn_id = ctx.turn_id.0.clone();
+        let conversation = ctx.conversation;
         let sink = Arc::new(RecordingSink::default());
         let control = Arc::new(TurnControl::new(Duration::from_secs(3600)));
         let llm = Arc::new(CancelThenFinish {
@@ -933,6 +934,28 @@ async fn a_cancel_recorded_while_the_body_finishes_still_ends_cancelled_and_with
             .unwrap();
         if cancel {
             assert_eq!(ends[0].code.as_deref(), Some(TURN_CANCELLED_CODE));
+            // R7: the canceller was told "cancelled", so the End is the fixed cancelled text with
+            // NO reply body. Here the cancel is recorded inside the LLM call, so the body is
+            // dropped at its first database await, before it persists any assistant row: history
+            // keeps only the user message and no synthetic rows are written (nothing is unanswered).
+            assert_eq!(ends[0].error.as_deref(), Some(TURN_CANCELLED_MESSAGE));
+            assert!(
+                ends[0].text.is_empty(),
+                "no reply text rides a cancelled End"
+            );
+            let roles: Vec<Role> = load_context(&pool, conversation)
+                .await
+                .unwrap()
+                .messages
+                .iter()
+                .map(|m| m.role)
+                .collect();
+            assert_eq!(
+                roles,
+                vec![Role::User],
+                "a body cancelled before it persisted a reply leaves only the user message"
+            );
+            assert!(tool_results(&pool, conversation).await.is_empty());
             assert_eq!(audit, 1, "the recorded cancel is audited");
         } else {
             assert!(
@@ -1068,5 +1091,103 @@ async fn an_orphan_tool_use_in_no_trail_is_closed_when_the_next_turn_starts() {
         tool_results(&pool, conv).await.len(),
         2,
         "exactly one synthetic row was persisted (idempotent heal)"
+    );
+}
+
+/// The first tool call completes with a real result; the SECOND blocks forever (announcing itself).
+struct FirstOkThenBlock {
+    calls: std::sync::atomic::AtomicUsize,
+    second_started: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl JobRunner for FirstOkThenBlock {
+    async fn run(
+        &self,
+        _tool: &ToolManifestRow,
+        _inv: &ToolInvocation,
+        _principal: &PrincipalId,
+        _attachments: &[WorkspaceAttachment],
+        _delegation: Option<&str>,
+        _identity: Option<&str>,
+    ) -> anyhow::Result<JobResult> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(JobResult::Ok(
+                json!({"content": [{"type": "text", "text": "real one"}], "isError": false}),
+            ));
+        }
+        self.second_started.notify_one();
+        std::future::pending().await
+    }
+}
+
+// The trail must record EVERY assistant row the turn wrote (G5a task 3 review): with two tool
+// iterations the cancel lands in the second; only its unanswered tool_use gets a synthetic result,
+// and the first iteration's real result is untouched.
+#[tokio::test]
+async fn a_cancel_in_the_second_tool_iteration_closes_only_the_second_and_keeps_the_first() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "conv-two").await;
+    let conversation = ctx.conversation;
+    let second_started = Arc::new(Notify::new());
+    let mut deps = rich_deps(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "slow_job", json!({})),
+            tool_call("c2", "slow_job", json!({})),
+            done(),
+        ])),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.jobs = Arc::new(FirstOkThenBlock {
+        calls: Default::default(),
+        second_started: second_started.clone(),
+    });
+    let deps = Arc::new(deps);
+    let guard = admit(&deps, &ctx, alice);
+    let d = deps.clone();
+    let run = tokio::spawn(async move {
+        let _slot = guard;
+        run_turn(&d, ctx, Some("go".into()), vec![]).await
+    });
+    tokio::time::timeout(HANG_GUARD, second_started.notified())
+        .await
+        .expect("the second tool never started");
+    assert_eq!(
+        deps.turn_control.cancel_for_owner(
+            &SlotKey::new(CHAN, "conv-two"),
+            &owner(alice),
+            Canceller::Principal(alice)
+        ),
+        CancelReport {
+            running: true,
+            queued: 0
+        }
+    );
+    tokio::time::timeout(HANG_GUARD, run)
+        .await
+        .expect("hang guard")
+        .unwrap()
+        .unwrap();
+    let results = tool_results(&pool, conversation).await;
+    assert_eq!(
+        results.len(),
+        2,
+        "one real and one synthetic result: {results:?}"
+    );
+    assert_eq!(results[0].0, "c1");
+    assert!(
+        !results[0].2,
+        "the first iteration's real result is not an error"
+    );
+    assert_ne!(results[0].1, TOOL_CALL_INTERRUPTED_MESSAGE);
+    assert_eq!(
+        results[1],
+        (
+            "c2".to_string(),
+            TOOL_CALL_INTERRUPTED_MESSAGE.to_string(),
+            true
+        )
     );
 }

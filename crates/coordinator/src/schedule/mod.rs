@@ -194,24 +194,6 @@ pub enum FireOutcome {
 /// How often the scheduler polls for due schedules (M2a spec §6).
 const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Polls for and fires due schedules on a fixed interval (M2a spec §6) for
-/// the life of the process. A single failed poll is logged and retried on
-/// the next tick, never a reason to bring the whole coordinator down --
-/// the gRPC server serving live turns is this process's primary job.
-///
-/// Task 10 fix: each tick's body is wrapped in `catch_unwind`. This is
-/// `tokio::spawn`ed with no `JoinHandle` kept (see the `kubeclaw-coordinator`
-/// binary's `run_server`), so an unrecovered panic here would silently end
-/// scheduling for the rest of the process's life while the gRPC port stays
-/// up reporting healthy -- every schedule in the deployment dead with
-/// nothing saying so. The loop already tolerates an `Err` from
-/// `fire_due_schedules`; a panic is logged just as loudly and treated the
-/// same way, not more fatally.
-///
-/// Lives in this library crate (not the `src/bin/` binary, where it
-/// originally did) precisely so a test in this crate's own `tests/`
-/// directory can drive it directly -- a `src/bin/` binary's private
-/// functions are otherwise unreachable from an integration test.
 /// One scheduler tick: the former body of `run_scheduler`'s loop (its `catch_unwind` and its logging),
 /// callable on its own so a test runs exactly one tick without waiting for the 5 s interval.
 #[doc(hidden)]
@@ -238,6 +220,24 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
     }
 }
 
+/// Polls for and fires due schedules on a fixed interval (M2a spec §6) for
+/// the life of the process. A single failed poll is logged and retried on
+/// the next tick, never a reason to bring the whole coordinator down --
+/// the gRPC server serving live turns is this process's primary job.
+///
+/// Task 10 fix: each tick's body is wrapped in `catch_unwind`. This is
+/// `tokio::spawn`ed with no `JoinHandle` kept (see the `kubeclaw-coordinator`
+/// binary's `run_server`), so an unrecovered panic here would silently end
+/// scheduling for the rest of the process's life while the gRPC port stays
+/// up reporting healthy -- every schedule in the deployment dead with
+/// nothing saying so. The loop already tolerates an `Err` from
+/// `fire_due_schedules`; a panic is logged just as loudly and treated the
+/// same way, not more fatally.
+///
+/// Lives in this library crate (not the `src/bin/` binary, where it
+/// originally did) precisely so a test in this crate's own `tests/`
+/// directory can drive it directly -- a `src/bin/` binary's private
+/// functions are otherwise unreachable from an integration test.
 pub async fn run_scheduler(deps: Arc<TurnDeps>) {
     let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
     loop {
@@ -375,12 +375,15 @@ async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::error!(
             schedule_id = %id.0, error = %e,
-            "a scheduled turn failed after it started"
+            "a scheduled turn failed after it started (its conversation slot was released; if its \
+             terminal message was not delivered, the schedule's pending_delivery stays set)"
         ),
         Err(panic) => tracing::error!(
             schedule_id = %id.0,
             panic = %crate::panic_message(&*panic),
-            "PANIC in a scheduled turn -- recovered; its conversation slot was released. \
+            "PANIC in a scheduled turn -- recovered; its conversation slot was released, but \
+             no End was sent, so this schedule's pending_delivery stays set and its later fires \
+             are suppressed until a result is delivered or the schedule is cancelled. \
              This is an operational emergency: investigate the root cause."
         ),
     }

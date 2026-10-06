@@ -725,6 +725,11 @@ set:
      window is one statement wide. Reconcile closes only the assistant rows THIS turn
      persisted (tracked in `run_turn`), so a slot-less scheduled turn timing out never
      writes results for a concurrent user turn's `tool_use`s.
+     Scoping by the trail narrows one thing: an assistant INSERT dropped in flight that
+     commits server-side is recorded in NO trail (the id is only known when the INSERT
+     returns), so neither cleanup closes it; the next turn's start closes it (§14 C4,
+     `close_orphan_tool_uses`), so the wedge lasts at most until that next turn begins.
+     A panic path closes the turn's own rows too (§14 C3).
 173. **A schedule can be starved by a continuously busy conversation.** A
      deferred schedule is retried every 5 s with no cap, and a freed slot goes to
      the next queued message first. A conversation that is always busy never lets

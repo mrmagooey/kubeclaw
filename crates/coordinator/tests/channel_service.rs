@@ -2302,8 +2302,12 @@ async fn six_rapid_messages_in_one_conversation_end_in_send_order() {
     );
 }
 
+// A STORE-IDEMPOTENCY regression, not a race test: since the slot is acquired before the conversation
+// is loaded (spec D2) two first messages of a brand-new conversation are serialised and can no longer
+// race each other into two conversation rows. What this still pins is the end result of that burst
+// (one `conversation` row, both turns run) and, through it, `load_or_create_conversation`'s contract.
 #[tokio::test]
-async fn two_first_messages_of_a_new_conversation_create_one_conversation_and_both_run() {
+async fn a_burst_of_first_messages_leaves_one_conversation_row_and_both_run() {
     let (pool, _g) = test_pool().await;
     insert_channel(&pool, "chan-first", "cred").await;
     link_identity_with_grants(&pool, "chan-first", "alice-native", &[]).await;
@@ -2588,13 +2592,18 @@ async fn a_cancelled_queued_message_consumes_no_quota_and_its_key_is_recorded_se
         "k3 is still only queued"
     );
     let audit: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM authz_audit WHERE resource = $1 AND verb = 'admin'",
+        "SELECT COUNT(*) FROM authz_audit WHERE resource = $1 AND verb = 'admin' \
+         AND principal = $2 AND reason LIKE 'turn cancelled by admin %'",
     )
     .bind(format!("turn:{}", s2.turn_id))
+    .bind(user)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(audit, 1, "the cancel names its canceller in the audit log");
+    assert_eq!(
+        audit, 1,
+        "an ADMIN cancel of a QUEUED turn writes one audit row naming the admin"
+    );
 
     // Positive control: the two messages that were not cancelled run and consume one token each.
     release.add_permits(2);
@@ -2823,7 +2832,7 @@ async fn two_unlinked_identities_cannot_cancel_each_other() {
     let (pool, _g) = test_pool().await;
     insert_channel(&pool, "chan-anon", "cred").await;
     insert_channel_llm_turn_bucket(&pool, "chan-anon").await; // anonymous quota fails closed without one
-    let (llm, mut started, release) = gated();
+    let (llm, mut started, _release) = gated();
     let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-anon", "cred").await;
     send_in(&tx, inbound_from("ghost-a", "conv", "a1")).await;
@@ -2848,7 +2857,6 @@ async fn two_unlinked_identities_cannot_cancel_each_other() {
         codes,
         [CANCEL_ACK_TEXT.to_string(), TURN_CANCELLED_CODE.to_string()]
     );
-    let _ = release;
 }
 
 /// A `signed_webhook` channel instance WITH a credential (the shared fixture inserts the manifest
