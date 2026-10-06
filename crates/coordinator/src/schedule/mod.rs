@@ -15,9 +15,12 @@
 //! prompt-injection-to-impersonation hole three rounds of design review
 //! closed (M2a spec §6.1).
 
+use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{TurnContext, TurnDeps};
 use crate::RouteOutcome;
 use futures::FutureExt;
@@ -182,6 +185,10 @@ pub enum FireOutcome {
     /// Not a deny: no failure recorded and no scheduler-written audit row
     /// (G2 D3a).
     SkippedCancelled,
+    /// The conversation's slot was busy (a turn or a message queue is running there): nothing
+    /// was consumed or written, the schedule stays due and is retried on the next tick
+    /// (G5a D6). Not a deny, not a failure.
+    Deferred,
 }
 
 /// How often the scheduler polls for due schedules (M2a spec §6).
@@ -205,58 +212,109 @@ const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// originally did) precisely so a test in this crate's own `tests/`
 /// directory can drive it directly -- a `src/bin/` binary's private
 /// functions are otherwise unreachable from an integration test.
+/// One scheduler tick: the former body of `run_scheduler`'s loop (its `catch_unwind` and its logging),
+/// callable on its own so a test runs exactly one tick without waiting for the 5 s interval.
+#[doc(hidden)]
+pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
+    let tick = std::panic::AssertUnwindSafe(fire_due_schedules(deps, chrono::Utc::now()))
+        .catch_unwind()
+        .await;
+    match tick {
+        Ok(Ok(outcomes)) => {
+            for (id, outcome) in outcomes {
+                // A deferral logs once per episode inside `prepare_fire`; a line per tick would be noise.
+                if outcome != FireOutcome::Deferred {
+                    tracing::info!(schedule_id = %id.0, outcome = ?outcome, "schedule poll fired");
+                }
+            }
+        }
+        Ok(Err(e)) => tracing::error!(error = %e, "fire_due_schedules failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in scheduler tick -- recovered, scheduler continuing to the next tick. \
+             This is an operational emergency: every schedule in this deployment was at \
+             risk of silently going dead. Investigate the root cause."
+        ),
+    }
+}
+
 pub async fn run_scheduler(deps: Arc<TurnDeps>) {
     let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
     loop {
         interval.tick().await;
-        let tick = std::panic::AssertUnwindSafe(fire_due_schedules(&deps, chrono::Utc::now()))
-            .catch_unwind()
-            .await;
-        match tick {
-            Ok(Ok(outcomes)) => {
-                for (id, outcome) in outcomes {
-                    tracing::info!(schedule_id = %id.0, outcome = ?outcome, "schedule poll fired");
-                }
-            }
-            Ok(Err(e)) => tracing::error!(error = %e, "fire_due_schedules failed"),
-            Err(panic) => tracing::error!(
-                panic = %crate::panic_message(&*panic),
-                "PANIC in scheduler tick -- recovered, scheduler continuing to the next tick. \
-                 This is an operational emergency: every schedule in this deployment was at \
-                 risk of silently going dead. Investigate the root cause."
-            ),
-        }
+        scheduler_tick(&deps).await;
     }
 }
 
-/// Polls for due schedules and fires each one. This is the scheduler half of
-/// this module; the built-in tool above is how schedules get created in the
-/// first place. Called on an interval by `run_scheduler` just above; this
-/// function only implements the per-poll pass, not the interval-loop
-/// plumbing, since the per-poll pass is the unit that needs a
-/// fire-time-authorization test, not the `tokio::time::interval` wrapper
-/// around it.
+/// What `prepare_fire` decided.
+enum Prepared {
+    Done(FireOutcome),
+    Run(ScheduledRun),
+}
+
+/// Everything a started scheduled turn needs, owned so it can move into a spawned task.
+/// Dropping it (an early return, a panic, the turn finishing) releases the conversation's
+/// slot.
+struct ScheduledRun {
+    ctx: TurnContext,
+    payload: String,
+    schedule: ScheduleId,
+    _slot: SlotGuard,
+}
+
+/// Polls for due schedules and starts each one. The scheduler NEVER awaits a turn
+/// (G5a D6): `Ran` means "started"; the turn runs detached. This is the unit that needs a
+/// fire-time-authorization test, not the `tokio::time::interval` wrapper around it.
 pub async fn fire_due_schedules(
-    deps: &TurnDeps,
+    deps: &Arc<TurnDeps>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<(ScheduleId, FireOutcome)>> {
+    fire_due_inner(deps, now)
+        .await
+        .map(|(outcomes, _turns)| outcomes)
+}
+
+/// `fire_due_schedules` that also awaits the turns it started, so a test can wait for
+/// completion deterministically. The scheduler itself never does.
+#[doc(hidden)]
+pub async fn fire_due_schedules_and_wait(
+    deps: &Arc<TurnDeps>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<(ScheduleId, FireOutcome)>> {
+    let (outcomes, turns) = fire_due_inner(deps, now).await?;
+    for turn in turns {
+        let _ = turn.await;
+    }
+    Ok(outcomes)
+}
+
+async fn fire_due_inner(
+    deps: &Arc<TurnDeps>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<(
+    Vec<(ScheduleId, FireOutcome)>,
+    Vec<tokio::task::JoinHandle<()>>,
+)> {
     let due = kubeclaw_store::schedule::due_schedules(&deps.pool, now).await?;
+    // A schedule that is no longer due (cancelled, failed) ends its deferral episode.
+    let still_due: HashSet<uuid::Uuid> = due.iter().map(|r| r.id.0).collect();
+    deps.turn_control.retain_deferred(&still_due);
     let mut results = Vec::with_capacity(due.len());
+    let mut turns = Vec::new();
     for row in due {
         let id = row.id;
-        // Task 10 fix: one bad row must never stop the rest of the batch.
-        // `due_schedules` orders by `next_fire_at ASC`, so a row that fails
-        // here -- before `advance_next_fire_at` has run for it -- is still
-        // first in the queue on the very next poll; propagating the error
-        // with `?` would abort every row ordered after it too, forever.
-        // Logged loudly (with `schedule_id`) rather than swallowed, per
-        // "never a silent drop" -- but the batch keeps going.
-        match fire_one(deps, &row, now).await {
-            Ok(outcome) => {
+        // Task 10 fix (kept): one bad row must never stop the rest of the batch, and every
+        // failure is logged with its `schedule_id`.
+        match prepare_fire(deps, &row, now).await {
+            Ok(Prepared::Done(outcome)) => {
                 if outcome == FireOutcome::SkippedCancelled {
                     tracing::info!(schedule_id = %id.0, "schedule fire skipped: cancelled");
                 }
                 results.push((id, outcome));
+            }
+            Ok(Prepared::Run(run)) => {
+                turns.push(tokio::spawn(run_scheduled_detached(deps.clone(), run)));
+                results.push((id, FireOutcome::Ran));
             }
             Err(e) => {
                 tracing::error!(
@@ -268,18 +326,73 @@ pub async fn fire_due_schedules(
             }
         }
     }
-    Ok(results)
+    Ok((results, turns))
 }
 
-/// `pub` + `doc(hidden)` only so an integration test can hand it a pre-cancel
-/// row snapshot and drive the cancel-versus-fire race deterministically
-/// (G2 R8). Production code reaches it only through `fire_due_schedules`.
+/// `pub` + `doc(hidden)` only so an integration test can hand it a pre-cancel row snapshot
+/// and drive the cancel-versus-fire race deterministically (G2 R8); it runs the turn INLINE
+/// (`prepare_fire` then `run_scheduled`), which is what those tests rely on. Production
+/// reaches the same two halves through `fire_due_inner`, which spawns the second.
 #[doc(hidden)]
 pub async fn fire_one(
     deps: &TurnDeps,
     row: &ScheduleRow,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<FireOutcome> {
+    match prepare_fire(deps, row, now).await? {
+        Prepared::Done(outcome) => Ok(outcome),
+        Prepared::Run(run) => run_scheduled(deps, run).await,
+    }
+}
+
+/// The turn and the pending-delivery clear (the second half of the former `fire_one`).
+async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<FireOutcome> {
+    // `_slot` stays bound until this function returns (or unwinds): the conversation is
+    // held for the whole turn, then handed to the next queued message.
+    let ScheduledRun {
+        ctx,
+        payload,
+        schedule,
+        _slot,
+    } = run;
+    let route_outcome = crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await?;
+    // Cleared only on genuine delivery (M2a spec §6.3): `Buffered`, `Deduped` and
+    // `UnknownInstance` all mean the terminal message has NOT reached the channel yet.
+    if route_outcome == RouteOutcome::Delivered {
+        kubeclaw_store::schedule::set_pending_delivery(&deps.pool, schedule, false).await?;
+    }
+    Ok(FireOutcome::Ran)
+}
+
+/// The detached half: contains an error or a panic of the turn (it no longer runs inside
+/// the tick's own `catch_unwind`) and always releases the slot.
+async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
+    let id = run.schedule;
+    match AssertUnwindSafe(run_scheduled(&deps, run))
+        .catch_unwind()
+        .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::error!(
+            schedule_id = %id.0, error = %e,
+            "a scheduled turn failed after it started"
+        ),
+        Err(panic) => tracing::error!(
+            schedule_id = %id.0,
+            panic = %crate::panic_message(&*panic),
+            "PANIC in a scheduled turn -- recovered; its conversation slot was released. \
+             This is an operational emergency: investigate the root cause."
+        ),
+    }
+}
+
+/// The first half of a fire: every check and write up to the turn itself. The conversation's slot
+/// is acquired before any of them.
+async fn prepare_fire(
+    deps: &TurnDeps,
+    row: &ScheduleRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Prepared> {
     // Property 5: at most one undelivered result per schedule. Checked
     // first and returns early -- suppression short-circuits every other
     // check, including authorization, because a suppressed firing never
@@ -289,8 +402,39 @@ pub async fn fire_one(
             schedule_id = %row.id.0,
             "suppressing schedule firing: a prior result is still pending delivery"
         );
-        return Ok(FireOutcome::Suppressed);
+        return Ok(Prepared::Done(FireOutcome::Suppressed));
     }
+
+    // G5a D6: try-acquire the conversation's slot BEFORE anything is consumed or written.
+    // A busy conversation defers the schedule: no quota, no `advance_next_fire_at`, not
+    // marked fired -- it stays due and is retried next tick. The scheduler never waits.
+    let turn_id = crate::ids::TurnId(uuid::Uuid::new_v4().to_string());
+    let key = SlotKey::new(&row.channel_instance, &row.conversation_ref);
+    let slot = match deps.turn_control.try_start(
+        key.clone(),
+        Admission {
+            turn_id: turn_id.0.clone(),
+            owner: Owner::new(row.principal, ""),
+            idempotency_key: None,
+        },
+    ) {
+        Some(guard) => {
+            deps.turn_control.clear_deferred(row.id.0);
+            guard
+        }
+        None => {
+            // Busy: the schedule stays due. One line per deferral episode (spec R9).
+            if deps.turn_control.note_deferred(row.id.0) {
+                tracing::info!(
+                    schedule_id = %row.id.0,
+                    channel_instance = ?row.channel_instance,
+                    conversation_ref = ?row.conversation_ref,
+                    "schedule fire deferred: conversation busy"
+                );
+            }
+            return Ok(Prepared::Done(FireOutcome::Deferred));
+        }
+    };
 
     // M2a spec §7: quota also bounds schedule FIRING -- this is the control
     // that stops a recurring schedule from generating unbounded spend once
@@ -314,12 +458,15 @@ pub async fn fire_one(
                 row,
                 &format!("quota exceeded for schedule_fire; retry after {retry_after_secs}s"),
             )
-            .await;
+            .await
+            .map(Prepared::Done);
         }
         // fu-11: never a numeric retry-after for the anonymous fail-closed
         // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
-            return deny(deps, row, quota::ANONYMOUS_DENIED_MESSAGE).await;
+            return deny(deps, row, quota::ANONYMOUS_DENIED_MESSAGE)
+                .await
+                .map(Prepared::Done);
         }
     }
 
@@ -333,7 +480,9 @@ pub async fn fire_one(
     let Some(conversation) =
         load_conversation(&deps.pool, &row.channel_instance, &row.conversation_ref).await?
     else {
-        return deny(deps, row, "conversation was deleted or garbage-collected").await;
+        return deny(deps, row, "conversation was deleted or garbage-collected")
+            .await
+            .map(Prepared::Done);
     };
 
     // Deny case: deactivated principal. `authorize()` only evaluates
@@ -346,8 +495,16 @@ pub async fn fire_one(
             .await?;
     match active {
         Some(true) => {}
-        Some(false) => return deny(deps, row, "principal was deactivated").await,
-        None => return deny(deps, row, "principal no longer exists").await,
+        Some(false) => {
+            return deny(deps, row, "principal was deactivated")
+                .await
+                .map(Prepared::Done)
+        }
+        None => {
+            return deny(deps, row, "principal no longer exists")
+                .await
+                .map(Prepared::Done)
+        }
     }
 
     // Deny case: deleted channel instance. Must run BEFORE `authorize()`,
@@ -361,7 +518,9 @@ pub async fn fire_one(
             .fetch_one(&deps.pool)
             .await?;
     if !channel_exists {
-        return deny(deps, row, "channel instance was deleted").await;
+        return deny(deps, row, "channel instance was deleted")
+            .await
+            .map(Prepared::Done);
     }
 
     // Property 2: a FRESH authorize() against current state -- never a
@@ -386,10 +545,10 @@ pub async fn fire_one(
             .await?
         {
             kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
-                Ok(FireOutcome::SkippedCancelled)
+                Ok(Prepared::Done(FireOutcome::SkippedCancelled))
             }
             // `Missing`: deleted underneath us; the deny stands.
-            _ => Ok(FireOutcome::Denied(reason)),
+            _ => Ok(Prepared::Done(FireOutcome::Denied(reason))),
         };
     }
 
@@ -401,7 +560,7 @@ pub async fn fire_one(
         principal: row.principal,
         channel_instance: row.channel_instance.clone(),
         conversation_ref: row.conversation_ref.clone(),
-        turn_id: crate::ids::TurnId(uuid::Uuid::new_v4().to_string()),
+        turn_id,
     };
 
     // G2 R7: advance FIRST. A cancel that landed between the authorize()
@@ -427,7 +586,7 @@ pub async fn fire_one(
     {
         kubeclaw_store::schedule::ScheduleWrite::Applied => {}
         kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
-            return Ok(FireOutcome::SkippedCancelled);
+            return Ok(Prepared::Done(FireOutcome::SkippedCancelled));
         }
         kubeclaw_store::schedule::ScheduleWrite::Missing => {
             anyhow::bail!("schedule {} vanished while firing", row.id.0);
@@ -456,22 +615,12 @@ pub async fn fire_one(
     // most one undelivered result", and the result becomes undelivered the
     // moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, true).await?;
-    let route_outcome =
-        crate::turn::run_turn(deps, ctx, Some(row.payload.clone()), Vec::new()).await?;
-
-    // Cleared only on genuine delivery (M2a spec §6.3): `Buffered`,
-    // `Deduped` and `UnknownInstance` all mean the terminal message has NOT
-    // reached the channel yet, so the next firing must stay suppressed --
-    // that suppression is exactly what stops a disconnected channel from
-    // accruing LLM and Job cost nobody receives. This covers the failure
-    // paths too: `run_turn` calls `send_end` on *every* exit, including a
-    // turn that ended in error, so an errored turn that genuinely reached
-    // the channel still clears the flag, and one that didn't still leaves
-    // it set for the next poll to retry delivery against.
-    if route_outcome == RouteOutcome::Delivered {
-        kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, false).await?;
-    }
-    Ok(FireOutcome::Ran)
+    Ok(Prepared::Run(ScheduledRun {
+        ctx,
+        payload: row.payload.clone(),
+        schedule: row.id,
+        _slot: slot,
+    }))
 }
 
 /// Writes an audit row directly into `authz_audit`

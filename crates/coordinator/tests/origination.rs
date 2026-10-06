@@ -9,7 +9,7 @@ use uuid::Uuid;
 mod common;
 use common::{
     due_schedule_fixture, due_schedule_fixture_with, grant_role, insert_channel, insert_user,
-    schedule_resource, test_deps,
+    schedule_resource, test_deps, WATCH_CONV,
 };
 
 /// A fresh, fully-migrated database of its own on the shared fixture server
@@ -149,7 +149,7 @@ async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_contr
 }
 
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream};
-use kubeclaw_coordinator::schedule::{fire_due_schedules, run_scheduler, FireOutcome};
+use kubeclaw_coordinator::schedule::{fire_due_schedules_and_wait, FireOutcome};
 use kubeclaw_coordinator::turn::{OutboundSink, TurnDeps};
 use kubeclaw_coordinator::LlmProvider;
 use kubeclaw_policy::SqlPolicyEngine;
@@ -181,7 +181,7 @@ async fn deny_audit_row_exists(pool: &PgPool, principal: PrincipalId, resource: 
 }
 
 async fn fire_now(
-    deps: &TurnDeps,
+    deps: &Arc<TurnDeps>,
     schedule_id: kubeclaw_store::schedule::ScheduleId,
 ) -> FireOutcome {
     fire_at(
@@ -203,11 +203,11 @@ async fn fire_now(
 /// `pending_delivery` behaviour those tests are actually about without
 /// making them sleep in real time.
 async fn fire_at(
-    deps: &TurnDeps,
+    deps: &Arc<TurnDeps>,
     schedule_id: kubeclaw_store::schedule::ScheduleId,
     when: chrono::DateTime<chrono::Utc>,
 ) -> FireOutcome {
-    let results = fire_due_schedules(deps, when)
+    let results = fire_due_schedules_and_wait(deps, when)
         .await
         .expect("fire_due_schedules");
     results
@@ -224,7 +224,7 @@ async fn a_due_schedule_with_no_pending_delivery_runs() {
     // (not just ones with a pending result) would still pass that test.
     let (pool, _db) = test_pool().await;
     let (_principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert_eq!(outcome, FireOutcome::Ran);
@@ -237,7 +237,7 @@ async fn suppressed_while_a_prior_result_is_pending() {
     kubeclaw_store::schedule::set_pending_delivery(&pool, schedule_id, true)
         .await
         .expect("set_pending_delivery");
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert_eq!(outcome, FireOutcome::Suppressed);
@@ -307,6 +307,7 @@ async fn a_delivered_result_clears_pending_delivery_and_the_schedule_fires_again
 
     let mut deps = test_deps(pool.clone());
     deps.outbound = sink;
+    let deps = Arc::new(deps);
 
     let now = chrono::Utc::now();
     let first = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
@@ -374,6 +375,7 @@ async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
         Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry));
     let mut deps = test_deps(pool.clone());
     deps.outbound = sink;
+    let deps = Arc::new(deps);
 
     let now = chrono::Utc::now();
     let outcome = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
@@ -447,6 +449,7 @@ async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_aga
     ));
     let mut deps = test_deps(pool.clone());
     deps.outbound = sink;
+    let deps = Arc::new(deps);
 
     let now = chrono::Utc::now();
     let first = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
@@ -536,7 +539,7 @@ async fn deny_case_revoked_grant() {
     // authorization checks CURRENT state, not a snapshot from creation time).
     let resource = schedule_resource(schedule_id);
     grant_role(&pool, "channel_instance", &channel, "invoke", &resource).await;
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert!(matches!(outcome, FireOutcome::Denied(_)));
@@ -558,7 +561,7 @@ async fn deny_case_narrowed_channel_ceiling() {
     .execute(&pool)
     .await
     .expect("narrow the ceiling");
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert!(matches!(outcome, FireOutcome::Denied(_)));
@@ -576,7 +579,7 @@ async fn deny_case_deactivated_principal() {
         .execute(&pool)
         .await
         .expect("deactivate principal");
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert!(matches!(outcome, FireOutcome::Denied(_)));
@@ -612,7 +615,7 @@ async fn deny_case_deleted_channel_instance() {
         .execute(&pool)
         .await
         .expect("delete channel_instance");
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert!(matches!(outcome, FireOutcome::Denied(_)));
@@ -640,7 +643,7 @@ async fn deny_case_deleted_conversation_never_silently_recreated() {
     .execute(&pool)
     .await
     .expect("delete conversation");
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
     let outcome = fire_now(&deps, schedule_id).await;
     assert!(matches!(outcome, FireOutcome::Denied(_)));
@@ -717,9 +720,9 @@ async fn schedule_fire_is_denied_once_quota_is_exhausted_with_a_positive_control
 
     // Capacity 1, zero refill: exactly one schedule_fire call is allowed.
     insert_principal_bucket(&pool, principal.0, "schedule_fire", 1.0).await;
-    let deps = test_deps(pool.clone());
+    let deps = Arc::new(test_deps(pool.clone()));
 
-    let results = fire_due_schedules(&deps, now + chrono::Duration::seconds(1))
+    let results = fire_due_schedules_and_wait(&deps, now + chrono::Duration::seconds(1))
         .await
         .expect("fire_due_schedules");
     let outcome_1 = results
@@ -824,8 +827,8 @@ async fn one_bad_schedule_does_not_abort_the_rest_of_the_batch() {
         "the bad schedule must sort before the good one for this test to prove anything"
     );
 
-    let deps = test_deps(pool.clone());
-    let results = fire_due_schedules(&deps, poll_now)
+    let deps = Arc::new(test_deps(pool.clone()));
+    let results = fire_due_schedules_and_wait(&deps, poll_now)
         .await
         .expect("fire_due_schedules must not abort the whole batch over one bad row");
 
@@ -1000,7 +1003,66 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
 /// file, swapping in `PanickingLlm` for `llm` -- the same fixtures every
 /// other `fire_one`/`fire_due_schedules` test in this file already uses.
 #[tokio::test]
-async fn run_scheduler_survives_a_panicking_tick_and_keeps_polling() {
+async fn a_panicking_scheduled_turn_is_contained_logged_and_releases_its_slot() {
+    let log_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturingWriter(log_buf.clone()))
+        .with_ansi(false)
+        .finish();
+    let _tracing_guard = tracing::subscriber::set_default(subscriber);
+
+    let (pool, _db) = test_pool().await;
+    let (_principal, channel, _schedule_id) = due_schedule_fixture(&pool).await;
+    let mut deps = test_deps(pool.clone());
+    deps.llm = Arc::new(PanickingLlm);
+    let deps = Arc::new(deps);
+
+    kubeclaw_coordinator::schedule::scheduler_tick(&deps).await; // returns: the turn is detached
+                                                                 // The detached turn panics on its own task: wait for its slot to be released (an event, not a sleep).
+    let key = kubeclaw_coordinator::turn::control::SlotKey::new(&channel, WATCH_CONV);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deps.turn_control.wait_idle(&key),
+    )
+    .await
+    .expect("the panicking turn's slot was released");
+    let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    assert!(
+        log.contains("PANIC in a scheduled turn"),
+        "the contained panic must be logged as the operational emergency it is; got: {log}"
+    );
+    // Positive control: the scheduler is still usable after the panic (the next tick runs normally).
+    kubeclaw_coordinator::schedule::scheduler_tick(&deps).await;
+}
+
+/// A sink whose `bind_turn` panics: `prepare_fire` calls it AFTER taking the slot and BEFORE
+/// spawning the turn, so the panic happens inside the scheduler tick itself.
+struct PanicOnBind;
+
+#[async_trait::async_trait]
+impl OutboundSink for PanicOnBind {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {
+        panic!("PanicOnBind: injected panic inside prepare_fire");
+    }
+    async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _t: &str,
+        _text: &str,
+        _e: Option<String>,
+        _r: kubeclaw_coordinator::turn::OutboundRich,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        Ok(kubeclaw_coordinator::RouteOutcome::UnknownInstance)
+    }
+}
+
+#[tokio::test]
+async fn a_panic_while_preparing_a_fire_is_caught_by_the_tick_and_releases_the_slot() {
     let log_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .with_writer(CapturingWriter(log_buf.clone()))
@@ -1011,28 +1073,17 @@ async fn run_scheduler_survives_a_panicking_tick_and_keeps_polling() {
     let (pool, _db) = test_pool().await;
     let (_principal, _channel, _schedule_id) = due_schedule_fixture(&pool).await;
     let mut deps = test_deps(pool.clone());
-    deps.llm = Arc::new(PanickingLlm);
+    deps.outbound = Arc::new(PanicOnBind);
     let deps = Arc::new(deps);
 
-    let handle = tokio::spawn(run_scheduler(deps));
-
-    // `SCHEDULE_POLL_INTERVAL` is 5s and `run_scheduler`'s
-    // `tokio::time::interval` runs on the real clock (nothing to
-    // fast-forward with a paused-time runtime here) -- 7s comfortably
-    // clears one full tick plus the panicking turn and the log write.
-    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
-
-    assert!(
-        !handle.is_finished(),
-        "run_scheduler must still be running after a panicking tick -- a panic that escaped \
-         its catch_unwind would permanently kill scheduling while the gRPC port stayed up"
-    );
-
+    // One tick: the panic inside `prepare_fire` must NOT propagate out of `scheduler_tick`.
+    kubeclaw_coordinator::schedule::scheduler_tick(&deps).await;
     let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    assert!(log.contains("PANIC in scheduler tick"), "got: {log}");
     assert!(
-        log.contains("PANIC in scheduler tick"),
-        "the recovered panic must be logged as the operational emergency it is; got: {log}"
+        deps.turn_control.snapshot().is_empty(),
+        "the slot taken before the panic was released by the unwind"
     );
-
-    handle.abort();
+    // Positive control: the tick function is still callable afterwards (no poisoned state).
+    kubeclaw_coordinator::schedule::scheduler_tick(&deps).await;
 }

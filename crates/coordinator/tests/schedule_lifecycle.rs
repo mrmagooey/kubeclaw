@@ -3,12 +3,18 @@
 mod common;
 
 use chrono::{Duration, Utc};
-use common::{due_schedule_fixture, test_deps, turn_ctx, WATCH_CONV};
+use common::{
+    due_schedule_fixture, due_schedule_fixture_with, gated, shared_log_buf, test_deps, turn_ctx,
+    WATCH_CONV,
+};
 use kubeclaw_coordinator::schedule::lifecycle::{
     CancelScheduleBuiltin, ListSchedulesBuiltin, CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL,
     NO_SUCH_SCHEDULE,
 };
-use kubeclaw_coordinator::schedule::{fire_one, FireOutcome};
+use kubeclaw_coordinator::schedule::{
+    fire_due_schedules, fire_due_schedules_and_wait, fire_one, FireOutcome,
+};
+use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey};
 use kubeclaw_coordinator::turn::tools::{authorize_tool, visible_tool_list, BuiltinTool, CallMeta};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::schedule::{
@@ -21,6 +27,7 @@ use kubeclaw_test_support::fixtures::{
 };
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 async fn snapshot(pool: &PgPool, id: ScheduleId, now: chrono::DateTime<Utc>) -> ScheduleRow {
     due_schedules(pool, now)
@@ -580,4 +587,215 @@ async fn an_unverified_channel_is_refused_for_both_tools_until_the_ceiling_is_wi
     assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
         .await
         .unwrap());
+}
+
+// ---------- G5a task 4: deferral (docs/specs/2026-10-05-v2-turn-control.md §8) ----------
+
+const HANG_GUARD: StdDuration = StdDuration::from_secs(10);
+
+async fn next_fire_at(pool: &PgPool, id: ScheduleId) -> chrono::DateTime<Utc> {
+    sqlx::query_scalar("SELECT next_fire_at FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn put_bucket(pool: &PgPool, principal: PrincipalId, kind: &str, tokens: f64) {
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, \
+         refill_per_second, updated_at) \
+         VALUES ($1, NULL, $2, $3::float8::numeric, $3::float8::numeric, 0.0, now())",
+    )
+    .bind(principal.0)
+    .bind(kind)
+    .bind(tokens)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn bucket_tokens(pool: &PgPool, principal: PrincipalId, kind: &str) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = $2")
+        .bind(principal.0)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn outcome_of(results: &[(ScheduleId, FireOutcome)], id: ScheduleId) -> Option<FireOutcome> {
+    results
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, o)| o.clone())
+}
+
+#[tokio::test]
+async fn a_due_schedule_in_a_busy_conversation_is_deferred_untouched_and_fires_once_when_free() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let log = shared_log_buf();
+    let (principal, channel, id) = due_schedule_fixture(&pool).await;
+    // Positive control: a second due schedule in an IDLE conversation of another channel.
+    let (_p2, _c2, idle_id) = due_schedule_fixture(&pool).await;
+    put_bucket(&pool, principal, "schedule_fire", 5.0).await;
+    let deps = Arc::new(test_deps(pool.clone()));
+    // A turn (or a message queue) is running in the schedule's conversation.
+    let busy = deps
+        .turn_control
+        .try_start(
+            SlotKey::new(&channel, WATCH_CONV),
+            Admission {
+                turn_id: "busy-turn".into(),
+                owner: Owner::new(principal, ""),
+                idempotency_key: None,
+            },
+        )
+        .expect("the conversation starts idle");
+    let now = Utc::now() + Duration::seconds(1);
+    let due_at = next_fire_at(&pool, id).await;
+
+    for tick in 0..3 {
+        let results = tokio::time::timeout(HANG_GUARD, fire_due_schedules_and_wait(&deps, now))
+            .await
+            .expect("the scheduler must not wait for a busy conversation")
+            .unwrap();
+        assert_eq!(
+            outcome_of(&results, id),
+            Some(FireOutcome::Deferred),
+            "tick {tick}"
+        );
+        if tick == 0 {
+            assert_eq!(
+                outcome_of(&results, idle_id),
+                Some(FireOutcome::Ran),
+                "the idle schedule fires in the same tick: one busy conversation blocks no other"
+            );
+        }
+    }
+    // Deferred means UNTOUCHED: still due, never marked, no quota, no turn bound.
+    assert_eq!(
+        next_fire_at(&pool, id).await,
+        due_at,
+        "next_fire_at must not advance"
+    );
+    assert_eq!(last_turn_id(&pool, id).await, None);
+    assert!(!pending(&pool, id).await);
+    assert_eq!(failed_reason(&pool, id).await, None);
+    assert!(
+        (bucket_tokens(&pool, principal, "schedule_fire").await - 5.0).abs() < 1e-9,
+        "a deferral consumes no schedule_fire quota"
+    );
+    // One log line for the whole episode (three ticks).
+    let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let lines = text
+        .lines()
+        .filter(|l| l.contains("schedule fire deferred") && l.contains(&id.0.to_string()))
+        .count();
+    assert_eq!(lines, 1, "one deferral line per episode, not per tick");
+
+    // The slot frees: the SAME schedule now fires, exactly once.
+    drop(busy);
+    let results = fire_due_schedules_and_wait(&deps, now).await.unwrap();
+    assert_eq!(outcome_of(&results, id), Some(FireOutcome::Ran));
+    assert!(last_turn_id(&pool, id).await.is_some());
+    assert!(
+        (bucket_tokens(&pool, principal, "schedule_fire").await - 4.0).abs() < 1e-9,
+        "the one real fire consumed exactly one token"
+    );
+    let again = fire_due_schedules_and_wait(&deps, now).await.unwrap();
+    assert_eq!(outcome_of(&again, id), None, "a one-shot never fires twice");
+}
+
+#[tokio::test]
+async fn a_long_deferred_cron_schedule_catches_up_with_a_single_fire() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_principal, _channel, id) =
+        due_schedule_fixture_with(&pool, Trigger::Cron("0 0 * * * *".into())).await;
+    // Ten hourly occurrences were missed while the conversation stayed busy.
+    sqlx::query("UPDATE schedule SET next_fire_at = now() - interval '10 hours' WHERE id = $1")
+        .bind(id.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deps = Arc::new(test_deps(pool.clone()));
+    let now = Utc::now();
+    assert!(
+        due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "positive control: the schedule is due"
+    );
+    let results = fire_due_schedules_and_wait(&deps, now).await.unwrap();
+    assert_eq!(
+        results.iter().filter(|(i, _)| *i == id).count(),
+        1,
+        "exactly one fire for ten missed occurrences"
+    );
+    assert_eq!(outcome_of(&results, id), Some(FireOutcome::Ran));
+    let next = next_fire_at(&pool, id).await;
+    assert!(
+        next > now,
+        "the next occurrence is in the future, not a stale one: {next}"
+    );
+    assert!(
+        !due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "no burst of catch-up fires remains due"
+    );
+}
+
+#[tokio::test]
+async fn the_tick_returns_while_a_scheduled_turn_runs_and_that_turn_holds_the_slot() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, channel, id) = due_schedule_fixture(&pool).await;
+    let (llm, mut started, release) = gated();
+    let mut deps = test_deps(pool.clone());
+    deps.llm = llm;
+    let deps = Arc::new(deps);
+    let now = Utc::now() + Duration::seconds(1);
+
+    let results = tokio::time::timeout(HANG_GUARD, fire_due_schedules(&deps, now))
+        .await
+        .expect("the tick must return while the scheduled turn is still running")
+        .unwrap();
+    assert_eq!(
+        outcome_of(&results, id),
+        Some(FireOutcome::Ran),
+        "Ran means started"
+    );
+    tokio::time::timeout(HANG_GUARD, started.recv())
+        .await
+        .expect("the detached turn reached the LLM")
+        .expect("the gate is open");
+
+    // The turn holds the conversation's slot: a message arriving now QUEUES behind it.
+    let key = SlotKey::new(&channel, WATCH_CONV);
+    let entered = deps.turn_control.enter(
+        key.clone(),
+        Admission {
+            turn_id: "msg-turn".into(),
+            owner: Owner::new(principal, ""),
+            idempotency_key: None,
+        },
+    );
+    let waiter = match entered {
+        Entered::Queued(w) => w,
+        _ => panic!("the message must queue behind the scheduled turn"),
+    };
+    release.add_permits(1);
+    let granted = tokio::time::timeout(HANG_GUARD, waiter.wait())
+        .await
+        .expect("the slot is handed on when the scheduled turn ends")
+        .expect("granted, not cancelled");
+    assert_eq!(granted.turn_id(), "msg-turn");
+    drop(granted);
+    tokio::time::timeout(HANG_GUARD, deps.turn_control.wait_idle(&key))
+        .await
+        .unwrap();
 }
