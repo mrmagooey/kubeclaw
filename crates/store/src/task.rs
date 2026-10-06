@@ -85,6 +85,33 @@ impl DeliveryStatus {
     }
 }
 
+/// A `create_task` input the table CHECKs would refuse, caught first so callers can map it to a typed
+/// refusal (downcast the `anyhow::Error`) instead of an opaque constraint violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskInputError {
+    /// Not 1..=200 characters, or contains a control character.
+    InvalidDescription,
+}
+
+impl std::fmt::Display for TaskInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskInputError::InvalidDescription => f.write_str(
+                "task description must be 1..=200 characters without control characters",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TaskInputError {}
+
+/// The description rule of the table CHECK (`char_length BETWEEN 1 AND 200`, no control character), checked
+/// after NUL scrubbing (a NUL becomes U+FFFD, which is allowed).
+pub fn valid_description(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=MAX_DESCRIPTION_CHARS).contains(&n) && !s.chars().any(char::is_control)
+}
+
 /// The ONE `external_id` rule (spec §3.2): 1..=128 ASCII bytes of `[A-Za-z0-9._:-]`, first byte
 /// alphanumeric (so `.` and `..` can never be a URL path segment). The table CHECK is the same regex.
 pub fn valid_external_id(s: &str) -> bool {
@@ -284,6 +311,9 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
         "deadline_seconds out of range"
     );
     let description = scrub_nul_str(new.description);
+    if !valid_description(description.as_ref()) {
+        return Err(TaskInputError::InvalidDescription.into());
+    }
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("task_principal:{}", new.principal.0))

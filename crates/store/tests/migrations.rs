@@ -2146,6 +2146,15 @@ async fn migration_0029_task_table_checks_unique_index_quota_kind_and_conversati
         "deadline beyond 7 days"
     );
 
+    // The FK action on conversation_id needs a NON-partial index (review C1).
+    let def: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'task_conversation_running_idx'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!def.contains("WHERE"), "{def}");
+
     // The quota kind: task_create accepted, an unknown kind still refused, the old kinds intact.
     for kind in [
         "llm_turn",

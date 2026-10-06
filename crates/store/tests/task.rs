@@ -159,6 +159,77 @@ async fn create_validates_its_inputs_and_refusals_are_born_cancelled() {
 }
 
 #[tokio::test]
+async fn a_bad_description_is_a_typed_error_before_any_write() {
+    let w = world().await;
+    for bad in ["", "a\nb", "a\tb", &"x".repeat(201)] {
+        let mut n = nt(&w, "echo", "desc");
+        n.description = bad;
+        let err = task::create_task(&w.pool, &n).await.expect_err("refused");
+        assert_eq!(
+            err.downcast_ref::<task::TaskInputError>(),
+            Some(&task::TaskInputError::InvalidDescription),
+            "{bad:?}"
+        );
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "nothing written");
+    let mut ok = nt(&w, "echo", "desc");
+    let long = "é".repeat(200);
+    ok.description = &long;
+    assert!(matches!(
+        task::create_task(&w.pool, &ok).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    assert!(task::valid_description("a\u{FFFD}b"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_never_exceed_the_running_cap() {
+    let w = world().await;
+    let total = MAX_RUNNING_TASKS_PER_PRINCIPAL as usize + 5;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(total));
+    let mut handles = Vec::new();
+    for i in 0..total {
+        let pool = w.pool.clone();
+        let barrier = barrier.clone();
+        let (principal, channel, conv) = (w.principal, w.channel.clone(), w.conv.0);
+        handles.push(tokio::spawn(async move {
+            let id = format!("c-{i}");
+            let new = NewTask {
+                capability: "echo",
+                external_id: &id,
+                principal,
+                channel_instance: &channel,
+                conversation_ref: "c1",
+                conversation_id: conv,
+                origin_turn_id: "turn-1",
+                description: "d",
+                deadline_seconds: 3600,
+                refuse: None,
+            };
+            barrier.wait().await;
+            matches!(
+                task::create_task(&pool, &new).await.unwrap(),
+                CreateOutcome::Created(_)
+            )
+        }));
+    }
+    let mut created = 0;
+    for h in handles {
+        created += usize::from(h.await.unwrap());
+    }
+    assert_eq!(created, MAX_RUNNING_TASKS_PER_PRINCIPAL as usize);
+    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE status = 'running'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(running, MAX_RUNNING_TASKS_PER_PRINCIPAL);
+}
+
+#[tokio::test]
 async fn the_running_cap_is_per_principal_and_exact() {
     let w = world().await;
     for i in 0..MAX_RUNNING_TASKS_PER_PRINCIPAL {

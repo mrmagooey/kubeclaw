@@ -242,7 +242,7 @@ CREATE INDEX task_conversation_idx
     ON task (principal, channel_instance_id, conversation_ref, created_at DESC);
 CREATE INDEX task_running_deadline_idx ON task (deadline_at) WHERE status = 'running';
 CREATE INDEX task_principal_running_idx ON task (principal) WHERE status = 'running';
-CREATE INDEX task_conversation_running_idx ON task (conversation_id) WHERE status = 'running';
+CREATE INDEX task_conversation_running_idx ON task (conversation_id);
 CREATE INDEX task_pending_delivery_idx ON task (next_attempt_at) WHERE delivery_status = 'pending';
 CREATE INDEX task_cap_notify_idx ON task (ended_at)
     WHERE source = 'capability' AND status IN ('cancelled', 'timed_out')
@@ -781,4 +781,6 @@ set:
 
 ## 17. Plan-time corrections
 
-(None yet. Findings made while writing or executing the plan are recorded here, each superseding any earlier section it contradicts.)
+(Findings made while writing or executing the plan are recorded here, each superseding any earlier section it contradicts.)
+
+- **C1 (Task 1 review).** `task_conversation_running_idx` is NOT partial (§4 amended): the `ON DELETE SET NULL` referential action on `task.conversation_id` runs `UPDATE task SET conversation_id = NULL WHERE conversation_id = $1` with no status predicate, which a `WHERE status = 'running'` partial index cannot serve (a sequential scan of a never-shrinking table per deleted conversation). The conversation trigger's own statement is served by the full index too.
