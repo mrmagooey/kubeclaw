@@ -65,6 +65,8 @@ struct Config {
     gateway_url: String,
     /// The model `embed` asks the gateway for.
     embed_model: String,
+    /// The model `chat` asks the gateway for.
+    chat_model: String,
 }
 
 impl Config {
@@ -76,6 +78,8 @@ impl Config {
                 .unwrap_or_else(|_| format!("{broker_url}/kubeclaw-gateway")),
             embed_model: std::env::var("KUBECLAW_EMBED_MODEL")
                 .unwrap_or_else(|_| "fake-embed-1".to_string()),
+            chat_model: std::env::var("KUBECLAW_CHAT_MODEL")
+                .unwrap_or_else(|_| "fake-chat-1".to_string()),
             broker_url,
             capability_name: std::env::var("KUBECLAW_CAPABILITY_NAME")
                 .unwrap_or_else(|_| "echo".to_string()),
@@ -91,6 +95,7 @@ struct AppState {
     broker_url: String,
     gateway_url: String,
     embed_model: String,
+    chat_model: String,
     /// Refreshed on an unknown `kid`, never on a schedule -- see
     /// `verify_with_refresh`. `KeyRing::rotate` (broker side) only ever
     /// *adds* keys, so "unknown kid" is the only signal this process needs
@@ -201,6 +206,11 @@ fn tools_list_result() -> Value {
                 "name": "rich",
                 "description": "Returns canned rich MCP content for tests: kind = user_png | model_png | bad_mime | link | failed_link.",
                 "inputSchema": {"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"]}
+            },
+            {
+                "name": "chat",
+                "description": "Sends `prompt` as one user message through the workload gateway's POST /v1/chat/completions using this call's delegation token (the manifest must declare uses.chat).",
+                "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
             },
             {
                 "name": "embed",
@@ -327,34 +337,36 @@ fn error_result(text: String) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
-/// `embed`: calls the workload gateway's `POST /v1/embeddings` with the inbound delegation
-/// (spec §6). The delegation goes in `x-kubeclaw-delegation`, NOT `Authorization`: the
-/// broker strips `Authorization` on every route (spec R1), so it cannot reach the gateway.
-async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+/// POSTs `body` to the workload gateway at `path` with this call's delegation (spec §6). The
+/// delegation goes in `x-kubeclaw-delegation`, NOT `Authorization`: the broker strips `Authorization`
+/// on every route, so it cannot reach the gateway. Returns the raw body of a 2xx, or the `isError`
+/// result to hand back unchanged (no delegation, unreachable, unreadable, non-2xx); the caller
+/// parses the 2xx and FAILS CLOSED on anything unusable.
+async fn gateway_call(
+    state: &AppState,
+    delegation: Option<String>,
+    uses_key: &str,
+    path: &str,
+    body: &Value,
+) -> Result<String, Value> {
     let Some(token) = delegation else {
-        return error_result(
-            "no delegation token on this call (does the manifest declare uses.embeddings?)".into(),
-        );
+        return Err(error_result(format!(
+            "no delegation token on this call (does the manifest declare uses.{uses_key}?)"
+        )));
     };
-    let input = arguments.get("input").cloned().unwrap_or(Value::Null);
-    let resp = match state
+    let resp = state
         .http
-        .post(format!("{}/v1/embeddings", state.gateway_url))
+        .post(format!("{}{path}", state.gateway_url))
         .header("x-kubeclaw-delegation", &token)
-        .json(&json!({"model": state.embed_model, "input": input}))
+        .json(body)
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(e) => return error_result(format!("gateway unreachable: {e}")),
-    };
+        .map_err(|e| error_result(format!("gateway unreachable: {e}")))?;
     let status = resp.status();
-    let raw = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            return error_result(format!("gateway {}: unreadable body: {e}", status.as_u16()))
-        }
-    };
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| error_result(format!("gateway {}: unreadable body: {e}", status.as_u16())))?;
     if !status.is_success() {
         // The gateway's JSON error carries a code; a non-JSON body (e.g. the upstream's
         // pass-through 500) is reported as a bounded raw snippet, never as "unknown".
@@ -362,8 +374,23 @@ async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) 
             .ok()
             .and_then(|b| b["error"]["code"].as_str().map(str::to_string))
             .unwrap_or_else(|| raw.chars().take(200).collect());
-        return error_result(format!("gateway {}: {detail}", status.as_u16()));
+        return Err(error_result(format!(
+            "gateway {}: {detail}",
+            status.as_u16()
+        )));
     }
+    Ok(raw)
+}
+
+/// `embed`: calls the workload gateway's `POST /v1/embeddings` via `gateway_call` and summarises
+/// the vectors. FAILS CLOSED on any 2xx that is not a usable embeddings response.
+async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+    let input = arguments.get("input").cloned().unwrap_or(Value::Null);
+    let body = json!({"model": state.embed_model, "input": input});
+    let raw = match gateway_call(state, delegation, "embeddings", "/v1/embeddings", &body).await {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     let malformed = |why: &str| {
         error_result(format!(
             "gateway returned a malformed embeddings response: {why}"
@@ -398,6 +425,46 @@ async fn embed(state: &AppState, delegation: Option<String>, arguments: &Value) 
     })
 }
 
+/// `chat`: calls the workload gateway's `POST /v1/chat/completions` (non-streaming) and returns the
+/// reply. FAILS CLOSED: only a 2xx carrying a non-empty string `model` and a non-empty string
+/// `choices[0].message.content` yields a reply; anything else is an `isError` result naming the defect.
+async fn chat(state: &AppState, delegation: Option<String>, arguments: &Value) -> Value {
+    let Some(prompt) = arguments
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+    else {
+        return error_result("chat needs a non-empty string `prompt`".into());
+    };
+    let body = json!({"model": state.chat_model, "max_tokens": 64,
+                      "messages": [{"role": "user", "content": prompt}]});
+    let raw = match gateway_call(state, delegation, "chat", "/v1/chat/completions", &body).await {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let malformed =
+        |why: &str| error_result(format!("gateway returned a malformed chat response: {why}"));
+    let Ok(resp) = serde_json::from_str::<Value>(&raw) else {
+        return malformed("body is not JSON");
+    };
+    let Some(model) = resp["model"].as_str().filter(|m| !m.is_empty()) else {
+        return malformed("model is missing or empty");
+    };
+    let Some(choice) = resp["choices"].as_array().and_then(|c| c.first()) else {
+        return malformed("choices is missing or empty");
+    };
+    let Some(content) = choice["message"]["content"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+    else {
+        return malformed("choices[0].message.content is missing, empty or not a string");
+    };
+    json!({
+        "content": [{"type": "text", "text": format!("chat reply from {model}: {content}")}],
+        "isError": false
+    })
+}
+
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -427,16 +494,18 @@ async fn mcp_handler(
     let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
     tracing::info!(method, tool, principal = %claims.principal, "capability-echo handled request");
 
-    if method == "tools/call" && tool == "embed" {
+    if method == "tools/call" && (tool == "embed" || tool == "chat") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-        return Json(jsonrpc_result(
-            id,
-            embed(&state, delegation, &arguments).await,
-        ));
+        let result = if tool == "embed" {
+            embed(&state, delegation, &arguments).await
+        } else {
+            chat(&state, delegation, &arguments).await
+        };
+        return Json(jsonrpc_result(id, result));
     }
 
     let result = match method {
@@ -489,6 +558,7 @@ async fn main() {
         broker_url: cfg.broker_url.clone(),
         gateway_url: cfg.gateway_url.clone(),
         embed_model: cfg.embed_model.clone(),
+        chat_model: cfg.chat_model.clone(),
         keys: RwLock::new(keys),
     });
 
@@ -650,6 +720,7 @@ mod tests {
             broker_url: server.uri(),
             gateway_url: String::new(),
             embed_model: "fake-embed-1".into(),
+            chat_model: "fake-chat-1".into(),
             // The cache only knows k1's retired predecessor set -- built
             // BEFORE the rotation above, so it cannot verify `token`
             // without a refresh.
@@ -790,6 +861,7 @@ mod tests {
             broker_url: String::new(),
             gateway_url: gateway_url.to_string(),
             embed_model: "fake-embed-1".to_string(),
+            chat_model: "fake-chat-1".to_string(),
             keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
         }
     }
@@ -871,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_offers_embed() {
+    fn tools_list_offers_embed_and_chat() {
         let names: Vec<String> = tools_list_result()["tools"]
             .as_array()
             .unwrap()
@@ -879,6 +951,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"embed".to_string()), "{names:?}");
+        assert!(names.contains(&"chat".to_string()), "{names:?}");
     }
 
     fn ok_body(body: Value) -> wiremock::ResponseTemplate {
@@ -963,5 +1036,178 @@ mod tests {
         let t = r["content"][0]["text"].as_str().unwrap();
         assert!(t.starts_with("gateway 502: zzz"), "{t}");
         assert!(t.len() <= "gateway 502: ".len() + 200, "{}", t.len());
+    }
+
+    fn chat_state(gateway_url: &str) -> AppState {
+        AppState {
+            chat_model: "fake-chat-1".to_string(),
+            ..embed_state(gateway_url)
+        }
+    }
+
+    async fn chat_against(resp: wiremock::ResponseTemplate) -> Value {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(resp)
+            .mount(&server)
+            .await;
+        chat(
+            &chat_state(&server.uri()),
+            Some("T".into()),
+            &json!({"prompt": "hello"}),
+        )
+        .await
+    }
+
+    fn chat_ok(model: Value, content: Value) -> wiremock::ResponseTemplate {
+        ok_body(
+            json!({"id": "c", "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}),
+        )
+    }
+
+    #[tokio::test]
+    async fn chat_calls_the_gateway_with_the_delegation_and_returns_the_reply() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .and(wiremock::matchers::header("x-kubeclaw-delegation", "TOKEN"))
+            .respond_with(chat_ok(json!("fake-chat-1"), json!("hi back")))
+            .mount(&server)
+            .await;
+        let r = chat(
+            &chat_state(&server.uri()),
+            Some("TOKEN".into()),
+            &json!({"prompt": "hello"}),
+        )
+        .await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            r["content"][0]["text"],
+            "chat reply from fake-chat-1: hi back"
+        );
+        let sent: Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            sent,
+            json!({"model": "fake-chat-1", "max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]})
+        );
+        assert!(
+            server.received_requests().await.unwrap()[0]
+                .headers
+                .get("authorization")
+                .is_none(),
+            "the delegation travels in x-kubeclaw-delegation, never Authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_without_a_delegation_or_a_prompt_is_a_fixed_error_result() {
+        let none = chat(
+            &chat_state("http://127.0.0.1:1"),
+            None,
+            &json!({"prompt": "x"}),
+        )
+        .await;
+        assert_eq!(none["isError"], true);
+        assert!(none["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("uses.chat"));
+        for args in [json!({}), json!({"prompt": ""}), json!({"prompt": 5})] {
+            let r = chat(&chat_state("http://127.0.0.1:1"), Some("T".into()), &args).await;
+            assert_eq!(r["isError"], true, "{args}");
+            assert!(
+                r["content"][0]["text"].as_str().unwrap().contains("prompt"),
+                "{r}"
+            );
+        }
+        let dead = chat(
+            &chat_state("http://127.0.0.1:1"),
+            Some("T".into()),
+            &json!({"prompt": "x"}),
+        )
+        .await;
+        assert_eq!(dead["isError"], true);
+        assert!(dead["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("gateway unreachable"));
+    }
+
+    /// FAIL CLOSED: a 2xx that is not a usable chat reply is an `isError` result naming the defect,
+    /// never a normal-looking reply (positive control first: the good body is accepted).
+    #[tokio::test]
+    async fn chat_fails_closed_on_a_malformed_2xx_body() {
+        let r = chat_against(chat_ok(json!("m"), json!("fine"))).await;
+        assert_eq!(r["isError"], false, "positive control: {r}");
+        let bad: Vec<(&str, wiremock::ResponseTemplate)> = vec![
+            (
+                "unparseable",
+                wiremock::ResponseTemplate::new(200).set_body_string("not json"),
+            ),
+            (
+                "missing model",
+                ok_body(json!({"choices": [{"message": {"content": "x"}}]})),
+            ),
+            ("empty model", chat_ok(json!(""), json!("x"))),
+            ("numeric model", chat_ok(json!(5), json!("x"))),
+            ("missing choices", ok_body(json!({"model": "m"}))),
+            (
+                "empty choices",
+                ok_body(json!({"model": "m", "choices": []})),
+            ),
+            (
+                "choice without message",
+                ok_body(json!({"model": "m", "choices": [{"index": 0}]})),
+            ),
+            (
+                "null content (a tool-call reply)",
+                chat_ok(json!("m"), json!(null)),
+            ),
+            ("empty content", chat_ok(json!("m"), json!(""))),
+            ("numeric content", chat_ok(json!("m"), json!(7))),
+            (
+                "array content",
+                chat_ok(json!("m"), json!([{"type": "text"}])),
+            ),
+        ];
+        for (name, resp) in bad {
+            let r = chat_against(resp).await;
+            assert_eq!(r["isError"], true, "{name}: {r}");
+            let t = r["content"][0]["text"].as_str().unwrap();
+            assert!(
+                t.starts_with("gateway returned a malformed chat response"),
+                "{name}: {t}"
+            );
+            assert!(
+                !t.contains("chat reply from"),
+                "{name}: never a plausible reply: {t}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_reports_status_and_the_gateway_code_or_a_bounded_snippet_on_a_non_2xx() {
+        let r = chat_against(
+            wiremock::ResponseTemplate::new(403)
+                .set_body_json(json!({"error": {"code": "not_permitted", "message": "x"}})),
+        )
+        .await;
+        assert_eq!(
+            (r["isError"].clone(), r["content"][0]["text"].clone()),
+            (json!(true), json!("gateway 403: not_permitted"))
+        );
+        let r = chat_against(
+            wiremock::ResponseTemplate::new(500).set_body_string("chat backend exploded"),
+        )
+        .await;
+        assert_eq!(
+            r["content"][0]["text"],
+            "gateway 500: chat backend exploded"
+        );
+        let r =
+            chat_against(wiremock::ResponseTemplate::new(502).set_body_string("z".repeat(1000)))
+                .await;
+        assert!(r["content"][0]["text"].as_str().unwrap().len() <= "gateway 502: ".len() + 200);
     }
 }

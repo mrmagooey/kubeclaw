@@ -668,6 +668,7 @@ mod loader_tests {
         let declared = Uses {
             llm: true,
             embeddings: true,
+            chat: false,
             capabilities: vec!["x".to_string()],
         };
         put_tool(&pool, &manifest("with_uses", declared.clone()))

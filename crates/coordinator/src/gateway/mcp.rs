@@ -5,7 +5,7 @@
 //! with a FRESH identity token and, iff the callee declares `uses`, a CHILD delegation
 //! at depth + 1 whose lifetime is exactly the parent's remaining lifetime.
 use super::error::Reason;
-use super::messages::{has_duplicate_key_in_request_or_params, read_capped_body};
+use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };

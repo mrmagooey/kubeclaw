@@ -4,9 +4,9 @@
 //! upstream and quota kind, and reads usage for the log line. Everything else is the shared
 //! pipeline in `operation.rs`.
 use super::error::{ErrorShape, Reason};
-use super::messages::has_duplicate_top_level_key;
 use super::operation::{Operation, RequestLog};
-use super::{GatewayConfig, GatewayState, Target};
+use super::wire::{self, bad, has_duplicate_top_level_key, top_level_usage, Scalar, Walked};
+use super::{GatewayConfig, GatewayState, Target, UpstreamConfig};
 use crate::llm::upstream::UpstreamRoute;
 use crate::quota::QuotaKind;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -25,16 +25,7 @@ pub(crate) struct ParsedEmbeddings {
     pub model: String,
 }
 
-/// Usage for the log line only (never metering, risk 154): absent => omitted, never invented.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Usage {
-    pub prompt_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-}
-
-fn bad(msg: &'static str) -> Reason {
-    Reason::InvalidRequest(msg)
-}
+pub(crate) use super::wire::Usage;
 
 const TOO_MANY_MSG: &str = "invalid_request_error: input must have between 1 and 256 items";
 /// The visitor's early-abort marker. Only `InputShape`'s visitor ever raises it, so no wire
@@ -47,17 +38,11 @@ const TOO_MANY_SENTINEL: &str = "kubeclaw: input item cap exceeded";
 /// items never costs more than the cap.
 mod shape {
     use super::{MAX_INPUT_ITEMS, TOO_MANY_SENTINEL};
+    use crate::gateway::wire::{drain_map, drain_seq, Scalar, Skip};
     use serde::de::{
         self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
     };
     use std::fmt;
-
-    /// A scalar field's shape; anything else (bool, null, float, negative, array, object) is `Other`.
-    pub(super) enum Scalar {
-        Str(String),
-        U64(u64),
-        Other,
-    }
 
     pub(super) enum InputShape {
         Str { empty: bool },
@@ -72,96 +57,6 @@ mod shape {
         pub encoding_format: Option<Scalar>,
         pub dimensions: Option<Scalar>,
         pub user: Option<Scalar>,
-    }
-
-    /// Skips one value WITHOUT `IgnoredAny`: serde_json skips that iteratively with no depth
-    /// limit, whereas `deserialize_any` enforces the same 128-deep recursion limit the old
-    /// whole-body `Value` parse did (an over-deep body is "not valid JSON").
-    pub(super) struct Skip;
-    struct SkipV;
-    impl<'de> Visitor<'de> for SkipV {
-        type Value = Skip;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("any JSON value")
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Skip, E> {
-            Ok(Skip)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Skip, E> {
-            Ok(Skip)
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Skip, E> {
-            Ok(Skip)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Skip, E> {
-            Ok(Skip)
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Skip, E> {
-            Ok(Skip)
-        }
-        fn visit_unit<E>(self) -> Result<Skip, E> {
-            Ok(Skip)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Skip, A::Error> {
-            drain_seq(a).map(|()| Skip)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Skip, A::Error> {
-            drain_map(a).map(|()| Skip)
-        }
-    }
-    impl<'de> Deserialize<'de> for Skip {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            d.deserialize_any(SkipV)
-        }
-    }
-
-    fn drain_seq<'de, A: SeqAccess<'de>>(mut a: A) -> Result<(), A::Error> {
-        while a.next_element::<Skip>()?.is_some() {}
-        Ok(())
-    }
-    fn drain_map<'de, A: MapAccess<'de>>(mut a: A) -> Result<(), A::Error> {
-        while a.next_entry::<Skip, Skip>()?.is_some() {}
-        Ok(())
-    }
-
-    struct ScalarV;
-    impl<'de> Visitor<'de> for ScalarV {
-        type Value = Scalar;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("any JSON value")
-        }
-        fn visit_str<E>(self, v: &str) -> Result<Scalar, E> {
-            Ok(Scalar::Str(v.to_string()))
-        }
-        fn visit_string<E>(self, v: String) -> Result<Scalar, E> {
-            Ok(Scalar::Str(v))
-        }
-        fn visit_u64<E>(self, v: u64) -> Result<Scalar, E> {
-            Ok(Scalar::U64(v))
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Scalar, E> {
-            Ok(Scalar::Other)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Scalar, E> {
-            Ok(Scalar::Other)
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Scalar, E> {
-            Ok(Scalar::Other)
-        }
-        fn visit_unit<E>(self) -> Result<Scalar, E> {
-            Ok(Scalar::Other)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Scalar, A::Error> {
-            drain_seq(a).map(|()| Scalar::Other)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Scalar, A::Error> {
-            drain_map(a).map(|()| Scalar::Other)
-        }
-    }
-    impl<'de> Deserialize<'de> for Scalar {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            d.deserialize_any(ScalarV)
-        }
     }
 
     /// One token id: an integer `0..=u32::MAX`.
@@ -295,66 +190,6 @@ mod shape {
         }
     }
 
-    /// A response's `usage` object read leniently: any non-integer count is simply absent.
-    #[derive(Default)]
-    pub(super) struct UsageShape {
-        pub prompt_tokens: Option<u64>,
-        pub total_tokens: Option<u64>,
-    }
-    struct UsageV;
-    impl<'de> Visitor<'de> for UsageV {
-        type Value = UsageShape;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("any JSON value")
-        }
-        fn visit_str<E>(self, _: &str) -> Result<UsageShape, E> {
-            Ok(UsageShape::default())
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<UsageShape, E> {
-            Ok(UsageShape::default())
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<UsageShape, E> {
-            Ok(UsageShape::default())
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<UsageShape, E> {
-            Ok(UsageShape::default())
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<UsageShape, E> {
-            Ok(UsageShape::default())
-        }
-        fn visit_unit<E>(self) -> Result<UsageShape, E> {
-            Ok(UsageShape::default())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<UsageShape, A::Error> {
-            drain_seq(a).map(|()| UsageShape::default())
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<UsageShape, A::Error> {
-            let mut u = UsageShape::default();
-            while let Some(k) = m.next_key::<String>()? {
-                let n = |s: Scalar| {
-                    if let Scalar::U64(n) = s {
-                        Some(n)
-                    } else {
-                        None
-                    }
-                };
-                match k.as_str() {
-                    "prompt_tokens" => u.prompt_tokens = n(m.next_value()?),
-                    "total_tokens" => u.total_tokens = n(m.next_value()?),
-                    _ => {
-                        m.next_value::<Skip>()?;
-                    }
-                }
-            }
-            Ok(u)
-        }
-    }
-    impl<'de> Deserialize<'de> for UsageShape {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            d.deserialize_any(UsageV)
-        }
-    }
-
     struct FieldsV<'a>(&'a mut Fields);
     impl<'de> Visitor<'de> for FieldsV<'_> {
         type Value = ();
@@ -384,46 +219,12 @@ mod shape {
             d.deserialize_map(FieldsV(self))
         }
     }
-
-    pub(super) enum Walked {
-        Done,
-        /// The 257th `input` item was reached; the rest of the body was not read.
-        TooMany,
-        NotJson,
-        NotObject,
-    }
-
-    pub(super) fn walk(body: &[u8], fields: &mut Fields) -> Walked {
-        let mut de = serde_json::Deserializer::from_slice(body);
-        let r = fields.deserialize(&mut de).and_then(|()| de.end());
-        match r {
-            Ok(()) => Walked::Done,
-            Err(e) if e.to_string().starts_with(TOO_MANY_SENTINEL) => Walked::TooMany,
-            // A well-formed non-object (`[1]`, `5`) is a type error; malformed JSON is not.
-            Err(e) if e.is_data() && serde_json::from_slice::<Skip>(body).is_ok() => {
-                Walked::NotObject
-            }
-            Err(_) => Walked::NotJson,
-        }
-    }
 }
 
-use shape::{Fields, InputShape, Scalar, Walked};
+use shape::{Fields, InputShape};
 
 fn check_model(config: &GatewayConfig, model: Option<&Scalar>) -> Result<String, Reason> {
-    let Some(Scalar::Str(model)) = model else {
-        return Err(bad("invalid_request_error: model must be a string"));
-    };
-    // `route()` answered `operation_not_configured` before this; fail closed regardless.
-    let emb = config
-        .embeddings
-        .as_ref()
-        .ok_or(Reason::OperationNotConfigured)?;
-    // Exact match: no trim, no case-folding (spec D3).
-    if !emb.models.iter().any(|m| m == model) {
-        return Err(Reason::ModelNotAllowed);
-    }
-    Ok(model.clone())
+    UpstreamConfig::require_model(&config.embeddings, model).map(str::to_string)
 }
 
 fn validate_input(input: Option<&InputShape>) -> Result<(), Reason> {
@@ -454,10 +255,10 @@ fn validate_input(input: Option<&InputShape>) -> Result<(), Reason> {
 /// the duplicate-key pass is skipped for such a body (refused either way).
 pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedEmbeddings, Reason> {
     let mut f = Fields::default();
-    match shape::walk(body, &mut f) {
+    match wire::walk(body, &mut f, Some(TOO_MANY_SENTINEL)) {
         Walked::NotJson => return Err(bad("invalid_request_error: body is not valid JSON")),
         Walked::NotObject => return Err(bad("invalid_request_error: body must be a JSON object")),
-        Walked::TooMany => {
+        Walked::Aborted => {
             check_model(config, f.model.as_ref())?;
             return Err(bad(TOO_MANY_MSG));
         }
@@ -495,19 +296,7 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedEmbe
 
 /// Usage for the log line only; typed, never panics, absent or ill-typed => omitted.
 pub(crate) fn usage_from_embeddings_json(body: &[u8]) -> Usage {
-    #[derive(serde::Deserialize)]
-    struct Resp {
-        usage: Option<shape::UsageShape>,
-        #[allow(dead_code)]
-        data: Option<shape::Skip>,
-    }
-    match serde_json::from_slice::<Resp>(body) {
-        Ok(Resp { usage: Some(u), .. }) => Usage {
-            prompt_tokens: u.prompt_tokens,
-            total_tokens: u.total_tokens,
-        },
-        _ => Usage::default(),
-    }
+    top_level_usage(body).unwrap_or_default()
 }
 
 /// `POST /v1/embeddings` as a gateway operation (spec §4).
@@ -528,23 +317,10 @@ impl Operation for Embeddings {
         QuotaKind::EmbeddingCall
     }
     fn route(state: &GatewayState) -> Result<UpstreamRoute, Reason> {
-        let e = state
-            .config
-            .embeddings
-            .as_ref()
-            .ok_or(Reason::OperationNotConfigured)?;
-        Ok(UpstreamRoute {
-            entry_id: e.upstream.clone(),
-            path: e.path.clone(),
-        })
+        UpstreamConfig::route(&state.config.embeddings)
     }
     fn max_response_bytes(state: &GatewayState) -> usize {
-        // 0 (everything is over the cap) if somehow unconfigured: never "unlimited".
-        state
-            .config
-            .embeddings
-            .as_ref()
-            .map_or(0, |e| e.max_response_bytes)
+        UpstreamConfig::response_cap(&state.config.embeddings)
     }
     fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedEmbeddings, Reason> {
         validate(config, body)
@@ -593,6 +369,7 @@ mod tests {
                 models: vec!["m".into(), "m-2".into()],
                 max_response_bytes: 1024,
             }),
+            chat: None,
         }
     }
     fn v(body: serde_json::Value) -> Result<ParsedEmbeddings, Reason> {
@@ -796,8 +573,32 @@ mod tests {
             ),
             Usage {
                 prompt_tokens: Some(5),
-                total_tokens: None
+                total_tokens: None,
+                ..Default::default()
             }
+        );
+    }
+
+    /// A positional ARRAY is not a response object: serde's derive would read `[{...},null]`
+    /// as a struct and invent usage for the log line (G4b final review). Object = control.
+    #[test]
+    fn usage_is_never_invented_from_a_positional_array() {
+        for none in [
+            &br#"[{"total_tokens":4},null]"#[..],
+            br#"[{"prompt_tokens":5,"total_tokens":4}]"#,
+            br#"  [null,{"total_tokens":4}]"#,
+        ] {
+            assert_eq!(
+                usage_from_embeddings_json(none),
+                Usage::default(),
+                "{}",
+                String::from_utf8_lossy(none)
+            );
+        }
+        assert_eq!(
+            usage_from_embeddings_json(br#"{"usage":{"total_tokens":4}}"#).total_tokens,
+            Some(4),
+            "control: the object form is read"
         );
     }
 
@@ -818,14 +619,16 @@ mod tests {
             usage_from_embeddings_json(br#"{"usage":{"prompt_tokens":5,"total_tokens":7}}"#),
             Usage {
                 prompt_tokens: Some(5),
-                total_tokens: Some(7)
+                total_tokens: Some(7),
+                ..Default::default()
             }
         );
         assert_eq!(
             usage_from_embeddings_json(br#"{"usage":{"prompt_tokens":5}}"#),
             Usage {
                 prompt_tokens: Some(5),
-                total_tokens: None
+                total_tokens: None,
+                ..Default::default()
             }
         );
         for none in [

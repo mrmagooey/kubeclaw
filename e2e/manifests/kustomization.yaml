@@ -36,6 +36,16 @@ patches:
         value:
           name: KUBECLAW_GATEWAY_EMBEDDINGS_MODELS
           value: "fake-embed-1,fake-embed-fail"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_GATEWAY_CHAT_UPSTREAM
+          value: chat
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_GATEWAY_CHAT_MODELS
+          value: "fake-chat-1,fake-chat-fail"
   - path: broker-egress-patch.yaml
     target:
       kind: NetworkPolicy

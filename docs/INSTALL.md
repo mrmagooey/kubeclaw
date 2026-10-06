@@ -608,7 +608,11 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` (comma list) | none: **required** when the upstream is set |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
-| `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
+   | `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset: `/v1/chat/completions` answers `404 operation_not_configured` |
+   | `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` |
+   | `KUBECLAW_GATEWAY_CHAT_MODELS` (comma list) | none: **required** when the upstream is set |
+   | `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
+   | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
 
    `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` must be a positive integer; an invalid value
    (0, negative, empty, non-numeric) aborts coordinator start. It bounds identity
@@ -616,10 +620,10 @@ none` channels is denied by default.
 
    Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
 
-   **Embeddings (`POST /v1/embeddings`).** Only this route is OpenAI-shaped; OpenAI chat
-   (`/v1/chat/completions`) is not available yet (gap G4b, blocked on the broker
-   `forward_authorization` decision: spec `docs/specs/2026-10-05-v2-gateway-embeddings.md` §11).
-   Nothing is seeded and no grant migration runs. Set it up in this order:
+   **Embeddings and chat (`POST /v1/embeddings`, `POST /v1/chat/completions`).** Both are
+   OpenAI-shaped and configured the same way, in this order (the steps below name embeddings;
+   the **Chat** list after them gives the chat equivalents). Nothing is seeded and no grant
+   migration runs.
 
    - **Catalog entry.** Add a broker catalog `Host` entry for the provider, following §8
      ("Populate the catalog"): the `broker-catalog` ConfigMap entry, the matching `broker-egress`
@@ -661,6 +665,47 @@ none` channels is denied by default.
      --kind embedding_call --capacity N --refill-per-second R`. The quota counts calls, not tokens.
    - **Rollout.** Roll all coordinators before registering a manifest with `uses.embeddings` (an
      older coordinator treats it as declaring nothing).
+
+   **Chat** repeats those steps with chat names:
+
+   - **Catalog entry.** Add a `Host` entry for the chat provider as above (same `broker-catalog`
+     ConfigMap, `broker-credentials` Secret key and broker restart). The matching `broker-egress`
+     NetworkPolicy clause for an external host is required too: without it the broker's call is
+     refused at the network layer. Example for an OpenAI-style chat upstream (catalog id `chat`):
+
+     ```json
+     { "id": "chat", "host": "api.openai.com", "port": 443, "scheme": "https", "position": "header",
+       "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-key" } }
+     ```
+
+     One entry id may serve both operations (the same `openai` entry, two paths): then set both
+     `..._UPSTREAM` variables to it.
+   - **Coordinator environment.** `KUBECLAW_GATEWAY_CHAT_UPSTREAM=chat` must equal the catalog id
+     and `KUBECLAW_GATEWAY_CHAT_MODELS=<comma list>` is required. A bad value, an id with no `Host`
+     entry, an empty model list, a bad `..._PATH` or `..._MAX_RESPONSE_BYTES`, or any of the other
+     three chat variables set without the upstream aborts coordinator start.
+   - **Grant `invoke llm:chat`.** It is never on an existing role and neither `llm:messages` nor
+     `llm:embeddings` opens it. For a human:
+
+     ```bash
+     cat > /tmp/chatters.json <<'EOF'
+     {"permissions": [{"verb": "invoke", "resource": "llm:chat"}]}
+     EOF
+     kubeclaw-admin role put chatters --file /tmp/chatters.json
+     kubeclaw-admin binding create --role chatters --subject-kind user --subject <username>
+     ```
+
+     For a service principal bind the role to `svc:<capability>` (item 2 above). For an unverified
+     channel widen `unverified-ceiling` deliberately (§11).
+   - **Quota.** Chat spends **`llm_call`, shared with `/v1/messages`**: no new bucket and no
+     migration. Service principals already have the default 60/h bucket (capacity 60,
+     `refill_per_second` 0.01667 = 60/3600). A named human without an `llm_call` bucket is
+     **unrestricted**, so provision the humans you want bounded: `kubeclaw-admin quota set --user <u>
+     --kind llm_call --capacity 60 --refill-per-second 0.01667` (size capacity and refill to the
+     calls per hour you will allow; the quota counts calls, not tokens, and a streamed call costs
+     one). `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` bounds both `max_tokens` and `max_completion_tokens`
+     (callers must send one of them).
+   - **Rollout.** Roll all coordinators before registering a manifest with `uses.chat`.
 4. **Review `uses` at registration — granting `uses` is granting spend
    authority.** A capability or tool that declares `uses.llm` can spend LLM
    calls on its users' behalf, bounded by the user's `llm:messages` grant,

@@ -277,6 +277,29 @@ fn delegation_calls(fake: &FakeCapability) -> Vec<(String, String, Option<String
         .collect()
 }
 
+/// The call to capability `name` (for `hook`, or any tool call when `None`) carries a delegation
+/// whose `via` is `capability:{name}`: a `uses` of only `what` is still non-empty.
+fn assert_delegated(
+    ring: &KeyRing,
+    calls: &[(String, String, Option<String>)],
+    name: &str,
+    hook: Option<&str>,
+    what: &str,
+) {
+    let call = calls
+        .iter()
+        .find(|(ep, t, _)| ep.contains(name) && hook.is_none_or(|h| t == h))
+        .unwrap_or_else(|| panic!("{name} {hook:?} ran"));
+    let tok = call
+        .2
+        .as_deref()
+        .unwrap_or_else(|| panic!("{hook:?}: {what} uses is non-empty -> delegation present"));
+    assert_eq!(
+        ring.verify_delegation(tok).unwrap().via,
+        format!("capability:{name}")
+    );
+}
+
 #[tokio::test]
 async fn a_tool_call_carries_a_delegation_only_when_the_capability_uses_something() {
     let r = rig(&[
@@ -291,6 +314,7 @@ async fn a_tool_call_carries_a_delegation_only_when_the_capability_uses_somethin
             serde_json::json!({"llm": true, "capabilities": []}),
         ),
         ("embedder", &[], serde_json::json!({"embeddings": true})),
+        ("chatter", &[], serde_json::json!({"chat": true})),
     ])
     .await;
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
@@ -316,18 +340,9 @@ async fn a_tool_call_carries_a_delegation_only_when_the_capability_uses_somethin
     assert_eq!(c.channel_instance.as_deref(), Some("chan-dd"));
     assert_eq!(c.conversation_ref.as_deref(), Some("thread-dd"));
     assert_eq!(c.depth, 1);
-    let embedder = calls
-        .iter()
-        .find(|(ep, _, _)| ep.contains("embedder"))
-        .expect("embedder was called");
-    let tok = embedder
-        .2
-        .as_deref()
-        .expect("embeddings-only uses is non-empty -> delegation present");
-    assert_eq!(
-        r.ring.verify_delegation(tok).unwrap().via,
-        "capability:embedder"
-    );
+    for (name, what) in [("embedder", "embeddings-only"), ("chatter", "chat-only")] {
+        assert_delegated(&r.ring, &calls, name, None, what);
+    }
 }
 
 #[tokio::test]
@@ -337,6 +352,7 @@ async fn hooks_get_a_delegation_under_the_same_rule_as_tools() {
         ("plainh", hooks, serde_json::json!({})),
         ("rag", hooks, serde_json::json!({"llm": true})),
         ("embedder", hooks, serde_json::json!({"embeddings": true})),
+        ("chatter", hooks, serde_json::json!({"chat": true})),
     ])
     .await;
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
@@ -357,17 +373,9 @@ async fn hooks_get_a_delegation_under_the_same_rule_as_tools() {
             rag.2.is_some(),
             "{hook}: non-empty uses -> delegation (positive control)"
         );
-        let embedder = calls
-            .iter()
-            .find(|(ep, t, _)| ep.contains("embedder") && t == hook)
-            .unwrap_or_else(|| panic!("embedder {hook} ran"));
-        let tok = embedder.2.as_deref().unwrap_or_else(|| {
-            panic!("{hook}: embeddings-only uses is non-empty -> delegation (RAG-in-a-hook)")
-        });
-        assert_eq!(
-            r.ring.verify_delegation(tok).unwrap().via,
-            "capability:embedder"
-        );
+        for (name, what) in [("embedder", "embeddings-only"), ("chatter", "chat-only")] {
+            assert_delegated(&r.ring, &calls, name, Some(hook), what);
+        }
     }
 }
 
@@ -628,6 +636,7 @@ async fn a_tool_job_is_handed_a_delegation_only_when_its_uses_is_non_empty() {
         ("plain_tool", serde_json::json!({})),
         ("llm_tool", serde_json::json!({"llm": true})),
         ("emb_tool", serde_json::json!({"embeddings": true})),
+        ("chat_tool", serde_json::json!({"chat": true})),
     ])
     .await;
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
@@ -646,6 +655,10 @@ async fn a_tool_job_is_handed_a_delegation_only_when_its_uses_is_non_empty() {
     assert!(
         jobs.delegations_for("emb_tool")[0].is_some(),
         "embeddings-only uses -> delegation"
+    );
+    assert!(
+        jobs.delegations_for("chat_tool")[0].is_some(),
+        "chat-only uses -> delegation"
     );
     assert_eq!(c.via, "tool:llm_tool");
     assert_eq!(c.turn_id.as_deref(), Some("turn-dd"));

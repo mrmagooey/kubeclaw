@@ -2,13 +2,17 @@
 //! a second HTTP listener, reachable by workloads only through the broker's
 //! `kubeclaw-gateway` passthrough route. Every request runs the ordered
 //! pipeline in `admit` (spec §4.7); any failure ends the request with an
-//! Anthropic-shape error and NO later step runs.
+//! error rendered in the route's shape (Anthropic for `/v1/messages` and `/mcp`,
+//! OpenAI for `/v1/embeddings` and `/v1/chat/completions`, see `error::ErrorShape`)
+//! and NO later step runs.
 
+pub mod chat;
 pub mod embeddings;
 pub mod error;
 pub mod mcp;
 pub mod messages;
 pub mod operation;
+pub(crate) mod wire;
 
 use crate::capability::{CapabilityClient, HttpMcpClient};
 use crate::llm::upstream::UpstreamClient;
@@ -42,15 +46,22 @@ pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
 pub const EMBEDDINGS_MODELS_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_MODELS";
 pub const EMBEDDINGS_MAX_RESPONSE_BYTES_ENV: &str =
     "KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES";
+pub const CHAT_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_CHAT_UPSTREAM";
+pub const CHAT_PATH_ENV: &str = "KUBECLAW_GATEWAY_CHAT_PATH";
+pub const CHAT_MODELS_ENV: &str = "KUBECLAW_GATEWAY_CHAT_MODELS";
+pub const CHAT_MAX_RESPONSE_BYTES_ENV: &str = "KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES";
 pub const DEFAULT_EMBEDDINGS_PATH: &str = "/v1/embeddings";
-pub const DEFAULT_EMBEDDINGS_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// 64 in flight x 16 MiB bounds the worst-case buffered memory at 1 GiB (spec R5, risk 158).
-pub const EMBEDDINGS_MAX_RESPONSE_BYTES_CEILING: usize = 16 * 1024 * 1024;
-const EMBEDDINGS_MAX_RESPONSE_BYTES_FLOOR: usize = 1024;
+pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
+/// Shared by every upstream-backed operation (was `DEFAULT_EMBEDDINGS_MAX_RESPONSE_BYTES`).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// 64 in flight x 16 MiB bounds the worst-case buffered memory at 1 GiB (G4 R5, risk 158).
+pub const MAX_RESPONSE_BYTES_CEILING: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_FLOOR: usize = 1024;
 
-/// The embeddings operation's settings (spec §3.6). Present only when the upstream is set.
+/// One upstream-backed operation's settings (spec §3.6; G4 §3.6). Present only when its
+/// upstream is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddingsConfig {
+pub struct UpstreamConfig {
     /// A broker catalog entry id; also the credential id minted into the coordinator token.
     /// Operator-named, hence a credential the coordinator will spend (the operator is trusted).
     pub upstream: String,
@@ -59,6 +70,37 @@ pub struct EmbeddingsConfig {
     pub models: Vec<String>,
     pub max_response_bytes: usize,
 }
+/// The embeddings operation's settings (the name G4 shipped; tests and callers keep it).
+pub type EmbeddingsConfig = UpstreamConfig;
+/// The chat operation's settings.
+pub type ChatConfig = UpstreamConfig;
+
+/// The environment names and display name of one operation: the ONLY thing that differs
+/// between the configuration of two upstream-backed operations.
+pub(crate) struct OperationEnv {
+    pub name: &'static str,
+    pub upstream: &'static str,
+    pub path: &'static str,
+    pub models: &'static str,
+    pub max_response_bytes: &'static str,
+    pub default_path: &'static str,
+}
+pub(crate) const EMBEDDINGS_ENV: OperationEnv = OperationEnv {
+    name: "embeddings",
+    upstream: EMBEDDINGS_UPSTREAM_ENV,
+    path: EMBEDDINGS_PATH_ENV,
+    models: EMBEDDINGS_MODELS_ENV,
+    max_response_bytes: EMBEDDINGS_MAX_RESPONSE_BYTES_ENV,
+    default_path: DEFAULT_EMBEDDINGS_PATH,
+};
+pub(crate) const CHAT_ENV: OperationEnv = OperationEnv {
+    name: "chat",
+    upstream: CHAT_UPSTREAM_ENV,
+    path: CHAT_PATH_ENV,
+    models: CHAT_MODELS_ENV,
+    max_response_bytes: CHAT_MAX_RESPONSE_BYTES_ENV,
+    default_path: DEFAULT_CHAT_PATH,
+};
 
 /// A conservative catalog id: lowercase ASCII letters, digits, `-` and `_`; 1..=63 characters.
 fn valid_catalog_id(s: &str) -> bool {
@@ -81,24 +123,23 @@ fn valid_upstream_path(p: &str) -> bool {
         && p[1..].split('/').all(|s| !s.is_empty() && s != ".")
 }
 
-fn embeddings_from_lookup(
+fn upstream_from_lookup(
     get: &impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<Option<EmbeddingsConfig>> {
+    env: &OperationEnv,
+) -> anyhow::Result<Option<UpstreamConfig>> {
     let set = |k: &str| {
         get(k)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let Some(upstream) = set(EMBEDDINGS_UPSTREAM_ENV) else {
+    let Some(upstream) = set(env.upstream) else {
         // A typo in ONE of the names must not silently leave the operation disabled.
-        for stray in [
-            EMBEDDINGS_PATH_ENV,
-            EMBEDDINGS_MODELS_ENV,
-            EMBEDDINGS_MAX_RESPONSE_BYTES_ENV,
-        ] {
+        for stray in [env.path, env.models, env.max_response_bytes] {
             if set(stray).is_some() {
                 anyhow::bail!(
-                    "{stray} is set but {EMBEDDINGS_UPSTREAM_ENV} is not: the embeddings operation would stay disabled"
+                    "{stray} is set but {} is not: the {} operation would stay disabled",
+                    env.upstream,
+                    env.name
                 );
             }
         }
@@ -106,33 +147,39 @@ fn embeddings_from_lookup(
     };
     anyhow::ensure!(
         valid_catalog_id(&upstream),
-        "{EMBEDDINGS_UPSTREAM_ENV} must be a catalog entry id (lowercase letters, digits, '-' and '_', at most 63 characters)"
+        "{} must be a catalog entry id (lowercase letters, digits, '-' and '_', at most 63 characters)",
+        env.upstream
     );
     anyhow::ensure!(
         upstream != kubeclaw_proto::GATEWAY_CATALOG_ID,
-        "{EMBEDDINGS_UPSTREAM_ENV} must not be the gateway's own catalog entry (a request loop)"
+        "{} must not be the gateway's own catalog entry (a request loop)",
+        env.upstream
     );
-    let path = set(EMBEDDINGS_PATH_ENV).unwrap_or_else(|| DEFAULT_EMBEDDINGS_PATH.to_string());
+    let path = set(env.path).unwrap_or_else(|| env.default_path.to_string());
     anyhow::ensure!(
         valid_upstream_path(&path),
-        "{EMBEDDINGS_PATH_ENV} must start with one '/', be at most 256 bytes of [A-Za-z0-9/_.~-] and have no '..', empty or '.' segment"
+        "{} must start with one '/', be at most 256 bytes of [A-Za-z0-9/_.~-] and have no '..', empty or '.' segment",
+        env.path
     );
-    let models = parse_models(set(EMBEDDINGS_MODELS_ENV));
+    let models = parse_models(set(env.models));
     anyhow::ensure!(
         !models.is_empty(),
-        "{EMBEDDINGS_MODELS_ENV} must list at least one model when {EMBEDDINGS_UPSTREAM_ENV} is set"
+        "{} must list at least one model when {} is set",
+        env.models,
+        env.upstream
     );
     let max_response_bytes = parse_num(
-        EMBEDDINGS_MAX_RESPONSE_BYTES_ENV,
-        set(EMBEDDINGS_MAX_RESPONSE_BYTES_ENV),
-        DEFAULT_EMBEDDINGS_MAX_RESPONSE_BYTES,
-        EMBEDDINGS_MAX_RESPONSE_BYTES_FLOOR,
+        env.max_response_bytes,
+        set(env.max_response_bytes),
+        DEFAULT_MAX_RESPONSE_BYTES,
+        MAX_RESPONSE_BYTES_FLOOR,
     )?;
     anyhow::ensure!(
-        max_response_bytes <= EMBEDDINGS_MAX_RESPONSE_BYTES_CEILING,
-        "{EMBEDDINGS_MAX_RESPONSE_BYTES_ENV} must be at most {EMBEDDINGS_MAX_RESPONSE_BYTES_CEILING}"
+        max_response_bytes <= MAX_RESPONSE_BYTES_CEILING,
+        "{} must be at most {MAX_RESPONSE_BYTES_CEILING}",
+        env.max_response_bytes
     );
-    Ok(Some(EmbeddingsConfig {
+    Ok(Some(UpstreamConfig {
         upstream,
         path,
         models,
@@ -140,6 +187,44 @@ fn embeddings_from_lookup(
     }))
 }
 
+/// These take `&Option<UpstreamConfig>` on purpose: an unconfigured operation (`None`) must
+/// FAIL CLOSED (`OperationNotConfigured`, a zero response cap, no model admitted), so no caller
+/// can reach a default route, an unlimited cap or an allow-all model list by forgetting to check.
+impl UpstreamConfig {
+    /// The upstream route, or `OperationNotConfigured` (answered before any other step).
+    pub(crate) fn route(
+        cfg: &Option<UpstreamConfig>,
+    ) -> Result<crate::llm::upstream::UpstreamRoute, Reason> {
+        let c = cfg.as_ref().ok_or(Reason::OperationNotConfigured)?;
+        Ok(crate::llm::upstream::UpstreamRoute {
+            entry_id: c.upstream.clone(),
+            path: c.path.clone(),
+        })
+    }
+    /// The buffered-response cap: 0 (everything is over the cap) when unconfigured, never
+    /// "unlimited".
+    pub(crate) fn response_cap(cfg: &Option<UpstreamConfig>) -> usize {
+        cfg.as_ref().map_or(0, |c| c.max_response_bytes)
+    }
+    /// The request's `model` as an exact (no trim, no case-fold) member of the allow-list.
+    /// Not a string or absent: 400 `model must be a string`; not listed: `model_not_allowed`;
+    /// an unconfigured operation fails closed.
+    pub(crate) fn require_model<'a>(
+        cfg: &Option<UpstreamConfig>,
+        model: Option<&'a wire::Scalar>,
+    ) -> Result<&'a str, Reason> {
+        let Some(wire::Scalar::Str(model)) = model else {
+            return Err(Reason::InvalidRequest(
+                "invalid_request_error: model must be a string",
+            ));
+        };
+        let c = cfg.as_ref().ok_or(Reason::OperationNotConfigured)?;
+        if !c.models.iter().any(|m| m == model) {
+            return Err(Reason::ModelNotAllowed);
+        }
+        Ok(model)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayConfig {
     /// Empty means "default to the turn model" -- see `with_default_model`.
@@ -152,7 +237,9 @@ pub struct GatewayConfig {
     /// parsing lives; the turn loop gets the same value through `TurnDeps`.
     pub identity_token_max_bytes: usize,
     /// `None` = the embeddings operation is not configured (`404 operation_not_configured`).
-    pub embeddings: Option<EmbeddingsConfig>,
+    pub embeddings: Option<UpstreamConfig>,
+    /// `None` = the chat operation is not configured (`404 operation_not_configured`).
+    pub chat: Option<UpstreamConfig>,
 }
 
 /// A comma-separated model list: trimmed, empty entries dropped.
@@ -190,6 +277,45 @@ where
     }
 }
 
+fn check_upstream_catalog(
+    catalog: &kubeclaw_broker::Catalog,
+    env: &OperationEnv,
+    cfg: Option<&UpstreamConfig>,
+) -> anyhow::Result<()> {
+    let Some(e) = cfg else {
+        return Ok(());
+    };
+    let entry = catalog
+        .entries
+        .iter()
+        .find(|c| c.id == e.upstream)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}={:?} names no entry of the broker catalog",
+                env.upstream,
+                e.upstream
+            )
+        })?;
+    anyhow::ensure!(
+        matches!(entry.destination, kubeclaw_broker::Destination::Host { .. }),
+        "{}={:?} must name a Host catalog entry (not a Range, Tunnel or Verify entry)",
+        env.upstream,
+        e.upstream
+    );
+    // Not an error: an unauthenticated local provider is legitimate. But an operator who
+    // forgot the credential sends every call upstream with no key at all.
+    if entry.credential_ref.is_none() {
+        tracing::warn!(
+            upstream = %e.upstream,
+            operation = env.name,
+            "the {} upstream catalog entry has no credential_ref: calls are sent \
+             to the provider unauthenticated (fine for a local provider, a mistake for a hosted one)",
+            env.name
+        );
+    }
+    Ok(())
+}
+
 impl GatewayConfig {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let allowed_models = parse_models(get("KUBECLAW_GATEWAY_ALLOWED_MODELS"));
@@ -219,7 +345,8 @@ impl GatewayConfig {
                 crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
                 1usize,
             )?,
-            embeddings: embeddings_from_lookup(&get)?,
+            embeddings: upstream_from_lookup(&get, &EMBEDDINGS_ENV)?,
+            chat: upstream_from_lookup(&get, &CHAT_ENV)?,
         })
     }
 
@@ -227,37 +354,12 @@ impl GatewayConfig {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
-    /// Startup check (spec §3.6): the embeddings upstream must name a `Host` entry of the
-    /// loaded broker catalog, or the operation could never work. A no-op when not configured.
+    /// Startup check (spec §3.6): each configured operation's upstream must name a `Host` entry of
+    /// the loaded broker catalog, or the operation could never work. A no-op for an operation that
+    /// is not configured.
     pub fn check_catalog(&self, catalog: &kubeclaw_broker::Catalog) -> anyhow::Result<()> {
-        let Some(e) = &self.embeddings else {
-            return Ok(());
-        };
-        let entry = catalog
-            .entries
-            .iter()
-            .find(|c| c.id == e.upstream)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{EMBEDDINGS_UPSTREAM_ENV}={:?} names no entry of the broker catalog",
-                    e.upstream
-                )
-            })?;
-        anyhow::ensure!(
-            matches!(entry.destination, kubeclaw_broker::Destination::Host { .. }),
-            "{EMBEDDINGS_UPSTREAM_ENV}={:?} must name a Host catalog entry (not a Range, Tunnel or Verify entry)",
-            e.upstream
-        );
-        // Not an error: an unauthenticated local provider is legitimate. But an operator who
-        // forgot the credential sends every embeddings call upstream with no key at all.
-        if entry.credential_ref.is_none() {
-            tracing::warn!(
-                upstream = %e.upstream,
-                "the embeddings upstream catalog entry has no credential_ref: calls are sent \
-                 to the provider unauthenticated (fine for a local provider, a mistake for a hosted one)"
-            );
-        }
-        Ok(())
+        check_upstream_catalog(catalog, &EMBEDDINGS_ENV, self.embeddings.as_ref())?;
+        check_upstream_catalog(catalog, &CHAT_ENV, self.chat.as_ref())
     }
 
     /// The default allow-list is `[TurnDeps.model]` (spec §4.4).
@@ -379,6 +481,7 @@ pub(crate) fn authenticate(
 pub(crate) enum Target {
     Llm,
     Embeddings,
+    Chat,
     Capability(String),
 }
 
@@ -387,6 +490,7 @@ impl Target {
         match self {
             Target::Llm => "llm:messages".to_string(),
             Target::Embeddings => "llm:embeddings".to_string(),
+            Target::Chat => "llm:chat".to_string(),
             Target::Capability(y) => format!("capability:{y}"),
         }
     }
@@ -546,6 +650,7 @@ pub(crate) async fn admit_target(
     let declared = match target {
         Target::Llm => uses.llm,
         Target::Embeddings => uses.embeddings,
+        Target::Chat => uses.chat,
         Target::Capability(y) => uses.capabilities.iter().any(|c| c == y),
     };
     if !declared {
@@ -637,7 +742,8 @@ async fn method_not_allowed() -> Response {
     Reason::MethodNotAllowed.into_response()
 }
 
-/// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `GET /healthz` and `POST /mcp`;
+/// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
+/// `GET /healthz` and `POST /mcp`;
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
@@ -648,6 +754,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/embeddings",
             post(operation::handler::<embeddings::Embeddings>).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(operation::handler::<chat::Chat>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
         .route("/healthz", get(healthz).fallback(method_not_allowed))
@@ -839,80 +949,186 @@ mod tests {
         .is_ok());
     }
 
+    const CUP: &str = "KUBECLAW_GATEWAY_CHAT_UPSTREAM";
+    const CPATH: &str = "KUBECLAW_GATEWAY_CHAT_PATH";
+    const CMODELS: &str = "KUBECLAW_GATEWAY_CHAT_MODELS";
+    const CMAXB: &str = "KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES";
+
+    fn chat(pairs: &[(&str, &str)]) -> anyhow::Result<Option<ChatConfig>> {
+        GatewayConfig::from_lookup(env(pairs)).map(|c| c.chat)
+    }
+
     #[test]
-    fn embeddings_upstream_id_path_and_size_rules() {
-        let with = |k: &str, v: &str| {
-            let pairs = [(UP, "embeddings"), (MODELS, "m"), (k, v)];
-            emb(&pairs).map(|_| ())
-        };
-        let long64 = "a".repeat(64);
-        for bad in [
-            "kubeclaw-gateway",
-            "Embeddings",
-            "a/b",
-            "a b",
-            "",
-            long64.as_str(),
-            "a.b",
-            "a?b",
-            "a#b",
-            "a\\b",
-            "a\nb",
-            "é",
-        ] {
-            let r = emb(&[(UP, bad), (MODELS, "m")]);
-            // "" is blank == unset, which with MODELS set is the stray-setting error
-            assert!(r.is_err(), "upstream {bad:?} must be refused");
+    fn chat_is_off_when_unset_and_has_defaults_when_set() {
+        assert_eq!(GatewayConfig::from_lookup(|_| None).unwrap().chat, None);
+        assert_eq!(chat(&[(CUP, "  ")]).unwrap(), None, "blank is unset");
+        let c = chat(&[(CUP, "chat"), (CMODELS, " m1 , m2,,")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c,
+            ChatConfig {
+                upstream: "chat".into(),
+                path: "/v1/chat/completions".into(),
+                models: vec!["m1".into(), "m2".into()],
+                max_response_bytes: 8 * 1024 * 1024,
+            }
+        );
+        let o = chat(&[
+            (CUP, "oai"),
+            (CMODELS, "m"),
+            (CPATH, "/openai/v1/chat/completions"),
+            (CMAXB, "4096"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (o.upstream.as_str(), o.path.as_str(), o.max_response_bytes),
+            ("oai", "/openai/v1/chat/completions", 4096)
+        );
+        // the operations are configured independently
+        let both = GatewayConfig::from_lookup(env(&[
+            (UP, "embeddings"),
+            (MODELS, "e"),
+            (CUP, "chat"),
+            (CMODELS, "c"),
+        ]))
+        .unwrap();
+        assert_eq!(both.embeddings.unwrap().models, vec!["e".to_string()]);
+        assert_eq!(both.chat.unwrap().models, vec!["c".to_string()]);
+        assert!(
+            emb(&[(CUP, "chat"), (CMODELS, "c")]).unwrap().is_none(),
+            "chat settings never configure embeddings"
+        );
+    }
+
+    #[test]
+    fn chat_upstream_requires_models_and_stray_settings_are_errors() {
+        assert!(chat(&[(CUP, "chat")]).is_err(), "upstream without models");
+        assert!(chat(&[(CUP, "chat"), (CMODELS, " , ,")]).is_err());
+        for (k, v) in [(CMODELS, "m"), (CPATH, "/p"), (CMAXB, "2048")] {
+            let e = chat(&[(k, v)]).unwrap_err().to_string();
+            assert!(
+                e.contains(k) && e.contains(CUP) && e.contains("chat operation"),
+                "{e}"
+            );
         }
-        let long63 = "a".repeat(63);
-        assert!(
-            emb(&[(UP, long63.as_str()), (MODELS, "m")]).is_ok(),
-            "63 chars ok"
-        );
-        assert!(
-            emb(&[(UP, "emb_2-x"), (MODELS, "m")]).is_ok(),
-            "'_' and '-' are allowed"
-        );
-        for bad in [
-            "v1/embeddings",
-            "/",
-            "//a",
-            "/a//b",
-            "/a/./b",
-            "/a/../b",
-            "/a/",
-            "/a?x=1",
-            "/a#f",
-            "/a\\b",
-            "/a..b/../c",
-            "/a\u{0}b",
-            "/a b",
-            "/a\tb",
-            "/a\u{7f}b",
-            "/\u{e9}",
-        ] {
-            assert!(with(PATH, bad).is_err(), "path {bad:?} must be refused");
+        // positive control: the same settings WITH the upstream are fine
+        assert!(chat(&[
+            (CUP, "chat"),
+            (CMODELS, "m"),
+            (CPATH, "/p"),
+            (CMAXB, "2048")
+        ])
+        .is_ok());
+    }
+
+    /// The id, path and size rules are ONE implementation: run the identical matrix over both
+    /// operations so they cannot drift (mutation 15 skips the path rule for chat only).
+    #[test]
+    fn both_operations_enforce_the_same_id_path_and_size_rules() {
+        for opr in [&EMBEDDINGS_ENV, &CHAT_ENV] {
+            let cfg = |pairs: &[(&str, &str)]| {
+                GatewayConfig::from_lookup(env(pairs)).map(|c| {
+                    if opr.name == "chat" {
+                        c.chat
+                    } else {
+                        c.embeddings
+                    }
+                })
+            };
+            let with = |k: &str, v: &str| {
+                cfg(&[(opr.upstream, "up"), (opr.models, "m"), (k, v)]).map(|_| ())
+            };
+            let name = opr.name;
+            let long64 = "a".repeat(64);
+            for bad in [
+                "kubeclaw-gateway",
+                "Up",
+                "a/b",
+                "a b",
+                long64.as_str(),
+                "a.b",
+                "a?b",
+                "a#b",
+                "a\\b",
+                "a\nb",
+                "é",
+            ] {
+                assert!(
+                    cfg(&[(opr.upstream, bad), (opr.models, "m")]).is_err(),
+                    "{name}: id {bad:?}"
+                );
+            }
+            assert!(
+                cfg(&[(opr.upstream, "emb_2-x"), (opr.models, "m")]).is_ok(),
+                "{name}"
+            );
+            let long63 = "a".repeat(63);
+            assert!(
+                cfg(&[(opr.upstream, long63.as_str()), (opr.models, "m")]).is_ok(),
+                "{name}: 63 chars ok"
+            );
+            for bad in [
+                "v1/x",
+                "/",
+                "//a",
+                "/a//b",
+                "/a/./b",
+                "/a/../b",
+                "/a/",
+                "/a?x=1",
+                "/a#f",
+                "/a\\b",
+                "/a b",
+                "/a..b",
+                "/a..b/../c",
+                "/a\u{0}b",
+                "/a\tb",
+                "/a\u{7f}b",
+                "/\u{e9}",
+            ] {
+                assert!(with(opr.path, bad).is_err(), "{name}: path {bad:?}");
+            }
+            assert!(with(opr.path, "/openai/v1/x").is_ok(), "{name}");
+            assert!(
+                with(opr.path, format!("/{}", "a".repeat(256)).as_str()).is_err(),
+                "{name}: >256"
+            );
+            assert!(
+                with(opr.max_response_bytes, "1023")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("at least 1024"),
+                "{name}"
+            );
+            assert!(with(opr.max_response_bytes, "1024").is_ok(), "{name}");
+            assert!(with(opr.max_response_bytes, "16777216").is_ok(), "{name}");
+            assert!(with(opr.max_response_bytes, "16777217").is_err(), "{name}");
+            assert!(with(opr.max_response_bytes, "lots").is_err(), "{name}");
+            // the default path is the operation's own
+            let d = cfg(&[(opr.upstream, "up"), (opr.models, "m")])
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.path, opr.default_path, "{name}");
         }
-        assert!(with(PATH, "/openai/v1/embeddings").is_ok());
-        assert!(
-            with(PATH, "/a..b").is_err(),
-            "no '..' anywhere (operator ruling)"
-        );
-        assert!(
-            with(PATH, format!("/{}", "a".repeat(256)).as_str()).is_err(),
-            ">256 bytes"
-        );
-        assert!(
-            with(MAXB, "1023")
-                .unwrap_err()
-                .to_string()
-                .contains("at least 1024"),
-            "the floor error names the floor"
-        );
-        assert!(with(MAXB, "1024").is_ok());
-        assert!(with(MAXB, "16777216").is_ok());
-        assert!(with(MAXB, "16777217").is_err());
-        assert!(with(MAXB, "lots").is_err());
+        assert_eq!(CHAT_ENV.default_path, "/v1/chat/completions");
+        assert_eq!(EMBEDDINGS_ENV.default_path, "/v1/embeddings");
+    }
+
+    /// R8: one catalog entry may serve both operations (one `openai` entry, two paths).
+    #[test]
+    fn one_entry_id_may_serve_both_operations() {
+        let c = GatewayConfig::from_lookup(env(&[
+            (UP, "openai"),
+            (MODELS, "text-embedding-3-small"),
+            (CUP, "openai"),
+            (CMODELS, "gpt-4o-mini"),
+        ]))
+        .unwrap();
+        let (e, ch) = (c.embeddings.unwrap(), c.chat.unwrap());
+        assert_eq!(e.upstream, ch.upstream);
+        assert_ne!(e.path, ch.path, "the path selects the route");
     }
 }
 

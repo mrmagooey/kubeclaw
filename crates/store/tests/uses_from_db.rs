@@ -108,3 +108,30 @@ fn embeddings_defaults_false_is_omitted_when_false_and_present_when_true() {
     assert_eq!(unknown, Uses::default());
     assert!(log.contains("malformed uses JSONB"), "{log}");
 }
+
+#[test]
+fn chat_defaults_false_is_omitted_when_false_and_present_when_true() {
+    let (uses, log) = decode(serde_json::json!({"llm": false, "capabilities": []}));
+    assert!(
+        !uses.chat && uses.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&uses).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared chat flag adds NOTHING to the serialised JSONB"
+    );
+    let (on, log) = decode(serde_json::json!({"chat": true}));
+    assert!(
+        on.chat && !on.llm && !on.embeddings && !on.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&on).unwrap(),
+        serde_json::json!({"llm": false, "chat": true, "capabilities": []})
+    );
+    // an unknown key still declares nothing, with a warn (fail-closed posture unchanged)
+    let (unknown, log) = decode(serde_json::json!({"chat": true, "image_generation": true}));
+    assert_eq!(unknown, Uses::default());
+    assert!(log.contains("malformed uses JSONB"), "{log}");
+}

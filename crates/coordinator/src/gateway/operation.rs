@@ -1,10 +1,11 @@
-//! The gateway's operation shape (docs/specs/2026-10-05-v2-gateway-embeddings.md §4).
+//! The gateway's operation shape (docs/specs/2026-10-05-v2-gateway-embeddings.md §4, extended by
+//! docs/specs/2026-10-05-v2-gateway-chat.md §4 with streaming).
 //! Everything that is the same for every gateway operation lives here ONCE: the
 //! in-flight permit, the capped body read, authentication, `admit` (steps 4-9), the
 //! generic upstream forward, the response pass-through, the buffered cap, the SSE tee and
 //! the completion log. An operation supplies only what differs (`Operation`).
 use super::error::{ErrorShape, Reason};
-use super::messages::read_capped_body;
+use super::wire::read_capped_body;
 use super::{admit, authenticate, GatewayConfig, GatewayState, Target};
 use crate::llm::upstream::{UpstreamError, UpstreamRoute};
 use crate::quota::QuotaKind;
@@ -123,25 +124,48 @@ struct StreamGuard<Op: Operation> {
     usage: Op::Usage,
     buf: String,
     scanning: bool,
+    /// Bytes at the front of `buf` already searched for an event terminator (the incomplete
+    /// tail), so a slow stream of small reads never rescans it (no O(n^2)).
+    searched: usize,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl<Op: Operation> StreamGuard<Op> {
+    fn new(log: RequestLog, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        StreamGuard {
+            log,
+            usage: Op::Usage::default(),
+            buf: String::new(),
+            scanning: true,
+            searched: 0,
+            _permit: permit,
+        }
+    }
+
     fn scan(&mut self, chunk: &[u8]) {
         if !self.scanning {
             return;
         }
         self.buf.push_str(&String::from_utf8_lossy(chunk));
+        // Drain every COMPLETE event first: one read may carry far more than the bound in
+        // finished events, and only the unfinished tail is what the bound is about.
+        let (mut start, mut from) = (0, self.searched);
+        while let Some(rel) = self.buf.as_bytes()[from..]
+            .windows(2)
+            .position(|w| w == b"\n\n")
+        {
+            let end = from + rel + 2;
+            Op::scan_sse_block(&self.buf[start..end], &mut self.usage);
+            (start, from) = (end, end);
+        }
+        self.buf.drain(..start);
+        // Resume next time one byte before the end: the terminator may straddle two reads.
+        self.searched = self.buf.len().saturating_sub(1);
         // Bounded like the coordinator's own SSE reader: never abort the
         // caller's stream over a scan problem, just stop scanning.
         if self.buf.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES {
             self.scanning = false;
             self.buf.clear();
-            return;
-        }
-        while let Some(pos) = self.buf.find("\n\n") {
-            let block: String = self.buf.drain(..pos + 2).collect();
-            Op::scan_sse_block(&block, &mut self.usage);
         }
     }
 }
@@ -210,13 +234,7 @@ async fn perform<Op: Operation>(
     };
 
     if status.is_success() && Op::wants_stream(&parsed) {
-        let mut guard = StreamGuard::<Op> {
-            log,
-            usage: Op::Usage::default(),
-            buf: String::new(),
-            scanning: true,
-            _permit: permit,
-        };
+        let mut guard = StreamGuard::<Op>::new(log, permit);
         let tee = async_stream::stream! {
             let mut upstream = Box::pin(upstream.bytes_stream());
             while let Some(chunk) = upstream.next().await {
@@ -288,5 +306,80 @@ mod tests {
         assert_eq!(bounded_request_id(Some(&ok)), Some(&ok), "128 is kept");
         assert_eq!(bounded_request_id(Some(&long)), None, "129 is dropped");
         assert_eq!(bounded_request_id(None), None);
+    }
+
+    fn test_guard<Op: Operation>() -> StreamGuard<Op> {
+        StreamGuard::new(
+            RequestLog {
+                sub: "s".into(),
+                via: "v".into(),
+                mode: "service",
+                model: "m".into(),
+                status: 200,
+                request_id: None,
+            },
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        )
+    }
+
+    const USAGE_EVENT: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n";
+
+    /// Complete events are drained BEFORE the bound applies to the unfinished tail (G4b final
+    /// review): ONE read carrying more than `MAX_SSE_BUFFER_BYTES` of finished events still
+    /// reaches the usage chunk. Mutation: apply the bound before draining.
+    #[test]
+    fn one_read_of_many_complete_events_still_yields_the_usage_chunk() {
+        use super::super::chat::Chat;
+        let filler = "data: {\"choices\":[{\"delta\":{\"content\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}],\"usage\":null}\n\n";
+        let n = crate::llm::anthropic::MAX_SSE_BUFFER_BYTES / filler.len() + 10;
+        let read = format!("{}{USAGE_EVENT}data: [DONE]\n\n", filler.repeat(n));
+        assert!(read.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES);
+        let mut g = test_guard::<Chat>();
+        g.scan(read.as_bytes());
+        assert_eq!(g.usage.total_tokens, Some(7));
+        assert!(g.scanning, "the bound was never hit: the tail is empty");
+    }
+
+    /// A never-terminated event still stops scanning at the bound (the usage after it is not
+    /// read), and an event split across reads is reassembled (control).
+    #[test]
+    fn an_unterminated_event_stops_scanning_at_the_bound_and_split_events_reassemble() {
+        use super::super::chat::Chat;
+        let mut g = test_guard::<Chat>();
+        let junk = "x".repeat(crate::llm::anthropic::MAX_SSE_BUFFER_BYTES + 1);
+        g.scan(format!("data: {junk}").as_bytes());
+        assert!(!g.scanning);
+        g.scan(USAGE_EVENT.as_bytes());
+        assert_eq!(g.usage.total_tokens, None, "scanning stopped for good");
+        // control: the terminator straddling two reads, and a multi-byte char split nowhere
+        // near it, still frames the event
+        let mut g = test_guard::<Chat>();
+        let (a, b) = USAGE_EVENT.split_at(USAGE_EVENT.len() - 1);
+        g.scan("data: {\"x\":\"\u{e9}\"}\n".as_bytes());
+        g.scan(b"\n");
+        g.scan(a.as_bytes());
+        g.scan(b.as_bytes());
+        assert_eq!(g.usage.total_tokens, Some(7));
+    }
+
+    /// Risk 165: the guard frames events on `\n\n` only, so a CRLF-framed (`\r\n\r\n`) stream
+    /// yields NO usage (omitted, never invented); the LF-framed control proves the scan is live.
+    #[test]
+    fn a_crlf_framed_sse_event_yields_no_usage() {
+        use super::super::chat::{Chat, Usage};
+        let guard = test_guard::<Chat>;
+        let event = r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#;
+        let mut crlf = guard();
+        crlf.scan(format!("{event}\r\n\r\ndata: [DONE]\r\n\r\n").as_bytes());
+        assert_eq!(crlf.usage, Usage::default());
+        let mut lf = guard();
+        lf.scan(format!("{event}\n\ndata: [DONE]\n\n").as_bytes());
+        assert_eq!(
+            lf.usage.total_tokens,
+            Some(7),
+            "control: LF framing is scanned"
+        );
     }
 }

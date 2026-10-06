@@ -631,7 +631,8 @@ fn rejects_an_unknown_audience_item_and_a_resource_link_without_uri() {
 }
 
 #[test]
-fn uses_embeddings_is_a_boolean_on_tools_and_capabilities_and_unknown_uses_keys_stay_refused() {
+fn uses_embeddings_and_chat_are_booleans_on_tools_and_capabilities_and_unknown_uses_keys_stay_refused(
+) {
     for (kind, base) in [
         (SchemaKind::ManifestTool, tool_with(json!({}))),
         (SchemaKind::ManifestCapability, capability_with(json!({}))),
@@ -643,12 +644,15 @@ fn uses_embeddings_is_a_boolean_on_tools_and_capabilities_and_unknown_uses_keys_
         };
         for ok in [
             json!({"embeddings": true}),
+            json!({"chat": true}),
+            json!({"embeddings": true, "chat": true}),
             json!({"llm": true, "capabilities": ["echo"]}),
         ] {
             assert!(validate(kind, &with(ok.clone())).is_ok(), "{kind:?} {ok}");
         }
         for bad in [
             json!({"embeddings": "yes"}),
+            json!({"chat": "yes"}),
             json!({"image_generation": true}),
         ] {
             assert!(

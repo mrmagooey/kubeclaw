@@ -147,6 +147,8 @@
 # deterministic test vehicle. It reuses broker-credentials/anthropic-fake-key
 # like `anthropic` and `ws-echo`: a different mintable credential id, not a
 # second secret.
+#
+# G4b (docs/specs/2026-10-05-v2-gateway-chat.md): `chat` is the catalog entry POST /v1/chat/completions forwards to (KUBECLAW_GATEWAY_CHAT_UPSTREAM=chat in kustomization.yaml); fake-llm's /v1/chat/completions is the deterministic vehicle; it reuses broker-credentials/anthropic-fake-key like `embeddings`.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -162,6 +164,7 @@ data:
         { "id": "anthropic", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
         { "id": "ws-echo", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" }, "websocket": true },
         { "id": "embeddings", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
+        { "id": "chat", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
         { "id": "oidc-jwks", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": "header", "base_url_envs": {} },
         { "id": "oidc-token", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": { "type": "body", "field": "client_secret" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "oidc-client-secret" } },
         { "id": "matrix-client", "host": "conduit.kubeclaw-e2e.svc.cluster.local", "port": 6167, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "matrix-bot-token" } },
