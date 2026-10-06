@@ -112,6 +112,12 @@ enum Command {
     /// schedule whose conversation or channel no longer exists, and the way
     /// to unblock `channel-instance delete` (409) for a failed schedule.
     Schedule(ScheduleArgs),
+
+    /// List or cancel running and queued turns (G5a). Requires admin:turns. `cancel` stops a
+    /// running turn (its channel receives `turn_cancelled`) or removes a queued one; it is also
+    /// the only way to cancel on a channel whose verification scheme does not cover CANCEL
+    /// (oidc_jwt, matrix_event, signed_webhook), and the recovery for a stuck conversation.
+    Turn(TurnArgs),
 }
 
 #[derive(Args)]
@@ -614,6 +620,27 @@ enum ScheduleAction {
         token: TokenArg,
     },
     /// Cancel a schedule by id (soft delete, idempotent).
+    Cancel {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct TurnArgs {
+    #[command(subcommand)]
+    action: TurnAction,
+}
+
+#[derive(Subcommand)]
+enum TurnAction {
+    /// List running and queued turns, oldest first.
+    List {
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a turn by id (running or queued).
     Cancel {
         id: uuid::Uuid,
         #[command(flatten)]
@@ -1907,6 +1934,39 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::Turn(TurnArgs { action }) => match action {
+            TurnAction::List {
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["turns"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            TurnAction::Cancel {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["turns", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
     }
 
     Ok(())
@@ -1972,6 +2032,54 @@ mod tests {
             Some(1.0),
         );
         assert_eq!(body["kind"], "embedding_call");
+    }
+
+    #[test]
+    fn turn_list_and_cancel_parse() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "turn",
+            "list",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "turn",
+            "cancel",
+            id,
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        // A non-UUID id is refused client-side; so is a missing one.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "turn",
+            "cancel",
+            "nope",
+            "--token",
+            "t"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "turn",
+            "cancel",
+            "--token",
+            "t"
+        ])
+        .is_err());
     }
 
     #[test]

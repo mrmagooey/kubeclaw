@@ -664,6 +664,7 @@ async fn run_server_inner(
         Arc::new(catalog.clone()),
         registry_for_admin,
         keyring.clone(),
+        turn_control.clone(),
     ));
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

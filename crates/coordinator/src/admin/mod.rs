@@ -35,6 +35,7 @@ mod registry_routes;
 mod role_routes;
 mod schedule_routes;
 mod service_token_routes;
+mod turn_routes;
 mod user_routes;
 mod validation;
 
@@ -195,6 +196,9 @@ pub struct AdminState {
     /// without a second, independently-loaded copy of the broker's signing
     /// key.
     pub keyring: KeyRing,
+    /// G5a: the SAME `TurnControl` the channel service and the scheduler use (one registry per
+    /// process): `GET/DELETE /admin/turns` read and cancel through it.
+    pub turns: Arc<crate::turn::control::TurnControl>,
     sessions: SessionStore,
     /// F1 follow-up (att-f1-brief.md): whole-request timeout, see
     /// `DEFAULT_REQUEST_TIMEOUT`'s doc comment. A state field (not a
@@ -217,6 +221,7 @@ impl AdminState {
         catalog: Arc<Catalog>,
         connections: Arc<ConnectionRegistry>,
         keyring: KeyRing,
+        turns: Arc<crate::turn::control::TurnControl>,
     ) -> Self {
         Self {
             authenticator,
@@ -225,6 +230,7 @@ impl AdminState {
             catalog,
             connections,
             keyring,
+            turns,
             sessions: SessionStore::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
@@ -354,6 +360,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route(
             "/admin/schedules/:id",
             delete(schedule_routes::cancel_schedule_route),
+        )
+        .route("/admin/turns", get(turn_routes::list_turns_route))
+        .route(
+            "/admin/turns/:turn_id",
+            delete(turn_routes::cancel_turn_route),
         )
         .route(
             "/admin/groups",

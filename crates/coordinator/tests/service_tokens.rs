@@ -68,6 +68,7 @@ async fn spawn_admin_server_with_ring(pool: PgPool, ring: KeyRing) -> std::net::
         Arc::new(Catalog { entries: vec![] }),
         Arc::new(ConnectionRegistry::new()),
         ring,
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

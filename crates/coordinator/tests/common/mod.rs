@@ -303,6 +303,30 @@ pub async fn spawn_admin_server_with(
     catalog: Catalog,
     keyring: KeyRing,
 ) -> std::net::SocketAddr {
+    admin_server(
+        pool,
+        catalog,
+        keyring,
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+    )
+    .await
+}
+
+/// Like `spawn_admin_server`, but the admin surface reads/cancels the given `TurnControl`
+/// (the SAME registry a test also drives directly).
+pub async fn spawn_admin_server_with_turns(
+    pool: PgPool,
+    turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
+) -> std::net::SocketAddr {
+    admin_server(pool, Catalog::default(), KeyRing::generate("k1"), turns).await
+}
+
+async fn admin_server(
+    pool: PgPool,
+    catalog: Catalog,
+    keyring: KeyRing,
+    turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
@@ -310,6 +334,7 @@ pub async fn spawn_admin_server_with(
         Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
         keyring,
+        turns,
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
