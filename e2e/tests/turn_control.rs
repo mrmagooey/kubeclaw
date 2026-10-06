@@ -58,42 +58,73 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{nanos}")
 }
 
-/// Waits (bounded) until a tool Job exists beyond `baseline`: the turn is now blocked inside its tool.
-fn wait_for_new_job(baseline: usize, budget: Duration) -> Result<()> {
+/// Polls `probe` every `interval` until it returns `Some(v)` (or `budget` runs out). `probe` returns
+/// `Err` for a probe that itself failed (never a legitimate value) and `Ok(None)` for "not yet"; the
+/// timeout error carries `what` and the last `describe`d state so a failure names what it saw.
+fn wait_until<T>(
+    what: &str,
+    budget: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Result<Option<T>>,
+    describe: impl Fn() -> String,
+) -> Result<T> {
     let deadline = Instant::now() + budget;
     loop {
-        if job_names()?.len() > baseline {
-            return Ok(());
+        if let Some(v) = probe()? {
+            return Ok(v);
         }
         if Instant::now() >= deadline {
-            bail!("no tool Job appeared within {budget:?}: the turn never reached its tool");
+            bail!(
+                "{what} did not happen within {budget:?}; last seen: {}",
+                describe()
+            );
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(interval);
     }
+}
+
+/// Waits (bounded) until a tool Job exists that is NOT in `baseline` (tracked by name, never by count:
+/// an unrelated Job finishing or being reaped cannot mask or fake the new one) and returns its name:
+/// the turn is now blocked inside its tool.
+fn wait_for_new_job(baseline: &[String], budget: Duration) -> Result<String> {
+    let last = std::cell::RefCell::new(Vec::new());
+    wait_until(
+        "a new tool Job appearing (the turn never reached its tool)",
+        budget,
+        Duration::from_millis(500),
+        || {
+            let now = job_names()?;
+            let new = now.iter().find(|n| !baseline.contains(n)).cloned();
+            *last.borrow_mut() = now;
+            Ok(new)
+        },
+        || format!("jobs {:?}, baseline {baseline:?}", last.borrow()),
+    )
 }
 
 /// Waits (bounded) until the coordinator lists exactly `n` QUEUED turns for `conv`: the arrival order of
 /// the messages is observed, not assumed.
 fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration) -> Result<()> {
-    let deadline = Instant::now() + budget;
-    loop {
-        let listed = admin.json(&["turn", "list"])?;
-        let queued = listed["turns"]
-            .as_array()
-            .map(|ts| {
-                ts.iter()
-                    .filter(|t| t["conversation_ref"] == conv && t["state"] == "queued")
-                    .count()
-            })
-            .unwrap_or(0);
-        if queued == n {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("the coordinator never listed {n} queued turn(s) for {conv}: {listed}");
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    let last = std::cell::RefCell::new(String::new());
+    wait_until(
+        &format!("the coordinator listing {n} queued turn(s) for {conv}"),
+        budget,
+        Duration::from_millis(300),
+        || {
+            let listed = admin.json(&["turn", "list"])?;
+            let queued = listed["turns"]
+                .as_array()
+                .map(|ts| {
+                    ts.iter()
+                        .filter(|t| t["conversation_ref"] == conv && t["state"] == "queued")
+                        .count()
+                })
+                .unwrap_or(0);
+            *last.borrow_mut() = listed.to_string();
+            Ok((queued == n).then_some(()))
+        },
+        || last.borrow().clone(),
+    )
 }
 
 fn join_text(h: std::thread::JoinHandle<Result<String>>) -> Result<String> {
@@ -108,12 +139,12 @@ fn a_cancelled_tool_turn_ends_turn_cancelled_reaps_its_job_and_the_conversation_
     let env = env()?;
     turn_control_configured(&admin_session(ADMIN, ADMIN_PW)?)?;
     let conv = unique("conv-cancel");
-    let before = job_names()?.len();
+    let before = job_names()?;
 
     let turn = env
         .adapter
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-long"));
-    wait_for_new_job(before, Duration::from_secs(90))?;
+    let job = wait_for_new_job(&before, Duration::from_secs(90))?;
     let reply = env.adapter.cancel(NATIVE_USER, &conv)?;
     assert_eq!(
         reply["cancelled"], true,
@@ -126,14 +157,14 @@ fn a_cancelled_tool_turn_ends_turn_cancelled_reaps_its_job_and_the_conversation_
         text.contains("turn_cancelled"),
         "the cancelled turn's own stream ends turn_cancelled: {text}"
     );
-    // The Job is reaped (bounded poll of an external system).
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while job_names()?.len() > before {
-        if Instant::now() >= deadline {
-            bail!("the cancelled turn's tool Job was not reaped within 60 s");
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    // THAT Job is reaped (bounded poll of an external system), by name.
+    wait_until(
+        &format!("the cancelled turn's tool Job {job} being reaped"),
+        Duration::from_secs(60),
+        Duration::from_millis(500),
+        || Ok((!job_names()?.contains(&job)).then_some(())),
+        || format!("jobs {:?}", job_names().unwrap_or_default()),
+    )?;
     // The history is not wedged: a follow-up message completes.
     let follow = env
         .adapter
@@ -166,14 +197,14 @@ fn rapid_messages_in_one_conversation_run_in_arrival_order_while_another_convers
     turn_control_configured(&admin)?;
     let conv = unique("conv-order");
     let other = unique("conv-order-other");
-    let before = job_names()?.len();
+    let before = job_names()?;
 
     // A runs a long tool. B and C are posted strictly in that order, each only after the coordinator
     // lists the previous one QUEUED, so the arrival order is observed, not assumed.
     let a = env
         .adapter
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-a"));
-    wait_for_new_job(before, Duration::from_secs(90))?; // A is running (blocked in its tool)
+    wait_for_new_job(&before, Duration::from_secs(90))?; // A is running (blocked in its tool)
     let b = env
         .adapter
         .say_in_background(NATIVE_USER, &conv, "message B", &unique("k-b"));
@@ -232,12 +263,12 @@ fn another_identitys_cancel_is_refused_the_running_turn_survives_and_then_the_ow
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     turn_control_configured(&admin)?;
     let conv = unique("conv-stranger");
-    let before = job_names()?.len();
+    let before = job_names()?;
 
     let turn = env
         .adapter
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-s"));
-    wait_for_new_job(before, Duration::from_secs(90))?;
+    wait_for_new_job(&before, Duration::from_secs(90))?;
     let refused = env.adapter.cancel(STRANGER, &conv)?;
     assert_eq!(refused["cancelled"], false, "{refused}");
     assert!(
@@ -275,12 +306,12 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     turn_control_configured(&admin)?;
     let conv = unique("conv-operator");
-    let before = job_names()?.len();
+    let before = job_names()?;
 
     let turn = env
         .adapter
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-op"));
-    wait_for_new_job(before, Duration::from_secs(90))?;
+    wait_for_new_job(&before, Duration::from_secs(90))?;
     let listed = admin.json(&["turn", "list"])?;
     let row = listed["turns"]
         .as_array()
@@ -305,12 +336,14 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
     assert!(text.contains("turn_cancelled"), "{text}");
     // The turn's End is sent BEFORE its cancel audit row is written (cleanup order), so wait for the
     // row (bounded) instead of reading once right after the End.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while audit_count()? != "1" {
-        if Instant::now() >= deadline {
-            bail!("the operator's cancel never produced its authz_audit row (resource turn:{id}, verb admin)");
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    wait_until(
+        &format!(
+            "the operator's cancel producing its authz_audit row (resource turn:{id}, verb admin)"
+        ),
+        Duration::from_secs(30),
+        Duration::from_millis(300),
+        || Ok((audit_count()? == "1").then_some(())),
+        || format!("count = {:?}", audit_count()),
+    )?;
     Ok(())
 }

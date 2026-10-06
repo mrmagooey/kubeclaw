@@ -373,6 +373,37 @@ fn is_pre_namespaced(native_identity: &str) -> bool {
     native_identity.starts_with("channel:")
 }
 
+/// Check 2 -- applies to EVERY `Inbound`, a CANCEL included (the coordinator derives the cancel's
+/// owner from `native_identity` exactly as for a message).
+fn check_native_identity(state: &Arc<Mutex<SessionState>>, inb: &Inbound) {
+    // The structural defence against v1's spoofable identity bug.
+    // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
+    // itself; `native_identity` must arrive un-namespaced. An adapter that
+    // pre-applies that exact prefix (e.g. sends "channel:http-local/U123")
+    // defeats that defence before the coordinator ever gets a chance to
+    // apply it, because the coordinator has no way to tell "the adapter's
+    // own namespacing" from "the real native id" — it would end up
+    // prefixing an already-prefixed string, silently corrupting every
+    // principal lookup for that instance. This deliberately does NOT flag
+    // every `:`/`/`-bearing identity: a channel's own native id format
+    // (e.g. a Matrix mxid `@user:server`) may legitimately contain either,
+    // and is not what spec §4.5 is protecting against.
+    if is_pre_namespaced(&inb.native_identity) {
+        fail_shared(
+            state,
+            NATIVE_IDENTITY,
+            format!(
+                "Inbound.native_identity = {:?} already carries the coordinator's own \
+                 channel:<instance_id> prefix; the coordinator applies that itself \
+                 (spec §4.5), the adapter must never pre-apply it",
+                inb.native_identity
+            ),
+        );
+    } else {
+        pass_shared(state, NATIVE_IDENTITY);
+    }
+}
+
 /// Runs checks 2, 4 and 6 against one Inbound, replies per check 3's rules,
 /// and returns `true` if this connection must now be force-dropped
 /// (the once-per-session check-5 trigger).
@@ -384,10 +415,12 @@ async fn handle_inbound(
     max_bytes: u32,
     declared: &Features,
 ) -> bool {
-    // G5a: a control Inbound is not a user message: the message checks (identity prefix, size,
-    // idempotency, feature-negotiated reply) do not apply to it. Decide its own optional check and
+    // G5a: a control Inbound is not a user message: the message checks (size, idempotency,
+    // feature-negotiated reply) do not apply to it, but the identity-prefix check does. Decide its own optional check and
     // reply like a coordinator with nothing to cancel.
     if inb.control != 0 {
+        // The identity-prefix rule is not about messages: a CANCEL names its sender the same way.
+        check_native_identity(state, &inb);
         if cancel_is_wellformed(&inb) {
             pass_shared(state, CANCEL_CONTROL);
         } else {
@@ -424,32 +457,7 @@ async fn handle_inbound(
         return false;
     }
 
-    // Check 2 — the structural defence against v1's spoofable identity bug.
-    // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
-    // itself; `native_identity` must arrive un-namespaced. An adapter that
-    // pre-applies that exact prefix (e.g. sends "channel:http-local/U123")
-    // defeats that defence before the coordinator ever gets a chance to
-    // apply it, because the coordinator has no way to tell "the adapter's
-    // own namespacing" from "the real native id" — it would end up
-    // prefixing an already-prefixed string, silently corrupting every
-    // principal lookup for that instance. This deliberately does NOT flag
-    // every `:`/`/`-bearing identity: a channel's own native id format
-    // (e.g. a Matrix mxid `@user:server`) may legitimately contain either,
-    // and is not what spec §4.5 is protecting against.
-    if is_pre_namespaced(&inb.native_identity) {
-        fail_shared(
-            state,
-            NATIVE_IDENTITY,
-            format!(
-                "Inbound.native_identity = {:?} already carries the coordinator's own \
-                 channel:<instance_id> prefix; the coordinator applies that itself \
-                 (spec §4.5), the adapter must never pre-apply it",
-                inb.native_identity
-            ),
-        );
-    } else {
-        pass_shared(state, NATIVE_IDENTITY);
-    }
+    check_native_identity(state, &inb);
 
     // Check 6.
     if max_bytes > 0 && inb.text.len() as u32 > max_bytes {

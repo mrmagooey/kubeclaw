@@ -15,13 +15,17 @@
 //! `:` or `/`, such as a Matrix mxid.) Check 2 needs no HTTP surface (or
 //! any other adapter feature) to be exercised, so this stub has none.
 //!
-//! Usage: `nonconforming-identity-stub <coordinator-addr>`, e.g.
+//! Usage: `nonconforming-identity-stub <coordinator-addr> [malformed-cancel]`, e.g.
 //! `nonconforming-identity-stub http://127.0.0.1:9000`. Driven by
 //! `conformance/channel/tests/nonconforming_stub.rs`.
+//!
+//! With the optional `malformed-cancel` mode it instead sends two CONTROL inbounds (G5a): a CANCEL
+//! that carries an attachment (violates `cancel_control_wellformed`) and a well-formed CANCEL whose
+//! `native_identity` is pre-namespaced (violates check 2 on a control inbound too).
 
 use kubeclaw_proto::channel::{
-    channel_msg, channel_service_client::ChannelServiceClient, ChannelMsg, Features, Inbound,
-    Register,
+    channel_msg, channel_service_client::ChannelServiceClient, AttachmentRef, ChannelMsg, Control,
+    Features, Inbound, Register,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -69,15 +73,44 @@ async fn main() -> anyhow::Result<()> {
         control: 0,
     };
 
-    let (tx, rx) = mpsc::channel::<ChannelMsg>(4);
+    let inbounds = if std::env::args().nth(2).as_deref() == Some("malformed-cancel") {
+        let cancel = Inbound {
+            text: String::new(),
+            idempotency_key: String::new(),
+            control: Control::Cancel as i32,
+            ..bad_inbound.clone()
+        };
+        vec![
+            // A CANCEL must carry no attachments.
+            Inbound {
+                native_identity: "U1".to_string(),
+                attachments: vec![AttachmentRef {
+                    uri: "blob:sha256:aa".to_string(),
+                    mime: "text/plain".to_string(),
+                    size: 1,
+                    sha256: "aa".to_string(),
+                    ..Default::default()
+                }],
+                ..cancel.clone()
+            },
+            // Well-formed, but names its sender with the coordinator's own prefix.
+            cancel,
+        ]
+    } else {
+        vec![bad_inbound]
+    };
+
+    let (tx, rx) = mpsc::channel::<ChannelMsg>(8);
     tx.send(ChannelMsg {
         payload: Some(channel_msg::Payload::Register(register)),
     })
     .await?;
-    tx.send(ChannelMsg {
-        payload: Some(channel_msg::Payload::Inbound(bad_inbound)),
-    })
-    .await?;
+    for inbound in inbounds {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Inbound(inbound)),
+        })
+        .await?;
+    }
 
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
