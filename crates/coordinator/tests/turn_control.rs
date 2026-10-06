@@ -943,3 +943,78 @@ async fn a_cancel_recorded_while_the_body_finishes_still_ends_cancelled_and_with
         }
     }
 }
+
+/// A tool Job that panics: the turn body dies after the assistant `tool_use` was persisted.
+struct PanickingJobs;
+
+#[async_trait::async_trait]
+impl JobRunner for PanickingJobs {
+    async fn run(
+        &self,
+        _tool: &ToolManifestRow,
+        _inv: &ToolInvocation,
+        _principal: &PrincipalId,
+        _attachments: &[WorkspaceAttachment],
+        _delegation: Option<&str>,
+        _identity: Option<&str>,
+    ) -> anyhow::Result<JobResult> {
+        panic!("synthetic tool panic");
+    }
+}
+
+// G5a final fix C: a body PANIC (not a cancel) after a tool_use was persisted must not wedge the
+// conversation: `run_turn` reconciles the turn's own rows on the unwind path, then lets the panic
+// continue to the channel's recovery handler.
+#[tokio::test]
+async fn a_panicking_tool_after_a_persisted_tool_use_leaves_a_paired_history() {
+    use futures::FutureExt;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "conv-panic").await;
+    let conversation = ctx.conversation;
+    let mut deps = rich_deps(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![
+            tool_call("c1", "slow_job", json!({})),
+            done(),
+        ])),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.jobs = Arc::new(PanickingJobs);
+    let deps = Arc::new(deps);
+    let _slot = admit(&deps, &ctx, alice);
+    let outcome = std::panic::AssertUnwindSafe(run_turn(&deps, ctx, Some("go".into()), vec![]))
+        .catch_unwind()
+        .await;
+    assert!(
+        outcome.is_err(),
+        "the panic still propagates to the channel's recovery handler"
+    );
+
+    assert_eq!(
+        tool_results(&pool, conversation).await,
+        vec![(
+            "c1".to_string(),
+            TOOL_CALL_INTERRUPTED_MESSAGE.to_string(),
+            true
+        )],
+        "the orphan tool_use was closed on the panic path"
+    );
+    // The wedge control: the next turn's prompt carries the pair.
+    let llm2 = Arc::new(FakeLlm::scripted(vec![done()]));
+    let sink2 = Arc::new(RecordingSink::default());
+    let deps2 = rich_deps(
+        pool.clone(),
+        llm2.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink2.clone(),
+    );
+    let ctx2 = turn_ctx(&pool, alice, CHAN, "conv-panic").await;
+    run_turn(&deps2, ctx2, Some("again".into()), vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        result_text(&llm2.requests()[0], "c1"),
+        TOOL_CALL_INTERRUPTED_MESSAGE
+    );
+}

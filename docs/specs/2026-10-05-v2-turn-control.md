@@ -789,3 +789,9 @@ C2. **CANCEL deduplication (ruling).** A CANCEL with a NON-EMPTY `idempotency_ke
     deduplicated (today's behaviour). Reason: an adapter's at-least-once replay of a delivered cancel
     must not cancel the owner's NEXT turn. `reference/channel-http` `POST /cancel` sends a fresh key
     per cancel. This supersedes D7/R4 wherever they say a CANCEL is "never deduplicated".
+C3. **A body panic reconciles the turn's own rows.** `run_turn` wraps the body race in
+    `catch_unwind`; on a panic it runs `reconcile_unanswered_tool_uses` for the rows in its
+    `TurnTrail` (the panic-path twin of §4.4 step 1), then `resume_unwind`s, so the channel's
+    recovery handler still logs and sends its generic End. An orphan `tool_use` can therefore no
+    longer wedge the conversation after a panic. `on_turn_post` does not run after a panic
+    (unchanged).

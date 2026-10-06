@@ -21,7 +21,7 @@ use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, Too
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::RouteOutcome;
 use base64::Engine;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_proto::channel::AttachmentRef;
@@ -1560,7 +1560,7 @@ pub async fn run_turn(
     // this block ends, BEFORE the cleanup below runs.
     let cancel = deps.turn_control.running_token(&ctx.turn_id.0);
     let trail = TurnTrail::default();
-    let step = {
+    let raced = std::panic::AssertUnwindSafe(async {
         let body = run_turn_body(deps, &ctx, user_message, attachments, &trail);
         tokio::pin!(body);
         let cancelled = async {
@@ -1578,6 +1578,25 @@ pub async fn run_turn(
             r = &mut body => Step::Finished(r),
             _ = &mut cancelled => Step::Cancelled,
             _ = &mut deadline => Step::TimedOut,
+        }
+    })
+    .catch_unwind()
+    .await;
+    // A body PANIC (not a cancel) may have persisted an assistant `tool_use` with no result (the
+    // follow-up #18 wedge): close this turn's own rows from the database, then let the panic
+    // continue to the channel's recovery handler (spec §14 C3). The body future is already dropped.
+    let step = match raced {
+        Ok(step) => step,
+        Err(panic) => {
+            if let Err(e) =
+                reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
+            {
+                tracing::error!(
+                    error = ?e, turn_id = %ctx.turn_id.0,
+                    "turn panicked: reconciling unanswered tool_use rows failed"
+                );
+            }
+            std::panic::resume_unwind(panic)
         }
     };
     // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
