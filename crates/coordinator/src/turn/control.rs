@@ -93,6 +93,7 @@ impl Canceller {
 }
 
 /// What a caller asks `enter`/`try_start` to admit.
+#[derive(Debug)]
 pub struct Admission {
     pub turn_id: String,
     pub owner: Owner,
@@ -109,8 +110,21 @@ pub enum Denied {
     Shutdown,
 }
 
-type Grant = Result<SlotGuard, Denied>;
+/// What a queued message eventually receives: the slot, or why it will not run.
+pub type Grant = Result<SlotGuard, Denied>;
 
+/// Why `enter`/`try_start` refused with `Entered::Busy` (one wire text, distinct causes for logs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyReason {
+    /// The key's queue already holds `MAX_QUEUED_PER_KEY`.
+    QueueFull,
+    /// The owner already holds `MAX_QUEUED_PER_OWNER` queue slots on this key.
+    OwnerCap,
+    /// The key is busy and the caller may not queue (`try_start`).
+    Busy,
+}
+
+#[derive(Debug)]
 pub enum Entered {
     /// The key was idle: this turn runs now, holding the guard.
     Running(SlotGuard),
@@ -118,11 +132,14 @@ pub enum Entered {
     Queued(Waiter),
     /// The idempotency key equals the running or a queued one: drop silently.
     Duplicate,
-    /// The key is busy and the queue is full (or the caller may not queue).
-    Busy,
+    /// The key is busy and the message was not queued; the reason says why.
+    Busy(BusyReason),
+    /// `TurnControl::shutdown` ran: nothing new is admitted.
+    Shutdown,
 }
 
 struct Running {
+    seq: u64,
     turn_id: String,
     owner: Owner,
     idem: Option<String>,
@@ -147,6 +164,7 @@ impl Running {
 }
 
 struct Queued {
+    seq: u64,
     turn_id: String,
     owner: Owner,
     idem: Option<String>,
@@ -172,6 +190,10 @@ impl Slot {
 
 #[derive(Default)]
 struct Inner {
+    /// Monotonic admission counter: the admin view's order (a wall clock can tie or step back).
+    next_seq: u64,
+    /// Set by `shutdown`: nothing new is admitted afterwards.
+    shut_down: bool,
     slots: HashMap<SlotKey, Slot>,
     /// turn id -> its key, for running AND queued turns (admin cancel, `running_token`).
     by_turn: HashMap<String, SlotKey>,
@@ -227,6 +249,14 @@ struct WaiterEntry {
 impl Drop for WaiterEntry {
     fn drop(&mut self) {
         self.control.remove_queued(&self.turn_id);
+    }
+}
+
+impl std::fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waiter")
+            .field("turn_id", &self._entry.turn_id)
+            .finish()
     }
 }
 
@@ -341,6 +371,9 @@ impl TurnControl {
     fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool) -> Entered {
         let now = Utc::now();
         let mut inner = self.lock();
+        if inner.shut_down {
+            return Entered::Shutdown;
+        }
         if let (Some(k), Some(slot)) = (adm.idempotency_key.as_deref(), inner.slots.get(&key)) {
             if slot.has_key(k) {
                 return Entered::Duplicate;
@@ -351,10 +384,17 @@ impl TurnControl {
             owner,
             idempotency_key,
         } = adm;
+        debug_assert!(
+            !inner.by_turn.contains_key(&turn_id),
+            "turn id {turn_id} admitted twice"
+        );
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
         let busy = inner.slots.get(&key).is_some_and(|s| s.running.is_some());
         if !busy {
             inner.by_turn.insert(turn_id.clone(), key.clone());
             inner.slots.entry(key.clone()).or_default().running = Some(Running {
+                seq,
                 turn_id: turn_id.clone(),
                 owner,
                 idem: idempotency_key,
@@ -376,13 +416,20 @@ impl TurnControl {
             .slots
             .get(&key)
             .map_or(0, |s| s.queue.iter().filter(|q| q.owner == owner).count());
-        if !may_queue || queued_len >= MAX_QUEUED_PER_KEY || owner_queued >= MAX_QUEUED_PER_OWNER {
-            return Entered::Busy;
+        if !may_queue {
+            return Entered::Busy(BusyReason::Busy);
+        }
+        if queued_len >= MAX_QUEUED_PER_KEY {
+            return Entered::Busy(BusyReason::QueueFull);
+        }
+        if owner_queued >= MAX_QUEUED_PER_OWNER {
+            return Entered::Busy(BusyReason::OwnerCap);
         }
         let (grant, rx) = oneshot::channel();
         inner.by_turn.insert(turn_id.clone(), key.clone());
         if let Some(slot) = inner.slots.get_mut(&key) {
             slot.queue.push_back(Queued {
+                seq,
                 turn_id: turn_id.clone(),
                 owner,
                 idem: idempotency_key,
@@ -409,13 +456,17 @@ impl TurnControl {
             let mut inner = self.lock();
             inner.by_turn.remove(turn_id);
             let Some(slot) = inner.slots.get_mut(key) else {
+                tracing::error!(turn_id, "slot guard dropped for a key with no slot");
+                debug_assert!(false, "slot guard dropped for a key with no slot");
                 return;
             };
             match slot.running.take() {
                 Some(r) if r.turn_id == turn_id => {}
                 other => {
-                    // Not this turn's slot (cannot happen): put it back untouched.
+                    // Not this turn's slot (cannot happen): put it back untouched, loudly.
                     slot.running = other;
+                    tracing::error!(turn_id, "slot guard dropped but the key runs another turn");
+                    debug_assert!(false, "slot guard dropped but the key runs another turn");
                     return;
                 }
             }
@@ -423,6 +474,7 @@ impl TurnControl {
             match next {
                 Some(q) => {
                     slot.running = Some(Running {
+                        seq: q.seq,
                         turn_id: q.turn_id.clone(),
                         owner: q.owner,
                         idem: q.idem,
@@ -577,37 +629,39 @@ impl TurnControl {
     /// Running then queued turns, oldest first (the admin view).
     pub fn snapshot(&self) -> Vec<TurnInfo> {
         let inner = self.lock();
-        let mut out = Vec::new();
+        let mut out: Vec<(u64, TurnInfo)> = Vec::new();
         for (key, slot) in &inner.slots {
             if let Some(r) = &slot.running {
-                out.push(TurnInfo {
-                    turn_id: r.turn_id.clone(),
-                    key: key.clone(),
-                    principal: r.owner.principal(),
-                    state: TurnState::Running,
-                    enqueued_at: r.enqueued_at,
-                    started_at: Some(r.started_at),
-                    cancelling: r.cancel.is_cancelled(),
-                });
+                out.push((
+                    r.seq,
+                    TurnInfo {
+                        turn_id: r.turn_id.clone(),
+                        key: key.clone(),
+                        principal: r.owner.principal(),
+                        state: TurnState::Running,
+                        enqueued_at: r.enqueued_at,
+                        started_at: Some(r.started_at),
+                        cancelling: r.cancel.is_cancelled(),
+                    },
+                ));
             }
             for q in &slot.queue {
-                out.push(TurnInfo {
-                    turn_id: q.turn_id.clone(),
-                    key: key.clone(),
-                    principal: q.owner.principal(),
-                    state: TurnState::Queued,
-                    enqueued_at: q.enqueued_at,
-                    started_at: None,
-                    cancelling: false,
-                });
+                out.push((
+                    q.seq,
+                    TurnInfo {
+                        turn_id: q.turn_id.clone(),
+                        key: key.clone(),
+                        principal: q.owner.principal(),
+                        state: TurnState::Queued,
+                        enqueued_at: q.enqueued_at,
+                        started_at: None,
+                        cancelling: false,
+                    },
+                ));
             }
         }
-        out.sort_by(|a, b| {
-            a.enqueued_at
-                .cmp(&b.enqueued_at)
-                .then(a.state.cmp(&b.state))
-        });
-        out
+        out.sort_by_key(|(seq, _)| *seq);
+        out.into_iter().map(|(_, info)| info).collect()
     }
 
     /// Process shutdown (spec D14): every QUEUED message's waiter is told `Denied::Shutdown`
@@ -616,6 +670,7 @@ impl TurnControl {
     /// drop, so `Waiter::wait` can never observe a vanished sender while it waits.
     pub fn shutdown(&self) {
         let mut inner = self.lock();
+        inner.shut_down = true;
         let mut gone: Vec<String> = Vec::new();
         for slot in inner.slots.values_mut() {
             for q in slot.queue.drain(..) {
@@ -738,7 +793,7 @@ mod tests {
         }
         assert!(matches!(
             c.enter(key(), adm("q-overflow", 3, None)),
-            Entered::Busy
+            Entered::Busy(BusyReason::QueueFull)
         ));
         // The running turn is not counted against the cap, and the refused one stored nothing.
         assert_eq!(c.snapshot().len(), 1 + MAX_QUEUED_PER_KEY);
@@ -755,7 +810,10 @@ mod tests {
             mine.push(queued(c.enter(key(), adm(&format!("a{i}"), 1, None))));
         }
         assert!(
-            matches!(c.enter(key(), adm("a-extra", 1, None)), Entered::Busy),
+            matches!(
+                c.enter(key(), adm("a-extra", 1, None)),
+                Entered::Busy(BusyReason::OwnerCap)
+            ),
             "the fifth queued message of one owner is refused"
         );
         // Positive control: another owner still queues, up to its own four.
@@ -1003,15 +1061,214 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_idle_resolves_after_the_last_release() {
+    async fn wait_idle_stays_pending_while_held_then_resolves_on_the_last_release() {
+        let c = Arc::new(TurnControl::default());
+        let g = running(c.enter(key(), adm("t1", 1, None)));
+        let k = key();
+        let mut idle = Box::pin(c.wait_idle(&k));
+        // Polled once while the key is busy: it registers with the Notify and must NOT resolve.
+        assert!(futures::poll!(idle.as_mut()).is_pending());
+        drop(g);
+        // Only the release's notify can wake it now (the future already checked "busy").
+        tokio::time::timeout(Duration::from_secs(5), idle)
+            .await
+            .expect("hang guard: the release must wake wait_idle");
+    }
+
+    /// Awaits a grant with a hang guard (a broken hand-off must fail, not hang).
+    async fn granted(w: Waiter, msg: &str) -> SlotGuard {
+        tokio::time::timeout(Duration::from_secs(5), w.wait())
+            .await
+            .expect("hang guard: the slot was never handed over")
+            .expect(msg)
+    }
+
+    /// Splits a queued waiter into its parts so a test can kill the receiver while the
+    /// queue entry is still present (the window `release` must survive).
+    fn kill_receiver(w: Waiter) -> WaiterEntry {
+        let Waiter { rx, _entry } = w;
+        drop(rx);
+        _entry
+    }
+
+    #[tokio::test]
+    async fn a_grant_to_a_dead_receiver_passes_the_slot_to_the_next_waiter() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let e2 = kill_receiver(queued(c.enter(key(), adm("t2", 1, None))));
+        let w3 = queued(c.enter(key(), adm("t3", 1, None)));
+        drop(g1);
+        let g3 = granted(w3, "t3 gets the slot t2 could not take").await;
+        assert_eq!(g3.turn_id(), "t3");
+        drop(e2); // the late entry drop is a no-op
+        assert_eq!(c.snapshot().len(), 1, "only t3 runs; nothing leaked");
+        drop(g3);
+        assert!(c.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_chain_of_dead_receivers_is_skipped_and_an_all_dead_queue_frees_the_key() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let e2 = kill_receiver(queued(c.enter(key(), adm("t2", 1, None))));
+        let e3 = kill_receiver(queued(c.enter(key(), adm("t3", 1, None))));
+        let w4 = queued(c.enter(key(), adm("t4", 1, None)));
+        drop(g1);
+        let g4 = granted(w4, "t4 gets the slot after two dead waiters").await;
+        assert_eq!(g4.turn_id(), "t4");
+        drop((e2, e3));
+        assert_eq!(c.snapshot().len(), 1);
+        drop(g4);
+        assert!(c.snapshot().is_empty());
+
+        // Every waiter dead: the last hand-off failure frees the key and wakes wait_idle.
+        let g5 = running(c.enter(key(), adm("t5", 1, None)));
+        let e6 = kill_receiver(queued(c.enter(key(), adm("t6", 1, None))));
+        let e7 = kill_receiver(queued(c.enter(key(), adm("t7", 1, None))));
+        drop(g5);
+        assert!(
+            c.snapshot().is_empty(),
+            "the key is idle, not stuck on a dead grant"
+        );
+        tokio::time::timeout(Duration::from_secs(5), c.wait_idle(&key()))
+            .await
+            .expect("idle");
+        drop((e6, e7));
+        assert!(matches!(
+            c.enter(key(), adm("t8", 1, None)),
+            Entered::Running(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_waiter_dropped_after_its_grant_was_sent_hands_the_slot_on() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let w2 = queued(c.enter(key(), adm("t2", 1, None)));
+        let w3 = queued(c.enter(key(), adm("t3", 1, None)));
+        drop(g1); // t2 is promoted; its guard sits in the oneshot buffer
+        drop(w2); // the receiver dies with the guard unread: the guard's drop releases
+        let g3 = granted(w3, "t3 gets the slot").await;
+        assert_eq!(g3.turn_id(), "t3");
+        assert_eq!(c.snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_promoted_turn_whose_waiter_has_not_awaited_fires_its_token() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let w2 = queued(c.enter(key(), adm("t2", 2, None)));
+        assert!(
+            c.running_token("t2").is_none(),
+            "queued turns have no running token"
+        );
+        drop(g1); // promoted, but w2 has not been awaited
+        let token = c.running_token("t2").expect("promoted turn has its token");
+        let report = c.cancel_for_owner(&key(), &Owner::new(p(2), ""), Canceller::Principal(p(2)));
+        assert_eq!(
+            report,
+            CancelReport {
+                running: true,
+                queued: 0
+            }
+        );
+        assert!(token.is_cancelled());
+        let g2 = granted(w2, "the grant still arrives").await;
+        assert_eq!(
+            c.begin_end(g2.turn_id()),
+            EndDecision::Cancelled(Canceller::Principal(p(2)))
+        );
+    }
+
+    #[tokio::test]
+    async fn after_shutdown_nothing_is_admitted() {
+        let c = Arc::new(TurnControl::default());
+        let g = running(c.enter(key(), adm("t1", 1, None)));
+        c.shutdown();
+        assert!(matches!(
+            c.enter(key(), adm("late-busy", 1, None)),
+            Entered::Shutdown
+        ));
+        assert!(matches!(
+            c.enter(SlotKey::new("chan", "idle"), adm("late-idle", 1, None)),
+            Entered::Shutdown
+        ));
+        assert!(c.try_start(key(), adm("late-sched", 1, None)).is_none());
+        assert_eq!(c.snapshot().len(), 1, "nothing was stored");
+        drop(g);
+        assert!(matches!(
+            c.enter(key(), adm("later", 1, None)),
+            Entered::Shutdown
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_orders_by_admission_across_keys() {
+        let c = Arc::new(TurnControl::default());
+        let k2 = SlotKey::new("chan", "other");
+        let _g1 = running(c.enter(key(), adm("a", 1, None)));
+        let _g2 = running(c.enter(k2.clone(), adm("b", 1, None)));
+        let _w3 = queued(c.enter(key(), adm("c", 1, None)));
+        let _w4 = queued(c.enter(k2, adm("d", 1, None)));
+        let ids: Vec<String> = c.snapshot().into_iter().map(|t| t.turn_id).collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+    }
+
+    #[tokio::test]
+    async fn busy_carries_the_reason() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("run", 1, None)));
+        match c.admit(key(), adm("sched", 1, None), false) {
+            Entered::Busy(BusyReason::Busy) => {}
+            other => panic!("expected Busy(Busy), got {other:?}"),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "admitted twice")]
+    fn admitting_the_same_turn_id_twice_is_a_bug_caught_in_debug() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("dup", 1, None)));
+        let _ = c.enter(key(), adm("dup", 2, None));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "runs another turn")]
+    fn a_guard_for_a_turn_that_does_not_hold_the_slot_is_a_bug_caught_in_debug() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("t1", 1, None)));
+        drop(SlotGuard {
+            control: c.clone(),
+            key: key(),
+            turn_id: "forged".to_string(),
+        });
+    }
+
+    #[test]
+    fn a_panic_while_the_lock_is_held_does_not_wedge_the_registry() {
         let c = Arc::new(TurnControl::default());
         let g = running(c.enter(key(), adm("t1", 1, None)));
         let c2 = c.clone();
-        let waiter = tokio::spawn(async move { c2.wait_idle(&key()).await });
+        let r = std::thread::spawn(move || {
+            let _held = c2.inner.lock().unwrap();
+            panic!("boom while holding the lock");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(
+            c.inner.is_poisoned(),
+            "positive control: the lock is poisoned"
+        );
+        assert!(matches!(
+            c.enter(key(), adm("t2", 1, None)),
+            Entered::Queued(_)
+        ));
         drop(g);
-        tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("hang guard")
-            .unwrap();
+        assert!(matches!(
+            c.enter(key(), adm("t3", 1, None)),
+            Entered::Running(_)
+        ));
     }
 }
