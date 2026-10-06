@@ -2407,7 +2407,7 @@ vehicles. `Authorization` is never read on any gateway route. Spec
 `docs/plans/2026-10-05-v2-gateway-embeddings.md`; e2e is run by the controller at the gate.
 Follow-up: G4b (OpenAI-compatible chat) in the roadmap.
 
-### 5n. Gateway chat completions (G4b) — MERGED <date at merge>
+### 5n. Gateway chat completions (G4b) — MERGED 2026-10-05
 
 Shipped: `POST /v1/chat/completions` (OpenAI-compatible; resource `llm:chat`, manifest `uses.chat`,
 quota `llm_call` shared with `/v1/messages`, an SSE usage scanner, a typed streaming validator that
@@ -2542,3 +2542,5 @@ for a notification only the *controller* receives. Consequences:
   inside the command does not prevent this. Root-caused the recurring
   "subagent waits on its own background run" stalls above; always set the
   tool-level timeout, not a shell one.
+
+Note (2026-10-05): `kubectl apply -k e2e/manifests` always reports conduit-egress, dex-egress and postgres-egress as "configured" — they declare `egress: []`, which the API server drops on storage, so client-side apply re-patches every time. Benign (deny-all egress either way); not drift.
