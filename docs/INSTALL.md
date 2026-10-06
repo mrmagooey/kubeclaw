@@ -789,7 +789,9 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 - **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`). The
   ordering, the queue and the cancel registry are in memory; a second replica would run its own, so two
   turns of one conversation could run at once and a cancel would only reach the replica that holds the turn.
-  Do not scale the coordinator Deployment.
+  Do not scale the coordinator Deployment. The Deployment also uses `strategy: Recreate` (not the default
+  rolling update, which would start the new pod before the old one stops and so run two coordinators at
+  once): an upgrade stops the old pod first, so expect a short gap in service while it restarts.
 - **`KUBECLAW_TURN_MAX_SECONDS`** (default `3600`, allowed `1` to `604800`): the wall-clock limit of one
   turn, from when it starts running (queue wait is excluded). An invalid value stops the coordinator at
   startup naming the variable. A stopped turn ends with `turn_timed_out`.
