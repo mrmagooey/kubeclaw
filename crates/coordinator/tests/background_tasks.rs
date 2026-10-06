@@ -52,6 +52,16 @@ fn fake(meta: Option<serde_json::Value>, is_error: bool) -> Arc<FakeCapability> 
 /// One turn in `(chan-1, conv_ref)` as `principal` whose model calls `echo__slow_task`; returns the text
 /// of the tool result the model saw.
 async fn call(w: &W, f: Arc<FakeCapability>, principal: PrincipalId, conv_ref: &str) -> String {
+    call_on(w, f, principal, "chan-1", conv_ref).await
+}
+
+async fn call_on(
+    w: &W,
+    f: Arc<FakeCapability>,
+    principal: PrincipalId,
+    channel: &str,
+    conv_ref: &str,
+) -> String {
     // A UNIQUE tool_use id per call: `result_text` returns the first match in the request, and a conversation's
     // history keeps every earlier call's result.
     let id = format!("call-{}", uuid::Uuid::new_v4().simple());
@@ -65,7 +75,7 @@ async fn call(w: &W, f: Arc<FakeCapability>, principal: PrincipalId, conv_ref: &
         f,
         Arc::new(RecordingSink::default()),
     );
-    let ctx = turn_ctx(&w.pool, principal, "chan-1", conv_ref).await;
+    let ctx = turn_ctx(&w.pool, principal, channel, conv_ref).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         run_turn(&deps, ctx, Some("go".into()), Vec::new()),
@@ -294,6 +304,39 @@ async fn a_retried_tools_call_returns_the_current_state_and_never_a_second_row()
 }
 
 #[tokio::test]
+async fn a_duplicate_id_from_another_principal_or_channel_instance_is_in_use_and_leaks_nothing() {
+    let w = world(json!({"tasks": true}), true).await;
+    let meta = slow_task_meta("shared-1", 3600, "alice's scan");
+    let first = call(&w, fake(Some(meta.clone()), false), w.principal, "c1").await;
+    assert!(first.contains("started: alice's scan"));
+    // ANOTHER PRINCIPAL, same channel and conversation_ref (clause: principal).
+    let bob = insert_user(&w.pool, "bob").await;
+    grant_both(&w.pool, &bob, "chan-1", "capability:echo").await;
+    let seen = call(&w, fake(Some(meta.clone()), false), bob, "c1").await;
+    assert_eq!(
+        seen,
+        kubeclaw_coordinator::task::TASK_ID_IN_USE_TEXT,
+        "bob must not see alice's task state"
+    );
+    // SAME principal and conversation_ref on ANOTHER CHANNEL INSTANCE (clause: channel_instance).
+    insert_channel(&w.pool, "chan-2").await;
+    grant_both(&w.pool, &w.principal, "chan-2", "capability:echo").await;
+    let seen = call_on(
+        &w,
+        fake(Some(meta.clone()), false),
+        w.principal,
+        "chan-2",
+        "c1",
+    )
+    .await;
+    assert_eq!(seen, kubeclaw_coordinator::task::TASK_ID_IN_USE_TEXT);
+    assert_eq!(count(&w.pool).await, 1, "exactly one row throughout");
+    // Positive control: the owner's retry still gets the current state.
+    let again = call(&w, fake(Some(meta), false), w.principal, "c1").await;
+    assert!(again.contains("is running: alice's scan"), "{again}");
+}
+
+#[tokio::test]
 async fn task_create_quota_is_charged_to_the_original_principal_and_exhaustion_burns_the_id() {
     let w = world(json!({"tasks": true}), true).await;
     // Buckets: the original principal has ONE token; the service principal has its own (must not move).
@@ -396,6 +439,14 @@ async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_can
     )
     .await;
     assert_eq!(seen, kubeclaw_coordinator::task::TASK_ANONYMOUS_TEXT);
+    let burned = task::find_by_external_id(&w.pool, "echo", "anon-1")
+        .await
+        .unwrap()
+        .expect("the refused id is burned");
+    assert_eq!(
+        (burned.status, burned.principal),
+        (TaskStatus::Cancelled, anon)
+    );
 }
 
 #[tokio::test]

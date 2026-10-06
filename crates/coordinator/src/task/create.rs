@@ -53,8 +53,17 @@ pub async fn attach_task(
         Ok(None) => return,
         Ok(Some(m)) => m,
         Err(e) => {
+            // The id is untrusted wire text: Debug-escaped and truncated; the description is never logged.
+            let external_id: String = meta
+                .get(super::META_KEY)
+                .and_then(|m| m.get("external_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(64)
+                .collect();
             tracing::warn!(
-                capability = ?capability.name, rule = e.rule(),
+                capability = ?capability.name, rule = e.rule(), external_id = ?external_id,
                 "ignoring a malformed kubeclaw/task _meta (no task created)"
             );
             return;
@@ -118,7 +127,10 @@ async fn run(
             Attach::Replace(TASK_ID_IN_USE_TEXT)
         });
     }
-    // (3) Quota is charged to the ORIGINAL principal, never to the service principal.
+    // (3) Quota is charged to the ORIGINAL principal, never to the service principal. The decision selects
+    // `refuse` for the insert, so it must precede `create_task`: a token is therefore spent even when a
+    // simultaneous identical retry wins the insert race or the insert errors (a retry that is already
+    // visible was answered at step 2 for free). Accepted: there is no refund API, and the loss is one token.
     let refuse = match quota::check_and_consume(
         &deps.pool,
         &ctx.principal,

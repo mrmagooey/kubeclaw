@@ -1018,3 +1018,39 @@ fn the_preview_is_the_first_500_characters_of_the_text_blocks() {
         "a\nb"
     );
 }
+
+#[tokio::test]
+async fn a_duplicate_id_from_another_principal_or_channel_instance_is_in_use() {
+    let w = world().await;
+    let row = created(&w, "echo", "dup-1").await;
+    // Same channel and conversation_ref, ANOTHER PRINCIPAL.
+    let bob = PrincipalId(insert_user(&w.pool, "bob", None, "active").await);
+    let mut other = nt(&w, "echo", "DUP-1");
+    other.principal = bob;
+    assert!(matches!(
+        task::create_task(&w.pool, &other).await.unwrap(),
+        CreateOutcome::InUse
+    ));
+    // Same principal and conversation_ref on ANOTHER CHANNEL INSTANCE.
+    insert_channel(&w.pool, "chan-2", "none").await;
+    let conv2 = load_or_create_conversation(&w.pool, "chan-2", "c1")
+        .await
+        .unwrap();
+    let mut other = nt(&w, "echo", "dup-1");
+    other.channel_instance = "chan-2";
+    other.conversation_id = conv2.0;
+    assert!(matches!(
+        task::create_task(&w.pool, &other).await.unwrap(),
+        CreateOutcome::InUse
+    ));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // Positive control: the owner still gets Existing.
+    assert!(matches!(
+        task::create_task(&w.pool, &nt(&w, "echo", "dup-1")).await.unwrap(),
+        CreateOutcome::Existing(r) if r.id == row.id
+    ));
+}
