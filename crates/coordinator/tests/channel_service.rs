@@ -10,7 +10,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
-    ChannelServiceImpl, CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE, DUPLICATE_DELIVERY_CODE,
+    ChannelServiceImpl, CANCEL_ACK_TEXT, CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE,
+    CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE, DUPLICATE_DELIVERY_CODE,
+    NOTHING_TO_CANCEL_CODE, NOTHING_TO_CANCEL_MESSAGE, SETUP_FAILED_CODE, UNSUPPORTED_CONTROL_CODE,
+    UNSUPPORTED_CONTROL_MESSAGE,
 };
 use kubeclaw_coordinator::turn::control::{Canceller, TurnCancel, TurnState};
 use kubeclaw_coordinator::turn::{TurnDeps, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE};
@@ -20,8 +23,8 @@ use kubeclaw_coordinator::{
 use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, Inbound, OutboundEnd,
-    OutboundStart, Register,
+    channel_msg, coordinator_msg, ChannelMsg, Control, CoordinatorMsg, Features, Inbound,
+    OutboundEnd, OutboundStart, Register, SignedRequest,
 };
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
@@ -760,6 +763,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     })
     .await
@@ -853,6 +857,7 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     })
     .await
@@ -954,6 +959,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     })
     .await
@@ -1020,6 +1026,7 @@ fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
         ts: 0,
         signed_payload,
         signed_request: None,
+        control: 0,
     }
 }
 
@@ -1344,6 +1351,7 @@ async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     })
     .await
@@ -1470,6 +1478,7 @@ async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     })
     .await
@@ -1547,6 +1556,7 @@ async fn a_streaming_channel_still_receives_its_chunks() {
             ts: 0,
             signed_payload: vec![],
             signed_request: None,
+            control: 0,
         })),
     })
     .await
@@ -1597,6 +1607,7 @@ fn dedupe_test_inbound(
         ts: 0,
         signed_payload,
         signed_request: None,
+        control: 0,
     }
 }
 
@@ -2636,4 +2647,337 @@ async fn a_panicking_turn_releases_the_slot_so_the_queued_message_runs() {
     .await
     .expect("the conversation went idle");
     assert!(deps.turn_control.snapshot().is_empty());
+}
+
+// ---------- G5a task 5: channel cancel (docs/specs/2026-10-05-v2-turn-control.md §7, §12.2) ----------
+
+/// A CANCEL from `native` in `conversation_ref`: `text`, attachments and key are empty, as the
+/// adapter guide says.
+fn cancel_inbound(conversation_ref: &str, native: &str, signed_payload: Vec<u8>) -> Inbound {
+    Inbound {
+        conversation_ref: conversation_ref.to_string(),
+        native_identity: native.to_string(),
+        text: String::new(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: String::new(),
+        ts: 0,
+        signed_payload,
+        signed_request: None,
+        control: Control::Cancel as i32,
+    }
+}
+
+/// `(code, message)` of an End that must carry a coded error.
+fn coded(end: &OutboundEnd) -> (String, String) {
+    let e = end.error.clone().expect("a coded error");
+    (e.code, e.message)
+}
+
+#[tokio::test]
+async fn cancel_ends_only_the_owners_turns_a_stranger_gets_nothing_to_cancel_and_the_owner_is_acked(
+) {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-cx", "cred").await;
+    link_identity_with_grants(&pool, "chan-cx", "alice-native", &[]).await;
+    link_identity_with_grants(&pool, "chan-cx", "bob-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-cx", "cred").await;
+
+    // Alice: m1 running, m2 and m3 queued.
+    let mut starts = Vec::new();
+    for k in ["m1", "m2", "m3"] {
+        send_in(&tx, inbound_from("alice-native", "conv", k)).await;
+        starts.push(recv_start(&mut stream).await);
+    }
+    assert_eq!(started.recv().await, Some(1));
+
+    // (1) Bob (a different principal) has nothing in the conversation: NOTHING_TO_CANCEL,
+    // byte-identical to a cancel in a conversation with nothing running at all.
+    send_in(&tx, cancel_inbound("conv", "bob-native", vec![])).await;
+    let stranger = collect(&mut stream, 1, 1).await.1.remove(0);
+    send_in(&tx, cancel_inbound("conv-idle", "bob-native", vec![])).await;
+    let idle = collect(&mut stream, 1, 1).await.1.remove(0);
+    assert_eq!(
+        coded(&stranger),
+        (
+            NOTHING_TO_CANCEL_CODE.to_string(),
+            NOTHING_TO_CANCEL_MESSAGE.to_string()
+        )
+    );
+    assert_eq!(
+        coded(&stranger),
+        coded(&idle),
+        "no oracle: unknown and not-yours look identical"
+    );
+    let snap = deps.turn_control.snapshot();
+    assert!(
+        snap.iter().all(|t| !t.cancelling) && snap.len() == 3,
+        "alice's turns are untouched by bob's cancel"
+    );
+
+    // (2) Bob queues one message and cancels: ONLY his queued message goes (turn_cancelled,
+    // its own Start/End), plus the ack; alice's turns survive. Positive control for (1).
+    send_in(&tx, inbound_from("bob-native", "conv", "b1")).await;
+    let bob_start = recv_start(&mut stream).await;
+    send_in(&tx, cancel_inbound("conv", "bob-native", vec![])).await;
+    // The cancel's own Start + its ack End, and b1's turn_cancelled End: in any order.
+    let (_, mut bob_ends) = collect(&mut stream, 1, 2).await;
+    bob_ends.sort_by_key(|e| e.turn_id != bob_start.turn_id);
+    assert_eq!(bob_ends[0].turn_id, bob_start.turn_id);
+    assert_eq!(coded(&bob_ends[0]).0, TURN_CANCELLED_CODE);
+    assert_eq!(bob_ends[1].text, CANCEL_ACK_TEXT);
+    assert!(
+        bob_ends[1].error.is_none(),
+        "the success ack is not an error (R4)"
+    );
+    assert_eq!(
+        deps.turn_control.snapshot().len(),
+        3,
+        "alice's m1, m2, m3 still stand"
+    );
+
+    // Bob queues a second message: the SURVIVOR of alice's cancel below.
+    send_in(&tx, inbound_from("bob-native", "conv", "b2")).await;
+    let b2_start = recv_start(&mut stream).await;
+
+    // (3) Alice cancels: her running turn and BOTH queued messages end turn_cancelled, each on its
+    // own id with no quota, and she gets the ack on its own id. Bob's b2 is not among them.
+    send_in(&tx, cancel_inbound("conv", "alice-native", vec![])).await;
+    let (ack_starts, ends) = collect(&mut stream, 1, 4).await;
+    let ack_start = &ack_starts[0];
+    let by_id = |id: &str| {
+        ends.iter()
+            .find(|e| e.turn_id == id)
+            .expect("an End for the turn")
+    };
+    for s in &starts {
+        assert_eq!(
+            coded(by_id(&s.turn_id)).0,
+            TURN_CANCELLED_CODE,
+            "turn {}",
+            s.turn_id
+        );
+    }
+    assert_eq!(by_id(&ack_start.turn_id).text, CANCEL_ACK_TEXT);
+    assert!(
+        ends.iter().all(|e| e.turn_id != b2_start.turn_id),
+        "bob's queued message is not cancelled by alice"
+    );
+    // Alice's keys are recorded (a replay is dropped). (b2's own key is deliberately not
+    // asserted here: it is recorded the moment b2 is promoted, which races this line.)
+    for k in ["m1", "m2", "m3"] {
+        assert!(inbound_seen_row_exists(&pool, "chan-cx", k).await, "{k}");
+    }
+
+    // (4) The survivor RUNS (it is promoted when alice's running turn is cleaned up) and finishes.
+    assert_eq!(started.recv().await, Some(2), "bob's b2 got the slot");
+    release.add_permits(1);
+    let b2_end = recv_end(&mut stream).await;
+    assert_eq!(b2_end.turn_id, b2_start.turn_id);
+    assert!(b2_end.error.is_none());
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-cx", "b2").await,
+        "b2 started, so it is recorded"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        deps.turn_control
+            .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+                "chan-cx", "conv",
+            )),
+    )
+    .await
+    .expect("the conversation went idle");
+
+    // (5) Positive control: alice's conversation works afterwards, and her replayed m2 is dropped.
+    send_in(&tx, inbound_from("alice-native", "conv", "m2")).await; // a replay of a cancelled key
+    send_in(&tx, inbound_from("alice-native", "conv", "after")).await;
+    let after_start = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(3));
+    release.add_permits(1);
+    let done = recv_end(&mut stream).await;
+    assert_eq!(
+        done.turn_id, after_start.turn_id,
+        "the replayed m2 never produced a turn"
+    );
+    assert!(done.error.is_none());
+}
+
+#[tokio::test]
+async fn two_unlinked_identities_cannot_cancel_each_other() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-anon", "cred").await;
+    insert_channel_llm_turn_bucket(&pool, "chan-anon").await; // anonymous quota fails closed without one
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-anon", "cred").await;
+    send_in(&tx, inbound_from("ghost-a", "conv", "a1")).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1));
+
+    // ghost-b resolves to the SAME anonymous principal but is not the owner.
+    send_in(&tx, cancel_inbound("conv", "ghost-b", vec![])).await;
+    let (_, ends) = collect(&mut stream, 1, 1).await;
+    assert_eq!(coded(&ends[0]).0, NOTHING_TO_CANCEL_CODE);
+    assert!(deps.turn_control.snapshot().iter().all(|t| !t.cancelling));
+
+    // Positive control: ghost-a (the owner) cancels it.
+    send_in(&tx, cancel_inbound("conv", "ghost-a", vec![])).await;
+    let (_, ends) = collect(&mut stream, 1, 2).await;
+    let mut codes = ends
+        .into_iter()
+        .map(|e| e.error.map(|x| x.code).unwrap_or_else(|| e.text))
+        .collect::<Vec<_>>();
+    codes.sort();
+    assert_eq!(
+        codes,
+        [CANCEL_ACK_TEXT.to_string(), TURN_CANCELLED_CODE.to_string()]
+    );
+    let _ = release;
+}
+
+/// A `signed_webhook` channel instance WITH a credential (the shared fixture inserts the manifest
+/// with its required `verification_config` but no credential, and a session needs one).
+async fn insert_channel_requiring_signed_webhook(pool: &PgPool, id: &str, credential: &str) {
+    kubeclaw_test_support::fixtures::insert_channel(pool, id, "signed_webhook").await;
+    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
+        .bind(id)
+        .bind(kubeclaw_store::registry::hash_credential(credential))
+        .execute(pool)
+        .await
+        .expect("set the channel credential");
+}
+
+#[tokio::test]
+async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survives() {
+    let (pool, _g) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-oidc-c", "cred").await;
+    insert_channel_requiring_matrix_event(&pool, "chan-mx-c", "cred").await;
+    insert_channel_requiring_signed_webhook(&pool, "chan-sw-c", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("subject-1")).into_bytes();
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) =
+        spawn_server_with(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+
+    // oidc_jwt: a valid message runs (positive control) and blocks in the LLM.
+    let (tx, mut stream) = connect_and_register(addr, "chan-oidc-c", "cred").await;
+    send_in(&tx, dedupe_test_inbound("conv", "m1", token.clone())).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1));
+
+    // The SAME valid token replayed with `control` flipped to CANCEL is refused: the scheme does
+    // not cover `control`, so a captured signed message must not be replayable as a cancel.
+    send_in(&tx, cancel_inbound("conv", "alice-native", token.clone())).await;
+    let refused = collect(&mut stream, 1, 1).await.1.remove(0);
+    assert_eq!(
+        coded(&refused),
+        (
+            CANCEL_NOT_SUPPORTED_CODE.to_string(),
+            CANCEL_NOT_SUPPORTED_MESSAGE.to_string()
+        )
+    );
+    assert!(
+        deps.turn_control.snapshot().iter().all(|t| !t.cancelling),
+        "the running turn was not cancelled"
+    );
+
+    // matrix_event and signed_webhook: refused as well, decided from the scheme alone. For EACH,
+    // the positive control is the same Inbound with `control = NONE`: it is not refused as a cancel,
+    // it reaches verification and fails closed there (`turn_setup_failed`: no matrix verifier is
+    // configured; a signed_webhook delivery without a verifiable request is refused), which is what
+    // proves the cancel refusal came from the scheme and not from a broken channel.
+    //
+    // The signed_webhook case is the spec's CAPTURED REPLAY: one `signed_request` (as captured from a
+    // genuine delivery) is presented once as a message and once with `control` flipped.
+    let captured = SignedRequest {
+        body: br#"{"text":"hi","user":"u1","team":"t1","channel":"c1"}"#.to_vec(),
+        headers: HashMap::from([
+            ("x-signature".to_string(), "v0=deadbeef".to_string()),
+            ("x-timestamp".to_string(), "1700000000".to_string()),
+        ]),
+    };
+    for (instance, payload, signed_request) in [
+        ("chan-mx-c", b"$event".to_vec(), None),
+        ("chan-sw-c", vec![], Some(captured)),
+    ] {
+        let (tx2, mut stream2) = connect_and_register(addr, instance, "cred").await;
+        let as_message = Inbound {
+            signed_request: signed_request.clone(),
+            ..dedupe_test_inbound("conv", "ctl-m", payload.clone())
+        };
+        send_in(&tx2, as_message).await;
+        let control_none = collect(&mut stream2, 1, 1).await.1.remove(0);
+        assert_eq!(
+            coded(&control_none).0,
+            SETUP_FAILED_CODE,
+            "{instance}: positive control, the message reaches verification"
+        );
+        let flipped = Inbound {
+            signed_request,
+            ..cancel_inbound("conv", "alice-native", payload)
+        };
+        send_in(&tx2, flipped).await;
+        let end = collect(&mut stream2, 1, 1).await.1.remove(0);
+        assert_eq!(coded(&end).0, CANCEL_NOT_SUPPORTED_CODE, "{instance}");
+    }
+
+    // The turn finishes normally once released.
+    release.add_permits(1);
+    assert!(recv_end(&mut stream).await.error.is_none());
+}
+
+#[tokio::test]
+async fn an_unknown_control_value_is_refused_before_any_verification_and_no_turn_starts() {
+    let (pool, _g) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-ctl", "cred").await;
+    // The OIDC verifier fetches its JWKS from this mock server, so the server's received-request
+    // count is a RECORDING VERIFIER: any verification attempt shows up as a JWKS fetch.
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("subject-1")).into_bytes();
+    let (llm, mut started, _release) = gated();
+    let (deps, _registry, addr) =
+        spawn_server_with(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-ctl", "cred").await;
+
+    // A VALID token with an unknown control value: refused, and the verifier was never consulted.
+    let weird = Inbound {
+        control: 7,
+        ..dedupe_test_inbound("conv", "w1", token.clone())
+    };
+    send_in(&tx, weird).await;
+    let refused = collect(&mut stream, 1, 1).await.1.remove(0);
+    assert_eq!(
+        coded(&refused),
+        (
+            UNSUPPORTED_CONTROL_CODE.to_string(),
+            UNSUPPORTED_CONTROL_MESSAGE.to_string()
+        )
+    );
+    assert!(
+        deps.turn_control.snapshot().is_empty(),
+        "no turn was admitted"
+    );
+    assert_eq!(
+        jwks.received_requests().await.unwrap_or_default().len(),
+        0,
+        "an unknown control value is refused BEFORE any verification (no JWKS fetch)"
+    );
+
+    // Positive control: the same token with control 0 DOES reach the verifier (a JWKS fetch) and runs.
+    send_in(&tx, dedupe_test_inbound("conv", "w2", token)).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1), "the message ran");
+    assert!(
+        !jwks
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "positive control: the normal message was verified"
+    );
 }

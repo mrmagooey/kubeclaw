@@ -50,6 +50,20 @@ message SignedRequest {
   map<string, string> headers = 2;
 }
 
+// What an Inbound asks of the coordinator besides carrying a message.
+// proto3: an adapter that never sets `control` sends CONTROL_NONE (0), exactly
+// today's behaviour. A coordinator treats any value it does not know as a
+// refusal (fail closed), never as NONE.
+enum Control {
+  CONTROL_NONE = 0;
+  // Cancel the sender's running turn and queued messages in
+  // `conversation_ref`. `text` and `attachments` are ignored (send them empty).
+  // Honoured only for the same verified principal that owns the turn, and only
+  // on channels whose verification scheme covers this field (see the adapter
+  // guide); otherwise the coordinator answers with an error OutboundEnd.
+  CONTROL_CANCEL = 1;
+}
+
 message Inbound {
   string conversation_ref = 1;
   string native_identity = 2;
@@ -60,6 +74,7 @@ message Inbound {
   int64 ts = 7;
   bytes signed_payload = 8;
   SignedRequest signed_request = 9;   // new, additive (proto3 field addition is wire-compatible)
+  Control control = 10;               // new, additive; 0 = a normal message
 }
 
 message Ack {

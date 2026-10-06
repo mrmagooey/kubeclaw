@@ -66,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
         ts: 0,
         signed_payload: Vec::new(),
         signed_request: None,
+        control: 0,
     };
 
     let (tx, rx) = mpsc::channel::<ChannelMsg>(4);

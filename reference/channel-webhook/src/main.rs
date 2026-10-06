@@ -141,6 +141,7 @@ async fn post_webhook(
             body: body.to_vec(),
             headers: lowercased_headers(&headers),
         }),
+        control: 0,
     };
     match state.outbox_tx.send(inbound).await {
         Ok(()) => StatusCode::ACCEPTED,

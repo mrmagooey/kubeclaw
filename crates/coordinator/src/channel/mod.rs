@@ -11,7 +11,7 @@ use std::sync::Arc;
 use futures::FutureExt;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, AttachmentRef,
-    ChannelMsg, CoordinatorMsg, Inbound,
+    ChannelMsg, Control, CoordinatorMsg, Inbound,
 };
 use registry::ConnectionRegistry;
 use sink::RegistryOutboundSink;
@@ -20,7 +20,7 @@ use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ids::TurnId;
-use crate::turn::control::{Admission, Denied, Entered, Owner, SlotGuard, SlotKey};
+use crate::turn::control::{Admission, Canceller, Denied, Entered, Owner, SlotGuard, SlotKey};
 use crate::turn::{
     audit_turn_cancel, run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps,
     TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE,
@@ -38,6 +38,14 @@ pub const CONVERSATION_BUSY_CODE: &str = "conversation_busy";
 pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pending messages; wait for the current turn to finish and try again";
 pub const DUPLICATE_DELIVERY_CODE: &str = "duplicate_delivery";
 pub const DUPLICATE_DELIVERY_MESSAGE: &str = "duplicate delivery ignored";
+pub const NOTHING_TO_CANCEL_CODE: &str = "nothing_to_cancel";
+pub const NOTHING_TO_CANCEL_MESSAGE: &str = "there is nothing to cancel";
+pub const UNSUPPORTED_CONTROL_CODE: &str = "unsupported_control";
+pub const UNSUPPORTED_CONTROL_MESSAGE: &str = "unsupported control request";
+pub const CANCEL_NOT_SUPPORTED_CODE: &str = "cancel_not_supported";
+pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this channel";
+/// The success ack of a CANCEL (R4): a plain End, no error.
+pub const CANCEL_ACK_TEXT: &str = "cancelled";
 
 pub struct ChannelServiceImpl {
     registry: Arc<ConnectionRegistry>,
@@ -549,6 +557,7 @@ async fn verify_inbound(
 /// registry or wire effect yet.
 enum Admit {
     Refuse { code: &'static str, message: String },
+    Cancel { owner: Owner },
     Message(Accepted),
 }
 
@@ -570,7 +579,39 @@ impl Admit {
     }
 }
 
+/// May a CANCEL be honoured on a channel with this verification scheme? Only where `control`
+/// is bound to what the scheme authenticates (spec D8, §7). Exhaustive on purpose: a new
+/// scheme is a compile error here, never a silent default.
+fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
+    match verification {
+        // No signed message exists to capture and replay; the adapter is already the authority
+        // for identity and text on a `none` channel.
+        kubeclaw_store::Verification::None => true,
+        // oidc_jwt: the ID token authenticates identity only; matrix_event: the event id
+        // authenticates room, sender and body; signed_webhook: the HMAC covers the signed
+        // request body. `control` is part of none of them, so a captured signed message could
+        // be replayed as a cancel.
+        kubeclaw_store::Verification::OidcJwt
+        | kubeclaw_store::Verification::MatrixEvent
+        | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
+fn unsupported_control(instance_id: &str, raw: i32) -> Admit {
+    tracing::warn!(
+        instance_id = %instance_id, control = raw,
+        "refusing an inbound with an unknown control value"
+    );
+    Admit::refuse(UNSUPPORTED_CONTROL_CODE, UNSUPPORTED_CONTROL_MESSAGE)
+}
+
 async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit {
+    // Spec D7: a value we do not know is refused BEFORE any verification or lookup (fail
+    // closed); it is never treated as NONE.
+    let control = match Control::try_from(inbound.control) {
+        Ok(c) => c,
+        Err(_) => return unsupported_control(instance_id, inbound.control),
+    };
     let verification = match kubeclaw_store::channel_verification(&deps.pool, instance_id).await {
         Ok(v) => v,
         Err(e) => {
@@ -585,11 +626,21 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
         }
     };
+    // Spec D8, §7: decided from the scheme alone, before any broker call and before any lookup
+    // of turns, so the refusal is identical for every caller and cannot be used to probe turns.
+    if control == Control::Cancel && !cancel_covered(verification) {
+        return Admit::refuse(CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE);
+    }
     let verified = match verify_inbound(deps, instance_id, verification, inbound).await {
         Ok(v) => v,
         Err(message) => return Admit::refuse(SETUP_FAILED_CODE, message),
     };
     let owner = Owner::new(verified.principal, &inbound.native_identity);
+    if control == Control::Cancel {
+        // `text`, `attachments` and any idempotency key are ignored on a CANCEL, and it is
+        // never deduplicated (cancelling twice is harmless and idempotent).
+        return Admit::Cancel { owner };
+    }
     let idem = match dedupe_key(verification, inbound, verified.signed_webhook.as_ref()) {
         Ok(k) => k,
         Err(e) => {
@@ -613,9 +664,10 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     })
 }
 
-/// How one reply ends. (Task 5 adds the `Ack` variant with its first constructor.)
+/// How one reply ends.
 enum Reply<'a> {
     Error { code: &'a str, message: &'a str },
+    Ack(&'a str),
 }
 
 /// Binds `turn_id` to the instance and emits its `OutboundStart` (spec R2). Called inside
@@ -654,6 +706,14 @@ async fn respond(
     accept(sink, instance_id, turn_id, conversation_ref, bound).await;
     match reply {
         Reply::Error { code, message } => end_coded(sink, turn_id, code, message).await,
+        Reply::Ack(text) => {
+            if let Err(e) = sink
+                .send_end(turn_id, text, None, OutboundRich::default())
+                .await
+            {
+                tracing::error!(error = %e, turn_id = %turn_id, "delivering an OutboundEnd failed");
+            }
+        }
     }
 }
 
@@ -765,6 +825,36 @@ async fn handle_inbound_body(
                     code,
                     message: &message,
                 },
+            )
+            .await;
+            return;
+        }
+        Admit::Cancel { owner } => {
+            let key = SlotKey::new(&instance_id, &conversation_ref);
+            // Same code path the admin cancel uses for a queued turn (spec D11): the owner's
+            // running turn is cancelled, the owner's queued messages are removed.
+            let report = deps.turn_control.cancel_for_owner(
+                &key,
+                &owner,
+                Canceller::Principal(owner.principal()),
+            );
+            // Exactly one reply to every CANCEL, on its own turn id (spec R4). Silence is never
+            // success; a stranger and "nothing running" get the identical error.
+            let reply = if report.any() {
+                Reply::Ack(CANCEL_ACK_TEXT)
+            } else {
+                Reply::Error {
+                    code: NOTHING_TO_CANCEL_CODE,
+                    message: NOTHING_TO_CANCEL_MESSAGE,
+                }
+            };
+            respond(
+                &sink,
+                &instance_id,
+                &turn_id,
+                &conversation_ref,
+                &bound,
+                reply,
             )
             .await;
             return;
@@ -1225,6 +1315,7 @@ mod dedupe_key_tests {
             ts: 0,
             signed_payload: signed_payload.to_vec(),
             signed_request: None,
+            control: 0,
         }
     }
 
@@ -1384,5 +1475,32 @@ mod session_guard_tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(registry.live_session_count("chan-1"), 0);
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{cancel_covered, Control};
+    use kubeclaw_store::Verification;
+
+    #[test]
+    fn only_a_none_channel_covers_cancel() {
+        assert!(cancel_covered(Verification::None));
+        for v in [
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+        ] {
+            assert!(!cancel_covered(v), "{v:?} must refuse CANCEL");
+        }
+    }
+
+    #[test]
+    fn control_values_parse_and_an_unknown_one_is_an_error_not_none() {
+        assert_eq!(Control::try_from(0), Ok(Control::None));
+        assert_eq!(Control::try_from(1), Ok(Control::Cancel));
+        assert!(Control::try_from(2).is_err());
+        assert!(Control::try_from(7).is_err());
+        assert!(Control::try_from(-1).is_err());
     }
 }
