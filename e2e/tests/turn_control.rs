@@ -7,9 +7,9 @@
 // Requires a cluster from `cd e2e && ./cluster-up.sh` and `--test-threads=1`.
 mod support;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use support::*;
 
 const USER: &str = "turn-ctl-user";
@@ -48,39 +48,6 @@ fn env() -> Result<Env> {
         adapter,
         _coord_pf: coord_pf,
     })
-}
-
-fn unique(prefix: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}-{nanos}")
-}
-
-/// Polls `probe` every `interval` until it returns `Some(v)` (or `budget` runs out). `probe` returns
-/// `Err` for a probe that itself failed (never a legitimate value) and `Ok(None)` for "not yet"; the
-/// timeout error carries `what` and the last `describe`d state so a failure names what it saw.
-fn wait_until<T>(
-    what: &str,
-    budget: Duration,
-    interval: Duration,
-    mut probe: impl FnMut() -> Result<Option<T>>,
-    describe: impl Fn() -> String,
-) -> Result<T> {
-    let deadline = Instant::now() + budget;
-    loop {
-        if let Some(v) = probe()? {
-            return Ok(v);
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "{what} did not happen within {budget:?}; last seen: {}",
-                describe()
-            );
-        }
-        std::thread::sleep(interval);
-    }
 }
 
 /// Waits (bounded) until a tool Job exists that is NOT in `baseline` (tracked by name, never by count:

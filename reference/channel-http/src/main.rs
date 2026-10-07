@@ -464,7 +464,9 @@ struct TurnBinder {
 }
 
 /// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
-/// operator can see that the adapter received it. At most `MAX_UNSOLICITED`, oldest dropped first.
+/// operator can see that the adapter received it. An End whose waiting request already disconnected (a client that
+/// timed out or was cancelled) is recorded too: the adapter cannot tell it from an unasked-for one. At most
+/// `MAX_UNSOLICITED`, oldest dropped first.
 const MAX_UNSOLICITED: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
