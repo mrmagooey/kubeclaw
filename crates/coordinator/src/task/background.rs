@@ -497,8 +497,8 @@ pub async fn start(
     .await;
     match outcome {
         Ok(CreateOutcome::Created(row)) => {
-            audit_task(&deps.pool, &row, "allow", "task created").await;
             let started = job_started_json(&row, name);
+            let audited = row.clone();
             let req = BackgroundStart {
                 task: task_id,
                 tool: manifest.clone(),
@@ -518,6 +518,9 @@ pub async fn start(
                 row,
                 Mode::Fresh(Box::new(req)),
             );
+            // After the spawn: no await sits between the insert and the supervisor owning the registration, so a
+            // cancel or reconciler tick during the audit write finds a supervised job.
+            audit_task(&deps.pool, &audited, "allow", "task created").await;
             started
         }
         Ok(CreateOutcome::Refused { row, reason }) => {

@@ -170,6 +170,13 @@ async fn finish_all(w: &W, d: &TurnDeps) {
         .expect("supervisors drain");
 }
 
+/// The in-flight set is empty (bounded wait on the SAME instance the turn used).
+async fn idle(d: &TurnDeps) {
+    tokio::time::timeout(HANG, d.background.wait_idle())
+        .await
+        .expect("no in-flight id was leaked");
+}
+
 fn exp_of(token: &str) -> i64 {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let payload = URL_SAFE_NO_PAD
@@ -370,6 +377,7 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
     let d = deps(&w, llm.clone(), cfg(32, 86_400));
     let ran = turn(&w, &d, &llm, "c1", &calls).await;
     assert_eq!(ran.texts[0], JOB_QUOTA_TEXT);
+    idle(&d).await; // a refusal leaves nothing in the in-flight set
     let r = rows(&w.pool).await;
     assert_eq!(
         (r.len(), r[0].status, r[0].cancelled_by.as_deref()),
@@ -393,15 +401,31 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
     let ran = turn(&w, &d, &llm, "c1", &calls).await;
     assert_eq!(ran.texts[0], JOB_LIMIT_TEXT);
     assert!(w.fake.started().is_empty());
+    idle(&d).await;
+    // SD8: the refused attempt is a born-cancelled, born-reaped row (no Job exists to reap).
+    let r = rows(&w.pool).await;
+    assert_eq!(
+        (r.len(), r[0].status, r[0].cancelled_by.as_deref()),
+        (1, TaskStatus::Cancelled, Some("system:task_limit"))
+    );
+    let reaped: bool =
+        sqlx::query_scalar("SELECT job_reaped_at IS NOT NULL FROM task WHERE id = $1")
+            .bind(r[0].id.0)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(reaped);
 
     // Global cap 2: two starts succeed, the third is JOB_CAPACITY_TEXT with NO row and its task_create token spent.
     let w = world().await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'task_create', 10, 10, 0)")
         .bind(w.principal.0).execute(&w.pool).await.unwrap();
     let mut last = String::new();
+    // ONE BackgroundJobs for all three turns: a guard leaked by the refused third start would be visible below.
+    let mut d = deps(&w, script(&calls), cfg(2, 86_400));
     for i in 0..3 {
         let llm = script(&calls);
-        let d = deps(&w, llm.clone(), cfg(2, 86_400)); // one BackgroundJobs per turn is fine: the cap is counted from the database
+        d.llm = llm.clone();
         last = turn(&w, &d, &llm, &format!("cap-{i}"), &calls).await.texts[0].clone();
     }
     assert_eq!(last, JOB_CAPACITY_TEXT);
@@ -430,9 +454,13 @@ async fn the_task_create_quota_the_per_principal_limit_and_the_global_cap_each_r
     sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:test', cancel_reason = 't' WHERE id = (SELECT id FROM task WHERE source = 'job' ORDER BY created_at LIMIT 1)")
         .execute(&w.pool).await.unwrap();
     let llm = script(&calls);
-    let d = deps(&w, llm.clone(), cfg(2, 86_400));
+    d.llm = llm.clone();
     let ran = turn(&w, &d, &llm, "cap-3", &calls).await;
     assert!(ran.texts[0].starts_with("task "), "{}", ran.texts[0]);
+    // The three turns shared ONE BackgroundJobs: every supervisor drains, and a guard leaked by the refused third start
+    // would keep the set non-empty and hang here.
+    finish_all(&w, &d).await;
+    idle(&d).await;
 }
 
 #[tokio::test]
@@ -524,54 +552,126 @@ async fn a_tool_description_visible_to_the_model_carries_the_background_suffix()
 }
 
 #[tokio::test]
-async fn a_reconciler_tick_between_the_row_insert_and_the_spawn_can_never_adopt_the_new_job() {
-    // The id is registered in the in-flight set BEFORE `create_task` (SD1). The unscripted FakeJobRunner observes
-    // `Running { fed: true }`, which the reconciler would ADOPT (a second supervisor) were the id not in the set.
-    // A hammer ticks the reconciler for the whole duration of the turn (current-thread runtime: it runs at every
-    // await of the start sequence, including the one between the insert and the spawn).
+async fn two_background_calls_in_one_batch_start_two_jobs_and_one_after_a_cap_refusal_is_refused_alone(
+) {
     let w = world().await;
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'task_create', 10, 10, 0)")
+        .bind(w.principal.0).execute(&w.pool).await.unwrap();
+    // Two starts in one batch: distinct ids, two rows, two supervisors, ordered texts.
+    let calls = [
+        ("a", "slow", json!({"n": 1})),
+        ("b", "slow", json!({"n": 2})),
+    ];
+    let llm = script(&calls);
+    let d = deps(&w, llm.clone(), cfg(3, 86_400));
+    let ran = turn(&w, &d, &llm, "c1", &calls).await;
+    let r = rows(&w.pool).await;
+    assert_eq!(r.len(), 2);
+    assert_eq!(ran.texts[0], job_started(&r[0].id.0.to_string(), "slow"));
+    assert_eq!(ran.texts[1], job_started(&r[1].id.0.to_string(), "slow"));
+    assert_ne!(r[0].id, r[1].id);
+    // Cap 3 with two running: the batch's 2nd call hits the cap, the 1st still starts; the refusal leaks nothing.
+    let calls = [("c", "slow", json!({})), ("d", "slow", json!({}))];
+    let llm = script(&calls);
+    let mut d2 = deps(&w, llm.clone(), cfg(3, 86_400));
+    d2.background = d.background.clone();
+    let ran = turn(&w, &d2, &llm, "c2", &calls).await;
+    assert!(ran.texts[0].starts_with("task "), "{}", ran.texts[0]);
+    assert_eq!(ran.texts[1], JOB_CAPACITY_TEXT);
+    assert_eq!(rows(&w.pool).await.len(), 3);
+    assert_eq!(w.fake.started().len(), 3);
+    finish_all(&w, &d).await; // would hang on a leaked id
+}
+
+#[tokio::test]
+async fn an_anonymous_identity_without_a_task_create_bucket_is_refused_with_its_own_text() {
+    let w = world().await;
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    grant_both(&w.pool, &anon, "chan-1", "tool:slow").await;
+    for kind in ["llm_turn", "llm_call", "tool_invocation"] {
+        sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, $2, 10, 10, 0)")
+            .bind(anon.0).bind(kind).execute(&w.pool).await.unwrap();
+    }
+    let calls = [("c1", "slow", json!({}))];
+    let llm = script(&calls);
+    let d = deps(&w, llm.clone(), cfg(32, 86_400));
+    let ctx = turn_ctx(&w.pool, anon, "chan-1", "anon-c").await;
+    let ran = run_ctx(&d, &llm, ctx, &calls).await;
+    assert_eq!(ran.texts[0], JOB_ANONYMOUS_TEXT);
+    assert!(w.fake.started().is_empty());
+    idle(&d).await;
+    let r = rows(&w.pool).await;
+    assert_eq!(
+        (r.len(), r[0].cancelled_by.as_deref()),
+        (1, Some("system:anonymous"))
+    );
+}
+
+/// Deterministic gate on the one await after the insert: a trigger parks the "task created" audit write on an advisory
+/// lock the test holds. The turn is then provably between the row's commit and its return; the reconciler ticks right
+/// there and must find a supervised job (the supervisor is spawned BEFORE the audit write, and the id is registered
+/// BEFORE the insert).
+#[tokio::test]
+async fn a_reconciler_tick_while_the_turn_is_parked_after_the_insert_can_never_adopt_the_new_job() {
+    use sqlx::Executor;
+    let w = world().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION gate_task_created() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         PERFORM pg_advisory_lock(424242); PERFORM pg_advisory_unlock(424242); RETURN NEW; END $$; \
+         CREATE TRIGGER gate_task_created BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.reason = 'task created') \
+         EXECUTE FUNCTION gate_task_created();",
+    ).execute(&w.pool).await.unwrap();
+    let mut holder = w.pool.acquire().await.unwrap();
+    holder
+        .execute("SELECT pg_advisory_lock(424242)")
+        .await
+        .unwrap();
     let calls = [("c1", "slow", json!({}))];
     let llm = script(&calls);
     let d = Arc::new(deps(&w, llm.clone(), cfg(32, 86_400)));
-    let adopted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hammer = {
-        let (d, adopted, stop) = (d.clone(), adopted.clone(), stop.clone());
-        tokio::spawn(async move {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                let report = kubeclaw_coordinator::task::background::reconcile(&d)
-                    .await
-                    .expect("reconcile");
-                adopted.fetch_add(
-                    report.adopted + report.completed,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                tokio::task::yield_now().await;
-            }
-        })
+    let ctx = turn_ctx(&w.pool, w.principal, "chan-1", "c1").await;
+    let turn_task = {
+        let d = d.clone();
+        tokio::spawn(async move { run_turn(&d, ctx, Some("go".into()), Vec::new()).await })
     };
-    let ran = turn(&w, &d, &llm, "c1", &calls).await;
-    // Let the hammer tick a few more times against the now-running (still supervised) job.
-    for _ in 0..20 {
+    // Wait (bounded) until the row is committed: the turn is now parked in the audit write.
+    let deadline = std::time::Instant::now() + HANG;
+    let id = loop {
+        if let Some(r) = rows(&w.pool).await.first() {
+            break r.id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the job row never appeared"
+        );
         tokio::task::yield_now().await;
-    }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    hammer.await.unwrap();
-    assert!(ran.texts[0].starts_with("task "), "{}", ran.texts[0]);
-    assert_eq!(
-        adopted.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "the reconciler never adopted or finished the supervised job"
+    };
+    assert!(
+        !turn_task.is_finished(),
+        "the turn is parked between the insert and its return"
     );
+    assert!(d.background.is_inflight(id));
+    let report = kubeclaw_coordinator::task::background::reconcile(&d)
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        (report.adopted, report.completed),
+        (0, 0),
+        "the reconciler must not touch a supervised job"
+    );
+    holder
+        .execute("SELECT pg_advisory_unlock(424242)")
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG, turn_task)
+        .await
+        .expect("turn ends")
+        .unwrap()
+        .expect("run_turn");
     assert_eq!(
         w.fake.started().len(),
         1,
         "exactly one supervisor started the Job"
-    );
-    let row = &rows(&w.pool).await[0];
-    assert!(
-        d.background.is_inflight(row.id),
-        "the supervisor still owns the running job"
     );
     finish_all(&w, &d).await;
 }
