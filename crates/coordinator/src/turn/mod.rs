@@ -412,6 +412,13 @@ async fn run_one_tool_call(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
 ) -> anyhow::Result<serde_json::Value> {
+    // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
+    if name == crate::task::TASK_RESULT_TOOL {
+        return Ok(serde_json::json!({
+            "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
+            "isError": true,
+        }));
+    }
     match quota::check_and_consume(
         &deps.pool,
         &ctx.principal,
@@ -1274,7 +1281,7 @@ async fn run_turn_body(
     // spliced at this point rather than the end of a growing tail.
     let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
 
-    let tool_defs: Vec<ToolDef> = visible
+    let mut tool_defs: Vec<ToolDef> = visible
         .iter()
         .map(|t| ToolDef {
             name: t.name.clone(),
@@ -1282,6 +1289,22 @@ async fn run_turn_body(
             input_schema: t.input_schema.clone(),
         })
         .collect();
+    // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
+    // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
+    // holds one also carries an inert definition (a model that calls it is refused, `run_one_tool_call`).
+    if ctxw.messages.iter().any(|m| {
+        m.role == StoreRole::Assistant && crate::task::has_task_result_tool_use(&m.content)
+    }) {
+        tool_defs.push(ToolDef {
+            name: crate::task::TASK_RESULT_TOOL.to_string(),
+            description: crate::task::TASK_RESULT_TOOL_DESCRIPTION.to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            }),
+        });
+    }
 
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();

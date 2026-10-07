@@ -59,6 +59,11 @@ fn deps_on(pool: &PgPool, llm: Arc<FakeLlm>, sink: Arc<RecordingSink>) -> Arc<Tu
 /// alice (granted `capability:echo`, grants ∩ ceiling), channel `chan-1`, conversation `c1` with one prior
 /// exchange, capability `echo` (tasks) with `svc:echo`, an LLM scripted with `n` text replies.
 async fn world(n: usize) -> D {
+    world_scripted(replies(n)).await
+}
+
+/// `world` with an explicit LLM script.
+async fn world_scripted(script: Vec<Vec<StreamEvent>>) -> D {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     let (principal, conv) = (t.principal, t.conv);
@@ -74,7 +79,7 @@ async fn world(n: usize) -> D {
     )
     .await
     .unwrap();
-    let llm = Arc::new(FakeLlm::scripted(replies(n)));
+    let llm = Arc::new(FakeLlm::scripted(script));
     let sink = Arc::new(RecordingSink::default());
     let deps = deps_on(&pool, llm.clone(), sink.clone());
     D {
@@ -190,6 +195,79 @@ async fn a_completed_task_becomes_one_framed_tool_result_follow_up_and_never_a_u
         ),
         (1, after.len(), 1)
     );
+}
+
+/// Final fix F: a request whose history holds the synthetic `kubeclaw/task_result` tool_use also carries an inert
+/// definition of it (the real API expects every `tool_use` name to be defined); a model that calls it is refused
+/// with a fixed error result.
+#[tokio::test]
+async fn the_request_defines_the_task_result_tool_and_a_call_of_it_is_refused() {
+    let d = world_scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "toolu_model_call".into(),
+                name: TASK_RESULT_TOOL.into(),
+                arguments: json!({"task_id": "x"}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ])
+    .await;
+    let row = completed(&d, "marker", text("r"), false).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let reqs = d.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    for (i, req) in reqs.iter().enumerate() {
+        let defs: Vec<_> = req
+            .tools
+            .iter()
+            .filter(|t| t.name == TASK_RESULT_TOOL)
+            .collect();
+        assert_eq!(
+            defs.len(),
+            1,
+            "request {i} defines the marker tool exactly once"
+        );
+        assert_eq!(
+            defs[0].description,
+            kubeclaw_coordinator::task::TASK_RESULT_TOOL_DESCRIPTION
+        );
+    }
+    // The model's call of it: a fixed refusal, is_error true.
+    let block = result_block(&reqs[1], "toolu_model_call");
+    assert_eq!(block["is_error"], true);
+    assert_eq!(
+        block["content"],
+        kubeclaw_coordinator::task::TASK_RESULT_TOOL_REFUSAL
+    );
+}
+
+/// Positive control for F: a conversation without a delivered result gets no marker definition.
+#[tokio::test]
+async fn a_request_without_a_delivered_result_in_history_does_not_define_the_marker_tool() {
+    let d = world(1).await;
+    // A plain user turn on the same conversation (no task delivered).
+    let ctx = TurnContext {
+        conversation: d.conv,
+        principal: d.principal,
+        channel_instance: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
+    };
+    kubeclaw_coordinator::turn::run_turn(&d.deps, ctx, Some("hello".to_string()), vec![])
+        .await
+        .unwrap();
+    let reqs = d.llm.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].tools.iter().all(|t| t.name != TASK_RESULT_TOOL));
 }
 
 #[tokio::test]
