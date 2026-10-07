@@ -158,14 +158,17 @@ struct Caller {
 }
 
 /// Spec §7.1 steps 6-8: kind, `via`, the service principal, the capability's LIVE manifest and `uses.tasks`.
-/// Every refusal after a verified `sub` writes the deny row (`refuse`), under `task:<external_id>` (already
-/// validated, so no attacker text reaches the audit table).
-async fn admit_caller(
-    state: &GatewayState,
-    claims: &DelegationClaims,
-    external_id: &str,
-) -> Result<Caller, Reason> {
-    let resource = format!("task:{external_id}");
+/// Every refusal after a verified `sub` writes the deny row (`refuse`) under the CALLER's own bucket
+/// `task-probe:<capability>`: the task row is not found yet and `external_id` is attacker-chosen (it may be
+/// another task's UUID), so nothing here may be written into a `task:<id>` trail.
+async fn admit_caller(state: &GatewayState, claims: &DelegationClaims) -> Result<Caller, Reason> {
+    let resource = format!(
+        "task-probe:{}",
+        claims
+            .via
+            .strip_prefix("capability:")
+            .unwrap_or(&claims.via)
+    );
     let principal = uuid::Uuid::parse_str(&claims.sub)
         .map(PrincipalId)
         .map_err(|_| Reason::BadToken)?;
@@ -283,7 +286,7 @@ async fn complete_run(
     let bytes = read_capped_body_with(state, &headers, body, COMPLETE_BODY_CAP_BYTES).await?;
     let completion = parse_completion(&bytes)?;
     // 4. Authority.
-    let caller = admit_caller(state, &claims, external_id).await?;
+    let caller = admit_caller(state, &claims).await?;
     // 5. The durable write, then the answer. A database failure is a 500: never a 404 or a 409.
     let outcome = task::complete_task(
         &state.pool,
@@ -352,7 +355,7 @@ async fn delegation_run(
     check_id(external_id)?;
     // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.
     let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
-    let caller = admit_caller(state, &claims, external_id).await?;
+    let caller = admit_caller(state, &claims).await?;
     let Some(row) = task::find_by_external_id(&state.pool, &caller.capability, external_id)
         .await
         .map_err(internal("gateway task lookup failed"))?

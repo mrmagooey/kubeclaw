@@ -402,6 +402,111 @@ async fn fifty_unknown_id_probes_write_at_most_one_audit_row_for_the_capability(
     );
 }
 
+/// Final fix C: every refusal BEFORE the task row is found (wrong kind, unknown via, not declared, disabled or
+/// revoked principal) is audited under the caller's own `task-probe:<capability>` bucket, never under
+/// `task:<id>` where `<id>` is attacker-chosen (it may be another task's UUID).
+#[tokio::test]
+async fn pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller() {
+    let gw = world(None).await;
+    let victim = new_task(&gw, "echo", "victim").await;
+    let victim_path = format!("/v1/tasks/{}/complete", victim.0);
+    let body = ok_body("x").to_string();
+    let turn = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                sub: gw.user.to_string(),
+                via: "capability:echo".into(),
+                mode: DelegationMode::Turn,
+                turn_id: Some("t".into()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let bad_via = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                via: "tool:echo".into(),
+                ..svc_claims(gw.svc, "echo", 0)
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(post(&gw, &victim_path, Some(&turn), &body).await.0, 403);
+    assert_eq!(post(&gw, &victim_path, Some(&bad_via), &body).await.0, 403);
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}' WHERE name = 'echo'"#)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post(&gw, &victim_path, Some(&gw.svc_token), &body).await.0,
+        403,
+        "not_declared"
+    );
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"tasks": true}' WHERE name = 'echo'"#)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post(&gw, &victim_path, Some(&gw.svc_token), &body).await.0,
+        403,
+        "principal_disabled"
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'active', token_epoch = 1 WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post(&gw, &victim_path, Some(&gw.svc_token), &body).await.0,
+        401,
+        "token_revoked"
+    );
+    let in_trail: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE resource LIKE 'task:%' AND verdict = 'deny'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(in_trail, 0, "no deny row in any task:<id> trail");
+    // (the non-capability `via` has no capability to name: its bucket is the signed `via` itself.)
+    let unknown_via: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE resource = 'task-probe:tool:echo' AND reason = 'via_unknown'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(unknown_via, 1);
+    let mut reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = 'task-probe:echo' AND verdict = 'deny' ORDER BY reason",
+    )
+    .fetch_all(&gw.pool)
+    .await
+    .unwrap();
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        [
+            "not_declared",
+            "principal_disabled",
+            "token_revoked",
+            "wrong_kind"
+        ],
+        "attributed to the caller's own bucket"
+    );
+}
+
 #[tokio::test]
 async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() {
     let gw = world(None).await;
