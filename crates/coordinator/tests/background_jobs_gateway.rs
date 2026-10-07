@@ -324,6 +324,9 @@ async fn consistency_and_principal_refusals() {
         .unwrap();
     let (_, b) = messages(&gw, &job_token(&gw, "slow", id, None)).await;
     assert_eq!(gateway_code(&b), "principal_disabled", "{b}");
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND via = 'tool:slow' AND verdict = 'deny' AND reason LIKE 'principal_disabled%'")
+        .bind(gw.user).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denied, 1, "the refusal is audited, via the TOOL");
 }
 
 #[tokio::test]
@@ -517,13 +520,106 @@ async fn a_job_delegation_cannot_complete_or_mint_anything_and_the_row_is_left_b
         }
     };
     let (_, b) = mcp("slow__x").await; // a REGISTERED capability (step ii) that the tool does not declare
-    assert!(
-        b.contains("not_declared") || b.contains("target_unknown"),
-        "{b}"
-    );
+    assert_eq!(gateway_code(&b), "not_declared", "{b}");
     let (_, b) = mcp("y__x").await; // y is declared: admission passes (the dial to http://y:8080 then fails upstream)
+                                    // Admitted past steps 4-9; the ONLY failure is the callee dial (http://y:8080 is unreachable), a fixed isError result.
     assert!(
-        !b.contains("not_declared") && !b.contains("invalid_token") && !b.contains("task_ended"),
+        b.contains(r#""isError":true"#) && b.contains("capability call failed"),
         "{b}"
     );
+    let allowed: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'capability:y' AND via = 'tool:slow' AND verdict = 'allow'")
+        .fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(
+        allowed, 1,
+        "the declared callee was authorized, via the TOOL"
+    );
+}
+
+#[tokio::test]
+async fn the_channel_ceiling_and_the_channel_claim_bind_a_job_delegation() {
+    let up = mock_upstream_ok().await;
+    let gw = world(None, &up.uri()).await;
+    let id = new_job(&gw, "slow").await;
+    let tok = job_token(&gw, "slow", id, None);
+    assert_eq!(messages(&gw, &tok).await.0, 200, "control");
+    // A channel claim that is not the row's channel: invalid_token (the claims disagree with the row).
+    let wrong = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                sub: gw.user.to_string(),
+                via: "tool:slow".into(),
+                mode: DelegationMode::Task,
+                turn_id: None,
+                channel_instance: Some("other-chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: Some(0),
+                task_id: Some(id.0.to_string()),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+    let (s, b) = messages(&gw, &wrong).await;
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (401, "invalid_token"),
+        "{b}"
+    );
+    // Withdraw ONLY the channel's grants (the user keeps them): the channel ceiling refuses.
+    sqlx::query(
+        "DELETE FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = 'chan'",
+    )
+    .execute(&gw.pool)
+    .await
+    .unwrap();
+    let (s, b) = messages(&gw, &tok).await;
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (403, "not_permitted"),
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn a_depth_two_child_on_a_job_row_follows_the_callees_uses_and_stays_bound_to_the_task() {
+    let up = mock_upstream_ok().await;
+    let gw = world(None, &up.uri()).await;
+    let id = new_job(&gw, "slow").await;
+    let child = |depth: u8| {
+        gw.ring
+            .mint_delegation(
+                &DelegationClaims {
+                    sub: gw.user.to_string(),
+                    via: "capability:y".into(), // the CALLEE's via, as `mint_child` carries it
+                    mode: DelegationMode::Task,
+                    turn_id: None,
+                    channel_instance: Some("chan".into()),
+                    conversation_ref: Some("conv".into()),
+                    depth,
+                    epoch: Some(0),
+                    task_id: Some(id.0.to_string()),
+                },
+                Duration::from_secs(3600),
+            )
+            .unwrap()
+    };
+    // y declares no llm: refused not_declared (the callee's own uses decide, not the tool's).
+    let (s, b) = messages(&gw, &child(2)).await;
+    assert_eq!((s, gateway_code(&b).as_str()), (403, "not_declared"), "{b}");
+    // Once y declares llm it is admitted (positive control), charged to the original principal.
+    sqlx::query("UPDATE capability_manifest SET uses = '{\"llm\":true}'::jsonb WHERE name = 'y'")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(messages(&gw, &child(2)).await.0, 200);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND via = 'capability:y' AND verdict = 'allow'")
+        .bind(format!("task:{}", id.0)).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(rows, 1);
+    // The child is still bound to the task row: cancelled => task_ended.
+    task::admin_cancel_task(&gw.pool, id, PrincipalId(gw.user))
+        .await
+        .unwrap();
+    let (s, b) = messages(&gw, &child(2)).await;
+    assert_eq!((s, gateway_code(&b).as_str()), (401, "task_ended"), "{b}");
 }
