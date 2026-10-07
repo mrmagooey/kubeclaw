@@ -917,3 +917,90 @@ async fn the_scheduler_tick_also_runs_the_task_tick() {
     .expect("the detached follow-up ended");
     assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
 }
+
+/// Final fix G (Task 5 a/e): the principal is re-checked BEFORE the give-up notice. A user who lost access gets
+/// nothing, however old the result is.
+#[tokio::test]
+async fn a_disabled_principal_gets_no_give_up_notice_for_an_expired_result() {
+    let d = world(0).await;
+    let row = completed(&d, "expired", text("SECRET"), false).await;
+    sqlx::query("UPDATE task SET delivery_attempts = 50 WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(d.principal.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        tick(&d).await,
+        vec![(row.id, DeliveryOutcome::Refused("principal_disabled"))]
+    );
+    assert!(
+        d.sink.starts().is_empty() && d.sink.ends().is_empty(),
+        "no Start, no End, no notice: access was lost"
+    );
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_reason.as_deref(), r.notice_sent_at),
+        (DeliveryStatus::Refused, Some("principal_disabled"), None)
+    );
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task result refused: principal_disabled'")
+        .bind(format!("task:{}", row.id.0)).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(audited, 1);
+}
+
+/// Final fix G (Task 5 b): a follow-up the user (or an admin) cancelled BEFORE its injection is refused for good
+/// (audited, no notice: the cancelled turn already ended with its own coded End) instead of being redelivered
+/// after the backoff. Deterministic: on the single-threaded test runtime the spawned follow-up cannot run until the
+/// test awaits, so the cancel is recorded before its body starts.
+#[tokio::test]
+async fn a_follow_up_cancelled_before_its_injection_is_refused_and_never_redelivered() {
+    use kubeclaw_coordinator::turn::TURN_CANCELLED_CODE;
+    let d = world(1).await;
+    let row = completed(&d, "cancelme", text("r"), false).await;
+    let before = roles(&d).await;
+    assert_eq!(
+        deliver_pending(&d.deps, chrono::Utc::now()).await.unwrap(),
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    let running = d.deps.turn_control.snapshot();
+    assert_eq!(
+        running.len(),
+        1,
+        "the follow-up holds the conversation slot"
+    );
+    assert!(matches!(
+        d.deps
+            .turn_control
+            .cancel_turn(&running[0].turn_id, Canceller::Principal(d.principal)),
+        kubeclaw_coordinator::turn::control::TurnCancel::Running
+    ));
+    tokio::time::timeout(
+        HANG,
+        d.deps.turn_control.wait_idle(&SlotKey::new("chan-1", "c1")),
+    )
+    .await
+    .expect("the cancelled follow-up ends");
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_reason.as_deref()),
+        (DeliveryStatus::Refused, Some("followup_cancelled"))
+    );
+    assert_eq!(roles(&d).await, before, "nothing was injected");
+    let ends = d.sink.ends();
+    assert_eq!(
+        (ends.len(), ends[0].code.as_deref()),
+        (1, Some(TURN_CANCELLED_CODE)),
+        "exactly the cancelled turn's own End, no extra notice"
+    );
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task result refused: followup_cancelled'")
+        .bind(format!("task:{}", row.id.0)).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(audited, 1);
+    // Never redelivered.
+    make_due(&d, row.id).await;
+    assert!(tick(&d).await.is_empty());
+    assert!(d.llm.requests().is_empty());
+}

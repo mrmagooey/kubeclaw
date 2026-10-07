@@ -287,13 +287,6 @@ impl HttpMcpClient {
     }
 }
 
-/// Reads `data:` lines out of an SSE response body and parses the first
-/// complete JSON-RPC response object found. Deliberately does not
-/// implement resumability (`Last-Event-ID`) or wait for further events: a
-/// streamable-HTTP POST response carries exactly one JSON-RPC response for
-/// the request that opened it, so the first `data:` line IS the answer. A
-/// stream that ends without ever producing one is an error, not an empty
-/// result.
 /// The JSON-RPC NOTIFICATION (no `id`) telling a capability its task ended without a completion (spec §6).
 /// MCP's `requestId` is omitted on purpose: there is no request to name; the task is named in `_meta`.
 fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
@@ -307,6 +300,13 @@ fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
     })
 }
 
+/// Reads `data:` lines out of an SSE response body and parses the first
+/// complete JSON-RPC response object found. Deliberately does not
+/// implement resumability (`Last-Event-ID`) or wait for further events: a
+/// streamable-HTTP POST response carries exactly one JSON-RPC response for
+/// the request that opened it, so the first `data:` line IS the answer. A
+/// stream that ends without ever producing one is an error, not an empty
+/// result.
 fn decode_sse_response(body: &str) -> anyhow::Result<serde_json::Value> {
     for line in body.lines() {
         let Some(data) = line

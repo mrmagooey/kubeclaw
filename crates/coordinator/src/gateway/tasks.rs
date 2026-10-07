@@ -157,11 +157,21 @@ struct Caller {
     capability: String,
 }
 
-/// Spec §7.1 steps 6-8: kind, `via`, the service principal, the capability's LIVE manifest and `uses.tasks`.
-/// Every refusal after a verified `sub` writes the deny row (`refuse`) under the CALLER's own bucket
-/// `task-probe:<capability>`: the task row is not found yet and `external_id` is attacker-chosen (it may be
-/// another task's UUID), so nothing here may be written into a `task:<id>` trail.
-async fn admit_caller(state: &GatewayState, claims: &DelegationClaims) -> Result<Caller, Reason> {
+/// What the cheap, in-memory checks of §7.1 step 6 establish about the caller.
+struct Identity {
+    principal: PrincipalId,
+    capability: String,
+    /// The audit bucket of every refusal before the task row is found.
+    resource: String,
+}
+
+/// Spec §7.1 step 6, no database read but the audited refusal itself: the token must be `mode: service` and its
+/// `via` a `capability:<name>`. Runs BEFORE the completion permit and the 24 MiB body read, so a token every
+/// capability already holds (a turn token) can never occupy a completion slot (final fix G, Task 4).
+async fn check_kind_and_via(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+) -> Result<Identity, Reason> {
     let resource = format!(
         "task-probe:{}",
         claims
@@ -183,6 +193,27 @@ async fn admit_caller(state: &GatewayState, claims: &DelegationClaims) -> Result
     else {
         return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown).await);
     };
+    Ok(Identity {
+        principal,
+        capability,
+        resource,
+    })
+}
+
+/// Spec §7.1 steps 7-8 (after `check_kind_and_via`): the service principal, the capability's LIVE manifest and `uses.tasks`.
+/// Every refusal after a verified `sub` writes the deny row (`refuse`) under the CALLER's own bucket
+/// `task-probe:<capability>`: the task row is not found yet and `external_id` is attacker-chosen (it may be
+/// another task's UUID), so nothing here may be written into a `task:<id>` trail.
+async fn admit_caller(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    id: Identity,
+) -> Result<Caller, Reason> {
+    let Identity {
+        principal,
+        capability,
+        resource,
+    } = id;
     admit_session(state, claims, &resource, false).await?;
     let manifest = registry::get_capability(&state.pool, &capability)
         .await
@@ -277,6 +308,8 @@ async fn complete_run(
         );
     })?;
     check_id(external_id)?;
+    // Kind and `via` (cheap, audited): still before the scarce completion permit and the body read.
+    let identity = check_kind_and_via(state, &claims).await?;
     // 3. The completion semaphore (R17), then the body under the slowloris deadline.
     let _completion = state
         .completion_permits
@@ -286,7 +319,7 @@ async fn complete_run(
     let bytes = read_capped_body_with(state, &headers, body, COMPLETE_BODY_CAP_BYTES).await?;
     let completion = parse_completion(&bytes)?;
     // 4. Authority.
-    let caller = admit_caller(state, &claims).await?;
+    let caller = admit_caller(state, &claims, identity).await?;
     // 5. The durable write, then the answer. A database failure is a 500: never a 404 or a 409.
     let outcome = task::complete_task(
         &state.pool,
@@ -353,9 +386,10 @@ async fn delegation_run(
         );
     })?;
     check_id(external_id)?;
+    let identity = check_kind_and_via(state, &claims).await?;
     // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.
     let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
-    let caller = admit_caller(state, &claims).await?;
+    let caller = admit_caller(state, &claims, identity).await?;
     let Some(row) = task::find_by_external_id(&state.pool, &caller.capability, external_id)
         .await
         .map_err(internal("gateway task lookup failed"))?

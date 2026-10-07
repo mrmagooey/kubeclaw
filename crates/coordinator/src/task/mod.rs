@@ -103,7 +103,9 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
 pub async fn task_tick_and_wait(
     deps: &std::sync::Arc<crate::turn::TurnDeps>,
 ) -> Vec<(kubeclaw_store::task::TaskId, delivery::DeliveryOutcome)> {
-    let _ = sweep::sweep(deps).await;
+    if let Err(e) = sweep::sweep(deps).await {
+        tracing::error!(error = %e, "task sweep failed");
+    }
     match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
         Ok(outcomes) => outcomes,
         Err(e) => {

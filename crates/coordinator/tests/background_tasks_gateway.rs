@@ -823,6 +823,78 @@ async fn an_unauthenticated_stalled_body_takes_no_completion_permit() {
     drop(held);
 }
 
+/// Final fix G (Task 4): a token that is not a capability's service token (a turn token every capability holds, a
+/// non-capability `via`) is refused BEFORE the completion permit and the body read.
+#[tokio::test]
+async fn a_wrong_kind_or_via_token_takes_no_completion_permit_and_forces_no_body_read() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gw = world(None).await;
+    new_task(&gw, "echo", "legit").await;
+    let before = gw.state.completion_permits_available();
+    let turn = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                sub: gw.user.to_string(),
+                via: "capability:echo".into(),
+                mode: DelegationMode::Turn,
+                turn_id: Some("t".into()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let bad_via = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                via: "tool:echo".into(),
+                ..svc_claims(gw.svc, "echo", 0)
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let mut held = Vec::new();
+    for (token, status) in [
+        (&turn, "HTTP/1.1 403"),
+        (&bad_via, "HTTP/1.1 403"),
+        (&turn, "HTTP/1.1 403"),
+        (&bad_via, "HTTP/1.1 403"),
+        (&turn, "HTTP/1.1 403"),
+        (&bad_via, "HTTP/1.1 403"),
+    ] {
+        let mut c = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+        let head = format!(
+            "POST /v1/tasks/legit/complete HTTP/1.1\r\nhost: x\r\nx-kubeclaw-delegation: {token}\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n{{\"cont"
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 12];
+        tokio::time::timeout(HANG, c.read_exact(&mut buf))
+            .await
+            .expect("answered without the body")
+            .unwrap();
+        assert_eq!(&buf[..], status.as_bytes());
+        assert_eq!(
+            gw.state.completion_permits_available(),
+            before,
+            "no permit was taken"
+        );
+        held.push(c);
+    }
+    assert_eq!(
+        complete(&gw, &gw.svc_token, "legit", &ok_body("fine"))
+            .await
+            .0,
+        202,
+        "positive control: the real service token still completes"
+    );
+    drop(held);
+}
+
 #[tokio::test]
 async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadline() {
     let gw = world(None).await;

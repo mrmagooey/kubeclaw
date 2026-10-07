@@ -25,7 +25,7 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
     for id in &timed_out {
         tracing::warn!(task = %id.0, "a background task passed its deadline and timed out");
     }
-    let capability_removed = task::cancel_removed_capabilities(&deps.pool).await?;
+    let capability_removed = task::cancel_removed_capabilities(&deps.pool, SWEEP_BATCH).await?;
     if capability_removed > 0 {
         tracing::warn!(
             count = capability_removed,
@@ -55,7 +55,12 @@ async fn notify_capabilities(deps: &TurnDeps) -> anyhow::Result<usize> {
             Ok(true) => sent += 1,
             Ok(false) => {}
             Err(e) => {
-                tracing::error!(task = %row.id.0, error = ?e, "notifying a capability failed")
+                tracing::error!(task = %row.id.0, error = ?e, "notifying a capability failed");
+                // A row whose bookkeeping keeps failing must still leave the batch: count it as a failed attempt,
+                // or it would sit at the head of the oldest-first batch of 10 for ever and starve the rows behind it.
+                if let Err(e2) = task::record_capability_notify_failure(&deps.pool, row.id).await {
+                    tracing::error!(task = %row.id.0, error = ?e2, "recording a failed capability notification failed");
+                }
             }
         }
     }

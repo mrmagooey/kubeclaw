@@ -599,11 +599,13 @@ async fn the_sweeper_statements_time_out_only_overdue_tasks_and_cancel_removed_c
     );
 
     // Capability removal: `echo` has no manifest row in this database => its running tasks are cancelled.
-    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) VALUES ('kept', $1, 'http://kept/mcp', '{}', '{}')")
+    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ('kept', $1, 'http://kept/mcp', '{}', '{}', '{\"tasks\": true}')")
         .bind(format!("registry.example/k@sha256:{}", "0".repeat(64))).execute(&w.pool).await.unwrap();
     let kept = created(&w, "kept", "k1").await;
     assert_eq!(
-        task::cancel_removed_capabilities(&w.pool).await.unwrap(),
+        task::cancel_removed_capabilities(&w.pool, 100)
+            .await
+            .unwrap(),
         1,
         "only `fresh` (echo)"
     );
@@ -628,6 +630,35 @@ async fn the_sweeper_statements_time_out_only_overdue_tasks_and_cancel_removed_c
         audited(
             format!("task:{}", fresh.id.0),
             "task cancelled by system: capability_removed"
+        )
+        .await,
+        1
+    );
+    // A manifest that no longer declares `uses.tasks` (E): the same sweep cancels its running tasks, with its own reason.
+    sqlx::query("UPDATE capability_manifest SET uses = '{}' WHERE name = 'kept'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task::cancel_removed_capabilities(&w.pool, 100)
+            .await
+            .unwrap(),
+        1,
+        "only `kept`, now undeclared"
+    );
+    let k = task::get_task(&w.pool, kept.id).await.unwrap().unwrap();
+    assert_eq!(
+        (k.status, k.cancelled_by.as_deref(), k.cancel_reason.as_deref()),
+        (
+            TaskStatus::Cancelled,
+            Some("system:tasks_undeclared"),
+            Some("tasks_undeclared")
+        )
+    );
+    assert_eq!(
+        audited(
+            format!("task:{}", kept.id.0),
+            "task cancelled by system: tasks_undeclared"
         )
         .await,
         1
@@ -1144,5 +1175,102 @@ async fn the_service_principal_state_is_read_by_the_capability_name() {
             .await
             .unwrap(),
         None
+    );
+}
+
+#[tokio::test]
+async fn the_lease_is_a_compare_and_set_on_a_still_due_row() {
+    let w = world().await;
+    created(&w, "echo", "lease-cas").await;
+    let row = match task::complete_task(&w.pool, "echo", "lease-cas", &json!([]), false)
+        .await
+        .unwrap()
+    {
+        CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        task::lease_delivery(&w.pool, row.id, 600).await.unwrap(),
+        "the first worker leases the due row"
+    );
+    assert!(
+        !task::lease_delivery(&w.pool, row.id, 600).await.unwrap(),
+        "a worker with a stale batch cannot lease it again: it is no longer due"
+    );
+    let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(r.delivery_attempts, 0, "a lease is not an attempt");
+}
+
+#[tokio::test]
+async fn principal_is_active_reads_the_user_status() {
+    let w = world().await;
+    assert!(task::principal_is_active(&w.pool, w.principal)
+        .await
+        .unwrap());
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.principal.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(!task::principal_is_active(&w.pool, w.principal)
+        .await
+        .unwrap());
+    assert!(
+        !task::principal_is_active(&w.pool, PrincipalId(uuid::Uuid::new_v4()))
+            .await
+            .unwrap(),
+        "an unknown principal is not active"
+    );
+}
+
+#[tokio::test]
+async fn cancel_removed_capabilities_is_batched_and_skips_rows_another_transaction_holds() {
+    let w = world().await;
+    // No capability manifest exists in this world: every running capability task is orphaned.
+    for ext in ["rm-a", "rm-b", "rm-c"] {
+        created(&w, "echo", ext).await;
+    }
+    // A limit bounds one pass; the backlog drains over several.
+    assert_eq!(
+        task::cancel_removed_capabilities(&w.pool, 2).await.unwrap(),
+        2
+    );
+    // Another transaction holds the last row: the sweep skips it (does not block on it) ...
+    let mut tx = w.pool.begin().await.unwrap();
+    let held: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM task WHERE status = 'running' AND external_id LIKE 'rm-%' FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        task::cancel_removed_capabilities(&w.pool, 10),
+    )
+    .await
+    .expect("SKIP LOCKED: the sweep does not wait for the held row")
+    .unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(
+        task::get_task(&w.pool, TaskId(held))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Running
+    );
+    // ... and takes it once it is free.
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        task::cancel_removed_capabilities(&w.pool, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        task::cancel_removed_capabilities(&w.pool, 10)
+            .await
+            .unwrap(),
+        0
     );
 }

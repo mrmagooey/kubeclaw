@@ -381,3 +381,58 @@ async fn deleting_the_channel_instance_cancels_its_tasks_through_the_cascade() {
     tick(&s).await;
     assert_eq!(s.cap.task_notices().len(), 1);
 }
+
+/// Final fix G (Task 6): a notification whose bookkeeping fails (here a trigger makes marking a `poison-*` row
+/// notified fail) counts as a failed attempt, so after three the row leaves the oldest-first batch of ten and the
+/// row behind it is finally notified (no head-of-line blocking).
+#[tokio::test]
+async fn a_notification_whose_bookkeeping_fails_is_counted_and_does_not_block_the_rows_behind_it() {
+    let s = world(0).await;
+    sqlx::query("CREATE FUNCTION poison_notified() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'poisoned'; END $$ LANGUAGE plpgsql")
+        .execute(&s.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER poison BEFORE UPDATE OF cap_notified_at ON task FOR EACH ROW WHEN (NEW.cap_notified_at IS NOT NULL AND NEW.external_id LIKE 'poison-%') EXECUTE FUNCTION poison_notified()")
+        .execute(&s.pool).await.unwrap();
+    // Ten poison rows (the whole batch, oldest first) and one good row behind them. Born cancelled = notification owed.
+    for i in 0..10 {
+        let r = create_task_row(
+            &s.pool,
+            s.principal,
+            "chan-1",
+            "c1",
+            "echo",
+            &format!("poison-{i}"),
+            Some("quota"),
+        )
+        .await;
+        assert_eq!(r.status, TaskStatus::Cancelled);
+    }
+    let good = create_task_row(
+        &s.pool,
+        s.principal,
+        "chan-1",
+        "c1",
+        "echo",
+        "good",
+        Some("quota"),
+    )
+    .await;
+    for round in 1..=3 {
+        assert!(tick(&s).await.is_empty());
+        assert!(
+            fresh(&s, good.id).await.cap_notified_at.is_none(),
+            "round {round}: the good row is still behind the ten poison rows"
+        );
+    }
+    let attempts: Vec<i32> = sqlx::query_scalar(
+        "SELECT cap_notify_attempts FROM task WHERE external_id LIKE 'poison-%'",
+    )
+    .fetch_all(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, vec![3; 10], "each failure counted");
+    assert!(tick(&s).await.is_empty());
+    assert!(
+        fresh(&s, good.id).await.cap_notified_at.is_some(),
+        "the poison rows left the batch: the good row is notified"
+    );
+}

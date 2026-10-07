@@ -111,6 +111,18 @@ pub async fn insert_audit(
 /// same deny row `authorize()` would, carrying `via`. `via` must come only
 /// from a verified delegation token's `via` claim, never from request
 /// input. Quota refusals are NOT audited and never reach here.
+/// Whether a turn was cancelled by a principal or an admin (`turn:<id>` / `turn cancelled by ...`, written by
+/// `audit_turn_cancel` BEFORE the cancelled turn returns). The delivery worker uses it to tell a follow-up the user
+/// cancelled from one that merely failed.
+pub async fn turn_was_cancelled(pool: &PgPool, turn_id: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM authz_audit WHERE resource = $1 AND reason LIKE 'turn cancelled by %')",
+    )
+    .bind(format!("turn:{turn_id}"))
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn write_gateway_refusal(
     pool: &PgPool,
     principal: Uuid,

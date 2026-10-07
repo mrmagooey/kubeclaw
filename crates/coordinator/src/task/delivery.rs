@@ -276,6 +276,13 @@ async fn send_notice(deps: &TurnDeps, row: &TaskRow) {
 }
 
 async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::Result<Attempt> {
+    // 0. The principal must still be active, BEFORE anything is sent to the channel (including the give-up notice:
+    //    access was lost, so the channel learns nothing, spec D8). (`SqlPolicyEngine::authorize` also refuses a
+    //    disabled user, but this explicit check runs before the slot is taken and gives its own audited
+    //    `principal_disabled` reason.)
+    if !task::principal_is_active(&deps.pool, row.principal).await? {
+        return end_refused(deps, &row, "principal_disabled").await;
+    }
     // 1. Give up? (the 24 h / 50 attempt cap)
     let age = now - row.ended_at.unwrap_or(now);
     if age > MAX_DELIVERY_AGE || row.delivery_attempts >= MAX_DELIVERY_ATTEMPTS {
@@ -304,16 +311,6 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     };
     if !channel_exists(&deps.pool, &row.channel_instance).await? {
         return end_undeliverable(deps, &row, "channel_gone").await;
-    }
-    // 3. The principal must still be active. (`SqlPolicyEngine::authorize` also refuses a disabled user, but this explicit
-    //    check runs before the slot is taken and gives its own audited `principal_disabled` reason.)
-    let active: Option<bool> =
-        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
-            .bind(row.principal.0)
-            .fetch_optional(&deps.pool)
-            .await?;
-    if active != Some(true) {
-        return end_refused(deps, &row, "principal_disabled").await;
     }
     // 4. Quota peek (R8): never send a Start for a turn that cannot pay. A failed read defers.
     match quota::would_allow(
@@ -384,6 +381,7 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
 async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
     let FollowUp { ctx, row, _slot } = f;
     let id = row.id;
+    let turn_id = ctx.turn_id.0.clone();
     let ran = AssertUnwindSafe(async {
         // The result is read HERE, for the one row being injected (the queue read is metadata only), so a batch
         // never holds more than one result in memory.
@@ -414,7 +412,34 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
     // row is still pending. Back off, never a tight loop; an injected row is `delivered` and is left alone.
     match task::get_task(&deps.pool, id).await {
         Ok(Some(r)) if r.delivery == task::DeliveryStatus::Pending => {
-            if let Err(e) = task::defer_delivery(&deps.pool, id).await {
+            // Cancelled (by the user's /cancel or an admin) before the injection: the user said no to THIS
+            // delivery. Refuse it (audited, no notice: the cancelled turn already ended with its own coded End)
+            // instead of redelivering it after the backoff. Any other failure defers with a counted backoff.
+            let cancelled = kubeclaw_store::audit::turn_was_cancelled(&deps.pool, &turn_id)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!(task = %id.0, error = ?e, "reading whether a task follow-up was cancelled failed");
+                    false
+                });
+            if cancelled {
+                match task::mark_refused(&deps.pool, id, "followup_cancelled").await {
+                    Ok(true) => {
+                        audit_task(
+                            &deps.pool,
+                            r.principal,
+                            id,
+                            &r.capability,
+                            "deny",
+                            "task result refused: followup_cancelled",
+                        )
+                        .await
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!(task = %id.0, error = ?e, "refusing a cancelled task follow-up failed")
+                    }
+                }
+            } else if let Err(e) = task::defer_delivery(&deps.pool, id).await {
                 tracing::error!(task = %id.0, error = ?e, "deferring a failed task follow-up failed");
             }
         }

@@ -732,30 +732,46 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
     Ok(ids.into_iter().map(TaskId).collect())
 }
 
-/// Sweeper step 2 (R18): running tasks whose capability manifest is gone, or no longer declares `uses.tasks`
-/// (final fix E), are cancelled (`system:capability_removed` / `system:tasks_undeclared`), audited with a NULL
-/// principal in the same statement.
-pub async fn cancel_removed_capabilities(pool: &PgPool) -> anyhow::Result<u64> {
+/// Sweeper step 2 (R18): up to `limit` running tasks whose capability manifest is gone, or no longer declares
+/// `uses.tasks` (final fix E), are cancelled (`system:capability_removed` / `system:tasks_undeclared`), audited
+/// with a NULL principal in the same statement. Batched and `SKIP LOCKED` like `timeout_overdue`: a row another
+/// transaction holds is left for the next tick, and a backlog is drained over several ticks.
+pub async fn cancel_removed_capabilities(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "WITH upd AS ( \
+        "WITH due AS ( \
+             SELECT id FROM task \
+             WHERE status = 'running' AND source = 'capability' \
+               AND NOT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability \
+                               AND m.uses->'tasks' = 'true'::jsonb) \
+             ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED), \
+         upd AS ( \
              UPDATE task SET status = 'cancelled', ended_at = now(), \
                     cancelled_by = 'system:' || CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
                                                      THEN 'tasks_undeclared' ELSE 'capability_removed' END, \
                     cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
                                          THEN 'tasks_undeclared' ELSE 'capability_removed' END \
-             WHERE status = 'running' AND source = 'capability' \
-               AND NOT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability \
-                               AND m.uses->'tasks' = 'true'::jsonb) \
-             RETURNING id, capability, cancel_reason), \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task cancelled by system: ' || cancel_reason, 'capability:' || capability FROM upd) \
          SELECT id FROM upd",
     )
+    .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(ids.len() as u64)
+}
+
+/// Whether the user exists and is `active` (the delivery worker's explicit principal check).
+pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyhow::Result<bool> {
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_optional(pool)
+            .await?;
+    Ok(active == Some(true))
 }
 
 /// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
@@ -829,10 +845,12 @@ pub async fn defer_delivery(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<
 /// The lease of a follow-up that was just STARTED: pushes `next_attempt_at` out by `secs` WITHOUT counting an
 /// attempt, so the next tick does not pick the still-pending row up again while its turn runs. A turn that
 /// fails before the injection defers the row itself (`defer_delivery`), which replaces this lease.
+/// A compare-and-set: it only takes a row that is STILL due (`next_attempt_at <= now()`), so a worker holding a
+/// stale batch cannot lease (and start a second follow-up for) a row another worker already leased.
 pub async fn lease_delivery(pool: &PgPool, id: TaskId, secs: i64) -> anyhow::Result<bool> {
     Ok(sqlx::query(
         "UPDATE task SET next_attempt_at = now() + $2::bigint * interval '1 second' \
-         WHERE id = $1 AND delivery_status = 'pending'",
+         WHERE id = $1 AND delivery_status = 'pending' AND next_attempt_at <= now()",
     )
     .bind(id.0)
     .bind(secs)
