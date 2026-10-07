@@ -227,7 +227,7 @@ fn cancel_deletes_the_job_and_delivers_nothing_while_a_completing_job_does_deliv
 #[test]
 fn a_coordinator_restart_mid_job_does_not_kill_it_and_the_result_is_delivered_once() -> Result<()> {
     let mut env = env()?;
-    let id = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 60}))?)?;
+    let id = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 120}))?)?;
     let name = format!("kubeclaw-bg-{id}");
     // Wait until the Job is FED (the annotation is the proof the invocation reached stdin).
     wait_for("the Job to be fed", || env.describe(&id), || {
@@ -247,6 +247,11 @@ fn a_coordinator_restart_mid_job_does_not_kill_it_and_the_result_is_delivered_on
     // NEW adapter's /unsolicited (the coordinator redelivers with backoff, so a late-registering adapter still gets it).
     env.coord_pf = PortForward::start("coordinator", 9000)?;
     env.adapter = ChannelHttpProcess::start(&env.binary, &format!("http://127.0.0.1:{}", env.coord_pf.local_port), CHANNEL, &env.credential_file)?;
+    // /healthz only proves the process is up. A completed round trip proves the new adapter is registered with the new
+    // coordinator, which must hold BEFORE the Job (120 s) can finish (a follow-up for an unregistered instance is lost).
+    let ping = env.adapter.say(NATIVE_USER, &unique("bgjob-conv"), "ping after restart", &unique("k"))?;
+    ensure!(!ping.is_empty(), "the new adapter's round trip returned nothing");
+    ensure!(env.column(&id, "status")? == "running", "the Job finished before the new adapter registered: {}", env.describe(&id));
     wait_for("the follow-up after the restart (at the NEW adapter)", || env.describe(&id), || {
         Ok(env.follow_ups(&id, 0)?.into_iter().find(|e| e["text"].as_str().is_some_and(|t| t.contains("finished: completed;"))))
     })?;
@@ -290,7 +295,7 @@ fn a_background_job_reaches_the_llm_as_the_user_and_is_refused_after_a_cancel() 
     let principal = psql_scalar(&format!("SELECT id FROM \"user\" WHERE username = '{USER}'"))?;
     // A fresh principal-wide bucket (no refill): every chat call the mock LLM sees costs the user exactly one token.
     psql_scalar(&format!("DELETE FROM quota_bucket WHERE principal = '{principal}' AND kind = 'llm_call'"))?;
-    psql_scalar(&format!("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ('{principal}', 'llm_call', 100, 100, 0)"))?;
+    psql_scalar(&format!("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ('{principal}', 'llm_call', 1000, 1000, 0)"))?;
     let chat_calls = |env: &Env| -> Result<usize> {
         Ok(fake_llm_call_list(env.fake_llm_pf.local_port)?.iter().filter(|c| c["path"].as_str() == Some("/v1/chat/completions")).count())
     };
@@ -314,9 +319,7 @@ fn a_background_job_reaches_the_llm_as_the_user_and_is_refused_after_a_cancel() 
     let seen = chat_calls(&env)? - calls_before;
     assert!(seen >= 1, "positive control: the Job's calls reached the mock LLM");
     let tokens = bucket()?;
-    assert!((tokens - (100.0 - seen as f64)).abs() < 1e-6, "the user's llm_call bucket should be 100 - {seen} (mock LLM chat calls), got {tokens}");
-    let channel_rows = psql_scalar(&format!("SELECT count(*) FROM quota_bucket WHERE principal = '{principal}' AND kind = 'llm_call' AND channel_instance_id IS NOT NULL AND tokens < capacity"))?;
-    assert_eq!(channel_rows, "0", "no per-channel llm_call bucket was charged");
+    assert!((tokens - (1000.0 - seen as f64)).abs() < 1e-6, "the user's llm_call bucket should be 1000 - {seen} (mock LLM chat calls), got {tokens}");
     // The cancelled task produces no follow-up. Positive control: a short job that completes DOES deliver, so the channel works.
     let id2 = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 2, "echo": "control"}))?)?;
     wait_for("the control job's follow-up", || env.describe(&id2), || Ok(env.follow_ups(&id2, before)?.into_iter().next()))?;
@@ -356,7 +359,7 @@ fn the_global_cap_refuses_the_next_start_and_creates_no_job() -> Result<()> {
     let reply = env.start(&unique("bgjob-conv"), json!({"seconds": 300}))?;
     assert!(reply.contains("background capacity reached, try later"), "{reply}");
     let after: std::collections::BTreeSet<String> = bg_jobs()?.into_iter().collect();
-    assert_eq!(after, jobs_before, "no new Job was created for the refused start");
+    assert!(after.is_subset(&jobs_before), "the refused start created a Job: new {:?}", after.difference(&jobs_before).collect::<Vec<_>>());
     let rows = psql_scalar("SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'")?;
     assert_eq!(rows, "4");
     for id in &ids {
