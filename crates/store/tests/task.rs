@@ -1054,3 +1054,54 @@ async fn a_duplicate_id_from_another_principal_or_channel_instance_is_in_use() {
         CreateOutcome::Existing(r) if r.id == row.id
     ));
 }
+
+#[tokio::test]
+async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_loaded_per_row() {
+    let w = world().await;
+    created(&w, "echo", "big").await;
+    // ~2 MiB of text: the batch read must not carry it.
+    let content = json!([{"type": "text", "text": "x".repeat(2 * 1024 * 1024)}]);
+    let row = match task::complete_task(&w.pool, "echo", "big", &content, false)
+        .await
+        .unwrap()
+    {
+        CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let due = task::pending_deliveries(&w.pool, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, row.id);
+    assert!(
+        due[0].result_content.is_none(),
+        "the queue read is metadata only"
+    );
+    assert_eq!(
+        due[0].result_is_error,
+        Some(false),
+        "the rest of the row is intact"
+    );
+    // The per-row load returns the content while the row is pending...
+    assert_eq!(
+        task::load_result_content(&w.pool, row.id).await.unwrap(),
+        Some(content.clone())
+    );
+    // ... and nothing once it is delivered (content nulled) or for an unknown id.
+    let a = json!([{"type": "tool_use", "id": "t", "name": "n", "input": {}}]);
+    let t = json!([{"type": "tool_result", "tool_use_id": "t", "content": "r"}]);
+    assert!(matches!(
+        task::inject_result(&w.pool, row.id, w.conv, &a, &t)
+            .await
+            .unwrap(),
+        InjectOutcome::Injected { .. }
+    ));
+    assert_eq!(
+        task::load_result_content(&w.pool, row.id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        task::load_result_content(&w.pool, TaskId(uuid::Uuid::new_v4()))
+            .await
+            .unwrap(),
+        None
+    );
+}

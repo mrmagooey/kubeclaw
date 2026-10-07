@@ -738,17 +738,46 @@ pub async fn cancel_removed_capabilities(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(ids.len() as u64)
 }
 
-/// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first.
+/// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
+/// rows must never hold more than one result in memory (`load_result_content` fetches it per row, at injection).
+fn cols_without_content() -> String {
+    COLS.replace("result_content,", "NULL::jsonb AS result_content,")
+}
+
+/// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first. METADATA ONLY:
+/// `result_content` is `None` on every returned row (spec G5b final B); the worker loads it for the one row it
+/// injects with `load_result_content`.
 pub async fn pending_deliveries(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
-        "SELECT {COLS} FROM task \
+        "SELECT {} FROM task \
          WHERE delivery_status = 'pending' AND next_attempt_at <= now() \
-         ORDER BY ended_at, id LIMIT $1"
+         ORDER BY ended_at, id LIMIT $1",
+        cols_without_content()
     ))
     .bind(limit)
     .fetch_all(pool)
     .await?;
     rows(raw)
+}
+
+/// Counts `load_result_content` calls (a test observes that only the injected rows' content is fetched).
+#[doc(hidden)]
+pub static RESULT_CONTENT_LOADS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The raw result of a row whose delivery is still `pending` (`None` = not pending any more, or no content).
+pub async fn load_result_content(
+    pool: &PgPool,
+    id: TaskId,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    RESULT_CONTENT_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let content: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT result_content FROM task WHERE id = $1 AND delivery_status = 'pending'",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(content.flatten())
 }
 
 /// One failed attempt: `attempts += 1` and `next_attempt_at` backs off (R7). `None` = the row is no

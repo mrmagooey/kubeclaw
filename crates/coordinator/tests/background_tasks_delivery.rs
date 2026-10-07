@@ -291,7 +291,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
         conversation_ref: "c1".into(),
         turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
     };
-    let injection = build_injection(&stale, true).unwrap();
+    let injection = build_injection(stale, true).unwrap();
     tokio::time::timeout(HANG, run_followup_turn(&deps2, ctx, injection))
         .await
         .expect("no hang")
