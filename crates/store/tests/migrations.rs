@@ -2,23 +2,25 @@ use argon2::password_hash::PasswordVerifier;
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use std::sync::{Arc, Mutex};
 
-/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
-/// lines into a shared buffer instead of stdout. Same shape as
-/// `crates/coordinator/tests/origination.rs`'s identical
-/// `CapturingWriter` (duplicated rather than shared -- each `tests/` file
-/// compiles as its own crate). Used by the fix-round-1 regression test below to assert on
-/// sqlx's relayed NOTICE text (sqlx logs `NoticeResponse` at target
-/// `"sqlx::postgres::notice"`, `tracing::Level::INFO` for a plain
-/// `RAISE NOTICE`) rather than on nothing -- the alternative would be
-/// unable to prove a secret was NOT logged.
-#[derive(Clone, Default)]
-struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    /// Formatted tracing output emitted on THIS thread since the last
+    /// `begin_capture()`. A `#[tokio::test]` runs its whole future on its own
+    /// thread, so this isolates each test's capture from its parallel peers.
+    static CAPTURED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
-impl std::io::Write for CapturingWriter {
+/// `MakeWriter` that appends formatted log lines to the calling thread's
+/// `CAPTURED` buffer. Used to assert on sqlx's relayed NOTICE text (sqlx logs
+/// `NoticeResponse` at target `"sqlx::postgres::notice"`, `tracing::Level::INFO`
+/// for a plain `RAISE NOTICE`) rather than on nothing -- the alternative would
+/// be unable to prove a secret was NOT logged.
+#[derive(Clone, Copy)]
+struct ThreadLocalWriter;
+
+impl std::io::Write for ThreadLocalWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        CAPTURED.with(|c| c.borrow_mut().extend_from_slice(buf));
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -26,11 +28,48 @@ impl std::io::Write for CapturingWriter {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
-    type Writer = CapturingWriter;
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLocalWriter {
+    type Writer = ThreadLocalWriter;
     fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+        *self
     }
+}
+
+/// Installs, once per process, a GLOBAL tracing subscriber that feeds
+/// `CAPTURED`. Every DB helper below calls this before any connection exists.
+///
+/// Why global, not `tracing::subscriber::set_default` per test: tracing
+/// caches each callsite's `Interest` process-wide. These tests run in
+/// parallel threads, and sqlx's NOTICE callsites are first hit on whichever
+/// thread gets there first (including the shared-fixture threads, which have
+/// no subscriber). A callsite registered while the capturing test's
+/// thread-local subscriber is not (yet) visible caches `never`, and the
+/// scoped `set_default`'s interest rebuild can miss a callsite that is
+/// mid-registration on another thread -- so the capture intermittently came
+/// back EMPTY (even for a probe NOTICE raised after installing it). With a
+/// global subscriber installed before the first connection, every callsite
+/// registers against it and the cache can never go stale.
+fn install_notice_capture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(ThreadLocalWriter)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other global tracing subscriber in this test binary");
+    });
+}
+
+/// Starts a fresh capture window on this thread.
+fn begin_capture() {
+    CAPTURED.with(|c| c.borrow_mut().clear());
+}
+
+/// Returns everything logged on this thread since `begin_capture()`.
+fn end_capture() -> String {
+    CAPTURED
+        .with(|c| String::from_utf8(std::mem::take(&mut *c.borrow_mut())).expect("utf8 log output"))
 }
 
 /// Returns the connection URL of a fresh, entirely EMPTY (un-migrated)
@@ -38,11 +77,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
 /// connection. Used by tests that need to hand the URL to a *subprocess*
 /// (the `kubeclaw-store` binary) or that apply migrations themselves.
 async fn test_database_url() -> (String, kubeclaw_test_support::Guard) {
+    install_notice_capture();
     kubeclaw_test_support::empty_db_url().await
 }
 
 /// A pool on a fresh, fully migrated database.
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    install_notice_capture();
     kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
@@ -51,6 +92,7 @@ async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
 /// migration set themselves rather than the full, current set `test_pool()`
 /// applies.
 async fn test_pool_without_migrating() -> (PgPool, kubeclaw_test_support::Guard) {
+    install_notice_capture();
     kubeclaw_test_support::empty_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
@@ -1114,20 +1156,15 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
     // Fix round 1 (security): migration 0019's nulling loop must never
     // write the plaintext credential_ref into the Postgres server log.
     // sqlx relays every NOTICE through `tracing` at target
-    // "sqlx::postgres::notice" (`crates/store/tests/migrations.rs`'s own
-    // `CapturingWriter`, mirroring `tests/origination.rs`'s), so installing
-    // a capturing subscriber for the duration of the migration run and
+    // "sqlx::postgres::notice"; `install_notice_capture()` routes that into
+    // this thread's `CAPTURED` buffer, so capturing for the duration of the
+    // migration run and
     // asserting the secret is absent from it directly observes what would
     // otherwise land in the server log -- not just an inference from the
     // SQL text. Mutation that must make this fail: put `offender.credential_ref`
     // (or any bound variable carrying it) back into the `RAISE NOTICE`
     // format string.
-    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(CapturingWriter(log_buf.clone()))
-        .with_ansi(false)
-        .finish();
-    let _tracing_guard = tracing::subscriber::set_default(subscriber);
+    begin_capture();
 
     let mut up_to_0019 = sqlx::migrate!("./migrations");
     up_to_0019.migrations = up_to_0019
@@ -1141,8 +1178,7 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
         "migration 0019 must apply cleanly, nulling the offending row rather than aborting",
     );
 
-    drop(_tracing_guard);
-    let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    let log = end_capture();
     assert!(
         !log.contains(live_plaintext_secret),
         "migration 0019's NOTICE must never contain the plaintext credential_ref -- it is a live \
@@ -1151,7 +1187,7 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
 
     // Positive control (fu-2, review follow-up): the assertion above only
     // proves the secret is ABSENT from `log`, which would pass just as
-    // well if `CapturingWriter` silently stopped capturing anything at all
+    // well if `ThreadLocalWriter` silently stopped capturing anything at all
     // (e.g. sqlx's NOTICE relay stopped reaching this subscriber, or the
     // subscriber's writer got swapped/dropped) -- an empty `log` contains
     // no secret either. This proves capture is actually live: the NOTICE's
@@ -1159,7 +1195,7 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
     // that must make this fail: filter out target "sqlx::postgres::notice"
     // from the subscriber above (e.g. via an `EnvFilter`/`with_max_level`
     // that drops that target) -- the NOTICE would then never reach
-    // `log_buf` at all, `log` would be empty, the secret-absence assertion
+    // the capture at all, `log` would be empty, the secret-absence assertion
     // above would keep passing vacuously, and this assertion would fail.
     assert!(
         log.contains("migration 0019") && log.contains("inst-plaintext"),
@@ -1547,17 +1583,11 @@ async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capabi
     .await
     .unwrap();
 
-    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(CapturingWriter(log_buf.clone()))
-        .with_ansi(false)
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    begin_capture();
     run_migrations(&pool)
         .await
         .expect("migration 0025 applies on a populated database");
-    drop(guard);
-    let log = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+    let log = end_capture();
 
     let has_llm = |role: uuid::Uuid| {
         let pool = pool.clone();
