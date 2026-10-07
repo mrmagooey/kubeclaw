@@ -1105,3 +1105,44 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
         None
     );
 }
+
+#[tokio::test]
+async fn the_service_principal_state_is_read_by_the_capability_name() {
+    let w = world().await;
+    assert_eq!(
+        task::service_principal_state(&w.pool, "echo")
+            .await
+            .unwrap(),
+        None,
+        "no svc:echo yet"
+    );
+    let svc: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind, status) VALUES ('svc:echo', 'service', 'active') RETURNING id"#,
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        task::service_principal_state(&w.pool, "echo")
+            .await
+            .unwrap(),
+        Some(("active".to_string(), 0))
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled', token_epoch = 2 WHERE id = $1"#)
+        .bind(svc)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task::service_principal_state(&w.pool, "echo")
+            .await
+            .unwrap(),
+        Some(("disabled".to_string(), 2))
+    );
+    assert_eq!(
+        task::service_principal_state(&w.pool, "other")
+            .await
+            .unwrap(),
+        None
+    );
+}

@@ -5433,7 +5433,7 @@ fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> Delegation
         channel_instance: Some(channel.into()),
         conversation_ref: Some("conv".into()),
         depth: 1,
-        epoch: None,
+        epoch: Some(0),
         task_id: Some(task_id.into()),
     }
 }
@@ -5444,6 +5444,8 @@ async fn task_user(gw: &Gw, uses: Value, resources: &[&str]) -> Uuid {
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", uses).await;
+    // Task admission also needs the capability's service principal to be active.
+    insert_user(&gw.pool, "svc:rag", "service").await;
     for res in resources {
         grant(&gw.pool, "user", &user.to_string(), res).await;
         grant(&gw.pool, "channel_instance", "chan", res).await;
@@ -5503,7 +5505,11 @@ async fn bucket(pool: &PgPool, principal: Uuid, kind: &str) -> f64 {
 async fn a_task_token_is_admitted_while_the_task_runs_and_charges_the_original_principal() {
     let gw = start(cfg(), None).await;
     let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
-    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    // (`task_user` already created the service principal `svc:rag`.)
+    let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
     let id = new_task(&gw, user, "t-1").await;
     for (p, kind) in [(user, "llm_call"), (svc, "llm_call")] {
         sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, $2, 5, 5, 0)")
@@ -5629,6 +5635,7 @@ async fn the_channel_ceiling_applies_to_a_task_token() {
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv")
         .await
@@ -5778,6 +5785,7 @@ async fn a_nested_mcp_call_under_a_task_delegation_carries_the_task_id_and_ends_
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "echo", json!({"llm": true})).await; // non-empty uses: gets a child delegation
     for r in ["capability:echo"] {
         grant(&gw.pool, "user", &user.to_string(), r).await;

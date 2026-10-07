@@ -639,6 +639,37 @@ pub(crate) async fn admit_session(
             if !consistent {
                 return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
             }
+            // The capability's SERVICE principal must still be active and its epoch current (the task token carries
+            // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task
+            // delegations at once. Absent is refused (fail closed). The row's capability, not `via`, names it
+            // (a nested child token carries the callee's `via`).
+            let svc = kubeclaw_store::task::service_principal_state(&state.pool, &task.capability)
+                .await
+                .map_err(internal("gateway task service principal check failed"))?;
+            match svc {
+                Some((status, epoch)) if status == "active" => {
+                    if claims.epoch.unwrap_or(-1) < epoch {
+                        return Err(refuse(
+                            state,
+                            principal,
+                            &via,
+                            audit_resource,
+                            Reason::TokenRevoked,
+                        )
+                        .await);
+                    }
+                }
+                _ => {
+                    return Err(refuse(
+                        state,
+                        principal,
+                        &via,
+                        audit_resource,
+                        Reason::PrincipalDisabled,
+                    )
+                    .await)
+                }
+            }
         }
         DelegationMode::Service => {
             let row: Option<(String, String, i32)> =

@@ -544,7 +544,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
                 channel_instance: Some("chan".into()),
                 conversation_ref: Some("conv".into()),
                 depth: 1,
-                epoch: None,
+                epoch: Some(0),
                 task_id: Some(id.0.to_string()),
             },
             Duration::from_secs(60),
@@ -858,7 +858,7 @@ async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadli
             claims.turn_id,
             claims.epoch
         ),
-        (Some("chan"), Some("conv"), None, None)
+        (Some("chan"), Some("conv"), None, Some(0))
     );
     assert!(v["expires_in_seconds"].as_u64().unwrap() <= 900);
     // A task whose deadline is 3 seconds away: the token cannot outlive it (mutation 4).
@@ -927,6 +927,101 @@ async fn a_task_delegation_is_refused_unless_the_task_is_running_and_before_its_
 }
 
 /// End to end inside the gateway: mint, use, cancel, refused.
+/// Final fix D: a task delegation also needs its capability's SERVICE principal (`svc:<capability>`) to be active
+/// and its token epoch current, at every admission: disabling or rotating the principal stops the outstanding
+/// delegations at once (no waiting for the 15-minute expiry).
+#[tokio::test]
+async fn a_disabled_or_rotated_service_principal_stops_its_outstanding_task_delegations() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/anthropic/v1/messages"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+            r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#,
+            "application/json",
+        ))
+        .mount(&upstream)
+        .await;
+    let gw = world_with(None, &upstream.uri()).await;
+    new_task(&gw, "echo", "svc-gate").await;
+    let (_, b, _) = post(
+        &gw,
+        "/v1/tasks/svc-gate/delegation",
+        Some(&gw.svc_token),
+        "",
+    )
+    .await;
+    let token = serde_json::from_str::<Value>(&b).unwrap()["delegation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let claims = gw.ring.verify_delegation(&token).unwrap();
+    assert_eq!(
+        claims.epoch,
+        Some(0),
+        "the delegation carries the service principal's epoch at mint"
+    );
+    let llm = || {
+        let (addr, t) = (gw.addr, token.clone());
+        async move {
+            let r = reqwest::Client::new()
+                .post(format!("http://{addr}/v1/messages"))
+                .header("x-api-key", t)
+                .json(&json!({"model": "m", "max_tokens": 5, "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    assert_eq!(llm().await.0, 200, "positive control: admitted");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, b) = llm().await;
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (403, "principal_disabled"),
+        "{b}"
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(llm().await.0, 200, "re-enabled: admitted again");
+    // Rotation (epoch bump) revokes the outstanding delegation, not only the service token.
+    sqlx::query(r#"UPDATE "user" SET token_epoch = 1 WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, b) = llm().await;
+    assert_eq!(
+        (s, gateway_code(&b).as_str()),
+        (401, "token_revoked"),
+        "{b}"
+    );
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        2,
+        "the refused calls never reached the upstream"
+    );
+    // A capability whose service principal is gone is refused too (fail closed).
+    sqlx::query(r#"UPDATE "user" SET token_epoch = 0 WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+        .bind(gw.svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(llm().await.0, 403, "no svc:echo principal: refused");
+}
+
 #[tokio::test]
 async fn the_minted_delegation_is_admitted_to_the_llm_route_and_dies_with_the_task() {
     // A mock LLM upstream so the admitted call really succeeds (a 200) and the upstream's call count is observable.

@@ -657,6 +657,20 @@ pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<Ru
     ))
 }
 
+/// The capability's SERVICE principal `svc:<capability>`: `(status, token_epoch)`, `None` when it does not exist
+/// (the caller refuses: a task delegation whose service principal is gone must not be admitted).
+pub async fn service_principal_state(
+    pool: &PgPool,
+    capability: &str,
+) -> anyhow::Result<Option<(String, i32)>> {
+    Ok(sqlx::query_as(
+        r#"SELECT status, token_epoch FROM "user" WHERE kind = 'service' AND username = $1"#,
+    )
+    .bind(format!("svc:{capability}"))
+    .fetch_optional(pool)
+    .await?)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TaskBudget {
     Allowed { used: i32 },

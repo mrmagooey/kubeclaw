@@ -250,7 +250,7 @@ fn nonempty(v: &Option<String>) -> bool {
 }
 
 /// Shape rules (spec §4.1; task mode: background-tasks spec §8), enforced at BOTH mint and verify. Three
-/// modes: turn (turn_id), service (epoch) and task (task_id); each forbids the other modes' fields.
+/// modes: turn (turn_id), service (epoch) and task (task_id + the service epoch); each forbids the other modes' fields.
 fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     if c.sub.is_empty() {
         anyhow::bail!("delegation sub must not be empty");
@@ -301,8 +301,10 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
             if c.turn_id.is_some() {
                 anyhow::bail!("task-mode delegation must not carry a turn_id");
             }
-            if c.epoch.is_some() {
-                anyhow::bail!("task-mode delegation must not carry an epoch");
+            // The epoch is the capability's SERVICE principal's `token_epoch` at mint (not the user's):
+            // admission refuses the token once that principal is rotated (spec §17 C6).
+            if c.epoch.is_none() {
+                anyhow::bail!("task-mode delegation requires an epoch");
             }
         }
     }
@@ -2207,7 +2209,7 @@ mod tests {
             channel_instance: Some("chan-1".to_string()),
             conversation_ref: Some("conv-1".to_string()),
             depth: 1,
-            epoch: None,
+            epoch: Some(0),
             task_id: Some("22222222-2222-2222-2222-222222222222".to_string()),
         }
     }
@@ -2255,9 +2257,9 @@ mod tests {
                 },
             ),
             (
-                "an epoch",
+                "no epoch",
                 DelegationClaims {
-                    epoch: Some(1),
+                    epoch: None,
                     ..task_claims()
                 },
             ),
@@ -2306,6 +2308,8 @@ mod tests {
             conversation_ref: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             task_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            epoch: Option<i32>,
             depth: u8,
             exp: i64,
         }
@@ -2314,7 +2318,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let wire = |mode, turn_id, task_id| {
+        let wire_with = |mode, turn_id, task_id, epoch| {
             ring.sign(&Wire {
                 typ: "delegation",
                 aud: "kubeclaw-gateway",
@@ -2325,11 +2329,21 @@ mod tests {
                 channel_instance: "chan-1",
                 conversation_ref: "conv-1",
                 task_id,
+                epoch,
                 depth: 1,
                 exp,
             })
             .unwrap()
         };
+        // A task token carries the service principal's epoch; the others never gain one by being forged here.
+        let wire = |mode, turn_id, task_id| {
+            wire_with(mode, turn_id, task_id, (mode == "task").then_some(0))
+        };
+        assert!(
+            ring.verify_delegation(&wire_with("task", None, Some("t-1"), None))
+                .is_err(),
+            "a task token without an epoch is refused at verify"
+        );
         assert!(
             ring.verify_delegation(&wire("task", None, Some("t-1")))
                 .is_ok(),

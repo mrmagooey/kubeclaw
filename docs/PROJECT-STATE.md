@@ -1942,10 +1942,13 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      and control-character-free.
 184. **A task delegation lets the capability spend the original user's authority until the task ends.**
      Bounded by: the user's grants ∩ the channel ceiling at every call, the user's quota, the
-     15-minute token life, the live `running` check, the per-task nested budget (256) and the
-     20-task cap. A malicious capability can still burn up to 256 calls per task × 20 tasks of the
-     user's `llm_call` quota while its tasks run; the operator's remedy is `kubeclaw-admin task
-     cancel`.
+     15-minute token life, the live `running` check, the per-task nested budget (256), the
+     20-task cap, and the capability's service principal staying active with a current epoch
+     (admission re-reads `svc:<capability>`: disabling or rotating it stops outstanding task
+     delegations at once; the token carries the epoch it was minted under). A malicious capability
+     can still burn up to 256 calls per task × 20 tasks of the user's `llm_call` quota while its
+     tasks run and its service principal is healthy; the operator's remedies are `kubeclaw-admin
+     task cancel` and disabling or rotating the service principal.
 185. **Rows are permanent.**
      `(capability, external_id)` uniqueness must outlive the task, so terminal rows are never
      deleted by this cycle (a user delete cascades). `result_content` is nulled after delivery, but

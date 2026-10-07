@@ -406,7 +406,7 @@ Shape rules (checked at BOTH mint and verify):
 |---|---|---|---|---|
 | `turn` | required | required | forbidden | **forbidden** (new) |
 | `service` | forbidden | forbidden | required | **forbidden** (new) |
-| `task` (new) | **forbidden** | required, non-empty | **forbidden** | **required, non-empty** |
+| `task` (new) | **forbidden** | required, non-empty | **required** (C6: the capability's service principal's epoch at mint) | **required, non-empty** |
 
 `sub` = the ORIGINAL principal (uuid), `via` = `capability:<name>`,
 `depth` ≥ 1. An old coordinator fails closed on the unknown mode.
@@ -421,6 +421,8 @@ Task:
   row.principal != sub                => refuse(BadToken)
   row.channel_instance != claims.channel_instance => refuse(BadToken)
   depth == 1 and via != capability:<row.capability> => refuse(BadToken)
+  svc:<row.capability> absent or not active        => refuse(PrincipalDisabled)   (C6)
+  claims.epoch < svc:<row.capability>.token_epoch  => refuse(TokenRevoked)        (C6)
 ```
 
 `channel` (the ceiling subject) is `claims.channel_instance` for modes `turn` and
@@ -788,3 +790,4 @@ set:
 - **C3 (final review A).** The `task-probe:<capability>` once-per-minute gate is an in-memory, atomic, bounded per-process limiter (`ProbeLimiter`), not a `SELECT` over `authz_audit` (which has no index on `resource` and was attacker-triggerable per request). A full map refuses a new key its row rather than growing; a failed row write releases the slot. Test: `fifty_unknown_id_probes_write_at_most_one_audit_row_for_the_capability`. Risk 195 rewritten.
 - **C4 (final review B).** `pending_deliveries` is metadata only (`result_content` is selected as NULL). The worker loads the one row's content with `task::load_result_content` inside the started follow-up (after the slot and lease), and `build_injection` takes the row by value and moves the content out (no clone). A batch of 20 x 16 MiB results is never resident at once. Test: `a_batch_of_large_results_loads_only_the_injected_rows_content`.
 - **C5 (final review C).** Every refusal in `admit_caller` (all before the row is found: `wrong_kind`, `via_unknown`, `not_declared`, `principal_disabled`, `token_revoked`, depth) is audited under `task-probe:<capability>` (the signed `via` itself when it is not a capability), never `task:<external_id>`: the id is attacker-chosen and may be another task's UUID. Test: `pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller`.
+- **C6 (final review D).** Task-mode admission also requires the capability's SERVICE principal `svc:<row.capability>` to exist, be `active` and have `token_epoch <= claims.epoch`; the task delegation therefore carries `epoch` = the epoch of the service token that minted it (task mode now REQUIRES an epoch at mint and verify, §8.1 amended; nested child tokens copy it). Disabling or rotating the service principal stops its outstanding task delegations at once instead of at their 15-minute expiry. Test: `a_disabled_or_rotated_service_principal_stops_its_outstanding_task_delegations`.

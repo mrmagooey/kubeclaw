@@ -379,7 +379,9 @@ async fn delegation_run(
                 channel_instance: Some(live.channel_instance.clone()),
                 conversation_ref: Some(live.conversation_ref.clone()),
                 depth: 1,
-                epoch: None,
+                // The service principal's epoch (the caller's own token passed the epoch check in `admit_caller`):
+                // a later rotation refuses this delegation at admission.
+                epoch: claims.epoch,
                 task_id: Some(live.id.0.to_string()),
             },
             ttl,
