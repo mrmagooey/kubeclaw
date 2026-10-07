@@ -2,6 +2,9 @@
 //! 600), optionally calls the workload gateway's chat route once per second while it sleeps when `arguments.llm` is
 //! true (using the Job's delegation: KUBECLAW_CHAT_BASE_URL + KUBECLAW_DELEGATION_TOKEN), and prints ONE JSON value:
 //! {"echoed": <arguments.echo>, "slept": <n>, "llm": null | [{"status": <http status>}, ...]}.
+//! In `llm` mode it calls (and ticks) every 250 ms so a refusal lands well before a reaper tick could stop the pod.
+//! NOTE: the plain-JSON output is accepted by the coordinator (which wraps it) but is NOT the recommended tool-result
+//! shape (`{"content":[...]}`, see `reference/tool-http-get`); do not copy it as a contract.
 //! SIGTERM ends the sleep at once (the Job is deleted on cancel / timeout). Like every reference tool this crate stands
 //! in for a THIRD-PARTY tool: it depends on nothing of kubeclaw's.
 use serde::Deserialize;
@@ -10,6 +13,8 @@ use std::io::Read;
 use std::time::Duration;
 
 const MAX_SECONDS: u64 = 600;
+/// Ticks per second in `llm` mode (one chat call per tick); one otherwise.
+const LLM_TICKS_PER_SECOND: u64 = 4;
 /// The delegation header the gateway reads (must match the gateway; a third party gets it from published docs).
 const DELEGATION_HEADER: &str = "x-kubeclaw-delegation";
 
@@ -56,7 +61,7 @@ async fn chat_once(client: &reqwest::Client, env: &Env) -> Value {
 
 type Tick = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 
-/// `tick` is awaited once per loop turn (a 1 s sleep in `main`; instant in tests); it returns `true` on SIGTERM.
+/// `tick` is awaited once per loop turn (1 s, or 250 ms in `llm` mode, in `main`; instant in tests); it returns `true` on SIGTERM.
 async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value {
     let seconds = cap_seconds(inv.arguments["seconds"].as_u64().unwrap_or(0));
     let llm = inv.arguments["llm"].as_bool().unwrap_or(false);
@@ -64,8 +69,9 @@ async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value
     // even when no LLM call is made.
     let client = llm.then(reqwest::Client::new);
     let mut calls = Vec::new();
-    let mut slept = 0;
-    while slept < seconds {
+    let per_second = if llm { LLM_TICKS_PER_SECOND } else { 1 };
+    let mut ticks = 0;
+    while ticks < seconds * per_second {
         if llm {
             let r = chat_once(client.as_ref().expect("built when llm"), &env).await;
             let refused = r["status"]
@@ -79,9 +85,9 @@ async fn run(inv: Invocation, env: Env, mut tick: impl FnMut() -> Tick) -> Value
         if tick().await {
             break; // SIGTERM
         }
-        slept += 1;
+        ticks += 1;
     }
-    json!({"echoed": inv.arguments["echo"], "slept": slept, "llm": if llm { Value::Array(calls) } else { Value::Null }})
+    json!({"echoed": inv.arguments["echo"], "slept": ticks / per_second, "llm": if llm { Value::Array(calls) } else { Value::Null }})
 }
 
 #[tokio::main]
@@ -93,6 +99,11 @@ async fn main() -> anyhow::Result<()> {
         chat_base_url: std::env::var("KUBECLAW_CHAT_BASE_URL").ok(),
         delegation: std::env::var("KUBECLAW_DELEGATION_TOKEN").ok(),
     };
+    let tick_every = if inv.arguments["llm"].as_bool().unwrap_or(false) {
+        Duration::from_millis(1000 / LLM_TICKS_PER_SECOND)
+    } else {
+        Duration::from_secs(1)
+    };
     let term = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     )?));
@@ -101,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
         Box::pin(async move {
             let mut t = term.lock().await;
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+                _ = tokio::time::sleep(tick_every) => false,
                 _ = t.recv() => true,
             }
         })
@@ -188,7 +199,10 @@ mod tests {
             "stops at the first refusal"
         );
         assert_eq!(calls[2]["error"], "task_ended");
-        assert_eq!(out["slept"], 2, "it did not sleep out the remaining 8 s");
+        assert_eq!(
+            out["slept"], 0,
+            "2 ticks of 250 ms is under a second: it did not sleep out the remaining 10 s"
+        );
     }
 
     #[tokio::test]

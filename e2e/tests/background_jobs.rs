@@ -29,12 +29,21 @@ impl Cleanup {
     // Deletes ALL `source = 'job'` task rows and all `capability = 'slow'` rows of the cluster: acceptable ONLY on the dedicated e2e cluster; never reuse elsewhere.
     fn sweep() {
         let _ = psql_scalar("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e-cleanup', cancel_reason = 'e2e' WHERE source = 'job' AND status = 'running'");
-        let _ = wait_until("background Jobs to be reaped", Duration::from_secs(60), Duration::from_secs(1),
+        let reaped = wait_until("background Jobs to be reaped", Duration::from_secs(60), Duration::from_secs(1),
             || Ok(bg_jobs()?.is_empty().then_some(())), || format!("{:?}", bg_jobs()));
+        if let Err(e) = reaped {
+            eprintln!("background_jobs cleanup: the reaper left Jobs behind, deleting them by label: {e:#}");
+        }
+        // Whatever is left (a crashed earlier run whose rows seeding deleted, a reaper that lagged) is deleted by label:
+        // e2e cluster only, same caveat as above. Jobs owned by no row would otherwise leak into the next test's counts.
+        if let Err(e) = kubectl(&["-n", NAMESPACE, "delete", "jobs", "-l", "kubeclaw.io/source=background", "--wait=false"]) {
+            eprintln!("background_jobs cleanup: deleting Jobs by label failed: {e:#}");
+        }
         for sql in [
             "DELETE FROM task WHERE source = 'job'".to_string(),
             "DELETE FROM task WHERE capability = 'slow' AND source = 'capability'".to_string(),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
+            format!("DELETE FROM quota_bucket WHERE kind = 'llm_call' AND principal IN (SELECT id FROM \"user\" WHERE username = '{USER}')"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
                 eprintln!("background_jobs cleanup failed ({sql}): {e:#}");
@@ -63,7 +72,9 @@ struct Env {
     admin: AdminSession,
     broker_pf: PortForward,
     fake_llm_pf: PortForward,
-    _coord_pf: PortForward,
+    coord_pf: PortForward,
+    credential_file: std::path::PathBuf,
+    binary: std::path::PathBuf,
     _cleanup: Cleanup,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
@@ -96,7 +107,9 @@ fn env() -> Result<Env> {
         admin,
         broker_pf: PortForward::start("broker", 8443)?,
         fake_llm_pf: PortForward::start("fake-llm", 8080)?,
-        _coord_pf: coord_pf,
+        coord_pf,
+        credential_file,
+        binary,
         _cleanup: Cleanup,
         _serial: serial,
     })
@@ -130,9 +143,20 @@ impl Env {
         v["ends"].as_array().cloned().ok_or_else(|| anyhow!("no ends array: {v}"))
     }
 
+    /// Row state plus the Job's status and its pods (so a Job that never appears or never starts is named, e.g. Pending /
+    /// ImagePullBackOff). Never fails: a probe error is the text.
     fn describe(&self, id: &str) -> String {
-        psql_scalar(&format!("SELECT status || ' / ' || delivery_status || ' / reaped=' || (job_reaped_at IS NOT NULL) FROM task WHERE id = '{id}'"))
-            .unwrap_or_else(|e| format!("(unreadable: {e:#})"))
+        let row = psql_scalar(&format!("SELECT status || ' / ' || delivery_status || ' / reaped=' || (job_reaped_at IS NOT NULL) FROM task WHERE id = '{id}'"))
+            .unwrap_or_else(|e| format!("(unreadable: {e:#})"));
+        let job = kubectl(&["-n", NAMESPACE, "get", "job", &format!("kubeclaw-bg-{id}"), "-o", "jsonpath={.status}"]).unwrap_or_else(|e| format!("(no Job: {e:#})"));
+        let pods = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", &format!("job-name=kubeclaw-bg-{id}"), "-o", "wide"]).unwrap_or_else(|e| format!("(pods unreadable: {e:#})"));
+        format!("row: {row}; job status: {job}; pods: {pods}")
+    }
+
+    /// Every `/unsolicited` End whose text carries the framing header of task `id` (empty after `skip`).
+    fn follow_ups(&self, id: &str, skip: usize) -> Result<Vec<Value>> {
+        let h = format!("[background task {id} ");
+        Ok(self.unsolicited()?.into_iter().skip(skip).filter(|e| e["text"].as_str().is_some_and(|t| t.contains(&h))).collect())
     }
 }
 
@@ -149,6 +173,7 @@ fn a_background_tool_completes_end_to_end_and_the_reaper_deletes_the_job() -> Re
     let id = Env::handle(&reply)?;
     // The turn returned at once: the Job exists, labelled, with the effective deadline and the TTL; the row is running.
     wait_for("the Job to exist", || env.describe(&id), || Ok(env.job_exists(&id)?.then_some(())))?;
+    assert_eq!(env.column(&id, "status")?, "running", "the turn returned while the task is still running");
     let name = format!("kubeclaw-bg-{id}");
     let job: Value = serde_json::from_str(&kubectl(&["-n", NAMESPACE, "get", "job", &name, "-o", "json"])?)?;
     assert_eq!(job["spec"]["activeDeadlineSeconds"], 300);
@@ -201,8 +226,7 @@ fn cancel_deletes_the_job_and_delivers_nothing_while_a_completing_job_does_deliv
 
 #[test]
 fn a_coordinator_restart_mid_job_does_not_kill_it_and_the_result_is_delivered_once() -> Result<()> {
-    let env = env()?;
-    let before = env.unsolicited()?.len();
+    let mut env = env()?;
     let id = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 60}))?)?;
     let name = format!("kubeclaw-bg-{id}");
     // Wait until the Job is FED (the annotation is the proof the invocation reached stdin).
@@ -212,13 +236,22 @@ fn a_coordinator_restart_mid_job_does_not_kill_it_and_the_result_is_delivered_on
     })?;
     // A graceful `Recreate` rollout. The JobCleanupGuard regression guard: the Job must survive it.
     restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
-    assert!(env.job_exists(&id)?, "the rollout must NOT delete an in-flight background Job (mutation 9)");
-    let header = format!("[background task {id} from tool slow finished: completed;");
-    wait_for("the follow-up after the restart", || env.describe(&id), || {
-        Ok(env.unsolicited()?.into_iter().skip(before).find(|e| e["text"].as_str().is_some_and(|t| t.contains(&header))))
+    // The Job survived the rollout AND is still running (a finished Job also "exists" until its TTL): the row is running and
+    // the Job has not completed or failed.
+    assert!(env.job_exists(&id)?, "the rollout must NOT delete an in-flight background Job (mutation 9): {}", env.describe(&id));
+    assert_eq!(env.column(&id, "status")?, "running", "still running across the restart: {}", env.describe(&id));
+    let job_status: Value = serde_json::from_str(&kubectl(&["-n", NAMESPACE, "get", "job", &name, "-o", "jsonpath={.status}"])?)
+        .context("the Job's .status was not JSON")?;
+    assert!(job_status["succeeded"].is_null() && job_status["failed"].is_null(), "the Job already finished: {job_status}");
+    // The old port-forward and adapter died with the old coordinator pod: replace BOTH (same credential file), then read the
+    // NEW adapter's /unsolicited (the coordinator redelivers with backoff, so a late-registering adapter still gets it).
+    env.coord_pf = PortForward::start("coordinator", 9000)?;
+    env.adapter = ChannelHttpProcess::start(&env.binary, &format!("http://127.0.0.1:{}", env.coord_pf.local_port), CHANNEL, &env.credential_file)?;
+    wait_for("the follow-up after the restart (at the NEW adapter)", || env.describe(&id), || {
+        Ok(env.follow_ups(&id, 0)?.into_iter().find(|e| e["text"].as_str().is_some_and(|t| t.contains("finished: completed;"))))
     })?;
-    let n = env.unsolicited()?.iter().skip(before).filter(|e| e["text"].as_str().is_some_and(|t| t.contains(&header))).count();
-    assert_eq!(n, 1, "delivered exactly once");
+    let n = env.follow_ups(&id, 0)?.len();
+    assert_eq!(n, 1, "delivered exactly once: {:?}", env.follow_ups(&id, 0));
     Ok(())
 }
 
@@ -226,6 +259,15 @@ fn a_coordinator_restart_mid_job_does_not_kill_it_and_the_result_is_delivered_on
 fn a_job_past_its_deadline_times_out_with_the_timeout_text_and_is_deleted() -> Result<()> {
     let env = env()?;
     // The seeded manifest allows 300 s; shorten THIS tool's declaration to 20 s for the test (re-seed on conflict).
+    struct RestoreDeadline;
+    impl Drop for RestoreDeadline {
+        fn drop(&mut self) {
+            if let Err(e) = psql_scalar("UPDATE tool_manifest SET background_deadline_seconds = 300 WHERE name = 'slow'") {
+                eprintln!("could not restore the slow tool's deadline: {e:#}");
+            }
+        }
+    }
+    let _restore = RestoreDeadline;
     psql_scalar("UPDATE tool_manifest SET background_deadline_seconds = 20 WHERE name = 'slow'")?;
     let before = env.unsolicited()?.len();
     let id = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 300}))?)?;
@@ -236,9 +278,9 @@ fn a_job_past_its_deadline_times_out_with_the_timeout_text_and_is_deleted() -> R
     let text = end["text"].as_str().unwrap();
     // Either the sweeper (timed_out) or Kubernetes' DeadlineExceeded (failed) won the race: both are acceptable.
     assert!(text.contains("finished: timed_out;") || text.contains("finished: failed;"), "{text}");
-    assert!(matches!(env.column(&id, "status")?.as_str(), "timed_out" | "failed"));
+    let status = env.column(&id, "status")?;
+    assert!(matches!(status.as_str(), "timed_out" | "failed"), "status after the deadline: {status}");
     wait_for("the Job to be gone", || env.describe(&id), || Ok((!env.job_exists(&id)?).then_some(())))?;
-    psql_scalar("UPDATE tool_manifest SET background_deadline_seconds = 300 WHERE name = 'slow'")?;
     Ok(())
 }
 
@@ -246,22 +288,39 @@ fn a_job_past_its_deadline_times_out_with_the_timeout_text_and_is_deleted() -> R
 fn a_background_job_reaches_the_llm_as_the_user_and_is_refused_after_a_cancel() -> Result<()> {
     let env = env()?;
     let principal = psql_scalar(&format!("SELECT id FROM \"user\" WHERE username = '{USER}'"))?;
-    psql_scalar(&format!("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ('{principal}', 'llm_call', 100, 100, 0) ON CONFLICT DO NOTHING"))?;
+    // A fresh principal-wide bucket (no refill): every chat call the mock LLM sees costs the user exactly one token.
+    psql_scalar(&format!("DELETE FROM quota_bucket WHERE principal = '{principal}' AND kind = 'llm_call'"))?;
+    psql_scalar(&format!("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ('{principal}', 'llm_call', 100, 100, 0)"))?;
     let chat_calls = |env: &Env| -> Result<usize> {
         Ok(fake_llm_call_list(env.fake_llm_pf.local_port)?.iter().filter(|c| c["path"].as_str() == Some("/v1/chat/completions")).count())
     };
+    let bucket = || -> Result<f64> {
+        let raw = psql_scalar(&format!("SELECT tokens::float8 FROM quota_bucket WHERE principal = '{principal}' AND kind = 'llm_call' AND channel_instance_id IS NULL"))?;
+        raw.parse::<f64>().with_context(|| format!("no principal-wide llm_call bucket (psql returned {raw:?})"))
+    };
     let calls_before = chat_calls(&env)?;
+    let before = env.unsolicited()?.len();
     let id = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 120, "llm": true}))?)?;
     wait_for("a chat call from the Job", || env.describe(&id), || Ok((chat_calls(&env)? > calls_before).then_some(())))?;
-    let tokens: f64 = psql_scalar(&format!("SELECT tokens::float8 FROM quota_bucket WHERE principal = '{principal}' AND kind = 'llm_call' AND channel_instance_id IS NULL"))?.parse()?;
-    assert!(tokens < 100.0, "the ORIGINAL principal's llm_call bucket moved: {tokens}");
-    // Cancel mid-run: the pod's NEXT call (it calls once a second) is refused task_ended before the reaper deletes the Job.
+    // Cancel mid-run: the pod calls every ~250 ms, so a call is refused task_ended long before the reaper (5 s tick) deletes the Job.
     env.admin.json(&["task", "cancel", &id])?;
-    wait_for("a task_ended refusal for the Job's token", || env.describe(&id), || {
+    wait_for("a task_ended refusal for the Job's token (if the Job vanished first, the vehicle did not call fast enough or the reaper won)", || env.describe(&id), || {
         let n = psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE verdict = 'deny' AND via = 'tool:slow' AND reason LIKE '%task_ended%' AND principal = '{principal}'"))?;
         Ok((n.parse::<i64>()? >= 1).then_some(()))
     })?;
     assert_eq!(env.column(&id, "status")?, "cancelled");
+    wait_for("the Job to be reaped", || env.describe(&id), || Ok((!env.job_exists(&id)?).then_some(())))?;
+    // Billed to the ORIGINAL user, exactly once per call the mock LLM saw (refused calls never reach it and cost nothing).
+    let seen = chat_calls(&env)? - calls_before;
+    assert!(seen >= 1, "positive control: the Job's calls reached the mock LLM");
+    let tokens = bucket()?;
+    assert!((tokens - (100.0 - seen as f64)).abs() < 1e-6, "the user's llm_call bucket should be 100 - {seen} (mock LLM chat calls), got {tokens}");
+    let channel_rows = psql_scalar(&format!("SELECT count(*) FROM quota_bucket WHERE principal = '{principal}' AND kind = 'llm_call' AND channel_instance_id IS NOT NULL AND tokens < capacity"))?;
+    assert_eq!(channel_rows, "0", "no per-channel llm_call bucket was charged");
+    // The cancelled task produces no follow-up. Positive control: a short job that completes DOES deliver, so the channel works.
+    let id2 = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 2, "echo": "control"}))?)?;
+    wait_for("the control job's follow-up", || env.describe(&id2), || Ok(env.follow_ups(&id2, before)?.into_iter().next()))?;
+    assert!(env.follow_ups(&id, before)?.is_empty(), "a cancelled task delivers nothing: {:?}", env.follow_ups(&id, before));
     Ok(())
 }
 
@@ -288,11 +347,16 @@ fn the_global_cap_refuses_the_next_start_and_creates_no_job() -> Result<()> {
     for _ in 0..4 {
         ids.push(Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 300}))?)?);
     }
-    let jobs_before = bg_jobs()?.len();
-    assert!(jobs_before >= 4, "positive control: the cap's worth of Jobs exists ({jobs_before})");
+    // Jobs are created asynchronously by the supervisor: wait until the four NAMED Jobs exist (the positive control).
+    let want: std::collections::BTreeSet<String> = ids.iter().map(|id| format!("kubeclaw-bg-{id}")).collect();
+    let jobs_before = wait_for("the four named Jobs to exist", || format!("want {want:?}, have {:?}", bg_jobs()), || {
+        let have: std::collections::BTreeSet<String> = bg_jobs()?.into_iter().collect();
+        Ok(want.is_subset(&have).then_some(have))
+    })?;
     let reply = env.start(&unique("bgjob-conv"), json!({"seconds": 300}))?;
     assert!(reply.contains("background capacity reached, try later"), "{reply}");
-    assert_eq!(bg_jobs()?.len(), jobs_before, "no new Job");
+    let after: std::collections::BTreeSet<String> = bg_jobs()?.into_iter().collect();
+    assert_eq!(after, jobs_before, "no new Job was created for the refused start");
     let rows = psql_scalar("SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'")?;
     assert_eq!(rows, "4");
     for id in &ids {

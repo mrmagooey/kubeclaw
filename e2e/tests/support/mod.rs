@@ -2458,6 +2458,11 @@ pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
 /// overlay is applied only at cluster-up), its Role cannot `patch` jobs, or `tool-slow:e2e` was never built.
 pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
     let env = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[*].name}"])?;
+    let max = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_BACKGROUND_JOBS_MAX\")].value}"])?;
+    ensure!(
+        max.trim() == "4",
+        "PRECONDITION: KUBECLAW_BACKGROUND_JOBS_MAX is {max:?}, the cap test needs \"4\": re-apply with `kubectl apply -k e2e/manifests` (`cd e2e && ./cluster-up.sh`)"
+    );
     ensure!(
         env.split_whitespace().any(|n| n == "KUBECLAW_BACKGROUND_JOBS_MAX"),
         "PRECONDITION: the coordinator has no KUBECLAW_BACKGROUND_JOBS_MAX: this cluster predates G5c -- rebuild and re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`) (env names seen: {env})"
@@ -2468,8 +2473,8 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
         can.trim() == "yes",
         "PRECONDITION: the coordinator ServiceAccount cannot patch jobs (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
     );
-    let inspect = Command::new("minikube")
-        .args(["-p", "kubeclaw-v2", "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
+    let inspect = Command::new("timeout")
+        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
         .output()
         .context("running `minikube ssh` to look for tool-slow:e2e")?;
     ensure!(
