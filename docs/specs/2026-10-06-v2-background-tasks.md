@@ -605,7 +605,7 @@ validation, work. No escalation guard (a cancel grants nothing).
   newest first; unknown `principal` username ⇒ 404; unknown `status` ⇒ 400).
   Each entry: `id`, `source`, `capability`, `external_id`, `principal`,
   `username`, `channel_instance`, `conversation_ref`, `origin_turn_id`,
-  `description`, `status`, `delivery`, `delivery_attempts`, `created_at`,
+  `description`, `status`, `delivery`, `delivery_attempts`, `delivery_reason`, `created_at`,
   `deadline_at`, `ended_at`, `delivered_at`, `cancelled_by`, `result_is_error`,
   `result_preview`, `nested_calls`.
 * `GET /admin/tasks/:id` → 200 the same entry plus `result_content` (the raw

@@ -4,13 +4,18 @@ mod common;
 
 use common::*;
 use kubeclaw_coordinator::llm::FakeLlm;
-use kubeclaw_coordinator::task::tools::{CancelTaskBuiltin, ListTasksBuiltin};
+use kubeclaw_coordinator::task::tools::{
+    CancelTaskBuiltin, ListTasksBuiltin, CANCEL_TASK_TOOL, LIST_TASKS_TOOL,
+};
 use kubeclaw_coordinator::task::{task_tick_and_wait, NO_SUCH_TASK};
+use kubeclaw_coordinator::turn::tools::{authorize_tool, visible_tool_list};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::{run_turn, FakeCapability, TurnContext};
+use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::{load_or_create_conversation, ConversationId};
 use kubeclaw_store::task::{self, CompleteOutcome, DeliveryStatus, TaskStatus};
 use kubeclaw_store::PrincipalId;
+use kubeclaw_test_support::fixtures::widen_unverified_ceiling;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -355,4 +360,152 @@ async fn cancel_task_results_and_refusals_reach_the_model_as_text_through_run_tu
             .status,
         TaskStatus::Running
     );
+}
+
+/// What the model is offered for `ctx`, from the real `visible_tool_list` (both task tools registered).
+async fn visible_names(pool: &PgPool, ctx: &TurnContext) -> Vec<String> {
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let builtins: Vec<Arc<dyn BuiltinTool>> = vec![
+        Arc::new(ListTasksBuiltin::new(pool.clone())),
+        Arc::new(CancelTaskBuiltin::new(pool.clone())),
+    ];
+    let none = FakeCapability::new(vec![], HashMap::new());
+    let mut names: Vec<String> = visible_tool_list(
+        pool,
+        &policy,
+        ctx,
+        &builtins,
+        &none,
+        None,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|t| t.name)
+    .collect();
+    names.sort();
+    names
+}
+
+/// Mirrors G2's gating tests (schedule_lifecycle.rs): each task tool is invisible and refused without the grant,
+/// a grant on only the user or only the channel is not enough, and an unverified channel is refused until the
+/// ceiling is widened (positive controls throughout).
+#[tokio::test]
+async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified_ceiling() {
+    let t = world().await;
+    let policy = SqlPolicyEngine::new(t.pool.clone());
+    let carol = insert_user(&t.pool, "carol").await;
+    let ctx_alice = turn_ctx(&t.pool, t.alice, "chan-1", "c1").await;
+    let ctx_carol = turn_ctx(&t.pool, carol, "chan-1", "c1").await;
+    for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
+        assert!(
+            !authorize_tool(&policy, &ctx_alice, tool).await.unwrap(),
+            "{tool}: no grants"
+        );
+    }
+    assert!(
+        visible_names(&t.pool, &ctx_alice).await.is_empty(),
+        "no grants, nothing visible"
+    );
+    for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
+        let resource = format!("tool:{tool}");
+        // User-only: carol holds the user grant, the channel does not.
+        grant_role(&t.pool, "user", &carol.0.to_string(), "invoke", &resource).await;
+        assert!(
+            !authorize_tool(&policy, &ctx_carol, tool).await.unwrap(),
+            "{tool}: user-only is not enough"
+        );
+        assert!(!visible_names(&t.pool, &ctx_carol)
+            .await
+            .contains(&tool.to_string()));
+        // Channel-only: the channel grant arrives, alice has no user grant.
+        grant_role(&t.pool, "channel_instance", "chan-1", "invoke", &resource).await;
+        assert!(
+            !authorize_tool(&policy, &ctx_alice, tool).await.unwrap(),
+            "{tool}: channel-only is not enough"
+        );
+        assert!(!visible_names(&t.pool, &ctx_alice)
+            .await
+            .contains(&tool.to_string()));
+        // Positive control: user AND channel.
+        assert!(
+            authorize_tool(&policy, &ctx_carol, tool).await.unwrap(),
+            "{tool}: both grants allow"
+        );
+        assert!(visible_names(&t.pool, &ctx_carol)
+            .await
+            .contains(&tool.to_string()));
+    }
+    // Dispatch-time: a refused cancel_task never runs, whatever the model asks for (the ungranted alice).
+    let running = make(&t, t.alice, "c1", "gated", None).await;
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("g1", CANCEL_TASK_TOOL, json!({"task_id": running.id.0})),
+        done(),
+    ]));
+    let mut deps = rich_deps(
+        t.pool.clone(),
+        llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        Arc::new(RecordingSink::default()),
+    );
+    deps.builtins = vec![Arc::new(CancelTaskBuiltin::new(t.pool.clone()))];
+    run_turn(
+        &deps,
+        ctx_for(t.alice, "c1", t.conv),
+        Some("cancel".into()),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(result_text(&llm.requests()[1], "g1").contains("unknown tool"));
+    assert_eq!(
+        task::get_task(&t.pool, running.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Running
+    );
+    // Alice finally holds both grants for both tools: allowed (positive control for the dispatch above).
+    for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
+        grant_role(
+            &t.pool,
+            "user",
+            &t.alice.0.to_string(),
+            "invoke",
+            &format!("tool:{tool}"),
+        )
+        .await;
+        assert!(authorize_tool(&policy, &ctx_alice, tool).await.unwrap());
+    }
+
+    // Unverified channel: granted on both sides, still refused until the ceiling is widened per tool.
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ('unverified-type', $1, 'brokered', 'none', '{}'::jsonb)")
+        .bind(format!("registry.example/u@sha256:{}", "0".repeat(64))).execute(&t.pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config) VALUES ('chan-u', 'unverified-type', '{}'::jsonb)").execute(&t.pool).await.unwrap();
+    let ctx_u = turn_ctx(&t.pool, t.alice, "chan-u", "c1").await;
+    for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
+        grant_both(&t.pool, &t.alice, "chan-u", &format!("tool:{tool}")).await;
+    }
+    assert!(
+        visible_names(&t.pool, &ctx_u).await.is_empty(),
+        "the unverified ceiling caps both tools"
+    );
+    for tool in [LIST_TASKS_TOOL, CANCEL_TASK_TOOL] {
+        assert!(
+            !authorize_tool(&policy, &ctx_u, tool).await.unwrap(),
+            "{tool}: unverified"
+        );
+    }
+    widen_unverified_ceiling(&t.pool, &format!("tool:{LIST_TASKS_TOOL}")).await;
+    assert_eq!(
+        visible_names(&t.pool, &ctx_u).await,
+        vec![LIST_TASKS_TOOL.to_string()]
+    );
+    widen_unverified_ceiling(&t.pool, &format!("tool:{CANCEL_TASK_TOOL}")).await;
+    assert_eq!(visible_names(&t.pool, &ctx_u).await.len(), 2);
+    assert!(authorize_tool(&policy, &ctx_u, CANCEL_TASK_TOOL)
+        .await
+        .unwrap());
 }

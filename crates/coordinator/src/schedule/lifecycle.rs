@@ -45,7 +45,7 @@ the second fails both schedules stay active.";
 
 /// First 499 characters plus `…` when `text` is longer than 500 characters
 /// (so the result is at most 500 characters). Counts characters, never bytes.
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     if text.chars().count() <= MODEL_TEXT_MAX_CHARS {
         return text.to_string();
     }

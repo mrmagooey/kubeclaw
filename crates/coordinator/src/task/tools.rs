@@ -13,8 +13,9 @@ use serde::Deserialize;
 
 pub const LIST_TASKS_TOOL: &str = "kubeclaw/list_tasks";
 pub const CANCEL_TASK_TOOL: &str = "kubeclaw/cancel_task";
-pub const MODEL_LIST_MAX: usize = 50;
-pub const MODEL_TEXT_MAX_CHARS: usize = 500;
+// One limit and one clipper for every model-facing list (G2's schedule tools and these).
+use crate::schedule::lifecycle::clip;
+pub use crate::schedule::lifecycle::{MODEL_LIST_MAX, MODEL_TEXT_MAX_CHARS};
 
 const LIST_DESCRIPTION: &str = "List the background tasks started in THIS conversation (at most 50; running ones first, \
 then finished ones, newest first within each). Each entry has `id`, `capability`, `description`, `status` \
@@ -28,16 +29,6 @@ kubeclaw/list_tasks or from the task's start message). Cancelling a task that is
 the reply has `already_finished: true` and the task's actual status (it is never reported as cancelled), and a \
 result that has not been delivered yet still arrives. A cancelled task never delivers a result; the capability is \
 told best-effort and may keep working.";
-
-/// First 499 characters plus `…` when `text` is longer than 500 characters. Counts characters, never bytes.
-fn clip(text: &str) -> String {
-    if text.chars().count() <= MODEL_TEXT_MAX_CHARS {
-        return text.to_string();
-    }
-    let mut clipped: String = text.chars().take(MODEL_TEXT_MAX_CHARS - 1).collect();
-    clipped.push('…');
-    clipped
-}
 
 /// The model's view of one task: NO result text, no principal, no capability-chosen id, no bookkeeping.
 pub(crate) fn render_task(row: &TaskRow) -> serde_json::Value {

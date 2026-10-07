@@ -1941,13 +1941,6 @@ mod tests {
         let _ = err;
     }
 
-    /// Follow-up fix: a failure on the SECOND attachment (after the first
-    /// has already been written successfully) must clean up the first
-    /// attachment's file too, not just avoid writing a manifest -- a
-    /// failed run leaves the directory as it started, not a partial
-    /// write. Triggers the failure by pre-creating a file at the second
-    /// attachment's own generated path, so its `create_new` fails exactly
-    /// like a real collision would.
     /// G5a's lesson: green tests are not a wired binary. `main` must register both task tools and spawn the
     /// scheduler loop (whose tick runs `task::task_tick`, proven by
     /// `the_scheduler_tick_also_runs_the_task_tick`).
@@ -1964,6 +1957,13 @@ mod tests {
         }
     }
 
+    /// Follow-up fix: a failure on the SECOND attachment (after the first
+    /// has already been written successfully) must clean up the first
+    /// attachment's file too, not just avoid writing a manifest -- a
+    /// failed run leaves the directory as it started, not a partial
+    /// write. Triggers the failure by pre-creating a file at the second
+    /// attachment's own generated path, so its `create_new` fails exactly
+    /// like a real collision would.
     #[test]
     fn unpack_workspace_cleans_up_an_already_written_file_when_a_later_attachment_fails() {
         let dir = tempfile::tempdir().unwrap();

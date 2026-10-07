@@ -22,6 +22,12 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
     (status, String::new())
 }
 
+/// A store failure becomes a bodiless 500; the cause is logged, never sent to the client.
+fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
+    tracing::error!(error = %e, "admin task route failed");
+    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ListTasksQuery {
     principal: Option<String>,
@@ -97,7 +103,7 @@ pub async fn list_tasks_route(
                     .bind(username)
                     .fetch_optional(&state.pool)
                     .await
-                    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+                    .map_err(internal)?;
             Some(PrincipalId(
                 id.ok_or_else(|| no_body(StatusCode::NOT_FOUND))?,
             ))
@@ -106,7 +112,7 @@ pub async fn list_tasks_route(
     };
     let mut rows = task::list_tasks_admin(&state.pool, filter, status, limit + 1, offset)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(internal)?;
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     Ok(Json(serde_json::json!({
@@ -131,14 +137,14 @@ pub async fn get_task_route(
     let id = parse_id(&id)?;
     let row = task::get_task(&state.pool, id)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(internal)?
         .ok_or_else(|| no_body(StatusCode::NOT_FOUND))?;
     let username: Option<String> =
         sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
             .bind(row.principal.0)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(internal)?;
     let mut v = task_json(&TaskRow {
         username,
         ..row.clone()
@@ -167,7 +173,7 @@ pub async fn cancel_task_route(
     let id = parse_id(&id)?;
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(internal)?;
     let (status, already_finished) = match outcome {
         CancelTaskOutcome::Cancelled => {
             if let Ok(Some(row)) = task::get_task(&state.pool, id).await {
