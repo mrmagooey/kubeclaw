@@ -11,7 +11,8 @@ rules:
   # Job lifecycle: create a tool invocation, await it, reap it (M2a spec §5).
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "watch", "delete"]
+    # G5c: PATCH marks a background Job fed (kubeclaw.io/fed) once its invocation was written to stdin.
+    verbs: ["create", "get", "list", "watch", "delete", "patch"]
   # Pod status: a Job's own status.succeeded/failed only tells the coordinator
   # pass/fail, not *why* — reading the child Pod's phase and container
   # termination state is what "awaits its result" (M2a spec §5) means in

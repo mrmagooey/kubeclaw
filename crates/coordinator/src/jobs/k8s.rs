@@ -8,18 +8,19 @@
 //! measured, not guessed".
 
 use super::{
-    credential_ids, tail, JobResult, JobRunner, ToolInvocation, ToolManifestRow,
-    WorkspaceAttachment, TOOL_DELEGATION_MOUNT_PATH, TOOL_IDENTITY_MOUNT_PATH,
-    TOOL_TOKEN_MOUNT_PATH,
+    credential_ids, tail, BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner,
+    StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment, TOOL_DELEGATION_MOUNT_PATH,
+    TOOL_IDENTITY_MOUNT_PATH, TOOL_TOKEN_MOUNT_PATH,
 };
 use anyhow::Context;
 use async_trait::async_trait;
 use k8s_openapi::api::batch::v1::Job as K8sJob;
 use k8s_openapi::api::core::v1::{Pod, Secret};
-use kube::api::{Api, AttachParams, DeleteParams, LogParams, PostParams};
+use kube::api::{Api, AttachParams, DeleteParams, LogParams, Patch, PatchParams, PostParams};
 use kube::core::params::PropagationPolicy;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
+use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -33,6 +34,31 @@ use tokio::time::{sleep, timeout};
 /// than relying on either alone.
 pub(crate) const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The log read cap (spec §11): 8 MiB deliberately stays under kubelet's default `containerLogMaxSize` (10 Mi).
+pub(crate) const BACKGROUND_LOG_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const BACKGROUND_JOB_TTL_SECONDS: i64 = 3600;
+/// Set (merge PATCH) on the Job once its invocation was written to stdin. "fed" is exactly the string `true`.
+pub(crate) const FED_ANNOTATION: &str = "kubeclaw.io/fed";
+
+pub(crate) fn bg_job_name(task: TaskId) -> String {
+    format!("kubeclaw-bg-{}", task.0)
+}
+
+pub(crate) fn bg_secret_name(task: TaskId) -> String {
+    format!("kubeclaw-bg-token-{}", task.0)
+}
+
+/// `deadline + 60 s`, NO clamp (D10): the pod's `activeDeadlineSeconds` is the kill switch if the coordinator is down.
+pub(crate) fn background_token_ttl(deadline_seconds: u64) -> Duration {
+    Duration::from_secs(deadline_seconds) + crate::config::BACKGROUND_TOKEN_SLACK
+}
+
+/// The two lifecycle inputs `build_job_spec_with` needs for a background Job.
+pub struct BackgroundSpec {
+    pub task_id: String,
+    pub deadline_seconds: u64,
+}
 
 /// A11: bounds the attach+feed step for the workspace init container
 /// specifically, independent of the per-attempt outer timeout -- a
@@ -407,9 +433,11 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 // honest shape of "every distinct per-call input this JSON needs" -- a params
 // struct would just move the same 10 fields one level out with no behavior
 // change, and the single production caller is `attempt`; revisit if an
-// eleventh shows up.
+// eleventh shows up. (The twelfth, `bg`, is `build_job_spec_with`'s: the
+// foreground `build_job_spec` below stays an 11-argument wrapper so its many
+// test call sites are untouched.)
 #[allow(clippy::too_many_arguments)]
-pub fn build_job_spec(
+pub fn build_job_spec_with(
     namespace: &str,
     job_id: &str,
     tool: &ToolManifestRow,
@@ -451,8 +479,16 @@ pub fn build_job_spec(
     delegation_mounted: bool,
     // Spec §3.5: true when the per-job Secret carries an `identity` key.
     identity_mounted: bool,
+    // G5c: `Some` makes this a background Job (deterministic name, labels, TTL, the effective deadline).
+    bg: Option<&BackgroundSpec>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
-    let name = job_name(&tool.name, &inv.turn_id, job_id);
+    let name = match bg {
+        Some(b) => format!("kubeclaw-bg-{}", b.task_id),
+        None => job_name(&tool.name, &inv.turn_id, job_id),
+    };
+    let active_deadline = bg.map_or(i64::from(tool.timeout_seconds), |b| {
+        b.deadline_seconds as i64
+    });
 
     let mut volumes = vec![serde_json::json!({
         "name": "token",
@@ -598,13 +634,13 @@ pub fn build_job_spec(
         pod_spec["initContainers"] = serde_json::json!(init_containers);
     }
 
-    let job_json = serde_json::json!({
+    let mut job_json = serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": { "name": name, "namespace": namespace },
         "spec": {
             "backoffLimit": 0,
-            "activeDeadlineSeconds": tool.timeout_seconds,
+            "activeDeadlineSeconds": active_deadline,
             "template": {
                 "metadata": {
                     // `kubeclaw.io/workload: "true"` is load-bearing, not
@@ -627,7 +663,190 @@ pub fn build_job_spec(
         }
     });
 
+    if let Some(b) = bg {
+        job_json["metadata"]["labels"] = serde_json::json!({
+            "kubeclaw.io/source": "background",
+            "kubeclaw.io/task-id": b.task_id,
+            "kubeclaw.io/tool": tool.name,
+        });
+        job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(BACKGROUND_JOB_TTL_SECONDS);
+    }
+
     serde_json::from_value(job_json).context("building Job spec")
+}
+
+/// The foreground Job spec: `build_job_spec_with` without a background part.
+#[allow(clippy::too_many_arguments)]
+pub fn build_job_spec(
+    namespace: &str,
+    job_id: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    token_secret_name: &str,
+    base_url_envs: &BTreeMap<String, String>,
+    dns_ip: &str,
+    workspace_init_image: &str,
+    workspace_attachments_total_bytes: Option<u64>,
+    delegation_mounted: bool,
+    identity_mounted: bool,
+) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
+    build_job_spec_with(
+        namespace,
+        job_id,
+        tool,
+        inv,
+        token_secret_name,
+        base_url_envs,
+        dns_ip,
+        workspace_init_image,
+        workspace_attachments_total_bytes,
+        delegation_mounted,
+        identity_mounted,
+        None,
+    )
+}
+
+/// The token Secret of a background Job: garbage-collected with the Job. NO `blockOwnerDeletion`: it would need
+/// `jobs/finalizers` permission under OwnerReferencesPermissionEnforcement (SD7).
+pub(crate) fn bg_secret_json(
+    namespace: &str,
+    secret: &str,
+    job: &str,
+    job_uid: &str,
+    string_data: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "v1", "kind": "Secret",
+        "metadata": {
+            "name": secret, "namespace": namespace,
+            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": job, "uid": job_uid, "controller": false}]
+        },
+        "stringData": string_data
+    })
+}
+
+enum MainState {
+    NotStarted,
+    Running,
+    Terminated {
+        exit_code: i32,
+        reason: Option<String>,
+    },
+}
+
+/// The main `tool` container's state. A terminated state with no `started_at` is the SYNTHETIC "killed before it ever
+/// ran" record (`ContainerStatusUnknown`), not a result (same discriminator as `container_has_really_run`).
+fn main_state(pod: &Pod) -> MainState {
+    let state = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|cs| cs.iter().find(|c| c.name == super::TOOL_CONTAINER_NAME))
+        .and_then(|c| c.state.as_ref());
+    match state {
+        Some(s) if s.running.is_some() => MainState::Running,
+        Some(s) => match s.terminated.as_ref() {
+            Some(t) if t.started_at.is_some() => MainState::Terminated {
+                exit_code: t.exit_code,
+                reason: t.reason.clone(),
+            },
+            _ => MainState::NotStarted,
+        },
+        None => MainState::NotStarted,
+    }
+}
+
+/// ONE pure classifier shared by the supervisor and the reconciler (SD4). `pods` is the Job's pod list (backoffLimit 0:
+/// at most one; the first is used).
+pub(crate) fn classify_background(job: Option<&K8sJob>, pods: &[Pod]) -> BgObservation {
+    let Some(job) = job else {
+        return BgObservation::Missing;
+    };
+    let fed = job
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(FED_ANNOTATION))
+        .is_some_and(|v| v == "true");
+    let conditions = job
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.as_deref())
+        .unwrap_or(&[]);
+    let cond = |t: &str| {
+        conditions
+            .iter()
+            .find(|c| c.type_ == t && c.status == "True")
+    };
+    // Row 3: a deadline kill is NOT reported as "tool exited 137": checked before everything else.
+    if cond("Failed").is_some_and(|c| c.reason.as_deref() == Some("DeadlineExceeded")) {
+        return BgObservation::DeadlineExceeded;
+    }
+    let terminal = cond("Complete").is_some() || cond("Failed").is_some();
+    if !terminal && job.metadata.deletion_timestamp.is_some() {
+        return BgObservation::Terminating;
+    }
+    let Some(pod) = pods.first() else {
+        return if terminal || fed {
+            BgObservation::PodLost
+        } else {
+            BgObservation::Pending { fed: false }
+        };
+    };
+    let phase = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.as_deref())
+        .unwrap_or("");
+    match main_state(pod) {
+        MainState::Terminated { exit_code, reason } => BgObservation::Finished {
+            exit_code,
+            reason,
+            fed,
+        },
+        MainState::Running => BgObservation::Running { fed },
+        MainState::NotStarted if terminal || phase == "Failed" => BgObservation::PodLost,
+        // Row 15 (P4): an unreachable node is not a lost pod by itself; the deadline bounds it.
+        MainState::NotStarted if phase == "Unknown" => {
+            if fed {
+                BgObservation::Running { fed: true }
+            } else {
+                BgObservation::Pending { fed: false }
+            }
+        }
+        MainState::NotStarted => BgObservation::Pending { fed },
+    }
+}
+
+pub(crate) fn log_read_to_result(
+    exit_code: i32,
+    reason: Option<&str>,
+    read: Result<String, kube::Error>,
+) -> anyhow::Result<JobResult> {
+    use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_OUTPUT_TOO_LARGE};
+    let too_large = || JobResult::Error {
+        exit_code: 1,
+        stderr_tail: TOOL_OUTPUT_TOO_LARGE.to_string(),
+    };
+    match read {
+        Ok(log) if log.len() > BACKGROUND_LOG_LIMIT_BYTES => Ok(too_large()),
+        Ok(log) => Ok(interpret_completion(exit_code, reason, &log, &log)),
+        // The log is gone with its pod: definitive.
+        Err(kube::Error::Api(e)) if e.code == 404 => Ok(JobResult::Error {
+            exit_code: 1,
+            stderr_tail: TOOL_COULD_NOT_BE_RUN.to_string(),
+        }),
+        // `limit_bytes` can cut inside a multi-byte character: the read then fails with the RAW bytes (P3). If those
+        // exceed the limit the log was too large; otherwise it is genuinely not UTF-8 (definitive, not a retry loop).
+        Err(kube::Error::FromUtf8(e)) if e.as_bytes().len() > BACKGROUND_LOG_LIMIT_BYTES => {
+            Ok(too_large())
+        }
+        Err(kube::Error::FromUtf8(_)) => Ok(JobResult::Error {
+            exit_code,
+            stderr_tail: "tool output was not valid UTF-8".to_string(),
+        }),
+        Err(e) => Err(anyhow::Error::new(e).context("reading the background Job's log")),
+    }
 }
 
 /// The container's `reason` (`ContainerStateTerminated.reason`) that means
@@ -825,6 +1044,42 @@ impl K8sJobRunner {
         }
     }
 
+    /// The config-only half of starting a tool Job (catalog envs, gateway fold, reserved-env refusal, embeddings/chat
+    /// URLs): every failure here is decided BEFORE anything is created. Shared by `attempt` and `start_bg`.
+    fn resolved_envs(&self, tool: &ToolManifestRow) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut base_url_envs = resolve_base_url_envs(&self.catalog, tool)?;
+        // Spec §4.6: a `uses.llm` tool also gets the gateway's base URL
+        // env. A missing gateway entry or a key collision fails only this
+        // call, like a dangling credential.
+        if tool.uses.llm {
+            fold_gateway_base_url_envs(&self.catalog, &mut base_url_envs)?;
+        }
+        // The delegation reaches the tool by secretKeyRef under its reserved names, and the
+        // embeddings URL is computed below; a catalog `base_url_envs` entry naming ANY of them
+        // would emit a duplicate, ambiguous env entry. Refused outright, before any Secret.
+        if let Some(reserved) = crate::jobs::RESERVED_DELEGATION_ENVS
+            .iter()
+            .find(|n| base_url_envs.contains_key(**n))
+        {
+            anyhow::bail!(
+                "env var '{reserved}' is reserved for the delegation token or the gateway URL but a catalog entry's base_url_envs sets it"
+            );
+        }
+        // A `uses.embeddings` / `uses.chat` tool gets the gateway base URL (computed, not folded).
+        for (declared, key, env_name) in [
+            (tool.uses.embeddings, "embeddings", EMBEDDINGS_BASE_URL_ENV),
+            (tool.uses.chat, "chat", CHAT_BASE_URL_ENV),
+        ] {
+            if declared {
+                base_url_envs.insert(
+                    env_name.to_string(),
+                    gateway_operation_base_url(&self.catalog, key)?,
+                );
+            }
+        }
+        Ok(base_url_envs)
+    }
+
     async fn attempt(
         &self,
         tool: &ToolManifestRow,
@@ -859,48 +1114,10 @@ impl K8sJobRunner {
         // fixture with an empty `credential_id` making dispatch fail with
         // "no catalog entry") -- before this fix, that killed the whole
         // turn instead of just this one tool call.
-        let mut base_url_envs = match resolve_base_url_envs(&self.catalog, tool) {
+        let base_url_envs = match self.resolved_envs(tool) {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
-        // Spec §4.6: a `uses.llm` tool also gets the gateway's base URL
-        // env. A missing gateway entry or a key collision fails only this
-        // call, like a dangling credential.
-        if tool.uses.llm {
-            if let Err(e) = fold_gateway_base_url_envs(&self.catalog, &mut base_url_envs) {
-                return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
-            }
-        }
-        // The delegation reaches the tool by secretKeyRef under its reserved names, and the
-        // embeddings URL is computed below; a catalog `base_url_envs` entry naming ANY of them
-        // would emit a duplicate, ambiguous env entry. Refused outright, before any Secret.
-        if let Some(reserved) = crate::jobs::RESERVED_DELEGATION_ENVS
-            .iter()
-            .find(|n| base_url_envs.contains_key(**n))
-        {
-            return Ok(tool_job_failed(
-                &job_name_for_log,
-                tool,
-                inv,
-                anyhow::anyhow!(
-                    "env var '{reserved}' is reserved for the delegation token or the gateway URL but a catalog entry's base_url_envs sets it"
-                ),
-            ));
-        }
-        // A `uses.embeddings` / `uses.chat` tool gets the gateway base URL (computed, not folded).
-        for (declared, key, env_name) in [
-            (tool.uses.embeddings, "embeddings", EMBEDDINGS_BASE_URL_ENV),
-            (tool.uses.chat, "chat", CHAT_BASE_URL_ENV),
-        ] {
-            if declared {
-                match gateway_operation_base_url(&self.catalog, key) {
-                    Ok(url) => {
-                        base_url_envs.insert(env_name.to_string(), url);
-                    }
-                    Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
-                }
-            }
-        }
 
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
@@ -1375,6 +1592,164 @@ impl K8sJobRunner {
     }
 }
 
+impl K8sJobRunner {
+    async fn start_bg(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        let (tool, inv) = (&req.tool, &req.inv);
+        let task_id = req.task.0.to_string();
+        let name = bg_job_name(req.task);
+        let secret_name = bg_secret_name(req.task);
+        let fail = |e: anyhow::Error| -> anyhow::Result<StartOutcome> {
+            Ok(StartOutcome::Failed(tool_job_failed(&name, tool, inv, e)))
+        };
+        let base_url_envs = match self.resolved_envs(tool) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let creds = match credential_ids(tool, &self.catalog) {
+            Ok(c) => c,
+            Err(e) => return fail(e),
+        };
+        // deadline + 60 s, NO clamp (`KeyRing::mint` applies only an overflow guard): the pod's own
+        // `activeDeadlineSeconds` is the kill switch if the coordinator is down.
+        let token = match self.keyring.mint(
+            &task_id,
+            &req.principal.0.to_string(),
+            &creds,
+            background_token_ttl(req.deadline_seconds),
+        ) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let total_bytes: u64 = req.attachments.iter().map(|a| a.bytes.len() as u64).sum();
+        let bg = BackgroundSpec {
+            task_id: task_id.clone(),
+            deadline_seconds: req.deadline_seconds,
+        };
+        let job_spec = match build_job_spec_with(
+            &self.namespace,
+            &task_id,
+            tool,
+            inv,
+            &secret_name,
+            &base_url_envs,
+            &self.dns_ip,
+            &self.workspace_init_image,
+            if req.attachments.is_empty() {
+                None
+            } else {
+                Some(total_bytes)
+            },
+            req.delegation.is_some(),
+            req.identity.is_some(),
+            Some(&bg),
+        ) {
+            Ok(j) => j,
+            Err(e) => return fail(e),
+        };
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        // The Job FIRST: the Secret needs its uid for the ownerReference. The pod waits in ContainerCreating until the
+        // Secret exists. NO JobCleanupGuard: a coordinator shutdown must not kill in-flight Jobs (D6). A refusal here
+        // (P6: e.g. a tool name that is not a valid label value, 422) is a failed start, never an Err.
+        let created = match jobs
+            .create(&PostParams::default(), &job_spec)
+            .await
+            .context("creating background tool Job")
+        {
+            Ok(j) => j,
+            Err(e) => return fail(e),
+        };
+        let Some(uid) = created.metadata.uid.clone() else {
+            return fail(anyhow::anyhow!("the created Job has no uid"));
+        };
+        let mut string_data = serde_json::json!({ "token": token });
+        if let Some(d) = &req.delegation {
+            string_data["delegation"] = serde_json::Value::String(d.clone());
+        }
+        if let Some(i) = &req.identity {
+            string_data["identity"] = serde_json::Value::String(i.clone());
+        }
+        let secret: Secret = match serde_json::from_value(bg_secret_json(
+            &self.namespace,
+            &secret_name,
+            &name,
+            &uid,
+            string_data,
+        )) {
+            Ok(s) => s,
+            Err(e) => return fail(e.into()),
+        };
+        if let Err(e) = secrets
+            .create(&PostParams::default(), &secret)
+            .await
+            .context("creating background token Secret")
+        {
+            return fail(e); // the Job is left for the reaper (the row goes failed)
+        }
+        if !req.attachments.is_empty() {
+            if let Some(failure) = self
+                .feed_workspace(&pods, &name, tool, inv, &req.attachments)
+                .await
+            {
+                return Ok(StartOutcome::Failed(failure));
+            }
+        }
+        let pod_name = match self.wait_for_pod(&pods, &name).await {
+            Ok(PodWait::Running(p)) => p,
+            Ok(PodWait::InitFailedAfterFeed {
+                pod_name,
+                exit_code,
+                reason,
+            }) => {
+                let log = self
+                    .fetch_container_log(&pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
+                    .await;
+                return Ok(StartOutcome::Failed(interpret_completion(
+                    exit_code,
+                    reason.as_deref(),
+                    &log,
+                    &log,
+                )));
+            }
+            Err(e) => return fail(e),
+        };
+        let payload = match serde_json::to_vec(inv) {
+            Ok(p) => p,
+            Err(e) => return fail(e.into()),
+        };
+        if let Err(e) = self
+            .attach_and_feed_stdin(&pods, &pod_name, super::TOOL_CONTAINER_NAME, &payload)
+            .await
+        {
+            return fail(e);
+        }
+        // ONLY after the stdin write (mutation 21): a crash before this PATCH fails a Job that may already have run
+        // (the safe direction, risk 198).
+        if let Err(e) = self.mark_fed(&name).await {
+            return fail(e);
+        }
+        Ok(StartOutcome::Fed)
+    }
+
+    async fn mark_fed(&self, job_name: &str) -> anyhow::Result<()> {
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let patch = serde_json::json!({"metadata": {"annotations": {FED_ANNOTATION: "true"}}});
+        jobs.patch(job_name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .context("marking the Job fed")?;
+        Ok(())
+    }
+
+    async fn pods_of(&self, job_name: &str) -> anyhow::Result<Vec<Pod>> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        Ok(pods
+            .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
+            .await?
+            .items)
+    }
+}
+
 #[async_trait]
 impl JobRunner for K8sJobRunner {
     async fn run(
@@ -1394,6 +1769,67 @@ impl JobRunner for K8sJobRunner {
         match overall {
             Ok(inner) => inner,
             Err(_) => Ok(JobResult::Timeout),
+        }
+    }
+
+    async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        self.start_bg(req).await
+    }
+
+    async fn observe_background(&self, task: TaskId) -> anyhow::Result<BgObservation> {
+        let name = bg_job_name(task);
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let job = match jobs.get(&name).await {
+            Ok(j) => Some(j),
+            Err(kube::Error::Api(e)) if e.code == 404 => None,
+            Err(e) => return Err(anyhow::Error::new(e).context("reading the background Job")), // never a state
+        };
+        let pods = if job.is_some() {
+            self.pods_of(&name).await?
+        } else {
+            Vec::new()
+        };
+        Ok(classify_background(job.as_ref(), &pods))
+    }
+
+    async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
+        let name = bg_job_name(task);
+        let pods = self.pods_of(&name).await?;
+        let Some(pod) = pods.first() else {
+            return Ok(JobResult::Error {
+                exit_code: 1,
+                stderr_tail: crate::task::background_text::TOOL_COULD_NOT_BE_RUN.to_string(),
+            });
+        };
+        let MainState::Terminated { exit_code, reason } = main_state(pod) else {
+            anyhow::bail!("the background Job's main container has not terminated");
+            // a racing observation: retried
+        };
+        let pod_name = pod.metadata.name.clone().context("pod had no name")?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let read = api
+            .logs(
+                &pod_name,
+                &LogParams {
+                    container: Some(super::TOOL_CONTAINER_NAME.to_string()),
+                    limit_bytes: Some(BACKGROUND_LOG_LIMIT_BYTES as i64 + 1), // +1: detects "more than the cap"
+                    ..LogParams::default()
+                },
+            )
+            .await;
+        log_read_to_result(exit_code, reason.as_deref(), read)
+    }
+
+    async fn delete_background(&self, task: TaskId) -> anyhow::Result<DeleteOutcome> {
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let params = DeleteParams {
+            propagation_policy: Some(PropagationPolicy::Background),
+            ..DeleteParams::default()
+        };
+        match jobs.delete(&bg_job_name(task), &params).await {
+            Ok(_) => Ok(DeleteOutcome::Deleted),
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(DeleteOutcome::NotFound),
+            Err(e) => Err(anyhow::Error::new(e).context("deleting the background Job")),
         }
     }
 }
@@ -3872,5 +4308,879 @@ mod mock_apiserver_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use crate::jobs::{BgObservation, JobResult, ToolInvocation, ToolManifestRow};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    const TASK: &str = "0b0f6a52-1111-4222-8333-444455556666";
+
+    fn tid() -> TaskId {
+        TaskId(uuid::Uuid::parse_str(TASK).unwrap())
+    }
+
+    fn tool() -> ToolManifestRow {
+        ToolManifestRow {
+            uses: Default::default(),
+            name: "scan_site".to_string(),
+            image: "example.com/scan@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            description: "scans".to_string(),
+            args_json_schema: json!({}),
+            credentials: vec![],
+            resources: json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            identity_claims: None,
+            background_deadline_seconds: Some(14_400),
+        }
+    }
+
+    fn inv() -> ToolInvocation {
+        ToolInvocation {
+            tool: "scan_site".into(),
+            arguments: json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        }
+    }
+
+    fn spec(bg: Option<&BackgroundSpec>) -> Value {
+        let job = build_job_spec_with(
+            "ns",
+            TASK,
+            &tool(),
+            &inv(),
+            &bg_secret_name(tid()),
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
+            false,
+            false,
+            bg,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn bgspec(d: u64) -> BackgroundSpec {
+        BackgroundSpec {
+            task_id: TASK.to_string(),
+            deadline_seconds: d,
+        }
+    }
+
+    #[test]
+    fn the_job_spec_uses_the_effective_deadline_not_timeout_seconds() {
+        let j = spec(Some(&bgspec(14_400)));
+        assert_eq!(
+            j["spec"]["activeDeadlineSeconds"], 14_400,
+            "the effective deadline, NOT timeout_seconds (30)"
+        );
+        assert_eq!(j["spec"]["ttlSecondsAfterFinished"], 3600);
+        assert_eq!(j["spec"]["backoffLimit"], 0);
+        for d in [1u64, 604_800] {
+            assert_eq!(
+                spec(Some(&bgspec(d)))["spec"]["activeDeadlineSeconds"],
+                d,
+                "boundary {d}"
+            );
+        }
+        // Positive control: the foreground spec is unchanged (timeout_seconds, no TTL, no Job labels).
+        let fg = spec(None);
+        assert_eq!(fg["spec"]["activeDeadlineSeconds"], 30);
+        assert!(fg["spec"].get("ttlSecondsAfterFinished").is_none());
+        assert!(fg["metadata"].get("labels").is_none());
+    }
+
+    #[test]
+    fn the_job_has_deterministic_names_labels_and_the_foreground_pod_template() {
+        let j = spec(Some(&bgspec(60)));
+        assert_eq!(j["metadata"]["name"], format!("kubeclaw-bg-{TASK}"));
+        assert_eq!(bg_job_name(tid()).len(), 48);
+        assert_eq!(bg_secret_name(tid()), format!("kubeclaw-bg-token-{TASK}"));
+        assert_eq!(bg_secret_name(tid()).len(), 54);
+        assert_eq!(
+            j["metadata"]["labels"],
+            json!({"kubeclaw.io/source": "background", "kubeclaw.io/task-id": TASK, "kubeclaw.io/tool": "scan_site"})
+        );
+        assert!(
+            j["metadata"].get("annotations").is_none(),
+            "kubeclaw.io/fed is absent until fed"
+        );
+        // The T3 posture: the pod template is BYTE-FOR-BYTE the foreground one (`workload=true` is load-bearing).
+        assert_eq!(j["spec"]["template"], spec(None)["spec"]["template"]);
+        assert_eq!(
+            j["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/workload"],
+            "true"
+        );
+        assert_eq!(
+            j["spec"]["template"]["spec"]["volumes"][0]["secret"]["secretName"],
+            bg_secret_name(tid())
+        );
+    }
+
+    #[test]
+    fn the_token_secret_is_owned_by_the_job_without_block_owner_deletion() {
+        let s = bg_secret_json(
+            "ns",
+            &bg_secret_name(tid()),
+            &bg_job_name(tid()),
+            "uid-123",
+            json!({"token": "t"}),
+        );
+        assert_eq!(s["metadata"]["name"], bg_secret_name(tid()));
+        assert_eq!(
+            s["metadata"]["ownerReferences"],
+            json!([{"apiVersion": "batch/v1", "kind": "Job", "name": bg_job_name(tid()), "uid": "uid-123", "controller": false}])
+        );
+        assert!(
+            s["metadata"]["ownerReferences"][0]
+                .get("blockOwnerDeletion")
+                .is_none(),
+            "SD7"
+        );
+        assert_eq!(s["stringData"], json!({"token": "t"}));
+    }
+
+    // ----- classify_background: one fixture per shape of spec §9.2 -----
+
+    fn job(annotations: Value, conditions: Value, deleting: bool) -> K8sJob {
+        let mut v = json!({"metadata": {"name": bg_job_name(tid())}, "spec": {"template": {"spec": {"containers": []}}}, "status": {"conditions": conditions}});
+        if !annotations.is_null() {
+            v["metadata"]["annotations"] = annotations;
+        }
+        if deleting {
+            v["metadata"]["deletionTimestamp"] = json!("2026-10-07T00:00:00Z");
+        }
+        serde_json::from_value(v).unwrap()
+    }
+    fn fed_ann() -> Value {
+        json!({"kubeclaw.io/fed": "true"})
+    }
+    fn cs(state: Value) -> Value {
+        json!([{"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}])
+    }
+    fn pod(phase: &str, statuses: Value) -> Pod {
+        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+        if !statuses.is_null() {
+            v["status"]["containerStatuses"] = statuses;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+    fn running() -> Value {
+        cs(json!({"running": {"startedAt": "2026-10-07T00:00:00Z"}}))
+    }
+    fn terminated(code: i32, reason: &str, started: bool) -> Value {
+        let mut t = json!({"exitCode": code, "reason": reason});
+        if started {
+            t["startedAt"] = json!("2026-10-07T00:00:00Z");
+            t["finishedAt"] = json!("2026-10-07T00:00:01Z");
+        }
+        cs(json!({"terminated": t}))
+    }
+    fn waiting(reason: &str) -> Value {
+        cs(json!({"waiting": {"reason": reason}}))
+    }
+    fn complete() -> Value {
+        json!([{"type": "Complete", "status": "True"}])
+    }
+    fn failed(reason: &str) -> Value {
+        json!([{"type": "Failed", "status": "True", "reason": reason}])
+    }
+    fn none() -> Value {
+        json!([])
+    }
+
+    #[test]
+    fn classify_background_maps_every_row_of_the_decision_table() {
+        use BgObservation::*;
+        let f = |fed: bool| if fed { fed_ann() } else { Value::Null };
+        // 1: a definitive 404.
+        assert_eq!(classify_background(None, &[]), Missing);
+        // 2: deletionTimestamp with no terminal condition.
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), true)),
+                &[pod("Running", running())]
+            ),
+            Terminating
+        );
+        // 3: DeadlineExceeded wins over a terminated container with exit 137 (and over a pod that is gone).
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), failed("DeadlineExceeded"), false)),
+                &[pod("Failed", terminated(137, "Error", true))]
+            ),
+            DeadlineExceeded
+        );
+        assert_eq!(
+            classify_background(Some(&job(f(true), failed("DeadlineExceeded"), false)), &[]),
+            DeadlineExceeded
+        );
+        // 4: Complete / Failed(other), main terminated, fed.
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), complete(), false)),
+                &[pod("Succeeded", terminated(0, "Completed", true))]
+            ),
+            Finished {
+                exit_code: 0,
+                reason: Some("Completed".into()),
+                fed: true
+            }
+        );
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), failed("BackoffLimitExceeded"), false)),
+                &[pod("Failed", terminated(1, "Error", true))]
+            ),
+            Finished {
+                exit_code: 1,
+                reason: Some("Error".into()),
+                fed: true
+            }
+        );
+        // 5: terminal and the pod is absent.
+        assert_eq!(
+            classify_background(Some(&job(f(true), complete(), false)), &[]),
+            PodLost
+        );
+        // 6 / 7: active, main terminated: fed -> Finished{fed:true}; NOT fed -> Finished{fed:false} (decide fails it).
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod("Running", terminated(0, "Completed", true))]
+            ),
+            Finished {
+                exit_code: 0,
+                reason: Some("Completed".into()),
+                fed: true
+            }
+        );
+        assert_eq!(
+            classify_background(
+                Some(&job(f(false), none(), false)),
+                &[pod("Running", terminated(0, "Completed", true))]
+            ),
+            Finished {
+                exit_code: 0,
+                reason: Some("Completed".into()),
+                fed: false
+            }
+        );
+        // 8: pod phase Failed with only the SYNTHETIC terminated state (started_at null): evicted / node shutdown.
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod(
+                    "Failed",
+                    terminated(137, "ContainerStatusUnknown", false)
+                )]
+            ),
+            PodLost
+        );
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod("Failed", Value::Null)]
+            ),
+            PodLost
+        );
+        // OOMKilled with a real termination record is a RESULT (exit 137), not a lost pod.
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod("Failed", terminated(137, "OOMKilled", true))]
+            ),
+            Finished {
+                exit_code: 137,
+                reason: Some("OOMKilled".into()),
+                fed: true
+            }
+        );
+        // 9 / 10: active, pod absent: fed -> PodLost; not fed -> Pending{fed:false}.
+        assert_eq!(
+            classify_background(Some(&job(f(true), none(), false)), &[]),
+            PodLost
+        );
+        assert_eq!(
+            classify_background(Some(&job(f(false), none(), false)), &[]),
+            Pending { fed: false }
+        );
+        // 11 / 12: Pending, ContainerCreating, ImagePullBackOff, Unschedulable: not fed -> Pending{false}; fed -> Pending{true}.
+        for w in [
+            "ContainerCreating",
+            "ImagePullBackOff",
+            "ErrImagePull",
+            "PodInitializing",
+        ] {
+            assert_eq!(
+                classify_background(
+                    Some(&job(f(false), none(), false)),
+                    &[pod("Pending", waiting(w))]
+                ),
+                Pending { fed: false },
+                "{w}"
+            );
+            assert_eq!(
+                classify_background(
+                    Some(&job(f(true), none(), false)),
+                    &[pod("Pending", waiting(w))]
+                ),
+                Pending { fed: true },
+                "{w} fed"
+            );
+        }
+        assert_eq!(
+            classify_background(
+                Some(&job(f(false), none(), false)),
+                &[pod("Pending", Value::Null)]
+            ),
+            Pending { fed: false },
+            "unschedulable: no container statuses yet"
+        );
+        // 13 / 14: main running.
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod("Running", running())]
+            ),
+            Running { fed: true }
+        );
+        assert_eq!(
+            classify_background(
+                Some(&job(f(false), none(), false)),
+                &[pod("Running", running())]
+            ),
+            Running { fed: false }
+        );
+        // 15: phase Unknown (node unreachable): never a lost pod by itself.
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod("Unknown", running())]
+            ),
+            Running { fed: true }
+        );
+        assert_eq!(
+            classify_background(
+                Some(&job(f(true), none(), false)),
+                &[pod("Unknown", Value::Null)]
+            ),
+            Running { fed: true }
+        );
+        assert_eq!(
+            classify_background(
+                Some(&job(f(false), none(), false)),
+                &[pod("Unknown", Value::Null)]
+            ),
+            Pending { fed: false }
+        );
+        // The annotation must be exactly "true" (a malformed value is NOT fed).
+        let odd = job(json!({"kubeclaw.io/fed": "True"}), none(), false);
+        assert_eq!(
+            classify_background(Some(&odd), &[pod("Running", running())]),
+            Running { fed: false }
+        );
+    }
+
+    // ----- log_read_to_result: the 8 MiB boundary, UTF-8 and the 404 / 5xx split -----
+
+    fn api_err(code: u16) -> kube::Error {
+        kube::Error::Api(kube::core::ErrorResponse {
+            status: "Failure".into(),
+            message: "m".into(),
+            reason: "r".into(),
+            code,
+        })
+    }
+
+    #[test]
+    fn the_log_boundary_is_exact_and_a_cut_multibyte_character_is_too_large_not_invalid_utf8() {
+        let json_of = |n: usize| {
+            let pad = n - r#"{"p":""}"#.len();
+            format!(r#"{{"p":"{}"}}"#, "a".repeat(pad))
+        };
+        let exact = json_of(BACKGROUND_LOG_LIMIT_BYTES);
+        assert_eq!(exact.len(), BACKGROUND_LOG_LIMIT_BYTES);
+        assert!(
+            matches!(
+                log_read_to_result(0, Some("Completed"), Ok(exact)).unwrap(),
+                JobResult::Ok(_)
+            ),
+            "exactly 8 MiB parses"
+        );
+        let over = json_of(BACKGROUND_LOG_LIMIT_BYTES + 1);
+        assert_eq!(
+            log_read_to_result(0, Some("Completed"), Ok(over)).unwrap(),
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "tool output too large".into()
+            },
+            "8 MiB + 1 byte"
+        );
+        // `limit_bytes` cut inside a multi-byte character: the read FAILS with FromUtf8 and carries the raw bytes.
+        let mut cut = vec![b'x'; BACKGROUND_LOG_LIMIT_BYTES];
+        cut.push(0xC3); // first byte of a two-byte character; the limit (LIMIT + 1) ends here
+        let e = kube::Error::FromUtf8(String::from_utf8(cut).unwrap_err());
+        assert_eq!(
+            log_read_to_result(0, None, Err(e)).unwrap(),
+            JobResult::Error { exit_code: 1, stderr_tail: "tool output too large".into() },
+            "a truncated oversized log is too large, never an 'invalid UTF-8' success-looking error"
+        );
+        // A genuinely invalid short log is a definitive error carrying the container's own exit code.
+        let bad = kube::Error::FromUtf8(String::from_utf8(vec![b'o', b'k', 0xFF]).unwrap_err());
+        assert_eq!(
+            log_read_to_result(0, None, Err(bad)).unwrap(),
+            JobResult::Error {
+                exit_code: 0,
+                stderr_tail: "tool output was not valid UTF-8".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_log_result_distinguishes_a_definitive_404_from_a_retryable_error_and_keeps_the_foreground_mapping(
+    ) {
+        let gone = log_read_to_result(0, None, Err(api_err(404))).unwrap();
+        assert_eq!(
+            gone,
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "the tool could not be run".into()
+            }
+        );
+        for code in [500u16, 503, 429, 403] {
+            assert!(
+                log_read_to_result(0, None, Err(api_err(code))).is_err(),
+                "{code} is retried, not a result"
+            );
+        }
+        assert_eq!(
+            log_read_to_result(0, None, Ok(r#"{"a": 1}"#.into())).unwrap(),
+            JobResult::Ok(json!({"a": 1}))
+        );
+        assert!(matches!(
+            log_read_to_result(0, None, Ok("not json".into())).unwrap(),
+            JobResult::Error { exit_code: 0, .. }
+        ));
+        assert!(
+            matches!(
+                log_read_to_result(0, None, Ok("{\"a\":1}\nWARN x".into())).unwrap(),
+                JobResult::Error { exit_code: 0, .. }
+            ),
+            "trailing garbage after the JSON"
+        );
+        assert!(
+            matches!(
+                log_read_to_result(0, None, Ok("{\"a\":1}\u{0}".into())).unwrap(),
+                JobResult::Error { exit_code: 0, .. }
+            ),
+            "a stray NUL"
+        );
+        match log_read_to_result(137, Some("OOMKilled"), Ok("partial".into())).unwrap() {
+            JobResult::Error {
+                exit_code: 137,
+                stderr_tail,
+            } => assert!(stderr_tail.contains("OOMKilled")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_coordinator_role_may_patch_jobs() {
+        let rbac = include_str!("../../../../deploy/base/coordinator-rbac.yaml");
+        let after = rbac
+            .split("resources: [\"jobs\"]")
+            .nth(1)
+            .expect("the jobs rule");
+        let verbs = after
+            .lines()
+            .find(|l| l.contains("verbs:"))
+            .expect("its verbs");
+        for v in ["create", "get", "list", "watch", "delete", "patch"] {
+            assert!(
+                verbs.contains(&format!("\"{v}\"")),
+                "{v} missing from: {verbs}"
+            );
+        }
+    }
+    // ----- a route-addressed mock apiserver (the sequential mock_client cannot express uids, lists or ordering) -----
+
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use std::sync::Arc;
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, String, Bytes)>>>;
+
+    fn route_client(
+        handler: impl Fn(&str, &str, &Bytes) -> (u16, String) + Send + Sync + 'static,
+    ) -> (kube::Client, Seen) {
+        let seen: Seen = Arc::default();
+        let handler = Arc::new(handler);
+        let seen_for_svc = seen.clone();
+        let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let (handler, seen) = (handler.clone(), seen_for_svc.clone());
+            async move {
+                let method = req.method().to_string();
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.to_string())
+                    .unwrap_or_default();
+                let body = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("request body")
+                    .to_bytes();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (status, text) = handler(&method, &path, &body);
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(text)))
+                        .unwrap(),
+                )
+            }
+        });
+        (kube::Client::new(svc, "kubeclaw".to_string()), seen)
+    }
+
+    fn runner(client: kube::Client) -> K8sJobRunner {
+        K8sJobRunner::new(
+            client,
+            "kubeclaw".into(),
+            KeyRing::generate("k1"),
+            Catalog::default(),
+            "10.96.0.53".into(),
+            "kubeclaw-coordinator:test".into(),
+        )
+    }
+
+    fn status_json(code: u16) -> String {
+        json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "x", "reason": "r", "code": code}).to_string()
+    }
+
+    fn pod_list(pods: Vec<Value>) -> String {
+        json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": pods}).to_string()
+    }
+
+    fn pod_json(phase: &str, statuses: Value) -> Value {
+        let mut v = json!({"metadata": {"name": "p1"}, "status": {"phase": phase}});
+        if !statuses.is_null() {
+            v["status"]["containerStatuses"] = statuses;
+        }
+        v
+    }
+
+    fn start_req() -> BackgroundStart {
+        BackgroundStart {
+            task: tid(),
+            tool: tool(),
+            inv: inv(),
+            principal: PrincipalId(uuid::Uuid::new_v4()),
+            attachments: vec![],
+            delegation: Some("deleg".into()),
+            identity: None,
+            deadline_seconds: 14_400,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn path_of(p: &str) -> &str {
+        p.split('?').next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn start_creates_the_job_then_the_secret_owned_by_it_and_marks_fed_only_after_the_stdin_write(
+    ) {
+        let (client, seen) = route_client(|method, path, body| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => {
+                let mut j: Value = serde_json::from_slice(body).unwrap();
+                j["metadata"]["uid"] = json!("job-uid-1");
+                (201, j.to_string())
+            }
+            ("POST", p) if p.ends_with("/secrets") => {
+                (201, String::from_utf8_lossy(body).to_string())
+            }
+            ("GET", p) if p.ends_with("/pods") => {
+                (200, pod_list(vec![pod_json("Running", running())]))
+            }
+            ("GET", p) if p.contains("/attach") => (500, status_json(500)), // the stdin write FAILS
+            _ => (404, status_json(404)),
+        });
+        let out = runner(client).start_background(&start_req()).await.unwrap();
+        assert_eq!(
+            out,
+            crate::jobs::StartOutcome::Failed(JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "the tool could not be run".into()
+            }),
+            "a failed attach is a failed START (never an Err that ends the turn)"
+        );
+        let s = seen.lock().unwrap().clone();
+        let seq: Vec<(String, String)> = s
+            .iter()
+            .map(|(m, p, _)| (m.clone(), path_of(p).to_string()))
+            .collect();
+        // Job BEFORE Secret (mutation 22), then the pod wait, then the attach.
+        assert_eq!(
+            seq[0],
+            (
+                "POST".into(),
+                "/apis/batch/v1/namespaces/kubeclaw/jobs".into()
+            )
+        );
+        assert_eq!(
+            seq[1],
+            ("POST".into(), "/api/v1/namespaces/kubeclaw/secrets".into())
+        );
+        assert!(seq.iter().any(|(m, p)| m == "GET" && p.ends_with("/pods")));
+        assert!(
+            seq.iter().any(|(_, p)| p.contains("/attach")),
+            "the attach was attempted"
+        );
+        // The Secret is owned by the Job: kind/name/uid from the create RESPONSE, controller false, no blockOwnerDeletion.
+        let secret: Value = serde_json::from_slice(&s[1].2).unwrap();
+        assert_eq!(secret["metadata"]["name"], bg_secret_name(tid()));
+        assert_eq!(secret["metadata"]["ownerReferences"][0]["uid"], "job-uid-1");
+        assert_eq!(
+            secret["metadata"]["ownerReferences"][0]["name"],
+            bg_job_name(tid())
+        );
+        assert_eq!(
+            secret["metadata"]["ownerReferences"][0]["controller"],
+            false
+        );
+        assert!(secret["metadata"]["ownerReferences"][0]
+            .get("blockOwnerDeletion")
+            .is_none());
+        assert_eq!(secret["stringData"]["delegation"], "deleg");
+        assert!(
+            secret["stringData"]["token"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "the broker token is staged"
+        );
+        // The Job body: labels, TTL, the effective deadline.
+        let job: Value = serde_json::from_slice(&s[0].2).unwrap();
+        assert_eq!(job["spec"]["activeDeadlineSeconds"], 14_400);
+        assert_eq!(job["metadata"]["labels"]["kubeclaw.io/task-id"], TASK);
+        // "fed" is patched ONLY after a successful stdin write: none was issued here (mutation 21).
+        assert!(
+            !s.iter().any(|(m, _, _)| m == "PATCH"),
+            "no fed PATCH before/without the stdin write"
+        );
+        // Nothing was deleted by the runner (only the reaper deletes, D7).
+        assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn a_job_create_rejection_is_a_failed_start_not_an_error_and_no_secret_is_created() {
+        for code in [422u16, 500, 403] {
+            let (client, seen) =
+                route_client(move |method, path, _| match (method, path_of(path)) {
+                    ("POST", p) if p.ends_with("/jobs") => (code, status_json(code)),
+                    _ => (404, status_json(404)),
+                });
+            // An invalid label value (a tool named `_x` / longer than 63 characters) is refused by the apiserver with 422.
+            let out = runner(client)
+                .start_background(&start_req())
+                .await
+                .expect("never an Err for an apiserver refusal");
+            assert!(
+                matches!(
+                    out,
+                    crate::jobs::StartOutcome::Failed(JobResult::Error { exit_code: 1, .. })
+                ),
+                "{code}"
+            );
+            let s = seen.lock().unwrap();
+            assert_eq!(s.len(), 1, "{code}: only the Job create was attempted");
+            assert!(!s.iter().any(|(_, p, _)| p.contains("/secrets")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_create_failure_leaves_the_job_to_the_reaper() {
+        let (client, seen) = route_client(|method, path, body| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => {
+                let mut j: Value = serde_json::from_slice(body).unwrap();
+                j["metadata"]["uid"] = json!("u");
+                (201, j.to_string())
+            }
+            ("POST", p) if p.ends_with("/secrets") => (500, status_json(500)),
+            _ => (404, status_json(404)),
+        });
+        let out = runner(client).start_background(&start_req()).await.unwrap();
+        assert!(matches!(out, crate::jobs::StartOutcome::Failed(_)));
+        // A JobCleanupGuard would delete from a detached task on Drop: give any such task time to run.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let s = seen.lock().unwrap();
+        assert!(
+            !s.iter().any(|(m, _, _)| m == "DELETE"),
+            "no delete issued by the runner: no JobCleanupGuard (mutation 9)"
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_maps_404_to_missing_and_any_other_api_error_to_err() {
+        let (client, _) = route_client(|_, _, _| (404, status_json(404)));
+        assert_eq!(
+            runner(client).observe_background(tid()).await.unwrap(),
+            BgObservation::Missing
+        );
+        for code in [500u16, 503, 403] {
+            let (client, _) = route_client(move |_, _, _| (code, status_json(code)));
+            assert!(
+                runner(client).observe_background(tid()).await.is_err(),
+                "{code}: a failed observation is never a state"
+            );
+        }
+        // The Job exists but the pod LIST fails: also an Err (never Pending / PodLost).
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid())}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
+        let (client, _) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") => (500, status_json(500)),
+            ("GET", _) => (200, job_body.clone()),
+            _ => (404, status_json(404)),
+        });
+        assert!(runner(client).observe_background(tid()).await.is_err());
+        // Positive control: Job + a running fed pod -> Running{fed:true}.
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid()), "annotations": {"kubeclaw.io/fed": "true"}}, "spec": {"template": {"spec": {"containers": []}}}}).to_string();
+        let (client, _) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") => {
+                (200, pod_list(vec![pod_json("Running", running())]))
+            }
+            ("GET", _) => (200, job_body.clone()),
+            _ => (404, status_json(404)),
+        });
+        assert_eq!(
+            runner(client).observe_background(tid()).await.unwrap(),
+            BgObservation::Running { fed: true }
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_reads_the_tool_container_log_with_limit_bytes_one_past_the_cap() {
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") => (
+                200,
+                pod_list(vec![pod_json(
+                    "Succeeded",
+                    terminated(0, "Completed", true),
+                )]),
+            ),
+            ("GET", p) if p.ends_with("/log") => (200, r#"{"echoed": 1}"#.to_string()),
+            _ => (404, status_json(404)),
+        });
+        let res = runner(client).collect_background(tid()).await.unwrap();
+        assert_eq!(res, JobResult::Ok(json!({"echoed": 1})));
+        {
+            // Scoped: a MutexGuard held across the later `.await`s is clippy::await_holding_lock.
+            let s = seen.lock().unwrap();
+            let log = s
+                .iter()
+                .find(|(_, p, _)| path_of(p).ends_with("/log"))
+                .expect("a log read");
+            assert!(
+                log.1.contains("limitBytes=8388609"),
+                "LIMIT + 1 (mutation 16): {}",
+                log.1
+            );
+            assert!(log.1.contains("container=tool"), "{}", log.1);
+        }
+        // A log that is gone with its pod (404) is a definitive failed result; a 500 is an Err (retried next poll).
+        let (client, _) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") => (
+                200,
+                pod_list(vec![pod_json(
+                    "Succeeded",
+                    terminated(0, "Completed", true),
+                )]),
+            ),
+            _ => (404, status_json(404)),
+        });
+        assert_eq!(
+            runner(client).collect_background(tid()).await.unwrap(),
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "the tool could not be run".into()
+            }
+        );
+        let (client, _) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") => (
+                200,
+                pod_list(vec![pod_json(
+                    "Succeeded",
+                    terminated(0, "Completed", true),
+                )]),
+            ),
+            _ => (500, status_json(500)),
+        });
+        assert!(runner(client).collect_background(tid()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_uses_background_propagation_and_maps_404_to_not_found() {
+        let ok = json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success"})
+            .to_string();
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("DELETE", p) if p.ends_with(&bg_job_name(tid())) => (200, ok.clone()),
+            _ => (404, status_json(404)),
+        });
+        assert_eq!(
+            runner(client).delete_background(tid()).await.unwrap(),
+            crate::jobs::DeleteOutcome::Deleted
+        );
+        let body: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+        assert_eq!(body["propagationPolicy"], "Background");
+        let (client, _) = route_client(|_, _, _| (404, status_json(404)));
+        assert_eq!(
+            runner(client).delete_background(tid()).await.unwrap(),
+            crate::jobs::DeleteOutcome::NotFound
+        );
+        let (client, _) = route_client(|_, _, _| (500, status_json(500)));
+        assert!(
+            runner(client).delete_background(tid()).await.is_err(),
+            "a 500 is an error, not 'deleted'"
+        );
+    }
+
+    #[test]
+    fn the_background_broker_token_lives_the_effective_deadline_plus_sixty_seconds_with_no_clamp() {
+        let ring = KeyRing::generate("k1");
+        for deadline in [1u64, 60, 86_400, 604_800] {
+            let ttl = background_token_ttl(deadline);
+            assert_eq!(
+                ttl,
+                Duration::from_secs(deadline + 60),
+                "deadline {deadline}"
+            );
+            // `KeyRing::mint` applies no lower clamp: a 7-day + 60 s token mints and verifies as minted.
+            let tok = ring.mint(TASK, "user", &[], ttl).unwrap();
+            let remaining = ring.verify(&tok).expect("a multi-hour token verifies").exp
+                - chrono::Utc::now().timestamp();
+            assert!(
+                (remaining - (deadline as i64 + 60)).abs() <= 3,
+                "deadline {deadline}: exp is deadline + 60 s, got {remaining}"
+            );
+        }
+        // The foreground ttl (timeout + 15 s) is a different, much shorter number.
+        assert_ne!(
+            background_token_ttl(3600),
+            Duration::from_secs(3600) + TIMEOUT_SLACK
+        );
     }
 }
