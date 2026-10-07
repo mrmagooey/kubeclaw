@@ -99,6 +99,7 @@ Plus a follow-up that shaped the whole security design:
 | **Principal claims (G1)** | Optional signed claims (channel_verified, username, email, groups with provenance) on capability, hook, gateway-callee identity tokens and a tool-Job identity file, declared per manifest (`docs/specs/2026-10-04-v2-principal-claims.md`) | **Implemented on branch `feat/principal-claims`** (plan `docs/plans/2026-10-04-v2-principal-claims.md`); gates and merge pending |
 | **Schedule lifecycle (G2)** | Model tools `kubeclaw/list_schedules` / `kubeclaw/cancel_schedule`, admin `GET /admin/schedules` + `DELETE /admin/schedules/:id` (`admin:schedules`), `kubeclaw-admin schedule list\|cancel`; soft cancel (migration 0027), cancelled wins over failed (`docs/specs/2026-10-05-v2-schedule-lifecycle.md`) | **Implemented on branch `feat/schedule-lifecycle`** (plan `docs/plans/2026-10-05-v2-schedule-lifecycle.md`); gates and merge pending. Resolved defect: built-in tool results were not MCP-wrapped, so the model saw `null` for schedule_turn (pre-existing) -- fixed by wrapping in the turn loop (`mcp_wrap_builtin_result`) |
 | **Turn control (G5a)** | One running turn per conversation with a FIFO queue (cap 8, at most 4 per owner, `conversation_busy`), `Inbound.control = CANCEL` (owner-only, refused on verified schemes), admin `GET /admin/turns` + `DELETE /admin/turns/:id` (`admin:turns`) and `kubeclaw-admin turn list\|cancel`, wall-clock turn deadline `KUBECLAW_TURN_MAX_SECONDS`, best-effort MCP `notifications/cancelled`, schedules that never await a turn (`docs/specs/2026-10-05-v2-turn-control.md`) | **Implemented on branch `feat/turn-control`** (plan `docs/plans/2026-10-05-v2-turn-control.md`); gates and merge pending |
+| **Background tasks (G5b)** | A capability that declares `uses.tasks` reports a task from `tools/call` (`_meta["kubeclaw/task"]`), completes it later through the gateway with its service token (`POST /v1/tasks/:external_id/complete`), the completion delivers exactly one framed follow-up turn (a synthetic `kubeclaw/task_result` tool exchange, audience before truncation) and `POST /v1/tasks/:external_id/delegation` mints a task-mode delegation so its background LLM calls run as the original user under the channel ceiling; `task` table (migration 0029), sweeper, `kubeclaw/list_tasks` + `kubeclaw/cancel_task`, `GET/DELETE /admin/tasks` (`admin:tasks`), `kubeclaw-admin task list\|get\|cancel`, `task_create` quota (`docs/specs/2026-10-06-v2-background-tasks.md`) | **Implemented on branch `feat/background-tasks`** (plan `docs/plans/2026-10-06-v2-background-tasks.md`); gates and merge pending |
 
 ### Current numbers
 
@@ -1928,6 +1929,77 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      `session_revoked` (no quota, no hooks, key not recorded). A plain disconnect leaves the credential
      current, so queued messages still run and their replies buffer for redelivery. The re-check precedes
      `run_turn` only: a credential revoked after it lets that one turn finish (bounded by the deadline).
+182. **"Delivered" means injected and started, not received.**
+     `delivery_status = delivered` is set when the pair is persisted inside the follow-up turn. The
+     reply End may be buffered by the connection registry (no live session) and redelivered on
+     reconnect, or lost if the coordinator crashes mid-turn; the history already holds the result,
+     so the next user message sees it. There is no end-to-end acknowledgement from the channel.
+183. **Task results are untrusted capability output.**
+     The framing header is a mitigation, not a boundary: it is a fixed prefix on text the model
+     reads as a tool result, exactly the trust of any tool output. There is no scanner (by design:
+     the product does not build content filtering). The `description` is capability-controlled text
+     shown to the model unframed in `task <id> started: …` and in `list_tasks`; it is length-limited
+     and control-character-free.
+184. **A task delegation lets the capability spend the original user's authority until the task ends.**
+     Bounded by: the user's grants ∩ the channel ceiling at every call, the user's quota, the
+     15-minute token life, the live `running` check, the per-task nested budget (256) and the
+     20-task cap. A malicious capability can still burn up to 256 calls per task × 20 tasks of the
+     user's `llm_call` quota while its tasks run; the operator's remedy is `kubeclaw-admin task
+     cancel`.
+185. **Rows are permanent.**
+     `(capability, external_id)` uniqueness must outlive the task, so terminal rows are never
+     deleted by this cycle (a user delete cascades). `result_content` is nulled after delivery, but
+     rows for `undeliverable` / `refused` results keep up to 16 MiB each until an operator removes
+     the user. No retention job exists.
+186. **A conversation that is busy for longer than 24 hours (or 50 backed-off attempts) loses the result.**
+     The row becomes `undeliverable` and the channel gets one generic notice; the result stays in
+     the row for `admin task get`. A conversation that is continuously busy starves its tasks'
+     follow-ups, as it starves schedules (risk 173).
+187. **Quota peek and consume are not atomic.**
+     `quota::would_allow` precedes the turn's own `llm_turn` consume; a bucket drained in between
+     makes the follow-up turn end with the normal quota error End (visible to the channel) while the
+     task stays `pending` and is retried with backoff.
+188. **Cancelling a task cannot stop the capability.**
+     The notification is best effort (3 attempts, 5 s each) and a capability may ignore it; side
+     effects already started may complete. Its completion is then a final 409. Capabilities with
+     side effects must be idempotent or compensating (the author guide says so).
+189. **Ordering and slots are in memory and single-replica**
+     (risk 169). Two coordinator replicas would each run a delivery worker and a `TurnControl`:
+     `inject_result`'s atomic update still prevents a double injection, but the loser's turn ends
+     with the fixed generic error and two follow-ups could interleave with a user turn of the other
+     replica.
+190. **The 404-race window.**
+     A completion that arrives before the coordinator has registered the task is an empty 404
+     indistinguishable from "unknown"; capabilities are told to retry a 404 for 30 s. A capability
+     that gives up sooner loses the result; a cancelled originating turn (the `tools/call` response
+     never processed) leaves the capability with a task that never existed — its completion stays
+     404 forever.
+191. **Audit volume.**
+     Every admitted task-mode gateway call writes one extra `authz_audit` row (R9) on top of
+     `authorize()`'s own, up to the per-task budget of 256 per task.
+192. **A refused or undeliverable follow-up is silent to the user.**
+     `refused` (access lost) deliberately sends no notice, and `undeliverable` for a vanished
+     conversation or channel has no one to tell; only the audit rows and `task list --status` show
+     it.
+193. **A `task_create` token is spent before the create, and is lost on a race.**
+     `attach_task` calls `quota::check_and_consume` before `create_task` (the decision selects the
+     `refuse` flag of the insert), so a simultaneous identical retry that wins the insert race, or
+     an insert that errors, still costs the user one token. A retry already visible is answered by
+     the duplicate lookup first and costs nothing. There is no refund API; the loss is one token per
+     lost race.
+194. **The task-mode "allow" audit row is written before the budget and quota steps, and a failed audit write only warns.**
+     `admit_session` records the admitted task-mode call under `task:<id>` before the per-task
+     nested budget and the quota charge, so a call that is then refused (`task_budget_exceeded`,
+     `429` quota) still has an `allow` row next to the later refusal. A failure to write that row
+     (or any `task:<id>` lifecycle row from `audit_task`) is logged as a warning and never blocks
+     the call or the transition: a database outage can leave a task transition without its audit
+     row.
+195. **The task-probe rate limit is not atomic.**
+     The "one `task-probe:<capability>` deny row per minute" check is a SELECT followed by an
+     INSERT, so concurrent probes of unknown ids can each see no recent row and each write one. The
+     bound is "about one per minute", not exact; the table cannot be flooded at request rate by a
+     sequential prober, but a burst of concurrent probes writes a burst of rows (bounded by the
+     gateway concurrency cap).
 
 ---
 

@@ -993,7 +993,7 @@ fn parse_uses_override(spec: &str) -> anyhow::Result<(String, serde_json::Value)
     }
     let _: kubeclaw_store::registry::Uses =
         serde_json::from_value(value.clone()).with_context(|| {
-            format!("uses for {name:?} must match {{\"llm\": bool, \"embeddings\": bool, \"chat\": bool, \"capabilities\": [..]}}")
+            format!("uses for {name:?} must match {{\"llm\": bool, \"embeddings\": bool, \"chat\": bool, \"tasks\": bool, \"capabilities\": [..]}}")
         })?;
     Ok((name.to_string(), value))
 }
