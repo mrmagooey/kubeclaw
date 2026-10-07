@@ -700,3 +700,52 @@ fn uses_tasks_is_a_boolean_on_capabilities_only() {
     )
     .is_ok());
 }
+
+fn bg_tool_with(extra: serde_json::Value) -> serde_json::Value {
+    let mut v = json!({"name":"scan_site","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                       "description":"d","args_json_schema":{},"credentials":[],
+                       "timeout_seconds":30,"needs_workspace":false});
+    v.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    v
+}
+
+#[test]
+fn the_background_declaration_accepts_exactly_one_integer_deadline_in_range() {
+    // Positive control: a manifest without `background` still validates.
+    assert!(validate(SchemaKind::ManifestTool, &bg_tool_with(json!({}))).is_ok());
+    for ok in [1, 14400, 604800] {
+        let v = bg_tool_with(json!({"background": {"deadline_seconds": ok}}));
+        assert!(validate(SchemaKind::ManifestTool, &v).is_ok(), "{ok}");
+    }
+    // `60.0` is deliberately NOT here: JSON Schema "integer" accepts a zero-fraction float; serde's u32 refuses it later
+    // (assert that as a 400 at the route level in admin_registry.rs if wanted).
+    for bad in [
+        json!({"background": {"deadline_seconds": 0}}),
+        json!({"background": {"deadline_seconds": 604801}}),
+        json!({"background": {"deadline_seconds": -1}}),
+        json!({"background": {"deadline_seconds": "60"}}),
+        json!({"background": {"deadline_seconds": null}}),
+        json!({"background": {}}),
+        json!({"background": {"deadline_seconds": 60, "extra": 1}}),
+        json!({"background": true}),
+        json!({"background": null}),
+    ] {
+        assert!(
+            validate(SchemaKind::ManifestTool, &bg_tool_with(bad.clone())).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn timeout_seconds_stays_required_for_a_background_tool_and_uses_tasks_stays_impossible() {
+    let mut v = bg_tool_with(json!({"background": {"deadline_seconds": 60}}));
+    v.as_object_mut().unwrap().remove("timeout_seconds");
+    let err = validate(SchemaKind::ManifestTool, &v).unwrap_err();
+    assert!(err.message.contains("timeout_seconds"), "{}", err.message);
+    // The schema root is still closed: `uses.tasks` is capability-only.
+    let v = bg_tool_with(json!({"uses": {"tasks": true}}));
+    assert!(validate(SchemaKind::ManifestTool, &v).is_err());
+}

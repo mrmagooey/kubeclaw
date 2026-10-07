@@ -44,6 +44,10 @@ pub struct ToolManifestRow {
     pub uses: kubeclaw_store::registry::Uses,
     #[serde(default)]
     pub identity_claims: Option<kubeclaw_store::registry::IdentityClaimsDecl>,
+    /// `tool_manifest.background_deadline_seconds` (G5c): `Some` = this tool ALWAYS runs as a detached background
+    /// Job; the value is the manifest's requested lifetime (the operator ceiling is applied at start).
+    #[serde(default)]
+    pub background_deadline_seconds: Option<i32>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -233,6 +237,7 @@ mod tests {
             timeout_seconds: 30,
             needs_workspace: false,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 
@@ -357,6 +362,23 @@ mod tests {
         assert_eq!(
             ring.verify(&token).unwrap().creds,
             vec!["brave_search".to_string()]
+        );
+    }
+    #[test]
+    fn the_manifest_row_round_trips_the_background_column_and_defaults_when_absent() {
+        let mut row = manifest("scan_site", vec![]);
+        row.background_deadline_seconds = Some(14_400);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(back.background_deadline_seconds, Some(14_400));
+        let mut v = serde_json::to_value(manifest("scan_site", vec![])).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("background_deadline_seconds");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            old.background_deadline_seconds, None,
+            "a row serialized before this field existed still parses"
         );
     }
 }

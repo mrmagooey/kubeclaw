@@ -207,6 +207,8 @@ pub struct AdminState {
     /// always sets the production default; only `with_request_timeout`
     /// (test-only) changes it.
     pub request_timeout: Duration,
+    /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
+    pub background_max_seconds: u64,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -234,7 +236,14 @@ impl AdminState {
             turns,
             sessions: SessionStore::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
         }
+    }
+
+    /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
+    pub fn with_background_max_seconds(mut self, seconds: u64) -> Self {
+        self.background_max_seconds = seconds;
+        self
     }
 
     /// Test-only override -- production always constructs via `new` and

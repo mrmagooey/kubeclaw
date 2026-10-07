@@ -661,18 +661,21 @@ async fn run_server_inner(
     // comment) doesn't unify with `AdminState::policy`'s bare
     // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
     // second `Arc::new(..)` is one line.
-    let admin_state = Arc::new(AdminState::new(
-        Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
-            Arc::new(LocalAuthenticator::new(pool.clone())),
-            oidc_authenticator,
-        )),
-        Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
-        pool.clone(),
-        Arc::new(catalog.clone()),
-        registry_for_admin,
-        keyring.clone(),
-        turn_control.clone(),
-    ));
+    let admin_state = Arc::new(
+        AdminState::new(
+            Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
+                Arc::new(LocalAuthenticator::new(pool.clone())),
+                oidc_authenticator,
+            )),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(catalog.clone()),
+            registry_for_admin,
+            keyring.clone(),
+            turn_control.clone(),
+        )
+        .with_background_max_seconds(config.background.max_deadline_seconds),
+    );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();
     let admin_task = tokio::spawn(async move {

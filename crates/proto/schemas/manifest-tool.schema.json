@@ -14,6 +14,14 @@
     "resources": { "type": "object" },
     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
     "needs_workspace": { "type": "boolean" },
+    "background": {
+      "type": "object", "additionalProperties": false,
+      "required": ["deadline_seconds"],
+      "description": "Run this tool as a detached Job that outlives the turn (G5c). The model gets a task id at once and the result arrives later as one follow-up turn. timeout_seconds stays REQUIRED by this schema but is IGNORED for a background tool: the Job lives for deadline_seconds, capped by the operator's KUBECLAW_BACKGROUND_JOB_MAX_SECONDS.",
+      "properties": {
+        "deadline_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 }
+      }
+    },
     "identity_claims": {
       "type": "object", "additionalProperties": false,
       "properties": {

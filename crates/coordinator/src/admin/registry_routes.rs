@@ -221,10 +221,12 @@ pub async fn put_tool_route(
         PutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_tool_put(&principal, &manifest, &outcome);
-    Ok(put_response(
-        status,
-        validation::identity_claims_warnings(manifest.identity_claims.as_ref()),
-    ))
+    let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
+    warnings.extend(validation::background_warnings(
+        manifest.background.as_ref(),
+        state.background_max_seconds,
+    ));
+    Ok(put_response(status, warnings))
 }
 
 pub async fn get_tool_route(

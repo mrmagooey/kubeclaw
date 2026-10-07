@@ -1416,6 +1416,7 @@ mod spec_tests {
             timeout_seconds: 30,
             needs_workspace: false,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 
@@ -3041,6 +3042,7 @@ mod workspace_failed_tests {
             timeout_seconds: 30,
             needs_workspace: true,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 
@@ -3101,6 +3103,7 @@ mod tool_job_failed_tests {
             timeout_seconds: 30,
             needs_workspace: false,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 
@@ -3186,6 +3189,7 @@ mod mock_apiserver_tests {
             timeout_seconds: 30,
             needs_workspace: false,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 

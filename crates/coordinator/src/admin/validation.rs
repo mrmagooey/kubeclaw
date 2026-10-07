@@ -447,6 +447,24 @@ pub fn schedule_page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i6
     Ok((limit, offset))
 }
 
+pub const BACKGROUND_TIMEOUT_IGNORED_WARNING: &str =
+    "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)";
+
+pub fn background_warnings(
+    bg: Option<&kubeclaw_store::registry::BackgroundDecl>,
+    ceiling: u64,
+) -> Vec<String> {
+    let Some(bg) = bg else { return Vec::new() };
+    let mut warnings = vec![BACKGROUND_TIMEOUT_IGNORED_WARNING.to_string()];
+    if u64::from(bg.deadline_seconds) > ceiling {
+        warnings.push(format!(
+            "background.deadline_seconds {} exceeds the operator ceiling {ceiling}; tasks will run for at most {ceiling} seconds",
+            bg.deadline_seconds
+        ));
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,5 +1230,38 @@ mod tests {
                 .is_empty()
         );
         assert!(identity_claims_warnings(None).is_empty());
+    }
+    #[test]
+    fn background_warnings_name_the_ignored_timeout_and_the_ceiling_only_above_it() {
+        use kubeclaw_store::registry::BackgroundDecl;
+        let bg = |d| {
+            Some(BackgroundDecl {
+                deadline_seconds: d,
+            })
+        };
+        assert!(
+            background_warnings(None, 600).is_empty(),
+            "a foreground tool warns about nothing"
+        );
+        assert_eq!(
+            background_warnings(bg(60).as_ref(), 600),
+            vec![BACKGROUND_TIMEOUT_IGNORED_WARNING.to_string()]
+        );
+        assert_eq!(
+            background_warnings(bg(600).as_ref(), 600).len(),
+            1,
+            "equal to the ceiling: no ceiling warning"
+        );
+        assert_eq!(
+            background_warnings(bg(601).as_ref(), 600),
+            vec![
+                BACKGROUND_TIMEOUT_IGNORED_WARNING.to_string(),
+                "background.deadline_seconds 601 exceeds the operator ceiling 600; tasks will run for at most 600 seconds".to_string(),
+            ]
+        );
+        assert_eq!(
+            BACKGROUND_TIMEOUT_IGNORED_WARNING,
+            "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)"
+        );
     }
 }

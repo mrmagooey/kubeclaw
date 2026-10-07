@@ -123,6 +123,7 @@ mod tests {
             timeout_seconds: 10,
             needs_workspace: false,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 

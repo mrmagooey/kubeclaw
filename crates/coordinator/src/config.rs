@@ -111,6 +111,8 @@ pub struct CoordinatorConfig {
     /// that scheme is refused in that case, the same fail-closed rule
     /// `broker_matrix_verify_url: None` already enforces for `matrix_event`.
     pub broker_verify_base_url: Option<String>,
+    /// G5c background-job knobs (`KUBECLAW_BACKGROUND_*`).
+    pub background: BackgroundConfig,
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -138,6 +140,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
             .field("broker_matrix_verify_url", &self.broker_matrix_verify_url)
             .field("broker_verify_base_url", &self.broker_verify_base_url)
+            .field("background", &self.background)
             .finish()
     }
 }
@@ -192,6 +195,7 @@ impl CoordinatorConfig {
         // never wires a `SignedWebhookVerifier`, and must still start.
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
+        let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -211,8 +215,86 @@ impl CoordinatorConfig {
             broker_oidc_jwks_url,
             broker_matrix_verify_url,
             broker_verify_base_url,
+            background,
         })
     }
+}
+
+pub const BACKGROUND_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Added to the effective deadline for the broker token and the delegation `exp` (D9, D10).
+pub const BACKGROUND_TOKEN_SLACK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// G5c knobs (spec §16). `poll_interval` is not an environment variable: it exists so a test can run a supervisor at 10 ms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundConfig {
+    pub max_jobs: i64,
+    pub start_seconds: u64,
+    pub max_deadline_seconds: u64,
+    pub poll_interval: std::time::Duration,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        BackgroundConfig {
+            max_jobs: 32,
+            start_seconds: 300,
+            max_deadline_seconds: 86_400,
+            poll_interval: BACKGROUND_POLL_INTERVAL,
+        }
+    }
+}
+
+impl BackgroundConfig {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
+        let d = BackgroundConfig::default();
+        let read = |var: &'static str, default: u64, min: u64, max: u64| {
+            parse_bounded_seconds(var, get(var).as_deref(), default, min, max)
+        };
+        Ok(BackgroundConfig {
+            max_jobs: read("KUBECLAW_BACKGROUND_JOBS_MAX", d.max_jobs as u64, 1, 1000)? as i64,
+            start_seconds: read(
+                "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
+                d.start_seconds,
+                10,
+                3600,
+            )?,
+            max_deadline_seconds: read(
+                "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
+                d.max_deadline_seconds,
+                1,
+                604_800,
+            )?,
+            poll_interval: d.poll_interval,
+        })
+    }
+
+    /// `min(manifest background.deadline_seconds, operator ceiling)` (D2). The manifest is stored as submitted, so
+    /// raising the ceiling later takes effect without re-registering.
+    pub fn effective_deadline(&self, manifest_seconds: u32) -> u64 {
+        u64::from(manifest_seconds).min(self.max_deadline_seconds)
+    }
+}
+
+/// The strict digits-only parser of `parse_turn_max`, generalised: unset = `default`; otherwise ASCII digits only
+/// (no sign, no whitespace, no non-UTF-8) within `min..=max`; anything else is a startup error naming `var`.
+pub fn parse_bounded_seconds(
+    var: &str,
+    raw: Option<&std::ffi::OsStr>,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> anyhow::Result<u64> {
+    let Some(raw) = raw else { return Ok(default) };
+    let bad = || anyhow::anyhow!("{var} must be an integer between {min} and {max}, got {raw:?}");
+    let s = raw.to_str().ok_or_else(bad)?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u64 = s.parse().map_err(|_| bad())?;
+    if !(min..=max).contains(&n) {
+        return Err(bad());
+    }
+    Ok(n)
 }
 
 /// Parses `KUBECLAW_TURN_MAX_SECONDS`: unset = 3600 s; otherwise ASCII digits only (no sign, no
@@ -279,6 +361,9 @@ mod tests {
         "KUBECLAW_BROKER_OIDC_JWKS_URL",
         "KUBECLAW_BROKER_MATRIX_VERIFY_URL",
         "KUBECLAW_BROKER_VERIFY_BASE_URL",
+        "KUBECLAW_BACKGROUND_JOBS_MAX",
+        "KUBECLAW_BACKGROUND_JOB_MAX_SECONDS",
+        "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
     ];
 
     fn clear_all() {
@@ -415,6 +500,7 @@ mod tests {
             broker_oidc_jwks_url: None,
             broker_matrix_verify_url: None,
             broker_verify_base_url: None,
+            background: BackgroundConfig::default(),
         };
         let debug = format!("{config:?}");
         assert!(
@@ -677,6 +763,126 @@ mod tests {
             CoordinatorConfig::from_env().unwrap().turn_max,
             std::time::Duration::from_secs(5)
         );
+        clear_all();
+    }
+    fn lookup(
+        pairs: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn background_config_defaults_accepts_the_bounds_and_names_the_variable_on_every_refusal() {
+        let d = BackgroundConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(
+            d,
+            BackgroundConfig {
+                max_jobs: 32,
+                start_seconds: 300,
+                max_deadline_seconds: 86_400,
+                poll_interval: BACKGROUND_POLL_INTERVAL
+            }
+        );
+        assert_eq!(d, BackgroundConfig::default());
+        for (var, lo, hi) in [
+            ("KUBECLAW_BACKGROUND_JOBS_MAX", "1", "1000"),
+            ("KUBECLAW_BACKGROUND_JOB_START_SECONDS", "10", "3600"),
+            ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "1", "604800"),
+        ] {
+            for ok in [lo, hi] {
+                let got = BackgroundConfig::from_lookup(|k| (k == var).then(|| ok.into()));
+                assert!(got.is_ok(), "{var}={ok}");
+            }
+            let below = (lo.parse::<u64>().unwrap() - 1).to_string();
+            let above = (hi.parse::<u64>().unwrap() + 1).to_string();
+            for bad in [
+                "",
+                "+5",
+                " 5",
+                "5 ",
+                "-1",
+                "1.5",
+                "0x10",
+                "\u{663}",
+                "abc",
+                "99999999999999999999999",
+                below.as_str(),
+                above.as_str(),
+            ] {
+                let err = BackgroundConfig::from_lookup(|k| (k == var).then(|| bad.into()))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(var), "{var}={bad:?}: {err}");
+            }
+            use std::os::unix::ffi::OsStringExt;
+            let err = BackgroundConfig::from_lookup(|k| {
+                (k == var).then(|| std::ffi::OsString::from_vec(vec![0x35, 0xff]))
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(var), "non-UTF-8: {err}");
+        }
+        let c = BackgroundConfig::from_lookup(lookup(&[
+            ("KUBECLAW_BACKGROUND_JOBS_MAX", "2"),
+            ("KUBECLAW_BACKGROUND_JOB_MAX_SECONDS", "60"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (c.max_jobs, c.max_deadline_seconds, c.start_seconds),
+            (2, 60, 300)
+        );
+    }
+
+    #[test]
+    fn effective_deadline_table() {
+        let c = |max| BackgroundConfig {
+            max_deadline_seconds: max,
+            ..BackgroundConfig::default()
+        };
+        assert_eq!(
+            c(86_400).effective_deadline(14_400),
+            14_400,
+            "below the ceiling: the manifest value"
+        );
+        assert_eq!(c(86_400).effective_deadline(86_400), 86_400, "equal");
+        assert_eq!(
+            c(86_400).effective_deadline(604_800),
+            86_400,
+            "above: the ceiling"
+        );
+        assert_eq!(c(1).effective_deadline(604_800), 1, "ceiling 1");
+        assert_eq!(c(604_800).effective_deadline(1), 1, "manifest 1");
+        assert_eq!(
+            c(604_800).effective_deadline(604_800),
+            604_800,
+            "the 7-day task_deadline_max"
+        );
+    }
+
+    #[test]
+    fn from_env_reads_the_background_variables_into_the_coordinator_config() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+        std::env::set_var("KUBECLAW_BACKGROUND_JOBS_MAX", "4");
+        assert_eq!(
+            CoordinatorConfig::from_env().unwrap().background.max_jobs,
+            4
+        );
+        std::env::set_var("KUBECLAW_BACKGROUND_JOBS_MAX", "0");
+        let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(err.contains("KUBECLAW_BACKGROUND_JOBS_MAX"), "{err}");
         clear_all();
     }
 }

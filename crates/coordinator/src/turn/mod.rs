@@ -2387,6 +2387,7 @@ mod claims_site_tests {
             needs_workspace: false,
             uses: Default::default(),
             identity_claims: claims.map(|c| serde_json::from_value(c).unwrap()),
+            background_deadline_seconds: None,
         }
     }
 
