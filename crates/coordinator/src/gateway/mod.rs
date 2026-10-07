@@ -391,6 +391,7 @@ pub struct GatewayState {
     pub capabilities: Arc<dyn CapabilityClient>,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) completion_permits: Arc<Semaphore>,
+    pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
 }
@@ -427,6 +428,7 @@ impl GatewayState {
             )),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
+            probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
         })

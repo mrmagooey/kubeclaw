@@ -1994,12 +1994,12 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      (or any `task:<id>` lifecycle row from `audit_task`) is logged as a warning and never blocks
      the call or the transition: a database outage can leave a task transition without its audit
      row.
-195. **The task-probe rate limit is not atomic.**
-     The "one `task-probe:<capability>` deny row per minute" check is a SELECT followed by an
-     INSERT, so concurrent probes of unknown ids can each see no recent row and each write one. The
-     bound is "about one per minute", not exact; the table cannot be flooded at request rate by a
-     sequential prober, but a burst of concurrent probes writes a burst of rows (bounded by the
-     gateway concurrency cap).
+195. **The task-probe rate limit is per coordinator process.**
+     The "one `task-probe:<capability>` deny row per minute" gate is an in-memory, atomic limiter
+     (no audit-table read per probe; bounded to 1024 capability buckets, a full map refuses a new key
+     its row rather than growing). Each coordinator replica has its own map, so N replicas write up
+     to N rows per capability per minute, and a restart resets it. A failed row write releases the
+     slot.
 
 ---
 

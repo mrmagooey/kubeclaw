@@ -47,6 +47,47 @@ pub fn task_delegation_ttl(now: DateTime<Utc>, deadline: DateTime<Utc>) -> Optio
     (!ttl.is_zero()).then_some(ttl)
 }
 
+/// Probe-audit buckets kept at most (a bound on the map; the keys are capability names that passed the live
+/// manifest check, so it is only reached by a registry with this many capabilities).
+const PROBE_LIMITER_MAX_KEYS: usize = 1024;
+/// One probe row per capability per this long (spec R9).
+const PROBE_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// In-memory, atomic "one audit row per capability per minute" gate for the empty 404 (spec R9, risk 195).
+/// No database read: an attacker-chosen id costs a mutex, not a scan of `authz_audit`.
+#[derive(Default)]
+pub struct ProbeLimiter {
+    last: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl ProbeLimiter {
+    /// `true` for the caller that may write the row for `capability` at `now` (it takes the slot atomically).
+    pub fn try_take(&self, capability: &str, now: std::time::Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = last.get(capability) {
+            if now.saturating_duration_since(*t) < PROBE_AUDIT_INTERVAL {
+                return false;
+            }
+        }
+        if last.len() >= PROBE_LIMITER_MAX_KEYS && !last.contains_key(capability) {
+            last.retain(|_, t| now.saturating_duration_since(*t) < PROBE_AUDIT_INTERVAL);
+            if last.len() >= PROBE_LIMITER_MAX_KEYS {
+                return false;
+            }
+        }
+        last.insert(capability.to_string(), now);
+        true
+    }
+
+    /// Gives the slot back (the row could not be written, so the next probe may try again).
+    pub fn release(&self, capability: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(capability);
+    }
+}
+
 /// What a handler answers besides a rendered `Reason`: the EMPTY 404.
 enum Refusal {
     Reason(Reason),
@@ -164,37 +205,29 @@ async fn admit_caller(
 
 /// The empty 404 of an unknown or foreign id. The probe is audited under the CALLER's own bucket
 /// `task-probe:<capability>`, never under `task:<id>` (a capability must not be able to write into another
-/// task's trail by choosing its id), and at most one row per capability per minute (spec R9). If the check or the
-/// write cannot be made the request fails closed as `Internal` (like every other refusal).
+/// task's trail by choosing its id), and at most one row per capability per minute (spec R9), decided by an
+/// in-memory limiter (no audit-table read per probe). If the write cannot be made the request fails closed as
+/// `Internal` (like every other refusal) and the slot is released.
 async fn not_found(state: &GatewayState, claims: &DelegationClaims, caller: &Caller) -> Refusal {
-    let resource = format!("task-probe:{}", caller.capability);
-    let recent: Result<bool, sqlx::Error> = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM authz_audit WHERE resource = $1 AND created_at > now() - interval '1 minute')",
+    if !state
+        .probe_limiter
+        .try_take(&caller.capability, std::time::Instant::now())
+    {
+        return Refusal::NotFound;
+    }
+    let r = refuse(
+        state,
+        caller.principal,
+        &claims.via,
+        &format!("task-probe:{}", caller.capability),
+        Reason::NotFound,
     )
-    .bind(&resource)
-    .fetch_one(&state.pool)
     .await;
-    match recent {
-        Ok(true) => Refusal::NotFound,
-        Ok(false) => {
-            let r = refuse(
-                state,
-                caller.principal,
-                &claims.via,
-                &resource,
-                Reason::NotFound,
-            )
-            .await;
-            if r == Reason::Internal {
-                Refusal::Reason(Reason::Internal)
-            } else {
-                Refusal::NotFound
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, "gateway task probe audit check failed; failing closed");
-            Refusal::Reason(Reason::Internal)
-        }
+    if r == Reason::Internal {
+        state.probe_limiter.release(&caller.capability);
+        Refusal::Reason(Reason::Internal)
+    } else {
+        Refusal::NotFound
     }
 }
 
@@ -414,6 +447,39 @@ mod tests {
             None,
             "past the deadline: refused"
         );
+    }
+
+    #[test]
+    fn the_probe_limiter_admits_one_row_per_capability_per_minute_and_is_bounded() {
+        use std::time::Instant;
+        let l = ProbeLimiter::default();
+        let t0 = Instant::now();
+        assert!(l.try_take("a", t0), "first probe writes");
+        assert!(
+            !l.try_take("a", t0 + Duration::from_secs(59)),
+            "same minute"
+        );
+        assert!(l.try_take("b", t0), "another capability has its own slot");
+        assert!(
+            l.try_take("a", t0 + Duration::from_secs(60)),
+            "a minute later"
+        );
+        l.release("a");
+        assert!(
+            l.try_take("a", t0 + Duration::from_secs(61)),
+            "released slot is free"
+        );
+        // Bounded: a full map of live slots refuses a new key (no row) instead of growing.
+        let l = ProbeLimiter::default();
+        for i in 0..PROBE_LIMITER_MAX_KEYS {
+            assert!(l.try_take(&format!("c{i}"), t0));
+        }
+        assert!(!l.try_take("extra", t0), "full: no growth");
+        assert!(
+            l.try_take("extra", t0 + Duration::from_secs(61)),
+            "expired slots are pruned"
+        );
+        assert!(l.last.lock().unwrap().len() <= PROBE_LIMITER_MAX_KEYS);
     }
 
     fn err(body: &str) -> Reason {

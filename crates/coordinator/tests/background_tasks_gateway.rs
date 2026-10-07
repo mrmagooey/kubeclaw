@@ -378,6 +378,31 @@ async fn another_capabilitys_task_id_is_an_empty_404_identical_to_an_unknown_id(
 }
 
 #[tokio::test]
+async fn fifty_unknown_id_probes_write_at_most_one_audit_row_for_the_capability() {
+    let gw = world(None).await;
+    for i in 0..50 {
+        let (s, b, _) = post(
+            &gw,
+            &format!("/v1/tasks/unknown-{i}/complete"),
+            Some(&gw.svc_token),
+            &ok_body("x").to_string(),
+        )
+        .await;
+        assert_eq!((s, b.as_str()), (404, ""), "probe {i}");
+    }
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE resource = 'task-probe:echo' AND verdict = 'deny'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 1,
+        "one probe row per capability per minute, 50 probes"
+    );
+}
+
+#[tokio::test]
 async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() {
     let gw = world(None).await;
     let id = new_task(&gw, "echo", "t-1").await;
