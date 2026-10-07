@@ -154,7 +154,7 @@ async fn a_completed_task_becomes_one_framed_tool_result_follow_up_and_never_a_u
     assert_eq!(reqs.len(), 1);
     let framed = format!(
         "{}\nscan found 3 issues",
-        task_header(&row.id.0.to_string(), "echo", "completed")
+        task_header(&row.id.0.to_string(), "capability", "echo", "completed")
     );
     assert_eq!(result_text(&reqs[0], &tool_use_id(&row)), framed);
     let last_assistant = reqs[0]
@@ -280,7 +280,7 @@ async fn failed_and_timed_out_tasks_also_deliver_with_their_own_framing() {
         block["content"],
         format!(
             "{}\nboom",
-            task_header(&failed.id.0.to_string(), "echo", "failed")
+            task_header(&failed.id.0.to_string(), "capability", "echo", "failed")
         )
     );
     assert_eq!(block["is_error"], true);
@@ -302,7 +302,7 @@ async fn failed_and_timed_out_tasks_also_deliver_with_their_own_framing() {
         block["content"],
         format!(
             "{}\n{TASK_TIMEOUT_RESULT_TEXT}",
-            task_header(&ids[0].0.to_string(), "echo", "timed_out")
+            task_header(&ids[0].0.to_string(), "capability", "echo", "timed_out")
         )
     );
     assert_eq!(block["is_error"], true);
@@ -341,7 +341,7 @@ async fn an_over_long_result_is_truncated_after_audience_filtering_through_the_r
     let row = completed(&d, "long", text(&"x".repeat(16_001)), false).await;
     tick(&d).await;
     let seen = result_text(&d.llm.requests()[0], &tool_use_id(&row));
-    let header = task_header(&row.id.0.to_string(), "echo", "completed");
+    let header = task_header(&row.id.0.to_string(), "capability", "echo", "completed");
     assert_eq!(
         seen,
         format!(

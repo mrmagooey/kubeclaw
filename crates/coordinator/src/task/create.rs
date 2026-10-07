@@ -166,15 +166,7 @@ async fn run(
     .await?;
     Ok(match outcome {
         CreateOutcome::Created(row) => {
-            audit_task(
-                &deps.pool,
-                row.principal,
-                row.id,
-                &row.capability,
-                "allow",
-                "task created",
-            )
-            .await;
+            audit_task(&deps.pool, &row, "allow", "task created").await;
             Attach::Started(row)
         }
         // Lost a race with an identical retry: it is the same conversation by construction.
@@ -184,9 +176,7 @@ async fn run(
         CreateOutcome::Refused { row, reason } => {
             audit_task(
                 &deps.pool,
-                row.principal,
-                row.id,
-                &row.capability,
+                &row,
                 "deny",
                 &format!("task creation refused: {reason}"),
             )

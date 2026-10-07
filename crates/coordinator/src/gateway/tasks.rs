@@ -335,9 +335,7 @@ async fn complete_run(
         CompleteOutcome::Completed(row) => {
             crate::task::audit_task(
                 &state.pool,
-                row.principal,
-                row.id,
-                &row.capability,
+                &row,
                 "allow",
                 &format!("task completed by capability {}", row.capability),
             )
@@ -423,15 +421,7 @@ async fn delegation_run(
             ttl,
         )
         .map_err(internal("minting a task delegation failed"))?;
-    crate::task::audit_task(
-        &state.pool,
-        live.principal,
-        live.id,
-        &live.capability,
-        "allow",
-        "task delegation minted",
-    )
-    .await;
+    crate::task::audit_task(&state.pool, &row, "allow", "task delegation minted").await;
     // (never log `token` -- a bearer credential.)
     Ok((
         [(CACHE_CONTROL, "no-store")],

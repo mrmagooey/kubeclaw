@@ -179,9 +179,7 @@ pub async fn cancel_task_route(
             if let Ok(Some(row)) = task::get_task(&state.pool, id).await {
                 crate::task::audit_task(
                     &state.pool,
-                    row.principal,
-                    row.id,
-                    &row.capability,
+                    &row,
                     "allow",
                     &format!("task cancelled by admin {}", principal.0),
                 )

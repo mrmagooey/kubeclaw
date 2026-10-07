@@ -811,6 +811,97 @@ pub async fn completed_task(
     }
 }
 
+/// A registry tool row declaring `background` (G5c) with the given `uses`; 30 s `timeout_seconds` (ignored).
+pub async fn insert_background_tool(
+    pool: &PgPool,
+    name: &str,
+    deadline_seconds: i32,
+    uses: serde_json::Value,
+) {
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+         timeout_seconds, needs_workspace, uses, background_deadline_seconds) \
+         VALUES ($1, $2, $3, '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $4, $5)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("background test tool {name}"))
+    .bind(&uses)
+    .bind(deadline_seconds)
+    .execute(pool)
+    .await
+    .expect("insert background tool_manifest");
+}
+
+/// A running JOB row through the store, exactly as the start sequence writes it (`global_cap` 1000);
+/// `refuse` makes it born cancelled (and born reaped).
+pub async fn create_job_row(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel: &str,
+    conv_ref: &str,
+    tool: &str,
+    refuse: Option<&'static str>,
+) -> kubeclaw_store::task::TaskRow {
+    use kubeclaw_store::task::{create_task, job_external_id, CreateOutcome, NewTask};
+    let conv = load_or_create_conversation(pool, channel, conv_ref)
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let ext = job_external_id(id);
+    match create_task(
+        pool,
+        &NewTask {
+            source: "job",
+            id: Some(id),
+            global_cap: Some(1000),
+            capability: tool,
+            external_id: &ext,
+            principal,
+            channel_instance: channel,
+            conversation_ref: conv_ref,
+            conversation_id: conv.0,
+            origin_turn_id: "turn-0",
+            description: &format!("background tool {tool}"),
+            deadline_seconds: 3600,
+            refuse,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        CreateOutcome::Created(r) => r,
+        CreateOutcome::Refused { row, .. } => row,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A job of `tool` on `chan-1` completed with `content` (source-qualified `complete_task`): delivery pending, due now.
+pub async fn completed_job(
+    pool: &PgPool,
+    principal: PrincipalId,
+    conv_ref: &str,
+    tool: &str,
+    content: serde_json::Value,
+    is_error: bool,
+) -> kubeclaw_store::task::TaskRow {
+    let row = create_job_row(pool, principal, "chan-1", conv_ref, tool, None).await;
+    match kubeclaw_store::task::complete_task(
+        pool,
+        "job",
+        tool,
+        &row.external_id,
+        &content,
+        is_error,
+    )
+    .await
+    .unwrap()
+    {
+        kubeclaw_store::task::CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The code of a gateway error body: the message prefix before the first `:` (both shapes carry it in `message`).
 pub fn gateway_code(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)

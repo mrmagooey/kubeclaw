@@ -18,6 +18,7 @@ pub enum MetaError {
     ExternalId,
     Deadline,
     Description,
+    ReservedPrefix,
 }
 
 impl MetaError {
@@ -27,6 +28,7 @@ impl MetaError {
             MetaError::ExternalId => "external_id",
             MetaError::Deadline => "deadline_seconds",
             MetaError::Description => "description",
+            MetaError::ReservedPrefix => "external_id (the job: prefix is reserved)",
         }
     }
 }
@@ -45,6 +47,13 @@ pub fn parse_task_meta(meta: &Value) -> Result<Option<TaskMeta>, MetaError> {
         .filter(|s| kubeclaw_store::task::valid_external_id(s))
         .ok_or(MetaError::ExternalId)?
         .to_string();
+    // D4: `job:<uuid>` is the job key space. The key is lowercased by the application, so fold the same way here.
+    if external_id
+        .to_ascii_lowercase()
+        .starts_with(kubeclaw_store::task::JOB_KEY_PREFIX)
+    {
+        return Err(MetaError::ReservedPrefix);
+    }
     // `as_u64` is None for a float (even `60.0`), a string, a negative number and null.
     let deadline_seconds = obj
         .get("deadline_seconds")
@@ -108,6 +117,43 @@ mod tests {
         assert_eq!(
             parse_task_meta(&json!({META_KEY: [1]})),
             Err(MetaError::NotAnObject)
+        );
+    }
+
+    #[test]
+    fn parse_task_meta_rejects_the_reserved_prefix_case_insensitively() {
+        for bad in [
+            "job:abc",
+            "JOB:abc",
+            "Job:x",
+            "jOb:0b0f6a52-1111-4222-8333-444455556666",
+            "job:",
+        ] {
+            assert_eq!(
+                parse_task_meta(&meta(json!(bad), json!(60), json!("d"))),
+                Err(MetaError::ReservedPrefix),
+                "{bad}"
+            );
+        }
+        // Positive controls: near misses stay legal tasks.
+        for ok in [
+            "jobs:abc", "job-1", "xjob:1", "jo:b", "job", "jobb:1", "1job:x",
+        ] {
+            assert!(
+                parse_task_meta(&meta(json!(ok), json!(60), json!("d")))
+                    .unwrap()
+                    .is_some(),
+                "{ok}"
+            );
+        }
+        // An id that is invalid for another reason keeps its own rule (the reserved check runs after validity).
+        assert_eq!(
+            parse_task_meta(&meta(json!("job: x"), json!(60), json!("d"))),
+            Err(MetaError::ExternalId)
+        );
+        assert_eq!(
+            MetaError::ReservedPrefix.rule(),
+            "external_id (the job: prefix is reserved)"
         );
     }
 
