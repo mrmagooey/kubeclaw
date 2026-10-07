@@ -2454,6 +2454,21 @@ pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
     })
 }
 
+/// Fails fast with the instruction when the cluster's coordinator predates G5b (its image has no
+/// `/admin/tasks`), so a stale cluster is a one-line diagnosis, not an opaque 404 deep in a test. No overlay
+/// configuration is needed: the capability is registered by the test through the fixture.
+pub fn background_tasks_configured(session: &AdminSession) -> Result<()> {
+    session
+        .json(&["task", "list", "--limit", "1"])
+        .map(|_| ())
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "PRECONDITION: the coordinator does not serve /admin/tasks ({e:#}); the cluster predates G5b: \
+                 rebuild and re-apply with `cd e2e && ./cluster-up.sh`"
+            )
+        })
+}
+
 /// A logged-in `kubeclaw-admin` session against the deployed coordinator: an
 /// idempotent re-seed of a local admin, a port-forward to the admin port and a
 /// real `kubeclaw-admin login`. Port-forwards live as long as this value.
