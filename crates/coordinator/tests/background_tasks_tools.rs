@@ -72,6 +72,7 @@ async fn list_tasks_shows_only_this_conversations_own_tasks_and_never_a_result()
     let done = make(&t, t.alice, "c1", "done", None).await;
     task::complete_task(
         &t.pool,
+        "capability",
         "echo",
         "done",
         &json!([{"type":"text","text":"SECRET RESULT"}]),
@@ -211,6 +212,7 @@ async fn cancel_task_is_scoped_idempotent_and_a_noop_that_keeps_a_pending_delive
     assert!(matches!(
         task::complete_task(
             &t.pool,
+            "capability",
             "echo",
             "done",
             &json!([{"type":"text","text":"r"}]),

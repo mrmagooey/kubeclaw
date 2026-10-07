@@ -758,6 +758,9 @@ pub async fn create_task_row(
     match create_task(
         pool,
         &NewTask {
+            source: "capability",
+            id: None,
+            global_cap: None,
             capability,
             external_id,
             principal,
@@ -799,7 +802,7 @@ pub async fn completed_task(
     is_error: bool,
 ) -> kubeclaw_store::task::TaskRow {
     running_task(pool, principal, conv_ref, ext).await;
-    match kubeclaw_store::task::complete_task(pool, "echo", ext, &content, is_error)
+    match kubeclaw_store::task::complete_task(pool, "capability", "echo", ext, &content, is_error)
         .await
         .unwrap()
     {

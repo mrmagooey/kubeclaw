@@ -112,6 +112,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
     let b1 = task_for(&pool, bob, "c1", "b-1").await;
     task::complete_task(
         &pool,
+        "capability",
         "echo",
         "a-2",
         &json!([{"type":"text","text":"the result"}]),

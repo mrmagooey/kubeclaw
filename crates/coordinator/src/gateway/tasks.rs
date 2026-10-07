@@ -323,6 +323,7 @@ async fn complete_run(
     // 5. The durable write, then the answer. A database failure is a 500: never a 404 or a 409.
     let outcome = task::complete_task(
         &state.pool,
+        "capability",
         &caller.capability,
         external_id,
         &completion.content,
@@ -390,9 +391,10 @@ async fn delegation_run(
     // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.
     let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
     let caller = admit_caller(state, &claims, identity).await?;
-    let Some(row) = task::find_by_external_id(&state.pool, &caller.capability, external_id)
-        .await
-        .map_err(internal("gateway task lookup failed"))?
+    let Some(row) =
+        task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+            .await
+            .map_err(internal("gateway task lookup failed"))?
     else {
         return Err(not_found(state, &claims, &caller).await);
     };

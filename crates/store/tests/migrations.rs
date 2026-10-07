@@ -2249,3 +2249,297 @@ async fn migration_0029_task_table_checks_unique_index_quota_kind_and_conversati
         .unwrap();
     assert_eq!(state(survivor).await.0, "cancelled");
 }
+// ---------- migration 0030 (G5c): background registry tool Jobs ----------
+
+/// A raw `source = 'job'` row. The key shape is the caller's to get right or wrong.
+async fn raw_job(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    conv: Option<uuid::Uuid>,
+    tool: &str,
+    id: uuid::Uuid,
+    external_id: &str,
+) -> Result<uuid::Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at) \
+         VALUES ($1, 'job', $2, $3, lower($3), $4, 'chan-t', 'c1', $5, 't-1', 'background tool x', \
+         now() + interval '1 hour') RETURNING id",
+    )
+    .bind(id)
+    .bind(tool)
+    .bind(external_id)
+    .bind(user)
+    .bind(conv)
+    .fetch_one(pool)
+    .await
+}
+
+async fn job_ok(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    conv: Option<uuid::Uuid>,
+    tool: &str,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    raw_job(pool, user, conv, tool, id, &format!("job:{id}"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn migration_0030_swaps_the_unique_index_and_guards_the_job_key_shape() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+
+    // The index swap: the 0029 index is gone, the source-qualified one exists.
+    let defs: Vec<(String, String)> =
+        sqlx::query_as("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'task'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(!defs
+        .iter()
+        .any(|(n, _)| n == "task_capability_external_id_idx"));
+    let new_idx = defs
+        .iter()
+        .find(|(n, _)| n == "task_source_capability_external_id_idx")
+        .expect("the source-qualified unique index");
+    assert!(
+        new_idx.1.contains("UNIQUE") && new_idx.1.contains("(source, capability, external_key)"),
+        "{}",
+        new_idx.1
+    );
+
+    // A job row must carry the job:<id> key; any other key is refused (positive control: the right one is accepted).
+    let id = uuid::Uuid::new_v4();
+    assert!(
+        raw_job(&pool, user, Some(conv), "slow", id, &format!("job:{id}"))
+            .await
+            .is_ok()
+    );
+    let other = uuid::Uuid::new_v4();
+    for bad in [
+        "scan-1",
+        &format!("job:{id}"),
+        "job:",
+        &format!("JOB:{other}x"),
+        "",
+    ] {
+        assert!(
+            raw_job(&pool, user, Some(conv), "slow", other, bad)
+                .await
+                .is_err(),
+            "job external_id {bad:?} must be refused by task_job_key_shape"
+        );
+    }
+    // The uppercase form of the right key is refused: the id is lowercase hex and the CHECK compares exactly.
+    let up = uuid::Uuid::new_v4();
+    assert!(
+        raw_job(&pool, user, Some(conv), "slow", up, &format!("JOB:{up}"))
+            .await
+            .is_err(),
+        "external_id must equal 'job:' || id exactly (the id is lowercase hex)"
+    );
+
+    // A NEW capability row may not use the reserved prefix (any case: the key is lowercased by the application).
+    for bad in ["job:x", "JOB:x", "Job:abc"] {
+        assert!(
+            raw_task(&pool, user, Some(conv), "echo", bad, "d")
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    for ok in ["jobs:x", "job-1", "xjob:1", "jo:b"] {
+        assert!(
+            raw_task(&pool, user, Some(conv), "echo", ok, "d")
+                .await
+                .is_ok(),
+            "{ok}"
+        );
+    }
+    // NOT VALID (SD12): an upgrade never fails on a legacy row; new rows are still checked.
+    let validated: bool = sqlx::query_scalar(
+        "SELECT convalidated FROM pg_constraint WHERE conname = 'task_capability_key_not_reserved'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !validated,
+        "task_capability_key_not_reserved must be NOT VALID"
+    );
+}
+
+#[tokio::test]
+async fn migration_0030_the_key_space_is_qualified_by_source() {
+    // Scratch DB: drop the NOT VALID guard so a capability row can hold a `job:` key (the situation a legacy row
+    // would be in), then prove the unique index keeps the two sources apart and still conflicts within one source.
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+    sqlx::query("ALTER TABLE task DROP CONSTRAINT task_capability_key_not_reserved")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4();
+    let key = format!("job:{id}");
+    assert!(
+        raw_task(&pool, user, Some(conv), "slow", &key, "d")
+            .await
+            .is_ok(),
+        "a capability row with that key"
+    );
+    assert!(
+        raw_job(&pool, user, Some(conv), "slow", id, &key)
+            .await
+            .is_ok(),
+        "the SAME (capability, key) under source='job' is a different row"
+    );
+    assert!(
+        raw_task(&pool, user, Some(conv), "slow", &key, "d")
+            .await
+            .is_err(),
+        "positive control: a second capability row with that key conflicts"
+    );
+}
+
+#[tokio::test]
+async fn migration_0030_reaper_column_shape_and_the_tool_manifest_declaration() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+    let job = job_ok(&pool, user, Some(conv), "slow").await;
+    let cap = raw_task(&pool, user, Some(conv), "echo", "c-1", "d")
+        .await
+        .unwrap();
+
+    // job_reaped_at only on a non-running JOB row.
+    assert!(
+        sqlx::query("UPDATE task SET job_reaped_at = now() WHERE id = $1")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "a running job row cannot be reaped"
+    );
+    assert!(
+        sqlx::query("UPDATE task SET job_reaped_at = now() WHERE id = $1")
+            .bind(cap)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "a capability row never has job_reaped_at"
+    );
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:t', cancel_reason = 't' WHERE id = $1")
+        .bind(job).execute(&pool).await.unwrap();
+    assert!(
+        sqlx::query("UPDATE task SET job_reaped_at = now() WHERE id = $1")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .is_ok(),
+        "positive control: a cancelled job row can be marked reaped"
+    );
+
+    // tool_manifest.background_deadline_seconds: 1..=604800 or NULL.
+    let ins = |name: &'static str, v: Option<i32>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+                 timeout_seconds, needs_workspace, background_deadline_seconds) \
+                 VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3)",
+            )
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(v)
+            .execute(&pool)
+            .await
+        }
+    };
+    assert!(ins("bg_zero", Some(0)).await.is_err());
+    assert!(ins("bg_over", Some(604_801)).await.is_err());
+    assert!(ins("bg_neg", Some(-1)).await.is_err());
+    assert!(ins("bg_one", Some(1)).await.is_ok());
+    assert!(ins("bg_max", Some(604_800)).await.is_ok());
+    assert!(ins("bg_null", None).await.is_ok());
+}
+
+#[tokio::test]
+async fn migration_0030_partial_indexes_serve_the_reaper_and_the_cap_count_on_a_big_table() {
+    let (pool, _g) = test_pool().await;
+    let (user, _conv) = task_world(&pool).await;
+    // The table never shrinks: 10 000 terminal CAPABILITY rows must not force a scan.
+    sqlx::query(
+        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at, status, ended_at, \
+         delivery_status, result_is_error, result_preview) \
+         SELECT 'capability', 'echo', 'k' || g, 'k' || g, $1, 'chan-t', 'c1', NULL, 't', 'd', \
+                now() + interval '1 hour', 'completed', now(), 'delivered', false, 'p' \
+         FROM generate_series(1, 10000) g",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE task").execute(&pool).await.unwrap();
+    let mut c = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let reap: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT id FROM task WHERE source = 'job' AND job_reaped_at IS NULL AND status <> 'running' \
+         ORDER BY ended_at LIMIT 50",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert!(
+        reap.join("\n").contains("task_job_reap_idx"),
+        "reaper plan: {reap:?}"
+    );
+    let cap: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert!(
+        cap.join("\n").contains("task_job_running_idx"),
+        "cap-count plan: {cap:?}"
+    );
+}
+
+#[tokio::test]
+async fn migration_0030_the_conversation_trigger_audits_the_row_s_source_label() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+    let job = job_ok(&pool, user, Some(conv), "slow").await;
+    let cap = raw_task(&pool, user, Some(conv), "echo", "c-1", "d")
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let via = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT via FROM authz_audit WHERE resource = $1 AND reason LIKE 'task cancelled by system%'",
+            )
+            .bind(format!("task:{id}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(via(job).await.as_deref(), Some("tool:slow"));
+    assert_eq!(
+        via(cap).await.as_deref(),
+        Some("capability:echo"),
+        "positive control: capability rows keep their label"
+    );
+}
