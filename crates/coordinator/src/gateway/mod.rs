@@ -573,6 +573,20 @@ fn internal(what: &'static str) -> impl Fn(anyhow::Error) -> Reason {
     }
 }
 
+/// The signed claims must agree with the LIVE row. At depth 1 `via` is the task's own party: the CAPABILITY for a
+/// capability row, the TOOL for a job row (`via_label`); a nested child token (depth > 1) carries the CALLEE's `via`
+/// (G5b R15) and is exempt. Pure: no database.
+pub(crate) fn task_claims_consistent(
+    task: &kubeclaw_store::task::RunningTask,
+    principal: PrincipalId,
+    claims: &DelegationClaims,
+) -> bool {
+    task.principal == principal
+        && Some(task.channel_instance.as_str()) == claims.channel_instance.as_deref()
+        && (claims.depth != 1
+            || claims.via == kubeclaw_store::task::via_label(&task.source, &task.capability))
+}
+
 /// Steps 4-5: depth and the mode check. Split from steps 6-9 because `/mcp`'s
 /// target-less methods (`initialize`, `ping`, `notifications/*`) stop here and
 /// `tools/list` runs steps 6-7 once per listed capability. `audit_resource` is
@@ -631,35 +645,18 @@ pub(crate) async fn admit_session(
                     refuse(state, principal, &via, audit_resource, Reason::TaskEnded).await,
                 );
             };
-            // Defence in depth: the signed claims must agree with the row. At depth 1 `via` is the task's
-            // own capability; a child token minted for a nested hop carries the CALLEE's `via` (R15).
-            let consistent = task.principal == principal
-                && Some(task.channel_instance.as_str()) == claims.channel_instance.as_deref()
-                && (claims.depth != 1 || via == format!("capability:{}", task.capability));
-            if !consistent {
+            // Defence in depth: the signed claims must agree with the row (see `task_claims_consistent`).
+            if !task_claims_consistent(&task, principal, claims) {
                 return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
             }
-            // The capability's SERVICE principal must still be active and its epoch current (the task token carries
-            // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task
-            // delegations at once. Absent is refused (fail closed). The row's capability, not `via`, names it
-            // (a nested child token carries the callee's `via`).
-            let svc = kubeclaw_store::task::service_principal_state(&state.pool, &task.capability)
-                .await
-                .map_err(internal("gateway task service principal check failed"))?;
-            match svc {
-                Some((status, epoch)) if status == "active" => {
-                    if claims.epoch.unwrap_or(-1) < epoch {
-                        return Err(refuse(
-                            state,
-                            principal,
-                            &via,
-                            audit_resource,
-                            Reason::TokenRevoked,
-                        )
-                        .await);
-                    }
-                }
-                _ => {
+            if task.source == "job" {
+                // G5c: a job task has no service principal and no epoch; the authority is the row (checked above),
+                // the live tool manifest (re-read by `admit_target`) and the ORIGINAL principal being active.
+                // NEVER `svc:<name>`: a tool and a capability may share a name (round-3 (e)).
+                let active = kubeclaw_store::task::principal_is_active(&state.pool, principal)
+                    .await
+                    .map_err(internal("gateway job principal check failed"))?;
+                if !active {
                     return Err(refuse(
                         state,
                         principal,
@@ -667,7 +664,40 @@ pub(crate) async fn admit_session(
                         audit_resource,
                         Reason::PrincipalDisabled,
                     )
-                    .await)
+                    .await);
+                }
+            } else {
+                // The capability's SERVICE principal must still be active and its epoch current (the task token carries
+                // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task
+                // delegations at once. Absent is refused (fail closed). The row's capability, not `via`, names it
+                // (a nested child token carries the callee's `via`).
+                let svc =
+                    kubeclaw_store::task::service_principal_state(&state.pool, &task.capability)
+                        .await
+                        .map_err(internal("gateway task service principal check failed"))?;
+                match svc {
+                    Some((status, epoch)) if status == "active" => {
+                        if claims.epoch.unwrap_or(-1) < epoch {
+                            return Err(refuse(
+                                state,
+                                principal,
+                                &via,
+                                audit_resource,
+                                Reason::TokenRevoked,
+                            )
+                            .await);
+                        }
+                    }
+                    _ => {
+                        return Err(refuse(
+                            state,
+                            principal,
+                            &via,
+                            audit_resource,
+                            Reason::PrincipalDisabled,
+                        )
+                        .await)
+                    }
                 }
             }
         }
@@ -1355,5 +1385,86 @@ mod pipeline_unit_tests {
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'target_unknown%' AND via = 'capability:a'")
             .bind(user).fetch_one(&pool).await.unwrap();
         assert_eq!(n, 1);
+    }
+}
+
+#[cfg(test)]
+mod task_admission_tests {
+    use super::*;
+
+    fn running(
+        source: &str,
+        capability: &str,
+        principal: PrincipalId,
+    ) -> kubeclaw_store::task::RunningTask {
+        kubeclaw_store::task::RunningTask {
+            id: kubeclaw_store::task::TaskId(uuid::Uuid::new_v4()),
+            source: source.into(),
+            principal,
+            capability: capability.into(),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            deadline_at: chrono::Utc::now(),
+        }
+    }
+
+    fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
+        DelegationClaims {
+            sub: sub.0.to_string(),
+            via: via.into(),
+            mode: DelegationMode::Task,
+            turn_id: None,
+            channel_instance: Some(channel.into()),
+            conversation_ref: Some("conv".into()),
+            depth,
+            epoch: Some(0),
+            task_id: Some(uuid::Uuid::new_v4().to_string()),
+        }
+    }
+
+    #[test]
+    fn a_job_row_requires_the_tool_via_at_depth_one_and_a_capability_row_the_capability_via() {
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let job = running("job", "slow", p);
+        assert!(task_claims_consistent(
+            &job,
+            p,
+            &claims(p, "tool:slow", 1, "chan")
+        ));
+        assert!(
+            !task_claims_consistent(&job, p, &claims(p, "capability:slow", 1, "chan")),
+            "a capability via is not the job's"
+        );
+        assert!(!task_claims_consistent(
+            &job,
+            p,
+            &claims(p, "tool:other", 1, "chan")
+        ));
+        assert!(
+            task_claims_consistent(&job, p, &claims(p, "capability:y", 2, "chan")),
+            "a depth-2 child carries the callee's via"
+        );
+        let other = PrincipalId(uuid::Uuid::new_v4());
+        // The helper compares task.principal with its ARGUMENT principal (production passes the one parsed from claims.sub).
+        assert!(
+            !task_claims_consistent(&job, other, &claims(other, "tool:slow", 1, "chan")),
+            "wrong principal"
+        );
+        assert!(
+            !task_claims_consistent(&job, p, &claims(p, "tool:slow", 1, "other-chan")),
+            "wrong channel"
+        );
+        // Positive controls for the capability source (unchanged G5b behaviour).
+        let cap = running("capability", "rag", p);
+        assert!(task_claims_consistent(
+            &cap,
+            p,
+            &claims(p, "capability:rag", 1, "chan")
+        ));
+        assert!(!task_claims_consistent(
+            &cap,
+            p,
+            &claims(p, "tool:rag", 1, "chan")
+        ));
     }
 }
