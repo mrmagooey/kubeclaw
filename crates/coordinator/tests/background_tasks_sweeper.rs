@@ -146,6 +146,57 @@ async fn an_overdue_task_times_out_delivers_a_timeout_follow_up_and_notifies_the
     assert_eq!(s.cap.task_notices().len(), 1);
 }
 
+/// Final fix E: removing `uses.tasks` from a capability's manifest (the manifest stays) cancels its RUNNING tasks on
+/// the next sweep: audited, and the capability (still registered) is told. A completed task is untouched.
+#[tokio::test]
+async fn a_capability_that_stops_declaring_tasks_has_its_running_tasks_cancelled_audited_and_notified(
+) {
+    let s = world(0).await;
+    let t = running(&s, "undeclared").await;
+    assert!(tick(&s).await.is_empty());
+    assert_eq!(
+        fresh(&s, t.id).await.status,
+        TaskStatus::Running,
+        "positive control: still declared, still running"
+    );
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}' WHERE name = 'echo'"#)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert!(
+        tick(&s).await.is_empty(),
+        "a cancelled task has no follow-up"
+    );
+    let r = fresh(&s, t.id).await;
+    assert_eq!(
+        (
+            r.status,
+            r.cancelled_by.as_deref(),
+            r.cancel_reason.as_deref()
+        ),
+        (
+            TaskStatus::Cancelled,
+            Some("system:tasks_undeclared"),
+            Some("tasks_undeclared")
+        )
+    );
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND principal IS NULL AND reason = 'task cancelled by system: tasks_undeclared' AND via = 'capability:echo'")
+        .bind(format!("task:{}", t.id.0)).fetch_one(&s.pool).await.unwrap();
+    assert_eq!(audited, 1);
+    let notices = s.cap.task_notices();
+    assert_eq!(
+        notices
+            .iter()
+            .map(|(_, _, e, st)| (e.as_str(), st.as_str()))
+            .collect::<Vec<_>>(),
+        [("undeclared", "cancelled")],
+        "the capability still exists, so it is told"
+    );
+    // Idempotent.
+    assert!(tick(&s).await.is_empty());
+    assert_eq!(s.cap.task_notices().len(), 1);
+}
+
 #[tokio::test]
 async fn a_removed_capability_cancels_its_running_tasks_and_nobody_is_notified() {
     let s = world(0).await;

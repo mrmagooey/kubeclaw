@@ -732,19 +732,25 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
     Ok(ids.into_iter().map(TaskId).collect())
 }
 
-/// Sweeper step 2 (R18): running tasks whose capability manifest is gone are cancelled.
+/// Sweeper step 2 (R18): running tasks whose capability manifest is gone, or no longer declares `uses.tasks`
+/// (final fix E), are cancelled (`system:capability_removed` / `system:tasks_undeclared`), audited with a NULL
+/// principal in the same statement.
 pub async fn cancel_removed_capabilities(pool: &PgPool) -> anyhow::Result<u64> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
         "WITH upd AS ( \
              UPDATE task SET status = 'cancelled', ended_at = now(), \
-                    cancelled_by = 'system:capability_removed', cancel_reason = 'capability_removed' \
+                    cancelled_by = 'system:' || CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
+                                                     THEN 'tasks_undeclared' ELSE 'capability_removed' END, \
+                    cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
+                                         THEN 'tasks_undeclared' ELSE 'capability_removed' END \
              WHERE status = 'running' AND source = 'capability' \
-               AND NOT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability) \
-             RETURNING id, capability), \
+               AND NOT EXISTS (SELECT 1 FROM capability_manifest m WHERE m.name = task.capability \
+                               AND m.uses->'tasks' = 'true'::jsonb) \
+             RETURNING id, capability, cancel_reason), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
-                    'task cancelled by system: capability_removed', 'capability:' || capability FROM upd) \
+                    'task cancelled by system: ' || cancel_reason, 'capability:' || capability FROM upd) \
          SELECT id FROM upd",
     )
     .fetch_all(pool)
