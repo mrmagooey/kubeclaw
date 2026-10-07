@@ -5,13 +5,18 @@
 use super::audit_task;
 use super::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_POD_LOST};
 use crate::config::BackgroundConfig;
+use crate::config::BACKGROUND_TOKEN_SLACK;
 use crate::jobs::{
     BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, StartOutcome,
+    ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
-use crate::turn::{job_result_to_content, TurnDeps};
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::turn::{delegation, job_result_to_content, TurnContext, TurnDeps};
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task::{CreateOutcome, NewTask};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
@@ -393,6 +398,159 @@ pub async fn reap(deps: &TurnDeps) -> anyhow::Result<ReapReport> {
     }
     Ok(report)
 }
+fn tool_error(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// `background tool <name>` clipped to 200 CHARACTERS (the table CHECK counts characters), never inside one (SD6).
+pub fn job_description(tool: &str) -> String {
+    format!("background tool {tool}")
+        .chars()
+        .take(task::MAX_DESCRIPTION_CHARS)
+        .collect()
+}
+
+/// Spec §5 steps 1-5. Returns the MCP-shaped tool result; every failure is a model-visible `isError`, never an `Err`.
+pub async fn start(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    manifest: &ToolManifestRow,
+    invocation: ToolInvocation,
+    attachments: Vec<WorkspaceAttachment>,
+) -> Value {
+    use super::background_text::*;
+    let name = manifest.name.as_str();
+    let Some(declared) = manifest
+        .background_deadline_seconds
+        .and_then(|d| u32::try_from(d).ok())
+        .filter(|d| *d >= 1)
+    else {
+        tracing::error!(tool = ?name, "a background tool row carries an out-of-range deadline");
+        return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+    };
+    let eff = deps.background.config.effective_deadline(declared);
+    let task_id = task::TaskId(uuid::Uuid::new_v4()); // SD1: the supervisor-set registration needs the id BEFORE the insert
+    let ttl = Duration::from_secs(eff) + BACKGROUND_TOKEN_SLACK;
+    // 1. Tokens BEFORE the row (SD2): a mint failure is a tool error with no row, no cap slot and no follow-up.
+    let delegation = match deps.keyring.as_ref() {
+        Some(keyring) => {
+            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, ttl)
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::error!(error = ?e, tool = ?name, "minting a background tool delegation failed");
+                    return tool_error(&format!(
+                        "tool {name} could not be run: delegation unavailable for this turn"
+                    ));
+                }
+            }
+        }
+        None => None, // no keyring: a tool simply gets none (as foreground)
+    };
+    let identity = match crate::turn::tool_job_identity(deps, ctx, manifest, ttl).await {
+        Ok(i) => i,
+        Err(failed) => return failed,
+    };
+    // 2. Register the supervisor id BEFORE the insert; the guard drops on every early return below.
+    let Some(guard) = deps.background.register(task_id) else {
+        tracing::error!(task = %task_id.0, "a fresh task id was already in flight");
+        return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+    };
+    // 3. task_create quota, charged to the ORIGINAL principal (as `task::create::run`). A token is spent even when the cap refuses below.
+    let refuse = match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::TaskCreate,
+    )
+    .await
+    {
+        Ok(QuotaDecision::Allow) => None,
+        Ok(QuotaDecision::Exceeded { .. }) => Some("quota"),
+        Ok(QuotaDecision::AnonymousDenied) => Some("anonymous"),
+        Err(e) => {
+            tracing::error!(error = ?e, "the task_create quota check failed");
+            return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+        }
+    };
+    // 4. The row (the cap check is INSIDE create_task, after the quota, under the fixed lock order).
+    let description = job_description(name);
+    let external_id = task::job_external_id(task_id.0);
+    let outcome = task::create_task(
+        &deps.pool,
+        &NewTask {
+            source: "job",
+            id: Some(task_id.0),
+            global_cap: Some(deps.background.config.max_jobs),
+            capability: name,
+            external_id: &external_id,
+            principal: ctx.principal,
+            channel_instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            conversation_id: ctx.conversation.0,
+            origin_turn_id: &ctx.turn_id.0,
+            description: &description,
+            deadline_seconds: eff,
+            refuse,
+        },
+    )
+    .await;
+    match outcome {
+        Ok(CreateOutcome::Created(row)) => {
+            audit_task(&deps.pool, &row, "allow", "task created").await;
+            let started = job_started_json(&row, name);
+            let req = BackgroundStart {
+                task: task_id,
+                tool: manifest.clone(),
+                inv: invocation,
+                principal: ctx.principal,
+                attachments,
+                delegation,
+                identity,
+                deadline_seconds: eff,
+                created_at: row.created_at,
+            };
+            spawn_supervisor(
+                deps.pool.clone(),
+                deps.jobs.clone(),
+                deps.background.clone(),
+                guard,
+                row,
+                Mode::Fresh(Box::new(req)),
+            );
+            started
+        }
+        Ok(CreateOutcome::Refused { row, reason }) => {
+            audit_task(
+                &deps.pool,
+                &row,
+                "deny",
+                &format!("task creation refused: {reason}"),
+            )
+            .await;
+            tool_error(match reason {
+                "quota" => JOB_QUOTA_TEXT,
+                "anonymous" => JOB_ANONYMOUS_TEXT,
+                _ => JOB_LIMIT_TEXT,
+            })
+        }
+        Ok(CreateOutcome::CapacityReached) => tool_error(JOB_CAPACITY_TEXT),
+        // A fresh UUID cannot be Existing / InUse: an internal error, logged.
+        Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
+            tracing::error!(task = %task_id.0, "create_task reported a duplicate for a fresh job id");
+            tool_error(JOB_REGISTRATION_FAILED_TEXT)
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, tool = ?name, "registering a background task failed");
+            tool_error(JOB_REGISTRATION_FAILED_TEXT)
+        }
+    }
+}
+
+fn job_started_json(row: &TaskRow, tool: &str) -> Value {
+    json!({"content": [{"type": "text", "text": super::background_text::job_started(&row.id.0.to_string(), tool)}], "isError": false})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +648,28 @@ mod tests {
             .await
             .expect("idle after the drop")
             .unwrap();
+    }
+
+    #[test]
+    fn the_task_description_is_clipped_on_a_character_boundary() {
+        assert_eq!(job_description("scan_site"), "background tool scan_site");
+        let long = "é".repeat(300); // two-byte characters: a byte clip would split one
+        let d = job_description(&long);
+        assert_eq!(d.chars().count(), 200);
+        assert!(
+            d.starts_with("background tool é")
+                && d.chars()
+                    .all(|c| c == 'é' || "background tool ".contains(c))
+        );
+        assert!(
+            kubeclaw_store::task::valid_description(&d),
+            "the clipped text satisfies the table CHECK rule"
+        );
+        let exactly = "a".repeat(200 - "background tool ".len());
+        assert_eq!(
+            job_description(&exactly).chars().count(),
+            200,
+            "exactly 200 is untouched"
+        );
     }
 }
