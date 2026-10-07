@@ -37,6 +37,7 @@ IMAGES=(
   "kubeclaw-coordinator:e2e=coordinator"
   "tool-http-get:e2e=tool-http-get"
   "tool-workspace-read:e2e=tool-workspace-read"
+  "tool-slow:e2e=tool-slow"
   "fake-llm:e2e=fake-llm"
   "capability-echo:e2e=capability-echo"
   "capability-summarise:e2e=capability-summarise"
