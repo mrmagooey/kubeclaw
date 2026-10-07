@@ -2003,6 +2003,19 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      its row rather than growing). Each coordinator replica has its own map, so N replicas write up
      to N rows per capability per minute, and a restart resets it. A failed row write releases the
      slot.
+196. **Born-cancelled refusal rows are permanent and unbounded.**
+     A refused task (`task_create` quota, the 20-task cap, an anonymous user) is still recorded
+     as an already-cancelled row, because its `(capability, external_id)` must stay unique for
+     ever (risk 185). A capability that calls `tools/call` with a fresh `external_id` each time
+     therefore grows the table at the rate of its refused calls, with no retention job and no
+     per-capability cap. The rows are small (no result) and are removed only with the user. An
+     operator sees them as `cancelled` with `cancel_reason` `quota` / `task_limit`.
+197. **`list_conversation_tasks` sorts the whole conversation.**
+     `ORDER BY (status <> 'running'), created_at DESC` cannot use `task_conversation_idx`, and
+     rows are permanent, so a conversation that has started many tasks sorts an ever-growing set
+     on every `kubeclaw/list_tasks` call (`LIMIT 51` does not help). Negligible at expected sizes
+     (tens of tasks per conversation); revisit with a partial index on running rows if a
+     conversation reaches thousands.
 
 ---
 

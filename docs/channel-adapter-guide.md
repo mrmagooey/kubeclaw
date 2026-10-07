@@ -339,10 +339,24 @@ turn: **an `OutboundStart` / `OutboundChunk` / `OutboundEnd` for a `turn_id` you
 is the model's reply to the task's result (the result itself is framed for the model as tool output and is not
 shown to the user); user-audience attachments ride on the End like any reply (sections 5, 6).
 
+What the stream carries (text-proto form of the `CoordinatorMsg` frames; the `turn_id` is new to you and no
+`Inbound` you sent matches it, and `conversation_ref` is the one you gave in the original `Inbound`):
+
+```
+CoordinatorMsg { outbound_start { turn_id: "7d3c9a52-...-b1", conversation_ref: "thread-42" } }
+CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "The scan finished and " } }   # only if you declared streaming
+CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "found three issues." } }
+CoordinatorMsg { outbound_end   { turn_id: "7d3c9a52-...-b1", text: "The scan finished and found three issues." } }
+```
+
+Nothing else marks it as a follow-up: there is no flag. The only thing that tells you it was not asked for is
+that no `Inbound` you sent produced this `turn_id`. The undeliverable notice below has the same three-frame shape
+(Start, then one End with `error { code: "task_undeliverable" ... }`, no chunks).
+
 - **Do not bind it to a waiting message.** An adapter that binds each reply to the oldest waiting message by
   arrival order (the reference `channel-http` `TurnBinder`) must not let an unsolicited turn claim a message
   the user just sent: decide by the `turn_id` you have already seen. The reference adapter exposes the Ends
-  it had no waiter for at `GET /unsolicited` (a test vehicle).
+  it had no waiter for at `GET /unsolicited` (an unauthenticated test vehicle: never expose it).
 - **Route it by `conversation_ref`** (from the Start) to the conversation that started the task, in the
   adapter's own terms (the same Slack thread, the same chat).
 - **Order against user messages.** A follow-up never runs while the conversation has a running turn or a

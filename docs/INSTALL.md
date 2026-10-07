@@ -857,6 +857,44 @@ capability can make LLM calls as the original user. Migration `0029_background_t
 (applied by the coordinator's normal migration run) and the `task_create` quota kind. Spec:
 `docs/specs/2026-10-06-v2-background-tasks.md`.
 
+### Enable background tasks for a capability: five steps
+
+1. **Declare it.** Put the capability's manifest with `uses.tasks` (capabilities only; the image must be
+   digest-pinned, see step 1 of this guide). For example `/tmp/echo.json`:
+
+   ```json
+   {"name": "echo",
+    "image": "ghcr.io/kubeclaw/echo@sha256:<64 hex digits>",
+    "endpoint": "http://capability-echo:8080/mcp",
+    "credentials": [], "hooks": [],
+    "uses": {"llm": true, "tasks": true}}
+   ```
+
+   ```bash
+   kubeclaw-admin registry put capability --file /tmp/echo.json
+   ```
+
+2. **Mint its service token.** This also creates `svc:echo` and its default `llm_call`, `tool_invocation` and
+   `embedding_call` buckets (60 per hour, never overwriting tuned values):
+
+   ```bash
+   kubeclaw-admin capability service-token mint echo --credential-out /tmp/echo.token
+   kubectl -n <ns> create secret generic echo-service-token --from-file=token=/tmp/echo.token
+   ```
+
+   Mount the Secret into the capability's worker Deployment. The token lives 30 days by default (90 at most,
+   `--ttl-secs`); a task can live 7 days, so rotate or renew before long tasks.
+3. **Give the users the model tools** (optional): bind `invoke tool:kubeclaw/list_tasks` and
+   `tool:kubeclaw/cancel_task` in their roles.
+4. **Check the users' grants.** A task's LLM calls run as the user: they need `invoke llm:messages` (and
+   `llm:chat`, `llm:embeddings`, `capability:<Y>` as the capability uses them); `svc:echo` needs none of them
+   for tasks. Optionally provision `task_create` quotas (below).
+5. **Verify.** Ask the capability to start a task in a test conversation, then
+   `kubeclaw-admin task list --status running` shows it, and `kubeclaw-admin task get <id>` the result once
+   completed. Disabling or rotating `svc:echo`, or re-`put`ting the manifest without `uses.tasks`, stops its
+   tasks (the first two refuse outstanding task delegations at once; the last cancels its running tasks within
+   one tick).
+
 - **What a capability needs.** `uses.tasks: true` in its manifest (`kubeclaw-admin registry put capability`)
   AND a service principal: `kubeclaw-admin capability service-token mint <capability>` (INSTALL section 12,
   author guide section 5). A capability without an ACTIVE `svc:<capability>` cannot start tasks (its `_meta` is
@@ -893,11 +931,11 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   `cancel` stops a running task at once (its delegation tokens die, a completion is a final 409, the capability
   is notified best-effort, three attempts); any other status is reported as it is and a pending delivery is not
   touched. Every lifecycle event writes an `authz_audit` row with `resource = task:<id>` (system transitions — a timeout, a conversation or channel deletion, a removed capability — have no principal, shown as an empty user):
-  `kubeclaw-admin audit authz --resource task:<id>`. A capability's probes of unknown or foreign ids are audited under `resource = task-probe:<capability>`, at most one row per capability per minute.
+  `kubeclaw-admin audit authz --resource task:<id>`. A capability's refusals before its task is found (probes of unknown or foreign ids, wrong token kind, undeclared `uses.tasks`, a disabled or revoked service principal) are audited under `resource = task-probe:<capability>` (never under a `task:<id>` the caller chose); the 404 of an unknown id writes at most one such row per capability per minute (an in-memory limit per coordinator replica).
 - **Stuck or lost results.** A result that cannot be delivered ends `undeliverable` (the conversation or channel
   is gone, or a conversation stayed busy for a day: the channel got one generic notice) or `refused` (the user was
   disabled or lost access: nobody is told); `task get` still shows the raw result for those. A task whose
-  capability was deleted is cancelled by the coordinator within one tick (5 s).
+  capability was deleted, or whose manifest no longer declares `uses.tasks`, is cancelled by the coordinator within one tick (5 s) and the capability is notified.
 - **Deleting a conversation or a channel instance cancels its running tasks** (a database trigger). The task rows
   stay (their `external_id` must stay unique for ever); `result_content` is dropped once a result is delivered.
   There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)

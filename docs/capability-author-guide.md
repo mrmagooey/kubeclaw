@@ -22,12 +22,14 @@ Add the optional `uses` property to your tool or capability manifest (absent
 means nothing is declared):
 
 ```json
-"uses": { "llm": true, "embeddings": true, "chat": true, "capabilities": ["other_capability"] }
+"uses": { "llm": true, "embeddings": true, "chat": true, "tasks": true, "capabilities": ["other_capability"] }
 ```
 
 - `llm`: boolean, allows `POST /v1/messages`.
 - `embeddings`: boolean, allows `POST /v1/embeddings` (section 3a).
 - `chat`: boolean, allows `POST /v1/chat/completions` (section 3b).
+- `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
+  **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
 - `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
@@ -655,7 +657,7 @@ Return your normal result, plus the MCP `_meta` member (only on a SUCCESSFUL res
 |---|---|
 | `external_id` | YOU choose it. 1 to 128 ASCII characters of `[A-Za-z0-9._:-]`, the first one a letter or digit. **Unique per capability for ever**, compared case-insensitively after ASCII lowercasing (`Scan-1` and `scan-1` are one id): never reuse an id after the task ended, and treat ids as single-use. |
 | `deadline_seconds` | a JSON **integer** from 1 to 604800 (7 days). A float, a string or a larger number makes the `_meta` malformed. After the deadline the task times out. |
-| `description` | 1 to 200 characters after leading and trailing whitespace is trimmed, no control characters or newlines. The model sees it, so write it for the model. |
+| `description` | 1 to 200 characters after leading and trailing whitespace is trimmed, no control characters, newlines or U+2028/U+2029. The model sees it, so write it for the model. |
 
 A malformed `_meta` is ignored: the call behaves as a normal result and the coordinator logs one warning (it
 never logs your description). The model sees your content plus `task <id> started: <description>`; `<id>` is
@@ -664,8 +666,8 @@ the coordinator's id for the task (a UUID), not yours.
 - **A retried `tools/call` is safe.** The same `external_id` from the same conversation returns the task's
   CURRENT state (`task <id> is running: ...`), never a second task. The same `external_id` from another
   conversation is refused (`external_id already in use`), and you must not start work for it.
-- The coordinator may refuse the task even though your `_meta` is valid (the user's `task_create` quota, more
-  than 20 running tasks for that user, an anonymous user). The refusal still records the task (already cancelled), so your `external_id` is burned, the model sees an
+- The coordinator may refuse the task even though your `_meta` is valid (the user's `task_create` quota, the
+  user already having 20 running tasks (the 21st is refused), an anonymous user). The refusal still records the task (already cancelled), so your `external_id` is burned, the model sees an
   error, and any completion you send is a final 409 (below). You are told best-effort (see "Cancellation").
 - Only a call made for the model starts a task. A hook result or a nested `/mcp` call carrying `_meta` is ignored.
 
@@ -681,7 +683,8 @@ POST <gateway route>/v1/tasks/<external_id>/complete
 
 `content` is an MCP content array (required); `isError` is optional and must be a boolean (`true` makes the
 task `failed`). Unknown keys are ignored; duplicate keys are a 400. Content follows section 5e: `audience`
-annotations decide what the model and the user each see; at most 16 MiB decoded (a larger body is 413). The coordinator checks your token BEFORE it reads the body, so a missing or bad token is refused without the body being read.
+annotations decide what the model and the user each see; at most 16 MiB decoded, and the whole request body
+(JSON and base64 included) may not exceed 24 MiB (a larger body is 413). The coordinator checks your token BEFORE it reads the body, so a missing or bad token is refused without the body being read.
 
 | Answer | Meaning | What to do |
 |---|---|---|
@@ -715,21 +718,84 @@ Treat your own output as untrusted: do not put secrets in it.
 ### LLM access during a task, as the user
 
 While the task runs you can call the LLM, embeddings and chat **as the original user**, under the channel's
-ceiling, charged to the user:
+ceiling, charged to the user. You ask for a **task delegation**:
 
 ```
 POST <gateway route>/v1/tasks/<external_id>/delegation        (service token)
--> {"delegation": "<jwt>", "expires_in_seconds": 900, "deadline_at": "<rfc3339>"}
+-> {"delegation": "<jwt>", "expires_in_seconds": 842, "deadline_at": "<rfc3339>"}
 ```
 
-Present the delegation as `x-kubeclaw-delegation` to `/v1/messages`, `/v1/embeddings`,
-`/v1/chat/completions` and `/mcp`. It lives at most 15 minutes and never past the task's deadline: call the
-route again to refresh (it answers 409 `task_not_running` once the task ended or its deadline passed). The
-gateway checks the TASK on every call, so the token stops working the moment the task is cancelled, completed
-or timed out (401 `task_ended`), whatever its own expiry. Everything else is as in a turn: the user must hold
-the grants (`invoke llm:messages` ...), your manifest must declare the target in `uses`, quota is the user's
-(`llm_call` and the channel's), and one task may make at most 256 nested calls
-(`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`; 429 `task_budget_exceeded`).
+Present the task delegation as `x-kubeclaw-delegation` to `/v1/messages`, `/v1/embeddings`,
+`/v1/chat/completions` and `/mcp`. It lives at most 15 minutes and never past the task's deadline, so **use
+`expires_in_seconds` from the response, never a constant** (near the deadline it is short): call the route
+again to refresh before it runs out (it answers 409 `task_not_running` once the task ended or its deadline
+passed). The gateway checks the TASK on every call, so the task delegation stops working the moment the task is
+cancelled, completed or timed out (401 `task_ended`), whatever its own expiry. It also stops when your
+SERVICE principal is disabled (403 `principal_disabled`) or rotated (401 `token_revoked`): the delegation is
+tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. Everything else
+is as in a turn: the user must hold the grants (`invoke llm:messages` ...), your manifest must declare the
+target in `uses`, quota is the user's (`llm_call` and the channel's), and one task may make at most 256
+nested calls (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`; 429 `task_budget_exceeded`).
+
+### End to end, with curl
+
+This is the whole life of one task. `GW` is your gateway route (`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway`).
+The background worker may be a **separate process** from your MCP server (a queue consumer, a cron job, another
+Deployment): it needs only the service token and your own `external_id`, never the MCP connection.
+
+1. **The operator mints your service token once** (and gives you the Secret):
+
+   ```bash
+   kubeclaw-admin capability service-token mint echo --credential-out /tmp/echo.token
+   # default lifetime 30 days, at most 90 (--ttl-secs); with --credential-out the token goes to the file, not stdout
+   export SVC="$(cat /tmp/echo.token)"
+   ```
+
+2. **`tools/call` returns the task** (your MCP server answers the model's call; section "Report a task"):
+
+   ```json
+   {"content":[{"type":"text","text":"scan started"}],"isError":false,
+    "_meta":{"kubeclaw/task":{"external_id":"scan-0001","deadline_seconds":14400,"description":"TLS scan of example.org"}}}
+   ```
+
+   The coordinator registers the task when it receives this result. Hand `scan-0001` to your worker.
+
+3. **The worker asks for a task delegation** whenever it needs the LLM (repeat to refresh):
+
+   ```bash
+   curl -sS -X POST "$GW/v1/tasks/scan-0001/delegation" -H "x-kubeclaw-delegation: $SVC"
+   # 200 {"delegation":"eyJ...","expires_in_seconds":899,"deadline_at":"2026-10-06T16:00:00+00:00"}
+   # 404 (empty body): not registered yet, retry for up to 30 s; 409 task_not_running: it ended, stop
+   ```
+
+4. **The worker calls the LLM as the user** with the delegation (not the service token):
+
+   ```bash
+   curl -sS "$GW/v1/messages" -H "x-kubeclaw-delegation: $DELEG" -H 'content-type: application/json' \
+     -d '{"model":"<model>","max_tokens":512,"messages":[{"role":"user","content":"summarise these findings"}]}'
+   ```
+
+   Before `expires_in_seconds` runs out, repeat step 3 and switch to the new task delegation.
+
+5. **The worker completes the task** with the service token (it must still be valid; see the lifetime note below):
+
+   ```bash
+   curl -sS -X POST "$GW/v1/tasks/scan-0001/complete" -H "x-kubeclaw-delegation: $SVC" \
+     -H 'content-type: application/json' \
+     -d '{"content":[{"type":"text","text":"found 3 issues"}],"isError":false}'
+   # 202 {"status":"accepted","task_id":"0b0f6a52-1111-4222-8333-444455556666"}
+   ```
+
+6. **What the user sees.** One more turn appears in the conversation that started the task: the model reads your
+   result as framed tool output and replies in its own words ("The scan finished and found three issues ...").
+   The user never sees the raw result unless you marked content for the `user` audience (section 5e). A
+   timeout or a cancel produces no result: you get the notification below (best effort) and a late
+   completion is a final 409.
+
+**Service token lifetime versus task deadline.** The service token lives 30 days by default (90 at most) and
+`rotate` revokes older tokens, and the task delegations minted under them, immediately. A task's deadline is at
+most 7 days. A worker that outlives its token cannot complete or refresh: **rotate or renew the token before
+starting a long task, and deploy the new Secret to the worker before the old one expires.**
 
 ### Cancellation and timeouts
 
@@ -743,8 +809,9 @@ notification to your endpoint (after an MCP `initialize`; the bearer is the usua
  "_meta":{"kubeclaw/task":{"external_id":"<your id>","status":"cancelled"}}}}
 ```
 
-(`status` is `cancelled` or `timed_out`; there is no `requestId`: treat it as a cancel of that task.) Stop the
-work if you can. You are not guaranteed the notice; a late completion is the reliable signal (409). Side effects
+(`status` is `cancelled` or `timed_out`, and `reason` is `task cancelled` or `task timed_out`; there is no
+`requestId`: treat it as a cancel of that task.) Stop the
+work if you can. Removing `uses.tasks` from your manifest cancels your running tasks too (you are told the same way). You are not guaranteed the notice; a late completion is the reliable signal (409). Side effects
 already in flight may complete, so make them idempotent or compensating.
 
 ### Limits
@@ -812,10 +879,10 @@ Common causes:
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
 | `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
 | 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
-| 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn or task token: the task routes need your SERVICE token (audit `--resource task:<external_id>`) |
+| 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s (section 5g). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
-| 401 `task_ended` | the task ended: stop using its delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
+| 401 `task_ended` | the task ended: stop using its task delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
 | 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls |
 
 If the coordinator cannot mint a delegation token for a call (for example an
