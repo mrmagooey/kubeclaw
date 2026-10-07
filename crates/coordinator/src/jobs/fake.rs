@@ -4,13 +4,72 @@
 //! of `JobResult`'s three shapes — including `Timeout`, which is otherwise
 //! only reachable by actually waiting out a real deadline.
 
-use super::{JobResult, JobRunner, ToolInvocation, ToolManifestRow, WorkspaceAttachment};
+use super::{
+    BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, StartOutcome,
+    ToolInvocation, ToolManifestRow, WorkspaceAttachment,
+};
 use async_trait::async_trait;
+use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
+#[derive(Debug, Clone)]
+pub enum FakeStart {
+    Fed,
+    Failed(JobResult),
+    Error(String),
+    /// Never resolves.
+    Hang,
+}
+
+#[derive(Debug, Clone)]
+pub enum FakeDelete {
+    Deleted,
+    NotFound,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartRecord {
+    pub task: TaskId,
+    pub tool: String,
+    pub inv: ToolInvocation,
+    pub principal: PrincipalId,
+    pub attachments: usize,
+    pub delegation: Option<String>,
+    pub identity: Option<String>,
+    pub deadline_seconds: u64,
+}
+
+/// A queue whose last element repeats for ever.
+struct Script<T: Clone>(VecDeque<T>);
+impl<T: Clone> Script<T> {
+    fn next(&mut self) -> Option<T> {
+        if self.0.len() > 1 {
+            self.0.pop_front()
+        } else {
+            self.0.front().cloned()
+        }
+    }
+}
+
+#[derive(Default)]
+struct Bg {
+    start: HashMap<TaskId, FakeStart>,
+    observe: HashMap<TaskId, Script<Result<BgObservation, String>>>,
+    collect: HashMap<TaskId, Script<Result<JobResult, String>>>,
+    delete: HashMap<TaskId, Script<FakeDelete>>,
+    started: Vec<StartRecord>,
+    observed: HashMap<TaskId, usize>,
+    collected: Vec<TaskId>,
+    deleted: Vec<TaskId>,
+}
+
 pub struct FakeJobRunner {
+    /// Background-job scripts and recorders (G5c).
+    bg: Mutex<Bg>,
     canned: HashMap<String, JobResult>,
     /// (tool name, attachments) recorded on EVERY call, whether or not
     /// a canned result exists for it -- integration tests (Task 3)
@@ -26,11 +85,66 @@ pub struct FakeJobRunner {
 impl FakeJobRunner {
     pub fn new(canned: HashMap<String, JobResult>) -> Self {
         FakeJobRunner {
+            bg: Mutex::new(Bg::default()),
             canned,
             received: Mutex::new(Vec::new()),
             delegations: Mutex::new(Vec::new()),
             identities: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn script_start(&self, task: TaskId, s: FakeStart) {
+        self.bg.lock().unwrap().start.insert(task, s);
+    }
+
+    /// The LAST value is sticky.
+    pub fn script_observations(&self, task: TaskId, seq: Vec<Result<BgObservation, String>>) {
+        self.bg
+            .lock()
+            .unwrap()
+            .observe
+            .insert(task, Script(seq.into()));
+    }
+
+    /// The last value is sticky.
+    pub fn script_collect(&self, task: TaskId, seq: Vec<Result<JobResult, String>>) {
+        self.bg
+            .lock()
+            .unwrap()
+            .collect
+            .insert(task, Script(seq.into()));
+    }
+
+    /// The last value is sticky.
+    pub fn script_delete(&self, task: TaskId, seq: Vec<FakeDelete>) {
+        self.bg
+            .lock()
+            .unwrap()
+            .delete
+            .insert(task, Script(seq.into()));
+    }
+
+    pub fn started(&self) -> Vec<StartRecord> {
+        self.bg.lock().unwrap().started.clone()
+    }
+
+    pub fn observed(&self, task: TaskId) -> usize {
+        self.bg
+            .lock()
+            .unwrap()
+            .observed
+            .get(&task)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn collected(&self) -> Vec<TaskId> {
+        self.bg.lock().unwrap().collected.clone()
+    }
+
+    /// One entry per delete CALL, including failing ones.
+    pub fn deleted(&self) -> Vec<TaskId> {
+        self.bg.lock().unwrap().deleted.clone()
     }
 
     /// The delegation tokens this runner was handed for `tool_name`, in
@@ -101,6 +215,59 @@ impl JobRunner for FakeJobRunner {
         self.canned.get(&tool.name).cloned().ok_or_else(|| {
             anyhow::anyhow!("FakeJobRunner: no canned result for tool '{}'", tool.name)
         })
+    }
+
+    async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        let script = {
+            let mut g = self.bg.lock().unwrap();
+            g.started.push(StartRecord {
+                task: req.task,
+                tool: req.tool.name.clone(),
+                inv: req.inv.clone(),
+                principal: req.principal,
+                attachments: req.attachments.len(),
+                delegation: req.delegation.clone(),
+                identity: req.identity.clone(),
+                deadline_seconds: req.deadline_seconds,
+            });
+            g.start.get(&req.task).cloned().unwrap_or(FakeStart::Fed)
+        };
+        match script {
+            FakeStart::Fed => Ok(StartOutcome::Fed),
+            FakeStart::Failed(r) => Ok(StartOutcome::Failed(r)),
+            FakeStart::Error(m) => Err(anyhow::anyhow!(m)),
+            FakeStart::Hang => std::future::pending::<anyhow::Result<StartOutcome>>().await,
+        }
+    }
+
+    async fn observe_background(&self, task: TaskId) -> anyhow::Result<BgObservation> {
+        let mut g = self.bg.lock().unwrap();
+        *g.observed.entry(task).or_default() += 1;
+        match g.observe.get_mut(&task).and_then(Script::next) {
+            Some(Ok(o)) => Ok(o),
+            Some(Err(m)) => Err(anyhow::anyhow!(m)),
+            None => Ok(BgObservation::Running { fed: true }),
+        }
+    }
+
+    async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
+        let mut g = self.bg.lock().unwrap();
+        g.collected.push(task);
+        match g.collect.get_mut(&task).and_then(Script::next) {
+            Some(Ok(r)) => Ok(r),
+            Some(Err(m)) => Err(anyhow::anyhow!(m)),
+            None => Err(anyhow::anyhow!("FakeJobRunner: no scripted collect")),
+        }
+    }
+
+    async fn delete_background(&self, task: TaskId) -> anyhow::Result<DeleteOutcome> {
+        let mut g = self.bg.lock().unwrap();
+        g.deleted.push(task);
+        match g.delete.get_mut(&task).and_then(Script::next) {
+            Some(FakeDelete::Deleted) | None => Ok(DeleteOutcome::Deleted),
+            Some(FakeDelete::NotFound) => Ok(DeleteOutcome::NotFound),
+            Some(FakeDelete::Error(m)) => Err(anyhow::anyhow!(m)),
+        }
     }
 }
 
@@ -328,5 +495,188 @@ mod tests {
             runner.identities_for("t"),
             vec![Some("itok".to_string()), None]
         );
+    }
+
+    use crate::jobs::{BackgroundStart, BgObservation, DeleteOutcome, StartOutcome};
+    use kubeclaw_store::task::TaskId;
+
+    fn tid() -> TaskId {
+        TaskId(uuid::Uuid::new_v4())
+    }
+
+    fn start_req(task: TaskId, name: &str) -> BackgroundStart {
+        BackgroundStart {
+            task,
+            tool: tool(name),
+            inv: invocation(name),
+            principal: PrincipalId(uuid::Uuid::new_v4()),
+            attachments: vec![],
+            delegation: Some("d".into()),
+            identity: None,
+            deadline_seconds: 60,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// A runner that implements ONLY `run`: the four background methods must be the trait defaults.
+    struct Bare;
+    #[async_trait::async_trait]
+    impl JobRunner for Bare {
+        async fn run(
+            &self,
+            _: &ToolManifestRow,
+            _: &ToolInvocation,
+            _: &PrincipalId,
+            _: &[WorkspaceAttachment],
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> anyhow::Result<JobResult> {
+            Ok(JobResult::Timeout)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_four_background_methods_default_to_a_loud_not_supported_error() {
+        let b = Bare;
+        let t = tid();
+        for err in [
+            b.start_background(&start_req(t, "x"))
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            b.observe_background(t).await.map(|_| ()).unwrap_err(),
+            b.collect_background(t).await.map(|_| ()).unwrap_err(),
+            b.delete_background(t).await.map(|_| ()).unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), crate::jobs::BACKGROUND_NOT_SUPPORTED);
+        }
+        // Positive control: `run` still works on the same runner (every existing implementor compiles unchanged).
+        assert_eq!(
+            b.run(
+                &tool("x"),
+                &invocation("x"),
+                &PrincipalId(uuid::Uuid::nil()),
+                &[],
+                None,
+                None
+            )
+            .await
+            .unwrap(),
+            JobResult::Timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fake_scripts_start_observe_collect_and_delete_and_records_every_call() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let (a, b) = (tid(), tid());
+        // Defaults.
+        assert_eq!(
+            f.start_background(&start_req(a, "slow")).await.unwrap(),
+            StartOutcome::Fed
+        );
+        assert_eq!(
+            f.observe_background(a).await.unwrap(),
+            BgObservation::Running { fed: true }
+        );
+        assert!(f
+            .collect_background(a)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no scripted collect"));
+        assert_eq!(
+            f.delete_background(a).await.unwrap(),
+            DeleteOutcome::Deleted
+        );
+        // Scripts: the last element is sticky; an Err element is an Err.
+        f.script_start(b, FakeStart::Failed(JobResult::Timeout));
+        assert_eq!(
+            f.start_background(&start_req(b, "slow")).await.unwrap(),
+            StartOutcome::Failed(JobResult::Timeout)
+        );
+        f.script_start(b, FakeStart::Error("boom".into()));
+        assert_eq!(
+            f.start_background(&start_req(b, "slow"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "boom"
+        );
+        f.script_observations(
+            b,
+            vec![
+                Ok(BgObservation::Missing),
+                Err("api".into()),
+                Ok(BgObservation::PodLost),
+            ],
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap(),
+            BgObservation::Missing
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap_err().to_string(),
+            "api"
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap(),
+            BgObservation::PodLost
+        );
+        assert_eq!(
+            f.observe_background(b).await.unwrap(),
+            BgObservation::PodLost,
+            "sticky"
+        );
+        f.script_collect(b, vec![Ok(JobResult::Ok(serde_json::json!(1)))]);
+        assert_eq!(
+            f.collect_background(b).await.unwrap(),
+            JobResult::Ok(serde_json::json!(1))
+        );
+        f.script_delete(
+            b,
+            vec![FakeDelete::Error("500".into()), FakeDelete::NotFound],
+        );
+        assert!(f.delete_background(b).await.is_err());
+        assert_eq!(
+            f.delete_background(b).await.unwrap(),
+            DeleteOutcome::NotFound
+        );
+        // Recorders.
+        let started = f.started();
+        assert_eq!(started.len(), 3);
+        assert_eq!(
+            (
+                started[0].task,
+                started[0].tool.as_str(),
+                started[0].delegation.as_deref(),
+                started[0].deadline_seconds
+            ),
+            (a, "slow", Some("d"), 60)
+        );
+        assert_eq!(f.observed(b), 4);
+        assert_eq!(f.collected(), vec![a, b]);
+        assert_eq!(
+            f.deleted(),
+            vec![a, b, b],
+            "one entry per call, failing ones included"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hanging_start_never_resolves() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let t = tid();
+        f.script_start(t, FakeStart::Hang);
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            f.start_background(&start_req(t, "slow")),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "Hang must stay pending (the start-bound tests rely on it)"
+        );
+        assert_eq!(f.started().len(), 1, "the call was still recorded");
     }
 }
