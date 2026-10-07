@@ -662,6 +662,9 @@ fn build_router(state: Arc<AppState>) -> Router {
 }
 
 /// `GET /unsolicited`: the Ends of turns nobody asked for (G5b vehicle; see `Unsolicited`).
+///
+/// UNAUTHENTICATED test vehicle: it returns the reply text of every unsolicited turn to any caller. It exists so
+/// the e2e suite can observe a background task's follow-up; never expose this adapter's port to untrusted peers.
 async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let ends: Vec<serde_json::Value> = state
         .turns

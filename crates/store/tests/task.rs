@@ -648,7 +648,11 @@ async fn the_sweeper_statements_time_out_only_overdue_tasks_and_cancel_removed_c
     );
     let k = task::get_task(&w.pool, kept.id).await.unwrap().unwrap();
     assert_eq!(
-        (k.status, k.cancelled_by.as_deref(), k.cancel_reason.as_deref()),
+        (
+            k.status,
+            k.cancelled_by.as_deref(),
+            k.cancel_reason.as_deref()
+        ),
         (
             TaskStatus::Cancelled,
             Some("system:tasks_undeclared"),
@@ -1273,4 +1277,69 @@ async fn cancel_removed_capabilities_is_batched_and_skips_rows_another_transacti
             .unwrap(),
         0
     );
+}
+
+/// Final fix H: ONE description rule. For every character below the Rust rule (`valid_description`) and the table
+/// CHECK (which spells the same set with explicit ranges, not the locale-dependent `[[:cntrl:]]`) give the SAME
+/// verdict; U+2028/U+2029 are the characters the two used to be able to disagree on.
+#[tokio::test]
+async fn the_description_rule_is_the_same_in_rust_and_in_the_table_check() {
+    let w = world().await;
+    let cases: &[(char, bool)] = &[
+        ('a', true),
+        ('é', true),
+        ('\u{a0}', true),   // no-break space: not a control character
+        ('\u{200b}', true), // zero-width space
+        ('\t', false),
+        ('\n', false),
+        ('\u{1f}', false),
+        ('\u{7f}', false),
+        ('\u{85}', false), // NEL: Cc
+        ('\u{9f}', false),
+        ('\u{2028}', false), // line separator: Zl, not Cc
+        ('\u{2029}', false), // paragraph separator: Zp, not Cc
+    ];
+    for (i, (c, ok)) in cases.iter().enumerate() {
+        let d = format!("scan {c} done");
+        assert_eq!(
+            task::valid_description(&d),
+            *ok,
+            "Rust verdict for U+{:04X}",
+            *c as u32
+        );
+        let ext = format!("desc-{i}");
+        let res = sqlx::query(
+            "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, \
+                               conversation_ref, origin_turn_id, description, deadline_at) \
+             VALUES ('capability', 'echo', $1, $1, $2, 'chan-1', 'c1', 't', $3, now() + interval '1 hour')",
+        )
+        .bind(&ext)
+        .bind(w.principal.0)
+        .bind(&d)
+        .execute(&w.pool)
+        .await;
+        assert_eq!(
+            res.is_ok(),
+            *ok,
+            "table CHECK verdict for U+{:04X}: {res:?}",
+            *c as u32
+        );
+    }
+}
+
+/// Final fix H: the notification index holds only rows that can still notify (attempts below the cap).
+#[tokio::test]
+async fn the_capability_notice_index_excludes_rows_whose_attempts_are_spent() {
+    let w = world().await;
+    let def: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'task_cap_notify_idx'",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        def.contains("cap_notify_attempts < 3"),
+        "the predicate must exclude spent rows: {def}"
+    );
+    assert_eq!(task::MAX_CAP_NOTIFY_ATTEMPTS, 3, "the literal in the index");
 }

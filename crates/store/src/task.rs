@@ -105,11 +105,18 @@ impl std::fmt::Display for TaskInputError {
 
 impl std::error::Error for TaskInputError {}
 
-/// The description rule of the table CHECK (`char_length BETWEEN 1 AND 200`, no control character), checked
-/// after NUL scrubbing (a NUL becomes U+FFFD, which is allowed).
+/// A character a task description may not contain: a Unicode `Cc` control character (`char::is_control`) or a
+/// line/paragraph separator (U+2028/U+2029, `Zl`/`Zp`, which would break the `task <id> started: ...` line). The
+/// table CHECK spells the same set with explicit ranges (never the locale-dependent `[[:cntrl:]]`).
+pub fn is_forbidden_description_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// The ONE description rule (the table CHECK is the same: `char_length BETWEEN 1 AND 200` and no
+/// `is_forbidden_description_char`), checked after NUL scrubbing (a NUL becomes U+FFFD, which is allowed).
 pub fn valid_description(s: &str) -> bool {
     let n = s.chars().count();
-    (1..=MAX_DESCRIPTION_CHARS).contains(&n) && !s.chars().any(char::is_control)
+    (1..=MAX_DESCRIPTION_CHARS).contains(&n) && !s.chars().any(is_forbidden_description_char)
 }
 
 /// The ONE `external_id` rule (spec §3.2): 1..=128 ASCII bytes of `[A-Za-z0-9._:-]`, first byte

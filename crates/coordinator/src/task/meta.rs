@@ -55,11 +55,7 @@ pub fn parse_task_meta(meta: &Value) -> Result<Option<TaskMeta>, MetaError> {
         .get("description")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|d| {
-            let n = d.chars().count();
-            (1..=kubeclaw_store::task::MAX_DESCRIPTION_CHARS).contains(&n)
-                && !d.chars().any(char::is_control)
-        })
+        .filter(|d| kubeclaw_store::task::valid_description(d))
         .ok_or(MetaError::Description)?
         .to_string();
     Ok(Some(TaskMeta {
@@ -215,6 +211,9 @@ mod tests {
             json!("a\nb"),
             json!("a\tb"),
             json!("a\u{7f}b"),
+            json!("a\u{85}b"),
+            json!("a\u{2028}b"),
+            json!("a\u{2029}b"),
             json!(7),
             json!(null),
         ] {

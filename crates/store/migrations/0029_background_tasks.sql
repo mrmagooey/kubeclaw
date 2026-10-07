@@ -25,7 +25,11 @@ CREATE TABLE task (
     conversation_id     UUID REFERENCES conversation(id) ON DELETE SET NULL,
     origin_turn_id      TEXT NOT NULL,
     description         TEXT NOT NULL
-        CHECK (char_length(description) BETWEEN 1 AND 200 AND description !~ '[[:cntrl:]]'),
+        -- The ONE description rule (Rust: `task::valid_description`): no Unicode Cc control character (U+0001-U+001F,
+        -- U+007F-U+009F; NUL cannot be stored) and no line/paragraph separator (U+2028/U+2029). Explicit ranges, NOT
+        -- `[[:cntrl:]]`, whose set depends on the database locale.
+        CHECK (char_length(description) BETWEEN 1 AND 200
+               AND description !~ '[\x01-\x1f\x7f-\x9f\u2028\u2029]'),
     status              TEXT NOT NULL DEFAULT 'running'
         CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'timed_out')),
     delivery_status     TEXT NOT NULL DEFAULT 'none'
@@ -67,9 +71,11 @@ CREATE INDEX task_principal_running_idx ON task (principal) WHERE status = 'runn
 -- status predicate, so a partial index could not serve it (it would seq-scan a table that never shrinks).
 CREATE INDEX task_conversation_running_idx ON task (conversation_id);
 CREATE INDEX task_pending_delivery_idx ON task (next_attempt_at) WHERE delivery_status = 'pending';
+-- `cap_notify_attempts < 3` = MAX_CAP_NOTIFY_ATTEMPTS: a row whose attempts are spent never notifies again, so it
+-- must not stay in the index for `pending_capability_notices` to re-scan every tick.
 CREATE INDEX task_cap_notify_idx ON task (ended_at)
     WHERE source = 'capability' AND status IN ('cancelled', 'timed_out')
-      AND cap_notified_at IS NULL;
+      AND cap_notified_at IS NULL AND cap_notify_attempts < 3;
 
 -- R6: deleting a conversation (directly, or by channel-instance cascade) cancels its running tasks.
 -- R9: each system cancellation is audited in the same statement (principal NULL = the coordinator).
