@@ -178,6 +178,11 @@ pub async fn grant_role(
 ///   are arbitrary but valid.
 pub fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         policy: Arc::new(SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(FakeLlm::scripted(vec![vec![
             StreamEvent::TextDelta("the fare is unchanged".to_string()),

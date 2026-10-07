@@ -215,6 +215,11 @@ fn test_deps_with_window(
     context_window_tokens: u32,
 ) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
         llm,
@@ -804,6 +809,11 @@ fn workspace_test_deps(
     sink: Arc<RecordingSink>,
 ) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
         llm,

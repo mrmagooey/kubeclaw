@@ -17,6 +17,7 @@ pub const CAP_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct SweepReport {
     pub timed_out: usize,
     pub capability_removed: u64,
+    pub tool_removed: u64,
     pub notified: usize,
 }
 
@@ -32,10 +33,18 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
             "cancelled the running tasks of removed capabilities"
         );
     }
+    let tool_removed = task::cancel_removed_tools(&deps.pool, SWEEP_BATCH).await?;
+    if tool_removed > 0 {
+        tracing::warn!(
+            count = tool_removed,
+            "cancelled the running background Jobs of removed or undeclared tools"
+        );
+    }
     let notified = notify_capabilities(deps).await?;
     Ok(SweepReport {
         timed_out: timed_out.len(),
         capability_removed,
+        tool_removed,
         notified,
     })
 }

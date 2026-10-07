@@ -281,6 +281,11 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: capturing.clone(),
@@ -390,6 +395,11 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
     let llm = FakeLlm::scripted(vec![]);
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(llm),
@@ -556,6 +566,11 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
     let jobs = Arc::new(FakeJobRunner::new(canned));
 
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(RevokingLlm {
@@ -704,6 +719,11 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: capturing.clone(),
@@ -791,6 +811,11 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(FailingLlm),
@@ -875,6 +900,11 @@ async fn deps_and_ctx_with_anthropic_provider(
         AnthropicProvider::new(broker_uri.to_string()).with_keyring(KeyRing::generate("k1")),
     );
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm,
@@ -1113,6 +1143,11 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(llm),
@@ -1236,6 +1271,11 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(llm),
@@ -1381,6 +1421,11 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
         ],
     ]);
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(llm),

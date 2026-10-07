@@ -197,6 +197,8 @@ async fn finish_turn(
 
 pub struct TurnDeps {
     pub pool: sqlx::PgPool,
+    /// G5c: the in-flight set and the background knobs; shared with the reconciler.
+    pub background: Arc<crate::task::background::BackgroundJobs>,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
     pub llm: Arc<dyn LlmProvider>,
     pub jobs: Arc<dyn JobRunner>,
@@ -305,7 +307,7 @@ fn map_attachment_append_error(err: anyhow::Error) -> anyhow::Error {
 /// A Job's `Ok` value is MCP-wrapped when it is not already MCP-shaped
 /// (`rich::wrap_non_mcp`), so the model never sees `null`; errors and timeouts
 /// are built MCP-shaped here.
-fn job_result_to_content(result: JobResult) -> serde_json::Value {
+pub(crate) fn job_result_to_content(result: JobResult) -> serde_json::Value {
     match result {
         JobResult::Ok(v) => rich::wrap_non_mcp(v),
         JobResult::Error {
@@ -2263,6 +2265,9 @@ mod claims_site_tests {
 
     fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
+            background: Arc::new(crate::task::background::BackgroundJobs::new(
+                crate::config::BackgroundConfig::default(),
+            )),
             pool: pool.clone(),
             policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
             llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),

@@ -3,6 +3,7 @@
 //! model tools (`tools`). Every fixed text the model or a channel can see is a `pub const` here, and
 //! tests assert against the constants.
 
+pub mod background;
 pub mod create;
 pub mod delivery;
 pub mod meta;
@@ -107,6 +108,30 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
             "PANIC in the task sweeper -- recovered; the sweep resumes on the next tick"
         ),
     }
+    let reconciled = std::panic::AssertUnwindSafe(background::reconcile(deps))
+        .catch_unwind()
+        .await;
+    match reconciled {
+        Ok(Ok(report)) if report == background::ReconcileReport::default() => {}
+        Ok(Ok(report)) => tracing::info!(?report, "background Job reconcile"),
+        Ok(Err(e)) => tracing::error!(error = %e, "background Job reconcile failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in the background Job reconciler -- recovered; it resumes on the next tick"
+        ),
+    }
+    let reaped = std::panic::AssertUnwindSafe(background::reap(deps))
+        .catch_unwind()
+        .await;
+    match reaped {
+        Ok(Ok(report)) if report == background::ReapReport::default() => {}
+        Ok(Ok(report)) => tracing::info!(?report, "background Job reaper"),
+        Ok(Err(e)) => tracing::error!(error = %e, "background Job reaper failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in the background Job reaper -- recovered; it resumes on the next tick"
+        ),
+    }
     let tick = std::panic::AssertUnwindSafe(delivery::deliver_pending(deps, chrono::Utc::now()))
         .catch_unwind()
         .await;
@@ -136,6 +161,12 @@ pub async fn task_tick_and_wait(
 ) -> Vec<(kubeclaw_store::task::TaskId, delivery::DeliveryOutcome)> {
     if let Err(e) = sweep::sweep(deps).await {
         tracing::error!(error = %e, "task sweep failed");
+    }
+    if let Err(e) = background::reconcile(deps).await {
+        tracing::error!(error = %e, "background Job reconcile failed");
+    }
+    if let Err(e) = background::reap(deps).await {
+        tracing::error!(error = %e, "background Job reaper failed");
     }
     match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
         Ok(outcomes) => outcomes,

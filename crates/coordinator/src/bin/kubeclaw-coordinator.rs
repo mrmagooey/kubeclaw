@@ -1,3 +1,4 @@
+use kubeclaw_coordinator::task::background::BackgroundJobs;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -573,6 +574,7 @@ async fn run_server_inner(
         config.turn_max,
     ));
     let deps = Arc::new(TurnDeps {
+        background: Arc::new(BackgroundJobs::new(config.background.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,

@@ -229,6 +229,11 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
     let ring = KeyRing::generate("k1");
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         llm: Arc::new(FakeLlm::scripted(script)),
