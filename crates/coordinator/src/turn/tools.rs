@@ -670,6 +670,7 @@ mod loader_tests {
             embeddings: true,
             chat: false,
             capabilities: vec!["x".to_string()],
+            ..Default::default()
         };
         put_tool(&pool, &manifest("with_uses", declared.clone()))
             .await

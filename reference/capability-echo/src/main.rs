@@ -223,6 +223,13 @@ fn tools_list_result() -> Value {
                 "inputSchema": {"type": "object"}
             },
             {
+                "name": "slow_task",
+                "description": "Reports a background task (G5b): returns at once with `_meta[\"kubeclaw/task\"]` built from the arguments (external_id, deadline_seconds, description). This vehicle never completes the task itself: whoever holds this capability's service token completes it later through the gateway.",
+                "inputSchema": {"type": "object", "properties": {
+                    "external_id": {"type": "string"}, "deadline_seconds": {"type": "integer"}, "description": {"type": "string"}},
+                    "required": ["external_id"]}
+            },
+            {
                 "name": "kubeclaw/on_turn_pre",
                 "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
@@ -283,6 +290,7 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             "content": [{"type": "text", "text": claims.to_string()}],
             "isError": false,
         })),
+        "slow_task" => Ok(slow_task_result(&arguments)),
         "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
         "kubeclaw/on_turn_pre" => Ok(json!({
             "content": [{"type": "text", "text": HOOK_CONTEXT}],
@@ -294,6 +302,30 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
         })),
         other => Err(format!("unknown tool: {other}")),
     }
+}
+
+/// `slow_task` (G5b): a result carrying a task handle. The arguments are echoed into `_meta` AS GIVEN (defaults only
+/// for the two optional members), so a test controls exactly what the coordinator sees, malformed values included.
+/// A missing `external_id` is `null`: never invented.
+fn slow_task_result(arguments: &Value) -> Value {
+    let external_id = arguments.get("external_id").cloned().unwrap_or(Value::Null);
+    let deadline_seconds = arguments
+        .get("deadline_seconds")
+        .cloned()
+        .unwrap_or(json!(600));
+    let description = arguments
+        .get("description")
+        .cloned()
+        .unwrap_or(json!("slow task"));
+    json!({
+        "content": [{"type": "text", "text": "slow task accepted"}],
+        "isError": false,
+        "_meta": {"kubeclaw/task": {
+            "external_id": external_id,
+            "deadline_seconds": deadline_seconds,
+            "description": description,
+        }},
+    })
 }
 
 /// A valid 70-byte 1x1 PNG. The e2e (`e2e/tests/rich_results.rs`) carries the
@@ -1209,5 +1241,67 @@ mod tests {
             chat_against(wiremock::ResponseTemplate::new(502).set_body_string("z".repeat(1000)))
                 .await;
         assert!(r["content"][0]["text"].as_str().unwrap().len() <= "gateway 502: ".len() + 200);
+    }
+
+    #[test]
+    fn slow_task_returns_the_task_handle_built_from_its_arguments() {
+        let params = json!({"name": "slow_task", "arguments": {
+            "external_id": "scan-1", "deadline_seconds": 3600, "description": "full scan"}});
+        let r = handle_tools_call(&params, "p", &json!({})).unwrap();
+        assert_eq!(r["isError"], false);
+        assert_eq!(r["content"][0]["text"], "slow task accepted");
+        assert_eq!(
+            r["_meta"]["kubeclaw/task"],
+            json!({"external_id": "scan-1", "deadline_seconds": 3600, "description": "full scan"})
+        );
+    }
+
+    #[test]
+    fn slow_task_echoes_malformed_arguments_untouched_so_a_test_can_send_bad_meta() {
+        // Defaults for the optional members, but a MISSING external_id is `null` (never invented): the
+        // coordinator must refuse it, and a vehicle that made one up would hide that.
+        let r = handle_tools_call(
+            &json!({"name": "slow_task", "arguments": {}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        let meta = &r["_meta"]["kubeclaw/task"];
+        assert_eq!(
+            (
+                meta["external_id"].clone(),
+                meta["deadline_seconds"].clone(),
+                meta["description"].clone()
+            ),
+            (Value::Null, json!(600), json!("slow task"))
+        );
+        let bad = handle_tools_call(
+            &json!({"name": "slow_task", "arguments": {"external_id": "x", "deadline_seconds": "soon"}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            bad["_meta"]["kubeclaw/task"]["deadline_seconds"], "soon",
+            "passed through verbatim"
+        );
+    }
+
+    #[test]
+    fn slow_task_is_listed_and_never_completes_itself() {
+        let tools = tools_list_result();
+        let t = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "slow_task")
+            .expect("slow_task is listed");
+        assert!(
+            t["description"]
+                .as_str()
+                .unwrap()
+                .contains("never completes"),
+            "the vehicle documents that completion is the caller's job"
+        );
     }
 }

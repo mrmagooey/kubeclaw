@@ -12,12 +12,15 @@ pub struct FakeCapability {
     tools: Vec<McpTool>,
     results: HashMap<String, CallResult>,
     unreachable: bool,
+    metas: HashMap<String, serde_json::Value>,
     /// Every call this fake saw: ((endpoint, token, tool), delegation),
     /// recorded as ONE tuple under ONE lock so a call and the delegation it
     /// presented can never drift apart under concurrent hook calls. `tool`
     /// is empty (and the delegation `None`) for a `list_tools` call. Read
     /// through `calls()`, `delegations()` or `calls_with_delegation()`.
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
+    notices: Mutex<Vec<crate::capability::TaskNotice>>,
+    notices_failing: std::sync::atomic::AtomicBool,
 }
 
 /// (endpoint, token, tool) of one recorded call.
@@ -29,7 +32,10 @@ impl FakeCapability {
             tools,
             results,
             unreachable: false,
+            metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            notices_failing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -41,8 +47,17 @@ impl FakeCapability {
             tools: Vec::new(),
             results: HashMap::new(),
             unreachable: true,
+            metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            notices_failing: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The result of `tool` carries this `_meta` object when called through `call_tool_with_meta`.
+    pub fn with_meta(mut self, tool: &str, meta: serde_json::Value) -> Self {
+        self.metas.insert(tool.to_string(), meta);
+        self
     }
 
     fn record(&self, endpoint: &str, token: &str, tool: &str, delegation: Option<&str>) {
@@ -53,6 +68,20 @@ impl FakeCapability {
                 (endpoint.to_string(), token.to_string(), tool.to_string()),
                 delegation.map(str::to_string),
             ));
+    }
+
+    /// Every `notify_task_ended` this fake received (recorded even when it then fails).
+    pub fn task_notices(&self) -> Vec<crate::capability::TaskNotice> {
+        self.notices
+            .lock()
+            .expect("FakeCapability notices mutex poisoned")
+            .clone()
+    }
+
+    /// Makes every `notify_task_ended` fail (the fake's analogue of a capability that is down) or work again.
+    pub fn set_notices_failing(&self, failing: bool) {
+        self.notices_failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Every (endpoint, token, tool) this fake was called with, so tests
@@ -108,6 +137,49 @@ impl CapabilityClient for FakeCapability {
             .get(tool)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("FakeCapability: no canned result for tool '{tool}'"))
+    }
+
+    async fn call_tool_with_meta(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+    ) -> anyhow::Result<crate::capability::CallOutcome> {
+        let result = self
+            .call_tool(endpoint, token, tool, arguments, delegation)
+            .await?;
+        Ok(crate::capability::CallOutcome {
+            result,
+            meta: self.metas.get(tool).cloned(),
+        })
+    }
+
+    async fn notify_task_ended(
+        &self,
+        endpoint: &str,
+        token: &str,
+        external_id: &str,
+        status: &str,
+    ) -> anyhow::Result<()> {
+        self.notices
+            .lock()
+            .expect("FakeCapability notices mutex poisoned")
+            .push((
+                endpoint.to_string(),
+                token.to_string(),
+                external_id.to_string(),
+                status.to_string(),
+            ));
+        if self.unreachable
+            || self
+                .notices_failing
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
+        }
+        Ok(())
     }
 }
 
@@ -234,5 +306,29 @@ mod tests {
         assert_eq!(paired.len(), 3);
         assert_eq!(paired[1].0 .2, "search");
         assert_eq!(paired[1].1.as_deref(), Some("dtok"));
+    }
+
+    #[tokio::test]
+    async fn with_meta_attaches_the_meta_to_its_own_tool_only() {
+        let mut results = HashMap::new();
+        for t in ["a", "b"] {
+            results.insert(
+                t.to_string(),
+                CallResult {
+                    content: serde_json::json!([]),
+                    is_error: false,
+                },
+            );
+        }
+        let fake = FakeCapability::new(vec![], results).with_meta("a", serde_json::json!({"k": 1}));
+        let a = fake
+            .call_tool_with_meta("e", "t", "a", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        let b = fake
+            .call_tool_with_meta("e", "t", "b", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!((a.meta, b.meta), (Some(serde_json::json!({"k": 1})), None));
     }
 }

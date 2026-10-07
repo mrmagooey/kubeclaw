@@ -139,6 +139,7 @@ fn cfg() -> GatewayConfig {
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
+        max_nested_calls_per_task: 256,
         max_depth: 3,
         identity_token_max_bytes: 4096,
         embeddings: None,
@@ -289,6 +290,7 @@ fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationCla
         conversation_ref: Some("conv".into()),
         depth: 1,
         epoch: None,
+        task_id: None,
     }
 }
 fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
@@ -301,6 +303,7 @@ fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
         conversation_ref: None,
         depth: 1,
         epoch: Some(epoch),
+        task_id: None,
     }
 }
 fn mint(ring: &KeyRing, c: &DelegationClaims) -> String {
@@ -3768,6 +3771,7 @@ async fn embeddings_share_the_per_turn_nested_budget_with_llm_calls() {
     let gw = start(
         GatewayConfig {
             max_nested_calls_per_turn: 2,
+            max_nested_calls_per_task: 256,
             ..cfg_emb()
         },
         None,
@@ -4950,6 +4954,7 @@ async fn chat_shares_the_per_turn_nested_budget_with_llm_and_embeddings() {
     let gw = start(
         GatewayConfig {
             max_nested_calls_per_turn: 2,
+            max_nested_calls_per_task: 256,
             ..cfg_all()
         },
         None,
@@ -5416,4 +5421,427 @@ async fn case_folded_duplicate_keys_are_refused_on_every_route_and_never_reach_t
     .await;
     assert_eq!(s, PASSED);
     assert_eq!(upstream_count(&gw).await, 1);
+}
+// ---------- G5b task 3: delegation mode `task` (docs/specs/2026-10-06-v2-background-tasks.md §8) ----------
+
+fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> DelegationClaims {
+    DelegationClaims {
+        sub: sub.to_string(),
+        via: via.into(),
+        mode: DelegationMode::Task,
+        turn_id: None,
+        channel_instance: Some(channel.into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: Some(0),
+        task_id: Some(task_id.into()),
+    }
+}
+
+/// Channel `chan`, human `u`, capability `rag` declaring `uses`, `resources` granted to the user AND the
+/// channel ceiling; returns the user.
+async fn task_user(gw: &Gw, uses: Value, resources: &[&str]) -> Uuid {
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", uses).await;
+    // Task admission also needs the capability's service principal to be active.
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    for res in resources {
+        grant(&gw.pool, "user", &user.to_string(), res).await;
+        grant(&gw.pool, "channel_instance", "chan", res).await;
+    }
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv")
+        .await
+        .unwrap();
+    user
+}
+
+/// A running task of `rag` for `user` in (chan, conv); returns its id.
+async fn new_task(gw: &Gw, user: Uuid, ext: &str) -> kubeclaw_store::task::TaskId {
+    use kubeclaw_store::task::{create_task, CreateOutcome, NewTask};
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv")
+        .await
+        .unwrap();
+    match create_task(
+        &gw.pool,
+        &NewTask {
+            capability: "rag",
+            external_id: ext,
+            principal: kubeclaw_store::PrincipalId(user),
+            channel_instance: "chan",
+            conversation_ref: "conv",
+            conversation_id: conv.0,
+            origin_turn_id: "turn-0",
+            description: "d",
+            deadline_seconds: 3600,
+            refuse: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        CreateOutcome::Created(r) => r.id,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn task_token(gw: &Gw, user: Uuid, id: kubeclaw_store::task::TaskId) -> String {
+    mint(
+        &gw.ring,
+        &task_claims(user, "capability:rag", &id.0.to_string(), "chan"),
+    )
+}
+
+async fn bucket(pool: &PgPool, principal: Uuid, kind: &str) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = $2")
+        .bind(principal)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_task_token_is_admitted_while_the_task_runs_and_charges_the_original_principal() {
+    let gw = start(cfg(), None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    // (`task_user` already created the service principal `svc:rag`.)
+    let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    let id = new_task(&gw, user, "t-1").await;
+    for (p, kind) in [(user, "llm_call"), (svc, "llm_call")] {
+        sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, $2, 5, 5, 0)")
+            .bind(p).bind(kind).execute(&gw.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO quota_bucket (channel_instance_id, kind, tokens, capacity, refill_per_second) VALUES ('chan', 'llm_call', 5, 5, 0)")
+        .execute(&gw.pool).await.unwrap();
+    let tok = task_token(&gw, user, id);
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    // The ORIGINAL principal and the channel paid (mutation 8); the service principal was never charged.
+    assert!((bucket(&gw.pool, user, "llm_call").await - 4.0).abs() < 1e-9);
+    assert!(
+        (bucket(&gw.pool, svc, "llm_call").await - 5.0).abs() < 1e-9,
+        "svc bucket untouched"
+    );
+    let chan: f64 = sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE channel_instance_id = 'chan' AND kind = 'llm_call'")
+        .fetch_one(&gw.pool).await.unwrap();
+    assert!((chan - 4.0).abs() < 1e-9, "the channel instance paid too");
+    // R9: the admitted call is audited under the task resource, via the capability.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND via = 'capability:rag' AND verdict = 'allow' AND reason LIKE 'task-mode call to llm:messages%'")
+        .bind(format!("task:{}", id.0)).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Mutation 3: the live row is the authority. The token's own `exp` is still in the FUTURE in every case.
+#[tokio::test]
+async fn a_task_token_is_task_ended_the_moment_the_task_ends_whatever_its_exp() {
+    use kubeclaw_store::task;
+    let gw = start(cfg(), None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    for what in [
+        "cancel",
+        "complete",
+        "deadline passed",
+        "timed out by the sweeper",
+    ] {
+        let ext = format!("t-{}", what.replace(' ', "-"));
+        let id = new_task(&gw, user, &ext).await;
+        let tok = task_token(&gw, user, id);
+        assert_eq!(
+            post_tok(&gw, &tok, &body()).await.0,
+            PASSED,
+            "{what}: admitted while running (positive control)"
+        );
+        match what {
+            "cancel" => {
+                task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user))
+                    .await
+                    .unwrap();
+            }
+            "complete" => {
+                task::complete_task(&gw.pool, "rag", &ext, &json!([]), false)
+                    .await
+                    .unwrap();
+            }
+            "deadline passed" => {
+                sqlx::query(
+                    "UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1",
+                )
+                .bind(id.0)
+                .execute(&gw.pool)
+                .await
+                .unwrap();
+            }
+            _ => {
+                sqlx::query(
+                    "UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1",
+                )
+                .bind(id.0)
+                .execute(&gw.pool)
+                .await
+                .unwrap();
+                task::timeout_overdue(&gw.pool, 10).await.unwrap();
+            }
+        }
+        let (s, v) = post_tok(&gw, &tok, &body()).await;
+        assert_eq!(s, 401, "{what}: {v}");
+        assert!(msg(&v).starts_with("task_ended"), "{what}: {v}");
+    }
+    // The refusals are audited as deny rows carrying the capability.
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason = 'task_ended' AND via = 'capability:rag'")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denied, 4);
+}
+
+/// Spec §14.2: the task token is admitted to EVERY gateway operation while the task runs and refused after.
+#[tokio::test]
+async fn a_task_token_is_admitted_to_embeddings_and_chat_and_dies_with_the_task() {
+    let gw = start(cfg_all(), None).await;
+    let user = task_user(
+        &gw,
+        json!({"embeddings": true, "chat": true}),
+        &["llm:embeddings", "llm:chat"],
+    )
+    .await;
+    let id = new_task(&gw, user, "t-ops").await;
+    let tok = task_token(&gw, user, id);
+    assert_eq!(
+        post_emb_tok(&gw, &tok, &emb_body()).await.0,
+        PASSED,
+        "embeddings"
+    );
+    assert_eq!(post_op_tok(&gw, &CHAT_OP, &tok).await.0, PASSED, "chat");
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user))
+        .await
+        .unwrap();
+    for (what, (s, v)) in [
+        ("embeddings", post_emb_tok(&gw, &tok, &emb_body()).await),
+        ("chat", post_op_tok(&gw, &CHAT_OP, &tok).await),
+    ] {
+        assert_eq!(
+            (s, code_of(&v).as_str()),
+            (401, "task_ended"),
+            "{what}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_channel_ceiling_applies_to_a_task_token() {
+    // A resource granted to the user but NOT to the channel instance: refused (ceiling), like a turn.
+    let gw = start(cfg(), None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv")
+        .await
+        .unwrap();
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_permitted"));
+    grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
+    assert_eq!(
+        post_tok(&gw, &tok, &body()).await.0,
+        PASSED,
+        "positive control: with the ceiling grant it passes"
+    );
+}
+
+#[tokio::test]
+async fn the_declared_uses_of_the_capability_apply_to_a_task_token() {
+    // The capability's manifest lacks `llm`: not_declared (the live manifest, as for every mode).
+    let gw = start(cfg(), None).await;
+    let user = task_user(&gw, json!({"chat": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-2").await;
+    let (s, v) = post_tok(&gw, &task_token(&gw, user, id), &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_declared"));
+    sqlx::query(r#"UPDATE capability_manifest SET uses = '{"llm": true}' WHERE name = 'rag'"#)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_tok(&gw, &task_token(&gw, user, id), &body()).await.0,
+        PASSED,
+        "positive control: declared"
+    );
+}
+
+/// Mutation 22: the per-task budget is consumed. Another task has its own.
+#[tokio::test]
+async fn the_per_task_budget_boundary_and_concurrent_calls_never_overshoot() {
+    let mut c = cfg();
+    c.max_nested_calls_per_task = 3;
+    let gw = start(c, None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let a = new_task(&gw, user, "a").await;
+    let tok = task_token(&gw, user, a);
+    for n in 1..=3 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
+    }
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+    let b = new_task(&gw, user, "b").await;
+    assert_eq!(
+        post_tok(&gw, &task_token(&gw, user, b), &body()).await.0,
+        PASSED,
+        "another task has its own budget"
+    );
+    // Concurrency: 12 parallel calls against a budget of 3 admit exactly 3.
+    let c3 = new_task(&gw, user, "c").await;
+    let tok = task_token(&gw, user, c3);
+    let addr = gw.addr;
+    let handles: Vec<_> = (0..12)
+        .map(|_| {
+            let tok = tok.clone();
+            tokio::spawn(async move {
+                reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/messages"))
+                    .header("x-api-key", tok)
+                    .json(&body())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            })
+        })
+        .collect();
+    let mut passed = 0;
+    for h in handles {
+        if h.await.unwrap() == PASSED {
+            passed += 1;
+        }
+    }
+    assert_eq!(
+        passed, 3,
+        "the atomic UPDATE never overshoots the per-task budget"
+    );
+}
+
+#[tokio::test]
+async fn a_task_token_is_cross_checked_against_the_row() {
+    let gw = start(cfg(), None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let other = insert_user(&gw.pool, "other", "human").await;
+    grant(&gw.pool, "user", &other.to_string(), "llm:messages").await;
+    let id = new_task(&gw, user, "t-1").await;
+    let sid = id.0.to_string();
+    assert_eq!(
+        post_tok(&gw, &task_token(&gw, user, id), &body()).await.0,
+        PASSED,
+        "positive control"
+    );
+    for (what, claims) in [
+        (
+            "a different principal",
+            task_claims(other, "capability:rag", &sid, "chan"),
+        ),
+        (
+            "a different channel",
+            task_claims(user, "capability:rag", &sid, "elsewhere"),
+        ),
+        (
+            "another capability at depth 1",
+            task_claims(user, "capability:other", &sid, "chan"),
+        ),
+        (
+            "a task id that is not a uuid",
+            task_claims(user, "capability:rag", "not-a-uuid", "chan"),
+        ),
+    ] {
+        let (s, v) = post_tok(&gw, &mint(&gw.ring, &claims), &body()).await;
+        assert_eq!(s, 401, "{what}: {v}");
+        assert!(msg(&v).starts_with("invalid_token"), "{what}: {v}");
+    }
+    // An unknown (well-formed) task id is simply task_ended.
+    let (s, v) = post_tok(
+        &gw,
+        &mint(
+            &gw.ring,
+            &task_claims(
+                user,
+                "capability:rag",
+                &uuid::Uuid::new_v4().to_string(),
+                "chan",
+            ),
+        ),
+        &body(),
+    )
+    .await;
+    assert_eq!((s, msg(&v).starts_with("task_ended")), (401, true), "{v}");
+}
+
+#[tokio::test]
+async fn a_nested_mcp_call_under_a_task_delegation_carries_the_task_id_and_ends_with_the_task() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({"llm": true})).await; // non-empty uses: gets a child delegation
+    for r in ["capability:echo"] {
+        grant(&gw.pool, "user", &user.to_string(), r).await;
+        grant(&gw.pool, "channel_instance", "chan", r).await;
+    }
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv")
+        .await
+        .unwrap();
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let (s, v) = call(&gw, &tok, "echo__x").await;
+    assert_eq!(s, 200, "{v}");
+    let child = rec.calls()[0]
+        .delegation
+        .clone()
+        .expect("echo declares uses, so it gets a child delegation");
+    let claims = gw.ring.verify_delegation(&child).unwrap();
+    assert_eq!(
+        (
+            claims.mode,
+            claims.task_id.as_deref(),
+            claims.depth,
+            claims.via.as_str()
+        ),
+        (
+            DelegationMode::Task,
+            Some(id.0.to_string().as_str()),
+            2,
+            "capability:echo"
+        )
+    );
+    assert_eq!(claims.sub, user.to_string());
+    // The callee's identity token names the ORIGINAL principal and the task's channel (not a service context).
+    let identity = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&rec.calls()[0].identity, "echo")
+        .unwrap();
+    assert_eq!(
+        (
+            identity.principal.as_str(),
+            identity.channel_instance.as_str()
+        ),
+        (user.to_string().as_str(), "chan")
+    );
+    // tools/list under a task token is admitted too (and lists the declared, authorized capability).
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    // When the task ends, the child dies too (the same row is the authority at depth 2).
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user))
+        .await
+        .unwrap();
+    let (s, v) = call(&gw, &child, "echo__x").await;
+    assert_eq!(s, 401, "{v}");
+    assert!(msg(&v).starts_with("task_ended"));
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 401, "tools/list is refused after the task ended: {v}");
+    assert!(msg(&v).starts_with("task_ended"));
 }

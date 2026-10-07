@@ -1995,3 +1995,108 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
         denied.stderr
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_list_get_and_cancel_drive_the_admin_routes() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tasks").await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-a", "none").await;
+    let t = common::create_task_row(
+        &pool,
+        kubeclaw_store::PrincipalId(alice),
+        "chan-a",
+        "c1",
+        "echo",
+        "cli-1",
+        None,
+    )
+    .await;
+    let addr = common::spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+    let list = run_cli(
+        &[
+            "--url", &url, "task", "list", "--status", "running", "--token", &token,
+        ],
+        None,
+    );
+    assert!(list.status_ok, "{}", list.stderr);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(
+        (
+            v["tasks"][0]["id"].as_str(),
+            v["tasks"][0]["username"].as_str()
+        ),
+        (Some(t.id.0.to_string().as_str()), Some("alice"))
+    );
+    let id = t.id.0.to_string();
+    let get = run_cli(
+        &["--url", &url, "task", "get", &id, "--token", &token],
+        None,
+    );
+    assert!(get.status_ok, "{}", get.stderr);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&get.stdout).unwrap()["description"],
+        "task cli-1"
+    );
+    let cancel = run_cli(
+        &["--url", &url, "task", "cancel", &id, "--token", &token],
+        None,
+    );
+    assert!(cancel.status_ok, "{}", cancel.stderr);
+    let v: serde_json::Value = serde_json::from_str(&cancel.stdout).unwrap();
+    assert_eq!(
+        (v["status"].as_str(), v["already_finished"].as_bool()),
+        (Some("cancelled"), Some(false))
+    );
+    // Unknown id: the exact, short refusal (like schedules).
+    let unknown = run_cli(
+        &[
+            "--url",
+            &url,
+            "task",
+            "cancel",
+            &uuid::Uuid::new_v4().to_string(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(!unknown.status_ok);
+    assert_eq!(unknown.stderr, "not found");
+    // A grantless user is refused clearly (the granted admin's list above is the positive control).
+    let _nobody = seed_local_user(&pool, "nobody", "nobody password 123").await;
+    let login2 = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "nobody",
+            "--password",
+            "nobody password 123",
+        ],
+        None,
+    );
+    assert!(login2.status_ok);
+    let denied = run_cli(
+        &["--url", &url, "task", "list", "--token", &login2.stdout],
+        None,
+    );
+    assert!(!denied.status_ok);
+}

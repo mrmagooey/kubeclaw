@@ -17,6 +17,7 @@ pub mod net;
 pub mod principal_claims;
 pub mod quota;
 pub mod schedule;
+pub mod task;
 pub mod turn;
 pub mod workspace_frame;
 
@@ -26,7 +27,9 @@ pub use auth::{
     Principal, SignedWebhookVerifier,
 };
 pub use blob::{router as blob_router, BlobState};
-pub use capability::{CallResult, CapabilityClient, FakeCapability, HttpMcpClient, McpTool};
+pub use capability::{
+    CallOutcome, CallResult, CapabilityClient, FakeCapability, HttpMcpClient, McpTool,
+};
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::sink::RegistryOutboundSink;
 pub use channel::ChannelServiceImpl;
@@ -37,6 +40,7 @@ pub use jobs::{
 };
 pub use llm::{AnthropicProvider, FakeLlm, LlmProvider};
 pub use schedule::{CancelScheduleBuiltin, ListSchedulesBuiltin, ScheduleTurnBuiltin};
+pub use task::tools::{CancelTaskBuiltin, ListTasksBuiltin};
 pub use turn::read_message::ReadMessageBuiltin;
 pub use turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 

@@ -135,3 +135,24 @@ fn chat_defaults_false_is_omitted_when_false_and_present_when_true() {
     assert_eq!(unknown, Uses::default());
     assert!(log.contains("malformed uses JSONB"), "{log}");
 }
+
+#[test]
+fn uses_tasks_round_trips_is_omitted_when_false_and_does_not_make_uses_non_empty() {
+    let declared = Uses {
+        tasks: true,
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&declared).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"llm": false, "capabilities": [], "tasks": true})
+    );
+    assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), declared);
+    assert_eq!(
+        serde_json::to_value(Uses::default()).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared tasks is omitted: existing manifests serialise unchanged"
+    );
+    // R4: tasks is not a gateway target, so declaring it alone mints no turn delegation.
+    assert!(declared.is_empty());
+}

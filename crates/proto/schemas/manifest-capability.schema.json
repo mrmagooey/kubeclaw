@@ -40,6 +40,7 @@
         "llm": { "type": "boolean" },
         "embeddings": { "type": "boolean" },
         "chat": { "type": "boolean" },
+        "tasks": { "type": "boolean" },
         "capabilities": { "type": "array", "uniqueItems": true,
                           "items": { "type": "string", "pattern": "^[a-z0-9_]+$" } }
       }

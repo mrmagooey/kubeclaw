@@ -43,6 +43,11 @@ pub struct Uses {
     /// serialised JSONB when false, so manifests that do not declare it are unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub chat: bool,
+    /// May report background tasks through `_meta["kubeclaw/task"]` (G5b). Capability manifests only
+    /// (the tool schema refuses it). Omitted from the serialised JSONB when false. NOT a gateway target,
+    /// so `is_empty` ignores it: declaring `tasks` alone mints no turn delegation (spec R4).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tasks: bool,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }

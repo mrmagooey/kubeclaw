@@ -191,3 +191,65 @@ async fn a_spammy_channel_bucket_cannot_exhaust_a_principals_own_budget_and_deni
         99.0
     );
 }
+
+use kubeclaw_coordinator::quota::would_allow;
+
+#[tokio::test]
+async fn would_allow_reads_without_consuming_and_agrees_with_check_and_consume() {
+    let (pool, _g) = test_pool().await;
+    let p = insert_user(&pool, "peek").await;
+    insert_channel(&pool, "chan-peek").await;
+    insert_principal_bucket(&pool, p.0, "llm_turn", 1.0, 1.0, 0.0).await;
+    let tokens = || async {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_turn'",
+        )
+        .bind(p.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            would_allow(&pool, &p, Some("chan-peek"), QuotaKind::LlmTurn)
+                .await
+                .unwrap(),
+            QuotaDecision::Allow
+        );
+    }
+    assert!(
+        (tokens().await - 1.0).abs() < 1e-9,
+        "peeking consumed nothing"
+    );
+    assert_eq!(
+        check_and_consume(&pool, &p, Some("chan-peek"), QuotaKind::LlmTurn)
+            .await
+            .unwrap(),
+        QuotaDecision::Allow
+    );
+    assert!(
+        matches!(
+            would_allow(&pool, &p, Some("chan-peek"), QuotaKind::LlmTurn)
+                .await
+                .unwrap(),
+            QuotaDecision::Exceeded { .. }
+        ),
+        "after the consume the peek says exceeded"
+    );
+    assert!((tokens().await - 0.0).abs() < 1e-9);
+    // The anonymous principal with no bucket fails closed, exactly as the consuming check does.
+    let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+    assert_eq!(
+        would_allow(&pool, &anon, Some("chan-peek"), QuotaKind::LlmTurn)
+            .await
+            .unwrap(),
+        QuotaDecision::AnonymousDenied
+    );
+    // A failed measurement is an Err, never Allow.
+    pool.close().await;
+    assert!(
+        would_allow(&pool, &p, Some("chan-peek"), QuotaKind::LlmTurn)
+            .await
+            .is_err()
+    );
+}

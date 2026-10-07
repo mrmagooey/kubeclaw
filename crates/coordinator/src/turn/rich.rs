@@ -529,7 +529,7 @@ fn link_block(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -> String {
 
 /// Sum over `image`/`audio` `data` and `resource.blob` of the estimated
 /// decoded length (spec §4.2 step 3).
-fn estimated_result_bytes(content: &[Value]) -> usize {
+pub fn estimated_result_bytes(content: &[Value]) -> usize {
     content
         .iter()
         .map(|b| {

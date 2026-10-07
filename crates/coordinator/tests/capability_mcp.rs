@@ -521,3 +521,113 @@ async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
         "only the dropped call was cancelled, never the errored one"
     );
 }
+
+#[tokio::test]
+async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+        })))
+        .mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "tools/call"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"content": [{"type": "text", "text": "started"}], "isError": false,
+                       "_meta": {"kubeclaw/task": {"external_id": "x-1", "deadline_seconds": 60, "description": "d"}}}
+        })))
+        .mount(&server).await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let out = client
+        .call_tool_with_meta(&server.uri(), "tok", "slow", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(out.result.content[0]["text"], "started");
+    assert_eq!(
+        out.meta.as_ref().unwrap()["kubeclaw/task"]["external_id"],
+        "x-1"
+    );
+    // The plain call returns the same result and has nowhere to put the meta (hooks use this one).
+    let plain = client
+        .call_tool(&server.uri(), "tok", "slow", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(plain.content[0]["text"], "started");
+    // A result with no _meta: None, not an empty object (positive control for the Some above).
+    let server2 = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+        })))
+        .mount(&server2).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "tools/call"}),
+    ))
+    .respond_with(
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": {"content": [], "isError": false}
+        })),
+    )
+    .mount(&server2)
+    .await;
+    let none = client
+        .call_tool_with_meta(&server2.uri(), "tok", "slow", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    assert!(none.meta.is_none());
+}
+
+#[tokio::test]
+async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_id() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+        })))
+        .mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "notifications/cancelled"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(202))
+    .mount(&server)
+    .await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    client
+        .notify_task_ended(&server.uri(), "tok-1", "scan-9", "timed_out")
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let note = reqs
+        .iter()
+        .find(|r| String::from_utf8_lossy(&r.body).contains("notifications/cancelled"))
+        .expect("the notification arrived");
+    let body: serde_json::Value = serde_json::from_slice(&note.body).unwrap();
+    assert_eq!(body["method"], "notifications/cancelled");
+    assert!(body.get("id").is_none(), "a notification has no id");
+    assert_eq!(
+        body["params"]["_meta"]["kubeclaw/task"],
+        serde_json::json!({"external_id": "scan-9", "status": "timed_out"})
+    );
+    assert_eq!(note.headers.get("authorization").unwrap(), "Bearer tok-1");
+    assert!(
+        note.headers.get("x-kubeclaw-delegation").is_none(),
+        "no delegation travels with a notification"
+    );
+    // A refusal by the capability is an Err (the sweeper counts it as a failed attempt).
+    let refusing = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+        })))
+        .mount(&refusing).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "notifications/cancelled"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(500))
+    .mount(&refusing)
+    .await;
+    assert!(client
+        .notify_task_ended(&refusing.uri(), "tok", "x", "cancelled")
+        .await
+        .is_err());
+}

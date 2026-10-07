@@ -1559,6 +1559,7 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
                 conversation_ref: None,
                 depth,
                 epoch: Some(epoch),
+                task_id: None,
             },
             Duration::from_secs(120),
         )

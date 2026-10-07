@@ -65,6 +65,7 @@ fn mint(
                 conversation_ref: None,
                 depth: 1,
                 epoch: Some(epoch),
+                task_id: None,
             },
             ttl,
         )

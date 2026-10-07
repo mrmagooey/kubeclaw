@@ -41,6 +41,12 @@ pub enum Reason {
     OperationNotConfigured,
     /// A buffered upstream response over an operation's cap.
     UpstreamResponseTooLarge,
+    /// A task-mode token whose task is no longer running (cancelled, completed, timed out, unknown).
+    TaskEnded,
+    /// The task is not running (reserved for task-control callers; do not retry).
+    TaskNotRunning,
+    /// The task's own nested-call budget is used up.
+    TaskBudgetExceeded,
 }
 
 impl Reason {
@@ -149,6 +155,21 @@ impl Reason {
                 "rate_limit_error",
                 "nested_budget_exceeded: this turn's nested call budget is used up",
             ),
+            Reason::TaskEnded => (
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "task_ended: the task this token was issued for has ended",
+            ),
+            Reason::TaskNotRunning => (
+                S::CONFLICT,
+                "invalid_request_error",
+                "task_not_running: the task is not running; do not retry",
+            ),
+            Reason::TaskBudgetExceeded => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_budget_exceeded: this task's nested call budget is used up",
+            ),
             Reason::QuotaExceeded { .. } => (
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -207,17 +228,20 @@ impl Reason {
     fn openai_type(self) -> &'static str {
         use Reason::*;
         match self {
-            NoToken | BadToken | TurnEnded | TokenRevoked => "authentication_error",
+            NoToken | BadToken | TurnEnded | TokenRevoked | TaskEnded => "authentication_error",
             ConflictingCredentials
             | InvalidRequest(_)
             | ModelNotAllowed
             | MethodNotAllowed
             | BodyReadTimeout
-            | BodyTooLarge => "invalid_request_error",
+            | BodyTooLarge
+            | TaskNotRunning => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
             | HookNotCallable | WrongKind | AnonymousDenied | TargetUnknown => "permission_error",
             NotFound | OperationNotConfigured => "not_found_error",
-            BudgetExceeded | QuotaExceeded { .. } | ConcurrencyCap => "rate_limit_error",
+            BudgetExceeded | TaskBudgetExceeded | QuotaExceeded { .. } | ConcurrencyCap => {
+                "rate_limit_error"
+            }
             UpstreamTransport | UpstreamResponseTooLarge | GatewayTimeout | Internal => {
                 "server_error"
             }
@@ -273,6 +297,13 @@ mod tests {
             (Reason::NoToken, S::UNAUTHORIZED, "authentication_error"),
             (Reason::BadToken, S::UNAUTHORIZED, "authentication_error"),
             (Reason::TurnEnded, S::UNAUTHORIZED, "authentication_error"),
+            (Reason::TaskEnded, S::UNAUTHORIZED, "authentication_error"),
+            (Reason::TaskNotRunning, S::CONFLICT, "invalid_request_error"),
+            (
+                Reason::TaskBudgetExceeded,
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+            ),
             (
                 Reason::TokenRevoked,
                 S::UNAUTHORIZED,
@@ -404,6 +435,24 @@ mod tests {
                 S::UNAUTHORIZED,
                 "authentication_error",
                 "turn_ended",
+            ),
+            (
+                Reason::TaskEnded,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "task_ended",
+            ),
+            (
+                Reason::TaskNotRunning,
+                S::CONFLICT,
+                "invalid_request_error",
+                "task_not_running",
+            ),
+            (
+                Reason::TaskBudgetExceeded,
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "task_budget_exceeded",
             ),
             (
                 Reason::TokenRevoked,
@@ -589,12 +638,15 @@ mod tests {
             Reason::MethodNotAllowed => 25,
             Reason::OperationNotConfigured => 26,
             Reason::UpstreamResponseTooLarge => 27,
+            Reason::TaskEnded => 28,
+            Reason::TaskNotRunning => 29,
+            Reason::TaskBudgetExceeded => 30,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..28).collect::<Vec<_>>(),
+            (0..31).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -624,6 +676,13 @@ mod tests {
                 "{reason:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_task_reasons_have_stable_codes() {
+        assert_eq!(Reason::TaskEnded.code(), "task_ended");
+        assert_eq!(Reason::TaskNotRunning.code(), "task_not_running");
+        assert_eq!(Reason::TaskBudgetExceeded.code(), "task_budget_exceeded");
     }
 
     #[tokio::test]

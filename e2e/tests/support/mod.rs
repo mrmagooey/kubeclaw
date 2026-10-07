@@ -15,7 +15,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
@@ -2452,6 +2452,144 @@ pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
              predates G5a: rebuild and re-apply with `cd e2e && ./cluster-up.sh`"
         )
     })
+}
+
+/// `prefix-<nanoseconds>`: a name unique per call, for conversations, idempotency keys and external ids.
+pub fn unique(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}-{nanos}")
+}
+
+/// Polls `probe` every `interval` until it returns `Some(v)` (or `budget` runs out). `probe` returns
+/// `Err` for a probe that itself failed (never a legitimate value) and `Ok(None)` for "not yet"; the
+/// timeout error carries `what` and the last `describe`d state so a failure names what it saw.
+pub fn wait_until<T>(
+    what: &str,
+    budget: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Result<Option<T>>,
+    describe: impl Fn() -> String,
+) -> Result<T> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(v) = probe()? {
+            return Ok(v);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "{what} did not happen within {budget:?}; last seen: {}",
+                describe()
+            );
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+/// `capability service-token mint <capability>` -> the token, via `--credential-out`. A previous failed run may have
+/// left the principal disabled; `enable` is idempotent and fails only when the principal does not exist yet, which
+/// is fine (the mint creates it).
+pub fn mint_service_token(admin: &AdminSession, capability: &str) -> Result<String> {
+    let out = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-svc-{capability}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out);
+    let _ = run_admin_cli(
+        &admin.binary,
+        &admin.addr,
+        &[
+            "user",
+            "enable",
+            &format!("svc:{capability}"),
+            "--token",
+            &admin.token,
+        ],
+        None,
+    );
+    let (ok, _, stderr) = run_admin_cli(
+        &admin.binary,
+        &admin.addr,
+        &[
+            "capability",
+            "service-token",
+            "mint",
+            capability,
+            "--credential-out",
+            out.to_str().unwrap(),
+            "--token",
+            &admin.token,
+        ],
+        None,
+    )?;
+    let read = std::fs::read_to_string(&out);
+    let _ = std::fs::remove_file(&out);
+    ensure!(ok, "service-token mint for {capability} failed: {stderr}");
+    Ok(read
+        .context("reading the service token from --credential-out")?
+        .trim()
+        .to_string())
+}
+
+/// POST `http://127.0.0.1:<broker_local_port>/kubeclaw-gateway{path}` (a port-forward to the BROKER: workloads
+/// reach the gateway only through its passthrough route) with the token in `x-kubeclaw-delegation`. The body is
+/// returned verbatim.
+pub fn gateway_post_via_broker(
+    broker_local_port: u16,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, String)> {
+    let resp = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{broker_local_port}/kubeclaw-gateway{path}"
+        ))
+        .header("x-kubeclaw-delegation", token)
+        .json(body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .with_context(|| format!("POST {path} through the broker's kubeclaw-gateway route"))?;
+    let status = resp.status().as_u16();
+    Ok((
+        status,
+        resp.text().context("reading the gateway response body")?,
+    ))
+}
+
+/// Every upstream call fake-llm has recorded (`GET /debug/calls`, through a port-forward to it), in arrival order.
+pub fn fake_llm_call_list(fake_llm_local_port: u16) -> Result<Vec<serde_json::Value>> {
+    let v: serde_json::Value = reqwest::blocking::get(format!(
+        "http://127.0.0.1:{fake_llm_local_port}/debug/calls"
+    ))
+    .context("GET /debug/calls")?
+    .json()
+    .context("fake-llm /debug/calls was not JSON")?;
+    let calls = v["calls"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("fake-llm /debug/calls has no calls array: {v}"))?;
+    ensure!(
+        v["count"].as_u64() == Some(calls.len() as u64),
+        "fake-llm /debug/calls count disagrees with its calls array: {v}"
+    );
+    Ok(calls)
+}
+
+/// Fails fast with the instruction when the cluster's coordinator predates G5b (its image has no
+/// `/admin/tasks`), so a stale cluster is a one-line diagnosis, not an opaque 404 deep in a test. No overlay
+/// configuration is needed: the capability is registered by the test through the fixture.
+pub fn background_tasks_configured(session: &AdminSession) -> Result<()> {
+    session
+        .json(&["task", "list", "--limit", "1"])
+        .map(|_| ())
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "PRECONDITION: the coordinator does not serve /admin/tasks ({e:#}); the cluster predates G5b: \
+                 rebuild and re-apply with `cd e2e && ./cluster-up.sh`"
+            )
+        })
 }
 
 /// A logged-in `kubeclaw-admin` session against the deployed coordinator: an

@@ -10,7 +10,7 @@
 //! real off-the-shelf MCP server, the fallback is the `rmcp` SDK — and
 //! keeping this small is what makes that switch cheap.
 
-use super::{CallResult, CapabilityClient, McpTool};
+use super::{CallOutcome, CallResult, CapabilityClient, McpTool};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -287,6 +287,19 @@ impl HttpMcpClient {
     }
 }
 
+/// The JSON-RPC NOTIFICATION (no `id`) telling a capability its task ended without a completion (spec §6).
+/// MCP's `requestId` is omitted on purpose: there is no request to name; the task is named in `_meta`.
+fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "reason": format!("task {status}"),
+            "_meta": { "kubeclaw/task": { "external_id": external_id, "status": status } },
+        },
+    })
+}
+
 /// Reads `data:` lines out of an SSE response body and parses the first
 /// complete JSON-RPC response object found. Deliberately does not
 /// implement resumability (`Last-Event-ID`) or wait for further events: a
@@ -358,14 +371,14 @@ impl CapabilityClient for HttpMcpClient {
             .collect()
     }
 
-    async fn call_tool(
+    async fn call_tool_with_meta(
         &self,
         endpoint: &str,
         token: &str,
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
-    ) -> anyhow::Result<CallResult> {
+    ) -> anyhow::Result<CallOutcome> {
         let session_id = self.initialize(endpoint, token).await?;
         let params = serde_json::json!({ "name": tool, "arguments": arguments });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -403,7 +416,53 @@ impl CapabilityClient for HttpMcpClient {
             result.get("isError"),
             None | Some(serde_json::Value::Bool(false))
         );
-        Ok(CallResult { content, is_error })
+        Ok(CallOutcome {
+            result: CallResult { content, is_error },
+            meta: result.get("_meta").cloned(),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+    ) -> anyhow::Result<CallResult> {
+        self.call_tool_with_meta(endpoint, token, tool, arguments, delegation)
+            .await
+            .map(|o| o.result)
+    }
+
+    async fn notify_task_ended(
+        &self,
+        endpoint: &str,
+        token: &str,
+        external_id: &str,
+        status: &str,
+    ) -> anyhow::Result<()> {
+        let session_id = self.initialize(endpoint, token).await?;
+        let mut req = self
+            .http
+            .post(endpoint)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&task_ended_body(external_id, status));
+        if let Some(sid) = session_id {
+            req = req.header(MCP_SESSION_HEADER, sid);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("notifying capability at {endpoint}: {e}"))?;
+        // A notification has no JSON-RPC response: any 2xx (normally 202) means it was received.
+        anyhow::ensure!(
+            resp.status().is_success(),
+            "capability at {endpoint} answered the task notification with {}",
+            resp.status()
+        );
+        Ok(())
     }
 }
 
@@ -442,5 +501,17 @@ mod tests {
         let err = decode_sse_response("data: not-json-at-all\n\n")
             .expect_err("a malformed data line must be a parse error, not a silent skip");
         assert!(err.to_string().contains("malformed SSE data line"));
+    }
+
+    #[test]
+    fn the_task_ended_notification_names_the_task_in_meta_and_has_no_id() {
+        let b = task_ended_body("scan-9", "cancelled");
+        assert_eq!(b["method"], "notifications/cancelled");
+        assert!(b.get("id").is_none());
+        assert_eq!(b["params"]["reason"], "task cancelled");
+        assert_eq!(
+            b["params"]["_meta"]["kubeclaw/task"],
+            serde_json::json!({"external_id": "scan-9", "status": "cancelled"})
+        );
     }
 }

@@ -257,6 +257,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
   | `duplicate_delivery` | a queued message turned out to be a replay already handled | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
+  | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
 
 **Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
@@ -328,3 +329,43 @@ message whose session credential was revoked ends `session_revoked` and is not r
 it starts running (queue time excluded); it then ends with `turn_timed_out`. Work that needs
 hours is not a turn. The operator sets the limit (INSTALL, "Operating turn control (G5a)"); it applies
 to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to about 10 s more.
+
+## 11. Follow-up turns from background tasks
+
+Spec: `docs/specs/2026-10-06-v2-background-tasks.md`. A capability can start a long-running **background task**
+whose completion produces one more turn in the conversation that started it. To you it looks like a scheduled
+turn: **an `OutboundStart` / `OutboundChunk` / `OutboundEnd` for a `turn_id` you did not create**, with no
+`Inbound` that asked for it, sent at any time after the original turn ended (minutes or days later). The text
+is the model's reply to the task's result (the result itself is framed for the model as tool output and is not
+shown to the user); user-audience attachments ride on the End like any reply (sections 5, 6).
+
+What the stream carries (text-proto form of the `CoordinatorMsg` frames; the `turn_id` is new to you and no
+`Inbound` you sent matches it, and `conversation_ref` is the one you gave in the original `Inbound`):
+
+```
+CoordinatorMsg { outbound_start { turn_id: "7d3c9a52-...-b1", conversation_ref: "thread-42" } }
+CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "The scan finished and " } }   # only if you declared streaming
+CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "found three issues." } }
+CoordinatorMsg { outbound_end   { turn_id: "7d3c9a52-...-b1", text: "The scan finished and found three issues." } }
+```
+
+Nothing else marks it as a follow-up: there is no flag. The only thing that tells you it was not asked for is
+that no `Inbound` you sent produced this `turn_id`. The undeliverable notice below has the same three-frame shape
+(Start, then one End with `error { code: "task_undeliverable" ... }`, no chunks).
+
+- **Do not bind it to a waiting message.** An adapter that binds each reply to the oldest waiting message by
+  arrival order (the reference `channel-http` `TurnBinder`) must not let an unsolicited turn claim a message
+  the user just sent: decide by the `turn_id` you have already seen. The reference adapter exposes the Ends
+  it had no waiter for at `GET /unsolicited` (an unauthenticated test vehicle: never expose it).
+- **Route it by `conversation_ref`** (from the Start) to the conversation that started the task, in the
+  adapter's own terms (the same Slack thread, the same chat).
+- **Order against user messages.** A follow-up never runs while the conversation has a running turn or a
+  queue: it waits and is retried with backoff (up to about a day). Your user can keep talking meanwhile.
+- **The undeliverable notice.** If a result could not be delivered for a day (the conversation was busy the
+  whole time), the coordinator sends ONE generic error End, code `task_undeliverable`, text
+  `a background task result could not be delivered`, with no task content, on a fresh `turn_id` after a Start.
+  Render it like any error End. It is sent once; nothing retries it.
+- **Nothing is sent when access was lost** (the user was disabled, or lost the right to use the capability) or
+  when the conversation or channel no longer exists.
+- Your verification scheme does not matter here: a follow-up is coordinator-originated, like a schedule. A
+  user's `CANCEL` (section 10) stops a running follow-up turn like any other turn of theirs.

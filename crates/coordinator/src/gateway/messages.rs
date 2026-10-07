@@ -249,6 +249,7 @@ mod tests {
             allowed_models: vec!["m".into()],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 32,
+            max_nested_calls_per_task: 256,
             max_depth: 3,
             identity_token_max_bytes: 4096,
             embeddings: None,

@@ -849,6 +849,102 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   gRPC grace period (5 s) an incoming message is already refused with `turn_error`.
 - Existing installs need no change: adapters that never send `control` behave as before.
 
+## Operating background tasks (G5b)
+
+A capability that declares `uses.tasks` can report a long-running **background task** from `tools/call`; its
+completion delivers one follow-up turn into the originating conversation, and while the task runs the
+capability can make LLM calls as the original user. Migration `0029_background_tasks.sql` adds the `task` table
+(applied by the coordinator's normal migration run) and the `task_create` quota kind. Spec:
+`docs/specs/2026-10-06-v2-background-tasks.md`.
+
+### Enable background tasks for a capability: five steps
+
+1. **Declare it.** Put the capability's manifest with `uses.tasks` (capabilities only; the image must be
+   digest-pinned, see step 1 of this guide). For example `/tmp/echo.json`:
+
+   ```json
+   {"name": "echo",
+    "image": "ghcr.io/kubeclaw/echo@sha256:<64 hex digits>",
+    "endpoint": "http://capability-echo:8080/mcp",
+    "credentials": [], "hooks": [],
+    "uses": {"llm": true, "tasks": true}}
+   ```
+
+   ```bash
+   kubeclaw-admin registry put capability --file /tmp/echo.json
+   ```
+
+2. **Mint its service token.** This also creates `svc:echo` and its default `llm_call`, `tool_invocation` and
+   `embedding_call` buckets (60 per hour, never overwriting tuned values):
+
+   ```bash
+   kubeclaw-admin capability service-token mint echo --credential-out /tmp/echo.token
+   kubectl -n <ns> create secret generic echo-service-token --from-file=token=/tmp/echo.token
+   ```
+
+   Mount the Secret into the capability's worker Deployment. The token lives 30 days by default (90 at most,
+   `--ttl-secs`); a task can live 7 days, so rotate or renew before long tasks.
+3. **Give the users the model tools** (optional): bind `invoke tool:kubeclaw/list_tasks` and
+   `tool:kubeclaw/cancel_task` in their roles.
+4. **Check the users' grants.** A task's LLM calls run as the user: they need `invoke llm:messages` (and
+   `llm:chat`, `llm:embeddings`, `capability:<Y>` as the capability uses them); `svc:echo` needs none of them
+   for tasks. Optionally provision `task_create` quotas (below).
+5. **Verify.** Ask the capability to start a task in a test conversation, then
+   `kubeclaw-admin task list --status running` shows it, and `kubeclaw-admin task get <id>` the result once
+   completed. Disabling or rotating `svc:echo`, or re-`put`ting the manifest without `uses.tasks`, stops its
+   tasks (the first two refuse outstanding task delegations at once; the last cancels its running tasks within
+   one tick).
+
+- **What a capability needs.** `uses.tasks: true` in its manifest (`kubeclaw-admin registry put capability`)
+  AND a service principal: `kubeclaw-admin capability service-token mint <capability>` (INSTALL section 12,
+  author guide section 5). A capability without an ACTIVE `svc:<capability>` cannot start tasks (its `_meta` is
+  ignored with a warning). The capability completes its tasks with that service token through the broker's
+  `kubeclaw-gateway` route (`/v1/tasks/...`); no new route or NetworkPolicy is needed (the existing broker
+  passthrough carries them; a completion body can be up to about 24 MiB).
+- **Grant the model tools.** Task listing and cancelling are model tools, authorized like every built-in: bind
+  `{"verb":"invoke","resource":"tool:kubeclaw/list_tasks"}` and `tool:kubeclaw/cancel_task` in the roles of the
+  users who should have them (and, for an unverified channel, widen `unverified-ceiling` deliberately). A user
+  without them still gets the follow-up turns; they just cannot list or cancel.
+- **The task-mode LLM calls run as the user.** The user must hold the target grants (`invoke llm:messages`,
+  `llm:chat`, `llm:embeddings`, `capability:<Y>`), the channel's ceiling must allow them, and the capability's
+  manifest must declare them in `uses`. The service principal needs NO LLM grant for a task's calls.
+- **Quotas.** `task_create` is charged to the USER when a task starts (like `schedule_create`). No bucket is
+  seeded: a named user without one is unrestricted (the cap of 20 running tasks per user still applies);
+  an anonymous user is refused. Provision one with
+  `kubeclaw-admin quota set --user <name> --kind task_create --capacity N --refill-per-second S` (for example `--capacity 20 --refill-per-second 0.005`, 18 per hour). A task's nested
+  LLM calls spend the USER's `llm_call` (and the channel's) and are bounded by
+  `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` (default 256, minimum 1; an environment variable of the
+  coordinator Deployment, read at startup; an invalid value refuses to start). The follow-up turn spends one
+  `llm_turn`; if that bucket is empty the delivery is deferred (backoff up to 30 minutes, a day at most, then
+  one generic notice to the channel).
+- **Operator verbs** (grant `admin:tasks`; the bootstrap admin's `admin:*` covers it; for a narrower role bind
+  `{"verb":"admin","resource":"admin:tasks"}`):
+
+```bash
+kubeclaw-admin task list [--principal <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N] [--offset N]
+kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
+kubeclaw-admin task cancel <task-id>   # idempotent
+```
+
+  `list` shows, per task, the capability, the user, the conversation, `status`, `delivery` (`none`, `pending`,
+  `delivered`, `undeliverable`, `refused`), the attempts, the deadline and a 500-character result preview.
+  `cancel` stops a running task at once (its delegation tokens die, a completion is a final 409, the capability
+  is notified best-effort, three attempts); any other status is reported as it is and a pending delivery is not
+  touched. Every lifecycle event writes an `authz_audit` row with `resource = task:<id>` (system transitions — a timeout, a conversation or channel deletion, a removed capability — have no principal, shown as an empty user):
+  `kubeclaw-admin audit authz --resource task:<id>`. A capability's refusals before its task is found (probes of unknown or foreign ids, wrong token kind, undeclared `uses.tasks`, a disabled or revoked service principal) are audited under `resource = task-probe:<capability>` (never under a `task:<id>` the caller chose); the 404 of an unknown id writes at most one such row per capability per minute (an in-memory limit per coordinator replica).
+- **Stuck or lost results.** A result that cannot be delivered ends `undeliverable` (the conversation or channel
+  is gone, or a conversation stayed busy for a day: the channel got one generic notice) or `refused` (the user was
+  disabled or lost access: nobody is told); `task get` still shows the raw result for those. A task whose
+  capability was deleted, or whose manifest no longer declares `uses.tasks`, is cancelled by the coordinator within one tick (5 s) and the capability is notified.
+- **Deleting a conversation or a channel instance cancels its running tasks** (a database trigger). The task rows
+  stay (their `external_id` must stay unique for ever); `result_content` is dropped once a result is delivered.
+  There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
+  until the user is deleted (risk 185).
+- **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
+  memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
+  not interleaving with the other replica's turns (risk 189).
+- Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
+
 ## Open items carried from the design
 
 See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.

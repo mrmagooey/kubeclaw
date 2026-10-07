@@ -227,6 +227,7 @@ async fn perform<Op: Operation>(
         mode: match admitted.claims.mode {
             DelegationMode::Turn => "turn",
             DelegationMode::Service => "service",
+            DelegationMode::Task => "task",
         },
         model: Op::model(&parsed).to_string(),
         status: status.as_u16(),

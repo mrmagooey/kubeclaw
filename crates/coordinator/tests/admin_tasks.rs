@@ -1,0 +1,306 @@
+//! `GET /admin/tasks`, `GET /admin/tasks/:id`, `DELETE /admin/tasks/:id` (G5b spec §11.2).
+mod common;
+
+use common::{create_task_row, http_login, spawn_admin_server};
+use kubeclaw_store::conversation::load_or_create_conversation;
+use kubeclaw_store::seed_admin;
+use kubeclaw_store::task;
+use kubeclaw_store::PrincipalId;
+use kubeclaw_test_support::fixtures::{
+    grant_role_verb, insert_channel, insert_local_user, insert_user,
+};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+
+/// A task of `echo` on the admin tests' channel `chan-a` (the shared `common::create_task_row`).
+async fn task_for(pool: &PgPool, who: uuid::Uuid, conv_ref: &str, ext: &str) -> task::TaskRow {
+    create_task_row(
+        pool,
+        PrincipalId(who),
+        "chan-a",
+        conv_ref,
+        "echo",
+        ext,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn admin_tasks_require_their_own_grant() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let t = task_for(&pool, alice, "c1", "t-1").await;
+    let quota_admin = insert_local_user(&pool, "quota-admin", "pw-quota-admin").await;
+    grant_role_verb(
+        &pool,
+        "user",
+        &quota_admin.to_string(),
+        "admin",
+        "admin:quota",
+    )
+    .await;
+    let task_admin = insert_local_user(&pool, "task-admin", "pw-task-admin").await;
+    grant_role_verb(
+        &pool,
+        "user",
+        &task_admin.to_string(),
+        "admin",
+        "admin:tasks",
+    )
+    .await;
+    seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
+    let c = reqwest::Client::new();
+    let urls = [
+        format!("http://{addr}/admin/tasks"),
+        format!("http://{addr}/admin/tasks/{}", t.id.0),
+    ];
+    for url in &urls {
+        assert_eq!(
+            c.get(url).send().await.unwrap().status(),
+            401,
+            "no token: {url}"
+        );
+        let wrong = http_login(addr, "quota-admin", "pw-quota-admin").await;
+        assert_eq!(
+            c.get(url)
+                .bearer_auth(&wrong)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "wrong grant: {url}"
+        );
+    }
+    let wrong = http_login(addr, "quota-admin", "pw-quota-admin").await;
+    assert_eq!(
+        c.delete(&urls[1])
+            .bearer_auth(&wrong)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    // Positive controls: the dedicated grant and the bootstrap admin's admin:* both work (mutation 25).
+    for (user, pw) in [("task-admin", "pw-task-admin"), ("root", "pw-root-admin-1")] {
+        let tok = http_login(addr, user, pw).await;
+        for url in &urls {
+            assert_eq!(
+                c.get(url).bearer_auth(&tok).send().await.unwrap().status(),
+                200,
+                "{user} {url}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_shape_filters_pagination_get_with_content_and_delete() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    let bob = insert_user(&pool, "bob", None, "active").await;
+    insert_channel(&pool, "chan-a", "none").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "c1")
+        .await
+        .unwrap();
+    let a1 = task_for(&pool, alice, "c1", "a-1").await;
+    let a2 = task_for(&pool, alice, "c1", "a-2").await;
+    let b1 = task_for(&pool, bob, "c1", "b-1").await;
+    task::complete_task(
+        &pool,
+        "echo",
+        "a-2",
+        &json!([{"type":"text","text":"the result"}]),
+        false,
+    )
+    .await
+    .unwrap();
+    seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
+    let tok = http_login(addr, "root", "pw-root-admin-1").await;
+    let c = reqwest::Client::new();
+    let get = |path: String| {
+        let (c, tok) = (c.clone(), tok.clone());
+        async move {
+            let r = c
+                .get(format!("http://{addr}{path}"))
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (s, v) = get("/admin/tasks".into()).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        (
+            v["limit"].clone(),
+            v["offset"].clone(),
+            v["has_more"].clone()
+        ),
+        (json!(100), json!(0), json!(false))
+    );
+    let first = &v["tasks"][0];
+    for k in [
+        "id",
+        "source",
+        "capability",
+        "external_id",
+        "principal",
+        "username",
+        "channel_instance",
+        "conversation_ref",
+        "origin_turn_id",
+        "description",
+        "status",
+        "delivery",
+        "delivery_attempts",
+        "created_at",
+        "deadline_at",
+        "ended_at",
+        "delivered_at",
+        "cancelled_by",
+        "result_is_error",
+        "result_preview",
+        "nested_calls",
+    ] {
+        assert!(first.get(k).is_some(), "missing {k}: {first}");
+    }
+    assert!(
+        first.get("result_content").is_none(),
+        "the list never carries raw content"
+    );
+    // Filters.
+    let (_, v) = get("/admin/tasks?principal=bob".into()).await;
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tasks"][0]["id"], b1.id.0.to_string());
+    assert_eq!(v["tasks"][0]["username"], "bob");
+    let (_, v) = get("/admin/tasks?status=completed".into()).await;
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tasks"][0]["result_preview"], "the result");
+    assert_eq!(get("/admin/tasks?principal=nobody".into()).await.0, 404);
+    assert_eq!(get("/admin/tasks?status=bogus".into()).await.0, 400);
+    assert_eq!(get("/admin/tasks?limit=0".into()).await.0, 400);
+    assert_eq!(get("/admin/tasks?limit=501".into()).await.0, 400);
+    assert_eq!(get("/admin/tasks?offset=-1".into()).await.0, 400);
+    let (_, v) = get("/admin/tasks?limit=2".into()).await;
+    assert_eq!(
+        (v["tasks"].as_array().unwrap().len(), v["has_more"].clone()),
+        (2, json!(true))
+    );
+    // Ordering (newest first) and offset paging: created a1, a2, b1 => b1, a2, a1; offset 1 limit 1 => a2.
+    let (_, v) = get("/admin/tasks".into()).await;
+    let order: Vec<&str> = v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            b1.id.0.to_string(),
+            a2.id.0.to_string(),
+            a1.id.0.to_string()
+        ]
+    );
+    let (_, v) = get("/admin/tasks?limit=1&offset=1".into()).await;
+    assert_eq!(
+        (
+            v["tasks"].as_array().unwrap().len(),
+            v["tasks"][0]["id"].clone(),
+            v["offset"].clone(),
+            v["has_more"].clone()
+        ),
+        (1, json!(a2.id.0.to_string()), json!(1), json!(true))
+    );
+    let (_, v) = get("/admin/tasks?limit=1&offset=2".into()).await;
+    assert_eq!(
+        (v["tasks"][0]["id"].clone(), v["has_more"].clone()),
+        (json!(a1.id.0.to_string()), json!(false))
+    );
+    // GET by id: the raw content while retained; 400 for a non-UUID; 404 empty for an unknown id.
+    let (s, v) = get(format!("/admin/tasks/{}", a2.id.0)).await;
+    assert_eq!(
+        (s, v["result_content"].clone()),
+        (200, json!([{"type":"text","text":"the result"}]))
+    );
+    assert_eq!(get("/admin/tasks/not-a-uuid".into()).await.0, 400);
+    assert_eq!(
+        get(format!("/admin/tasks/{}", uuid::Uuid::new_v4()))
+            .await
+            .0,
+        404
+    );
+    // After delivery the raw content is gone and the preview stays.
+    task::inject_result(&pool, a2.id, conv, &json!([]), &json!([]))
+        .await
+        .unwrap();
+    let (_, v) = get(format!("/admin/tasks/{}", a2.id.0)).await;
+    assert!(v["result_content"].is_null());
+    assert_eq!(v["result_preview"], "the result");
+    // DELETE: running => cancelled; again => already_finished; finished => its actual status; unknown 404; malformed 400.
+    let del = |id: String| {
+        let (c, tok) = (c.clone(), tok.clone());
+        async move {
+            let r = c
+                .delete(format!("http://{addr}/admin/tasks/{id}"))
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (s, v) = del(a1.id.0.to_string()).await;
+    assert_eq!(
+        (s, v["status"].clone(), v["already_finished"].clone()),
+        (200, json!("cancelled"), json!(false))
+    );
+    let root: uuid::Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'root'"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        task::get_task(&pool, a1.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cancelled_by,
+        Some(format!("admin:{root}"))
+    );
+    let (_, v) = del(a1.id.0.to_string()).await;
+    assert_eq!(
+        (v["status"].clone(), v["already_finished"].clone()),
+        (json!("cancelled"), json!(true))
+    );
+    let (_, v) = del(a2.id.0.to_string()).await;
+    assert_eq!(
+        (v["status"].clone(), v["already_finished"].clone()),
+        (json!("completed"), json!(true))
+    );
+    assert_eq!(del(uuid::Uuid::new_v4().to_string()).await.0, 404);
+    assert_eq!(del("nope".into()).await.0, 400);
+    // The admin cancel is audited under the task resource, naming the operator.
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason LIKE $2",
+    )
+    .bind(format!("task:{}", a1.id.0))
+    .bind(format!("task cancelled by admin {root}%"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+}

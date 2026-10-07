@@ -460,6 +460,20 @@ impl From<&Config> for Declared {
 struct TurnBinder {
     waiting: Mutex<VecDeque<mpsc::Sender<TurnEvent>>>,
     bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
+    unsolicited: Mutex<VecDeque<Unsolicited>>,
+}
+
+/// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
+/// operator can see that the adapter received it. An End whose waiting request already disconnected (a client that
+/// timed out or was cancelled) is recorded too: the adapter cannot tell it from an unasked-for one. At most
+/// `MAX_UNSOLICITED`, oldest dropped first.
+const MAX_UNSOLICITED: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unsolicited {
+    turn_id: String,
+    text: String,
+    error: Option<String>,
 }
 
 impl TurnBinder {
@@ -475,6 +489,22 @@ impl TurnBinder {
         let tx = self.waiting.lock().unwrap().pop_front()?;
         bound.insert(turn_id.to_string(), tx.clone());
         Some(tx)
+    }
+
+    fn record_unsolicited(&self, turn_id: String, text: String, error: Option<String>) {
+        let mut ring = self.unsolicited.lock().unwrap();
+        if ring.len() == MAX_UNSOLICITED {
+            ring.pop_front();
+        }
+        ring.push_back(Unsolicited {
+            turn_id,
+            text,
+            error,
+        });
+    }
+
+    fn unsolicited_snapshot(&self) -> Vec<Unsolicited> {
+        self.unsolicited.lock().unwrap().iter().cloned().collect()
     }
 
     fn release(&self, turn_id: &str) {
@@ -627,7 +657,22 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/cancel", post(post_cancel))
         .route("/healthz", get(healthz))
+        .route("/unsolicited", get(get_unsolicited))
         .with_state(state)
+}
+
+/// `GET /unsolicited`: the Ends of turns nobody asked for (G5b vehicle; see `Unsolicited`).
+///
+/// UNAUTHENTICATED test vehicle: it returns the reply text of every unsolicited turn to any caller. It exists so
+/// the e2e suite can observe a background task's follow-up; never expose this adapter's port to untrusted peers.
+async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let ends: Vec<serde_json::Value> = state
+        .turns
+        .unsolicited_snapshot()
+        .into_iter()
+        .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
+        .collect();
+    Json(serde_json::json!({ "ends": ends }))
 }
 
 async fn post_message(
@@ -797,8 +842,8 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             }
         }
         Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            let error = e.error.map(|err| format!("{err:?}"));
             if let Some(tx) = turns.resolve(&e.turn_id) {
-                let error = e.error.map(|err| format!("{err:?}"));
                 let _ = tx
                     .send(TurnEvent::Done {
                         turn_id: e.turn_id,
@@ -818,6 +863,8 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                         },
                     })
                     .await;
+            } else {
+                turns.record_unsolicited(e.turn_id, e.text, error);
             }
         }
         // Presence has no HTTP representation (no typing indicator on this
@@ -1762,5 +1809,95 @@ mod tests {
         cfg.declare_consulted_links = false;
         let f = cfg.register().features.unwrap();
         assert!(!f.attachments && !f.consulted_links);
+    }
+
+    // ---- G5b: the End of a turn nobody asked for ----
+
+    fn end_msg(turn: &str, text: &str) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: turn.into(),
+                    text: text.into(),
+                    attachments: vec![],
+                    error: None,
+                    consulted_links: vec![],
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_end_with_no_waiter_is_recorded_as_unsolicited_and_one_with_a_waiter_is_not() {
+        let declared = Declared {
+            attachments: true,
+            consulted_links: true,
+        };
+        let binder = TurnBinder::default();
+        // No waiter: a task follow-up (or a scheduled turn). Recorded.
+        dispatch(
+            end_msg("t-unasked", "background result"),
+            &binder,
+            &declared,
+        )
+        .await;
+        let seen = binder.unsolicited_snapshot();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            (
+                seen[0].turn_id.as_str(),
+                seen[0].text.as_str(),
+                seen[0].error.clone()
+            ),
+            ("t-unasked", "background result", None)
+        );
+        // Positive control: with a waiter registered the End goes to the waiter and is NOT recorded.
+        let (tx, mut rx) = mpsc::channel(4);
+        binder.register_waiter(tx);
+        dispatch(end_msg("t-asked", "answer"), &binder, &declared).await;
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Done { .. })));
+        assert_eq!(
+            binder.unsolicited_snapshot().len(),
+            1,
+            "an asked-for turn is not unsolicited"
+        );
+    }
+
+    #[test]
+    fn the_unsolicited_ring_keeps_the_last_64() {
+        let binder = TurnBinder::default();
+        for i in 0..70 {
+            binder.record_unsolicited(format!("t-{i}"), format!("text-{i}"), None);
+        }
+        let seen = binder.unsolicited_snapshot();
+        assert_eq!(seen.len(), 64);
+        assert_eq!(seen[0].turn_id, "t-6", "the oldest were dropped");
+        assert_eq!(seen[63].turn_id, "t-69");
+    }
+
+    #[tokio::test]
+    async fn get_unsolicited_serves_what_the_binder_holds() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _rx) = test_state("http://127.0.0.1:1".to_string(), &dir);
+        state
+            .turns
+            .record_unsolicited("t-1".into(), "hello".into(), Some("boom".into()));
+        let resp = build_router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/unsolicited")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"ends": [{"turn_id": "t-1", "text": "hello", "error": "boom"}]})
+        );
     }
 }

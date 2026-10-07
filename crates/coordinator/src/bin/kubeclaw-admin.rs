@@ -118,6 +118,10 @@ enum Command {
     /// the only way to cancel on a channel whose verification scheme does not cover CANCEL
     /// (oidc_jwt, matrix_event, signed_webhook), and the recovery for a stuck conversation.
     Turn(TurnArgs),
+    /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
+    /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
+    /// anything else is reported as it is.
+    Task(TaskArgs),
 }
 
 #[derive(Args)]
@@ -517,7 +521,7 @@ enum QuotaAction {
     Set {
         #[command(flatten)]
         subject: QuotaSubjectArg,
-        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call.
+        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire, llm_call, embedding_call, task_create.
         #[arg(long)]
         kind: String,
         #[arg(long)]
@@ -641,6 +645,43 @@ enum TurnAction {
         token: TokenArg,
     },
     /// Cancel a turn by id (running or queued).
+    Cancel {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct TaskArgs {
+    #[command(subcommand)]
+    action: TaskAction,
+}
+
+#[derive(Subcommand)]
+enum TaskAction {
+    /// List tasks, newest first. `--limit` 1..=500 (default 100).
+    List {
+        /// Filter to one principal by username. Unknown username -> 404.
+        #[arg(long)]
+        principal: Option<String>,
+        /// running | completed | failed | cancelled | timed_out
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        offset: Option<i64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one task, including its raw result while it is retained.
+    Get {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a task by id (idempotent).
     Cancel {
         id: uuid::Uuid,
         #[command(flatten)]
@@ -1967,6 +2008,71 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::Task(TaskArgs { action }) => match action {
+            TaskAction::List {
+                principal,
+                status,
+                limit,
+                offset,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["tasks"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(p) = &principal {
+                        q.append_pair("principal", p);
+                    }
+                    if let Some(s) = &status {
+                        q.append_pair("status", s);
+                    }
+                    if let Some(l) = limit {
+                        q.append_pair("limit", &l.to_string());
+                    }
+                    if let Some(o) = offset {
+                        q.append_pair("offset", &o.to_string());
+                    }
+                }
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            TaskAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["tasks", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            TaskAction::Cancel {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["tasks", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
     }
 
     Ok(())
@@ -2864,5 +2970,43 @@ mod tests {
                 "kind": "llm_turn",
             })
         );
+    }
+
+    #[test]
+    fn task_list_get_and_cancel_parse() {
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        for args in [
+            vec!["task", "list", "--token", "t"],
+            vec![
+                "task",
+                "list",
+                "--principal",
+                "alice",
+                "--status",
+                "running",
+                "--limit",
+                "5",
+                "--offset",
+                "10",
+                "--token",
+                "t",
+            ],
+            vec!["task", "get", id, "--token", "t"],
+            vec!["task", "cancel", id, "--token", "t"],
+        ] {
+            let mut full = vec!["kubeclaw-admin", "--url", "http://x"];
+            full.extend(args.clone());
+            assert!(Cli::try_parse_from(full).is_ok(), "{args:?}");
+        }
+        // A non-UUID id and a missing id are refused client-side (positive controls above).
+        for args in [
+            vec!["task", "cancel", "nope", "--token", "t"],
+            vec!["task", "get", "--token", "t"],
+            vec!["task", "cancel", "--token", "t"],
+        ] {
+            let mut full = vec!["kubeclaw-admin", "--url", "http://x"];
+            full.extend(args.clone());
+            assert!(Cli::try_parse_from(full).is_err(), "{args:?}");
+        }
     }
 }

@@ -1,0 +1,1006 @@
+//! G5b delivery (docs/specs/2026-10-06-v2-background-tasks.md §9, §14.2): a completed task becomes ONE framed
+//! follow-up turn. `task_tick_and_wait` runs one tick and awaits the turns it started; nothing sleeps.
+mod common;
+
+use common::*;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::task::delivery::{build_injection, deliver_pending, DeliveryOutcome};
+use kubeclaw_coordinator::task::{
+    task_header, task_tick_and_wait, TASK_RESULT_TOOL, TASK_TIMEOUT_RESULT_TEXT,
+    TASK_UNDELIVERABLE_CODE, TASK_UNDELIVERABLE_MESSAGE,
+};
+use kubeclaw_coordinator::turn::control::{Admission, Canceller, Owner, SlotKey};
+use kubeclaw_coordinator::turn::{run_followup_turn, TurnDeps, TURN_ERROR_MESSAGE};
+use kubeclaw_coordinator::{FakeCapability, TurnContext, TurnId};
+use kubeclaw_store::conversation::{append_message, ConversationId};
+use kubeclaw_store::task::{self, DeliveryStatus, TaskRow};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+const HANG: Duration = Duration::from_secs(30);
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+struct D {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    principal: PrincipalId,
+    deps: Arc<TurnDeps>,
+    llm: Arc<FakeLlm>,
+    sink: Arc<RecordingSink>,
+    conv: ConversationId,
+}
+
+fn replies(n: usize) -> Vec<Vec<StreamEvent>> {
+    (0..n)
+        .map(|i| {
+            vec![
+                StreamEvent::TextDelta(format!("reply {i}")),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ]
+        })
+        .collect()
+}
+
+fn deps_on(pool: &PgPool, llm: Arc<FakeLlm>, sink: Arc<RecordingSink>) -> Arc<TurnDeps> {
+    Arc::new(rich_deps(
+        pool.clone(),
+        llm,
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink,
+    ))
+}
+
+/// alice (granted `capability:echo`, grants ∩ ceiling), channel `chan-1`, conversation `c1` with one prior
+/// exchange, capability `echo` (tasks) with `svc:echo`, an LLM scripted with `n` text replies.
+async fn world(n: usize) -> D {
+    world_scripted(replies(n)).await
+}
+
+/// `world` with an explicit LLM script.
+async fn world_scripted(script: Vec<Vec<StreamEvent>>) -> D {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    let (principal, conv) = (t.principal, t.conv);
+    append_message(&pool, conv, "user", &json!("start a scan"), None)
+        .await
+        .unwrap();
+    append_message(
+        &pool,
+        conv,
+        "assistant",
+        &json!([{"type": "text", "text": "started"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let llm = Arc::new(FakeLlm::scripted(script));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_on(&pool, llm.clone(), sink.clone());
+    D {
+        pool,
+        _g: g,
+        principal,
+        deps,
+        llm,
+        sink,
+        conv,
+    }
+}
+
+/// A task of `echo` in (chan-1, c1) for alice, completed with `content`: delivery pending, due now
+/// (the shared `common::completed_task`).
+async fn completed(d: &D, ext: &str, content: Value, is_error: bool) -> TaskRow {
+    completed_task(&d.pool, d.principal, "c1", ext, content, is_error).await
+}
+
+fn text(t: &str) -> Value {
+    json!([{"type": "text", "text": t}])
+}
+
+async fn tick(d: &D) -> Vec<(task::TaskId, DeliveryOutcome)> {
+    tokio::time::timeout(HANG, task_tick_and_wait(&d.deps))
+        .await
+        .expect("a tick must not hang")
+}
+
+async fn roles(d: &D) -> Vec<String> {
+    sqlx::query_scalar("SELECT role FROM message WHERE conversation_id = $1 ORDER BY id")
+        .bind(d.conv.0)
+        .fetch_all(&d.pool)
+        .await
+        .unwrap()
+}
+
+async fn fresh(d: &D, id: task::TaskId) -> TaskRow {
+    task::get_task(&d.pool, id).await.unwrap().unwrap()
+}
+
+/// Make a deferred row due again (the test moves the clock COLUMN; nothing waits).
+async fn make_due(d: &D, id: task::TaskId) {
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+}
+
+fn tool_use_id(row: &TaskRow) -> String {
+    format!("toolu_task_{}", row.id.0.simple())
+}
+
+#[tokio::test]
+async fn a_completed_task_becomes_one_framed_tool_result_follow_up_and_never_a_user_message() {
+    let d = world(1).await;
+    let row = completed(&d, "scan-1", text("scan found 3 issues"), false).await;
+    let before = roles(&d).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    // History: the original exchange, then assistant(tool_use) + tool(result) + the model's reply. No user row.
+    let after = roles(&d).await;
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(after[before.len()..], ["assistant", "tool", "assistant"]);
+    assert_eq!(
+        after.iter().filter(|r| *r == "user").count(),
+        before.iter().filter(|r| *r == "user").count(),
+        "mutation 5: no user message was added"
+    );
+    // What the model saw: the pair is the LAST two messages, the result framed verbatim.
+    let reqs = d.llm.requests();
+    assert_eq!(reqs.len(), 1);
+    let framed = format!(
+        "{}\nscan found 3 issues",
+        task_header(&row.id.0.to_string(), "echo", "completed")
+    );
+    assert_eq!(result_text(&reqs[0], &tool_use_id(&row)), framed);
+    let last_assistant = reqs[0]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.content.to_string().contains("\"type\":\"tool_use\""))
+        .unwrap();
+    assert_eq!(last_assistant.content[0]["name"], TASK_RESULT_TOOL);
+    assert_eq!(
+        last_assistant.content[0]["input"]["task_id"],
+        row.id.0.to_string()
+    );
+    // The channel got exactly one End: the model's reply.
+    let ends = d.sink.ends();
+    assert_eq!(
+        (ends.len(), ends[0].text.as_str(), ends[0].code.clone()),
+        (1, "reply 0", None)
+    );
+    assert_eq!(d.sink.starts().len(), 1);
+    // The task is delivered, its raw content dropped, its preview kept.
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (
+            r.delivery,
+            r.result_content.is_none(),
+            r.result_preview.as_deref()
+        ),
+        (DeliveryStatus::Delivered, true, Some("scan found 3 issues"))
+    );
+    // Exactly once: another tick adds no turn, no row, no End.
+    assert!(tick(&d).await.is_empty());
+    assert_eq!(
+        (
+            d.llm.requests().len(),
+            roles(&d).await.len(),
+            d.sink.ends().len()
+        ),
+        (1, after.len(), 1)
+    );
+}
+
+/// Final fix F: a request whose history holds the synthetic `kubeclaw/task_result` tool_use also carries an inert
+/// definition of it (the real API expects every `tool_use` name to be defined); a model that calls it is refused
+/// with a fixed error result.
+#[tokio::test]
+async fn the_request_defines_the_task_result_tool_and_a_call_of_it_is_refused() {
+    let d = world_scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "toolu_model_call".into(),
+                name: TASK_RESULT_TOOL.into(),
+                arguments: json!({"task_id": "x"}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ])
+    .await;
+    let row = completed(&d, "marker", text("r"), false).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let reqs = d.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    for (i, req) in reqs.iter().enumerate() {
+        let defs: Vec<_> = req
+            .tools
+            .iter()
+            .filter(|t| t.name == TASK_RESULT_TOOL)
+            .collect();
+        assert_eq!(
+            defs.len(),
+            1,
+            "request {i} defines the marker tool exactly once"
+        );
+        assert_eq!(
+            defs[0].description,
+            kubeclaw_coordinator::task::TASK_RESULT_TOOL_DESCRIPTION
+        );
+    }
+    // The model's call of it: a fixed refusal, is_error true.
+    let block = result_block(&reqs[1], "toolu_model_call");
+    assert_eq!(block["is_error"], true);
+    assert_eq!(
+        block["content"],
+        kubeclaw_coordinator::task::TASK_RESULT_TOOL_REFUSAL
+    );
+}
+
+/// Positive control for F: a conversation without a delivered result gets no marker definition.
+#[tokio::test]
+async fn a_request_without_a_delivered_result_in_history_does_not_define_the_marker_tool() {
+    let d = world(1).await;
+    // A plain user turn on the same conversation (no task delivered).
+    let ctx = TurnContext {
+        conversation: d.conv,
+        principal: d.principal,
+        channel_instance: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
+    };
+    kubeclaw_coordinator::turn::run_turn(&d.deps, ctx, Some("hello".to_string()), vec![])
+        .await
+        .unwrap();
+    let reqs = d.llm.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].tools.iter().all(|t| t.name != TASK_RESULT_TOOL));
+}
+
+#[tokio::test]
+async fn failed_and_timed_out_tasks_also_deliver_with_their_own_framing() {
+    let d = world(2).await;
+    let failed = completed(&d, "bad", text("boom"), true).await;
+    assert_eq!(tick(&d).await, vec![(failed.id, DeliveryOutcome::Started)]);
+    let block = result_block(&d.llm.requests()[0], &tool_use_id(&failed));
+    assert_eq!(
+        block["content"],
+        format!(
+            "{}\nboom",
+            task_header(&failed.id.0.to_string(), "echo", "failed")
+        )
+    );
+    assert_eq!(block["is_error"], true);
+    // A timeout: no result, the sweeper statement made it pending.
+    running_task(&d.pool, d.principal, "c1", "slow").await;
+    sqlx::query(
+        "UPDATE task SET deadline_at = now() - interval '1 second' WHERE external_id = 'slow'",
+    )
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    let ids = task::timeout_overdue(&d.pool, 10).await.unwrap();
+    assert_eq!(tick(&d).await, vec![(ids[0], DeliveryOutcome::Started)]);
+    let block = result_block(
+        &d.llm.requests()[1],
+        &format!("toolu_task_{}", ids[0].0.simple()),
+    );
+    assert_eq!(
+        block["content"],
+        format!(
+            "{}\n{TASK_TIMEOUT_RESULT_TEXT}",
+            task_header(&ids[0].0.to_string(), "echo", "timed_out")
+        )
+    );
+    assert_eq!(block["is_error"], true);
+}
+
+#[tokio::test]
+async fn only_user_audience_attachments_reach_the_channel() {
+    let d = world(2).await;
+    let user = json!([{"type":"text","text":"chart made"},
+        {"type":"image","data":PNG,"mimeType":"image/png","annotations":{"audience":["user"]}}]);
+    let r1 = completed(&d, "chart", user, false).await;
+    assert_eq!(tick(&d).await, vec![(r1.id, DeliveryOutcome::Started)]);
+    let e1 = d.sink.ends().pop().unwrap();
+    assert_eq!(
+        e1.rich.attachments.len(),
+        1,
+        "the user-audience image is attached to the follow-up reply"
+    );
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM blob WHERE channel_instance_id = 'chan-1'")
+            .fetch_one(&d.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 1, "and stored under the channel instance (G3)");
+    // Positive/negative pair: a MODEL-only image is never delivered.
+    let model_only = json!([{"type":"text","text":"internal"},
+        {"type":"image","data":PNG,"mimeType":"image/png","annotations":{"audience":["assistant"]}}]);
+    let r2 = completed(&d, "internal", model_only, false).await;
+    assert_eq!(tick(&d).await, vec![(r2.id, DeliveryOutcome::Started)]);
+    assert!(d.sink.ends().pop().unwrap().rich.attachments.is_empty());
+}
+
+#[tokio::test]
+async fn an_over_long_result_is_truncated_after_audience_filtering_through_the_real_turn() {
+    let d = world(1).await;
+    let row = completed(&d, "long", text(&"x".repeat(16_001)), false).await;
+    tick(&d).await;
+    let seen = result_text(&d.llm.requests()[0], &tool_use_id(&row));
+    let header = task_header(&row.id.0.to_string(), "echo", "completed");
+    assert_eq!(
+        seen,
+        format!(
+            "{header}\n{}\n[truncated: 1 more characters omitted]",
+            "x".repeat(16_000)
+        )
+    );
+}
+
+/// Mutation 12: a STALE worker (it read the row while it was still pending; another replica delivered it meanwhile)
+/// cannot inject a second pair. Deterministic: the stale read is taken BEFORE the delivery, no interleaving involved.
+#[tokio::test]
+async fn a_stale_worker_cannot_inject_a_second_pair() {
+    let d = world(1).await;
+    let row = completed(&d, "race", text("r"), false).await;
+    let stale = fresh(&d, row.id).await; // pending, raw content still present
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let llm2 = Arc::new(FakeLlm::scripted(replies(1)));
+    let sink2 = Arc::new(RecordingSink::default());
+    let deps2 = deps_on(&d.pool, llm2.clone(), sink2.clone());
+    let ctx = TurnContext {
+        conversation: d.conv,
+        principal: d.principal,
+        channel_instance: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
+    };
+    let injection = build_injection(stale, true).unwrap();
+    tokio::time::timeout(HANG, run_followup_turn(&deps2, ctx, injection))
+        .await
+        .expect("no hang")
+        .unwrap();
+    let pairs: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1 AND role = 'assistant' AND content::text LIKE '%kubeclaw/task_result%'")
+        .bind(d.conv.0).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(pairs, 1, "exactly one synthetic pair in history");
+    assert!(
+        llm2.requests().is_empty(),
+        "the stale turn never reached a model"
+    );
+    let ends = sink2.ends();
+    assert_eq!(
+        (ends.len(), ends[0].error.as_deref(), ends[0].code.clone()),
+        (1, Some(TURN_ERROR_MESSAGE), None),
+        "it ended with the fixed generic error"
+    );
+    assert_eq!(
+        d.sink.ends().len(),
+        1,
+        "and the winner's single reply stands"
+    );
+}
+
+#[tokio::test]
+async fn a_vanished_conversation_is_undeliverable_audited_and_silent() {
+    let d = world(1).await;
+    let row = completed(&d, "gone", text("r"), false).await;
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(d.conv.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(fresh(&d, row.id).await.conversation_id, None);
+    assert_eq!(
+        tick(&d).await,
+        vec![(row.id, DeliveryOutcome::Undeliverable("conversation_gone"))]
+    );
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_reason.as_deref()),
+        (DeliveryStatus::Undeliverable, Some("conversation_gone"))
+    );
+    assert!(
+        d.sink.ends().is_empty() && d.sink.starts().is_empty(),
+        "no notice: there is nobody to tell"
+    );
+    assert_eq!(d.llm.requests().len(), 0);
+    let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verdict = 'deny' AND reason LIKE 'task result undeliverable%' AND via = 'capability:echo'")
+        .bind(format!("task:{}", row.id.0)).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(audit, 1);
+}
+
+/// Mutation 6: access lost => refused, audited, and the channel is told NOTHING.
+#[tokio::test]
+async fn a_disabled_principal_or_a_revoked_grant_refuses_the_delivery_without_any_notice() {
+    let d = world(1).await;
+    let a = completed(&d, "disabled", text("r"), false).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(d.principal.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        tick(&d).await,
+        vec![(a.id, DeliveryOutcome::Refused("principal_disabled"))]
+    );
+    assert_eq!(fresh(&d, a.id).await.delivery, DeliveryStatus::Refused);
+    assert!(
+        d.sink.ends().is_empty() && d.sink.starts().is_empty() && d.llm.requests().is_empty(),
+        "no notice to the channel"
+    );
+    let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verdict = 'deny' AND reason LIKE 'task result refused%'")
+        .bind(format!("task:{}", a.id.0)).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(audit, 1);
+
+    // Authorization re-check: remove the grants of capability:echo at delivery time.
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(d.principal.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let b = completed(&d, "revoked", text("r"), false).await;
+    sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1")
+        .bind(d.principal.0.to_string())
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        tick(&d).await,
+        vec![(b.id, DeliveryOutcome::Refused("authorization"))]
+    );
+    assert!(d.sink.ends().is_empty());
+    // The slot was released: positive control, with the grant back the next task is delivered.
+    grant_both(&d.pool, &d.principal, "chan-1", "capability:echo").await;
+    let c = completed(&d, "granted", text("r"), false).await;
+    assert_eq!(tick(&d).await, vec![(c.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 1);
+}
+
+/// Mutation 11: the worker never awaits a busy conversation.
+#[tokio::test]
+async fn a_busy_conversation_defers_with_backoff_and_delivers_when_it_frees() {
+    let d = world(1).await;
+    let row = completed(&d, "busy", text("r"), false).await;
+    let busy = d
+        .deps
+        .turn_control
+        .try_start(
+            SlotKey::new("chan-1", "c1"),
+            Admission {
+                turn_id: "user-turn".into(),
+                owner: Owner::new(d.principal, ""),
+                idempotency_key: None,
+            },
+        )
+        .expect("the conversation starts idle");
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Deferred)]);
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_attempts),
+        (DeliveryStatus::Pending, 1)
+    );
+    assert!(
+        r.next_attempt_at.unwrap() > chrono::Utc::now(),
+        "backed off"
+    );
+    assert_eq!(
+        (d.llm.requests().len(), d.sink.ends().len()),
+        (0, 0),
+        "nothing ran"
+    );
+    // Not due yet: the next tick does not even look at it.
+    assert!(tick(&d).await.is_empty());
+    drop(busy);
+    make_due(&d, row.id).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
+}
+
+/// `world` with a GATED LLM: every follow-up parks at the model until the test releases a permit, so which
+/// conversation slot is held when is decided by the test, never by scheduling.
+async fn gated_world() -> (
+    D,
+    tokio::sync::mpsc::UnboundedReceiver<usize>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let (gate_llm, started, release) = gated();
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    let sink = Arc::new(RecordingSink::default());
+    let deps = Arc::new(rich_deps(
+        pool.clone(),
+        gate_llm,
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink.clone(),
+    ));
+    let d = D {
+        pool,
+        _g: g,
+        principal: t.principal,
+        deps,
+        llm: Arc::new(FakeLlm::scripted(vec![])),
+        sink,
+        conv: t.conv,
+    };
+    (d, started, release)
+}
+
+async fn until_idle(d: &D) {
+    tokio::time::timeout(
+        HANG,
+        d.deps.turn_control.wait_idle(&SlotKey::new("chan-1", "c1")),
+    )
+    .await
+    .expect("the slot was released");
+}
+
+#[tokio::test]
+async fn two_results_for_one_conversation_are_delivered_one_at_a_time_never_queued() {
+    let (d, mut started, release) = gated_world().await;
+    let a = completed(&d, "a", text("first"), false).await;
+    let b = completed(&d, "b", text("second"), false).await;
+    // A NON-waiting tick: `a`'s follow-up is parked at the gated model while it holds the conversation's slot, so `b`
+    // is deferred whatever the scheduling (nothing queues, nothing waits).
+    let outcomes = deliver_pending(&d.deps, chrono::Utc::now()).await.unwrap();
+    assert_eq!(
+        outcomes,
+        vec![
+            (a.id, DeliveryOutcome::Started),
+            (b.id, DeliveryOutcome::Deferred)
+        ]
+    );
+    tokio::time::timeout(HANG, started.recv())
+        .await
+        .expect("a reached the model")
+        .unwrap();
+    release.add_permits(1);
+    tokio::time::timeout(HANG, async {
+        while d.sink.ends().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    until_idle(&d).await;
+    make_due(&d, b.id).await;
+    release.add_permits(1);
+    assert_eq!(tick(&d).await, vec![(b.id, DeliveryOutcome::Started)]);
+    assert_eq!(d.sink.ends().len(), 2);
+}
+
+/// Ruling: an Err from an attempt defers with backoff and COUNTS, so a broken row reaches the 50 / 24 h caps instead of
+/// being retried every tick for ever.
+struct FailingPolicy;
+
+#[async_trait::async_trait]
+impl kubeclaw_policy::PolicyEngine for FailingPolicy {
+    async fn authorize(
+        &self,
+        _req: &kubeclaw_policy::AuthzRequest,
+    ) -> anyhow::Result<kubeclaw_policy::Decision> {
+        anyhow::bail!("policy store down")
+    }
+    async fn effective_grants(
+        &self,
+        _principal: PrincipalId,
+    ) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+        anyhow::bail!("policy store down")
+    }
+}
+
+#[tokio::test]
+async fn an_erroring_attempt_defers_with_backoff_counts_and_reaches_the_cap() {
+    let d = world(0).await;
+    let mut broken = rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        d.sink.clone(),
+    );
+    broken.policy = Arc::new(FailingPolicy);
+    let broken = Arc::new(broken);
+    let row = completed(&d, "err", text("r"), false).await;
+    assert!(
+        tokio::time::timeout(HANG, task_tick_and_wait(&broken))
+            .await
+            .unwrap()
+            .is_empty(),
+        "an errored attempt reports no outcome"
+    );
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_attempts),
+        (DeliveryStatus::Pending, 1)
+    );
+    assert!(
+        r.next_attempt_at.unwrap() > chrono::Utc::now(),
+        "backed off, not retried on the next tick"
+    );
+    assert!(tokio::time::timeout(HANG, task_tick_and_wait(&broken))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fresh(&d, row.id).await.delivery_attempts,
+        1,
+        "the second tick did not even look at it"
+    );
+    // The cap now applies: at 50 attempts a healthy worker gives up (and tells the channel once).
+    sqlx::query("UPDATE task SET delivery_attempts = 50, next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0).execute(&d.pool).await.unwrap();
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::GaveUp)]);
+}
+
+/// Ruling: a STARTED follow-up is leased (not re-attempted, no attempt counted); one that fails BEFORE its injection
+/// is deferred exactly once by its own task.
+#[tokio::test]
+async fn a_started_follow_up_is_leased_and_one_that_fails_before_injection_defers_once() {
+    let d = world(1).await;
+    let row = completed(&d, "leased", text("r"), false).await;
+    let outcomes = deliver_pending(&d.deps, chrono::Utc::now()).await.unwrap();
+    assert_eq!(outcomes, vec![(row.id, DeliveryOutcome::Started)]);
+    let r = fresh(&d, row.id).await;
+    assert_eq!(r.delivery_attempts, 0, "a lease is not an attempt");
+    assert!(
+        r.next_attempt_at.unwrap() > chrono::Utc::now() + chrono::Duration::minutes(5),
+        "leased out of the queue at once"
+    );
+    tokio::time::timeout(HANG, async {
+        while d.sink.ends().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    until_idle(&d).await;
+    // Fails before the injection: the raw content is gone, so `build_injection` refuses; the follow-up task defers once.
+    let dropped = completed(&d, "dropped", text("r"), false).await;
+    sqlx::query("UPDATE task SET result_content = NULL WHERE id = $1")
+        .bind(dropped.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(tick(&d).await, vec![(dropped.id, DeliveryOutcome::Started)]);
+    let r = fresh(&d, dropped.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_attempts),
+        (DeliveryStatus::Pending, 1),
+        "deferred exactly once"
+    );
+    let wait = r.next_attempt_at.unwrap() - chrono::Utc::now();
+    assert!(
+        wait < chrono::Duration::minutes(1),
+        "the backoff replaced the lease: {wait}"
+    );
+    assert!(
+        tick(&d).await.is_empty(),
+        "not due: the next tick leaves it alone"
+    );
+    assert_eq!(fresh(&d, dropped.id).await.delivery_attempts, 1);
+    assert!(
+        d.sink.starts().len() == 1,
+        "the failed follow-up sent nothing to the channel"
+    );
+}
+
+#[tokio::test]
+async fn an_exhausted_llm_turn_quota_defers_before_anything_is_sent() {
+    let d = world(1).await;
+    let row = completed(&d, "quota", text("r"), false).await;
+    sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, NULL, 'llm_turn', 0, 1, 0.0, now())")
+        .bind(d.principal.0).execute(&d.pool).await.unwrap();
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Deferred)]);
+    assert!(
+        d.sink.starts().is_empty() && d.sink.ends().is_empty(),
+        "no Start, no End, no error text to the channel"
+    );
+    assert_eq!(fresh(&d, row.id).await.delivery_attempts, 1);
+    // Positive control: one token in the bucket and the task is delivered.
+    sqlx::query("UPDATE quota_bucket SET tokens = 1 WHERE principal = $1 AND kind = 'llm_turn'")
+        .bind(d.principal.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    make_due(&d, row.id).await;
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+}
+
+/// Mutations 20 and 27: the defer cap sends ONE fixed notice with no task content, once.
+#[tokio::test]
+async fn fifty_attempts_or_a_day_gives_up_with_exactly_one_generic_notice() {
+    let d = world(0).await;
+    let by_attempts = completed(&d, "attempts", text("SECRET RESULT"), false).await;
+    sqlx::query("UPDATE task SET delivery_attempts = 50 WHERE id = $1")
+        .bind(by_attempts.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        tick(&d).await,
+        vec![(by_attempts.id, DeliveryOutcome::GaveUp)]
+    );
+    let r = fresh(&d, by_attempts.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_reason.as_deref()),
+        (DeliveryStatus::Undeliverable, Some("deferred_too_long"))
+    );
+    let ends = d.sink.ends();
+    assert_eq!(ends.len(), 1, "exactly one notice");
+    assert_eq!(ends[0].code.as_deref(), Some(TASK_UNDELIVERABLE_CODE));
+    assert_eq!(ends[0].error.as_deref(), Some(TASK_UNDELIVERABLE_MESSAGE));
+    let everything = format!("{:?}", ends[0]);
+    assert!(
+        !everything.contains("SECRET RESULT")
+            && !everything.contains("task attempts")
+            && !everything.contains(&by_attempts.id.0.to_string()),
+        "no task content, description or id: {everything}"
+    );
+    assert!(r.notice_sent_at.is_some());
+    assert_eq!(
+        d.sink.starts().len(),
+        1,
+        "the notice is a Start/End pair so an adapter can route it"
+    );
+    assert!(
+        tick(&d).await.is_empty() && d.sink.ends().len() == 1,
+        "no retry loop"
+    );
+
+    // The 24 h bound.
+    let by_age = completed(&d, "age", text("r"), false).await;
+    sqlx::query("UPDATE task SET ended_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(by_age.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(tick(&d).await, vec![(by_age.id, DeliveryOutcome::GaveUp)]);
+    assert_eq!(d.sink.ends().len(), 2);
+
+    // A vanished conversation gets NO notice even at the cap.
+    let gone = completed(&d, "gone", text("r"), false).await;
+    sqlx::query("UPDATE task SET delivery_attempts = 50 WHERE id = $1")
+        .bind(gone.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(d.conv.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(tick(&d).await, vec![(gone.id, DeliveryOutcome::GaveUp)]);
+    assert_eq!(d.sink.ends().len(), 2, "no third notice");
+}
+
+#[tokio::test]
+async fn a_cancelled_task_gets_no_follow_up_and_a_restart_picks_up_pending_rows() {
+    let d = world(1).await;
+    let pending = completed(&d, "c", text("r"), false).await;
+    let stopped = running_task(&d.pool, d.principal, "c1", "stopped").await;
+    task::cancel_owned_task(&d.pool, d.principal, "chan-1", "c1", stopped.id)
+        .await
+        .unwrap();
+    // A "crashed worker" left the completed row pending with attempts behind it; a brand-new TurnControl and
+    // TurnDeps (a restart) deliver it.
+    sqlx::query("UPDATE task SET delivery_attempts = 3, next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(pending.id.0).execute(&d.pool).await.unwrap();
+    let llm = Arc::new(FakeLlm::scripted(replies(1)));
+    let sink = Arc::new(RecordingSink::default());
+    let restarted = deps_on(&d.pool, llm.clone(), sink.clone());
+    let outcomes = tokio::time::timeout(HANG, task_tick_and_wait(&restarted))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcomes,
+        vec![(pending.id, DeliveryOutcome::Started)],
+        "only the completed task: the cancelled one never entered the delivery machine"
+    );
+    assert_eq!(fresh(&d, stopped.id).await.delivery, DeliveryStatus::None);
+    assert_eq!((llm.requests().len(), sink.ends().len()), (1, 1));
+}
+
+/// A follow-up parked at the gated model, mid-turn: (the world, the parked runner, the delivered row).
+async fn parked_follow_up() -> (
+    D,
+    tokio::task::JoinHandle<Vec<(task::TaskId, DeliveryOutcome)>>,
+    TaskRow,
+) {
+    let (d, mut started, _release) = gated_world().await;
+    let row = completed(&d, "cancelme", text("r"), false).await;
+    let runner = tokio::spawn({
+        let deps = d.deps.clone();
+        async move { task_tick_and_wait(&deps).await }
+    });
+    tokio::time::timeout(HANG, started.recv())
+        .await
+        .expect("the follow-up reached the LLM")
+        .unwrap();
+    (d, runner, row)
+}
+
+async fn assert_cancelled_follow_up(
+    d: &D,
+    runner: tokio::task::JoinHandle<Vec<(task::TaskId, DeliveryOutcome)>>,
+    row: &TaskRow,
+) {
+    let outcomes = tokio::time::timeout(HANG, runner).await.unwrap().unwrap();
+    assert_eq!(outcomes, vec![(row.id, DeliveryOutcome::Started)]);
+    assert_eq!(
+        d.sink.ends().last().unwrap().code.as_deref(),
+        Some(kubeclaw_coordinator::turn::TURN_CANCELLED_CODE)
+    );
+    // The pair was injected before the cancel: delivered, and the history keeps it.
+    assert_eq!(fresh(d, row.id).await.delivery, DeliveryStatus::Delivered);
+}
+
+/// The follow-up turn holds the slot and has the principal as its owner: the principal's CANCEL stops it.
+#[tokio::test]
+async fn the_follow_up_turn_is_cancellable_by_its_owner() {
+    let (d, runner, row) = parked_follow_up().await;
+    let report = d.deps.turn_control.cancel_for_owner(
+        &SlotKey::new("chan-1", "c1"),
+        &Owner::new(d.principal, ""),
+        Canceller::Principal(d.principal),
+    );
+    assert!(
+        report.running,
+        "the follow-up turn is the owner's running turn"
+    );
+    assert_cancelled_follow_up(&d, runner, &row).await;
+}
+
+/// ...and so does an operator, through `DELETE /admin/turns/:turn_id` (spec §14.2).
+#[tokio::test]
+async fn the_follow_up_turn_is_cancellable_by_an_operator_through_admin_turns() {
+    let (d, runner, row) = parked_follow_up().await;
+    kubeclaw_store::seed_admin(&d.pool, "root", "pw-root-admin-1")
+        .await
+        .unwrap();
+    let addr = spawn_admin_server_with_turns(d.pool.clone(), d.deps.turn_control.clone()).await;
+    let token = http_login(addr, "root", "pw-root-admin-1").await;
+    let c = reqwest::Client::new();
+    let listed: Value = c
+        .get(format!("http://{addr}/admin/turns"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn = listed["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["conversation_ref"] == "c1" && t["state"] == "running")
+        .expect("the follow-up is a running turn in the admin list");
+    assert_eq!(turn["username"], "alice");
+    let resp = c
+        .delete(format!(
+            "http://{addr}/admin/turns/{}",
+            turn["turn_id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.json::<Value>().await.unwrap()["was"], "running");
+    assert_cancelled_follow_up(&d, runner, &row).await;
+}
+
+#[tokio::test]
+async fn the_scheduler_tick_also_runs_the_task_tick() {
+    let d = world(1).await;
+    let row = completed(&d, "viasched", text("r"), false).await;
+    kubeclaw_coordinator::schedule::scheduler_tick(&d.deps).await; // returns: the follow-up is detached
+    tokio::time::timeout(HANG, async {
+        while d.sink.ends().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the detached follow-up ended");
+    assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
+}
+
+/// Final fix G (Task 5 a/e): the principal is re-checked BEFORE the give-up notice. A user who lost access gets
+/// nothing, however old the result is.
+#[tokio::test]
+async fn a_disabled_principal_gets_no_give_up_notice_for_an_expired_result() {
+    let d = world(0).await;
+    let row = completed(&d, "expired", text("SECRET"), false).await;
+    sqlx::query("UPDATE task SET delivery_attempts = 50 WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(d.principal.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        tick(&d).await,
+        vec![(row.id, DeliveryOutcome::Refused("principal_disabled"))]
+    );
+    assert!(
+        d.sink.starts().is_empty() && d.sink.ends().is_empty(),
+        "no Start, no End, no notice: access was lost"
+    );
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_reason.as_deref(), r.notice_sent_at),
+        (DeliveryStatus::Refused, Some("principal_disabled"), None)
+    );
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task result refused: principal_disabled'")
+        .bind(format!("task:{}", row.id.0)).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(audited, 1);
+}
+
+/// Final fix G (Task 5 b): a follow-up the user (or an admin) cancelled BEFORE its injection is refused for good
+/// (audited, no notice: the cancelled turn already ended with its own coded End) instead of being redelivered
+/// after the backoff. Deterministic: on the single-threaded test runtime the spawned follow-up cannot run until the
+/// test awaits, so the cancel is recorded before its body starts.
+#[tokio::test]
+async fn a_follow_up_cancelled_before_its_injection_is_refused_and_never_redelivered() {
+    use kubeclaw_coordinator::turn::TURN_CANCELLED_CODE;
+    let d = world(1).await;
+    let row = completed(&d, "cancelme", text("r"), false).await;
+    let before = roles(&d).await;
+    assert_eq!(
+        deliver_pending(&d.deps, chrono::Utc::now()).await.unwrap(),
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    let running = d.deps.turn_control.snapshot();
+    assert_eq!(
+        running.len(),
+        1,
+        "the follow-up holds the conversation slot"
+    );
+    assert!(matches!(
+        d.deps
+            .turn_control
+            .cancel_turn(&running[0].turn_id, Canceller::Principal(d.principal)),
+        kubeclaw_coordinator::turn::control::TurnCancel::Running
+    ));
+    tokio::time::timeout(
+        HANG,
+        d.deps.turn_control.wait_idle(&SlotKey::new("chan-1", "c1")),
+    )
+    .await
+    .expect("the cancelled follow-up ends");
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        (r.delivery, r.delivery_reason.as_deref()),
+        (DeliveryStatus::Refused, Some("followup_cancelled"))
+    );
+    assert_eq!(roles(&d).await, before, "nothing was injected");
+    let ends = d.sink.ends();
+    assert_eq!(
+        (ends.len(), ends[0].code.as_deref()),
+        (1, Some(TURN_CANCELLED_CODE)),
+        "exactly the cancelled turn's own End, no extra notice"
+    );
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task result refused: followup_cancelled'")
+        .bind(format!("task:{}", row.id.0)).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(audited, 1);
+    // Never redelivered.
+    make_due(&d, row.id).await;
+    assert!(tick(&d).await.is_empty());
+    assert!(d.llm.requests().is_empty());
+}

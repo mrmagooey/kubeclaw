@@ -7,9 +7,10 @@ use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
-    CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient, JobRunner,
-    K8sJobRunner, ListSchedulesBuiltin, LlmProvider, LocalAuthenticator, MatrixVerifier,
-    ReadMessageBuiltin, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    CancelTaskBuiltin, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
+    JobRunner, K8sJobRunner, ListSchedulesBuiltin, ListTasksBuiltin, LlmProvider,
+    LocalAuthenticator, MatrixVerifier, ReadMessageBuiltin, RegistryOutboundSink,
+    ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -492,6 +493,8 @@ async fn run_server_inner(
         Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
         Arc::new(ListSchedulesBuiltin::new(pool.clone())),
         Arc::new(CancelScheduleBuiltin::new(pool.clone())),
+        Arc::new(ListTasksBuiltin::new(pool.clone())),
+        Arc::new(CancelTaskBuiltin::new(pool.clone())),
         Arc::new(ReadMessageBuiltin::new(
             pool.clone(),
             policy.clone(),
@@ -990,7 +993,7 @@ fn parse_uses_override(spec: &str) -> anyhow::Result<(String, serde_json::Value)
     }
     let _: kubeclaw_store::registry::Uses =
         serde_json::from_value(value.clone()).with_context(|| {
-            format!("uses for {name:?} must match {{\"llm\": bool, \"embeddings\": bool, \"chat\": bool, \"capabilities\": [..]}}")
+            format!("uses for {name:?} must match {{\"llm\": bool, \"embeddings\": bool, \"chat\": bool, \"tasks\": bool, \"capabilities\": [..]}}")
         })?;
     Ok((name.to_string(), value))
 }
@@ -1936,6 +1939,22 @@ mod tests {
             .file_type()
             .is_symlink());
         let _ = err;
+    }
+
+    /// G5a's lesson: green tests are not a wired binary. `main` must register both task tools and spawn the
+    /// scheduler loop (whose tick runs `task::task_tick`, proven by
+    /// `the_scheduler_tick_also_runs_the_task_tick`).
+    #[test]
+    fn main_registers_the_task_tools_and_spawns_the_scheduler_loop() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        for needle in [
+            "Arc::new(ListTasksBuiltin::new(pool.clone()))",
+            "Arc::new(CancelTaskBuiltin::new(pool.clone()))",
+            "tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps))",
+        ] {
+            assert!(main_src.contains(needle), "main lost: {needle}");
+        }
     }
 
     /// Follow-up fix: a failure on the SECOND attachment (after the first

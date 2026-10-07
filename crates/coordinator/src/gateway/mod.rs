@@ -12,6 +12,7 @@ pub mod error;
 pub mod mcp;
 pub mod messages;
 pub mod operation;
+pub mod tasks;
 pub(crate) mod wire;
 
 use crate::capability::{CapabilityClient, HttpMcpClient};
@@ -231,6 +232,8 @@ pub struct GatewayConfig {
     pub allowed_models: Vec<String>,
     pub max_tokens_cap: u64,
     pub max_nested_calls_per_turn: u32,
+    /// Per-task nested-call budget (a database counter, spec background-tasks §8 R16).
+    pub max_nested_calls_per_task: u32,
     pub max_depth: u8,
     /// `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` (spec §3.4): the byte budget of one full
     /// encoded identity token. Read here because this is where the coordinator's env
@@ -333,6 +336,12 @@ impl GatewayConfig {
                 32u32,
                 1,
             )?,
+            max_nested_calls_per_task: parse_num(
+                "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK",
+                get("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK"),
+                256u32,
+                1,
+            )?,
             max_depth: parse_num(
                 "KUBECLAW_GATEWAY_MAX_DEPTH",
                 get("KUBECLAW_GATEWAY_MAX_DEPTH"),
@@ -381,6 +390,8 @@ pub struct GatewayState {
     /// The client `/mcp tools/list` and `tools/call` dial capabilities with.
     pub capabilities: Arc<dyn CapabilityClient>,
     pub(crate) permits: Arc<Semaphore>,
+    pub(crate) completion_permits: Arc<Semaphore>,
+    pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
 }
@@ -416,6 +427,8 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
+            probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
         })
@@ -443,6 +456,18 @@ impl GatewayState {
     pub fn with_max_in_flight(mut self, n: usize) -> Self {
         self.permits = Arc::new(Semaphore::new(n));
         self
+    }
+
+    /// Test hook (the production value is `tasks::MAX_CONCURRENT_COMPLETIONS`).
+    pub fn with_max_concurrent_completions(mut self, n: usize) -> Self {
+        self.completion_permits = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Test hook: free completion permits right now (a test waits until the server holds one).
+    #[doc(hidden)]
+    pub fn completion_permits_available(&self) -> usize {
+        self.completion_permits.available_permits()
     }
 }
 
@@ -532,6 +557,15 @@ pub(crate) async fn refuse(
     }
 }
 
+/// The task id of a verified task-mode token (`admit_session` has already refused a malformed one).
+fn task_id_of(claims: &DelegationClaims) -> Option<kubeclaw_store::task::TaskId> {
+    claims
+        .task_id
+        .as_deref()
+        .and_then(|t| uuid::Uuid::parse_str(t).ok())
+        .map(kubeclaw_store::task::TaskId)
+}
+
 fn internal(what: &'static str) -> impl Fn(anyhow::Error) -> Reason {
     move |e| {
         tracing::error!(error = ?e, "{what}");
@@ -555,7 +589,9 @@ pub(crate) async fn admit_session(
         .map_err(|_| Reason::BadToken)?;
     let via = claims.via.clone();
     let channel = match claims.mode {
-        DelegationMode::Turn => claims.channel_instance.clone().map(ChannelInstanceId),
+        DelegationMode::Turn | DelegationMode::Task => {
+            claims.channel_instance.clone().map(ChannelInstanceId)
+        }
         DelegationMode::Service => None,
     };
 
@@ -581,6 +617,58 @@ pub(crate) async fn admit_session(
                 return Err(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded).await,
                 );
+            }
+        }
+        DelegationMode::Task => {
+            // The LIVE row is the authority (spec §8.2): running AND not past its deadline. A database
+            // failure is Internal, never "ended" and never "running".
+            let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+            let live = kubeclaw_store::task::running_task(&state.pool, task_id)
+                .await
+                .map_err(internal("gateway task mode check failed"))?;
+            let Some(task) = live else {
+                return Err(
+                    refuse(state, principal, &via, audit_resource, Reason::TaskEnded).await,
+                );
+            };
+            // Defence in depth: the signed claims must agree with the row. At depth 1 `via` is the task's
+            // own capability; a child token minted for a nested hop carries the CALLEE's `via` (R15).
+            let consistent = task.principal == principal
+                && Some(task.channel_instance.as_str()) == claims.channel_instance.as_deref()
+                && (claims.depth != 1 || via == format!("capability:{}", task.capability));
+            if !consistent {
+                return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken).await);
+            }
+            // The capability's SERVICE principal must still be active and its epoch current (the task token carries
+            // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task
+            // delegations at once. Absent is refused (fail closed). The row's capability, not `via`, names it
+            // (a nested child token carries the callee's `via`).
+            let svc = kubeclaw_store::task::service_principal_state(&state.pool, &task.capability)
+                .await
+                .map_err(internal("gateway task service principal check failed"))?;
+            match svc {
+                Some((status, epoch)) if status == "active" => {
+                    if claims.epoch.unwrap_or(-1) < epoch {
+                        return Err(refuse(
+                            state,
+                            principal,
+                            &via,
+                            audit_resource,
+                            Reason::TokenRevoked,
+                        )
+                        .await);
+                    }
+                }
+                _ => {
+                    return Err(refuse(
+                        state,
+                        principal,
+                        &via,
+                        audit_resource,
+                        Reason::PrincipalDisabled,
+                    )
+                    .await)
+                }
             }
         }
         DelegationMode::Service => {
@@ -683,6 +771,25 @@ pub(crate) async fn admit_target(
         return Err(Reason::NotPermitted);
     }
 
+    // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).
+    if claims.mode == DelegationMode::Task {
+        if let Some(task_id) = task_id_of(claims) {
+            if let Err(e) = kubeclaw_store::audit::insert_audit(
+                &state.pool,
+                principal.0,
+                "invoke",
+                &format!("task:{}", task_id.0),
+                "allow",
+                &format!("task-mode call to {resource}"),
+                Some(&via),
+            )
+            .await
+            {
+                tracing::warn!(error = ?e, "writing a task-mode audit row failed");
+            }
+        }
+    }
+
     // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
     // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
     // already consumed nested budget, and its `allow` audit row from step 7
@@ -695,6 +802,23 @@ pub(crate) async fn admit_target(
             BudgetOutcome::Allowed { .. } => {}
             BudgetOutcome::Exceeded => return Err(Reason::BudgetExceeded),
             BudgetOutcome::NotLive => return Err(Reason::TurnEnded),
+        }
+    }
+
+    // Step 8 for a task: the per-task counter is a database statement that is also the liveness check (R16).
+    if claims.mode == DelegationMode::Task && charge.is_some() {
+        let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+        match kubeclaw_store::task::consume_task_budget(
+            &state.pool,
+            task_id,
+            state.config.max_nested_calls_per_task,
+        )
+        .await
+        .map_err(internal("gateway task budget failed"))?
+        {
+            kubeclaw_store::task::TaskBudget::Allowed { .. } => {}
+            kubeclaw_store::task::TaskBudget::Exceeded => return Err(Reason::TaskBudgetExceeded),
+            kubeclaw_store::task::TaskBudget::NotRunning => return Err(Reason::TaskEnded),
         }
     }
 
@@ -743,7 +867,8 @@ async fn method_not_allowed() -> Response {
 }
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
-/// `GET /healthz` and `POST /mcp`;
+/// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
+/// `POST /v1/tasks/:external_id/delegation`;
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
@@ -760,6 +885,14 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(operation::handler::<chat::Chat>).fallback(method_not_allowed),
         )
         .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
+        .route(
+            "/v1/tasks/:external_id/complete",
+            post(tasks::complete_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/delegation",
+            post(tasks::delegation_handler).fallback(method_not_allowed),
+        )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
         .with_state(state)
@@ -839,6 +972,25 @@ mod tests {
             vec!["a", "b", "c"],
             "explicit list wins"
         );
+    }
+
+    #[test]
+    fn the_per_task_nested_budget_defaults_to_256_overrides_and_rejects_zero() {
+        assert_eq!(
+            GatewayConfig::from_lookup(|_| None)
+                .unwrap()
+                .max_nested_calls_per_task,
+            256
+        );
+        let k = "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK";
+        let set =
+            |v: &'static str| GatewayConfig::from_lookup(move |n| (n == k).then(|| v.to_string()));
+        assert_eq!(set("5").unwrap().max_nested_calls_per_task, 5);
+        assert!(
+            set("0").is_err(),
+            "a zero budget would refuse every task call"
+        );
+        assert!(set("lots").is_err());
     }
 
     #[test]
@@ -1186,6 +1338,7 @@ mod pipeline_unit_tests {
             conversation_ref: None,
             depth: 1,
             epoch: Some(0),
+            task_id: None,
         };
         let target = Target::Capability("b".into());
         let principal = PrincipalId(user);

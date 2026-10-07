@@ -56,6 +56,14 @@ pub struct CallResult {
     pub is_error: bool,
 }
 
+/// A `tools/call` result plus the MCP `_meta` member it carried (G5b). `meta` is the whole `_meta` object,
+/// unparsed: `task::meta` owns its meaning. `None` when the result had no `_meta`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallOutcome {
+    pub result: CallResult,
+    pub meta: Option<serde_json::Value>,
+}
+
 #[async_trait]
 pub trait CapabilityClient: Send + Sync {
     /// `initialize` then `tools/list`. Called once per turn per capability.
@@ -70,12 +78,80 @@ pub trait CapabilityClient: Send + Sync {
         arguments: serde_json::Value,
         delegation: Option<&str>,
     ) -> anyhow::Result<CallResult>;
+
+    /// `call_tool` that also returns the result's `_meta`. Only the TURN LOOP's capability arm calls it
+    /// (spec R2): hooks and the gateway's nested `/mcp` calls keep `call_tool`, which drops `_meta`, so
+    /// neither can start a task. The default has no `_meta`.
+    async fn call_tool_with_meta(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+    ) -> anyhow::Result<CallOutcome> {
+        self.call_tool(endpoint, token, tool, arguments, delegation)
+            .await
+            .map(|result| CallOutcome { result, meta: None })
+    }
+
+    /// Tells a capability that a task it reported ended WITHOUT its completion (`cancelled` or `timed_out`),
+    /// best effort (spec R19). The capability learns the rest from the 409 of a late completion. The default
+    /// does nothing.
+    async fn notify_task_ended(
+        &self,
+        endpoint: &str,
+        token: &str,
+        external_id: &str,
+        status: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (endpoint, token, external_id, status);
+        Ok(())
+    }
 }
+
+/// One notification a fake capability received: `(endpoint, bearer token, external_id, status)`.
+pub type TaskNotice = (String, String, String, String);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    struct Plain;
+
+    #[async_trait]
+    impl CapabilityClient for Plain {
+        async fn list_tools(&self, _endpoint: &str, _token: &str) -> anyhow::Result<Vec<McpTool>> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _endpoint: &str,
+            _token: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+            _delegation: Option<&str>,
+        ) -> anyhow::Result<CallResult> {
+            Ok(CallResult {
+                content: serde_json::json!([{"type": "text", "text": "plain"}]),
+                is_error: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_call_tool_with_meta_returns_the_plain_result_and_no_meta() {
+        let out = Plain
+            .call_tool_with_meta("e", "t", "x", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(out.result.content[0]["text"], "plain");
+        assert_eq!(
+            out.meta, None,
+            "a client that never heard of _meta can never start a task"
+        );
+    }
 
     #[test]
     fn delegation_ttl_is_the_call_timeout_plus_five_seconds() {

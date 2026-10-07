@@ -1,0 +1,227 @@
+//! The `_meta["kubeclaw/task"]` contract (spec §3). Pure: no database, no logging of attacker text.
+
+use serde_json::Value;
+
+pub const META_KEY: &str = "kubeclaw/task";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskMeta {
+    pub external_id: String,
+    pub deadline_seconds: u64,
+    pub description: String,
+}
+
+/// The rule a malformed `_meta` violated (named in the one warn line; never the value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaError {
+    NotAnObject,
+    ExternalId,
+    Deadline,
+    Description,
+}
+
+impl MetaError {
+    pub fn rule(self) -> &'static str {
+        match self {
+            MetaError::NotAnObject => "kubeclaw/task must be an object",
+            MetaError::ExternalId => "external_id",
+            MetaError::Deadline => "deadline_seconds",
+            MetaError::Description => "description",
+        }
+    }
+}
+
+/// `meta` is a result's whole `_meta` value. `Ok(None)`: it carries no `kubeclaw/task` (or is not an
+/// object at all): not ours. `Err`: it does and the object breaks a §3 rule: the caller returns the result
+/// unchanged and warns. No clamping anywhere: an over-limit value is a bug to surface, not to hide.
+pub fn parse_task_meta(meta: &Value) -> Result<Option<TaskMeta>, MetaError> {
+    let Some(raw) = meta.get(META_KEY) else {
+        return Ok(None);
+    };
+    let obj = raw.as_object().ok_or(MetaError::NotAnObject)?;
+    let external_id = obj
+        .get("external_id")
+        .and_then(Value::as_str)
+        .filter(|s| kubeclaw_store::task::valid_external_id(s))
+        .ok_or(MetaError::ExternalId)?
+        .to_string();
+    // `as_u64` is None for a float (even `60.0`), a string, a negative number and null.
+    let deadline_seconds = obj
+        .get("deadline_seconds")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=kubeclaw_store::task::MAX_DEADLINE_SECONDS).contains(n))
+        .ok_or(MetaError::Deadline)?;
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| kubeclaw_store::task::valid_description(d))
+        .ok_or(MetaError::Description)?
+        .to_string();
+    Ok(Some(TaskMeta {
+        external_id,
+        deadline_seconds,
+        description,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta(external_id: Value, deadline: Value, description: Value) -> Value {
+        json!({META_KEY: {"external_id": external_id, "deadline_seconds": deadline, "description": description}})
+    }
+    fn good() -> Value {
+        meta(json!("scan-1"), json!(3600), json!("full scan"))
+    }
+
+    #[test]
+    fn a_valid_meta_parses_and_the_description_is_trimmed() {
+        let m = parse_task_meta(&meta(json!("Scan-1"), json!(1), json!("  full scan  ")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                m.external_id.as_str(),
+                m.deadline_seconds,
+                m.description.as_str()
+            ),
+            ("Scan-1", 1, "full scan")
+        );
+        // Unknown extra keys are ignored.
+        let mut extra = good();
+        extra[META_KEY]["progress"] = json!(0.5);
+        assert!(parse_task_meta(&extra).unwrap().is_some());
+    }
+
+    #[test]
+    fn no_meta_key_is_no_task_and_a_non_object_meta_is_unrelated() {
+        assert_eq!(parse_task_meta(&json!({})), Ok(None));
+        assert_eq!(parse_task_meta(&json!({"other": 1})), Ok(None));
+        assert_eq!(parse_task_meta(&json!("text")), Ok(None));
+        assert_eq!(
+            parse_task_meta(&json!({META_KEY: "oops"})),
+            Err(MetaError::NotAnObject)
+        );
+        assert_eq!(
+            parse_task_meta(&json!({META_KEY: [1]})),
+            Err(MetaError::NotAnObject)
+        );
+    }
+
+    #[test]
+    fn external_id_rules_each_with_the_positive_control_of_the_good_object() {
+        assert!(parse_task_meta(&good()).unwrap().is_some());
+        for ok in ["a", "Scan-1", "x.y:z_9"] {
+            assert!(
+                parse_task_meta(&meta(json!(ok), json!(60), json!("d")))
+                    .unwrap()
+                    .is_some(),
+                "{ok:?}"
+            );
+        }
+        assert!(
+            parse_task_meta(&meta(json!("a".repeat(128)), json!(60), json!("d")))
+                .unwrap()
+                .is_some()
+        );
+        for bad in [
+            json!(""),
+            json!("a".repeat(129)),
+            json!("."),
+            json!(".."),
+            json!(".x"),
+            json!("-x"),
+            json!(":x"),
+            json!("_x"),
+            json!("a/b"),
+            json!("a b"),
+            json!("a%2fb"),
+            json!("é"),
+            json!("a\u{0}"),
+            json!("a\n"),
+            json!(5),
+            json!(null),
+            json!(["a"]),
+        ] {
+            assert_eq!(
+                parse_task_meta(&meta(bad.clone(), json!(60), json!("d"))),
+                Err(MetaError::ExternalId),
+                "{bad}"
+            );
+        }
+        let mut missing = good();
+        missing[META_KEY]
+            .as_object_mut()
+            .unwrap()
+            .remove("external_id");
+        assert_eq!(parse_task_meta(&missing), Err(MetaError::ExternalId));
+    }
+
+    #[test]
+    fn deadline_must_be_an_integer_within_one_second_and_seven_days() {
+        for ok in [json!(1), json!(604_800)] {
+            assert!(
+                parse_task_meta(&meta(json!("a"), ok.clone(), json!("d")))
+                    .unwrap()
+                    .is_some(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            json!(0),
+            json!(604_801),
+            json!(-1),
+            json!(60.0),
+            json!(60.5),
+            json!("60"),
+            json!(null),
+            json!(true),
+            json!(1e2),
+        ] {
+            assert_eq!(
+                parse_task_meta(&meta(json!("a"), bad.clone(), json!("d"))),
+                Err(MetaError::Deadline),
+                "{bad}"
+            );
+        }
+        let mut missing = good();
+        missing[META_KEY]
+            .as_object_mut()
+            .unwrap()
+            .remove("deadline_seconds");
+        assert_eq!(parse_task_meta(&missing), Err(MetaError::Deadline));
+    }
+
+    #[test]
+    fn description_is_one_to_two_hundred_characters_without_control_characters() {
+        assert!(
+            parse_task_meta(&meta(json!("a"), json!(60), json!("é".repeat(200))))
+                .unwrap()
+                .is_some(),
+            "200 multi-byte characters are fine"
+        );
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("x".repeat(201)),
+            json!("é".repeat(201)),
+            json!("a\nb"),
+            json!("a\tb"),
+            json!("a\u{7f}b"),
+            json!("a\u{85}b"),
+            json!("a\u{2028}b"),
+            json!("a\u{2029}b"),
+            json!(7),
+            json!(null),
+        ] {
+            assert_eq!(
+                parse_task_meta(&meta(json!("a"), json!(60), bad.clone())),
+                Err(MetaError::Description),
+                "{bad}"
+            );
+        }
+    }
+}
