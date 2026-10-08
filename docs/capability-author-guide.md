@@ -958,6 +958,50 @@ at 16 KiB, far below the 4 MiB of the other routes, [section 6](#6-what-to-expec
 `503 token_review_unavailable` (the cluster could not verify the token; retry with backoff) and
 `404 operation_not_configured` (a stripped coordinator build).
 
+### Third-party credentials
+
+Your capability may call a third-party API (a code host, a ticket system, a vendor model) THROUGH the broker, which
+holds the upstream secret. You never see it, and neither does KubeClaw's database. Declaring what you need is asking;
+the operator decides.
+
+1. **Declare** the broker catalog entry ids in your manifest: `"credentials": ["github-api"]`. A capability manifest may
+   list at most 16 (`kubeclaw-admin registry put` refuses more with a `400`). A manifest confers nothing.
+2. **The operator grants** `credential:<id>` to your service principal with a role bound to `svc:<capability>`
+   (`kubeclaw-admin role put`, then `binding create --subject-kind user --subject svc:<capability>`). `registry put` warns,
+   per declared id, while no such grant exists. The catalog entry (operator-authored; its `credential_ref` names a Secret
+   only the BROKER mounts) must exist and be a plain `Host` or `Range` entry: a tunnel or verify-only entry is never minted.
+3. **Exchange** as above. When at least one declared credential is granted and usable, the reply gains two fields:
+
+   ```json
+   {"token": "<delegation>", "expires_in": 900, "expires_at": 1790000000,
+    "broker_token": "<broker token>", "broker_expires_at": 1790000000}
+   ```
+
+   `broker_expires_at` always equals `expires_at`. If nothing survives, the two fields are ABSENT (the body is exactly
+   the one in "The exchange"). The reply never says which ids were withheld.
+4. **Call the third party through the broker**: `<broker>/<entry-id>/<path>` with the header `x-kubeclaw-token:
+   <broker_token>` (never the delegation). The broker checks the signature, the expiry and that the token names the entry,
+   then stamps the upstream secret. A token that does not name the entry is `403 credential not authorized`. The base URL
+   is your own chart's configuration: set it from the entry's `base_url_envs` (for example
+   `GITHUB_API_BASE_URL=http://broker.<kubeclaw-namespace>.svc.cluster.local:8443/github-api`); the exchange returns no URLs.
+5. **Refresh with the delegation.** One exchange yields both tokens with the same `expires_at`: cache them as a pair and
+   exchange again a minute before it, and on a `401` or `403` from the broker. If a reply lacks a `broker_token` you
+   expected (the operator may not have granted it yet), do not cache that reply; exchange again on your next need.
+
+Remember: your token names ids, never keys. A leaked broker token lets its holder make the upstream calls the broker would
+make for those entries until it expires (at most 15 minutes), but it reveals no secret. Removing a grant, a manifest entry or the
+principal stops NEW tokens at once; an already-issued broker token works until its `expires_at` (the broker is stateless).
+Capabilities granted the same credential share the upstream quota: the broker does not partition it by workload. If you
+need separate quotas, ask the operator for two catalog entries.
+
+If a credential you expect is missing, the operator reads one audit row:
+`kubeclaw-admin audit authz --resource service-token:<capability>` shows, for example,
+`exchanged;creds=gitlab-api;withheld=github-api:not_granted`. The reasons are `not_granted` (no
+`credential:<id>` grant), `not_in_catalog` (the coordinator's catalog has no such entry), `mode_not_usable` (a tunnel or
+verify-only entry) and `over_cap` (a stored manifest lists more than 16). A `503 credential_check_unavailable` means the
+operator's authorization check could not complete: you get NO tokens, retry with backoff. `reference/capability-external`
+implements all of this (its `third_party` tool).
+
 ### Verify the coordinator's calls ([section 5b](#5b-verifying-the-identity-token))
 
 Your `/mcp` endpoint is called by the coordinator across namespaces with the same identity token as any capability, so
@@ -974,8 +1018,7 @@ cluster DNS out. KubeClaw's own workload egress policy does NOT apply outside it
 gateway" holds for you because you hold no provider keys AND that policy (or an equivalent) is applied.
 
 Your storage and egress are your chart's: KubeClaw manages no storage, and it does not open a path to third-party
-systems for you. A capability that needs catalog-credentialed egress for its own third-party calls still needs a
-hand-minted broker workload token (declarative support is planned).
+systems for you. A capability that needs catalog-credentialed egress for its own third-party calls declares those credentials and receives a broker token from the exchange (see "Third-party credentials" above).
 
 ### TLS
 
@@ -1060,6 +1103,7 @@ Common causes:
 | 403 `principal_disabled` on the token exchange | `svc:<cap>` is disabled: `kubeclaw-admin user enable svc:<cap>` |
 | 429 `exchange_rate_limited` | too many failed (or too many) exchanges for this ServiceAccount, or the cluster-wide review budget is used up: honour `Retry-After`, and exchange once per token lifetime rather than per request |
 | 503 `token_review_unavailable` | the coordinator could not reach the Kubernetes API, or its ServiceAccount lacks `system:auth-delegator`: the operator checks the binding (INSTALL, "Operating externally-deployed capabilities"), you retry with backoff |
+| 503 `credential_check_unavailable` on the token exchange | the coordinator could not read or record the authorization decisions for the credentials your manifest declares (a database problem); the exchange returns NO tokens. Retry with backoff; the operator checks the database. A manifest that declares no credentials is never affected |
 | 404 `operation_not_configured` on `/v1/service-token` | the coordinator has no TokenReview client (a stripped build) |
 | 409 on `service-token mint` | the capability declares `workload`: obtain the token by exchange ([section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
 
