@@ -391,6 +391,16 @@ async fn run_server_inner(
 
     let config = CoordinatorConfig::from_env()?;
 
+    // G6a: operator CA roots for capability endpoints. Read ONCE, here, before the database and before any listener:
+    // a bad bundle stops the process (never a silent fallback to system roots), and the ONE client built from it below
+    // is shared by the turn loop and the gateway's `/mcp` callee dials (SD12).
+    let capability_roots = match std::env::var_os(kubeclaw_coordinator::capability::CA_BUNDLE_ENV) {
+        Some(path) => {
+            kubeclaw_coordinator::capability::load_extra_roots(std::path::Path::new(&path))?
+        }
+        None => Vec::new(),
+    };
+
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .connect(&config.database_url)
@@ -505,8 +515,9 @@ async fn run_server_inner(
         )),
     ];
 
-    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::with_extra_roots(
         kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT,
+        capability_roots,
     ));
 
     // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
@@ -583,7 +594,7 @@ async fn run_server_inner(
         jobs,
         outbound: sink.clone(),
         builtins,
-        capabilities,
+        capabilities: capabilities.clone(),
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         identity_token_max_bytes: config.gateway.identity_token_max_bytes,
@@ -607,6 +618,7 @@ async fn run_server_inner(
             config.gateway.clone().with_default_model(&deps.model),
             &broker_bare_base_url,
         )?
+        .with_capabilities(capabilities.clone())
         .with_token_reviewer(Arc::new(
             kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
         )),
@@ -2058,6 +2070,7 @@ mod tests {
         let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
         for needle in [
             ".with_token_reviewer(",
+            ".with_capabilities(capabilities.clone())",
             "K8sTokenReviewer::new(review_client)",
             ".with_kubeclaw_namespace(config.namespace.clone())",
         ] {

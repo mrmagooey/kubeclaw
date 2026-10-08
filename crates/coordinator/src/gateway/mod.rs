@@ -466,7 +466,8 @@ impl GatewayState {
         self.permits.available_permits()
     }
 
-    /// Replaces the capability client (default: `HttpMcpClient`).
+    /// Replaces the capability client (default: `HttpMcpClient`, which `try_new` keeps for tests). `main` passes the
+    /// ONE client built from `KUBECLAW_CAPABILITY_CA_BUNDLE`, shared with the turn loop (G6a, SD12).
     pub fn with_capabilities(mut self, c: Arc<dyn CapabilityClient>) -> Self {
         self.capabilities = c;
         self
