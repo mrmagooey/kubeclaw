@@ -446,12 +446,23 @@ impl GatewayState {
         self
     }
 
+    /// G6b SD3: the catalog the exchange filters a manifest's credentials against (production: the one `main` loaded).
+    pub fn with_catalog(mut self, catalog: Arc<kubeclaw_broker::Catalog>) -> Self {
+        self.exchange.catalog = catalog;
+        self
+    }
+
     /// Test hook: the clock every exchange limiter reads (keeps the reviewer).
     pub fn with_exchange_clock(mut self, clock: exchange::Clock) -> Self {
-        let (reviewer, timeout) = (self.exchange.reviewer.take(), self.exchange.review_timeout);
+        let (reviewer, timeout, catalog) = (
+            self.exchange.reviewer.take(),
+            self.exchange.review_timeout,
+            self.exchange.catalog.clone(),
+        );
         self.exchange = exchange::ExchangeState::new(clock);
         self.exchange.reviewer = reviewer;
         self.exchange.review_timeout = timeout; // order-independent with `with_review_timeout`
+        self.exchange.catalog = catalog; // order-independent with `with_catalog`
         self
     }
 
@@ -980,6 +991,59 @@ mod tests {
             );
         }
         h
+    }
+
+    fn entry(id: &str) -> kubeclaw_broker::CatalogEntry {
+        kubeclaw_broker::CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: kubeclaw_broker::Destination::Host {
+                host: "api.example.com".into(),
+                port: 443,
+            },
+            scheme: Default::default(),
+            position: kubeclaw_broker::CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }
+    }
+
+    async fn bare_state() -> GatewayState {
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(KeyRing::generate("k1")),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None)
+                .unwrap()
+                .with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_catalog_survives_either_builder_order() {
+        let cat = Arc::new(kubeclaw_broker::Catalog {
+            entries: vec![entry("a")],
+        });
+        let clock = || exchange::ManualClock::default().clock();
+        // `with_exchange_clock` REBUILDS the exchange state: the catalog must be carried across it.
+        let s = bare_state()
+            .await
+            .with_catalog(cat.clone())
+            .with_exchange_clock(clock());
+        assert_eq!(s.exchange.catalog.entries.len(), 1, "catalog then clock");
+        let s = bare_state()
+            .await
+            .with_exchange_clock(clock())
+            .with_catalog(cat);
+        assert_eq!(s.exchange.catalog.entries.len(), 1, "clock then catalog");
+        assert!(
+            bare_state().await.exchange.catalog.entries.is_empty(),
+            "positive control: a gateway nobody wired a catalog into has an EMPTY view (fail closed)"
+        );
     }
 
     #[test]

@@ -222,6 +222,7 @@ pub enum Mapping {
         capability: String,
         principal: Uuid,
         epoch: i32,
+        credentials: Vec<String>,
     },
 }
 
@@ -233,6 +234,7 @@ pub fn classify_mapping(rows: &[WorkloadMappingRow]) -> Mapping {
                 capability: row.capability.clone(),
                 principal,
                 epoch,
+                credentials: row.credentials.clone(),
             },
             (Some(principal), Some(status), _) if status != "active" => Mapping::Disabled {
                 capability: row.capability.clone(),
@@ -600,6 +602,9 @@ pub struct ExchangeState {
     pub audit: UnverifiedAuditLimiter,
     pub clock: Clock,
     pub review_timeout: Duration,
+    /// G6b SD3: the coordinator's startup catalog (the file the broker is also started with). Empty unless
+    /// `GatewayState::with_catalog` was called: an unwired gateway withholds EVERY declared credential (`not_in_catalog`).
+    pub catalog: Arc<kubeclaw_broker::Catalog>,
 }
 
 impl ExchangeState {
@@ -614,6 +619,7 @@ impl ExchangeState {
             audit: UnverifiedAuditLimiter::default(),
             clock,
             review_timeout: TOKEN_REVIEW_TIMEOUT,
+            catalog: Arc::new(kubeclaw_broker::Catalog::default()),
         }
     }
 }
@@ -843,6 +849,7 @@ async fn run(
             capability,
             principal,
             epoch,
+            ..
         } => (capability, principal, epoch),
         Mapping::None => {
             ex.failure.charge(&pair, t);
@@ -1355,6 +1362,7 @@ mod tests {
             principal: principal.map(Uuid::from_u128),
             status: status.map(str::to_string),
             token_epoch: epoch,
+            credentials: vec!["b".to_string(), "a".to_string()],
         }
     }
 
@@ -1366,7 +1374,8 @@ mod tests {
             Mapping::Active {
                 capability: "docs".into(),
                 principal: Uuid::from_u128(1),
-                epoch: 3
+                epoch: 3,
+                credentials: vec!["b".into(), "a".into()]
             }
         );
         assert_eq!(
