@@ -373,3 +373,10 @@ that no `Inbound` you sent produced this `turn_id`. The undeliverable notice bel
   when the conversation or channel no longer exists.
 - Your verification scheme does not matter here: a follow-up is coordinator-originated, like a schedule. A
   user's `CANCEL` (section 10) stops a running follow-up turn like any other turn of theirs.
+
+## 12. Reaching third-party systems
+
+A channel uses a third-party system through a capability's tools, hooks or task follow-ups, under the turn's
+authorization. There is **no channel-to-capability path** by design: the model and the turn are the single policy point.
+A capability installed in its own namespace by its own chart (capability-author-guide section 5h) is reached exactly like
+any other.

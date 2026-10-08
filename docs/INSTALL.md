@@ -584,7 +584,8 @@ none` channels is denied by default.
    printed once to stdout (or written to a file with `--credential-out <path>`); store it as a Secret and mount it into the capability's
    Deployment yourself. `rotate` revokes every older token immediately;
    `kubeclaw-admin user disable svc:<cap>` revokes without rotating (mint or
-   rotate on a disabled principal is refused with 409: enable it first).
+   rotate on a disabled principal is refused with 409: enable it first). `mint` is also refused (409) for a
+   capability that declares `workload` (G6a): it obtains its token by exchange.
    Deleting the capability retires `svc:<cap>` (epoch bump, disable, direct
    role bindings deleted), so a re-registered capability of the same name
    inherits neither tokens nor grants.
@@ -1026,6 +1027,103 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
   cancels them within a tick.
 * Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers
   a tool with `background`.
+
+## Operating externally-deployed capabilities (G6a)
+
+### What it is and what it is not
+
+A capability may be installed by its OWN chart in its OWN namespace of the same cluster. KubeClaw manages no storage,
+no PVC and no Deployment for it; the chart brings whatever it needs. KubeClaw provides the reach (the coordinator dials
+the capability across namespaces) and the identity (the capability trades its ServiceAccount token for a gateway
+credential instead of holding a copied secret). Off-cluster and multi-cluster capabilities are not supported. Author
+view: `docs/capability-author-guide.md` section 5h. Spec: `docs/specs/2026-10-07-v2-workload-identity.md`.
+
+### Per-capability steps
+
+```bash
+# 1. open the coordinator's egress to the capability namespace
+kubectl label namespace acme-docs kubeclaw.io/capability-namespace=true
+# 2. the capability's chart (or you) applies the reference policy in that namespace
+#    (replace KUBECLAW_NS and CAPABILITY_PORT, add the chart's own storage egress)
+kubectl -n acme-docs apply -f deploy/reference/capability-namespace-networkpolicy.yaml
+# 3. register the manifest; it carries "workload": {"namespace": "acme-docs", "service_account": "docs-index"}
+kubeclaw-admin registry put capability --file docs-index.json
+# 4. grant the service principal what it needs (it has no grants by default)
+kubeclaw-admin role put docs-index-role --file docs-index-role.json
+kubeclaw-admin binding create --role docs-index-role --subject-kind user --subject svc:docs_index
+# 5. after the capability pod has started, verify the exchange
+kubeclaw-admin audit authz --resource service-token:docs_index
+```
+
+A successful exchange is an `allow` row with reason `exchanged` and `via` `workload:<namespace>/<service-account>`.
+Registering the manifest creates `svc:<cap>` if it is missing (active, no grants). A put never re-enables a disabled
+principal; it reports a warning and you run `kubeclaw-admin user enable svc:<cap>`. The put refuses (400) an endpoint
+host other than `<service>.<namespace>.svc.cluster.local`, a `workload.namespace` equal to the kubeclaw namespace, and
+(409) a `(namespace, service_account)` pair another capability already declares. These checks run on put only.
+
+### RBAC and Kubernetes version
+
+The exchange validates the capability's token with a TokenReview, so the coordinator's ServiceAccount needs `create` on
+`tokenreviews.authentication.k8s.io`. `deploy/base/coordinator-rbac.yaml` binds it to the built-in
+`system:auth-delegator` ClusterRole through the ClusterRoleBinding `kubeclaw-coordinator-auth-delegator`. An overlay of
+your own must add the binding. Check it:
+
+```bash
+kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<ns>:coordinator
+```
+
+`system:auth-delegator` is cluster-wide and also grants `subjectaccessreviews`, which the coordinator does not use.
+Without the binding, every exchange is `503 token_review_unavailable` (the coordinator starts normally and does not warn
+at startup).
+
+The minimum is Kubernetes 1.22 (bound ServiceAccount tokens, and the `authentication.kubernetes.io/pod-name` extra that
+proves a token is bound to a Pod). An apiserver that omits that claim FAILS CLOSED: workload identity is unavailable,
+and legacy manual service tokens keep working (risk 220).
+
+### The network contract
+
+`coordinator-egress` (`deploy/base/coordinator.yaml`) gains one peer: pods labelled `kubeclaw.io/role: capability` in
+any namespace labelled `kubeclaw.io/capability-namespace=true`, on any port. The label alone opens nothing; the pod must
+carry `kubeclaw.io/role: capability` too. The capability's own pod reaches the broker (`broker.<ns>.svc.cluster.local:8443`)
+and cluster DNS; `restricted-dns` already resolves every namespace's `*.svc.cluster.local`, so no DNS change is needed.
+
+- **The labelled namespace is a trust boundary.** Anyone who can patch namespaces, or can create a pod with
+  `kubeclaw.io/role: capability` in a labelled namespace, can put a pod there that the coordinator is allowed to dial
+  (risk 215).
+- **The reference policy is advisory unless applied.** Outside the kubeclaw namespace KubeClaw's workload egress policy
+  does not apply; the reference policy (`deploy/reference/capability-namespace-networkpolicy.yaml`) is what keeps the
+  capability from reaching model providers directly. Apply it (risk 215).
+- **The broker has no ingress policy**, so the exchange route is reachable by anything that can reach the broker
+  (risk 214).
+
+### TLS
+
+`http` endpoints are accepted; the identity and delegation tokens then cross the cluster in the clear (risk 212). For
+`https` endpoints, set `KUBECLAW_CAPABILITY_CA_BUNDLE` on the coordinator Deployment to the path of a PEM file of extra
+CA roots, and mount that file yourself (a Secret or ConfigMap volume). Unset, the client is exactly the one used before.
+A missing, unreadable or empty file, or one without a valid certificate, stops the coordinator at startup with an error
+naming the variable and the path. One bundle serves every capability, so any listed CA can vouch for any capability host.
+Hostname verification is always on, and the coordinator never follows a redirect from a capability.
+
+### Revocation
+
+- `kubeclaw-admin user disable svc:<cap>`: immediate for gateway use and for new exchanges.
+- Remove `workload` from the manifest (re-`put`): the exchange is refused and the epoch is bumped, so already exchanged
+  tokens die too. Deleting the capability retires `svc:<cap>` as before.
+- `kubeclaw-admin capability service-token rotate <cap>` bumps the epoch and ends every exchanged token and outstanding
+  task delegation, forcing a re-exchange. It is not revocation: a compromised workload simply re-exchanges. For a
+  workload capability it prints a one-line notice and no token.
+- `kubeclaw-admin capability service-token mint <cap>` is refused with 409 for a capability that declares `workload`.
+- A ServiceAccount token the apiserver already verified stays exchangeable until its own expiry, at most 10 minutes with
+  the documented projected-volume snippet (risk 213); the delegation it yields never outlives that token.
+
+### Existing-install checklist
+
+1. The coordinator's normal migration run applies `0031_workload_identity.sql`.
+2. Apply the new ClusterRoleBinding (`kubeclaw-coordinator-auth-delegator`) and the updated `coordinator-egress`
+   policy (both are in `deploy/base`).
+3. Nothing changes for legacy capabilities: their `service-token mint` and `rotate` behave as before.
+4. Optional: `KUBECLAW_CAPABILITY_CA_BUNDLE`, only for `https` capability endpoints.
 
 ## Open items carried from the design
 

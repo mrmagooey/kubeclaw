@@ -1394,5 +1394,6 @@ they differ. Earlier sections are left as written.
 * **P1 (SD11 wording).** SD11 and the Global-Constraints line say a `503 token_review_unavailable` is "never charged to
   any bucket". The section 10 table is the authority and the handler follows it: the exchange spends one token of the
   GLOBAL attempt bucket before the TokenReview is issued (that is what bounds apiserver load). What a 503 never touches is
-  the pair's FAILURE bucket, the review cache and the audit-dedup slot. Read SD11 as "never cached and never charged to
-  the pair's failure bucket".
+  the pair's FAILURE bucket and the review cache. It does write one unverified audit row (reason `review_unavailable`,
+  deduplicated per `(resource, reason)` per minute as section 14 and SD9 require), so the dedup slot IS used. Read SD11
+  as "never cached and never charged to the pair's failure bucket".
