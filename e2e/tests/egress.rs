@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -7,6 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 use kubeclaw_broker::{CredentialId, KeyRing};
+use support::kubectl_cmd;
 
 const NAMESPACE: &str = "kubeclaw-e2e";
 const SIGNING_KID: &str = "e2e-kid-1";
@@ -18,7 +21,7 @@ const BASE_URL_ENV: &str = "HTTP_GET_BASE_URL";
 // ---------- kubectl helpers ----------
 
 fn kubectl(args: &[&str]) -> Result<String> {
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(args)
         .output()
         .context("failed to spawn kubectl - is it on PATH?")?;
@@ -34,7 +37,7 @@ fn kubectl(args: &[&str]) -> Result<String> {
 }
 
 fn kubectl_apply(yaml: &str) -> Result<()> {
-    let mut child = Command::new("kubectl")
+    let mut child = kubectl_cmd()
         .args(["apply", "-n", NAMESPACE, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -58,7 +61,7 @@ fn kubectl_apply(yaml: &str) -> Result<()> {
 }
 
 fn delete_if_exists(kind: &str, name: &str) {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             kind,
@@ -74,7 +77,7 @@ fn delete_if_exists(kind: &str, name: &str) {
 
 fn create_token_secret(secret_name: &str, token: &str) -> Result<()> {
     delete_if_exists("secret", secret_name);
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args([
             "create",
             "secret",
@@ -177,7 +180,7 @@ fn wait_for_pod_running(job_name: &str, timeout: Duration) -> Result<String> {
 /// blocks on `stdin.read_to_string()` until exactly that happens.
 fn feed_stdin(job_name: &str, invocation_json: &str) -> Result<()> {
     let pod = wait_for_pod_running(job_name, Duration::from_secs(30))?;
-    let mut child = Command::new("kubectl")
+    let mut child = kubectl_cmd()
         .args(["attach", &pod, "-n", NAMESPACE, "-i"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -252,7 +255,7 @@ fn write_temp_file(bytes: &[u8]) -> Result<std::path::PathBuf> {
 fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Result<()> {
     delete_if_exists("secret", secret_name);
     let path = write_temp_file(bytes)?;
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args([
             "create",
             "secret",

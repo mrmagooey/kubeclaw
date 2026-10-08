@@ -3,10 +3,13 @@
 set -euo pipefail
 
 PROFILE="kubeclaw-v2"
+# Pin every kubectl below to this profile's context: a changed shared current-context (another agent's
+# `kubectl config use-context`) must not redirect the cluster-up/down steps (docs/specs/2026-10-07-v2-workload-identity.md §18).
+kubectl() { command kubectl --context "${PROFILE}" "$@"; }
 NAMESPACE="kubeclaw-e2e"
 
 echo "== killing any port-forwards this test run left behind =="
-pkill -f "kubectl port-forward.*${NAMESPACE}" 2>/dev/null || true
+pkill -f "kubectl.*port-forward.*${NAMESPACE}" 2>/dev/null || true
 
 echo "== deleting namespace (drains Jobs, Secrets, everything in it) =="
 kubectl delete namespace "${NAMESPACE}" --ignore-not-found --wait=true --timeout=120s 2>/dev/null || true

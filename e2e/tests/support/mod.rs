@@ -19,6 +19,18 @@ use anyhow::{bail, ensure, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
+
+/// The kubectl context every command is pinned to. minikube names the context after the profile
+/// (`e2e/cluster-up.sh`: `PROFILE="kubeclaw-v2"`), and a test in `kube_context_pin.rs` keeps the two equal.
+pub const KUBE_CONTEXT: &str = "kubeclaw-v2";
+
+/// The ONLY place a `kubectl` process is built: pinned to [`KUBE_CONTEXT`] so a changed shared current-context
+/// (another agent's `kubectl config use-context`) cannot redirect a test to another cluster.
+pub fn kubectl_cmd() -> Command {
+    let mut cmd = Command::new("kubectl");
+    cmd.args(["--context", KUBE_CONTEXT]);
+    cmd
+}
 // Every e2e run shares this one namespace on the live cluster, so two
 // runs launched at once still corrupt each other -- namespace-per-run
 // would fix that but is out of scope for M2b task 1. `scripts/test.sh`'s
@@ -37,7 +49,7 @@ pub const SIGNING_KID: &str = "e2e-kid-1";
 /// finding #5: the two were previously a verbatim duplicate of each other
 /// except for that one field).
 fn kubectl_with_stdin(args: &[&str], stdin: Stdio) -> Result<String> {
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(args)
         .stdin(stdin)
         .output()
@@ -77,7 +89,7 @@ pub fn kubectl_run_rm(args: &[&str]) -> Result<String> {
 
 pub fn kubectl_apply(yaml: &str) -> Result<()> {
     use std::io::Write;
-    let mut child = Command::new("kubectl")
+    let mut child = kubectl_cmd()
         .args(["apply", "-n", NAMESPACE, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -101,7 +113,7 @@ pub fn kubectl_apply(yaml: &str) -> Result<()> {
 }
 
 pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Result<()> {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "secret",
@@ -113,7 +125,7 @@ pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Resul
         .output();
     let path = std::env::temp_dir().join(format!("kubeclaw-e2e-turn-{}-{key}", std::process::id()));
     std::fs::write(&path, bytes).context("failed to write temp file for kubectl create secret")?;
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args([
             "create",
             "secret",
@@ -140,7 +152,7 @@ pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Resul
 /// the one Secret channel-web's manifest mounts twice, at two different
 /// paths.
 pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) -> Result<()> {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "secret",
@@ -172,7 +184,7 @@ pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) 
         args.push("--from-file".into());
         args.push(f.clone());
     }
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args(&args)
         .status()
         .context("failed to spawn kubectl create secret")?;
@@ -399,7 +411,7 @@ pub enum RolloutOutcome {
 pub fn wait_for_deployment(name: &str, timeout: Duration) -> RolloutOutcome {
     let deadline = Instant::now() + timeout;
     loop {
-        let ok = Command::new("kubectl")
+        let ok = kubectl_cmd()
             .args([
                 "-n",
                 NAMESPACE,
@@ -707,7 +719,7 @@ pub fn seed_e2e_fixture(
         args.push(format!("{name}:{image}:{credential_id}"));
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -751,7 +763,7 @@ pub fn seed_e2e_fixture(
     // directly: `kubectl get pod` showed `Succeeded` while this call sat
     // blocked in `.output()` for 13+ minutes). An explicit null stdin
     // closes immediately, so kubectl's own exit follows the pod's.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -807,7 +819,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         args.push((*name).into());
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -837,7 +849,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
     full_args.extend(arg_refs.iter());
     // See `seed_e2e_fixture`'s own comment above for why stdin is
     // explicitly null.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -899,7 +911,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
         args.push(format!("{name}:{resources_json}"));
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -927,7 +939,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
     ];
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1025,7 +1037,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
         args.push((*a).to_string());
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -1063,7 +1075,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     // directly: `kubectl get pod` showed `Succeeded` while this call sat
     // blocked in `.output()` for 13+ minutes). An explicit null stdin
     // closes immediately, so kubectl's own exit follows the pod's.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1120,7 +1132,7 @@ pub fn seed_e2e_fixture_web_channel(
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -1149,7 +1161,7 @@ pub fn seed_e2e_fixture_web_channel(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
     // See the two sibling functions above for why stdin is explicitly null.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1200,7 +1212,7 @@ pub fn seed_e2e_fixture_matrix_channel(
         principal_username.into(),
     ];
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -1229,7 +1241,7 @@ pub fn seed_e2e_fixture_matrix_channel(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
     // See the sibling seed functions above for why stdin is explicitly null.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1313,7 +1325,7 @@ pub struct PortForward {
 impl PortForward {
     pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
-        let child = Command::new("kubectl")
+        let child = kubectl_cmd()
             .args([
                 "port-forward",
                 "-n",

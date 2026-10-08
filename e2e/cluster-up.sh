@@ -4,6 +4,9 @@
 set -euo pipefail
 
 PROFILE="kubeclaw-v2"
+# Pin every kubectl below to this profile's context: a changed shared current-context (another agent's
+# `kubectl config use-context`) must not redirect the cluster-up/down steps (docs/specs/2026-10-07-v2-workload-identity.md §18).
+kubectl() { command kubectl --context "${PROFILE}" "$@"; }
 NAMESPACE="kubeclaw-e2e"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -11,7 +14,7 @@ echo "== building all e2e images on the host docker daemon (cached; see e2e/buil
 "${SCRIPT_DIR}/build-images.sh"
 
 echo "== hygiene: killing stray port-forwards from a previous e2e run =="
-pkill -f "kubectl port-forward.*${NAMESPACE}" 2>/dev/null || true
+pkill -f "kubectl.*port-forward.*${NAMESPACE}" 2>/dev/null || true
 
 echo "== hygiene: deleting any pre-existing ${PROFILE} profile (every run starts from zero) =="
 minikube delete -p "${PROFILE}" 2>/dev/null || true

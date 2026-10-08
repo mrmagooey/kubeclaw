@@ -4,7 +4,9 @@
 // e2e/manifests as a positive control (the fixture objects it expects
 // ARE present there).
 use std::collections::BTreeMap;
-use std::process::Command;
+mod support;
+
+use support::kubectl_cmd;
 
 use kubeclaw_broker::Catalog;
 
@@ -16,7 +18,7 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 fn kustomize(rel_path: &str) -> String {
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(["kustomize", rel_path])
         .current_dir(repo_root())
         .output()
@@ -594,7 +596,7 @@ struct NamespaceGuard {
 impl Drop for NamespaceGuard {
     fn drop(&mut self) {
         if self.created_by_this_run {
-            let _ = Command::new("kubectl")
+            let _ = kubectl_cmd()
                 .args([
                     "delete",
                     "namespace",
@@ -658,7 +660,7 @@ fn production_overlay_passes_a_server_side_dry_run() {
     // Namespace creation at the API server is atomic: at most one racing
     // `create` for the same name can ever succeed, so this command's own
     // exit status is the single source of truth for ownership.
-    let create = Command::new("kubectl")
+    let create = kubectl_cmd()
         .args(["create", "namespace", "kubeclaw"])
         .output()
         .expect("failed to spawn kubectl create namespace");
@@ -682,7 +684,7 @@ fn production_overlay_passes_a_server_side_dry_run() {
     // The production overlay's images are unresolvable placeholders
     // (REGISTRY/CHANGEME, Step 3) -- fine for a schema/admission
     // dry-run, which never pulls an image, only validates the object.
-    let mut apply = Command::new("kubectl")
+    let mut apply = kubectl_cmd()
         .args(["apply", "--dry-run=server", "-f", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
