@@ -7,6 +7,7 @@
 //! and NO later step runs.
 
 pub mod chat;
+pub mod credentials;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;

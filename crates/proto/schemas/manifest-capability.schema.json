@@ -8,7 +8,7 @@
     "name": { "type": "string", "pattern": "^[a-z0-9_]+$" },
     "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
     "endpoint": { "type": "string", "format": "uri" },
-    "credentials": { "type": "array", "items": { "type": "string" } },
+    "credentials": { "type": "array", "maxItems": 16, "items": { "type": "string" } },
     "hooks": {
       "type": "array",
       "items": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment",

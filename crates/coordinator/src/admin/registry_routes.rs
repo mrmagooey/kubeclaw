@@ -435,6 +435,20 @@ pub async fn put_capability_route(
             &manifest.name,
             principal_status.as_deref(),
         ));
+        if !manifest.credentials.is_empty() {
+            // One read of the principal's raw grants (no audit row). A failure downgrades to no warning: the put
+            // already succeeded and the warning is informational (spec §10).
+            match state.policy.effective_grants(PrincipalId(svc_id)).await {
+                Ok(grants) => warnings.extend(validation::ungranted_credential_warnings(
+                    &manifest.name,
+                    &manifest.credentials,
+                    &grants,
+                )),
+                Err(e) => {
+                    tracing::error!(error = ?e, capability = ?manifest.name, "reading the service principal's grants for the credential warning failed")
+                }
+            }
+        }
     }
     Ok(put_response(status, warnings))
 }
