@@ -1,7 +1,7 @@
 //! capability-external: a throwaway e2e VEHICLE (docs/specs/2026-10-07-v2-workload-identity.md SD13) for a capability that
 //! runs in its OWN namespace and obtains its gateway credential by EXCHANGING its projected ServiceAccount token. It is
-//! not a template for production capabilities and it deliberately does not verify the coordinator's identity token (the
-//! reference NetworkPolicy under test is what restricts who can reach it).
+//! not a template for production capabilities (but its inbound verification and outbound token handling follow the
+//! author guide, docs/capability-author-guide.md section 5b).
 //!
 //! Tools (each returns one line of text the e2e asserts on):
 //!   exchange        POST the projected token to /kubeclaw-gateway/v1/service-token -> `exchange=<status> [<code>]`
@@ -9,14 +9,32 @@
 //!   use_held        POST /v1/messages with the held delegation -> `use_held llm=<status> [<code>]`
 //!   llm_as_service  exchange, then /v1/messages -> `exchange=<status> llm=<status> [<code>]`
 //!   direct_llm      TCP-connect to the mock LLM directly -> `direct_llm connected | could not connect`
+//!   reset_cache     forget the cached service token (test control) -> `reset_cache ok`
+//!
+//! Inbound: every `/mcp` request must carry `Authorization: Bearer <identity token>`, verified exactly as the guide
+//! says (EdDSA via the broker's `GET /keys`, `aud` = this capability's name, not expired, one key refresh on a failure);
+//! anything else is a 401. That also proves the cross-namespace identity path.
+//!
+//! Outbound: the exchanged service token is cached until `expires_at - 60 s` and reused by `llm_as_service`. The
+//! ServiceAccount token FILE is re-read on every exchange because kubelet rotates the projected file in place; a
+//! process that read it once would present an expired token after the rotation.
 use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use kubeclaw_broker::VerifyingKeyRing;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
+
+/// A cached service token is reused until this many seconds before its `expires_at`.
+const REFRESH_MARGIN_SECS: i64 = 60;
 
 struct Config {
+    capability_name: String,
+    broker_url: String,
     token_path: String,
     exchange_url: String,
     gateway_url: String,
@@ -29,6 +47,9 @@ impl Config {
     fn from_env() -> Self {
         let broker = std::env::var("KUBECLAW_BROKER_URL").expect("KUBECLAW_BROKER_URL must be set");
         Config {
+            capability_name: std::env::var("KUBECLAW_CAPABILITY_NAME")
+                .expect("KUBECLAW_CAPABILITY_NAME must be set"),
+            broker_url: broker.clone(),
             token_path: std::env::var("KUBECLAW_SA_TOKEN_PATH")
                 .unwrap_or_else(|_| "/var/run/secrets/kubeclaw/token".to_string()),
             exchange_url: format!("{broker}/kubeclaw-gateway/v1/service-token"),
@@ -47,6 +68,65 @@ struct App {
     cfg: Config,
     http: reqwest::Client,
     held: Mutex<Option<String>>,
+    /// `(service token, expires_at unix seconds)` from the last exchange.
+    cache: Mutex<Option<(String, i64)>>,
+    /// Refreshed once on a verification failure (the broker rotated), never on a schedule.
+    keys: RwLock<VerifyingKeyRing>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The cached token while it is more than `REFRESH_MARGIN_SECS` from expiry, else `None`.
+fn usable(cache: &Option<(String, i64)>, now: i64) -> Option<String> {
+    cache
+        .as_ref()
+        .filter(|(_, exp)| now < exp - REFRESH_MARGIN_SECS)
+        .map(|(t, _)| t.clone())
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string)
+}
+
+async fn fetch_keys(http: &reqwest::Client, broker_url: &str) -> anyhow::Result<VerifyingKeyRing> {
+    let resp = http
+        .get(format!("{broker_url}/keys"))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.json::<VerifyingKeyRing>().await?)
+}
+
+/// Verifies against the cached key set; on failure refreshes the set once and retries once (an unknown `kid` after a
+/// broker rotation looks the same as a bad token until the refresh is tried).
+async fn verify_with_refresh(app: &App, token: &str) -> Result<(), String> {
+    if app
+        .keys
+        .read()
+        .await
+        .verify_identity(token, &app.cfg.capability_name)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    if let Ok(fresh) = fetch_keys(&app.http, &app.cfg.broker_url).await {
+        *app.keys.write().await = fresh;
+    }
+    app.keys
+        .read()
+        .await
+        .verify_identity(token, &app.cfg.capability_name)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// The code of a gateway error body (`error.message` up to the first `:`), or `unparsable`.
@@ -62,16 +142,15 @@ fn error_code(body: &str) -> String {
         .unwrap_or_else(|| "unparsable".to_string())
 }
 
-/// `Ok(delegation)` for a 200 with a token, else `Err("<status> <code>")`.
-fn exchange_outcome(status: u16, body: &str) -> Result<String, String> {
+/// `Ok((delegation, expires_at))` for a 200 with a token and an expiry, else `Err("<status> <code>")`.
+fn exchange_outcome(status: u16, body: &str) -> Result<(String, i64), String> {
     if status == 200 {
-        if let Some(t) = serde_json::from_str::<Value>(body)
-            .ok()
-            .and_then(|v| v["token"].as_str().map(str::to_string))
-        {
-            return Ok(t);
-        }
-        return Err("200 no_token".to_string());
+        let v = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        return match (v["token"].as_str(), v["expires_at"].as_i64()) {
+            (Some(t), Some(exp)) => Ok((t.to_string(), exp)),
+            (None, _) => Err("200 no_token".to_string()),
+            (Some(_), None) => Err("200 no_expiry".to_string()),
+        };
     }
     Err(format!("{status} {}", error_code(body)))
 }
@@ -99,6 +178,7 @@ fn tools_list() -> Value {
         tool("use_held", "Call the gateway LLM with the held delegation"),
         tool("llm_as_service", "Exchange, then call the gateway LLM"),
         tool("direct_llm", "Try to reach the mock LLM directly (must fail under the reference policy)"),
+        tool("reset_cache", "Forget the cached service token"),
     ]})
 }
 
@@ -106,7 +186,8 @@ fn text_result(text: String) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": false})
 }
 
-async fn exchange(app: &App) -> Result<String, String> {
+/// A real exchange, every time (the SA token file is re-read: kubelet rotates it in place).
+async fn exchange(app: &App) -> Result<(String, i64), String> {
     let sa = read_token(&app.cfg.token_path)?;
     let resp = app
         .http
@@ -135,14 +216,30 @@ async fn call_llm(app: &App, delegation: &str) -> Result<String, String> {
     Ok(status_line(status, &body))
 }
 
+/// The cached service token, else a real exchange (which fills the cache). `true` when it came from the cache.
+async fn service_token(app: &App) -> Result<(String, bool), String> {
+    let cached = usable(&app.cache.lock().unwrap(), now_secs());
+    if let Some(t) = cached {
+        return Ok((t, true));
+    }
+    let (t, exp) = exchange(app).await?;
+    *app.cache.lock().unwrap() = Some((t.clone(), exp));
+    Ok((t, false))
+}
+
 async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
     match tool {
+        // `exchange` and `hold` always do a REAL exchange (the e2e asserts what the coordinator says now, not a cache).
         "exchange" => Ok(match exchange(app).await {
-            Ok(_) => "exchange=200".to_string(),
+            Ok((t, exp)) => {
+                *app.cache.lock().unwrap() = Some((t, exp));
+                "exchange=200".to_string()
+            }
             Err(e) => format!("exchange={e}"),
         }),
         "hold" => Ok(match exchange(app).await {
-            Ok(t) => {
+            Ok((t, exp)) => {
+                *app.cache.lock().unwrap() = Some((t.clone(), exp));
                 *app.held.lock().unwrap() = Some(t);
                 "hold exchange=200".to_string()
             }
@@ -155,10 +252,26 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
             };
             Ok(format!("use_held llm={}", call_llm(app, &held).await?))
         }
-        "llm_as_service" => Ok(match exchange(app).await {
-            Err(e) => format!("exchange={e}"),
-            Ok(t) => format!("exchange=200 llm={}", call_llm(app, &t).await?),
-        }),
+        "llm_as_service" => {
+            let (token, cached) = match service_token(app).await {
+                Ok(x) => x,
+                Err(e) => return Ok(format!("exchange={e}")),
+            };
+            let mut llm = call_llm(app, &token).await?;
+            // A cached token the coordinator revoked (rotate) or disabled: drop it and exchange once more.
+            if cached && (llm.starts_with("401") || llm.starts_with("403")) {
+                *app.cache.lock().unwrap() = None;
+                match service_token(app).await {
+                    Ok((t, _)) => llm = call_llm(app, &t).await?,
+                    Err(e) => return Ok(format!("exchange={e}")),
+                }
+            }
+            Ok(format!("exchange=200 llm={llm}"))
+        }
+        "reset_cache" => {
+            *app.cache.lock().unwrap() = None;
+            Ok("reset_cache ok".to_string())
+        }
         "direct_llm" => {
             let connect = tokio::net::TcpStream::connect(app.cfg.direct_llm_addr.clone());
             Ok(
@@ -172,7 +285,18 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
     }
 }
 
-async fn mcp(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Json<Value> {
+async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing Authorization: Bearer identity token",
+        )
+            .into_response();
+    };
+    if let Err(e) = verify_with_refresh(&app, &token).await {
+        tracing::warn!(error = %e, "identity token rejected");
+        return (StatusCode::UNAUTHORIZED, "identity token rejected").into_response();
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let result = match req.get("method").and_then(Value::as_str).unwrap_or("") {
         "initialize" => Ok(json!({"protocolVersion": "2025-06-18", "capabilities": {},
@@ -188,6 +312,7 @@ async fn mcp(State(app): State<Arc<App>>, Json(req): Json<Value>) -> Json<Value>
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
         Err(m) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": m}}),
     })
+    .into_response()
 }
 
 #[tokio::main]
@@ -207,10 +332,22 @@ async fn main() {
         .build()
         .expect("reqwest client");
     let bind = cfg.bind.clone();
+    // Nothing to serve without a key set: retry until the broker answers, then bind (readiness means "can verify").
+    let keys = loop {
+        match fetch_keys(&http, &cfg.broker_url).await {
+            Ok(k) => break k,
+            Err(e) => {
+                tracing::warn!(error = %e, "fetching verifying keys failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
     let app = Arc::new(App {
         cfg,
         http,
         held: Mutex::new(None),
+        cache: Mutex::new(None),
+        keys: RwLock::new(keys),
     });
     let router = Router::new()
         .route("/mcp", post(mcp))
@@ -226,6 +363,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_broker::KeyRing;
 
     #[test]
     fn error_code_reads_the_gateway_message_prefix() {
@@ -246,9 +384,13 @@ mod tests {
     fn exchange_outcome_distinguishes_a_token_from_every_refusal() {
         assert_eq!(
             exchange_outcome(200, r#"{"token":"T","expires_in":900,"expires_at":1}"#),
-            Ok("T".to_string())
+            Ok(("T".to_string(), 1))
         );
         assert_eq!(exchange_outcome(200, "{}"), Err("200 no_token".to_string()));
+        assert_eq!(
+            exchange_outcome(200, r#"{"token":"T"}"#),
+            Err("200 no_expiry".to_string())
+        );
         let refused = r#"{"error":{"message":"principal_disabled: the principal behind this token is disabled"}}"#;
         assert_eq!(
             exchange_outcome(403, refused),
@@ -281,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_list_names_the_five_tools_the_e2e_calls() {
+    fn the_tool_list_names_the_tools_the_e2e_calls() {
         let names: Vec<String> = tools_list()["tools"]
             .as_array()
             .unwrap()
@@ -295,25 +437,41 @@ mod tests {
                 "hold",
                 "use_held",
                 "llm_as_service",
-                "direct_llm"
+                "direct_llm",
+                "reset_cache"
             ]
         );
     }
 
-    #[tokio::test]
-    async fn an_unknown_tool_is_an_error_not_a_silent_ok() {
-        let app = App {
-            cfg: Config {
-                token_path: "/nonexistent".into(),
-                exchange_url: "http://127.0.0.1:1/x".into(),
-                gateway_url: "http://127.0.0.1:1".into(),
-                model: "m".into(),
-                direct_llm_addr: "127.0.0.1:1".into(),
-                bind: "127.0.0.1:0".into(),
-            },
+    fn app_with(cfg: Config, keys: VerifyingKeyRing) -> App {
+        App {
+            cfg,
             http: reqwest::Client::new(),
             held: Mutex::new(None),
-        };
+            cache: Mutex::new(None),
+            keys: RwLock::new(keys),
+        }
+    }
+
+    fn cfg_for(base: &str, token_path: &str) -> Config {
+        Config {
+            capability_name: "external".into(),
+            broker_url: base.into(),
+            token_path: token_path.into(),
+            exchange_url: format!("{base}/kubeclaw-gateway/v1/service-token"),
+            gateway_url: format!("{base}/kubeclaw-gateway"),
+            model: "m".into(),
+            direct_llm_addr: "127.0.0.1:1".into(),
+            bind: "127.0.0.1:0".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_is_an_error_not_a_silent_ok() {
+        let app = app_with(
+            cfg_for("http://127.0.0.1:1", "/nonexistent"),
+            KeyRing::generate("k0").verifying_only(),
+        );
         assert!(run_tool(&app, "nope").await.is_err());
         // Positive controls: direct_llm to a closed port reports the failure text; use_held with nothing held says so.
         assert_eq!(
@@ -328,5 +486,139 @@ mod tests {
             .await
             .unwrap()
             .starts_with("exchange=cannot read the projected token"));
+    }
+
+    #[test]
+    fn a_cached_token_is_usable_until_sixty_seconds_before_expiry() {
+        let c = Some(("T".to_string(), 1000));
+        assert_eq!(usable(&c, 939), Some("T".to_string()));
+        assert_eq!(
+            usable(&c, 940),
+            None,
+            "exactly at the margin: exchange again"
+        );
+        assert_eq!(usable(&c, 2000), None);
+        assert_eq!(usable(&None, 0), None);
+    }
+
+    #[tokio::test]
+    async fn identity_verification_accepts_only_this_capabilitys_unexpired_broker_signed_token() {
+        let ring = KeyRing::generate("k1");
+        let app = app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only());
+        let good = ring
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(verify_with_refresh(&app, &good).await, Ok(()));
+        let other_aud = ring
+            .mint_identity("p", "c", "r", "someone-else", Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            verify_with_refresh(&app, &other_aud).await.is_err(),
+            "wrong audience"
+        );
+        let foreign = KeyRing::generate("k1")
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            verify_with_refresh(&app, &foreign).await.is_err(),
+            "signed by another key under the same kid"
+        );
+        assert!(verify_with_refresh(&app, "not.a.jwt").await.is_err());
+        assert!(verify_with_refresh(&app, "").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_cached_keys_are_refreshed_once_from_the_broker_on_an_unknown_kid() {
+        let mut ring = KeyRing::generate("k1");
+        ring.rotate("k2");
+        let token = ring
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/keys"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ring.verifying_only()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let app = app_with(
+            cfg_for(&server.uri(), "/x"),
+            KeyRing::generate("k0").verifying_only(),
+        );
+        assert_eq!(verify_with_refresh(&app, &token).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn llm_as_service_exchanges_once_then_reuses_the_cached_token_and_re_exchanges_after_a_revocation(
+    ) {
+        let dir = std::env::temp_dir().join(format!("cap-ext-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = dir.join("token");
+        std::fs::write(&tok, "sa.jwt\n").unwrap();
+        let server = wiremock::MockServer::start().await;
+        let far = now_secs() + 900;
+        let exchange = wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/kubeclaw-gateway/v1/service-token",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"token": "T", "expires_in": 900, "expires_at": far})),
+            )
+            .mount_as_scoped(&server)
+            .await;
+        let llm_ok = wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/kubeclaw-gateway/v1/messages"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount_as_scoped(&server)
+            .await;
+        let app = app_with(
+            cfg_for(&server.uri(), tok.to_str().unwrap()),
+            KeyRing::generate("k").verifying_only(),
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                run_tool(&app, "llm_as_service").await.unwrap(),
+                "exchange=200 llm=200"
+            );
+        }
+        let exchanges = |r: &[wiremock::Request]| {
+            r.iter()
+                .filter(|q| q.url.path().ends_with("service-token"))
+                .count()
+        };
+        assert_eq!(
+            exchanges(&server.received_requests().await.unwrap()),
+            1,
+            "one exchange for three calls"
+        );
+        // The explicit control forgets the cache: the next call exchanges again.
+        assert_eq!(
+            run_tool(&app, "reset_cache").await.unwrap(),
+            "reset_cache ok"
+        );
+        run_tool(&app, "llm_as_service").await.unwrap();
+        assert_eq!(exchanges(&server.received_requests().await.unwrap()), 2);
+        // A revoked cached token (401): dropped, exchanged anew, retried once.
+        drop(llm_ok);
+        let revoked = wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/kubeclaw-gateway/v1/messages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(401)
+                    .set_body_json(json!({"error": {"message": "token_revoked: x"}})),
+            )
+            .mount_as_scoped(&server)
+            .await;
+        assert_eq!(
+            run_tool(&app, "llm_as_service").await.unwrap(),
+            "exchange=200 llm=401 token_revoked",
+            "after the retry the revoked answer is reported"
+        );
+        assert_eq!(
+            exchanges(&server.received_requests().await.unwrap()),
+            3,
+            "re-exchanged once after the 401"
+        );
+        drop((exchange, revoked));
     }
 }

@@ -2718,7 +2718,7 @@ pub fn exchange_via_broker(broker_local_port: u16, sa_token: &str) -> Result<(u1
 /// Fails fast with the instruction when the cluster predates G6a (the overlay and the images are applied only at
 /// cluster-up): the coordinator's `system:auth-delegator` binding, the `coordinator-egress` capability-namespace peer,
 /// the exchange route on the DEPLOYED coordinator image and the `capability-external:e2e` image.
-pub fn workload_identity_configured(_session: &AdminSession) -> Result<()> {
+pub fn workload_identity_configured() -> Result<()> {
     let can = kubectl(&["auth", "can-i", "create", "tokenreviews.authentication.k8s.io", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
     ensure!(
         can.trim() == "yes",

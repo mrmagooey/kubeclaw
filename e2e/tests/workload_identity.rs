@@ -29,6 +29,17 @@ const CHANNEL: &str = "http-e2e-wi";
 const USER: &str = "wi-user";
 /// A tool-calling turn makes two model calls (the tool_use, then the final text) around the capability's nested one.
 const MODEL_CALLS_PER_TURN: usize = 2;
+/// The service principal's id, as a SQL scalar sub-select.
+const SVC_PRINCIPAL: &str = "(SELECT id FROM \"user\" WHERE username = 'svc:external')";
+
+/// The `llm_call` bucket's tokens for svc:external.
+fn llm_bucket_tokens() -> Result<f64> {
+    psql_scalar(&format!(
+        "SELECT tokens::float8 FROM quota_bucket WHERE kind = 'llm_call' AND principal = {SVC_PRINCIPAL}"
+    ))?
+    .parse()
+    .context("llm_call bucket tokens")
+}
 
 fn manifest(name: &str, endpoint: &str, workload: Option<(&str, &str)>) -> Value {
     let mut m = json!({
@@ -112,7 +123,7 @@ fn env() -> Result<Env> {
     let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let _ring = shared_ring();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
-    workload_identity_configured(&admin)?;
+    workload_identity_configured()?;
     ext_ready()?;
     // Seed the user/channel/grants (the fixture also registers `external` without a workload), then REGISTER with
     // `workload` (a put is a full replace) and give svc:external its grant.
@@ -163,7 +174,9 @@ fn env() -> Result<Env> {
         ],
     );
     // Refill the service principal's buckets (60/h defaults would turn reruns into 429s).
-    psql_scalar("UPDATE quota_bucket SET tokens = capacity WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:external')")?;
+    psql_scalar(&format!(
+        "UPDATE quota_bucket SET tokens = capacity WHERE principal = {SVC_PRINCIPAL}"
+    ))?;
     Ok(Env {
         broker_pf: PortForward::start("broker", 8443)?,
         fake_llm_pf: PortForward::start("fake-llm", 8080)?,
@@ -185,15 +198,33 @@ fn cli(admin: &AdminSession, args: &[&str]) -> Result<String> {
     Ok(out)
 }
 
-/// A tool call straight at the vehicle (it does not authenticate its caller; the NetworkPolicy under test does).
-fn tool(env: &Env, name: &str) -> Result<String> {
-    let resp = reqwest::blocking::Client::new()
+/// A POST to the vehicle's /mcp with an optional bearer; the status and the parsed body.
+fn mcp_post(env: &Env, bearer: Option<&str>, name: &str) -> Result<(u16, Value)> {
+    let mut req = reqwest::blocking::Client::new()
         .post(format!("http://127.0.0.1:{}/mcp", env.cap_pf.local_port))
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}))
-        .timeout(Duration::from_secs(60))
-        .send()
-        .with_context(|| format!("tools/call {name}"))?;
-    let v: Value = resp.json().context("tools/call response")?;
+        .timeout(Duration::from_secs(60));
+    if let Some(b) = bearer {
+        req = req.header("authorization", format!("Bearer {b}"));
+    }
+    let resp = req.send().with_context(|| format!("tools/call {name}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().context("tools/call response body")?;
+    Ok((
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    ))
+}
+
+/// An identity token the broker's real key signs for this capability (what the coordinator sends), aud = `aud`.
+fn identity_jwt(aud: &str) -> Result<String> {
+    shared_ring().mint_identity("wi-p", "wi-c", "wi-r", aud, Duration::from_secs(120))
+}
+
+/// A tool call straight at the vehicle, carrying a valid identity token (the vehicle refuses callers without one).
+fn tool(env: &Env, name: &str) -> Result<String> {
+    let (status, v) = mcp_post(env, Some(&identity_jwt(CAP)?), name)?;
+    ensure!(status == 200, "tools/call {name} answered {status}: {v}");
     v["result"]["content"][0]["text"]
         .as_str()
         .map(str::to_string)
@@ -216,6 +247,11 @@ fn audit_count(after: i64, resource: &str, verdict: &str, reason_like: &str) -> 
 
 /// One turn through a locally-run channel-http adapter that makes the model call the vehicle's tool; the final text.
 fn drive_turn(tag: &str, tool_name: &str) -> Result<String> {
+    drive_turn_within(tag, tool_name, Duration::from_secs(90))
+}
+
+/// `drive_turn` with a per-turn HTTP timeout (a NetworkPolicy deny drops packets: a hung dial must not outlive a wait budget).
+fn drive_turn_within(tag: &str, tool_name: &str, timeout: Duration) -> Result<String> {
     let credential = seed_e2e_fixture_with_capability_and(
         CHANNEL,
         USER,
@@ -235,7 +271,7 @@ fn drive_turn(tag: &str, tool_name: &str) -> Result<String> {
     let resp = reqwest::blocking::Client::new()
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&json!({"user": "e2e-user", "conversation": format!("conv-{n}"), "text": format!("CALL_TOOL:external__{tool_name}:{{}}"), "idempotency_key": format!("turn-{n}")}))
-        .timeout(Duration::from_secs(90))
+        .timeout(timeout)
         .send()
         .context("POST /message")?;
     let body = resp.text().context("SSE body")?;
@@ -287,7 +323,10 @@ fn a_turn_reaches_a_capability_in_another_namespace_and_its_llm_use_is_billed_to
     let env = env()?;
     let before_calls = fake_llm_call_list(env.fake_llm_pf.local_port)?.len();
     let high = audit_high_water()?;
-    let bucket_before: f64 = psql_scalar("SELECT tokens::float8 FROM quota_bucket WHERE kind = 'llm_call' AND principal = (SELECT id FROM \"user\" WHERE username = 'svc:external')")?.parse()?;
+    // env() refilled the bucket to capacity, so a decrease is observable (the refill rate is far too slow to mask one token).
+    let bucket_before = llm_bucket_tokens()?;
+    // Forget any token cached from an earlier test so THIS turn performs (and audits) the exchange.
+    ensure!(tool(&env, "reset_cache")? == "reset_cache ok");
     let text = drive_turn("happy", "llm_as_service")?;
     // Only possible through the label clause, the capability's ingress rule and restricted-dns serving ANOTHER namespace's
     // FQDN (the coordinator's dnsConfig has no other resolver).
@@ -306,12 +345,12 @@ fn a_turn_reaches_a_capability_in_another_namespace_and_its_llm_use_is_billed_to
         audit_count(high, "service-token:external", "allow", "exchanged")? == 1,
         "one exchange audit row"
     );
-    let llm_rows = psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE id > {high} AND resource = 'llm:messages' AND verdict = 'allow' AND via = 'capability:external' AND principal = (SELECT id FROM \"user\" WHERE username = 'svc:external')"))?;
+    let llm_rows = psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE id > {high} AND resource = 'llm:messages' AND verdict = 'allow' AND via = 'capability:external' AND principal = {SVC_PRINCIPAL}"))?;
     ensure!(
         llm_rows == "1",
         "billed to svc:external via capability:external: {llm_rows}"
     );
-    let bucket_after: f64 = psql_scalar("SELECT tokens::float8 FROM quota_bucket WHERE kind = 'llm_call' AND principal = (SELECT id FROM \"user\" WHERE username = 'svc:external')")?.parse()?;
+    let bucket_after = llm_bucket_tokens()?;
     ensure!(
         bucket_after < bucket_before,
         "the service principal's bucket decreased: {bucket_before} -> {bucket_after}"
@@ -445,10 +484,15 @@ fn rotate_revokes_an_exchanged_token_and_disable_refuses_it_and_enable_restores_
         "a fresh exchange (T2) works"
     );
     ensure!(tool(&env, "use_held")? == "use_held llm=200");
-    // Disable: the held token and a new exchange are both refused; enable restores.
+    // Disable: the held token and a new exchange are both refused; enable restores. Re-enable BEFORE propagating any
+    // error from the probes, so a failure cannot leave svc:external disabled.
     cli(&env.admin, &["user", "disable", "svc:external"])?;
-    let disabled = (tool(&env, "use_held")?, tool(&env, "exchange")?);
-    let _ = cli(&env.admin, &["user", "enable", "svc:external"]);
+    let disabled = (|| -> Result<(String, String)> {
+        Ok((tool(&env, "use_held")?, tool(&env, "exchange")?))
+    })();
+    let enabled = cli(&env.admin, &["user", "enable", "svc:external"]);
+    let disabled = disabled?;
+    enabled.context("re-enabling svc:external")?;
     ensure!(
         disabled.0 == "use_held llm=403 principal_disabled",
         "{disabled:?}"
@@ -538,39 +582,69 @@ fn the_namespace_label_opens_the_coordinators_egress_and_the_reference_policy_cl
     // (risk 215) -- this assertion is the policy's, not the platform's.
     ensure!(tool(&env, "direct_llm")? == "direct_llm could not connect");
     ensure!(tool(&env, "llm_as_service")? == "exchange=200 llm=200");
-    // (a) remove the label: the coordinator can no longer dial the capability (poll for Cilium propagation) ...
+    // (a) a turn reaches the capability now (the baseline that makes the absence below mean something) ...
+    let baseline = drive_turn("baseline", "llm_as_service")?;
+    ensure!(
+        baseline.contains("exchange=200"),
+        "baseline turn did not reach the capability: {baseline}"
+    );
+    // ... remove the label: the coordinator can no longer dial the capability (poll for Cilium propagation). The positive
+    // signal is the documented one: the capability is omitted from the turn's tool list, so the model's call to its tool
+    // is answered "unknown tool <name>". A transport error or a timeout of one sample (a NetworkPolicy deny drops
+    // packets) is a sample, not an abort; each turn is bounded below the wait budget.
     kubectl(&[
         "label",
         "namespace",
         EXT_NS,
         "kubeclaw.io/capability-namespace-",
     ])?;
+    let last = std::cell::RefCell::new(String::from("no sample yet"));
     let gone = wait_until(
-        "the capability to become undialable",
-        Duration::from_secs(60),
+        "the capability to become undialable (its tool omitted from the turn)",
+        Duration::from_secs(150),
         Duration::from_secs(5),
-        || Ok((!drive_turn("nolabel", "llm_as_service")?.contains("exchange=")).then_some(())),
-        || "still reachable".to_string(),
+        || match drive_turn_within("nolabel", "llm_as_service", Duration::from_secs(25)) {
+            Ok(text) => {
+                let omitted = text.contains("unknown tool")
+                    && text.contains("external__llm_as_service")
+                    && !text.contains("exchange=");
+                *last.borrow_mut() = format!("turn text: {text}");
+                Ok(omitted.then_some(()))
+            }
+            Err(e) => {
+                *last.borrow_mut() = format!("sample error: {e:#}");
+                Ok(None)
+            }
+        },
+        || last.borrow().clone(),
     );
-    kubectl(&[
+    // Restore the label whatever happened, then propagate.
+    let restored = kubectl(&[
         "label",
         "namespace",
         EXT_NS,
         "kubeclaw.io/capability-namespace=true",
         "--overwrite",
-    ])?;
+    ]);
     gone?;
-    // ... and restoring it brings the tool back.
+    restored?;
+    // ... and restoring it brings the tool back (the positive control for the absence above).
+    let last = std::cell::RefCell::new(String::from("no sample yet"));
     wait_until(
         "the capability to be dialable again",
-        Duration::from_secs(60),
+        Duration::from_secs(150),
         Duration::from_secs(5),
-        || {
-            Ok(drive_turn("relabel", "llm_as_service")?
-                .contains("exchange=200")
-                .then_some(()))
+        || match drive_turn_within("relabel", "llm_as_service", Duration::from_secs(25)) {
+            Ok(text) => {
+                *last.borrow_mut() = format!("turn text: {text}");
+                Ok(text.contains("exchange=200").then_some(()))
+            }
+            Err(e) => {
+                *last.borrow_mut() = format!("sample error: {e:#}");
+                Ok(None)
+            }
         },
-        || "still unreachable".to_string(),
+        || last.borrow().clone(),
     )?;
     Ok(())
 }
@@ -582,6 +656,7 @@ fn the_namespace_label_opens_the_coordinators_egress_and_the_reference_policy_cl
 fn removing_workload_refuses_the_exchange_revokes_issued_tokens_and_reenables_mint() -> Result<()> {
     let env = env()?;
     ensure!(tool(&env, "hold")? == "hold exchange=200");
+    let high = audit_high_water()?;
     let legacy = tmp_json("legacy", &manifest(CAP, ENDPOINT, None));
     cli(
         &env.admin,
@@ -593,10 +668,50 @@ fn removing_workload_refuses_the_exchange_revokes_issued_tokens_and_reenables_mi
             legacy.to_str().unwrap(),
         ],
     )?;
-    let outcome = (tool(&env, "use_held"), tool(&env, "exchange"));
-    // Restore the workload registration whatever happened (the other tests re-register anyway).
+    // Everything measured after the legacy put is captured as a Result and propagated only AFTER the workload
+    // registration is restored (the other tests re-register anyway).
+    let measured = (|| -> Result<()> {
+        let held = tool(&env, "use_held")?;
+        ensure!(
+            held == "use_held llm=401 token_revoked",
+            "an earlier exchanged token is revoked: {held}"
+        );
+        let fresh = tool(&env, "exchange")?;
+        ensure!(
+            fresh.starts_with("exchange=401 invalid_workload_token"),
+            "the exchange is refused: {fresh}"
+        );
+        // The cause is in the audit (unverified rows are limited to one per minute per (resource, reason): re-issue the
+        // refusal while polling). Either the mapping is gone or the precheck found the pair unregistered.
+        wait_until(
+            "the mapping_missing / precheck audit row for the removed workload",
+            Duration::from_secs(80),
+            Duration::from_secs(10),
+            || {
+                let _ = tool(&env, "exchange")?;
+                let n = audit_count(high, "service-token:unknown", "deny", "mapping_missing%")?
+                    + audit_count(
+                        high,
+                        "service-token:unknown",
+                        "deny",
+                        "precheck_unregistered_workload%",
+                    )?;
+                Ok((n >= 1).then_some(()))
+            },
+            || {
+                format!("rows since {high}: {:?}", psql_scalar(&format!("SELECT string_agg(resource || '/' || reason, ', ') FROM authz_audit WHERE id > {high}")))
+            },
+        )?;
+        // Mint works again: the capability is a manual-token one once more (a token comes back on stdout).
+        let (ok, out, err) = cli_raw(&env.admin, &["capability", "service-token", "mint", CAP])?;
+        ensure!(
+            ok && !out.trim().is_empty() && !out.contains("rotated"),
+            "mint after removing workload: ok={ok} out={out:?} err={err}"
+        );
+        Ok(())
+    })();
     let file = tmp_json("manifest", &external_manifest());
-    let _ = cli(
+    let restored = cli(
         &env.admin,
         &[
             "registry",
@@ -606,15 +721,33 @@ fn removing_workload_refuses_the_exchange_revokes_issued_tokens_and_reenables_mi
             file.to_str().unwrap(),
         ],
     );
-    let (held, fresh) = (outcome.0?, outcome.1?);
+    measured?;
+    restored.context("restoring the workload registration")?;
+    Ok(())
+}
+
+// ---------- the vehicle verifies the coordinator's identity token (author guide 5b): the cross-namespace identity path ----------
+
+#[test]
+fn the_vehicle_refuses_an_mcp_call_without_a_valid_identity_token_while_the_coordinators_succeeds(
+) -> Result<()> {
+    let env = env()?;
+    // Positive controls: a call carrying a broker-signed token for this capability works, and so does a real turn
+    // (the coordinator's own call through the cross-namespace path).
+    let (status, _) = mcp_post(&env, Some(&identity_jwt(CAP)?), "reset_cache")?;
+    ensure!(status == 200, "valid identity JWT: {status}");
+    let turn = drive_turn("idauth", "llm_as_service")?;
     ensure!(
-        held == "use_held llm=401 token_revoked",
-        "an earlier exchanged token is revoked: {held}"
+        turn.contains("exchange=200"),
+        "the coordinator's own call reaches the verified vehicle: {turn}"
     );
-    ensure!(
-        fresh.starts_with("exchange=401 invalid_workload_token"),
-        "the exchange is refused: {fresh}"
-    );
+    // Refusals: no header, garbage, a token for another audience (positive control above: same signer, aud differs).
+    let (s, body) = mcp_post(&env, None, "exchange")?;
+    ensure!(s == 401, "no identity token -> 401: {s} {body}");
+    let (s, body) = mcp_post(&env, Some("not.a.jwt"), "exchange")?;
+    ensure!(s == 401, "garbage token -> 401: {s} {body}");
+    let (s, body) = mcp_post(&env, Some(&identity_jwt("someone-else")?), "exchange")?;
+    ensure!(s == 401, "token for another audience -> 401: {s} {body}");
     Ok(())
 }
 

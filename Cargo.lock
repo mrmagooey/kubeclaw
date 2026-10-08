@@ -468,12 +468,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kubeclaw-broker",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]

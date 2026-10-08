@@ -42,6 +42,8 @@ spec:
           env:
             - name: KUBECLAW_BROKER_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            - name: KUBECLAW_CAPABILITY_NAME
+              value: "external"
             - name: KUBECLAW_HTTP_BIND
               value: "0.0.0.0:8080"
           volumeMounts:
