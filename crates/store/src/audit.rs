@@ -106,6 +106,31 @@ pub async fn insert_audit(
     Ok(())
 }
 
+/// The token-exchange audit writer (G6a, spec §14): like `insert_audit` but the principal and `via` are optional (a
+/// refusal before the ServiceAccount is verified names no principal, and `via` is only ever set from an
+/// apiserver-verified ServiceAccount). Verb is always `invoke`.
+pub async fn insert_exchange_audit(
+    pool: &PgPool,
+    principal: Option<Uuid>,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'invoke', $2, $3, $4, $5, now())",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(verdict)
+    .bind(reason)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Spec §4.7 step 7: a gateway refusal at steps 4-6 (depth, mode/liveness,
 /// declared) after a verified `sub` is never invisible -- it writes the
 /// same deny row `authorize()` would, carrying `via`. `via` must come only

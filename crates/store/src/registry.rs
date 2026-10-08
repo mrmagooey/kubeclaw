@@ -202,6 +202,89 @@ pub struct CapabilityManifest {
     pub uses: Uses,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_claims: Option<IdentityClaimsDecl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<WorkloadDecl>,
+}
+
+/// Where an externally-deployed capability runs (G6a): the namespace and ServiceAccount whose projected token the
+/// gateway's exchange route maps to this capability. Both are Kubernetes names (DNS-1123 label / subdomain), so the
+/// TokenReview username `system:serviceaccount:<ns>:<sa>` parses unambiguously.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadDecl {
+    pub namespace: String,
+    pub service_account: String,
+}
+
+fn is_dns_label(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+/// DNS-1123 label, at most 63 bytes: the schema pattern and the migration CHECK, as code.
+pub fn valid_workload_namespace(s: &str) -> bool {
+    s.len() <= 63 && is_dns_label(s)
+}
+
+/// DNS-1123 subdomain, at most 253 bytes: dot-separated labels (no per-label cap, exactly as the schema pattern).
+pub fn valid_workload_service_account(s: &str) -> bool {
+    s.len() <= 253 && s.split('.').all(is_dns_label)
+}
+
+/// The epoch bump rule (SD6): whenever the stored pair CHANGES in any way (absent->set, set->other, set->absent).
+pub fn workload_change_requires_epoch_bump(
+    old: Option<&WorkloadDecl>,
+    new: Option<&WorkloadDecl>,
+) -> bool {
+    old != new
+}
+
+/// A `put_capability` hit the unique `(workload_namespace, workload_service_account)` index: another capability
+/// already declares the pair. The transaction rolled back; nothing was written.
+#[derive(Debug)]
+pub struct WorkloadTaken;
+
+impl std::fmt::Display for WorkloadTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "workload (namespace, service_account) is already declared by another capability"
+        )
+    }
+}
+
+impl std::error::Error for WorkloadTaken {}
+
+fn map_workload_taken(e: sqlx::Error) -> anyhow::Error {
+    if let sqlx::Error::Database(db) = &e {
+        if db.code().as_deref() == Some("23505")
+            && db.constraint() == Some("capability_manifest_workload_idx")
+        {
+            return WorkloadTaken.into();
+        }
+    }
+    e.into()
+}
+
+/// `credentials, identity_claims, workload_namespace, workload_service_account` of the row `put_capability` replaces.
+type ExistingCapability = (
+    Vec<String>,
+    Option<serde_json::Value>,
+    Option<String>,
+    Option<String>,
+);
+
+fn workload_from_columns(ns: Option<String>, sa: Option<String>) -> Option<WorkloadDecl> {
+    match (ns, sa) {
+        (Some(namespace), Some(service_account)) => Some(WorkloadDecl {
+            namespace,
+            service_account,
+        }),
+        _ => None, // the both-or-neither CHECK makes a half pair unrepresentable
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -412,26 +495,32 @@ pub async fn delete_tool(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
 
 pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Result<PutOutcome> {
     let mut tx = pool.begin().await?;
-    // See put_tool's identical lock for why -- same create/update races,
-    // same fix, distinct key prefix so tool and capability names never
-    // serialise against each other.
+    // See put_tool's identical lock for why -- same create/update races, same fix, distinct key prefix so tool and
+    // capability names never serialise against each other. It serialises two puts of the SAME name only; two
+    // DIFFERENT names racing for one pair are serialised by the unique index (mapped to `WorkloadTaken` below).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("capability:{}", m.name))
         .execute(&mut *tx)
         .await?;
-    let existing: Option<(Vec<String>, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT credentials, identity_claims FROM capability_manifest WHERE name = $1",
+    let existing: Option<ExistingCapability> = sqlx::query_as(
+        "SELECT credentials, identity_claims, workload_namespace, workload_service_account \
+         FROM capability_manifest WHERE name = $1",
     )
     .bind(&m.name)
     .fetch_optional(&mut *tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+    let old_workload = existing
+        .as_ref()
+        .and_then(|(_, _, ns, sa)| workload_from_columns(ns.clone(), sa.clone()));
+    let upserted = sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, hooks = EXCLUDED.hooks,
-            uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims",
+            uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims,
+            workload_namespace = EXCLUDED.workload_namespace,
+            workload_service_account = EXCLUDED.workload_service_account",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -440,11 +529,37 @@ pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Re
     .bind(&m.hooks)
     .bind(serde_json::to_value(&m.uses)?)
     .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
+    .bind(m.workload.as_ref().map(|w| w.namespace.as_str()))
+    .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
     .execute(&mut *tx)
-    .await?;
+    .await;
+    if let Err(e) = upserted {
+        return Err(map_workload_taken(e)); // the open transaction rolls back on drop
+    }
+    let username = crate::identity::service_username(&m.name)?;
+    if workload_change_requires_epoch_bump(old_workload.as_ref(), m.workload.as_ref()) {
+        // Same SQL as `rotate_service_token_epoch`; a no-op when no principal exists yet.
+        sqlx::query(
+            r#"UPDATE "user" SET token_epoch = token_epoch + 1 WHERE username = $1 AND kind = 'service'"#,
+        )
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if m.workload.is_some() {
+        // Exactly `create_service_principal`'s insert, so a crash cannot leave a workload manifest without its
+        // principal. An existing principal (even a disabled one, SD8) is left alone.
+        sqlx::query(
+            r#"INSERT INTO "user" (username, status, kind) VALUES ($1, 'active', 'service')
+               ON CONFLICT (username) DO NOTHING"#,
+        )
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(match existing {
-        Some((old_credentials, old_claims)) => PutOutcome::Updated {
+        Some((old_credentials, old_claims, _, _)) => PutOutcome::Updated {
             old_credentials,
             old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
         },
@@ -460,10 +575,22 @@ type CapabilityRow = (
     Vec<String>,
     serde_json::Value,
     Option<serde_json::Value>,
+    Option<String>,
+    Option<String>,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
-    let (name, image, endpoint, credentials, hooks, uses, identity_claims) = row;
+    let (
+        name,
+        image,
+        endpoint,
+        credentials,
+        hooks,
+        uses,
+        identity_claims,
+        workload_namespace,
+        workload_service_account,
+    ) = row;
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     CapabilityManifest {
@@ -474,10 +601,56 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         hooks,
         uses,
         identity_claims,
+        workload: workload_from_columns(workload_namespace, workload_service_account),
     }
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks, uses, identity_claims";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account";
+
+/// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
+/// are `None` when the capability's `svc:<name>` principal does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadMappingRow {
+    pub capability: String,
+    pub principal: Option<uuid::Uuid>,
+    pub status: Option<String>,
+    pub token_epoch: Option<i32>,
+}
+
+/// Row shape of the mapping query (a named alias keeps `clippy::type_complexity` quiet).
+type MappingTuple = (String, Option<uuid::Uuid>, Option<String>, Option<i32>);
+
+/// The capability (and its service principal) declared for a VERIFIED `(namespace, service_account)`. `LIMIT 2`: the
+/// unique index makes more than one row impossible, and two rows are the caller's fail-closed `mapping_ambiguous`
+/// (an operator dropped the index). Indexed point query; never cached by any caller.
+pub async fn workload_mapping(
+    pool: &PgPool,
+    namespace: &str,
+    service_account: &str,
+) -> anyhow::Result<Vec<WorkloadMappingRow>> {
+    let rows: Vec<MappingTuple> = sqlx::query_as(
+        r#"SELECT c.name, u.id, u.status, u.token_epoch
+             FROM capability_manifest c
+             LEFT JOIN "user" u ON u.username = 'svc:' || c.name AND u.kind = 'service'
+            WHERE c.workload_namespace = $1 AND c.workload_service_account = $2
+            LIMIT 2"#,
+    )
+    .bind(namespace)
+    .bind(service_account)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(capability, principal, status, token_epoch)| WorkloadMappingRow {
+                capability,
+                principal,
+                status,
+                token_epoch,
+            },
+        )
+        .collect())
+}
 
 pub async fn get_capability(
     pool: &PgPool,

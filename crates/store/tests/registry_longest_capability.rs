@@ -9,6 +9,7 @@ fn cap(name: &str) -> CapabilityManifest {
         hooks: vec![],
         uses: Uses::default(),
         identity_claims: None,
+        workload: None,
     }
 }
 
