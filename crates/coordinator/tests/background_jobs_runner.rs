@@ -580,6 +580,13 @@ async fn the_reconciler_applies_every_row_of_the_decision_table_after_a_restart(
             expect: Some((TaskStatus::Failed, "the tool could not be run")),
         },
         Case {
+            name: "13 running fed (adopt)",
+            obs: Ok(Running { fed: true }),
+            age_secs: 4000,
+            collect: None,
+            expect: None,
+        },
+        Case {
             name: "16 api error",
             obs: Err("api 500".into()),
             age_secs: 4000,
@@ -595,7 +602,19 @@ async fn the_reconciler_applies_every_row_of_the_decision_table_after_a_restart(
         if let Some(r) = &c.collect {
             w.fake.script_collect(row.id, vec![Ok(r.clone())]);
         }
-        background::reconcile(&w.deps).await.unwrap();
+        let report = background::reconcile(&w.deps).await.unwrap();
+        if c.name.contains("adopt") {
+            // The row is adopted by a supervisor (no start, no token); it keeps polling, so end it before the next case.
+            assert_eq!(report.adopted, 1, "{}", c.name);
+            assert!(w.deps.background.is_inflight(row.id), "{}", c.name);
+            task::admin_cancel_task(&w.pool, row.id, w.principal)
+                .await
+                .unwrap();
+            idle(&w).await;
+            assert_eq!(fresh(&w, row.id).await.status, TaskStatus::Cancelled);
+            assert!(w.fake.started().is_empty(), "{}", c.name);
+            continue;
+        }
         let got = fresh(&w, row.id).await;
         match c.expect {
             Some((status, preview)) => {
@@ -1033,4 +1052,66 @@ async fn a_hung_observation_in_a_supervisor_is_retried_not_decided() {
         .await
         .unwrap();
     idle(&w).await;
+}
+
+/// A panic inside a real supervisor is contained: the in-flight guard drops (so the reconciler can adopt the row again) and
+/// the row is left running, undecided.
+#[tokio::test]
+async fn a_panicking_supervisor_releases_its_in_flight_slot_and_leaves_the_row_for_the_reconciler()
+{
+    let w = world().await;
+    let row = job(&w, "c1").await;
+    w.fake.panic_on_observe(row.id);
+    adopt(&w, row.clone());
+    idle(&w).await; // returns only because the guard was dropped by the unwinding supervisor
+    assert!(!w.deps.background.is_inflight(row.id));
+    assert_eq!(fresh(&w, row.id).await.status, TaskStatus::Running);
+    assert_eq!(w.fake.observed(row.id), 1);
+}
+
+/// One database error marking a row reaped must not abort the batch: the rows behind it are still reaped, and the failed
+/// one is retried (its delete is idempotent) on the next tick.
+#[tokio::test]
+async fn a_database_error_marking_one_row_reaped_does_not_abort_the_reap_batch() {
+    let w = world().await;
+    let bad = job(&w, "c-bad").await;
+    let good = job(&w, "c-good").await;
+    for r in [&bad, &good] {
+        task::admin_cancel_task(&w.pool, r.id, w.principal)
+            .await
+            .unwrap();
+    }
+    age(&w, bad.id, 100).await; // oldest first: `bad` is at the head of the batch
+    sqlx::query(
+        "CREATE FUNCTION refuse_reap() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'refused'; END $$",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF job_reaped_at ON task FOR EACH ROW \
+         WHEN (NEW.id = '{}' AND NEW.job_reaped_at IS NOT NULL) EXECUTE FUNCTION refuse_reap()",
+        bad.id.0
+    ))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let report = background::reap(&w.deps).await.unwrap();
+    assert_eq!((report.reaped, report.failed), (1, 1));
+    assert!(
+        reaped(&w, good.id).await,
+        "the row behind the failing one was reaped"
+    );
+    assert!(!reaped(&w, bad.id).await);
+    sqlx::query("DROP TRIGGER refuse ON task")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        background::reap(&w.deps).await.unwrap().reaped,
+        1,
+        "retried next tick"
+    );
+    assert!(reaped(&w, bad.id).await);
 }

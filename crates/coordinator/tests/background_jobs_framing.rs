@@ -187,13 +187,17 @@ async fn delivery_authorizes_the_tool_for_a_job_row_and_the_capability_for_a_cap
         false,
     )
     .await;
-    // (the LLM script is empty in this world, so only the authorization outcome is asserted)
     let outcomes = tick(&s).await;
+    assert_eq!(
+        outcomes,
+        vec![(ok.id, DeliveryOutcome::Started)],
+        "granted: delivered, not merely 'not refused'"
+    );
+    let reqs = s.llm.requests();
+    assert_eq!(reqs.len(), 1, "exactly one follow-up turn ran");
     assert!(
-        outcomes
-            .iter()
-            .any(|(id, o)| *id == ok.id && !matches!(o, DeliveryOutcome::Refused(_))),
-        "{outcomes:?}"
+        result_text(&reqs[0], &tool_use_id(ok.id)).contains("from tool slow finished: completed;"),
+        "the follow-up carries the framed job result"
     );
 
     // The capability twin: no capability:echo grant -> refused on capability:echo.
@@ -307,4 +311,47 @@ async fn a_reserved_prefix_external_id_from_a_capability_creates_no_task_and_log
             "{ext}"
         );
     }
+}
+
+/// Delivery authorizes UNDER the channel ceiling: a user who holds `tool:slow` on a channel that does not is refused.
+#[tokio::test]
+async fn a_job_result_is_withheld_when_only_the_user_holds_the_tool_grant_not_the_channel() {
+    let s = world(1, false).await;
+    grant_role(
+        &s.pool,
+        "user",
+        &s.principal.0.to_string(),
+        "invoke",
+        "tool:slow",
+    )
+    .await;
+    let row = completed_job(
+        &s.pool,
+        s.principal,
+        "c1",
+        "slow",
+        json!([{"type": "text", "text": "x"}]),
+        false,
+    )
+    .await;
+    assert_eq!(
+        tick(&s).await,
+        vec![(row.id, DeliveryOutcome::Refused("authorization"))]
+    );
+    assert!(
+        s.llm.requests().is_empty(),
+        "no turn for a refused delivery"
+    );
+    // Positive control: the channel grant delivers an identical row.
+    grant_role(&s.pool, "channel_instance", "chan-1", "invoke", "tool:slow").await;
+    let ok = completed_job(
+        &s.pool,
+        s.principal,
+        "c1",
+        "slow",
+        json!([{"type": "text", "text": "y"}]),
+        false,
+    )
+    .await;
+    assert_eq!(tick(&s).await, vec![(ok.id, DeliveryOutcome::Started)]);
 }

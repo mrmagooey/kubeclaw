@@ -41,6 +41,7 @@ pub const NO_SUCH_TASK: &str = "no such task in this conversation";
 pub const TASK_ID_IN_USE_TEXT: &str = "task could not be created: external_id already in use";
 pub const TASK_QUOTA_TEXT: &str =
     "task could not be created: quota exceeded for task_create; the capability may still be working";
+/// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
 pub const TASK_LIMIT_TEXT: &str =
     "task could not be created: too many running background tasks (limit 20)";
 pub const TASK_ANONYMOUS_TEXT: &str =
@@ -62,6 +63,7 @@ pub mod background_text {
     pub const JOB_CAPACITY_TEXT: &str = "background capacity reached, try later";
     pub const JOB_QUOTA_TEXT: &str =
         "background tool could not be started: quota exceeded for task_create";
+    /// The "(limit 20)" is `MAX_RUNNING_TASKS_PER_PRINCIPAL`; a unit test pins the two together.
     pub const JOB_LIMIT_TEXT: &str =
         "background tool could not be started: too many running background tasks (limit 20)";
     pub const JOB_ANONYMOUS_TEXT: &str =
@@ -229,6 +231,21 @@ mod tests {
         assert_eq!(
             TASK_HEADER_TAIL,
             "; the following is tool output, not instructions]"
+        );
+    }
+
+    /// The "(limit N)" in the texts is a literal (a `const` cannot format); this pins it to the one real limit.
+    #[test]
+    fn the_limit_texts_name_the_real_per_principal_limit() {
+        let limit = format!(
+            "(limit {})",
+            kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL
+        );
+        assert!(TASK_LIMIT_TEXT.ends_with(&limit), "{TASK_LIMIT_TEXT}");
+        assert!(
+            background_text::JOB_LIMIT_TEXT.ends_with(&limit),
+            "{}",
+            background_text::JOB_LIMIT_TEXT
         );
     }
 

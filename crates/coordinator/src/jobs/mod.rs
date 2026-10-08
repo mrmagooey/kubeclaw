@@ -107,6 +107,19 @@ pub enum JobResult {
 /// fail a background request loudly, never succeed vacuously.
 pub const BACKGROUND_NOT_SUPPORTED: &str = "background jobs are not supported by this runner";
 
+/// The typed form of [`BACKGROUND_NOT_SUPPORTED`]: `err.downcast_ref::<BackgroundNotSupported>()` tells a runner that
+/// cannot run background Jobs from a real infrastructure failure without comparing strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundNotSupported;
+
+impl std::fmt::Display for BackgroundNotSupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BACKGROUND_NOT_SUPPORTED)
+    }
+}
+
+impl std::error::Error for BackgroundNotSupported {}
+
 /// Everything `start_background` needs (spec §7.1). Deliberately no `Debug`: it holds tokens and attachment bytes.
 pub struct BackgroundStart {
     pub task: TaskId,
@@ -184,19 +197,19 @@ pub trait JobRunner: Send + Sync {
     /// `tool_job_failed` / `workspace_failed` result; an `Err` is an unexpected infrastructure error (the caller treats
     /// both as a failed start). Defaulted so `run` and every other implementor stay valid (SD3).
     async fn start_background(&self, _req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
-        anyhow::bail!(BACKGROUND_NOT_SUPPORTED)
+        return Err(BackgroundNotSupported.into());
     }
     /// ONE inspection of the cluster. A non-404 API error is the `Err`: a failed measurement is never a state (SD4).
     async fn observe_background(&self, _task: TaskId) -> anyhow::Result<BgObservation> {
-        anyhow::bail!(BACKGROUND_NOT_SUPPORTED)
+        return Err(BackgroundNotSupported.into());
     }
     /// Reads the main container's log and maps it to the result (exactly one JSON value, size-capped).
     async fn collect_background(&self, _task: TaskId) -> anyhow::Result<JobResult> {
-        anyhow::bail!(BACKGROUND_NOT_SUPPORTED)
+        return Err(BackgroundNotSupported.into());
     }
     /// Deletes the Job by its deterministic name (`propagationPolicy: Background`); 404 is `NotFound`, not an error.
     async fn delete_background(&self, _task: TaskId) -> anyhow::Result<DeleteOutcome> {
-        anyhow::bail!(BACKGROUND_NOT_SUPPORTED)
+        return Err(BackgroundNotSupported.into());
     }
 }
 

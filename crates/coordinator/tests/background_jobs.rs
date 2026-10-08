@@ -266,6 +266,7 @@ async fn a_background_tool_call_returns_the_handle_at_once_creates_one_job_row_a
     );
     assert_eq!(s.inv.arguments, json!({"x": 1}));
     assert_eq!(s.inv.turn_id, ran.turn_id);
+    assert_eq!(s.attachments, 0, "no workspace attachments were passed");
     assert_eq!(
         (s.delegation.as_deref(), s.identity.as_deref()),
         (None, None),
@@ -517,6 +518,8 @@ async fn the_row_deadline_the_token_exp_and_the_delegation_exp_follow_the_ceilin
         ("tool:slow", 1, Some(0))
     );
     assert_eq!(claims.task_id, Some(row.id.0.to_string()));
+    assert_eq!(s.identity, None, "no identity_claims -> no identity token");
+    assert_eq!(s.principal, w.principal);
     assert_eq!(
         claims.conversation_ref.as_deref(),
         Some(ran.conv_ref.as_str())
@@ -674,4 +677,69 @@ async fn a_reconciler_tick_while_the_turn_is_parked_after_the_insert_can_never_a
         "exactly one supervisor started the Job"
     );
     finish_all(&w, &d).await;
+}
+
+/// The supervisor is spawned BEFORE the "task created" audit write (final review: a turn that dies between the row and
+/// the audit must still leave a supervised Job). Park the turn INSIDE that audit insert with an advisory lock taken by a
+/// trigger, wait for the runner to have been started, then abort the turn.
+#[tokio::test]
+async fn the_supervisor_is_spawned_before_the_created_audit_so_an_aborted_turn_still_starts_the_job(
+) {
+    let w = world().await;
+    sqlx::query(
+        "CREATE FUNCTION park_task_created() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.reason = 'task created' THEN PERFORM pg_advisory_lock(7777); PERFORM pg_advisory_unlock(7777); END IF; RETURN NEW; END $$",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER park BEFORE INSERT ON authz_audit FOR EACH ROW EXECUTE FUNCTION park_task_created()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut holder = w.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(7777)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let calls = [("c1", "slow", json!({}))];
+    let llm = script(&calls);
+    let d = Arc::new(deps(&w, llm.clone(), cfg(32, 86_400)));
+    let ctx = turn_ctx(&w.pool, w.principal, "chan-1", "c1").await;
+    let parked = {
+        let d = d.clone();
+        tokio::spawn(async move { run_turn(&d, ctx, Some("go".into()), Vec::new()).await })
+    };
+    tokio::time::timeout(HANG, async {
+        while w.fake.started().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the runner was started while the turn is still parked in the audit write");
+    let created_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'task created'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(created_audits, 0, "the turn has not audited yet");
+    parked.abort();
+    let _ = parked.await;
+    sqlx::query("SELECT pg_advisory_unlock(7777)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    assert_eq!(
+        w.fake.started().len(),
+        1,
+        "the Job was started although the turn died"
+    );
+    let r = rows(&w.pool).await;
+    assert_eq!(r.len(), 1);
+    task::admin_cancel_task(&w.pool, r[0].id, w.principal)
+        .await
+        .unwrap();
+    idle(&d).await;
 }

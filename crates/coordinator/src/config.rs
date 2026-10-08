@@ -327,23 +327,9 @@ pub fn parse_bounded_seconds(
 /// with a value in `1..=604800`. Anything else is a startup error naming the variable
 /// (fail closed, never a default).
 pub fn parse_turn_max(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
-    let Some(raw) = raw else {
-        return Ok(crate::turn::control::DEFAULT_TURN_MAX);
-    };
-    let bad = || {
-        anyhow::anyhow!(
-            "KUBECLAW_TURN_MAX_SECONDS must be an integer number of seconds between 1 and 604800, got {raw:?}"
-        )
-    };
-    let s = raw.to_str().ok_or_else(bad)?;
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
-    }
-    let secs: u64 = s.parse().map_err(|_| bad())?; // overflow is a startup error too
-    if !(1..=604_800).contains(&secs) {
-        return Err(bad());
-    }
-    Ok(std::time::Duration::from_secs(secs))
+    let default = crate::turn::control::DEFAULT_TURN_MAX.as_secs();
+    parse_bounded_seconds("KUBECLAW_TURN_MAX_SECONDS", raw, default, 1, 604_800)
+        .map(std::time::Duration::from_secs)
 }
 
 #[cfg(test)]

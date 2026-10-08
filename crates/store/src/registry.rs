@@ -352,6 +352,14 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
+    // The table CHECK keeps this in range; a value that is not (a hand edit) is loud, never silently "foreground".
+    let background = background_deadline_seconds.and_then(|d| match u32::try_from(d) {
+        Ok(deadline_seconds) => Some(BackgroundDecl { deadline_seconds }),
+        Err(_) => {
+            tracing::warn!(tool = ?name, value = d, "a tool row carries an out-of-range background_deadline_seconds; ignoring the declaration");
+            None
+        }
+    });
     ToolManifest {
         name,
         image,
@@ -363,9 +371,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         needs_workspace,
         uses,
         identity_claims,
-        background: background_deadline_seconds
-            .and_then(|d| u32::try_from(d).ok())
-            .map(|deadline_seconds| BackgroundDecl { deadline_seconds }),
+        background,
     }
 }
 

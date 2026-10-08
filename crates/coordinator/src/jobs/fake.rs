@@ -17,8 +17,11 @@ use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub enum FakeStart {
+    /// `start_background` returns `StartOutcome::Fed` (the default when nothing is scripted).
     Fed,
+    /// `start_background` returns `StartOutcome::Failed(result)`: a definitive failed start.
     Failed(JobResult),
+    /// `start_background` returns an `Err` (an unexpected infrastructure error).
     Error(String),
     /// Never resolves.
     Hang,
@@ -26,20 +29,31 @@ pub enum FakeStart {
 
 #[derive(Debug, Clone)]
 pub enum FakeDelete {
+    /// `DeleteOutcome::Deleted` (the default when nothing is scripted).
     Deleted,
+    /// `DeleteOutcome::NotFound`: the Job was never created or is already gone.
     NotFound,
+    /// `delete_background` returns an `Err`; the reaper retries next tick.
     Error(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartRecord {
+    /// The task (= Job) id the request was made for.
     pub task: TaskId,
+    /// The tool's manifest name.
     pub tool: String,
+    /// The invocation the tool is fed on stdin.
     pub inv: ToolInvocation,
+    /// The original principal (the user the Job runs for).
     pub principal: PrincipalId,
+    /// How many workspace attachments were passed (their bytes are not kept).
     pub attachments: usize,
+    /// The gateway delegation token, if one was minted.
     pub delegation: Option<String>,
+    /// The identity token, if one was minted.
     pub identity: Option<String>,
+    /// The effective deadline (declared value clamped to the operator ceiling).
     pub deadline_seconds: u64,
 }
 
@@ -63,6 +77,7 @@ struct Bg {
     delete: HashMap<TaskId, Script<FakeDelete>>,
     /// Tasks whose observe / collect / delete never returns (a degraded Kubernetes API).
     hang_observe: std::collections::HashSet<TaskId>,
+    panic_observe: std::collections::HashSet<TaskId>,
     hang_collect: std::collections::HashSet<TaskId>,
     hang_delete: std::collections::HashSet<TaskId>,
     started: Vec<StartRecord>,
@@ -71,6 +86,10 @@ struct Bg {
     deleted: Vec<TaskId>,
 }
 
+/// A scriptable in-memory `JobRunner`: `run` answers from `canned` results; the four background methods answer from
+/// per-task scripts (the LAST scripted value repeats) and record every call, so integration tests assert against what the
+/// turn loop handed the runner with no cluster. Unscripted: start `Fed`, observe `Running{fed:true}`, delete `Deleted`,
+/// collect an error. `hang_*` makes one call never return (a degraded API).
 pub struct FakeJobRunner {
     /// Background-job scripts and recorders (G5c).
     bg: Mutex<Bg>,
@@ -131,6 +150,11 @@ impl FakeJobRunner {
     /// `observe_background(task)` never returns (it still counts as observed).
     pub fn hang_observe(&self, task: TaskId) {
         self.bg.lock().unwrap().hang_observe.insert(task);
+    }
+
+    /// `observe_background(task)` panics (a supervisor-crash test).
+    pub fn panic_on_observe(&self, task: TaskId) {
+        self.bg.lock().unwrap().panic_observe.insert(task);
     }
 
     /// `collect_background(task)` never returns (it is still recorded as collected).
@@ -260,11 +284,17 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn observe_background(&self, task: TaskId) -> anyhow::Result<BgObservation> {
-        let hang = {
+        let (hang, panics) = {
             let mut g = self.bg.lock().unwrap();
             *g.observed.entry(task).or_default() += 1;
-            g.hang_observe.contains(&task)
+            (
+                g.hang_observe.contains(&task),
+                g.panic_observe.contains(&task),
+            )
         };
+        if panics {
+            panic!("FakeJobRunner: scripted observe panic");
+        }
         if hang {
             return std::future::pending().await;
         }
@@ -589,6 +619,9 @@ mod tests {
             b.delete_background(t).await.map(|_| ()).unwrap_err(),
         ] {
             assert_eq!(err.to_string(), crate::jobs::BACKGROUND_NOT_SUPPORTED);
+            assert!(err
+                .downcast_ref::<crate::jobs::BackgroundNotSupported>()
+                .is_some());
         }
         // Positive control: `run` still works on the same runner (every existing implementor compiles unchanged).
         assert_eq!(

@@ -461,9 +461,10 @@ pub async fn reap_until(
             tracing::warn!("the background Job reaper hit its tick budget; the remaining rows wait for the next tick");
             break;
         }
+        // The supervisor still owns it (it may be inside start_background); the next tick reaps.
         if deps.background.is_inflight(row.id) {
             continue;
-        } // the supervisor still owns it (it may be inside start_background); the next tick reaps
+        }
         let gone = match bounded(
             Some(deadline),
             deps.background.config.bounds.call,

@@ -706,6 +706,23 @@ pub fn build_job_spec(
     )
 }
 
+/// The Secret's `stringData`: the broker token, plus the delegation and identity tokens when the tool has them. Shared
+/// by the foreground `attempt` and the background `start_bg`.
+fn secret_string_data(
+    token: &str,
+    delegation: Option<&str>,
+    identity: Option<&str>,
+) -> serde_json::Value {
+    let mut string_data = serde_json::json!({ "token": token });
+    if let Some(d) = delegation {
+        string_data["delegation"] = serde_json::Value::String(d.to_string());
+    }
+    if let Some(i) = identity {
+        string_data["identity"] = serde_json::Value::String(i.to_string());
+    }
+    string_data
+}
+
 /// The token Secret of a background Job: garbage-collected with the Job. NO `blockOwnerDeletion`: it would need
 /// `jobs/finalizers` permission under OwnerReferencesPermissionEnforcement (SD7).
 pub(crate) fn bg_secret_json(
@@ -1152,13 +1169,7 @@ impl K8sJobRunner {
             job_name: None,
             secret_name: secret_name.clone(),
         };
-        let mut string_data = serde_json::json!({ "token": token });
-        if let Some(d) = delegation {
-            string_data["delegation"] = serde_json::Value::String(d.to_string());
-        }
-        if let Some(i) = identity {
-            string_data["identity"] = serde_json::Value::String(i.to_string());
-        }
+        let string_data = secret_string_data(&token, delegation, identity);
         let secret_json = serde_json::json!({
             "apiVersion": "v1", "kind": "Secret",
             "metadata": { "name": secret_name, "namespace": self.namespace },
@@ -1663,13 +1674,8 @@ impl K8sJobRunner {
         let Some(uid) = created.metadata.uid.clone() else {
             return fail(anyhow::anyhow!("the created Job has no uid"));
         };
-        let mut string_data = serde_json::json!({ "token": token });
-        if let Some(d) = &req.delegation {
-            string_data["delegation"] = serde_json::Value::String(d.clone());
-        }
-        if let Some(i) = &req.identity {
-            string_data["identity"] = serde_json::Value::String(i.clone());
-        }
+        let string_data =
+            secret_string_data(&token, req.delegation.as_deref(), req.identity.as_deref());
         let secret: Secret = match serde_json::from_value(bg_secret_json(
             &self.namespace,
             &secret_name,
@@ -1801,9 +1807,9 @@ impl JobRunner for K8sJobRunner {
                 stderr_tail: crate::task::background_text::TOOL_COULD_NOT_BE_RUN.to_string(),
             });
         };
+        // A racing observation (the container has not terminated yet): an error, so the caller retries.
         let MainState::Terminated { exit_code, reason } = main_state(pod) else {
             anyhow::bail!("the background Job's main container has not terminated");
-            // a racing observation: retried
         };
         let pod_name = pod.metadata.name.clone().context("pod had no name")?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -4804,12 +4810,21 @@ mod background_tests {
             .lines()
             .find(|l| l.contains("verbs:"))
             .expect("its verbs");
-        for v in ["create", "get", "list", "watch", "delete", "patch"] {
-            assert!(
-                verbs.contains(&format!("\"{v}\"")),
-                "{v} missing from: {verbs}"
-            );
-        }
+        let list = verbs
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(l, _)| l)
+            .expect("a verbs list");
+        let mut got: Vec<&str> = list
+            .split(',')
+            .map(|v| v.trim().trim_matches('"'))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            ["create", "delete", "get", "list", "patch", "watch"],
+            "exactly these verbs, nothing broader: {verbs}"
+        );
     }
     // ----- a route-addressed mock apiserver (the sequential mock_client cannot express uids, lists or ordering) -----
 
@@ -4857,10 +4872,14 @@ mod background_tests {
     }
 
     fn runner(client: kube::Client) -> K8sJobRunner {
+        runner_with(client, KeyRing::generate("k1"))
+    }
+
+    fn runner_with(client: kube::Client, ring: KeyRing) -> K8sJobRunner {
         K8sJobRunner::new(
             client,
             "kubeclaw".into(),
-            KeyRing::generate("k1"),
+            ring,
             Catalog::default(),
             "10.96.0.53".into(),
             "kubeclaw-coordinator:test".into(),
@@ -4919,7 +4938,11 @@ mod background_tests {
             ("GET", p) if p.contains("/attach") => (500, status_json(500)), // the stdin write FAILS
             _ => (404, status_json(404)),
         });
-        let out = runner(client).start_background(&start_req()).await.unwrap();
+        let ring = KeyRing::generate("k1");
+        let out = runner_with(client, ring.clone())
+            .start_background(&start_req())
+            .await
+            .unwrap();
         assert_eq!(
             out,
             crate::jobs::StartOutcome::Failed(JobResult::Error {
@@ -4966,11 +4989,15 @@ mod background_tests {
             .get("blockOwnerDeletion")
             .is_none());
         assert_eq!(secret["stringData"]["delegation"], "deleg");
+        let staged = secret["stringData"]["token"]
+            .as_str()
+            .expect("the broker token is staged");
+        // `start_bg` mints with `background_token_ttl(deadline_seconds)` (14 400 + 60 s), not the foreground ttl.
+        let remaining =
+            ring.verify(staged).expect("a token of this ring").exp - chrono::Utc::now().timestamp();
         assert!(
-            secret["stringData"]["token"]
-                .as_str()
-                .is_some_and(|t| !t.is_empty()),
-            "the broker token is staged"
+            (remaining - (14_400 + 60)).abs() <= 5,
+            "exp is the effective deadline + 60 s, got {remaining}"
         );
         // The Job body: labels, TTL, the effective deadline.
         let job: Value = serde_json::from_slice(&s[0].2).unwrap();
@@ -4983,6 +5010,26 @@ mod background_tests {
         );
         // Nothing was deleted by the runner (only the reaper deletes, D7).
         assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn mark_fed_patches_the_fed_annotation_and_a_failed_patch_is_an_error() {
+        let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid())}}).to_string();
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("PATCH", p) if p.ends_with(&bg_job_name(tid())) => (200, job_body.clone()),
+            _ => (404, status_json(404)),
+        });
+        runner(client)
+            .mark_fed(&bg_job_name(tid()))
+            .await
+            .expect("a 200 is success");
+        let s = seen.lock().unwrap().clone();
+        assert_eq!(s.len(), 1);
+        let body: Value = serde_json::from_slice(&s[0].2).unwrap();
+        assert_eq!(body["metadata"]["annotations"][FED_ANNOTATION], "true");
+        // A failed PATCH is an Err (`start_bg` maps it to a Failed start: the safe direction, risk 198).
+        let (client, _) = route_client(|_, _, _| (500, status_json(500)));
+        assert!(runner(client).mark_fed(&bg_job_name(tid())).await.is_err());
     }
 
     #[tokio::test]
