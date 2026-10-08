@@ -9,10 +9,12 @@
 pub mod chat;
 pub mod embeddings;
 pub mod error;
+pub mod exchange;
 pub mod mcp;
 pub mod messages;
 pub mod operation;
 pub mod tasks;
+pub mod token_review;
 pub(crate) mod wire;
 
 use crate::capability::{CapabilityClient, HttpMcpClient};

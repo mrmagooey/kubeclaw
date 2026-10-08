@@ -47,6 +47,15 @@ pub enum Reason {
     TaskNotRunning,
     /// The task's own nested-call budget is used up.
     TaskBudgetExceeded,
+    /// G6a: a workload-identity exchange refused BEFORE or AT the token's verification. One uniform 401 body: the
+    /// specific cause lives only in the audit row and the coordinator log (SD2).
+    InvalidWorkloadToken,
+    /// G6a: the exchange's per-pair or global limiter said no; `Retry-After` is rendered.
+    ExchangeRateLimited {
+        retry_after_secs: u64,
+    },
+    /// G6a: the apiserver could not answer the TokenReview (error or timeout); never cached, never charged.
+    TokenReviewUnavailable,
 }
 
 impl Reason {
@@ -175,6 +184,21 @@ impl Reason {
                 "rate_limit_error",
                 "quota_exceeded: quota exhausted; see retry-after",
             ),
+            Reason::InvalidWorkloadToken => (
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_workload_token: the workload token was not accepted",
+            ),
+            Reason::ExchangeRateLimited { .. } => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "exchange_rate_limited: too many exchange attempts; see retry-after",
+            ),
+            Reason::TokenReviewUnavailable => (
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "token_review_unavailable: the cluster could not verify the token; retry",
+            ),
             Reason::ConcurrencyCap => (
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -228,7 +252,9 @@ impl Reason {
     fn openai_type(self) -> &'static str {
         use Reason::*;
         match self {
-            NoToken | BadToken | TurnEnded | TokenRevoked | TaskEnded => "authentication_error",
+            NoToken | BadToken | TurnEnded | TokenRevoked | TaskEnded | InvalidWorkloadToken => {
+                "authentication_error"
+            }
             ConflictingCredentials
             | InvalidRequest(_)
             | ModelNotAllowed
@@ -239,12 +265,16 @@ impl Reason {
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
             | HookNotCallable | WrongKind | AnonymousDenied | TargetUnknown => "permission_error",
             NotFound | OperationNotConfigured => "not_found_error",
-            BudgetExceeded | TaskBudgetExceeded | QuotaExceeded { .. } | ConcurrencyCap => {
-                "rate_limit_error"
-            }
-            UpstreamTransport | UpstreamResponseTooLarge | GatewayTimeout | Internal => {
-                "server_error"
-            }
+            BudgetExceeded
+            | TaskBudgetExceeded
+            | QuotaExceeded { .. }
+            | ExchangeRateLimited { .. }
+            | ConcurrencyCap => "rate_limit_error",
+            UpstreamTransport
+            | UpstreamResponseTooLarge
+            | GatewayTimeout
+            | Internal
+            | TokenReviewUnavailable => "server_error",
         }
     }
 
@@ -271,7 +301,9 @@ impl Reason {
             )
                 .into_response(),
         };
-        if let Reason::QuotaExceeded { retry_after_secs } = self {
+        if let Reason::QuotaExceeded { retry_after_secs }
+        | Reason::ExchangeRateLimited { retry_after_secs } = self
+        {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
         }
@@ -287,6 +319,72 @@ impl IntoResponse for Reason {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_exchange_reasons_have_fixed_texts_types_and_retry_after() {
+        use StatusCode as S;
+        let limited = Reason::ExchangeRateLimited {
+            retry_after_secs: 7,
+        };
+        for (reason, status, ty, code, text, openai) in [
+            (
+                Reason::InvalidWorkloadToken,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_workload_token",
+                "invalid_workload_token: the workload token was not accepted",
+                "authentication_error",
+            ),
+            (
+                limited,
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "exchange_rate_limited",
+                "exchange_rate_limited: too many exchange attempts; see retry-after",
+                "rate_limit_error",
+            ),
+            (
+                Reason::TokenReviewUnavailable,
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "token_review_unavailable",
+                "token_review_unavailable: the cluster could not verify the token; retry",
+                "server_error",
+            ),
+        ] {
+            assert_eq!(
+                (reason.status(), reason.error_type(), reason.code()),
+                (status, ty, code),
+                "{reason:?}"
+            );
+            for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+                let resp = reason.render(shape);
+                let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["error"]["message"], text, "{reason:?} {shape:?}");
+                if shape == ErrorShape::OpenAi {
+                    assert_eq!(v["error"]["type"], openai);
+                    assert_eq!(v["error"]["code"], code);
+                }
+            }
+        }
+        assert_eq!(
+            limited
+                .into_response()
+                .headers()
+                .get("retry-after")
+                .unwrap(),
+            "7"
+        );
+        assert!(
+            Reason::InvalidWorkloadToken
+                .into_response()
+                .headers()
+                .get("retry-after")
+                .is_none(),
+            "positive control"
+        );
+    }
+
     use super::*;
 
     /// Spec §4.12, verbatim: (status, error.type) per reason.
@@ -606,6 +704,26 @@ mod tests {
                 "server_error",
                 "gateway_timeout",
             ),
+            (
+                Reason::InvalidWorkloadToken,
+                S::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_workload_token",
+            ),
+            (
+                Reason::ExchangeRateLimited {
+                    retry_after_secs: 3,
+                },
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "exchange_rate_limited",
+            ),
+            (
+                Reason::TokenReviewUnavailable,
+                S::SERVICE_UNAVAILABLE,
+                "server_error",
+                "token_review_unavailable",
+            ),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -641,12 +759,15 @@ mod tests {
             Reason::TaskEnded => 28,
             Reason::TaskNotRunning => 29,
             Reason::TaskBudgetExceeded => 30,
+            Reason::InvalidWorkloadToken => 31,
+            Reason::ExchangeRateLimited { .. } => 32,
+            Reason::TokenReviewUnavailable => 33,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..31).collect::<Vec<_>>(),
+            (0..34).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -655,7 +776,10 @@ mod tests {
             let has_retry = resp.headers().get("retry-after").is_some();
             assert_eq!(
                 has_retry,
-                matches!(reason, Reason::QuotaExceeded { .. }),
+                matches!(
+                    reason,
+                    Reason::QuotaExceeded { .. } | Reason::ExchangeRateLimited { .. }
+                ),
                 "{reason:?}"
             );
             let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
