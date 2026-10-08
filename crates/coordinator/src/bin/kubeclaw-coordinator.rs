@@ -428,6 +428,8 @@ async fn run_server_inner(
     let kube_client = kube::Client::try_default()
         .await
         .context("building an in-cluster Kubernetes client")?;
+    // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
+    let review_client = kube_client.clone();
     let jobs: Arc<dyn JobRunner> = Arc::new(K8sJobRunner::new(
         kube_client,
         config.namespace.clone(),
@@ -596,14 +598,19 @@ async fn run_server_inner(
 
     // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
     // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
-    let gateway_state = Arc::new(kubeclaw_coordinator::gateway::GatewayState::try_new(
-        pool.clone(),
-        policy.clone(),
-        deps.keyring.clone(),
-        live_turns.clone(),
-        config.gateway.clone().with_default_model(&deps.model),
-        &broker_bare_base_url,
-    )?);
+    let gateway_state = Arc::new(
+        kubeclaw_coordinator::gateway::GatewayState::try_new(
+            pool.clone(),
+            policy.clone(),
+            deps.keyring.clone(),
+            live_turns.clone(),
+            config.gateway.clone().with_default_model(&deps.model),
+            &broker_bare_base_url,
+        )?
+        .with_token_reviewer(Arc::new(
+            kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
+        )),
+    );
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;
@@ -2041,6 +2048,21 @@ mod tests {
             .file_type()
             .is_symlink());
         let _ = err;
+    }
+
+    /// Green tests are not a wired binary (G5a's lesson): `main` must give the gateway its TokenReview client and the
+    /// admin surface the coordinator's own namespace.
+    #[test]
+    fn main_wires_the_token_reviewer_and_the_kubeclaw_namespace() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        for needle in [
+            ".with_token_reviewer(",
+            "K8sTokenReviewer::new(review_client)",
+            ".with_kubeclaw_namespace(config.namespace.clone())",
+        ] {
+            assert!(main_src.contains(needle), "main lost: {needle}");
+        }
     }
 
     /// G5a's lesson: green tests are not a wired binary. `main` must register both task tools and spawn the

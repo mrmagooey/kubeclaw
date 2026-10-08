@@ -7,9 +7,20 @@
 //! delegation token yet. The unverified JWT payload is used for exactly two things -- deciding that the apiserver is
 //! worth asking, and keying the limiter -- never for an authorization decision (invariant 1).
 
+use super::error::Reason;
 use super::tasks::ProbeLimiter;
 use super::token_review::{ReviewOutcome, TokenReviewer};
+use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
+use super::{internal, GatewayState};
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header::CACHE_CONTROL, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use base64::Engine as _;
+use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_store::audit::insert_exchange_audit;
+use kubeclaw_store::registry::workload_mapping;
 use kubeclaw_store::registry::{
     valid_workload_namespace, valid_workload_service_account, WorkloadMappingRow,
 };
@@ -484,6 +495,13 @@ impl ReviewCache {
         None
     }
 
+    /// The expiry the cache holds for `key` (no LRU touch, no removal): lets a test pin the lifetime cap.
+    #[doc(hidden)]
+    pub fn expiry_of(&self, key: &[u8; 32]) -> Option<i64> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.map.get(key).map(|entry| entry.exp)
+    }
+
     pub fn insert(&self, key: [u8; 32], username: String, exp: i64, now: i64) {
         if exp <= now {
             return;
@@ -600,6 +618,329 @@ impl ExchangeState {
     }
 }
 
+// ---------- the route (spec §7.1-7.3) ----------
+
+const BODY_MESSAGE: &str =
+    "invalid_request_error: the body must be {\"token\": \"<service account token>\"}";
+const UNKNOWN_RESOURCE: &str = "service-token:unknown";
+
+/// The body must be a JSON object with EXACTLY the key `token` (a string, 1..=8192 bytes): a duplicate (also
+/// case-folded) key, an extra key, a non-object or a non-string `token` is a 400.
+pub fn parse_exchange_body(body: &[u8]) -> Result<String, Reason> {
+    let bad = Reason::InvalidRequest(BODY_MESSAGE);
+    if has_duplicate_top_level_key(body) {
+        return Err(bad);
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return Err(bad);
+    };
+    match (map.len(), map.get("token")) {
+        (1, Some(serde_json::Value::String(t)))
+            if !t.is_empty() && t.len() <= EXCHANGE_TOKEN_MAX_BYTES =>
+        {
+            Ok(t.clone())
+        }
+        _ => Err(bad),
+    }
+}
+
+/// How long a positive review may be served from the cache: never past the SA token's own `exp`, and never longer than
+/// the issued delegation's own maximum (a token with an extended expiry must not stay exchangeable for hours).
+pub fn review_cache_exp(sa_exp: i64, now: i64) -> i64 {
+    sa_exp.min(now.saturating_add(EXCHANGE_MAX_TTL.as_secs() as i64))
+}
+
+/// `text` with the token and each of its dot-separated segments removed: an error from the apiserver client must
+/// never put token material (the request body carries it) into a log line.
+fn scrub(text: &str, token: &str) -> String {
+    let mut out = text.replace(token, "[redacted]");
+    for segment in token.split('.').filter(|s| s.len() >= 8) {
+        out = out.replace(segment, "[redacted]");
+    }
+    out
+}
+
+fn unix_secs(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// A refusal row written with an UNVERIFIED claim (`via` NULL): at most once a minute per `(resource, reason)`.
+async fn record_unverified(
+    state: &GatewayState,
+    principal: Option<Uuid>,
+    resource: &str,
+    reason: &str,
+) {
+    let ex = &state.exchange;
+    match ex.audit.admit(resource, reason, (ex.clock)()) {
+        AuditAdmit::Skip => {}
+        AuditAdmit::Write { suppressed } => {
+            if suppressed > 0 {
+                tracing::warn!(resource = ?resource, reason, suppressed, "unverified exchange refusals suppressed since the last audit row");
+            }
+            if let Err(e) =
+                insert_exchange_audit(&state.pool, principal, resource, "deny", reason, None).await
+            {
+                ex.audit.release(resource, reason);
+                tracing::error!(error = ?e, "writing an exchange refusal audit row failed");
+            }
+        }
+    }
+}
+
+/// A row after a VERIFIED TokenReview: always written (bounded by the failure bucket and the success allowance).
+async fn record_verified(
+    state: &GatewayState,
+    principal: Option<Uuid>,
+    resource: &str,
+    allow: bool,
+    reason: &str,
+    via: &str,
+) -> Result<(), ()> {
+    let verdict = if allow { "allow" } else { "deny" };
+    insert_exchange_audit(&state.pool, principal, resource, verdict, reason, Some(via))
+        .await
+        .map_err(|e| tracing::error!(error = ?e, "writing an exchange audit row failed"))
+}
+
+async fn limited(state: &GatewayState, resource: &str, reason: &str, wait: Duration) -> Reason {
+    record_unverified(state, None, resource, reason).await;
+    Reason::ExchangeRateLimited {
+        retry_after_secs: retry_after_secs(wait),
+    }
+}
+
+pub(crate) async fn handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match run(&state, &headers, body).await {
+        Ok(resp) => resp,
+        Err(reason) => reason.into_response(),
+    }
+}
+
+async fn run(
+    state: &Arc<GatewayState>,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, Reason> {
+    let ex = &state.exchange;
+    // 0. Not wired (a test or a stripped build).
+    let Some(reviewer) = ex.reviewer.clone() else {
+        return Err(Reason::OperationNotConfigured);
+    };
+    // 1. The shared in-flight permit, held across the body read (the read has its own deadline).
+    let _permit = state
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Reason::ConcurrencyCap)?;
+    // 2-3. Capped body, strict shape.
+    let bytes = read_capped_body_with(state, headers, body, EXCHANGE_BODY_CAP_BYTES).await?;
+    let token = parse_exchange_body(&bytes)?;
+    // 4. Pre-check: no apiserver call.
+    let now = unix_secs(SystemTime::now());
+    let claim = match precheck(&token, now) {
+        Ok(claim) => claim,
+        Err(e) => {
+            record_unverified(state, None, UNKNOWN_RESOURCE, e.reason()).await;
+            return Err(Reason::InvalidWorkloadToken);
+        }
+    };
+    // 5. Registered lookup (indexed point query). A pair nobody declares never costs a TokenReview or a limiter key.
+    let pair: PairKey = (claim.namespace.clone(), claim.service_account.clone());
+    let rows = workload_mapping(&state.pool, &pair.0, &pair.1)
+        .await
+        .map_err(internal("exchange registered lookup failed"))?;
+    let Some(first) = rows.first() else {
+        record_unverified(
+            state,
+            None,
+            UNKNOWN_RESOURCE,
+            "precheck_unregistered_workload",
+        )
+        .await;
+        return Err(Reason::InvalidWorkloadToken);
+    };
+    let resource = format!("service-token:{}", first.capability);
+    let claimed_principal = first.principal;
+    let t = (ex.clock)();
+    let hash = token_key(&token);
+    let cached = ex.cache.get(&hash, now); // peeked once: a cache hit is exempt from the failure gate
+                                           // 6. Rate limits. The failure bucket is charged ONLY by failed reviews (clarification (b)).
+    if let Err(wait) = ex.success.check(&pair, t) {
+        return Err(limited(state, &resource, "rate_limited_success", wait).await);
+    }
+    if cached.is_none() {
+        if let Err(wait) = ex.failure.check(&pair, t) {
+            return Err(limited(state, &resource, "rate_limited_failure", wait).await);
+        }
+    }
+    // 7-9. The cache, else the global bucket + TokenReview.
+    let username = match cached {
+        Some(username) => username,
+        None => {
+            let global = ex
+                .global
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .try_take(t);
+            if let Err(wait) = global {
+                return Err(limited(state, &resource, "rate_limited_global", wait).await);
+            }
+            let outcome = match tokio::time::timeout(ex.review_timeout, reviewer.review(&token))
+                .await
+            {
+                Ok(Ok(outcome)) => outcome,
+                // An error or a timeout is a failed MEASUREMENT: 503, never cached, never charged.
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %scrub(&format!("{e:#}"), &token), "TokenReview failed");
+                    record_unverified(state, None, &resource, "review_unavailable").await;
+                    return Err(Reason::TokenReviewUnavailable);
+                }
+                Err(_elapsed) => {
+                    tracing::warn!("TokenReview timed out");
+                    record_unverified(state, None, &resource, "review_unavailable").await;
+                    return Err(Reason::TokenReviewUnavailable);
+                }
+            };
+            if let Err(failure) = validate_review(&outcome, &claim) {
+                ex.failure.charge(&pair, t);
+                tracing::warn!(ns = ?pair.0, sa = ?pair.1, reason = failure.reason(), "workload exchange refused");
+                let reason = format!("{} (unverified claim)", failure.reason());
+                record_unverified(state, claimed_principal, &resource, &reason).await;
+                return Err(Reason::InvalidWorkloadToken);
+            }
+            let username = outcome.username.unwrap_or_default();
+            ex.cache.insert(
+                hash,
+                username.clone(),
+                review_cache_exp(claim.exp, now),
+                now,
+            );
+            username
+        }
+    };
+    // 10. Mapping against the LIVE database with the VERIFIED pair (equal to the claim by validate_review): a disabled
+    // principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
+    let Some((ns, sa)) = parse_sa_username(&username) else {
+        tracing::error!("a verified username did not parse; failing closed");
+        return Err(Reason::Internal);
+    };
+    let via = format!("workload:{ns}/{sa}");
+    let rows = workload_mapping(&state.pool, ns, sa)
+        .await
+        .map_err(internal("exchange mapping failed"))?;
+    let (capability, principal, epoch) = match classify_mapping(&rows) {
+        Mapping::Active {
+            capability,
+            principal,
+            epoch,
+        } => (capability, principal, epoch),
+        Mapping::None => {
+            ex.failure.charge(&pair, t);
+            let _ = record_verified(
+                state,
+                None,
+                UNKNOWN_RESOURCE,
+                false,
+                "mapping_missing",
+                &via,
+            )
+            .await;
+            return Err(Reason::InvalidWorkloadToken);
+        }
+        Mapping::Ambiguous => {
+            tracing::error!(ns = ?ns, sa = ?sa, "a workload pair maps to more than one capability; failing closed");
+            let _ = record_verified(
+                state,
+                None,
+                UNKNOWN_RESOURCE,
+                false,
+                "mapping_ambiguous",
+                &via,
+            )
+            .await;
+            return Err(Reason::Internal);
+        }
+        Mapping::Unprincipled { capability } => {
+            ex.failure.charge(&pair, t);
+            let resource = format!("service-token:{capability}");
+            let _ =
+                record_verified(state, None, &resource, false, "principal_disabled", &via).await;
+            return Err(Reason::PrincipalDisabled);
+        }
+        Mapping::Disabled {
+            capability,
+            principal,
+        } => {
+            ex.failure.charge(&pair, t);
+            let resource = format!("service-token:{capability}");
+            let _ = record_verified(
+                state,
+                Some(principal),
+                &resource,
+                false,
+                "principal_disabled",
+                &via,
+            )
+            .await;
+            return Err(Reason::PrincipalDisabled);
+        }
+    };
+    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp.
+    let Some(window) = exchange_window(SystemTime::now(), claim.exp) else {
+        record_unverified(state, Some(principal), &resource, "precheck_expired").await;
+        return Err(Reason::InvalidWorkloadToken);
+    };
+    let delegation = state
+        .keyring
+        .mint_delegation(
+            &DelegationClaims {
+                sub: principal.to_string(),
+                via: format!("capability:{capability}"),
+                mode: DelegationMode::Service,
+                turn_id: None,
+                channel_instance: None,
+                conversation_ref: None,
+                depth: 1,
+                epoch: Some(epoch),
+                task_id: None,
+            },
+            window.ttl,
+        )
+        .map_err(|e| {
+            tracing::error!(error = ?e, "minting the exchanged delegation failed");
+            Reason::Internal
+        })?;
+    // The credential-issuing path is never unaudited: no audit row, no token.
+    let resource = format!("service-token:{capability}");
+    if record_verified(state, Some(principal), &resource, true, "exchanged", &via)
+        .await
+        .is_err()
+    {
+        return Err(Reason::Internal);
+    }
+    ex.success.charge(&pair, t);
+    // (never log `delegation` or the SA token.)
+    tracing::info!(ns = ?ns, sa = ?sa, capability = ?capability, outcome = "exchanged", "workload token exchanged");
+    let mut resp = Json(serde_json::json!({
+        "token": delegation,
+        "expires_in": window.expires_in,
+        "expires_at": window.expires_at,
+    }))
+    .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,6 +976,40 @@ mod tests {
         let mut p = good();
         p.as_object_mut().unwrap().remove(key);
         p
+    }
+
+    #[test]
+    fn review_cache_exp_caps_the_lifetime() {
+        assert_eq!(
+            review_cache_exp(NOW + 600, NOW),
+            NOW + 600,
+            "a short token keeps its own exp"
+        );
+        assert_eq!(review_cache_exp(NOW + 900, NOW), NOW + 900);
+        assert_eq!(
+            review_cache_exp(NOW + 6 * 3600, NOW),
+            NOW + 900,
+            "an extended-expiry token is capped at 15 min"
+        );
+        assert_eq!(
+            review_cache_exp(i64::MAX, i64::MAX - 5),
+            i64::MAX,
+            "no overflow"
+        );
+    }
+
+    #[test]
+    fn scrub_removes_the_token_and_its_segments() {
+        let t = "aaaaaaaaaa.bbbbbbbbbb.cc";
+        let out = scrub(&format!("bad {t}; payload bbbbbbbbbb; short cc"), t);
+        assert!(
+            !out.contains("aaaaaaaaaa") && !out.contains("bbbbbbbbbb"),
+            "{out}"
+        );
+        assert!(
+            out.contains("short cc"),
+            "segments under 8 bytes are left (they carry nothing): {out}"
+        );
     }
 
     #[test]

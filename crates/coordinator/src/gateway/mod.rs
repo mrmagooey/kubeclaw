@@ -396,6 +396,8 @@ pub struct GatewayState {
     pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
+    /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
+    pub exchange: exchange::ExchangeState,
 }
 
 impl GatewayState {
@@ -433,7 +435,35 @@ impl GatewayState {
             probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
+            exchange: exchange::ExchangeState::new(exchange::system_clock()),
         })
+    }
+
+    /// Wires the TokenReview client (production: `K8sTokenReviewer`). Without one the exchange route is a 404.
+    pub fn with_token_reviewer(mut self, reviewer: Arc<dyn token_review::TokenReviewer>) -> Self {
+        self.exchange.reviewer = Some(reviewer);
+        self
+    }
+
+    /// Test hook: the clock every exchange limiter reads (keeps the reviewer).
+    pub fn with_exchange_clock(mut self, clock: exchange::Clock) -> Self {
+        let (reviewer, timeout) = (self.exchange.reviewer.take(), self.exchange.review_timeout);
+        self.exchange = exchange::ExchangeState::new(clock);
+        self.exchange.reviewer = reviewer;
+        self.exchange.review_timeout = timeout; // order-independent with `with_review_timeout`
+        self
+    }
+
+    /// Test hook (the production value is `exchange::TOKEN_REVIEW_TIMEOUT`).
+    pub fn with_review_timeout(mut self, d: std::time::Duration) -> Self {
+        self.exchange.review_timeout = d;
+        self
+    }
+
+    /// Test hook: free in-flight permits right now (a test waits until the server holds one).
+    #[doc(hidden)]
+    pub fn permits_available(&self) -> usize {
+        self.permits.available_permits()
     }
 
     /// Replaces the capability client (default: `HttpMcpClient`).
@@ -900,7 +930,8 @@ async fn method_not_allowed() -> Response {
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`;
+/// `POST /v1/tasks/:external_id/delegation`, and `POST /v1/service-token` (the workload-identity exchange of a
+/// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
 /// anything else is a 404/405 in the Anthropic error shape.
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
@@ -924,6 +955,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/delegation",
             post(tasks::delegation_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/service-token",
+            post(exchange::handler).fallback(method_not_allowed),
         )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)

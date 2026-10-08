@@ -947,3 +947,33 @@ pub fn gateway_code(body: &str) -> String {
         })
         .unwrap_or_default()
 }
+
+/// An (unsigned) SA-token-shaped JWT. The exchange pre-check never verifies the signature; TokenReview does, and the
+/// integration suites fake TokenReview.
+pub fn sa_token(payload: serde_json::Value) -> String {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    format!(
+        "{}.{}.{}",
+        b64(br#"{"alg":"RS256","kid":"k"}"#),
+        b64(payload.to_string().as_bytes()),
+        b64(b"sig")
+    )
+}
+
+/// Claims of a projected SA token for `system:serviceaccount:<ns>:<sa>`, expiring `expires_in_secs` after the REAL
+/// now (the exchange's unix clock is the real one).
+pub fn sa_claims(
+    namespace: &str,
+    service_account: &str,
+    expires_in_secs: i64,
+) -> serde_json::Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    serde_json::json!({
+        "aud": ["kubeclaw"], "exp": now + expires_in_secs, "iat": now,
+        "sub": format!("system:serviceaccount:{namespace}:{service_account}"),
+    })
+}
