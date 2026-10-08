@@ -1019,6 +1019,9 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
     }
 }
 
+/// Distinguishing text of the coordinator's 409 for a duplicate workload pair (`WORKLOAD_TAKEN_MSG`).
+const WORKLOAD_TAKEN_MARKER: &str = "already declared by another capability";
+
 /// Maps a registry route's (non-2xx) response status to an exit message.
 /// 400's body IS the useful part (the schema/semantic validation failure
 /// naming exactly what was wrong with the manifest), unlike every other
@@ -1026,6 +1029,9 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
 fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::BAD_REQUEST {
         format!("manifest rejected: {body}")
+    } else if status == reqwest::StatusCode::CONFLICT && body.contains(WORKLOAD_TAKEN_MARKER) {
+        // A capability put refused because another capability already declares the workload pair: the body names it.
+        body.trim().to_string()
     } else if status == reqwest::StatusCode::CONFLICT {
         "in use: a channel_instance still references this channel manifest; delete it first"
             .to_string()
@@ -2541,6 +2547,13 @@ mod tests {
     fn a_409_on_a_registry_delete_names_the_in_use_reason() {
         let msg = registry_error_message(reqwest::StatusCode::CONFLICT, "ignored");
         assert!(msg.contains("channel_instance"));
+    }
+
+    #[test]
+    fn a_409_naming_a_taken_workload_pair_surfaces_the_body_not_the_channel_in_use_text() {
+        let body = "workload (namespace, service_account) is already declared by another capability; use a dedicated ServiceAccount per capability";
+        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, body);
+        assert_eq!(msg, body);
     }
 
     #[test]

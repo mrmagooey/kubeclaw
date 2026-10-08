@@ -423,29 +423,66 @@ fn a_token_that_is_not_pod_bound_or_has_the_wrong_audience_or_names_another_serv
         token_json(&env, &wrong_aud)?.0 == 401,
         "wrong audience -> 401"
     );
-    // Another ServiceAccount in the namespace: registered by nobody.
+    // Another ServiceAccount in the namespace, registered by nobody. Kubernetes only binds a token to a Pod that runs
+    // as that same ServiceAccount, so a minimal pod running as `stranger` carries the binding (it need not start).
     let _ = kubectl(&["-n", EXT_NS, "create", "serviceaccount", "stranger"]);
-    let stranger = kubectl(&[
-        "create",
-        "token",
-        "stranger",
-        "-n",
-        EXT_NS,
-        "--audience",
-        "kubeclaw",
-        "--duration",
-        "10m",
-        "--bound-object-kind",
-        "Pod",
-        "--bound-object-name",
-        &pod,
-        "--bound-object-uid",
-        &uid,
-    ])?;
-    ensure!(
-        token_json(&env, stranger.trim())?.0 == 401,
-        "unknown SA -> 401"
-    );
+    let delete_stranger_pod = || {
+        let _ = kubectl(&[
+            "-n",
+            EXT_NS,
+            "delete",
+            "pod",
+            "stranger-pod",
+            "--ignore-not-found",
+            "--wait=false",
+        ]);
+    };
+    delete_stranger_pod();
+    let overrides =
+        r#"{"spec":{"serviceAccountName":"stranger","automountServiceAccountToken":false}}"#;
+    let stranger_result = (|| -> Result<String> {
+        kubectl(&[
+            "-n",
+            EXT_NS,
+            "run",
+            "stranger-pod",
+            "--image=registry.k8s.io/pause:3.10.1",
+            "--image-pull-policy=IfNotPresent",
+            "--restart=Never",
+            &format!("--overrides={overrides}"),
+        ])?;
+        let suid = kubectl(&[
+            "-n",
+            EXT_NS,
+            "get",
+            "pod",
+            "stranger-pod",
+            "-o",
+            "jsonpath={.metadata.uid}",
+        ])?;
+        Ok(kubectl(&[
+            "create",
+            "token",
+            "stranger",
+            "-n",
+            EXT_NS,
+            "--audience",
+            "kubeclaw",
+            "--duration",
+            "10m",
+            "--bound-object-kind",
+            "Pod",
+            "--bound-object-name",
+            "stranger-pod",
+            "--bound-object-uid",
+            suid.trim(),
+        ])?
+        .trim()
+        .to_string())
+    })();
+    delete_stranger_pod();
+    let stranger = stranger_result?;
+    ensure!(token_json(&env, &stranger)?.0 == 401, "unknown SA -> 401");
     // The causes live in the audit rows (unverified rows are limited to one per minute per (resource, reason): poll while
     // re-issuing the refusal so a row written in the last minute by an earlier run cannot hide this one).
     for (resource, like, token) in [
@@ -454,7 +491,7 @@ fn a_token_that_is_not_pod_bound_or_has_the_wrong_audience_or_names_another_serv
         (
             "service-token:unknown",
             "precheck_unregistered_workload",
-            &stranger.trim().to_string(),
+            &stranger,
         ),
     ] {
         wait_until(
