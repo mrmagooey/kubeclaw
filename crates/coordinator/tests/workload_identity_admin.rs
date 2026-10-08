@@ -694,3 +694,43 @@ async fn the_cli_prints_the_rotate_notice_without_a_credential_file_and_surfaces
         mint.stderr
     );
 }
+
+#[tokio::test]
+async fn a_workload_rotate_ignores_ttl_secs_and_a_legacy_rotate_still_validates_it() {
+    let e = env().await;
+    e.put("docs_index", &ext("docs_index")).await;
+    e.put(
+        "legacy",
+        &manifest("legacy", "http://legacy:8080/mcp", None),
+    )
+    .await;
+    e.post("/admin/registry/capabilities/legacy/service-token")
+        .await;
+    let rotate = |name: &'static str| {
+        let e = &e;
+        async move {
+            let r = e
+                .client
+                .post(format!(
+                    "http://{}/admin/registry/capabilities/{name}/service-token/rotate",
+                    e.addr
+                ))
+                .bearer_auth(&e.token)
+                .json(&json!({"ttl_secs": 0}))
+                .send()
+                .await
+                .unwrap();
+            r.status().as_u16()
+        }
+    };
+    assert_eq!(
+        rotate("docs_index").await,
+        200,
+        "a workload rotate mints nothing, so ttl is moot"
+    );
+    assert_eq!(
+        rotate("legacy").await,
+        400,
+        "positive control: the legacy path still validates ttl"
+    );
+}

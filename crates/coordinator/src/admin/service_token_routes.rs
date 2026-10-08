@@ -142,16 +142,21 @@ pub async fn mint_service_token_route(
     }
     // Mint/delete race: the capability may have been deleted (and its
     // principal retired) since the check above. Retire again and 404.
-    if registry::get_capability(&state.pool, &capability)
+    // Mint/put-workload race (spec invariant 9): this re-read happens AFTER the epoch was read, so a put that added
+    // `workload` before the epoch read is seen here (409), and one committing later bumps the epoch, revoking the
+    // token minted below. Not deterministically testable without a hook between the reads.
+    let Some(current) = registry::get_capability(&state.pool, &capability)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
-        .is_none()
-    {
+    else {
         let _ = identity::retire_service_principal(&state.pool, &capability).await;
         return Err((
             StatusCode::NOT_FOUND,
             format!("capability {capability:?} is not registered"),
         ));
+    };
+    if let Some(msg) = workload_mint_refusal(&capability, current.workload.as_ref()) {
+        return Err((StatusCode::CONFLICT, msg));
     }
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, created = svc.created, "admin service-token minted");
@@ -170,12 +175,18 @@ pub async fn rotate_service_token_route(
     require_admin_grant(state.policy.as_ref(), admin, GRANT)
         .await
         .map_err(no_body)?;
-    let ttl = ttl(&body)?;
     refuse_if_disabled(&state, &capability).await?;
-    let workload = registry::get_capability(&state.pool, &capability)
+    // ponytail: a pre-rotate read is only a hint for whether `ttl_secs` is validated up front (a workload rotate
+    // ignores it); the response shape below is decided from the POST-rotate manifest.
+    let hinted_workload = registry::get_capability(&state.pool, &capability)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
         .is_some_and(|m| m.workload.is_some());
+    let early_ttl = if hinted_workload {
+        None
+    } else {
+        Some(ttl(&body)?)
+    };
     let Some(svc) = identity::rotate_service_token_epoch(&state.pool, &capability)
         .await
         .map_err(|e| {
@@ -195,9 +206,20 @@ pub async fn rotate_service_token_route(
     };
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, epoch = svc.token_epoch, "admin service-token rotated");
+    // Read AFTER the rotate (spec invariant 9): a put adding `workload` before this read is seen and no token is
+    // returned; one committing later bumps the epoch again, revoking the token. Not deterministically testable
+    // without a hook between the rotate and this read.
+    let workload = registry::get_capability(&state.pool, &capability)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .is_some_and(|m| m.workload.is_some());
     let token = if workload {
         None
     } else {
+        let ttl = match early_ttl {
+            Some(t) => t,
+            None => ttl(&body)?,
+        };
         let Json(minted) = mint(&state, &capability, svc.id, svc.token_epoch, ttl)?;
         Some(minted.token)
     };
@@ -207,7 +229,6 @@ pub async fn rotate_service_token_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_store::registry::WorkloadDecl;
 
     #[test]
     fn a_workload_capability_refuses_mint_with_the_documented_text_and_a_legacy_one_does_not() {
