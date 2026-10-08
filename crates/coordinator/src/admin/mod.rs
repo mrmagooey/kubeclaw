@@ -34,6 +34,7 @@ mod quota_routes;
 mod registry_routes;
 mod role_routes;
 mod schedule_routes;
+mod service_principal;
 mod service_token_routes;
 mod task_routes;
 mod turn_routes;
@@ -209,6 +210,9 @@ pub struct AdminState {
     pub request_timeout: Duration,
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub background_max_seconds: u64,
+    /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
+    /// (G6a SD4; the `coordinator`, `broker` and `restricted-dns` ServiceAccounts live there).
+    pub kubeclaw_namespace: String,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -237,7 +241,14 @@ impl AdminState {
             sessions: SessionStore::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
+            kubeclaw_namespace: "kubeclaw".to_string(),
         }
+    }
+
+    /// Sets the namespace `put_capability_route` refuses for `workload.namespace` (`main` passes `config.namespace`).
+    pub fn with_kubeclaw_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.kubeclaw_namespace = namespace.into();
+        self
     }
 
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).

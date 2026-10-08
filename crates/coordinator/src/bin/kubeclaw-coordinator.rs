@@ -676,7 +676,8 @@ async fn run_server_inner(
             keyring.clone(),
             turn_control.clone(),
         )
-        .with_background_max_seconds(config.background.max_deadline_seconds),
+        .with_background_max_seconds(config.background.max_deadline_seconds)
+        .with_kubeclaw_namespace(config.namespace.clone()),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

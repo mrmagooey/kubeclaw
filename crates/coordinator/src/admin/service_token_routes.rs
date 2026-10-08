@@ -2,8 +2,8 @@
 //! mint the long-lived service delegation token a capability uses for
 //! background (turn-less) gateway calls. Gated by `admin:capabilities`.
 
+use super::service_principal::ensure_default_buckets;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use crate::quota::{self, QuotaKind};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -17,9 +17,6 @@ const GRANT: &str = "admin:capabilities";
 /// Spec §4.10: default 30 d, max 90 d.
 const DEFAULT_TTL_SECS: u64 = 2_592_000;
 const MAX_TTL_SECS: u64 = 7_776_000;
-/// Default buckets for a NEW service principal: 60 calls, refilling 60/hour.
-const DEFAULT_BUCKET_CAPACITY: f64 = 60.0;
-const DEFAULT_BUCKET_REFILL_PER_SECOND: f64 = 60.0 / 3600.0;
 
 #[derive(Deserialize, Default)]
 pub(crate) struct ServiceTokenRequest {
@@ -90,31 +87,6 @@ async fn refuse_if_disabled(
         Some(s) if s != "active" => Err((StatusCode::CONFLICT, DISABLED_MSG.to_string())),
         _ => Ok(()),
     }
-}
-
-/// Insert-if-absent on EVERY mint/rotate, so a bucket lost to a partial
-/// failure is repaired (no bucket = unmetered) and operator-tuned values are
-/// never overwritten.
-async fn ensure_default_buckets(
-    state: &AdminState,
-    id: uuid::Uuid,
-) -> Result<(), (StatusCode, String)> {
-    for kind in [
-        QuotaKind::LlmCall,
-        QuotaKind::ToolInvocation,
-        QuotaKind::EmbeddingCall,
-    ] {
-        quota::ensure_principal_bucket(
-            &state.pool,
-            id,
-            kind,
-            DEFAULT_BUCKET_CAPACITY,
-            DEFAULT_BUCKET_REFILL_PER_SECOND,
-        )
-        .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    }
-    Ok(())
 }
 
 pub async fn mint_service_token_route(

@@ -51,6 +51,28 @@ pub(crate) fn is_cluster_local_exempt(host: &str) -> bool {
     host.ends_with(".svc.cluster.local")
 }
 
+/// Label-wise parse of an in-cluster Service name: `Some((service, namespace))` ONLY for exactly
+/// `<service>.<namespace>.svc.cluster.local` (5 labels, `service` and `namespace` DNS-1123 labels: lowercase
+/// `[a-z0-9-]`, 1..=63, not starting or ending with `-`). Uppercase, a trailing dot, extra or missing labels and
+/// empty labels are all `None`. Unlike [`is_cluster_local_exempt`] (a suffix test, unchanged) this cannot be spoofed
+/// by `x.ns.svc.cluster.local.attacker.example` or satisfied by a deeper name; G6a's endpoint validation uses it.
+pub fn cluster_local_service_parts(host: &str) -> Option<(&str, &str)> {
+    fn label(s: &str) -> bool {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b.len() <= 63
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+            && b[0] != b'-'
+            && b[b.len() - 1] != b'-'
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let [service, namespace, "svc", "cluster", "local"] = labels.as_slice() else {
+        return None;
+    };
+    (label(service) && label(namespace)).then_some((*service, *namespace))
+}
+
 /// I10: whether a catalog `Host` entry's configured `host`, if it is
 /// already an IP literal, must be denied under the same rule
 /// [`FilteringResolver`] applies to a resolved address -- `Some(true)` to
@@ -339,5 +361,60 @@ mod denied_marker_tests {
             .await
             .expect_err("port 1 has nothing listening");
         assert!(!is_resolver_denied(&err));
+    }
+}
+
+#[cfg(test)]
+mod cluster_local_service_parts_tests {
+    use super::*;
+
+    #[test]
+    fn cluster_local_service_parts_table() {
+        for (host, want) in [
+            ("docs.acme.svc.cluster.local", Some(("docs", "acme"))),
+            ("a-b.c-d.svc.cluster.local", Some(("a-b", "c-d"))),
+            ("0.9.svc.cluster.local", Some(("0", "9"))),
+        ] {
+            assert_eq!(cluster_local_service_parts(host), want, "{host}");
+        }
+        let long = format!("{}.acme.svc.cluster.local", "a".repeat(64));
+        let ok63 = format!("{}.acme.svc.cluster.local", "a".repeat(63));
+        assert!(
+            cluster_local_service_parts(&ok63).is_some(),
+            "63 is the label limit"
+        );
+        for bad in [
+            "",
+            "localhost",
+            "Docs.acme.svc.cluster.local", // uppercase: the caller's parser lower-cases first
+            "docs.acme.SVC.cluster.local",
+            "docs.acme.svc.cluster.local.",  // trailing dot
+            "acme.svc.cluster.local",        // 4 labels: no service label
+            "x.docs.acme.svc.cluster.local", // 6 labels
+            ".acme.svc.cluster.local",       // empty service
+            "docs..svc.cluster.local",       // empty namespace
+            "do_cs.acme.svc.cluster.local",  // not a DNS character
+            "-docs.acme.svc.cluster.local",
+            "docs-.acme.svc.cluster.local",
+            "docs.acme.svc.cluster.example",
+            "docs.acme.svc.cluster.local.attacker.example",
+            long.as_str(),
+        ] {
+            assert_eq!(cluster_local_service_parts(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_suffix_exemption_is_unchanged_by_the_label_wise_helper() {
+        // Task 3 adds a helper next to the suffix test and does not touch it (the broker's behaviour does not move).
+        assert!(is_cluster_local_exempt("a.b.svc.cluster.local"));
+        assert!(
+            is_cluster_local_exempt("x.y.z.svc.cluster.local"),
+            "the suffix test still accepts what the helper refuses"
+        );
+        assert!(!is_cluster_local_exempt(
+            "a.svc.cluster.local.attacker.example"
+        ));
+        assert!(!is_cluster_local_exempt("example.com"));
     }
 }

@@ -276,16 +276,17 @@ pub async fn delete_tool_route(
 
 // ---------- capabilities ----------
 
-/// R3. NOTE: `endpoint` itself is not validated here -- no allowlist, no
-/// scheme/host check, nothing. Its safety rests entirely on the
-/// coordinator-egress `NetworkPolicy` (e2e/manifests/coordinator.yaml,
-/// selector `kubeclaw.io/role: capability`), which is what actually
-/// constrains where the coordinator can dial at runtime. An edit to that
-/// policy silently widens what `admin:capabilities` can point `endpoint`
-/// at -- this function would keep accepting it with no error.
+const WORKLOAD_TAKEN_MSG: &str = "workload (namespace, service_account) is already declared by another capability; use a dedicated ServiceAccount per capability";
+
+/// R3. `endpoint` is validated on PUT for the scheme (every manifest) and, for a manifest that declares `workload`
+/// (G6a), the host must be exactly `<svc>.<workload.namespace>.svc.cluster.local` and `workload.namespace` may not
+/// be the coordinator's own namespace. A LEGACY manifest's host is still not checked: its safety rests on the
+/// coordinator-egress `NetworkPolicy` (deploy/base/coordinator.yaml, selector `kubeclaw.io/role: capability`), which
+/// is what actually constrains where the coordinator can dial at runtime. Stored manifests are never re-validated (R216).
 fn validate_capability_manifest(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
+    kubeclaw_namespace: &str,
 ) -> Result<CapabilityManifest, String> {
     validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
     let manifest: CapabilityManifest = serde_json::from_value(body.clone())
@@ -321,6 +322,17 @@ fn validate_capability_manifest(
     if !claim_errs.is_empty() {
         return Err(claim_errs.join("; "));
     }
+    let endpoint_errs = validation::endpoint_errors(&manifest.endpoint, manifest.workload.as_ref());
+    if !endpoint_errs.is_empty() {
+        return Err(endpoint_errs.join("; "));
+    }
+    if let Some(w) = &manifest.workload {
+        if w.namespace == kubeclaw_namespace {
+            return Err(format!(
+                "workload.namespace must not be the kubeclaw namespace {kubeclaw_namespace:?}; a capability that runs there uses the legacy manual service-token path"
+            ));
+        }
+    }
     Ok(manifest)
 }
 
@@ -331,7 +343,7 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
     };
     tracing::info!(
         admin = %principal.0, kind = "capability", name = %m.name, action = "put",
-        outcome = outcome_str, image = %m.image,
+        outcome = outcome_str, image = %m.image, workload = ?m.workload,
         "admin registry put"
     );
     if let PutOutcome::Updated {
@@ -377,7 +389,7 @@ pub async fn put_capability_route(
         .await
         .map_err(no_body)?;
 
-    let manifest = validate_capability_manifest(&body, &state.catalog)
+    let manifest = validate_capability_manifest(&body, &state.catalog, &state.kubeclaw_namespace)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.name != name {
         return Err((
@@ -391,18 +403,42 @@ pub async fn put_capability_route(
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
-    let outcome = registry::put_capability(&state.pool, &manifest)
-        .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let outcome = match registry::put_capability(&state.pool, &manifest).await {
+        Ok(o) => o,
+        Err(e) if e.downcast_ref::<registry::WorkloadTaken>().is_some() => {
+            return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()));
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, capability = ?manifest.name, "capability put failed");
+            return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+    };
     let status = match outcome {
         PutOutcome::Created => StatusCode::CREATED,
         PutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_capability_put(&principal, &manifest, &outcome);
-    Ok(put_response(
-        status,
-        validation::identity_claims_warnings(manifest.identity_claims.as_ref()),
-    ))
+    let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
+    if manifest.workload.is_some() {
+        // The principal was created by the put itself; the default buckets are (re)ensured here (spec §6.4): no
+        // bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.
+        let svc = kubeclaw_store::identity::create_service_principal(&state.pool, &manifest.name)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = ?e, capability = ?manifest.name, "workload principal lookup after put failed");
+                no_body(StatusCode::INTERNAL_SERVER_ERROR)
+            })?;
+        super::service_principal::ensure_default_buckets(&state, svc.id).await?;
+        let principal_status =
+            kubeclaw_store::identity::service_principal_status(&state.pool, &manifest.name)
+                .await
+                .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        warnings.extend(validation::workload_warnings(
+            &manifest.name,
+            principal_status.as_deref(),
+        ));
+    }
+    Ok(put_response(status, warnings))
 }
 
 pub async fn get_capability_route(

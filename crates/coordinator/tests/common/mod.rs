@@ -317,6 +317,35 @@ pub async fn spawn_admin_server_with(
     .await
 }
 
+/// Like `spawn_admin_server`, but the coordinator's own namespace (the value `workload.namespace` may not take) is
+/// `namespace`. (G6a: `KUBECLAW_NAMESPACE` in production.)
+pub async fn spawn_admin_server_with_namespace(
+    pool: PgPool,
+    namespace: &str,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(Catalog::default()),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_kubeclaw_namespace(namespace),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
 /// Like `spawn_admin_server`, but the admin surface reads/cancels the given `TurnControl`
 /// (the SAME registry a test also drives directly).
 pub async fn spawn_admin_server_with_turns(
