@@ -70,3 +70,19 @@ roleRef:
   kind: Role
   name: coordinator-jobs
   apiGroup: rbac.authorization.k8s.io
+---
+# G6a: TokenReview for the workload-identity exchange (POST /v1/service-token). `system:auth-delegator` is cluster-wide,
+# so it validates ServiceAccounts of ANY namespace. It grants `create` on `tokenreviews` and (a superset the coordinator
+# does not use) `subjectaccessreviews`; a narrower custom ClusterRole is a G6b candidate. The subject carries no
+# `namespace` in base, like the `kubeclaw-restricted-dns` binding: kustomize's namespace transformer supplies it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-coordinator-auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: coordinator
+roleRef:
+  kind: ClusterRole
+  name: system:auth-delegator
+  apiGroup: rbac.authorization.k8s.io

@@ -1,0 +1,54 @@
+# Reference NetworkPolicy for a capability's OWN namespace (docs/specs/2026-10-07-v2-workload-identity.md §12.3).
+# A TEMPLATE, not part of any kustomization: the chart or operator applies it in the capability namespace after replacing
+# the two placeholders (KUBECLAW_NS = the kubeclaw namespace, CAPABILITY_PORT = the port the Service targets) and adding
+# the chart's OWN storage egress. Because it selects the pod for Egress, everything not listed is denied -- including the
+# model providers: "LLM only through the gateway" holds for this namespace ONLY while this policy (or an equivalent) is
+# applied. KubeClaw's own workload egress policy does not apply outside the kubeclaw namespace (risk 215).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-capability
+  # namespace: <the capability namespace>
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/role: capability
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # the kubeclaw coordinator dialling the capability endpoint
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: KUBECLAW_NS
+          podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: CAPABILITY_PORT
+  egress:
+    # the kubeclaw broker: gateway route, /keys, exchange
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: KUBECLAW_NS
+          podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 8443
+    # cluster DNS (this pod uses its namespace's normal resolver)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # the chart adds its OWN storage egress here (Postgres, Redis, a vector DB, ...)

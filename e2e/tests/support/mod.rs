@@ -88,9 +88,14 @@ pub fn kubectl_run_rm(args: &[&str]) -> Result<String> {
 }
 
 pub fn kubectl_apply(yaml: &str) -> Result<()> {
+    kubectl_apply_in(NAMESPACE, yaml)
+}
+
+/// `kubectl apply -n <namespace> -f -` (the G6a capability lives in its OWN namespace).
+pub fn kubectl_apply_in(namespace: &str, yaml: &str) -> Result<()> {
     use std::io::Write;
     let mut child = kubectl_cmd()
-        .args(["apply", "-n", NAMESPACE, "-f", "-"])
+        .args(["apply", "-n", namespace, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1324,12 +1329,16 @@ pub struct PortForward {
 
 impl PortForward {
     pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
+        Self::start_in(NAMESPACE, service, remote_port)
+    }
+
+    pub fn start_in(namespace: &str, service: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
         let child = kubectl_cmd()
             .args([
                 "port-forward",
                 "-n",
-                NAMESPACE,
+                namespace,
                 &format!("svc/{service}"),
                 &format!("{local_port}:{remote_port}"),
             ])
@@ -1344,7 +1353,7 @@ impl PortForward {
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "HARNESS_BROKEN: kubectl port-forward to svc/{service}:{remote_port} never \
+                    "HARNESS_BROKEN: kubectl port-forward to {namespace}/svc/{service}:{remote_port} never \
                      accepted a local connection on 127.0.0.1:{local_port}"
                 );
             }
@@ -2690,4 +2699,53 @@ impl AdminSession {
         serde_json::from_str(&out)
             .with_context(|| format!("kubeclaw-admin {args:?} stdout was not JSON: {out}"))
     }
+}
+
+/// `POST http://127.0.0.1:<broker_local_port>/kubeclaw-gateway/v1/service-token` with `{"token": <sa_token>}` through a
+/// port-forward to the BROKER (workloads reach the gateway only through its passthrough route). Status and parsed body.
+pub fn exchange_via_broker(broker_local_port: u16, sa_token: &str) -> Result<(u16, serde_json::Value)> {
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://127.0.0.1:{broker_local_port}/kubeclaw-gateway/v1/service-token"))
+        .json(&serde_json::json!({ "token": sa_token }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST /v1/service-token through the broker's kubeclaw-gateway route")?;
+    let status = resp.status().as_u16();
+    let text = resp.text().context("reading the exchange response body")?;
+    Ok((status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)))
+}
+
+/// Fails fast with the instruction when the cluster predates G6a (the overlay and the images are applied only at
+/// cluster-up): the coordinator's `system:auth-delegator` binding, the `coordinator-egress` capability-namespace peer,
+/// the exchange route on the DEPLOYED coordinator image and the `capability-external:e2e` image.
+pub fn workload_identity_configured(_session: &AdminSession) -> Result<()> {
+    let can = kubectl(&["auth", "can-i", "create", "tokenreviews.authentication.k8s.io", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    ensure!(
+        can.trim() == "yes",
+        "PRECONDITION: the coordinator ServiceAccount cannot create tokenreviews (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
+    );
+    let egress = kubectl(&["-n", NAMESPACE, "get", "networkpolicy", "coordinator-egress", "-o", "json"])?;
+    ensure!(
+        egress.contains("kubeclaw.io/capability-namespace"),
+        "PRECONDITION: coordinator-egress has no capability-namespace peer: this cluster predates G6a -- `cd e2e && ./cluster-up.sh`"
+    );
+    let inspect = Command::new("timeout")
+        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect capability-external:e2e --format ok"])
+        .output()
+        .context("running `minikube ssh` to look for capability-external:e2e")?;
+    ensure!(
+        inspect.status.success(),
+        "PRECONDITION: the image capability-external:e2e is missing from the cluster's docker daemon -- run `cd e2e && ./cluster-up.sh`"
+    );
+    // The deployed coordinator serves the route: GET through the broker is the gateway's 405, a stale image's is a 404.
+    let pf = PortForward::start("broker", 8443)?;
+    let status = reqwest::blocking::get(format!("http://127.0.0.1:{}/kubeclaw-gateway/v1/service-token", pf.local_port))
+        .context("GET /v1/service-token through the broker")?
+        .status()
+        .as_u16();
+    ensure!(
+        status == 405,
+        "PRECONDITION: GET /kubeclaw-gateway/v1/service-token answered {status}, want 405: the deployed coordinator image predates G6a -- `cd e2e && ./cluster-up.sh`"
+    );
+    Ok(())
 }

@@ -16,6 +16,7 @@ members = [
     "reference/fake-llm",
     "reference/capability-echo",
     "reference/capability-summarise",
+    "reference/capability-external",
     "reference/channel-web",
     "reference/channel-matrix",
     "reference/tcp-echo",

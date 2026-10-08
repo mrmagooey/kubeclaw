@@ -1,0 +1,77 @@
+# G6a e2e vehicle (docs/specs/2026-10-07-v2-workload-identity.md §17.3): a capability installed the way a third-party chart
+# would -- in ITS OWN namespace, under a DEDICATED ServiceAccount, with a projected ServiceAccount token (audience
+# `kubeclaw`, 600 s) and NO automounted default token. NOT in e2e/manifests/kustomization.yaml: the test creates the
+# namespace, labels it, applies this file and the reference NetworkPolicy (deploy/reference/) rendered for this cluster.
+# The pod carries `kubeclaw.io/role: capability` (what the coordinator's egress peer selects) and deliberately NOT
+# `kubeclaw.io/workload` (KubeClaw's workload egress policy selects the kubeclaw namespace only).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: capability-external
+  namespace: kubeclaw-e2e-ext
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: capability-external
+  namespace: kubeclaw-e2e-ext
+  labels:
+    app: capability-external
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: capability-external
+  template:
+    metadata:
+      labels:
+        app: capability-external
+        kubeclaw.io/role: capability
+    spec:
+      serviceAccountName: capability-external
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 65532   # the projected token file is group-readable for the nonroot image user
+      containers:
+        - name: capability-external
+          image: capability-external:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KUBECLAW_BROKER_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            - name: KUBECLAW_HTTP_BIND
+              value: "0.0.0.0:8080"
+          volumeMounts:
+            - name: kubeclaw-token
+              mountPath: /var/run/secrets/kubeclaw
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+      volumes:
+        - name: kubeclaw-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: kubeclaw
+                  expirationSeconds: 600
+                  path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: capability-external
+  namespace: kubeclaw-e2e-ext
+  labels:
+    app: capability-external
+spec:
+  selector:
+    app: capability-external
+  ports:
+    - port: 8080
+      targetPort: 8080

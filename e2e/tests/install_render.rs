@@ -1061,3 +1061,85 @@ fn the_coordinator_declares_the_gateway_port_env_and_service_port() {
         );
     }
 }
+
+// ---- G6a workload identity (docs/specs/2026-10-07-v2-workload-identity.md §12, §13) ----
+
+fn docs_of<'a>(rendered: &'a str, kind: &str) -> Vec<&'a str> {
+    rendered
+        .split("\n---")
+        .filter(|d| d.lines().any(|l| l == format!("kind: {kind}")))
+        .collect()
+}
+
+#[test]
+fn the_coordinator_egress_admits_capability_pods_in_labelled_namespaces_with_one_added_peer() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let doc = policy_doc(&rendered, "coordinator-egress");
+        let r = rules(doc, "egress");
+        let capability_rules: Vec<&String> = r.iter().filter(|rule| rule.contains("kubeclaw.io/role: capability")).collect();
+        assert_eq!(capability_rules.len(), 1, "{path}: exactly one capability rule: {r:?}");
+        let rule = capability_rules[0];
+        // One rule, two peers: the same-namespace pods (as before) OR labelled namespaces' pods (namespaceSelector AND
+        // podSelector in ONE peer, so a label alone never opens a non-capability pod).
+        assert_eq!(rule.matches("- podSelector:").count(), 1, "{path}: the legacy same-namespace peer: {rule}");
+        assert_eq!(rule.matches("- namespaceSelector:").count(), 1, "{path}: the new peer: {rule}");
+        assert!(rule.contains("kubeclaw.io/capability-namespace: \"true\""), "{path}: {rule}");
+        assert_eq!(rule.matches("kubeclaw.io/role: capability").count(), 2, "{path}: both peers select role=capability: {rule}");
+        assert!(!rule.contains("ports:"), "{path}: any port, as the same-namespace peer already is: {rule}");
+        assert!(!rule.contains("ipBlock"), "{path}");
+        assert_eq!(doc.matches("capability-namespace").count(), 1, "{path}: no other rule mentions the label");
+    }
+}
+
+#[test]
+fn the_coordinator_is_bound_to_system_auth_delegator_and_the_e2e_binding_is_renamed() {
+    let prod = kustomize("deploy/overlays/production");
+    let bindings: Vec<&str> = docs_of(&prod, "ClusterRoleBinding").into_iter().filter(|d| d.contains("auth-delegator")).collect();
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    let b = bindings[0];
+    assert_eq!(top_level_name(b), "kubeclaw-coordinator-auth-delegator");
+    for needle in ["kind: ServiceAccount", "name: coordinator", "namespace: kubeclaw", "kind: ClusterRole", "name: system:auth-delegator", "apiGroup: rbac.authorization.k8s.io"] {
+        assert!(b.contains(needle), "production binding lacks {needle:?}: {b}");
+    }
+    assert!(!prod.contains("auth-delegator-e2e"), "the -e2e rename is an e2e-overlay setting only");
+    // SD14: kustomize rewrote the subject namespace; the e2e overlay renames the cluster-scoped object (collision) and
+    // leaves the built-in roleRef alone.
+    let e2e = kustomize("e2e/manifests");
+    let b = docs_of(&e2e, "ClusterRoleBinding").into_iter().find(|d| d.contains("auth-delegator")).expect("e2e binding");
+    assert_eq!(top_level_name(b), "kubeclaw-coordinator-auth-delegator-e2e");
+    assert!(b.contains("namespace: kubeclaw-e2e") && b.contains("name: system:auth-delegator"), "{b}");
+    assert!(!b.contains("name: system:auth-delegator-e2e"), "{b}");
+}
+
+#[test]
+fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_vehicle_is_not_in_the_overlay() {
+    let text = std::fs::read_to_string(repo_root().join("deploy/reference/capability-namespace-networkpolicy.yaml")).expect("reference policy");
+    for placeholder in ["KUBECLAW_NS", "CAPABILITY_PORT"] {
+        assert!(text.contains(placeholder), "template placeholder {placeholder}");
+    }
+    let rendered = text.replace("KUBECLAW_NS", "kubeclaw-e2e").replace("CAPABILITY_PORT", "8080");
+    for needle in [
+        "name: kubeclaw-capability",
+        "kubeclaw.io/role: capability",
+        "policyTypes: [Ingress, Egress]",
+        "app: coordinator",
+        "app: broker",
+        "port: 8443",
+        "k8s-app: kube-dns",
+        "port: 8080",
+    ] {
+        assert!(rendered.contains(needle), "{needle}");
+    }
+    assert_eq!(rendered.matches("kubernetes.io/metadata.name: kubeclaw-e2e").count(), 2, "coordinator ingress + broker egress");
+    assert!(!rendered.contains("ipBlock") && !rendered.contains("restricted-dns"), "this pod uses its namespace's normal resolver");
+    assert!(!rendered.contains("KUBECLAW_NS") && !rendered.contains("CAPABILITY_PORT"));
+    // Not shipped by any render: a template the chart or operator applies; the e2e test applies a rendered copy.
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let r = kustomize(path);
+        assert!(!r.contains("name: kubeclaw-capability"), "{path}");
+        assert!(!r.contains("capability-external"), "{path}: the vehicle is applied by the test, not the overlay");
+    }
+    let base = std::fs::read_to_string(repo_root().join("deploy/base/kustomization.yaml")).unwrap();
+    assert!(!base.contains("reference"), "deploy/base must not include the reference policy");
+}

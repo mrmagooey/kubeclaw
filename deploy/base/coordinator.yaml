@@ -263,14 +263,20 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
-    # Capabilities (architecture §3: "T2 low | capability-<name> | ... |
-    # ingress ALLOW <- coordinator"). No capability pod exists until M2b —
-    # this clause is real production policy that currently matches nothing,
-    # not a placeholder, the same documented gap
-    # deploy/base/networkpolicy.yaml already carries for its own
-    # coordinator-shaped clauses.
+    # Capabilities (architecture §3: "T2 low | capability-<name> | ... | ingress ALLOW <- coordinator"). ONE rule, two
+    # peers (peers under one `to` are an OR): capability pods in THIS namespace, and -- G6a -- capability pods in any
+    # namespace the operator labelled `kubeclaw.io/capability-namespace: "true"` (a capability installed by its own chart
+    # in its own namespace). The second peer is namespaceSelector AND podSelector, so the label alone opens nothing but
+    # pods that also carry `kubeclaw.io/role: capability`. The namespace is a trust boundary (docs/INSTALL.md). Any port,
+    # as the same-namespace peer already is.
     - to:
         - podSelector:
+            matchLabels:
+              kubeclaw.io/role: capability
+        - namespaceSelector:
+            matchLabels:
+              kubeclaw.io/capability-namespace: "true"
+          podSelector:
             matchLabels:
               kubeclaw.io/role: capability
     # Restricted DNS: the coordinator is T0, so it does not inherit the
