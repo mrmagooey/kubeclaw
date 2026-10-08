@@ -3416,3 +3416,60 @@ mod connect_tests {
         );
     }
 }
+
+async fn post_with_token(broker: SocketAddr, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .header("x-kubeclaw-token", token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_mint_until_token_is_honoured_for_its_credentials_refused_for_others_and_refused_after_its_exp(
+) {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mint = |creds: &[&str], exp: i64| {
+        let creds: Vec<CredentialId> = creds.iter().map(|c| CredentialId(c.to_string())).collect();
+        keyring
+            .mint_until("capability:docs", "svc-uuid", &creds, exp)
+            .unwrap()
+    };
+    let good = mint(&["up"], now + 60);
+    let other_entry = mint(&["some-other-credential"], now + 60);
+    let expired = mint(&["up"], now - 1);
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+
+    let ok = post_with_token(broker, &good).await;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = ok.json().await.unwrap();
+    assert_eq!(
+        echoed["authorization"], "Bearer s3cr3t-upstream-key",
+        "the broker stamped the secret"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        post_with_token(broker, &other_entry).await.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a valid token that does not name `up` is `credential not authorized`"
+    );
+    assert_eq!(
+        post_with_token(broker, &expired).await.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "after exp"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "neither refused token reached the upstream"
+    );
+}

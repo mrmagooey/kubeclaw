@@ -552,7 +552,20 @@ impl KeyRing {
         creds: &[CredentialId],
         ttl: Duration,
     ) -> anyhow::Result<String> {
-        let exp = Self::expiry_secs(ttl)?;
+        self.mint_until(workload, principal, creds, Self::expiry_secs(ttl)?)
+    }
+
+    /// Like `mint`, but the caller states the absolute expiry (unix seconds). The G6b exchange hands it the SAME
+    /// `expires_at` it reports in the response, so the token's `exp` and the stated instant are one integer and there
+    /// is no second clock read. The caller owns the sanity of `exp` (the exchange derives it from the ServiceAccount
+    /// token's own `exp`, bounded to 15 minutes); `verify` enforces it with zero leeway.
+    pub fn mint_until(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        exp: i64,
+    ) -> anyhow::Result<String> {
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
@@ -2361,5 +2374,79 @@ mod tests {
                 .is_ok(),
             "a plain turn token still verifies"
         );
+    }
+
+    #[test]
+    fn mint_until_signs_exactly_the_given_exp_and_claims() {
+        let ring = KeyRing::generate("k1");
+        let exp = 1_900_000_000; // a fixed instant in the future: the argument is used as given
+        let principal = "00000000-0000-0000-0000-000000000007";
+        let token = ring
+            .mint_until(
+                "capability:docs",
+                principal,
+                &[CredentialId("a".into()), CredentialId("b".into())],
+                exp,
+            )
+            .unwrap();
+        assert_eq!(
+            ring.verify(&token).unwrap(),
+            Claims {
+                sub: principal.into(),
+                workload: "capability:docs".into(),
+                creds: vec!["a".into(), "b".into()],
+                exp,
+                typ: TYP_BROKER.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn mint_is_mint_until_with_the_ttl_expiry() {
+        let ring = KeyRing::generate("k1");
+        let t0 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let token = ring.mint("w", "p", &[], Duration::from_secs(60)).unwrap();
+        let exp = ring.verify(&token).unwrap().exp;
+        assert!(
+            (t0 + 59..=t0 + 61).contains(&exp),
+            "ttl 60 s: exp {exp} vs now {t0}"
+        );
+    }
+
+    #[test]
+    fn mint_until_a_past_exp_is_refused_by_verify_and_a_delegation_is_not_a_broker_token() {
+        let ring = KeyRing::generate("k1");
+        let past = ring
+            .mint_until("w", "p", &[CredentialId("a".into())], 1)
+            .unwrap();
+        assert!(
+            ring.verify(&past).is_err(),
+            "expired: the broker would answer 401"
+        );
+        let delegation = ring
+            .mint_delegation(
+                &DelegationClaims {
+                    sub: "p".into(),
+                    via: "capability:docs".into(),
+                    mode: DelegationMode::Service,
+                    turn_id: None,
+                    channel_instance: None,
+                    conversation_ref: None,
+                    depth: 1,
+                    epoch: Some(0),
+                    task_id: None,
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(
+            ring.verify(&delegation).is_err(),
+            "typ delegation is refused on the credential path"
+        );
+        let ok = ring.mint_until("w", "p", &[], 4_000_000_000).unwrap();
+        assert!(ring.verify(&ok).is_ok(), "positive control");
     }
 }
