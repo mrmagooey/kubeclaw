@@ -478,6 +478,32 @@ enum ServiceTokenAction {
     },
 }
 
+/// What `capability service-token mint|rotate` printed from the server's reply (G6a): a token (written once to stdout
+/// or `--credential-out`) or, for a workload capability's rotate, a one-line notice and NO credential.
+#[derive(Debug, PartialEq, Eq)]
+enum ServiceTokenOutput {
+    Token(String),
+    Notice(String),
+}
+
+fn service_token_output(
+    capability: &str,
+    body: &serde_json::Value,
+) -> anyhow::Result<ServiceTokenOutput> {
+    if let Some(token) = body["token"].as_str() {
+        return Ok(ServiceTokenOutput::Token(token.to_string()));
+    }
+    if body["rotated"] == true {
+        let epoch = body["epoch"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("service-token response carried no epoch"))?;
+        return Ok(ServiceTokenOutput::Notice(format!(
+            "rotated svc:{capability} to epoch {epoch}; the workload re-exchanges for a fresh token"
+        )));
+    }
+    anyhow::bail!("service-token response carried no token")
+}
+
 fn service_token_request(ttl_secs: Option<u64>) -> serde_json::Value {
     match ttl_secs {
         Some(t) => serde_json::json!({ "ttl_secs": t }),
@@ -1724,10 +1750,10 @@ async fn run() -> anyhow::Result<()> {
             }
             let parsed: serde_json::Value =
                 serde_json::from_str(&response_body).context("parsing service-token response")?;
-            let minted = parsed["token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("service-token response carried no token"))?;
-            output_credential(minted, &credential_out)?;
+            match service_token_output(&capability, &parsed)? {
+                ServiceTokenOutput::Token(minted) => output_credential(&minted, &credential_out)?,
+                ServiceTokenOutput::Notice(notice) => println!("{notice}"),
+            }
         }
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
@@ -3007,6 +3033,29 @@ mod tests {
             let mut full = vec!["kubeclaw-admin", "--url", "http://x"];
             full.extend(args.clone());
             assert!(Cli::try_parse_from(full).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn service_token_output_distinguishes_a_token_from_the_workload_rotate_notice() {
+        assert_eq!(
+            service_token_output("docs", &serde_json::json!({"token": "abc"})).unwrap(),
+            ServiceTokenOutput::Token("abc".into())
+        );
+        assert_eq!(
+            service_token_output("docs", &serde_json::json!({"rotated": true, "epoch": 4}))
+                .unwrap(),
+            ServiceTokenOutput::Notice(
+                "rotated svc:docs to epoch 4; the workload re-exchanges for a fresh token".into()
+            )
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"rotated": true}),
+            serde_json::json!({"rotated": false, "epoch": 1}),
+            serde_json::json!({"token": 5}),
+        ] {
+            assert!(service_token_output("docs", &bad).is_err(), "{bad}");
         }
     }
 }

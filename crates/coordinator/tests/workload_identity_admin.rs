@@ -491,3 +491,206 @@ async fn the_refused_namespace_follows_the_coordinators_own_namespace() {
     );
     assert_eq!(e.put("own", &other).await.0, 201);
 }
+
+// ---------- Task 4: mint / rotate ----------
+
+impl Env {
+    async fn post(&self, path: &str) -> (u16, String) {
+        let r = self
+            .client
+            .post(format!("http://{}{path}", self.addr))
+            .bearer_auth(&self.token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap_or_default())
+    }
+}
+
+const MINT_REFUSED: &str = "capability \"docs_index\" declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens";
+
+#[tokio::test]
+async fn mint_is_refused_for_a_workload_capability_and_unchanged_for_a_legacy_one() {
+    let e = env().await;
+    e.put("docs_index", &ext("docs_index")).await;
+    e.put(
+        "legacy",
+        &manifest("legacy", "http://legacy:8080/mcp", None),
+    )
+    .await;
+    let (s, text) = e
+        .post("/admin/registry/capabilities/docs_index/service-token")
+        .await;
+    assert_eq!((s, text.as_str()), (409, MINT_REFUSED));
+    assert_eq!(
+        e.epoch("docs_index").await,
+        Some(0),
+        "a refused mint changes nothing"
+    );
+    // Positive control: the legacy capability mints a token as before.
+    let (s, text) = e
+        .post("/admin/registry/capabilities/legacy/service-token")
+        .await;
+    assert_eq!(s, 200, "{text}");
+    assert!(serde_json::from_str::<Value>(&text).unwrap()["token"]
+        .as_str()
+        .is_some_and(|t| t.matches('.').count() == 2));
+    // Removing `workload` re-enables manual mint (and bumps the epoch, SD6).
+    assert_eq!(
+        e.put(
+            "docs_index",
+            &manifest("docs_index", "http://docs-index:8080/mcp", None)
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(e.epoch("docs_index").await, Some(1));
+    assert_eq!(
+        e.post("/admin/registry/capabilities/docs_index/service-token")
+            .await
+            .0,
+        200
+    );
+    // An unknown capability is still a 404 (not a 409).
+    assert_eq!(
+        e.post("/admin/registry/capabilities/nobody/service-token")
+            .await
+            .0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn rotate_bumps_the_epoch_and_returns_no_token_for_a_workload_capability() {
+    let e = env().await;
+    e.put("docs_index", &ext("docs_index")).await;
+    e.put(
+        "legacy",
+        &manifest("legacy", "http://legacy:8080/mcp", None),
+    )
+    .await;
+    let (s, text) = e
+        .post("/admin/registry/capabilities/docs_index/service-token/rotate")
+        .await;
+    assert_eq!(s, 200, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"rotated": true, "epoch": 1})
+    );
+    assert_eq!(e.epoch("docs_index").await, Some(1));
+    let (_, text) = e
+        .post("/admin/registry/capabilities/docs_index/service-token/rotate")
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({"rotated": true, "epoch": 2}),
+        "each rotate bumps once"
+    );
+    // Legacy: the first mint creates the principal, rotate then returns a token and ONLY a token.
+    e.post("/admin/registry/capabilities/legacy/service-token")
+        .await;
+    let (s, text) = e
+        .post("/admin/registry/capabilities/legacy/service-token/rotate")
+        .await;
+    assert_eq!(s, 200);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["token"],
+        "the legacy body is unchanged"
+    );
+    assert_eq!(e.epoch("legacy").await, Some(1));
+}
+
+#[tokio::test]
+async fn adding_workload_revokes_a_manually_minted_token_and_changing_the_pair_bumps_again() {
+    let e = env().await;
+    e.put(
+        "rag",
+        &manifest("rag", "http://rag.acme.svc.cluster.local/mcp", None),
+    )
+    .await;
+    let (s, _) = e
+        .post("/admin/registry/capabilities/rag/service-token")
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(e.epoch("rag").await, Some(0));
+    let with = |sa: &str| {
+        manifest(
+            "rag",
+            "http://rag.acme.svc.cluster.local/mcp",
+            Some(("acme", sa)),
+        )
+    };
+    e.put("rag", &with("rag")).await;
+    assert_eq!(
+        e.epoch("rag").await,
+        Some(1),
+        "absent -> set revokes the manual token (clarification (d))"
+    );
+    e.put("rag", &with("rag")).await;
+    assert_eq!(
+        e.epoch("rag").await,
+        Some(1),
+        "an identical re-put does not"
+    );
+    e.put("rag", &with("rag2")).await;
+    assert_eq!(e.epoch("rag").await, Some(2), "a changed pair does");
+}
+
+// Multi-thread flavor is REQUIRED: `common::run_cli` blocks the test thread while the admin server runs on the same
+// runtime; on the default current-thread runtime the CLI times out (as `admin_cli.rs` does for its CLI tests).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_prints_the_rotate_notice_without_a_credential_file_and_surfaces_the_mint_conflict()
+{
+    let e = env().await;
+    e.put("docs_index", &ext("docs_index")).await;
+    let url = format!("http://{}", e.addr);
+    let out = std::env::temp_dir().join(format!("kubeclaw-wi-cred-{}", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let rotate = common::run_cli(
+        &[
+            "--url",
+            &url,
+            "capability",
+            "service-token",
+            "rotate",
+            "docs_index",
+            "--token",
+            &e.token,
+            "--credential-out",
+            out.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(rotate.status_ok, "{}", rotate.stderr);
+    assert_eq!(
+        rotate.stdout,
+        "rotated svc:docs_index to epoch 1; the workload re-exchanges for a fresh token"
+    );
+    assert!(
+        !out.exists(),
+        "no credential file is written for a workload capability"
+    );
+    let mint = common::run_cli(
+        &[
+            "--url",
+            &url,
+            "capability",
+            "service-token",
+            "mint",
+            "docs_index",
+            "--token",
+            &e.token,
+        ],
+        None,
+    );
+    assert!(!mint.status_ok, "mint must exit non-zero");
+    assert!(
+        mint.stderr.contains("conflict: ") && mint.stderr.contains(MINT_REFUSED),
+        "{}",
+        mint.stderr
+    );
+}
