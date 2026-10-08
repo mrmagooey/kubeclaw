@@ -773,7 +773,7 @@ set:
 
 ## 16. Out of scope
 
-* **G5c:** background registry tool Jobs feeding the same `task` table (`source = job`), including a Job-reporting protocol and Job-side completion.
+* **G5c:** background registry tool Jobs feeding the same `task` table (`source = job`), including a Job-reporting protocol and Job-side completion. (shipped: docs/specs/2026-10-07-v2-background-tool-jobs.md)
 * **MCP-native tasks and polling** (the MCP `tasks` utility, `tasks/get` polling by the coordinator): this cycle is capability-**reported** push only.
 * Mid-turn message injection / steering of a running task; progress updates and partial results; multiple follow-ups per task.
 * A capability creating or managing turn schedules (G2 boundary, unchanged).

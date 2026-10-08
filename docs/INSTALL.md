@@ -945,6 +945,71 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   not interleaving with the other replica's turns (risk 189).
 - Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
 
+## Operating background tool Jobs (G5c)
+
+A registry tool whose manifest carries `background: {"deadline_seconds": N}` runs as a detached Kubernetes Job that
+outlives the turn; its result is delivered as one follow-up turn through the G5b task machinery (the same `task`
+table, `source = 'job'`). Migration `0030_background_jobs.sql` is applied by the coordinator's normal migration run.
+Tool authors: `docs/tool-author-guide.md`. Spec: `docs/specs/2026-10-07-v2-background-tool-jobs.md`.
+
+### Configuration
+
+Three coordinator variables, all optional. They are strict digits-only integers; a value outside its range stops the
+coordinator at startup with an error naming the variable (there is no silent default).
+
+| Variable | Default | Range | Meaning |
+|---|---|---|---|
+| `KUBECLAW_BACKGROUND_JOBS_MAX` | 32 | 1..=1000 | Global cap on RUNNING background Jobs (counted from the database when a Job is created). |
+| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | 300 | 10..=3600 | Start bound: the pod must be running and fed its invocation within this time of the task row's creation; image pull and scheduling count. Also the age at which the reconciler fails a Job that was never fed. |
+| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | 86400 | 1..=604800 | Operator ceiling on a background task's effective deadline (the smaller of the manifest's `deadline_seconds` and this). |
+
+The per-user limit (20 running tasks, shared with capability tasks) and `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`
+(256) also apply. `kubeclaw-admin quota set --kind task_create` governs background starts like capability tasks; the
+kind is not seeded. A capacity refusal (the global cap) still spends a `task_create` token.
+
+### RBAC
+
+The coordinator's Role on `batch/jobs` gains the `patch` verb (`deploy/base/coordinator-rbac.yaml`; the coordinator
+marks a Job as fed with a PATCH). Installs that maintain their own Role must add it. Check:
+
+```bash
+kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
+# must answer: yes
+```
+
+### Capacity
+
+* The global cap bounds the NUMBER of running Jobs, not CPU or memory: the worst case is each tool's `resources` times
+  the cap times up to the ceiling. Set a namespace `ResourceQuota` to bound it (risk 200).
+* Image-pull-heavy tools (large images, cold nodes) need a larger `KUBECLAW_BACKGROUND_JOB_START_SECONDS`; a Job that is
+  not running and fed within the bound fails with `the tool could not be run`.
+* The Job is created before its token Secret, so the pod may sit in `ContainerCreating` until the kubelet's mount retry
+  sees the Secret (backoff up to about 2 minutes). All of that counts inside the start bound.
+* Up to the workspace attachment byte limit per started Job is held in coordinator memory until the
+  invocation is fed, at most for the start bound, times the cap (risk 208).
+* The bound is measured from the task row's database `created_at` against the coordinator's clock; a skewed host
+  shifts it by the skew (milliseconds in a single-cluster install).
+
+### Lifecycle, outages and reaping
+
+* Finished Jobs carry `ttlSecondsAfterFinished: 3600`. A coordinator outage longer than an hour after a Job finished
+  deletes the Job and its log, and the task then fails (the result is lost). Shorter outages lose nothing: the new
+  process adopts running Jobs and collects finished ones.
+* The coordinator's reaper is the only code that deletes background Jobs: within one 5 s tick of a task ending (done,
+  cancelled, timed out, failed) it deletes the Job; the token Secret goes with it. A delete that keeps failing (an RBAC
+  or API fault) is retried every tick with a `warn!` each time (risk 206). To see rows not yet reaped and the Jobs:
+
+  ```bash
+  kubeclaw-admin task list
+  kubectl get jobs -l kubeclaw.io/source=background
+  ```
+* **Run one coordinator replica.** The reconciler treats a running task that this process is not supervising as
+  orphaned; with two replicas one would fail or double-drive the other's Jobs (risk 203).
+* Re-registering a tool does not cancel its running Jobs (risk 205); removing the tool, or removing `background` from it,
+  cancels them within a tick.
+* Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers
+  a tool with `background`.
+
 ## Open items carried from the design
 
 See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.
