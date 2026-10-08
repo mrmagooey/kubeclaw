@@ -1385,3 +1385,14 @@ decision)** above (SD1-SD14, plus the harness design in section 18).
   `docs/INSTALL.md` (G5c section at ~948), `docs/channel-adapter-guide.md`,
   `docs/tool-author-guide.md`, `docs/PROJECT-STATE.md` (highest risk 210),
   roadmap G6 row at `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md:39`.
+
+## Corrections from planning
+
+Found by the plan pre-flight review (compile-checked against the worktree); they supersede the earlier sections where
+they differ. Earlier sections are left as written.
+
+* **P1 (SD11 wording).** SD11 and the Global-Constraints line say a `503 token_review_unavailable` is "never charged to
+  any bucket". The section 10 table is the authority and the handler follows it: the exchange spends one token of the
+  GLOBAL attempt bucket before the TokenReview is issued (that is what bounds apiserver load). What a 503 never touches is
+  the pair's FAILURE bucket, the review cache and the audit-dedup slot. Read SD11 as "never cached and never charged to
+  the pair's failure bucket".
