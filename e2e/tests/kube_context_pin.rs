@@ -32,27 +32,51 @@ fn sources() -> Vec<PathBuf> {
     out
 }
 
-fn bare_kubectl_needle() -> String {
-    format!("Command::new(\"{}\")", "kubectl")
+/// The `"kubectl"` string literal (quote, kubectl, quote), spelled so this guard does not contain it itself.
+fn kubectl_literal() -> String {
+    format!("\"{}\"", "kubectl")
+}
+
+/// Whitespace-normalised view of a source file: every run of whitespace becomes one space, so a literal split across
+/// lines (`Command::new(\n    "kubectl",\n)`) or wrapped (`Command::new("timeout").args(["5", "kubectl"])`) reads the
+/// same as the one-liner. Any `"kubectl"` literal is a way to spawn kubectl; prose that merely mentions kubectl inside
+/// a longer string does not match.
+fn kubectl_literals(text: &str) -> usize {
+    let normalised = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalised.matches(&kubectl_literal()).count()
 }
 
 #[test]
-fn no_e2e_source_builds_a_bare_kubectl_command_outside_kubectl_cmd() {
-    let needle = bare_kubectl_needle();
+fn the_literal_scan_sees_multi_line_wrapped_and_one_line_sites() {
+    let one = format!("Command::new({})", kubectl_literal());
+    let multi = format!("Command::new(\n        {},\n    )", kubectl_literal());
+    let wrapped = format!(
+        "Command::new(\"timeout\").args([\"5\", {}, \"get\"])",
+        kubectl_literal()
+    );
+    for site in [&one, &multi, &wrapped] {
+        assert_eq!(kubectl_literals(site), 1, "{site}");
+    }
+    // Negative controls: prose and the pinned helper's name are not sites.
+    assert_eq!(
+        kubectl_literals("\"kubectl apply failed\" kubectl_cmd()"),
+        0
+    );
+}
+
+#[test]
+fn no_e2e_source_spells_a_kubectl_literal_outside_kubectl_cmd() {
     let mut sites = Vec::new();
     for path in sources() {
-        let text = std::fs::read_to_string(&path).unwrap();
-        for (i, line) in text.lines().enumerate() {
-            if line.contains(&needle) {
-                sites.push(format!("{}:{}", path.display(), i + 1));
-            }
+        let n = kubectl_literals(&std::fs::read_to_string(&path).unwrap());
+        if n > 0 {
+            sites.push((path.display().to_string(), n));
         }
     }
     // Exactly ONE is allowed: the body of `kubectl_cmd` in support/mod.rs.
     assert!(
-        sites.len() == 1 && sites[0].contains("support/mod.rs"),
-        "{} bare kubectl command site(s), want exactly the one inside support::kubectl_cmd: {sites:#?}",
-        sites.len()
+        sites.len() == 1 && sites[0].0.ends_with("support/mod.rs") && sites[0].1 == 1,
+        "want exactly the one literal inside support::kubectl_cmd, found: {sites:#?}"
     );
 }
 

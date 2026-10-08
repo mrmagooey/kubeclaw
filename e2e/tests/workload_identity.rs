@@ -177,13 +177,28 @@ fn env() -> Result<Env> {
     psql_scalar(&format!(
         "UPDATE quota_bucket SET tokens = capacity WHERE principal = {SVC_PRINCIPAL}"
     ))?;
-    Ok(Env {
+    let env = Env {
         broker_pf: PortForward::start("broker", 8443)?,
         fake_llm_pf: PortForward::start("fake-llm", 8080)?,
         cap_pf: PortForward::start_in(EXT_NS, "capability-external", 8080)?,
         admin,
         _serial: serial,
-    })
+    };
+    // Forget any service token the vehicle cached in an earlier test, so every test starts by exchanging.
+    ensure!(tool(&env, "reset_cache")? == "reset_cache ok");
+    Ok(env)
+}
+
+/// Three dot-separated, non-empty base64url segments: the shape of a JWT (a service token), as opposed to any text.
+fn is_jwt_shaped(s: &str) -> bool {
+    let segments: Vec<&str> = s.trim().split('.').collect();
+    segments.len() == 3
+        && segments.iter().all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 fn cli_raw(admin: &AdminSession, args: &[&str]) -> Result<(bool, String, String)> {
@@ -705,8 +720,8 @@ fn removing_workload_refuses_the_exchange_revokes_issued_tokens_and_reenables_mi
         // Mint works again: the capability is a manual-token one once more (a token comes back on stdout).
         let (ok, out, err) = cli_raw(&env.admin, &["capability", "service-token", "mint", CAP])?;
         ensure!(
-            ok && !out.trim().is_empty() && !out.contains("rotated"),
-            "mint after removing workload: ok={ok} out={out:?} err={err}"
+            ok && is_jwt_shaped(&out),
+            "mint after removing workload must print a JWT-shaped service token: ok={ok} err={err}"
         );
         Ok(())
     })();

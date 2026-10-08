@@ -178,7 +178,7 @@ fn tools_list() -> Value {
         tool("use_held", "Call the gateway LLM with the held delegation"),
         tool("llm_as_service", "Exchange, then call the gateway LLM"),
         tool("direct_llm", "Try to reach the mock LLM directly (must fail under the reference policy)"),
-        tool("reset_cache", "Forget the cached service token"),
+        tool("reset_cache", "TEST CONTROL, not part of the capability contract: forget the cached service token"),
     ]})
 }
 

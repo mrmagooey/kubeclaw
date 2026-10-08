@@ -374,6 +374,11 @@ mod cluster_local_service_parts_tests {
             ("docs.acme.svc.cluster.local", Some(("docs", "acme"))),
             ("a-b.c-d.svc.cluster.local", Some(("a-b", "c-d"))),
             ("0.9.svc.cluster.local", Some(("0", "9"))),
+            // A punycode (`xn--`) label is plain `[a-z0-9-]`: the caller's parser already ASCII-folds IDNA.
+            (
+                "xn--bcher-kva.acme.svc.cluster.local",
+                Some(("xn--bcher-kva", "acme")),
+            ),
         ] {
             assert_eq!(cluster_local_service_parts(host), want, "{host}");
         }
@@ -383,9 +388,17 @@ mod cluster_local_service_parts_tests {
             cluster_local_service_parts(&ok63).is_some(),
             "63 is the label limit"
         );
+        let ns63 = format!("docs.{}.svc.cluster.local", "n".repeat(63));
+        assert_eq!(
+            cluster_local_service_parts(&ns63).map(|(s, n)| (s, n.len())),
+            Some(("docs", 63)),
+            "a 63-char namespace is the limit"
+        );
+        let ns64 = format!("docs.{}.svc.cluster.local", "n".repeat(64));
         for bad in [
             "",
             "localhost",
+            ns64.as_str(),
             "Docs.acme.svc.cluster.local", // uppercase: the caller's parser lower-cases first
             "docs.acme.SVC.cluster.local",
             "docs.acme.svc.cluster.local.",  // trailing dot

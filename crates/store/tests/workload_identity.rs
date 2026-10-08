@@ -349,7 +349,12 @@ async fn put_returns_the_principal_id_only_for_a_workload_and_legacy_puts_ignore
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sixteen_concurrent_puts_of_one_pair_yield_one_winner() {
-    let (pool, _c) = test_pool().await;
+    // Size the pool explicitly: fewer than 16 connections would serialise the racers and prove nothing.
+    let (pool, _c) = kubeclaw_test_support::fresh_db_with(
+        sqlx::postgres::PgPoolOptions::new().max_connections(20),
+    )
+    .await;
+    assert!(pool.options().get_max_connections() >= 16);
     let barrier = Arc::new(tokio::sync::Barrier::new(16));
     let mut handles = Vec::new();
     for i in 0..16 {

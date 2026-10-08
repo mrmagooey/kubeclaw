@@ -1414,6 +1414,52 @@ mod workload_tests {
         ] {
             assert_eq!(endpoint_errors(bad, Some(&w)), want, "{bad}");
         }
+        // Fuzz-found url-crate edge cases (final review): none may smuggle a different dial host past the exact match.
+        for ok in [
+            // `\` and `#` end the authority in a special-scheme URL: the host is unchanged, the rest is path/fragment.
+            "http://x.ns.svc.cluster.local\\@evil.example/mcp",
+            "http://x.ns.svc.cluster.local#@evil.example/mcp",
+        ] {
+            assert_eq!(endpoint_errors(ok, Some(&w)), Vec::<String>::new(), "{ok}");
+            let url = reqwest::Url::parse(ok).unwrap();
+            assert_eq!(url.host_str(), Some("x.ns.svc.cluster.local"), "{ok}");
+            assert!(
+                url.username().is_empty() && url.password().is_none(),
+                "{ok}"
+            );
+        }
+        for (bad, want) in [
+            // Tab and newline are stripped by the parser, which makes the host longer (not shorter).
+            (
+                "http://x.ns.svc.cluster.local\t.evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            (
+                "http://x.ns.svc.cluster.local\n.evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            // IDNA maps U+FF0E / U+3002 to an ASCII dot.
+            (
+                "http://x.ns.svc.cluster.local\u{FF0E}evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            (
+                "http://x.ns.svc.cluster.local\u{3002}evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            // Short IPv4 forms are IP literals.
+            (
+                "http://0x7f.1/mcp",
+                vec!["endpoint host must be the service's DNS name, not an IP address".to_string()],
+            ),
+            // A percent-encoded `@` decodes into the host, a forbidden host code point.
+            (
+                "http://evil%40x.ns.svc.cluster.local/mcp",
+                vec!["endpoint is not a valid URL".to_string()],
+            ),
+        ] {
+            assert_eq!(endpoint_errors(bad, Some(&w)), want, "{bad}");
+        }
         // A scheme error AND a host error are both reported ("return every failing message").
         assert_eq!(endpoint_errors("ftp://x/mcp", Some(&w)).len(), 2);
         // `file:` has no host at all.

@@ -345,6 +345,94 @@ async fn the_exchanged_token_drives_the_g5b_task_routes() {
 }
 
 #[tokio::test]
+async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_the_principal_is_disabled(
+) {
+    use kubeclaw_coordinator::{CallResult, FakeCapability};
+    let fake = Arc::new(FakeCapability::new(
+        vec![],
+        std::collections::HashMap::from([(
+            "x".to_string(),
+            CallResult {
+                content: json!([{"type": "text", "text": "peer-ok"}]),
+                is_error: false,
+            },
+        )]),
+    ));
+    let f = fake.clone();
+    let w = world_with(Some(FakeTokenReviewer::trusting()), move |s| {
+        s.with_capabilities(f)
+    })
+    .await;
+    // `ext` declares the callee in `uses.capabilities`; `peer` is a registered capability.
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'ext'")
+        .bind(json!({"llm": true, "capabilities": ["peer"]}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut peer = manifest("peer", "other-ns", "peer-sa");
+    peer.workload = None;
+    put_capability(&w.pool, &peer).await.unwrap();
+    let (_, _, body) = w.exchange(&valid_token()).await;
+    let token = body["token"].as_str().unwrap().to_string();
+    let mcp = |tok: String| {
+        let (client, url) = (w.client.clone(), format!("http://{}/mcp", w.addr));
+        async move {
+            let r = client
+                .post(url)
+                .header("x-kubeclaw-delegation", tok)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "peer__x", "arguments": {}}}))
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap_or_default())
+        }
+    };
+    // Declared but NOT granted: the policy engine refuses, the callee is never dialled.
+    let (s, text) = mcp(token.clone()).await;
+    assert_ne!(s, 200, "no grant, no call: {text}");
+    assert!(fake.calls().is_empty(), "the callee was not dialled");
+    // Granted: admitted, the callee is dialled once, with a child delegation at depth 2 for the same principal.
+    grant_role(
+        &w.pool,
+        "user",
+        &w.svc.to_string(),
+        "invoke",
+        "capability:peer",
+    )
+    .await;
+    let (s, text) = mcp(token.clone()).await;
+    assert_eq!(s, 200, "{text}");
+    assert!(
+        text.contains("peer-ok") && !text.contains("isError\":true"),
+        "{text}"
+    );
+    let calls = fake.calls_with_delegation();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let child = w
+        .ring
+        .verify_delegation(calls[0].1.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(
+        (child.sub, child.via.as_str(), child.depth),
+        (w.svc.to_string(), "capability:peer", 2)
+    );
+    // Disabling the principal cuts the SAME token off at the very next /mcp request.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.svc)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (s, text) = mcp(token).await;
+    assert_eq!(
+        (s, gateway_code(&text).as_str()),
+        (403, "principal_disabled"),
+        "{text}"
+    );
+    assert_eq!(fake.calls().len(), 1, "and the callee is not dialled again");
+}
+
+#[tokio::test]
 async fn junk_wrong_audience_expired_and_unregistered_tokens_never_reach_the_reviewer() {
     let r = FakeTokenReviewer::trusting();
     let w = world(r.clone()).await;
@@ -1279,5 +1367,59 @@ async fn a_reviewer_error_that_echoes_the_token_is_logged_without_it() {
     assert!(
         !logs.contains(&token) && !logs.contains(&payload),
         "no token material in the logs"
+    );
+}
+
+#[tokio::test]
+async fn review_unavailable_503s_write_one_deduped_unverified_audit_row_error_and_timeout_alike() {
+    // Error path.
+    let r = FakeTokenReviewer::new(|_| Err(anyhow::anyhow!("apiserver down")));
+    let w = world(r.clone()).await;
+    assert!(w.audit("service-token:ext").await.is_empty());
+    for i in 0..3 {
+        assert_eq!(w.exchange(&token_n(i)).await.0, 503);
+    }
+    let rows = w.audit("service-token:ext").await;
+    assert_eq!(
+        rows,
+        vec![(
+            "deny".to_string(),
+            "review_unavailable".to_string(),
+            None,
+            None
+        )],
+        "three 503s inside one minute leave ONE unverified row (no via, no principal)"
+    );
+    w.clock.advance(Duration::from_secs(61));
+    assert_eq!(w.exchange(&token_n(9)).await.0, 503);
+    assert_eq!(
+        w.audit("service-token:ext").await.len(),
+        2,
+        "a new minute writes a new row"
+    );
+
+    // Timeout path.
+    struct Hang;
+    #[async_trait::async_trait]
+    impl TokenReviewer for Hang {
+        async fn review(&self, _: &str) -> anyhow::Result<ReviewOutcome> {
+            std::future::pending().await
+        }
+    }
+    let w = world_with(Some(Arc::new(Hang)), |s| {
+        s.with_review_timeout(Duration::from_millis(50))
+    })
+    .await;
+    for i in 0..2 {
+        assert_eq!(w.exchange(&token_n(i)).await.0, 503);
+    }
+    assert_eq!(
+        w.audit("service-token:ext").await,
+        vec![(
+            "deny".to_string(),
+            "review_unavailable".to_string(),
+            None,
+            None
+        )]
     );
 }
