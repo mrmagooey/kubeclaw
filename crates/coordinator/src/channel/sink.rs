@@ -47,6 +47,10 @@ impl OutboundSink for RegistryOutboundSink {
             .insert(turn_id.to_string(), instance_id.to_string());
     }
 
+    fn has_session(&self, instance_id: &str) -> bool {
+        self.registry.has_session(instance_id)
+    }
+
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
         if let Some(instance_id) = self.instance_for(turn_id) {
             self.registry.route_start(

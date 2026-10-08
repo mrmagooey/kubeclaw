@@ -248,7 +248,7 @@ fn a_coordinator_restart_mid_job_does_not_kill_it_and_the_result_is_delivered_on
     env.coord_pf = PortForward::start("coordinator", 9000)?;
     env.adapter = ChannelHttpProcess::start(&env.binary, &format!("http://127.0.0.1:{}", env.coord_pf.local_port), CHANNEL, &env.credential_file)?;
     // /healthz only proves the process is up. A completed round trip proves the new adapter is registered with the new
-    // coordinator, which must hold BEFORE the Job (120 s) can finish (a follow-up for an unregistered instance is lost).
+    // coordinator, which must hold BEFORE the Job (120 s) can finish. (Were the Job to finish first, delivery would not be lost: a follow-up with no live adapter session defers with backoff and delivers once the adapter attaches. This ordering keeps the test fast and deterministic.)
     let ping = env.adapter.say(NATIVE_USER, &unique("bgjob-conv"), "ping after restart", &unique("k"))?;
     ensure!(!ping.is_empty(), "the new adapter's round trip returned nothing");
     ensure!(env.column(&id, "status")? == "running", "the Job finished before the new adapter registered: {}", env.describe(&id));

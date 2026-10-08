@@ -1004,3 +1004,79 @@ async fn a_follow_up_cancelled_before_its_injection_is_refused_and_never_redeliv
     assert!(tick(&d).await.is_empty());
     assert!(d.llm.requests().is_empty());
 }
+
+/// A coordinator that restarted (fresh `ConnectionRegistry`) while a result was pending: the 5 s tick routinely beats
+/// the adapters re-registering. The follow-up must NOT run (no LLM call, no `llm_turn` charge, no injection) and the row
+/// stays pending; once the adapter attaches it is delivered exactly once.
+#[tokio::test]
+async fn a_pending_result_waits_for_the_adapter_after_a_restart_and_is_delivered_once_it_attaches()
+{
+    let d = world(1).await;
+    let row = completed(&d, "restart", text("scan done"), false).await;
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let mut deps = rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(
+            registry.clone(),
+        )),
+    );
+    deps.turn_control = d.deps.turn_control.clone();
+    let deps = Arc::new(deps);
+    sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, NULL, 'llm_turn', 5, 5, 0.0, now())")
+        .bind(d.principal.0).execute(&d.pool).await.unwrap();
+    let charged = || async {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_turn'",
+        )
+        .bind(d.principal.0)
+        .fetch_one(&d.pool)
+        .await
+        .unwrap()
+    };
+    let before = charged().await;
+    let outcomes = tokio::time::timeout(HANG, task_tick_and_wait(&deps))
+        .await
+        .unwrap();
+    assert_eq!(outcomes, vec![(row.id, DeliveryOutcome::Deferred)]);
+    let r = fresh(&d, row.id).await;
+    assert_eq!(
+        r.delivery,
+        DeliveryStatus::Pending,
+        "never marked delivered"
+    );
+    assert_eq!(
+        r.delivery_attempts, 1,
+        "the wait counts toward the give-up cap"
+    );
+    assert_eq!(
+        d.llm.requests().len(),
+        0,
+        "no LLM call for a turn nobody receives"
+    );
+    assert_eq!(charged().await, before, "no llm_turn charge");
+    assert_eq!(roles(&d).await, vec!["user", "assistant"], "no injection");
+
+    // The adapter attaches; the row is due again.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    registry.attach("chan-1".into(), Default::default(), tx, "h".into());
+    make_due(&d, row.id).await;
+    let outcomes = tokio::time::timeout(HANG, task_tick_and_wait(&deps))
+        .await
+        .unwrap();
+    assert_eq!(outcomes, vec![(row.id, DeliveryOutcome::Started)]);
+    assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
+    assert_eq!(d.llm.requests().len(), 1);
+    assert!(
+        next_outbound_end(&mut rx).is_some(),
+        "the adapter got the reply"
+    );
+    // And never twice.
+    make_due(&d, row.id).await;
+    assert!(tokio::time::timeout(HANG, task_tick_and_wait(&deps))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(d.llm.requests().len(), 1);
+}

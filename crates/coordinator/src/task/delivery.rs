@@ -312,6 +312,12 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     if !channel_exists(&deps.pool, &row.channel_instance).await? {
         return end_undeliverable(deps, &row, "channel_gone").await;
     }
+    // 3. A live adapter session? After a coordinator restart the 5 s tick routinely beats the adapters re-attaching; a
+    //    follow-up started now would spend an LLM call and an `llm_turn` token on a reply nobody receives and the
+    //    row would end `delivered`. Defer (counted, with backoff) BEFORE the quota peek, the slot and the lease.
+    if !deps.outbound.has_session(&row.channel_instance) {
+        return defer(deps, &row).await;
+    }
     // 4. Quota peek (R8): never send a Start for a turn that cannot pay. A failed read defers.
     match quota::would_allow(
         &deps.pool,
@@ -393,9 +399,14 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        crate::turn::run_followup_turn(&deps, ctx, injection)
-            .await
-            .map(|_| ())
+        let outcome = crate::turn::run_followup_turn(&deps, ctx, injection).await?;
+        // `attempt` checked for a live session, and the registry never forgets an instance, so `UnknownInstance` here
+        // is a wiring bug. The injection is already committed (the row is `delivered` and a retry would be a second
+        // LLM call), so it cannot be turned into a deferral: make it loud instead of silent.
+        if outcome == crate::RouteOutcome::UnknownInstance {
+            tracing::error!(task = %id.0, "a task follow-up reached no channel instance (UnknownInstance) although a session was live at the check");
+        }
+        Ok::<(), anyhow::Error>(())
     })
     .catch_unwind()
     .await;

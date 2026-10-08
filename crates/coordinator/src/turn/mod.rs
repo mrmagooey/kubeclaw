@@ -65,6 +65,13 @@ pub trait OutboundSink: Send + Sync {
     /// through and can never report `RouteOutcome::Delivered`, which is
     /// exactly the signal `fire_one` needs to clear `pending_delivery`.
     fn bind_turn(&self, turn_id: &str, instance_id: &str);
+    /// Whether `instance_id` has a live adapter session RIGHT NOW. Task follow-ups ask this before spending an LLM
+    /// call: with no session (a coordinator restart whose adapters have not re-attached) the reply would reach
+    /// nobody, so the delivery waits. The default is `true` (sinks that do not model sessions).
+    fn has_session(&self, instance_id: &str) -> bool {
+        let _ = instance_id;
+        true
+    }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
     /// Returns the `RouteOutcome` of routing the turn's terminal message --
