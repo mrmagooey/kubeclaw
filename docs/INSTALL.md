@@ -985,8 +985,8 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
   not running and fed within the bound fails with `the tool could not be run`.
 * The Job is created before its token Secret, so the pod may sit in `ContainerCreating` until the kubelet's mount retry
   sees the Secret (backoff up to about 2 minutes). All of that counts inside the start bound.
-* Up to the workspace attachment byte limit per started Job is held in coordinator memory until the
-  invocation is fed, at most for the start bound, times the cap (risk 208).
+* Up to the workspace attachment byte limit (20 MiB) per started Job is held in coordinator memory until the
+  invocation is fed, at most for the start bound, times the cap: about 640 MiB at the default cap of 32 (risk 208).
 * The bound is measured from the task row's database `created_at` against the coordinator's clock; a skewed host
   shifts it by the skew (milliseconds in a single-cluster install).
 
@@ -997,14 +997,31 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
   process adopts running Jobs and collects finished ones.
 * The coordinator's reaper is the only code that deletes background Jobs: within one 5 s tick of a task ending (done,
   cancelled, timed out, failed) it deletes the Job; the token Secret goes with it. A delete that keeps failing (an RBAC
-  or API fault) is retried every tick with a `warn!` each time (risk 206). To see rows not yet reaped and the Jobs:
+  or API fault) is retried every tick with a `warn!` each time (risk 206). `kubeclaw-admin task list` does NOT show
+  reap state. The signal is an ENDED task whose Job still exists:
 
   ```bash
-  kubeclaw-admin task list
-  kubectl get jobs -l kubeclaw.io/source=background
+  kubectl get jobs -l kubeclaw.io/source=background        # a Job whose task is done / cancelled / failed is unreaped
+  kubectl -n <namespace> logs deploy/coordinator | grep 'deleting a background Job failed'   # one warn per attempt, with task=<id>
   ```
+* **Disabled users.** Disabling a user cancels their running Jobs within a tick (`cancelled_by = 'system:principal_disabled'`,
+  audited); the reaper then deletes them. Their results are never delivered.
+* **Ticks are bounded.** Every Kubernetes call the scheduler tick makes for background Jobs has a timeout (observe and
+  delete 10 s, log collection 30 s) and reconcile plus reap share a 20 s budget; the rest wait for the next tick. A
+  degraded API therefore slows adoption and deletion but never delays a task delivery. A result completed by the
+  reconciler is delivered by the next tick (about 5 s later).
+* **After a restart.** Results wait (with the normal backoff, up to a day) until the channel's adapter has reconnected;
+  nothing is lost. A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
+  than `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300 s by default; risk 210), so that user hears of it up to that long
+  after the restart.
 * **Run one coordinator replica.** The reconciler treats a running task that this process is not supervising as
   orphaned; with two replicas one would fail or double-drive the other's Jobs (risk 203).
+* **Monitoring.** Besides the `warn!` above: `authz_audit` rows with `via = 'tool:<name>'` record each task's creation
+  (`task created`), completion (`task completed by tool <name>`), refusals (`task result refused: ...`) and system
+  cancellations (`task cancelled by system: tool_removed | background_undeclared | conversation_deleted |
+  principal_disabled`; these have a NULL principal). `kubeclaw-admin task list --status running` shows running rows.
+* A hard `DELETE FROM "user"` orphans that user's running Jobs (they die at their deadline, risk 209); disable users
+  instead.
 * Re-registering a tool does not cancel its running Jobs (risk 205); removing the tool, or removing `background` from it,
   cancels them within a tick.
 * Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers

@@ -1,5 +1,7 @@
 # Using the LLM and other capabilities from a capability or tool
 
+See also `docs/tool-author-guide.md` for tools that run as background Jobs.
+
 Audience: authors of capabilities (MCP servers the coordinator dials) and tool
 images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
 (§6, §13 C10). It covers LLM calls (`POST /v1/messages`), embeddings

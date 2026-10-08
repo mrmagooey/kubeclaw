@@ -61,7 +61,7 @@ Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a
 
 > **`timeout_seconds` is required by the schema and IGNORED for a background tool.** The Job lives for
 > `deadline_seconds`, capped by the operator's `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` (default 86400). Put any valid
-> number (1..3600) there; it has no effect. Registration answers with the warning
+> number (1..3600) there (we recommend 60); it has no effect. Registration answers with the warning
 > `timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)`. When
 > `deadline_seconds` is above the operator ceiling it adds
 > `background.deadline_seconds <n> exceeds the operator ceiling <m>; tasks will run for at most <m> seconds`. The
@@ -75,7 +75,8 @@ A background tool may declare `needs_workspace`, `credentials`, `uses.*` and `id
 A tool WITHOUT `background` behaves as it always did (awaited inside the turn, `timeout_seconds` honoured).
 
 The tool name is also used as a Kubernetes label value. A name that is not a valid label value (it starts with `_`, or
-is longer than 63 characters) is accepted by the schema but refused by the apiserver; the call then fails with
+is longer than 63 characters) is accepted by the schema but refused by the apiserver when the Job is created. The call
+itself still answers `task <id> started`; the TASK then fails, and the follow-up carries
 `tool exited 1: the tool could not be run`. Use short names that start with a letter.
 
 ## 3. The contract is unchanged
@@ -91,7 +92,9 @@ is longer than 63 characters) is accepted by the schema but refused by the apise
   the kubelet's default 10 Mi log rotation, which would otherwise drop the head of a chattier log.
 * A non-zero exit fails the task: the follow-up carries `tool exited <code>: <last 50 lines of the log>`.
 * Other failure texts (each delivered as `tool exited 1: <text>`): `the tool could not be run` (the Job could not start
-  or be fed within the start bound), `the tool's pod was lost`, `tool output too large`. Past the deadline the task ends
+  or be fed within the start bound), `the tool's pod was lost`, `tool output too large`,
+  `tool output was not valid UTF-8`. A container the kubelet killed for exceeding its memory limit exits 137 and its
+  tail starts `killed: OOMKilled (exceeded its memory limit)`. Past the deadline the task ends
   `timed_out` with the text `the tool did not finish before the task's deadline`, or (when Kubernetes' own deadline
   wins the race, risk 205) `failed` with `tool timed out`.
 
@@ -105,7 +108,10 @@ the original user, under the channel's ceiling.
 * The gateway re-checks the live task row and the live manifest on every request. These stop the Job's LLM access
   immediately, whatever the token's `exp`: the task being cancelled, timed out or finished (`task_ended`); the tool
   removed, `background` removed, or the conversation deleted (`task_ended` / `via_unknown`); `uses` narrowed in a
-  re-registration (`not_declared`). A refused call is a normal HTTP error (401 / 403): handle it by stopping.
+  re-registration (`not_declared`); the original user disabled (`principal_disabled`, 403; the sweeper also cancels
+  the Job within a tick). A refused call is a normal HTTP error (401 / 403): handle it by stopping.
+* The user's gateway quotas also apply to the Job's LLM calls: an exhausted quota answers 429 with a `retry-after`
+  header (seconds), distinct from the per-task budget below. Back off and retry, or finish with what you have.
 * The per-task budget is `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` (256 by default); a long chatty Job can use it up
   (operators raise it).
 * A Job cannot complete, cancel or mint anything: `/v1/tasks/*` refuses its token. Its result is its log and exit code,
@@ -122,7 +128,10 @@ the original user, under the channel's ceiling.
 
 * A Job survives a coordinator restart: the new process adopts it and delivers its result.
 * A restart BEFORE the invocation was fed fails the task (the workspace bytes and invocation are only in coordinator
-  memory until then).
+  memory until then), once the row is older than the start bound (300 s by default), so the user hears of it up to
+  that long after the restart.
+* If the coordinator restarts while the Job runs, the result waits until the channel's adapter has reconnected and is
+  then delivered once.
 * A coordinator outage longer than one hour after the Job finished loses the result (`ttlSecondsAfterFinished` is
   3600); the task then fails.
 * A task cancelled while its result is being collected loses the log.
@@ -167,8 +176,10 @@ req = urllib.request.Request(
 )
 try:
     summary = json.load(urllib.request.urlopen(req))["choices"][0]["message"]["content"]
-except Exception:                           # 401/403 after cancel, 429 when the budget is gone: report, do not crash
+except Exception:                           # 401/403 after cancel, 429 when the budget or the user's quota is gone: report, do not crash
     summary = None
+# Exit 0 with `isError: true` content for a failure the user should read about; exit NON-ZERO only when the tool
+# itself is broken (bad input, a crash): that becomes `tool exited <code>: <last log lines>`.
 
 print(json.dumps({"content": [{"type": "text", "text": json.dumps({"url": url, "summary": summary})}],
                   "isError": False}))
@@ -191,6 +202,12 @@ As a foreground tool this is the whole program. Making it a background tool chan
 ```
 
 `timeout_seconds: 60` is only there because the schema requires it; the Job runs for up to four hours.
+
+```bash
+kubeclaw-admin registry put tool --file scan_site.json     # needs the admin:tools grant
+```
+
+The raw HTTP form of the same call:
 
 ```bash
 curl -sS -X PUT "$COORDINATOR/admin/registry/tools/scan_site" \
