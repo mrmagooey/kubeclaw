@@ -1029,6 +1029,8 @@ The bundle is global: it adds roots for every capability.
 
 ### Revocation
 
+The operator's grants (including `credential:<id>`) belong to your capability's principal, not to the ServiceAccount: changing the `workload` pair of a capability that already holds grants needs an actor who holds those grants too (otherwise the registry answers 403), and a deleted capability loses its grants.
+
 The credential is the ServiceAccount, not a stored secret. `kubeclaw-admin capability service-token rotate <cap>`
 invalidates every token issued so far and forces a re-exchange, but it is NOT revocation: a compromised workload
 re-exchanges at once. For a workload capability `mint` is refused (409) and `rotate` prints a notice instead of a token.

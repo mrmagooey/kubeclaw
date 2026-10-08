@@ -1078,3 +1078,95 @@ async fn a_manifest_put_confers_nothing_and_only_an_actor_who_holds_the_grant_ca
         "the next put sees the grant and warns about nothing"
     );
 }
+
+/// Re-pointing `workload` at another ServiceAccount hands that ServiceAccount the `svc:<cap>` principal's grants
+/// (they live on the principal and survive manifest PUTs), so setting/changing the pair must clear the same
+/// dominance guard the role and binding routes apply.
+fn repointed(name: &str, sa: &str) -> Value {
+    let mut m = ext(name);
+    m["workload"] = json!({"namespace": "acme-docs", "service_account": sa});
+    m
+}
+
+async fn stored_epoch_and_manifest(e: &Env, cap: &str) -> (Option<i32>, String) {
+    (e.epoch(cap).await, e.get(cap).await.1)
+}
+
+#[tokio::test]
+async fn repointing_a_granted_capabilitys_workload_needs_the_actor_to_dominate_its_grants() {
+    let e = env_with_catalog(ids_named(1)).await;
+    let reg = actor(&e, "registrar", &[("admin", "admin:capabilities")]).await;
+    let holder = actor(
+        &e,
+        "holder",
+        &[
+            ("admin", "admin:capabilities"),
+            ("invoke", "credential:c00"),
+        ],
+    )
+    .await;
+
+    // A granted capability and an ungranted one, both registered by the superuser.
+    assert_eq!(e.put("docs_index", &ext("docs_index")).await.0, 201);
+    assert_eq!(e.put("plain_cap", &ext("plain_cap")).await.0, 201);
+    let svc = svc_id(&e, "docs_index").await.to_string();
+    grant_role(&e.pool, "user", &svc, "invoke", "credential:c00").await;
+
+    // Registrar re-pointing the granted capability: 403, the NotDominated body, nothing stored, epoch unchanged.
+    let before = stored_epoch_and_manifest(&e, "docs_index").await;
+    let (s, body) = e
+        .put_as(&reg, "docs_index", &repointed("docs_index", "attacker-sa"))
+        .await;
+    assert_eq!(s, 403, "{body}");
+    assert_eq!(body, "actor does not hold invoke credential:c00");
+    assert_eq!(stored_epoch_and_manifest(&e, "docs_index").await, before);
+
+    // Removing the workload only reduces access: allowed for the same actor.
+    let legacy = manifest("docs_index", "http://docs-index:8080/mcp", None);
+    assert_eq!(e.put_as(&reg, "docs_index", &legacy).await.0, 200);
+    // ...but setting it again (the principal still holds the grant) is the same escalation.
+    let before = stored_epoch_and_manifest(&e, "docs_index").await;
+    let (s, _) = e.put_as(&reg, "docs_index", &ext("docs_index")).await;
+    assert_eq!(s, 403, "absent -> set on a granted principal");
+    assert_eq!(stored_epoch_and_manifest(&e, "docs_index").await, before);
+
+    // An actor that holds the grants may re-point.
+    assert_eq!(
+        e.put_as(&holder, "docs_index", &repointed("docs_index", "new-sa"))
+            .await
+            .0,
+        200
+    );
+
+    // The same registrar on a capability whose principal holds nothing is unrestricted.
+    assert_eq!(
+        e.put_as(&reg, "plain_cap", &repointed("plain_cap", "other-sa"))
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn re_creating_a_deleted_capability_name_inherits_no_grants_so_the_guard_has_nothing_to_refuse(
+) {
+    let e = env_with_catalog(ids_named(1)).await;
+    let reg = actor(&e, "registrar", &[("admin", "admin:capabilities")]).await;
+    assert_eq!(e.put("docs_index", &ext("docs_index")).await.0, 201);
+    let svc = svc_id(&e, "docs_index").await.to_string();
+    grant_role(&e.pool, "user", &svc, "invoke", "credential:c00").await;
+    let r = e
+        .client
+        .delete(format!(
+            "http://{}/admin/registry/capabilities/docs_index",
+            e.addr
+        ))
+        .bearer_auth(&e.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    // Delete retires the principal and deletes its bindings, so a re-creation by the registrar is not an inheritance.
+    let (s, body) = e.put_as(&reg, "docs_index", &ext("docs_index")).await;
+    assert_eq!(s, 201, "{body}");
+}

@@ -1089,6 +1089,20 @@ pub async fn service_principal_status(
     )
 }
 
+/// The principal's id, or `None` if it does not exist (any status).
+pub async fn service_principal_id(
+    pool: &PgPool,
+    capability: &str,
+) -> anyhow::Result<Option<uuid::Uuid>> {
+    let username = service_username(capability)?;
+    Ok(
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1 AND kind = 'service'"#)
+            .bind(&username)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 /// `token_epoch += 1` in one statement; `None` if the principal does not exist.
 pub async fn rotate_service_token_epoch(
     pool: &PgPool,

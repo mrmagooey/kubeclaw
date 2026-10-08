@@ -1183,6 +1183,7 @@ kubeclaw-admin audit authz --resource service-token:docs_index
 
 The binding is escalation-guarded: you can bind a role granting `credential:github-api` only if your own effective grants
 dominate it. `admin:capabilities` writes the manifest (the ceiling) but cannot confer the grant.
+For the same reason, an `admin:capabilities` actor cannot set or change the `workload` of a capability whose principal already holds grants unless its own grants dominate them (403 `actor does not hold ...`, nothing stored); removing `workload` is always allowed, and deleting a capability removes its grants.
 
 **Reading the audit row.** `exchanged` (the manifest declares no credentials), `exchanged;creds=a,b` (all survived),
 `exchanged;creds=a;withheld=b:not_granted,c:not_in_catalog` and `exchanged;withheld=b:not_granted` (none survived: no

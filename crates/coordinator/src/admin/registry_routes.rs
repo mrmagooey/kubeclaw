@@ -18,6 +18,7 @@ use kubeclaw_store::registry::{
 };
 use kubeclaw_store::PrincipalId;
 
+use super::escalation;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
@@ -376,6 +377,54 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
     );
 }
 
+/// A capability's `svc:<cap>` principal keeps its role bindings (credential grants, llm:*, ...) across manifest
+/// PUTs, and whichever ServiceAccount the manifest names inherits them at exchange. So a PUT that sets or CHANGES
+/// `workload` on a capability whose principal holds any effective grants is an escalation unless the actor
+/// dominates those grants -- the same guard the role/binding routes apply (403 + the NotDominated body, nothing
+/// stored). Removing `workload` only reduces access and is never checked. A deleted capability's principal is
+/// retired with its bindings, so re-creating the name has nothing to inherit.
+async fn guard_workload_change(
+    state: &AdminState,
+    actor: PrincipalId,
+    manifest: &CapabilityManifest,
+) -> Result<(), (StatusCode, String)> {
+    let Some(new) = &manifest.workload else {
+        return Ok(());
+    };
+    let internal = |e: anyhow::Error| {
+        tracing::error!(error = ?e, capability = ?manifest.name, "workload-change escalation check failed");
+        no_body(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    let old = registry::get_capability(&state.pool, &manifest.name)
+        .await
+        .map_err(internal)?
+        .and_then(|m| m.workload);
+    if old.as_ref() == Some(new) {
+        return Ok(());
+    }
+    let Some(svc_id) = kubeclaw_store::identity::service_principal_id(&state.pool, &manifest.name)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(());
+    };
+    let actor_grants = state
+        .policy
+        .effective_grants(actor)
+        .await
+        .map_err(internal)?;
+    let target_grants = state
+        .policy
+        .effective_grants(PrincipalId(svc_id))
+        .await
+        .map_err(internal)?;
+    if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+        escalation::log_refusal(actor, "capability", &manifest.name, "set_workload", &err);
+        return Err((StatusCode::FORBIDDEN, err.to_string()));
+    }
+    Ok(())
+}
+
 pub async fn put_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -402,6 +451,8 @@ pub async fn put_capability_route(
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
+
+    guard_workload_change(&state, principal, &manifest).await?;
 
     let (outcome, svc_id) =
         match registry::put_capability_with_principal(&state.pool, &manifest).await {

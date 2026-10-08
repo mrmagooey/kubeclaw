@@ -855,3 +855,15 @@ decision)** (SD1-SD13).
   entries; `e2e/tests/workload_identity.rs` helpers (`env()`, `cli`,
   `token_json`, `create_token`, `zz_teardown_...`); `e2e/manifests/capability-external.yaml`.
 * `docs/PROJECT-STATE.md`: risks numbered through `220.` (verified).
+
+## Corrections (final-fix wave)
+
+* **C1. Setting or changing `workload` on a capability whose principal holds grants is escalation-guarded.** The
+  `svc:<cap>` principal keeps its role bindings across manifest PUTs, and whichever ServiceAccount the manifest names
+  inherits them at exchange. A PUT that sets or changes the `workload` pair of a capability whose `svc:<cap>` principal
+  holds any effective grants therefore requires the actor's effective grants to dominate the principal's (the same
+  `escalation::not_dominated` check the role and binding routes use); otherwise `403` with the `NotDominated` body
+  (`actor does not hold <verb> <resource>`) and nothing is stored (no epoch bump). Removing `workload`, re-PUTting the
+  same pair, or a capability whose principal holds nothing is not checked. Deleting a capability retires its principal and
+  deletes its bindings, so re-creating the name inherits nothing. Supersedes the earlier statement that
+  `admin:capabilities` alone may re-point `workload`.
