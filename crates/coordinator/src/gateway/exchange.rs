@@ -7,6 +7,7 @@
 //! delegation token yet. The unverified JWT payload is used for exactly two things -- deciding that the apiserver is
 //! worth asking, and keying the limiter -- never for an authorization decision (invariant 1).
 
+use super::credentials::{grant_credentials, plan_credentials, success_reason, Effective};
 use super::error::Reason;
 use super::tasks::ProbeLimiter;
 use super::token_review::{ReviewOutcome, TokenReviewer};
@@ -18,12 +19,13 @@ use axum::http::{header::CACHE_CONTROL, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
-use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_broker::{CredentialId, DelegationClaims, DelegationMode};
 use kubeclaw_store::audit::insert_exchange_audit;
 use kubeclaw_store::registry::workload_mapping;
 use kubeclaw_store::registry::{
     valid_workload_namespace, valid_workload_service_account, WorkloadMappingRow,
 };
+use kubeclaw_store::PrincipalId;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -629,6 +631,27 @@ impl ExchangeState {
 const BODY_MESSAGE: &str =
     "invalid_request_error: the body must be {\"token\": \"<service account token>\"}";
 const UNKNOWN_RESOURCE: &str = "service-token:unknown";
+/// The audit `reason` of the refusal row for an authorizer error; it is also the wire code of the 503.
+const CREDENTIAL_CHECK_REASON: &str = "credential_check_unavailable";
+
+/// The 200 body (spec §7): G6a's three fields, plus the broker pair iff a broker token was minted. Nothing here may name
+/// a withheld id (the audit row is the operator's explanation, the capability gets no probe oracle).
+pub fn exchange_body(
+    delegation: &str,
+    window: &Window,
+    broker_token: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "token": delegation,
+        "expires_in": window.expires_in,
+        "expires_at": window.expires_at,
+    });
+    if let Some(broker_token) = broker_token {
+        body["broker_token"] = serde_json::json!(broker_token);
+        body["broker_expires_at"] = serde_json::json!(window.expires_at);
+    }
+    body
+}
 
 /// The body must be a JSON object with EXACTLY the key `token` (a string, 1..=8192 bytes): a duplicate (also
 /// case-folded) key, an extra key, a non-object or a non-string `token` is a 400.
@@ -844,13 +867,13 @@ async fn run(
     let rows = workload_mapping(&state.pool, ns, sa)
         .await
         .map_err(internal("exchange mapping failed"))?;
-    let (capability, principal, epoch) = match classify_mapping(&rows) {
+    let (capability, principal, epoch, manifest_credentials) = match classify_mapping(&rows) {
         Mapping::Active {
             capability,
             principal,
             epoch,
-            ..
-        } => (capability, principal, epoch),
+            credentials,
+        } => (capability, principal, epoch, credentials),
         Mapping::None => {
             ex.failure.charge(&pair, t);
             let _ = record_verified(
@@ -902,7 +925,43 @@ async fn run(
             return Err(Reason::PrincipalDisabled);
         }
     };
-    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp.
+    // 10b. (G6b, spec §4/§5) The credential set, recomputed on EVERY exchange (cache hits included) from the live
+    // mapping row. Skipped ENTIRELY for a manifest that declares none: no catalog read, no authorizer call, so an
+    // authorizer or database failure cannot affect such a capability. An authorizer ERROR fails the whole exchange
+    // closed (SD10): a failed measurement is neither "granted" nor "not granted". It charges neither the failure
+    // bucket nor the success allowance, and a retry hits the review cache.
+    let effective = if manifest_credentials.is_empty() {
+        Effective::default()
+    } else {
+        let plan = plan_credentials(&manifest_credentials, &ex.catalog);
+        match grant_credentials(
+            state.policy.as_ref(),
+            PrincipalId(principal),
+            &capability,
+            plan,
+        )
+        .await
+        {
+            Ok(effective) => effective,
+            Err(e) => {
+                tracing::error!(error = ?e, capability = ?capability, "credential check failed; refusing the exchange");
+                let refusal = format!("service-token:{capability}");
+                let _ = record_verified(
+                    state,
+                    Some(principal),
+                    &refusal,
+                    false,
+                    CREDENTIAL_CHECK_REASON,
+                    &via,
+                )
+                .await;
+                return Err(Reason::CredentialCheckUnavailable);
+            }
+        }
+    };
+    let granted = effective.creds.len();
+    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken
+    // HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
     let Some(window) = exchange_window(SystemTime::now(), claim.exp) else {
         record_unverified(state, Some(principal), &resource, "precheck_expired").await;
         return Err(Reason::InvalidWorkloadToken);
@@ -927,23 +986,41 @@ async fn run(
             tracing::error!(error = ?e, "minting the exchanged delegation failed");
             Reason::Internal
         })?;
-    // The credential-issuing path is never unaudited: no audit row, no token.
+    // The broker token's `exp` is the SAME integer the response states (SD7): no second clock read. It exists only for
+    // a non-empty effective set, never as an empty-creds token. A failure here is a 500 with nothing returned (SD8).
+    let broker_exp = window.expires_at;
+    let broker_token = if effective.creds.is_empty() {
+        None
+    } else {
+        let creds: Vec<CredentialId> = effective.creds.iter().cloned().map(CredentialId).collect();
+        Some(
+            state
+                .keyring
+                .mint_until(
+                    &format!("capability:{capability}"),
+                    &principal.to_string(),
+                    &creds,
+                    broker_exp,
+                )
+                .map_err(|e| {
+                    tracing::error!(error = ?e, "minting the broker token failed");
+                    Reason::Internal
+                })?,
+        )
+    };
+    // The credential-issuing path is never unaudited: no audit row, no token. ONE row per exchange (SD9); it is
+    // written after both tokens exist and before the allowance is charged and the response is built.
     let resource = format!("service-token:{capability}");
-    if record_verified(state, Some(principal), &resource, true, "exchanged", &via)
-        .await
-        .is_err()
-    {
+    let reason = success_reason(&effective);
+    let audited = record_verified(state, Some(principal), &resource, true, &reason, &via).await;
+    if audited.is_err() {
         return Err(Reason::Internal);
     }
     ex.success.charge(&pair, t);
-    // (never log `delegation` or the SA token.)
-    tracing::info!(ns = ?ns, sa = ?sa, capability = ?capability, outcome = "exchanged", "workload token exchanged");
-    let mut resp = Json(serde_json::json!({
-        "token": delegation,
-        "expires_in": window.expires_in,
-        "expires_at": window.expires_at,
-    }))
-    .into_response();
+    // (never log either token, the SA token or their hashes; only counts.)
+    tracing::info!(ns = ?ns, sa = ?sa, capability = ?capability, outcome = "exchanged", granted, withheld = effective.withheld.len(), "workload token exchanged");
+    let mut resp =
+        Json(exchange_body(&delegation, &window, broker_token.as_deref())).into_response();
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
@@ -1722,5 +1799,57 @@ mod tests {
         assert_eq!(a, b);
         m.advance(Duration::from_secs(6));
         assert_eq!(c().duration_since(a), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn exchange_body_adds_the_broker_pair_only_when_a_broker_token_exists() {
+        let w = Window {
+            ttl: Duration::from_secs(600),
+            expires_at: 1_790_000_600,
+            expires_in: 600,
+        };
+        let plain = exchange_body("D", &w, None);
+        assert_eq!(
+            plain,
+            json!({"token": "D", "expires_in": 600, "expires_at": 1_790_000_600}),
+            "byte-for-byte G6a's body: no empty-creds token, no null fields"
+        );
+        assert_eq!(plain.as_object().unwrap().len(), 3);
+        let with = exchange_body("D", &w, Some("B"));
+        assert_eq!(
+            with,
+            json!({"token": "D", "expires_in": 600, "expires_at": 1_790_000_600,
+                   "broker_token": "B", "broker_expires_at": 1_790_000_600})
+        );
+        assert_eq!(with["broker_expires_at"], with["expires_at"]);
+    }
+
+    #[test]
+    fn the_credential_audit_vocabulary_is_pinned() {
+        use super::super::credentials::{success_reason, Effective, WithheldReason};
+        // The refusal row's reason IS the wire code of the 503.
+        assert_eq!(
+            CREDENTIAL_CHECK_REASON,
+            Reason::CredentialCheckUnavailable.code()
+        );
+        assert_eq!(CREDENTIAL_CHECK_REASON, "credential_check_unavailable");
+        assert_eq!(
+            success_reason(&Effective::default()),
+            "exchanged",
+            "G6a's reason is untouched"
+        );
+        let e = Effective {
+            creds: vec!["a".into()],
+            withheld: vec![
+                ("b".into(), WithheldReason::NotGranted),
+                ("c".into(), WithheldReason::NotInCatalog),
+                ("d".into(), WithheldReason::ModeNotUsable),
+                ("*".into(), WithheldReason::OverCap),
+            ],
+        };
+        assert_eq!(
+            success_reason(&e),
+            "exchanged;creds=a;withheld=*:over_cap,b:not_granted,c:not_in_catalog,d:mode_not_usable"
+        );
     }
 }
