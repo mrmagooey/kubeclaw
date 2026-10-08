@@ -1405,3 +1405,6 @@ they differ. Earlier sections are left as written.
 * **F2 (test doubles).** `FakeTokenReviewer` (and `trusting()`) exist only under `cfg(any(test, feature = "test-fakes"))`
   of `kubeclaw-coordinator`; the crate's integration suites enable the feature through a self dev-dependency. No
   production build can construct a reviewer that trusts an unverified token.
+* **F3 (R213 wording).** R213 in the risk list says the exchanged token lives up to 15 minutes. The implementation and
+  `docs/PROJECT-STATE.md` risk 213 are the authority: the exchanged token never outlives the ServiceAccount token it
+  came from and lives at most 15 minutes (`exp = min(SA exp, 15 min)`).

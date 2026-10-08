@@ -839,7 +839,7 @@ gateway, billed to `svc:<capability>`. (Off-cluster and multi-cluster capabiliti
 
 ### The manifest
 
-Add a `workload` field to the manifest you `put` (section 1):
+Add a `workload` field to the manifest you `put` ([section 1](#1-declare-uses)):
 
 ```json
 {
@@ -858,7 +858,7 @@ Add a `workload` field to the manifest you `put` (section 1):
   `create serviceaccounts/token` for it, acts as your capability.
 - The `endpoint` host must be EXACTLY `<service>.<namespace>.svc.cluster.local` with your `workload.namespace`: any port,
   any path, `http` or `https`, but no userinfo, no IP address and no short name. `workload.namespace` may not be KubeClaw's
-  own namespace (a capability that runs there uses the manual service tokens of section 5). The coordinator never follows
+  own namespace (a capability that runs there uses the manual service tokens of [section 5](#5-background-work-service-mode)). The coordinator never follows
   a redirect from your endpoint.
 - A put is a full replace. Adding, changing or removing `workload` revokes every service token issued so far.
 - The checks run when the manifest is put, not later: if you rename or delete the Service afterwards, nothing re-checks it.
@@ -906,10 +906,42 @@ because the broker strips `Authorization` on every route. The reply, with `Cache
 {"token": "<delegation>", "expires_in": 587, "expires_at": 1790000587}
 ```
 
+The exchange route and the gateway are both on the broker: the gateway base URL is
+`http://broker.<kubeclaw-ns>.svc.cluster.local:8443/kubeclaw-gateway` (the `base_url` of [section 3](#3-calling-the-gateway-with-a-stock-sdk)), and the exchange is
+`<base>/v1/service-token`. A first LLM call with the exchanged token, as a stock SDK would send it:
+
+```
+curl -sS -X POST \
+  http://broker.<kubeclaw-ns>.svc.cluster.local:8443/kubeclaw-gateway/v1/messages \
+  -H "x-api-key: $DELEGATION" -H 'content-type: application/json' \
+  -d '{"model": "<an allowed model>", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+**The operator must grant `svc:<capability>` a role** (for example `invoke llm:messages`, and one per other resource you
+use). A freshly registered service principal has no grants, so the exchange succeeds and the first gateway call is
+`403 not_permitted` ([section 7](#7-diagnosing-a-refusal)).
+
 Use the delegation exactly like a minted service token (`x-api-key` or `x-kubeclaw-delegation`) on `/v1/messages`,
-`/v1/embeddings`, `/v1/chat/completions` and `/mcp`, and, for background tasks (section 5g), on the task routes
+`/v1/embeddings`, `/v1/chat/completions` and `/mcp`, and, for background tasks ([section 5g](#5g-background-tasks)), on the task routes
 `/v1/tasks/:id/complete` and `/v1/tasks/:id/delegation`. A task delegation you were handed keeps its own lifetime; only
 YOUR calls to `/complete` and `/delegation` need an exchanged token.
+
+**Caching sketch.** Keep one `(token, expires_at)` pair per process:
+
+```
+fn service_token():
+    if cache.token and now() < cache.expires_at - 60:   # refresh a minute early
+        return cache.token
+    sa = read_file("/var/run/secrets/kubeclaw/token")    # re-read every exchange, never cache the file
+    reply = POST <base>/v1/service-token {"token": sa}
+    cache = (reply.token, reply.expires_at)
+    return cache.token
+# on any 401 from the gateway: drop the cache, exchange once more, retry the call once
+```
+
+`reference/capability-external` is a working Rust implementation of this and doubles as a test vehicle: its
+`llm_as_service` tool exchanges, caches and calls the gateway, and its `reset_cache` tool (a test control, not part of
+your contract) forgets the cache.
 
 **Lifetime.** The delegation lives `min(your ServiceAccount token's remaining life, 15 minutes)`: with the snippet above
 that is at most 10 minutes. A token with fewer than 5 seconds left is refused. **Cadence:** keep `expires_at`, exchange
@@ -920,9 +952,18 @@ limits are 10 failed exchanges per minute per ServiceAccount (burst 10), 20 succ
 
 **Refusals.** Every refusal of the token itself is the same `401 invalid_workload_token` body, whatever the cause
 (wrong audience, expired, not pod-bound, a ServiceAccount no manifest declares): the cause is in the operator's audit log
-(section 7). Others: `400 invalid_request_error` (bad body), `403 principal_disabled` (`svc:<capability>` is disabled),
-`429 exchange_rate_limited`, `429 concurrency_cap`, `503 token_review_unavailable` (the cluster could not verify the
-token; retry with backoff) and `404 operation_not_configured` (a stripped coordinator build).
+([section 7](#7-diagnosing-a-refusal)). Others: `400 invalid_request_error` (bad body), `403 principal_disabled` (`svc:<capability>` is disabled),
+`408 request_timeout` (the body was not fully received within 30 s), `413 request_too_large` (the exchange body is capped
+at 16 KiB, far below the 4 MiB of the other routes, [section 6](#6-what-to-expect)), `429 exchange_rate_limited`, `429 concurrency_cap`,
+`503 token_review_unavailable` (the cluster could not verify the token; retry with backoff) and
+`404 operation_not_configured` (a stripped coordinator build).
+
+### Verify the coordinator's calls ([section 5b](#5b-verifying-the-identity-token))
+
+Your `/mcp` endpoint is called by the coordinator across namespaces with the same identity token as any capability, so
+verify it exactly as [section 5b](#5b-verifying-the-identity-token) describes (EdDSA, `aud` = your capability name, not expired). To fetch the keys your pod
+must reach the broker's `GET /keys` (`http://broker.<kubeclaw-ns>.svc.cluster.local:8443/keys`); the reference
+NetworkPolicy's broker egress allows it. Do not skip the check because the caller is "inside the cluster".
 
 ### The network
 
@@ -966,14 +1007,14 @@ through verbatim.
 
 | Status | Meaning |
 |---|---|
-| 401 `authentication_error` | no or invalid token; `invalid_workload_token` (the token exchange only, section 5h); `turn_ended` after the turn ends (do not cache the token); `task_ended` when a task-mode delegation outlived its task (section 5g); `token_revoked` |
+| 401 `authentication_error` | no or invalid token; `invalid_workload_token` (the token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); `turn_ended` after the turn ends (do not cache the token); `task_ended` when a task-mode delegation outlived its task ([section 5g](#5g-background-tasks)); `token_revoked` |
 | 403 `permission_error` | anything undeclared in `uses`, not permitted for the **user** (a capability that declares `uses` still fails for a user who cannot use the target; the user needs `invoke llm:messages`), depth exceeded, disabled principal, unknown target, a `/mcp` hook name (`hook_not_callable`) |
 | 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
 | 408 `request_timeout` | the body was not fully received within 30 s |
-| 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400) |
-| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap; on the token exchange, `exchange_rate_limited` (honour `retry-after`, section 5h) |
-| 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, section 5g) |
-| 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, section 5h); retry with backoff |
+| 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400); the token exchange (`/v1/service-token`) caps its body at 16 KiB instead |
+| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap; on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
+| 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
+| 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
 | 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline, which covers the whole request after the 30 s body-read window |
 
@@ -1012,7 +1053,7 @@ Common causes:
 | 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
 | 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
-| 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s (section 5g). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
+| 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
 | 401 `task_ended` | the task ended: stop using its task delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
 | 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls |
 | 401 `invalid_workload_token` on the token exchange | the exchange refused the token; every cause renders this one body. The operator finds the cause with `kubeclaw-admin audit authz --resource service-token:<cap>` (or `service-token:unknown`); the reasons are `precheck_*`, `review_*` and `mapping_missing`. Causes: wrong audience (must be `kubeclaw`); expired or under 5 s left; not pod-bound (use a projected volume, not a Secret token or a bare `kubectl create token`); a ServiceAccount no manifest declares; a manifest whose `workload` was removed |
@@ -1020,7 +1061,7 @@ Common causes:
 | 429 `exchange_rate_limited` | too many failed (or too many) exchanges for this ServiceAccount, or the cluster-wide review budget is used up: honour `Retry-After`, and exchange once per token lifetime rather than per request |
 | 503 `token_review_unavailable` | the coordinator could not reach the Kubernetes API, or its ServiceAccount lacks `system:auth-delegator`: the operator checks the binding (INSTALL, "Operating externally-deployed capabilities"), you retry with backoff |
 | 404 `operation_not_configured` on `/v1/service-token` | the coordinator has no TokenReview client (a stripped build) |
-| 409 on `service-token mint` | the capability declares `workload`: obtain the token by exchange (section 5h) |
+| 409 on `service-token mint` | the capability declares `workload`: obtain the token by exchange ([section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
 
 If the coordinator cannot mint a delegation token for a call (for example an
 empty conversation reference), your capability hook or tool call is skipped or

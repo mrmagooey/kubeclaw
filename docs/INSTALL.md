@@ -1036,7 +1036,8 @@ A capability may be installed by its OWN chart in its OWN namespace of the same 
 no PVC and no Deployment for it; the chart brings whatever it needs. KubeClaw provides the reach (the coordinator dials
 the capability across namespaces) and the identity (the capability trades its ServiceAccount token for a gateway
 credential instead of holding a copied secret). Off-cluster and multi-cluster capabilities are not supported. Author
-view: `docs/capability-author-guide.md` section 5h. Spec: `docs/specs/2026-10-07-v2-workload-identity.md`.
+view: [capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart). Spec:
+[2026-10-07-v2-workload-identity.md](specs/2026-10-07-v2-workload-identity.md).
 
 ### Per-capability steps
 
@@ -1060,6 +1061,44 @@ Registering the manifest creates `svc:<cap>` if it is missing (active, no grants
 principal; it reports a warning and you run `kubeclaw-admin user enable svc:<cap>`. The put refuses (400) an endpoint
 host other than `<service>.<namespace>.svc.cluster.local`, a `workload.namespace` equal to the kubeclaw namespace, and
 (409) a `(namespace, service_account)` pair another capability already declares. These checks run on put only.
+
+### Reading the exchange audit
+
+Every refusal of the exchange is one `401 invalid_workload_token` body; the cause is only in the audit
+(`kubeclaw-admin audit authz --verdict deny --resource service-token:<cap>`). Reasons to expect:
+
+- `precheck_malformed`, `precheck_audience`, `precheck_expired`, `precheck_subject`: the token was rejected before any
+  apiserver call.
+- `precheck_unregistered_workload`: the token names a ServiceAccount no manifest declares. It is recorded under the
+  resource `service-token:unknown`, because no capability could be named from an unverified claim.
+- `review_unauthenticated`, `review_audience`, `review_subject_mismatch`, `review_not_pod_bound`: the apiserver's
+  TokenReview refused it. These rows end in `(unverified claim)`, carry no `via` and no principal (the claim was not
+  verified), and are written at most once a minute per `(resource, reason)`.
+- `review_unavailable` (the apiserver could not answer, a 503), `rate_limited_failure`, `rate_limited_success`,
+  `rate_limited_global`: also unverified and deduplicated to one row a minute.
+- `mapping_missing`, `mapping_ambiguous`, `principal_disabled`: verified refusals, always written, with
+  `via` `workload:<namespace>/<service-account>`.
+
+The same table, from the author's side, is [author guide section 7](capability-author-guide.md#7-diagnosing-a-refusal). A
+flood of forged tokens that name a registered ServiceAccount can drain that pair's failure budget (10 a minute) and so
+429 its next cache-miss re-exchange until the flood stops (risk 214; a per-source limiter is planned for G6b).
+
+### Troubleshooting: the coordinator cannot dial the capability
+
+Symptoms: the capability's tools are missing from a turn, or a call fails with a transport error. Check in order:
+
+```bash
+# 1. the namespace carries the label the coordinator-egress policy selects on
+kubectl get ns -L kubeclaw.io/capability-namespace
+# 2. the capability's pods carry the role label (the label alone, on the namespace, opens nothing)
+kubectl -n acme-docs get pods -L kubeclaw.io/role
+# 3. the Service port and the endpoint in the manifest agree, and the pod is Ready
+kubectl -n acme-docs get svc,endpoints
+```
+
+The namespace must show `true` and the pods `capability`. Also check that your CNI enforces NetworkPolicy at all (a policy
+that is not enforced fails open, and a missing allow rule then looks like a working cluster until the policy is
+enforced), and that the capability's own ingress policy admits the coordinator on the port the endpoint names.
 
 ### RBAC and Kubernetes version
 

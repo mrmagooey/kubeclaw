@@ -33,6 +33,14 @@ fn the_author_guide_explains_deploying_with_its_own_chart_and_lists_the_new_refu
         "user disable svc:",
         "manages no storage",
         "<service>.<namespace>.svc.cluster.local",
+        "(#5b-verifying-the-identity-token)",
+        "GET /keys",
+        "/kubeclaw-gateway/v1/messages",
+        "expires_at - 60",
+        "reference/capability-external",
+        "must grant `svc:<capability>` a role",
+        "`408 request_timeout`",
+        "`413 request_too_large`",
     ] {
         assert!(section.contains(needle), "section 5h lacks {needle:?}");
     }
@@ -67,6 +75,11 @@ fn the_install_guide_documents_the_network_contract_rbac_tls_and_the_upgrade_che
         .unwrap();
     let section = &INSTALL[start..end];
     for needle in [
+        "kubectl get ns -L kubeclaw.io/capability-namespace",
+        "kubectl -n acme-docs get pods -L kubeclaw.io/role",
+        "service-token:unknown",
+        "(capability-author-guide.md#7-diagnosing-a-refusal)",
+        "risk 214",
         "kubeclaw.io/capability-namespace=true",
         "kubeclaw.io/role: capability",
         "system:auth-delegator",
