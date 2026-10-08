@@ -215,6 +215,11 @@ fn test_deps_with_window(
     context_window_tokens: u32,
 ) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
         llm,
@@ -804,6 +809,11 @@ fn workspace_test_deps(
     sink: Arc<RecordingSink>,
 ) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
         llm,
@@ -1555,5 +1565,157 @@ async fn a_tool_call_denied_at_step_9_reauthorization_never_builds_an_attachment
         "a tool call denied at step-9 re-authorization must never reach the Job runner at \
          all -- proving build_workspace_attachments is never invoked for it, not merely that \
          its result was discarded"
+    );
+}
+
+#[tokio::test]
+async fn a_background_tool_exceeding_the_workspace_caps_creates_no_job_row_and_never_starts_one() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_tool(&pool, "workspace_tool", true).await;
+    sqlx::query(
+        "UPDATE tool_manifest SET background_deadline_seconds = 60 WHERE name = 'workspace_tool'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant(&pool, &principal, "chan-a", "tool:workspace_tool").await;
+    let hex_digits = "0123456789abcdef";
+    let n = kubeclaw_coordinator::workspace_frame::WORKSPACE_MAX_ATTACHMENTS + 1;
+    let mut attachments = Vec::new();
+    for i in 0..n {
+        let sha = hex_digits.chars().nth(i).unwrap().to_string().repeat(64);
+        kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 1, b"x")
+            .await
+            .unwrap();
+        attachments.push(attachment_ref(&sha, "image/png", 1));
+    }
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let runner = Arc::new(FakeJobRunner::new(HashMap::new()));
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".into(),
+                name: "workspace_tool".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        text_reply("done"),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = workspace_test_deps(pool.clone(), llm.clone(), runner.clone(), sink.clone());
+    run_turn(
+        &deps,
+        test_ctx(conv, principal, "chan-a", "t-1"),
+        Some("look".into()),
+        attachments,
+    )
+    .await
+    .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM task")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the cap is enforced BEFORE anything is created");
+    assert!(runner.started().is_empty());
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .unwrap()
+        .messages;
+    let text = history
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .unwrap()
+        .content
+        .get(0)
+        .and_then(|b| b.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        text.contains("attachments exceed the tool workspace limit"),
+        "{text}"
+    );
+    // Positive control: ONE attachment (under the cap) in a second conversation starts the job.
+    let sha = "a".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 1, b"x")
+        .await
+        .unwrap();
+    let conv2 = load_or_create_conversation(&pool, "chan-a", "thread-2")
+        .await
+        .unwrap();
+    let llm2 = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-2".into(),
+                name: "workspace_tool".into(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        text_reply("done"),
+    ]));
+    let mut deps2 = workspace_test_deps(
+        pool.clone(),
+        llm2,
+        runner.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    deps2.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
+        kubeclaw_coordinator::config::BackgroundConfig {
+            poll_interval: std::time::Duration::from_millis(10),
+            ..Default::default()
+        },
+    ));
+    run_turn(
+        &deps2,
+        test_ctx(conv2, principal, "chan-a", "t-2"),
+        Some("look".into()),
+        vec![attachment_ref(&sha, "image/png", 1)],
+    )
+    .await
+    .unwrap();
+    let job: uuid::Uuid = sqlx::query_scalar("SELECT id FROM task WHERE source = 'job'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    runner.script_observations(
+        kubeclaw_store::task::TaskId(job),
+        vec![Ok(kubeclaw_coordinator::jobs::BgObservation::Finished {
+            exit_code: 0,
+            reason: None,
+            fed: true,
+        })],
+    );
+    runner.script_collect(
+        kubeclaw_store::task::TaskId(job),
+        vec![Ok(JobResult::Ok(
+            serde_json::json!({"content": [], "isError": false}),
+        ))],
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        deps2.background.wait_idle(),
+    )
+    .await
+    .expect("the supervisor drains");
+    assert_eq!(
+        runner.started().len(),
+        1,
+        "the under-cap call DID start a background job"
+    );
+    assert_eq!(
+        runner.started()[0].attachments,
+        1,
+        "carrying exactly this turn's attachment"
     );
 }

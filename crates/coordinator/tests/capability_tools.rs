@@ -368,6 +368,11 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
     ]);
 
     let deps = TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: std::sync::Arc::new(SqlPolicyEngine::new(pool.clone())),
         llm: std::sync::Arc::new(llm),

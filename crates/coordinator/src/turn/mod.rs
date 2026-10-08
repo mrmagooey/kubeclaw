@@ -65,6 +65,13 @@ pub trait OutboundSink: Send + Sync {
     /// through and can never report `RouteOutcome::Delivered`, which is
     /// exactly the signal `fire_one` needs to clear `pending_delivery`.
     fn bind_turn(&self, turn_id: &str, instance_id: &str);
+    /// Whether `instance_id` has a live adapter session RIGHT NOW. Task follow-ups ask this before spending an LLM
+    /// call: with no session (a coordinator restart whose adapters have not re-attached) the reply would reach
+    /// nobody, so the delivery waits. The default is `true` (sinks that do not model sessions).
+    fn has_session(&self, instance_id: &str) -> bool {
+        let _ = instance_id;
+        true
+    }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
     /// Returns the `RouteOutcome` of routing the turn's terminal message --
@@ -197,6 +204,8 @@ async fn finish_turn(
 
 pub struct TurnDeps {
     pub pool: sqlx::PgPool,
+    /// G5c: the in-flight set and the background knobs; shared with the reconciler.
+    pub background: Arc<crate::task::background::BackgroundJobs>,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
     pub llm: Arc<dyn LlmProvider>,
     pub jobs: Arc<dyn JobRunner>,
@@ -305,7 +314,7 @@ fn map_attachment_append_error(err: anyhow::Error) -> anyhow::Error {
 /// A Job's `Ok` value is MCP-wrapped when it is not already MCP-shaped
 /// (`rich::wrap_non_mcp`), so the model never sees `null`; errors and timeouts
 /// are built MCP-shaped here.
-fn job_result_to_content(result: JobResult) -> serde_json::Value {
+pub(crate) fn job_result_to_content(result: JobResult) -> serde_json::Value {
     match result {
         JobResult::Ok(v) => rich::wrap_non_mcp(v),
         JobResult::Error {
@@ -538,6 +547,19 @@ async fn run_one_tool_call(
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
             };
+            // G5c: a tool that declares `background` NEVER runs inside the turn. Every gate above already ran (tool_invocation
+            // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
+            // `start`'s; nothing there returns `Err`, so a background-start problem never ends the turn.
+            if manifest.background_deadline_seconds.is_some() {
+                return Ok(crate::task::background::start(
+                    deps,
+                    ctx,
+                    manifest,
+                    invocation,
+                    attachments,
+                )
+                .await);
+            }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
             // this call, model-visibly, with a fixed message.
@@ -567,7 +589,15 @@ async fn run_one_tool_call(
             // Spec §3.5: a tool that declares `identity_claims` gets an identity file.
             // A mint failure (over budget, disabled principal, lookup failure) fails
             // only this call and NO Job is created.
-            let identity = match tool_job_identity(deps, ctx, manifest).await {
+            let identity = match tool_job_identity(
+                deps,
+                ctx,
+                manifest,
+                std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+                    + crate::jobs::k8s::TIMEOUT_SLACK,
+            )
+            .await
+            {
                 Ok(i) => i,
                 Err(failed) => return Ok(failed),
             };
@@ -739,15 +769,16 @@ async fn capability_call_identity(
 }
 
 /// The identity token for a tool Job (spec §3.5): minted iff the manifest declares a
-/// non-empty `identity_claims`, `aud` = `tool:<name>` (spec §12 C1), lifetime
-/// `timeout_seconds + TIMEOUT_SLACK` (the broker token's own formula, so they expire
-/// together). `Ok(None)` = nothing declared (no mint, no file). Declared but
+/// non-empty `identity_claims`, `aud` = `tool:<name>` (spec §12 C1), lifetime `ttl`
+/// (foreground: `timeout_seconds + TIMEOUT_SLACK`, the broker token's own formula, so they
+/// expire together; background: the effective deadline + 60 s, P2). `Ok(None)` = nothing declared (no mint, no file). Declared but
 /// unmintable (no signer, disabled principal, over budget, lookup failure) is an
 /// `Err` carrying the model-visible `isError` result; the caller creates no Job.
-async fn tool_job_identity(
+pub(crate) async fn tool_job_identity(
     deps: &TurnDeps,
     ctx: &TurnContext,
     manifest: &crate::jobs::ToolManifestRow,
+    ttl: std::time::Duration,
 ) -> Result<Option<String>, serde_json::Value> {
     let Some(decl) = manifest.identity_claims.as_ref().filter(|d| !d.is_empty()) else {
         return Ok(None);
@@ -774,8 +805,7 @@ async fn tool_job_identity(
             conversation_ref: &ctx.conversation_ref,
             audience: &aud,
             decl: Some(decl),
-            ttl: std::time::Duration::from_secs(manifest.timeout_seconds as u64)
-                + crate::jobs::k8s::TIMEOUT_SLACK,
+            ttl,
             max_bytes: deps.identity_token_max_bytes,
             workload: &workload,
         },
@@ -2263,6 +2293,9 @@ mod claims_site_tests {
 
     fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
+            background: Arc::new(crate::task::background::BackgroundJobs::new(
+                crate::config::BackgroundConfig::default(),
+            )),
             pool: pool.clone(),
             policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
             llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
@@ -2387,6 +2420,7 @@ mod claims_site_tests {
             needs_workspace: false,
             uses: Default::default(),
             identity_claims: claims.map(|c| serde_json::from_value(c).unwrap()),
+            background_deadline_seconds: None,
         }
     }
 
@@ -2400,26 +2434,37 @@ mod claims_site_tests {
         let declared = manifest_with(Some(serde_json::json!({"username": true})), 40);
         // no declaration, and an all-false declaration, mean no mint and no file
         assert_eq!(
-            tool_job_identity(&d, &ctx_for(on), &manifest_with(None, 40))
-                .await
-                .unwrap(),
+            tool_job_identity(
+                &d,
+                &ctx_for(on),
+                &manifest_with(None, 40),
+                std::time::Duration::from_secs(55)
+            )
+            .await
+            .unwrap(),
             None
         );
         assert_eq!(
             tool_job_identity(
                 &d,
                 &ctx_for(on),
-                &manifest_with(Some(serde_json::json!({"username": false})), 40)
+                &manifest_with(Some(serde_json::json!({"username": false})), 40),
+                std::time::Duration::from_secs(55)
             )
             .await
             .unwrap(),
             None
         );
         // declared + active: a token whose aud is `tool:<name>`
-        let tok = tool_job_identity(&d, &ctx_for(on), &declared)
-            .await
-            .unwrap()
-            .expect("declared -> minted");
+        let tok = tool_job_identity(
+            &d,
+            &ctx_for(on),
+            &declared,
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .unwrap()
+        .expect("declared -> minted");
         let c = ring
             .verifying_only()
             .verify_identity(&tok, "tool:probe")
@@ -2432,9 +2477,14 @@ mod claims_site_tests {
         );
         assert_eq!(c.username.as_deref(), Some("on"));
         // declared + disabled: no token; the call is refused model-visibly (the Job is never created)
-        let refused = tool_job_identity(&d, &ctx_for(off), &declared)
-            .await
-            .unwrap_err();
+        let refused = tool_job_identity(
+            &d,
+            &ctx_for(off),
+            &declared,
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(refused["isError"], true);
         assert!(
             refused["content"][0]["text"]
@@ -2446,9 +2496,14 @@ mod claims_site_tests {
         // declared but this coordinator has no signer: fail closed, never a Job without its file
         let mut no_keyring = deps(&pool, &ring);
         no_keyring.keyring = None;
-        assert!(tool_job_identity(&no_keyring, &ctx_for(on), &declared)
-            .await
-            .is_err());
+        assert!(tool_job_identity(
+            &no_keyring,
+            &ctx_for(on),
+            &declared,
+            std::time::Duration::from_secs(55)
+        )
+        .await
+        .is_err());
     }
 }
 

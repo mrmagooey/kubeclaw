@@ -4231,6 +4231,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tool-slow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "tool-workspace-read"
 version = "0.1.0"
 dependencies = [

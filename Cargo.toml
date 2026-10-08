@@ -8,6 +8,7 @@ members = [
     "crates/coordinator",
     "crates/test-support",
     "reference/tool-http-get",
+    "reference/tool-slow",
     "reference/tool-workspace-read",
     "conformance/tool",
     "reference/channel-http",

@@ -323,6 +323,7 @@ async fn complete_run(
     // 5. The durable write, then the answer. A database failure is a 500: never a 404 or a 409.
     let outcome = task::complete_task(
         &state.pool,
+        "capability",
         &caller.capability,
         external_id,
         &completion.content,
@@ -334,9 +335,7 @@ async fn complete_run(
         CompleteOutcome::Completed(row) => {
             crate::task::audit_task(
                 &state.pool,
-                row.principal,
-                row.id,
-                &row.capability,
+                &row,
                 "allow",
                 &format!("task completed by capability {}", row.capability),
             )
@@ -390,9 +389,10 @@ async fn delegation_run(
     // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.
     let _ = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
     let caller = admit_caller(state, &claims, identity).await?;
-    let Some(row) = task::find_by_external_id(&state.pool, &caller.capability, external_id)
-        .await
-        .map_err(internal("gateway task lookup failed"))?
+    let Some(row) =
+        task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+            .await
+            .map_err(internal("gateway task lookup failed"))?
     else {
         return Err(not_found(state, &claims, &caller).await);
     };
@@ -421,15 +421,7 @@ async fn delegation_run(
             ttl,
         )
         .map_err(internal("minting a task delegation failed"))?;
-    crate::task::audit_task(
-        &state.pool,
-        live.principal,
-        live.id,
-        &live.capability,
-        "allow",
-        "task delegation minted",
-    )
-    .await;
+    crate::task::audit_task(&state.pool, &row, "allow", "task delegation minted").await;
     // (never log `token` -- a bearer credential.)
     Ok((
         [(CACHE_CONTROL, "no-store")],

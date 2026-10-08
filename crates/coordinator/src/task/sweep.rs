@@ -1,6 +1,6 @@
 //! The task sweeper (spec §10), run by `task::task_tick` BEFORE delivery so a timeout's follow-up is delivered
-//! in the same tick. Three steps, each its own statement(s): time out overdue running tasks, cancel the
-//! running tasks of a removed capability, and tell capabilities about tasks that ended without their
+//! in the same tick. Four steps, each its own statement(s): time out overdue running tasks, cancel the
+//! running tasks of a removed capability, cancel the running Jobs of removed tools and of disabled users, and tell capabilities about tasks that ended without their
 //! completion (best effort: three attempts, five seconds each).
 
 use crate::turn::TurnDeps;
@@ -17,6 +17,8 @@ pub const CAP_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct SweepReport {
     pub timed_out: usize,
     pub capability_removed: u64,
+    pub tool_removed: u64,
+    pub principal_disabled: u64,
     pub notified: usize,
 }
 
@@ -32,10 +34,26 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
             "cancelled the running tasks of removed capabilities"
         );
     }
+    let tool_removed = task::cancel_removed_tools(&deps.pool, SWEEP_BATCH).await?;
+    if tool_removed > 0 {
+        tracing::warn!(
+            count = tool_removed,
+            "cancelled the running background Jobs of removed or undeclared tools"
+        );
+    }
+    let principal_disabled = task::cancel_disabled_principal_jobs(&deps.pool, SWEEP_BATCH).await?;
+    if principal_disabled > 0 {
+        tracing::warn!(
+            count = principal_disabled,
+            "cancelled the running background Jobs of disabled users"
+        );
+    }
     let notified = notify_capabilities(deps).await?;
     Ok(SweepReport {
         timed_out: timed_out.len(),
         capability_removed,
+        tool_removed,
+        principal_disabled,
         notified,
     })
 }

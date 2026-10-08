@@ -2,23 +2,25 @@ use argon2::password_hash::PasswordVerifier;
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use std::sync::{Arc, Mutex};
 
-/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
-/// lines into a shared buffer instead of stdout. Same shape as
-/// `crates/coordinator/tests/origination.rs`'s identical
-/// `CapturingWriter` (duplicated rather than shared -- each `tests/` file
-/// compiles as its own crate). Used by the fix-round-1 regression test below to assert on
-/// sqlx's relayed NOTICE text (sqlx logs `NoticeResponse` at target
-/// `"sqlx::postgres::notice"`, `tracing::Level::INFO` for a plain
-/// `RAISE NOTICE`) rather than on nothing -- the alternative would be
-/// unable to prove a secret was NOT logged.
-#[derive(Clone, Default)]
-struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    /// Formatted tracing output emitted on THIS thread since the last
+    /// `begin_capture()`. A `#[tokio::test]` runs its whole future on its own
+    /// thread, so this isolates each test's capture from its parallel peers.
+    static CAPTURED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
-impl std::io::Write for CapturingWriter {
+/// `MakeWriter` that appends formatted log lines to the calling thread's
+/// `CAPTURED` buffer. Used to assert on sqlx's relayed NOTICE text (sqlx logs
+/// `NoticeResponse` at target `"sqlx::postgres::notice"`, `tracing::Level::INFO`
+/// for a plain `RAISE NOTICE`) rather than on nothing -- the alternative would
+/// be unable to prove a secret was NOT logged.
+#[derive(Clone, Copy)]
+struct ThreadLocalWriter;
+
+impl std::io::Write for ThreadLocalWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        CAPTURED.with(|c| c.borrow_mut().extend_from_slice(buf));
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -26,11 +28,48 @@ impl std::io::Write for CapturingWriter {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
-    type Writer = CapturingWriter;
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLocalWriter {
+    type Writer = ThreadLocalWriter;
     fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+        *self
     }
+}
+
+/// Installs, once per process, a GLOBAL tracing subscriber that feeds
+/// `CAPTURED`. Every DB helper below calls this before any connection exists.
+///
+/// Why global, not `tracing::subscriber::set_default` per test: tracing
+/// caches each callsite's `Interest` process-wide. These tests run in
+/// parallel threads, and sqlx's NOTICE callsites are first hit on whichever
+/// thread gets there first (including the shared-fixture threads, which have
+/// no subscriber). A callsite registered while the capturing test's
+/// thread-local subscriber is not (yet) visible caches `never`, and the
+/// scoped `set_default`'s interest rebuild can miss a callsite that is
+/// mid-registration on another thread -- so the capture intermittently came
+/// back EMPTY (even for a probe NOTICE raised after installing it). With a
+/// global subscriber installed before the first connection, every callsite
+/// registers against it and the cache can never go stale.
+fn install_notice_capture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(ThreadLocalWriter)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other global tracing subscriber in this test binary");
+    });
+}
+
+/// Starts a fresh capture window on this thread.
+fn begin_capture() {
+    CAPTURED.with(|c| c.borrow_mut().clear());
+}
+
+/// Returns everything logged on this thread since `begin_capture()`.
+fn end_capture() -> String {
+    CAPTURED
+        .with(|c| String::from_utf8(std::mem::take(&mut *c.borrow_mut())).expect("utf8 log output"))
 }
 
 /// Returns the connection URL of a fresh, entirely EMPTY (un-migrated)
@@ -38,11 +77,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
 /// connection. Used by tests that need to hand the URL to a *subprocess*
 /// (the `kubeclaw-store` binary) or that apply migrations themselves.
 async fn test_database_url() -> (String, kubeclaw_test_support::Guard) {
+    install_notice_capture();
     kubeclaw_test_support::empty_db_url().await
 }
 
 /// A pool on a fresh, fully migrated database.
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    install_notice_capture();
     kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
@@ -51,6 +92,7 @@ async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
 /// migration set themselves rather than the full, current set `test_pool()`
 /// applies.
 async fn test_pool_without_migrating() -> (PgPool, kubeclaw_test_support::Guard) {
+    install_notice_capture();
     kubeclaw_test_support::empty_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
@@ -1114,20 +1156,15 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
     // Fix round 1 (security): migration 0019's nulling loop must never
     // write the plaintext credential_ref into the Postgres server log.
     // sqlx relays every NOTICE through `tracing` at target
-    // "sqlx::postgres::notice" (`crates/store/tests/migrations.rs`'s own
-    // `CapturingWriter`, mirroring `tests/origination.rs`'s), so installing
-    // a capturing subscriber for the duration of the migration run and
+    // "sqlx::postgres::notice"; `install_notice_capture()` routes that into
+    // this thread's `CAPTURED` buffer, so capturing for the duration of the
+    // migration run and
     // asserting the secret is absent from it directly observes what would
     // otherwise land in the server log -- not just an inference from the
     // SQL text. Mutation that must make this fail: put `offender.credential_ref`
     // (or any bound variable carrying it) back into the `RAISE NOTICE`
     // format string.
-    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(CapturingWriter(log_buf.clone()))
-        .with_ansi(false)
-        .finish();
-    let _tracing_guard = tracing::subscriber::set_default(subscriber);
+    begin_capture();
 
     let mut up_to_0019 = sqlx::migrate!("./migrations");
     up_to_0019.migrations = up_to_0019
@@ -1141,8 +1178,7 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
         "migration 0019 must apply cleanly, nulling the offending row rather than aborting",
     );
 
-    drop(_tracing_guard);
-    let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    let log = end_capture();
     assert!(
         !log.contains(live_plaintext_secret),
         "migration 0019's NOTICE must never contain the plaintext credential_ref -- it is a live \
@@ -1151,7 +1187,7 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
 
     // Positive control (fu-2, review follow-up): the assertion above only
     // proves the secret is ABSENT from `log`, which would pass just as
-    // well if `CapturingWriter` silently stopped capturing anything at all
+    // well if `ThreadLocalWriter` silently stopped capturing anything at all
     // (e.g. sqlx's NOTICE relay stopped reaching this subscriber, or the
     // subscriber's writer got swapped/dropped) -- an empty `log` contains
     // no secret either. This proves capture is actually live: the NOTICE's
@@ -1159,7 +1195,7 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
     // that must make this fail: filter out target "sqlx::postgres::notice"
     // from the subscriber above (e.g. via an `EnvFilter`/`with_max_level`
     // that drops that target) -- the NOTICE would then never reach
-    // `log_buf` at all, `log` would be empty, the secret-absence assertion
+    // the capture at all, `log` would be empty, the secret-absence assertion
     // above would keep passing vacuously, and this assertion would fail.
     assert!(
         log.contains("migration 0019") && log.contains("inst-plaintext"),
@@ -1547,17 +1583,11 @@ async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capabi
     .await
     .unwrap();
 
-    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(CapturingWriter(log_buf.clone()))
-        .with_ansi(false)
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    begin_capture();
     run_migrations(&pool)
         .await
         .expect("migration 0025 applies on a populated database");
-    drop(guard);
-    let log = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+    let log = end_capture();
 
     let has_llm = |role: uuid::Uuid| {
         let pool = pool.clone();
@@ -2248,4 +2278,298 @@ async fn migration_0029_task_table_checks_unique_index_quota_kind_and_conversati
         .await
         .unwrap();
     assert_eq!(state(survivor).await.0, "cancelled");
+}
+// ---------- migration 0030 (G5c): background registry tool Jobs ----------
+
+/// A raw `source = 'job'` row. The key shape is the caller's to get right or wrong.
+async fn raw_job(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    conv: Option<uuid::Uuid>,
+    tool: &str,
+    id: uuid::Uuid,
+    external_id: &str,
+) -> Result<uuid::Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at) \
+         VALUES ($1, 'job', $2, $3, lower($3), $4, 'chan-t', 'c1', $5, 't-1', 'background tool x', \
+         now() + interval '1 hour') RETURNING id",
+    )
+    .bind(id)
+    .bind(tool)
+    .bind(external_id)
+    .bind(user)
+    .bind(conv)
+    .fetch_one(pool)
+    .await
+}
+
+async fn job_ok(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    conv: Option<uuid::Uuid>,
+    tool: &str,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    raw_job(pool, user, conv, tool, id, &format!("job:{id}"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn migration_0030_swaps_the_unique_index_and_guards_the_job_key_shape() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+
+    // The index swap: the 0029 index is gone, the source-qualified one exists.
+    let defs: Vec<(String, String)> =
+        sqlx::query_as("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'task'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(!defs
+        .iter()
+        .any(|(n, _)| n == "task_capability_external_id_idx"));
+    let new_idx = defs
+        .iter()
+        .find(|(n, _)| n == "task_source_capability_external_id_idx")
+        .expect("the source-qualified unique index");
+    assert!(
+        new_idx.1.contains("UNIQUE") && new_idx.1.contains("(source, capability, external_key)"),
+        "{}",
+        new_idx.1
+    );
+
+    // A job row must carry the job:<id> key; any other key is refused (positive control: the right one is accepted).
+    let id = uuid::Uuid::new_v4();
+    assert!(
+        raw_job(&pool, user, Some(conv), "slow", id, &format!("job:{id}"))
+            .await
+            .is_ok()
+    );
+    let other = uuid::Uuid::new_v4();
+    for bad in [
+        "scan-1",
+        &format!("job:{id}"),
+        "job:",
+        &format!("JOB:{other}x"),
+        "",
+    ] {
+        assert!(
+            raw_job(&pool, user, Some(conv), "slow", other, bad)
+                .await
+                .is_err(),
+            "job external_id {bad:?} must be refused by task_job_key_shape"
+        );
+    }
+    // The uppercase form of the right key is refused: the id is lowercase hex and the CHECK compares exactly.
+    let up = uuid::Uuid::new_v4();
+    assert!(
+        raw_job(&pool, user, Some(conv), "slow", up, &format!("JOB:{up}"))
+            .await
+            .is_err(),
+        "external_id must equal 'job:' || id exactly (the id is lowercase hex)"
+    );
+
+    // A NEW capability row may not use the reserved prefix (any case: the key is lowercased by the application).
+    for bad in ["job:x", "JOB:x", "Job:abc"] {
+        assert!(
+            raw_task(&pool, user, Some(conv), "echo", bad, "d")
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    for ok in ["jobs:x", "job-1", "xjob:1", "jo:b"] {
+        assert!(
+            raw_task(&pool, user, Some(conv), "echo", ok, "d")
+                .await
+                .is_ok(),
+            "{ok}"
+        );
+    }
+    // NOT VALID (SD12): an upgrade never fails on a legacy row; new rows are still checked.
+    let validated: bool = sqlx::query_scalar(
+        "SELECT convalidated FROM pg_constraint WHERE conname = 'task_capability_key_not_reserved'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !validated,
+        "task_capability_key_not_reserved must be NOT VALID"
+    );
+}
+
+#[tokio::test]
+async fn migration_0030_the_key_space_is_qualified_by_source() {
+    // Scratch DB: drop the NOT VALID guard so a capability row can hold a `job:` key (the situation a legacy row
+    // would be in), then prove the unique index keeps the two sources apart and still conflicts within one source.
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+    sqlx::query("ALTER TABLE task DROP CONSTRAINT task_capability_key_not_reserved")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4();
+    let key = format!("job:{id}");
+    assert!(
+        raw_task(&pool, user, Some(conv), "slow", &key, "d")
+            .await
+            .is_ok(),
+        "a capability row with that key"
+    );
+    assert!(
+        raw_job(&pool, user, Some(conv), "slow", id, &key)
+            .await
+            .is_ok(),
+        "the SAME (capability, key) under source='job' is a different row"
+    );
+    assert!(
+        raw_task(&pool, user, Some(conv), "slow", &key, "d")
+            .await
+            .is_err(),
+        "positive control: a second capability row with that key conflicts"
+    );
+}
+
+#[tokio::test]
+async fn migration_0030_reaper_column_shape_and_the_tool_manifest_declaration() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+    let job = job_ok(&pool, user, Some(conv), "slow").await;
+    let cap = raw_task(&pool, user, Some(conv), "echo", "c-1", "d")
+        .await
+        .unwrap();
+
+    // job_reaped_at only on a non-running JOB row.
+    assert!(
+        sqlx::query("UPDATE task SET job_reaped_at = now() WHERE id = $1")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "a running job row cannot be reaped"
+    );
+    assert!(
+        sqlx::query("UPDATE task SET job_reaped_at = now() WHERE id = $1")
+            .bind(cap)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "a capability row never has job_reaped_at"
+    );
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:t', cancel_reason = 't' WHERE id = $1")
+        .bind(job).execute(&pool).await.unwrap();
+    assert!(
+        sqlx::query("UPDATE task SET job_reaped_at = now() WHERE id = $1")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .is_ok(),
+        "positive control: a cancelled job row can be marked reaped"
+    );
+
+    // tool_manifest.background_deadline_seconds: 1..=604800 or NULL.
+    let ins = |name: &'static str, v: Option<i32>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+                 timeout_seconds, needs_workspace, background_deadline_seconds) \
+                 VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3)",
+            )
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(v)
+            .execute(&pool)
+            .await
+        }
+    };
+    assert!(ins("bg_zero", Some(0)).await.is_err());
+    assert!(ins("bg_over", Some(604_801)).await.is_err());
+    assert!(ins("bg_neg", Some(-1)).await.is_err());
+    assert!(ins("bg_one", Some(1)).await.is_ok());
+    assert!(ins("bg_max", Some(604_800)).await.is_ok());
+    assert!(ins("bg_null", None).await.is_ok());
+}
+
+#[tokio::test]
+async fn migration_0030_partial_indexes_serve_the_reaper_and_the_cap_count_on_a_big_table() {
+    let (pool, _g) = test_pool().await;
+    let (user, _conv) = task_world(&pool).await;
+    // The table never shrinks: 10 000 terminal CAPABILITY rows must not force a scan.
+    sqlx::query(
+        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, \
+         conversation_ref, conversation_id, origin_turn_id, description, deadline_at, status, ended_at, \
+         delivery_status, result_is_error, result_preview) \
+         SELECT 'capability', 'echo', 'k' || g, 'k' || g, $1, 'chan-t', 'c1', NULL, 't', 'd', \
+                now() + interval '1 hour', 'completed', now(), 'delivered', false, 'p' \
+         FROM generate_series(1, 10000) g",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE task").execute(&pool).await.unwrap();
+    let mut c = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let reap: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT id FROM task WHERE source = 'job' AND job_reaped_at IS NULL AND status <> 'running' \
+         ORDER BY ended_at LIMIT 50",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert!(
+        reap.join("\n").contains("task_job_reap_idx"),
+        "reaper plan: {reap:?}"
+    );
+    let cap: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert!(
+        cap.join("\n").contains("task_job_running_idx"),
+        "cap-count plan: {cap:?}"
+    );
+}
+
+#[tokio::test]
+async fn migration_0030_the_conversation_trigger_audits_the_row_s_source_label() {
+    let (pool, _g) = test_pool().await;
+    let (user, conv) = task_world(&pool).await;
+    let job = job_ok(&pool, user, Some(conv), "slow").await;
+    let cap = raw_task(&pool, user, Some(conv), "echo", "c-1", "d")
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let via = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT via FROM authz_audit WHERE resource = $1 AND reason LIKE 'task cancelled by system%'",
+            )
+            .bind(format!("task:{id}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(via(job).await.as_deref(), Some("tool:slow"));
+    assert_eq!(
+        via(cap).await.as_deref(),
+        Some("capability:echo"),
+        "positive control: capability rows keep their label"
+    );
 }

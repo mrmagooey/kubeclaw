@@ -2160,3 +2160,110 @@ async fn declaring_identity_claims_needs_the_same_grant_as_the_put_itself() {
     .await;
     assert_eq!(s, 403, "admin:tools must not reach the capability route");
 }
+
+async fn spawn_admin_server_with_ceiling(
+    pool: PgPool,
+    catalog: Catalog,
+    ceiling: u64,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(catalog),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_background_max_seconds(ceiling),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn a_background_tool_is_registered_with_its_warnings_and_a_malformed_declaration_is_400() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server_with_ceiling(pool.clone(), catalog_with(&[]), 600).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/scan_site");
+    let with_bg = |bg: serde_json::Value| {
+        let mut t = tool_json("scan_site", &[]);
+        t["background"] = bg;
+        t
+    };
+    // Below the ceiling: created, ONE warning (the ignored timeout).
+    let (s, text) = put_json(
+        &client,
+        url.clone(),
+        &token,
+        &with_bg(serde_json::json!({"deadline_seconds": 600})),
+    )
+    .await;
+    assert_eq!(s, 201, "{text}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"],
+        serde_json::json!(["timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)"])
+    );
+    // Above the ceiling: both warnings; the manifest is stored AS SUBMITTED (the ceiling applies at start).
+    let (s, text) = put_json(
+        &client,
+        url.clone(),
+        &token,
+        &with_bg(serde_json::json!({"deadline_seconds": 601})),
+    )
+    .await;
+    assert_eq!(s, 200, "{text}");
+    let warnings = serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"].clone();
+    assert_eq!(warnings.as_array().unwrap().len(), 2);
+    assert_eq!(warnings[1], "background.deadline_seconds 601 exceeds the operator ceiling 600; tasks will run for at most 600 seconds");
+    let got: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        got["background"],
+        serde_json::json!({"deadline_seconds": 601})
+    );
+    // A foreground tool: no body at all (positive control for the warnings above).
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("scan_site", &[])).await;
+    assert_eq!(s, 200);
+    assert!(text.is_empty(), "{text:?}");
+    // Malformed declarations are 400 and store nothing new.
+    for bad in [
+        serde_json::json!({"deadline_seconds": 0}),
+        serde_json::json!({"deadline_seconds": 604801}),
+        serde_json::json!({}),
+        serde_json::json!({"deadline_seconds": 60, "x": 1}),
+        serde_json::json!(true),
+    ] {
+        let (s, _) = put_json(&client, url.clone(), &token, &with_bg(bad.clone())).await;
+        assert_eq!(s, 400, "{bad}");
+    }
+    let got: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        got.get("background").is_none(),
+        "the failed puts changed nothing"
+    );
+}

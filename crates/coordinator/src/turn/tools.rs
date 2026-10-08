@@ -172,6 +172,7 @@ type ToolManifestSqlRow = (
     bool,
     String,
     Option<String>,
+    Option<i32>,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -181,7 +182,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text
+                  identity_claims::text, background_deadline_seconds
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -200,6 +201,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 needs_workspace,
                 uses_text,
                 identity_claims_text,
+                background_deadline_seconds,
             )| {
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
@@ -224,11 +226,16 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     needs_workspace,
                     uses,
                     identity_claims,
+                    background_deadline_seconds,
                 })
             },
         )
         .collect()
 }
+
+/// Appended to a background tool's visible description (D15): the model must know the result is asynchronous.
+pub const BACKGROUND_TOOL_SUFFIX: &str =
+    " (runs in the background: returns a task id now; the result arrives later as a follow-up)";
 
 /// Build a description for a registry tool, appending the workspace note
 /// if needed. Final-review finding 2: a plain `format!("{} {NOTE}", ...)`
@@ -239,6 +246,15 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
 /// the description's real last character, and the separator becomes
 /// `". "` only when that character isn't already one of `.`/`!`/`?`.
 fn registry_tool_description(row: &ToolManifestRow) -> String {
+    let base = base_tool_description(row);
+    if row.background_deadline_seconds.is_some() {
+        format!("{base}{BACKGROUND_TOOL_SUFFIX}")
+    } else {
+        base
+    }
+}
+
+fn base_tool_description(row: &ToolManifestRow) -> String {
     if row.needs_workspace {
         let desc = row.description.trim_end();
         if desc.is_empty() {
@@ -512,6 +528,7 @@ mod description_tests {
             timeout_seconds: 30,
             needs_workspace,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 
@@ -578,6 +595,34 @@ mod description_tests {
             registry_tool_description(&tool_with_description("does a thing   ", true)),
             "does a thing. This tool can read files attached to the user's current message."
         );
+    }
+    #[test]
+    fn a_background_tool_gets_the_fixed_suffix_once_after_the_workspace_note() {
+        let mut bg = tool(true);
+        bg.background_deadline_seconds = Some(60);
+        assert_eq!(
+            registry_tool_description(&bg),
+            format!(
+                "does a thing. This tool can read files attached to the user's current message.{BACKGROUND_TOOL_SUFFIX}"
+            )
+        );
+        let mut plain_bg = tool(false);
+        plain_bg.background_deadline_seconds = Some(60);
+        let d = registry_tool_description(&plain_bg);
+        assert!(
+            d.ends_with(BACKGROUND_TOOL_SUFFIX) && d.matches("runs in the background").count() == 1,
+            "{d}"
+        );
+        assert_eq!(
+            BACKGROUND_TOOL_SUFFIX,
+            " (runs in the background: returns a task id now; the result arrives later as a follow-up)"
+        );
+        // Positive control: a foreground tool is byte-identical to before.
+        assert_eq!(
+            registry_tool_description(&tool(false)),
+            tool(false).description
+        );
+        assert!(!registry_tool_description(&tool(true)).contains("background"));
     }
 }
 
@@ -659,6 +704,7 @@ mod loader_tests {
             needs_workspace: false,
             uses,
             identity_claims: None,
+            background: None,
         }
     }
 

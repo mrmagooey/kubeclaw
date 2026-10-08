@@ -4,6 +4,7 @@
 use super::TurnContext;
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_store::registry::Uses;
+use kubeclaw_store::task::TaskId;
 use std::time::Duration;
 
 pub(crate) fn turn_delegation(
@@ -28,6 +29,39 @@ pub(crate) fn turn_delegation(
                 depth: 1,
                 epoch: None,
                 task_id: None,
+            },
+            ttl,
+        )
+        .map(Some)
+}
+
+/// G5c: the delegation of a BACKGROUND tool Job. Task mode (the turn is gone by the time the Job runs), `via =
+/// tool:<name>` at depth 1, the task id bound; `epoch: Some(0)` is a placeholder the shape rule requires and job-source
+/// admission ignores (a job task has no service principal whose epoch it could track). `ttl` is the effective deadline
+/// + 60 s: the Job cannot refresh it, so it lives as long as the task; every request re-checks the row (spec §12).
+pub(crate) fn job_task_delegation(
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    task: TaskId,
+    tool: &str,
+    uses: &Uses,
+    ttl: Duration,
+) -> anyhow::Result<Option<String>> {
+    if uses.is_empty() {
+        return Ok(None);
+    }
+    keyring
+        .mint_delegation(
+            &DelegationClaims {
+                sub: ctx.principal.0.to_string(),
+                via: format!("tool:{tool}"),
+                mode: DelegationMode::Task,
+                turn_id: None,
+                channel_instance: Some(ctx.channel_instance.clone()),
+                conversation_ref: Some(ctx.conversation_ref.clone()),
+                depth: 1,
+                epoch: Some(0),
+                task_id: Some(task.0.to_string()),
             },
             ttl,
         )
@@ -101,5 +135,65 @@ mod tests {
             assert_eq!(c.conversation_ref.as_deref(), Some("conv-1"));
             assert_eq!((c.depth, c.epoch), (1, None));
         }
+    }
+
+    #[test]
+    fn a_job_delegation_is_task_mode_via_the_tool_with_a_placeholder_epoch_and_the_given_lifetime()
+    {
+        use kubeclaw_store::task::TaskId;
+        let ring = KeyRing::generate("k1");
+        let ctx = ctx();
+        let task = TaskId(uuid::Uuid::new_v4());
+        assert_eq!(
+            job_task_delegation(
+                &ring,
+                &ctx,
+                task,
+                "scan",
+                &Uses::default(),
+                Duration::from_secs(60)
+            )
+            .unwrap(),
+            None,
+            "empty uses -> no token"
+        );
+        let uses = Uses {
+            llm: true,
+            ..Default::default()
+        };
+        for deadline in [1u64, 86_400, 604_800] {
+            let ttl = Duration::from_secs(deadline) + crate::config::BACKGROUND_TOKEN_SLACK;
+            let tok = job_task_delegation(&ring, &ctx, task, "scan", &uses, ttl)
+                .unwrap()
+                .expect("non-empty uses -> token");
+            let c = ring
+                .verify_delegation(&tok)
+                .expect("a multi-day delegation verifies as minted");
+            assert_eq!(
+                (c.mode, c.via.as_str(), c.depth, c.epoch),
+                (
+                    kubeclaw_broker::DelegationMode::Task,
+                    "tool:scan",
+                    1,
+                    Some(0)
+                )
+            );
+            assert_eq!(c.task_id, Some(task.0.to_string()));
+            assert_eq!(
+                c.turn_id, None,
+                "no turn id: the turn is gone by the time the Job runs"
+            );
+            assert_eq!(
+                (c.channel_instance.as_deref(), c.conversation_ref.as_deref()),
+                (Some("chan-1"), Some("conv-1"))
+            );
+            assert_eq!(c.sub, ctx.principal.0.to_string());
+        }
+        // Mint-time shape rule: an empty conversation_ref is refused (the start sequence turns it into a model-visible error).
+        let mut bad = self::ctx();
+        bad.conversation_ref = String::new();
+        assert!(
+            job_task_delegation(&ring, &bad, task, "scan", &uses, Duration::from_secs(60)).is_err()
+        );
     }
 }

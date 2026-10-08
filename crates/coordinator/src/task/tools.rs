@@ -17,8 +17,8 @@ pub const CANCEL_TASK_TOOL: &str = "kubeclaw/cancel_task";
 use crate::schedule::lifecycle::clip;
 pub use crate::schedule::lifecycle::{MODEL_LIST_MAX, MODEL_TEXT_MAX_CHARS};
 
-const LIST_DESCRIPTION: &str = "List the background tasks started in THIS conversation (at most 50; running ones first, \
-then finished ones, newest first within each). Each entry has `id`, `capability`, `description`, `status` \
+const LIST_DESCRIPTION: &str = "List the background tasks (capability tasks and background tool Jobs) started in THIS conversation (at most 50; running ones first, \
+then finished ones, newest first within each). Each entry has `id`, `source` (\"capability\" or \"job\"), `capability` (for a job, the tool's name), `description`, `status` \
 (\"running\", \"completed\", \"failed\", \"cancelled\" or \"timed_out\"), `delivery` (what happened to its result: \
 \"none\", \"pending\", \"delivered\", \"undeliverable\" or \"refused\"), `created_at`, `deadline_at` and `ended_at`. \
 If more than 50 exist, `truncated` is true. A task's RESULT is never listed here: it arrives in this conversation \
@@ -27,13 +27,14 @@ by itself when the task finishes. Use an `id` with kubeclaw/cancel_task to stop 
 const CANCEL_DESCRIPTION: &str = "Cancel a background task started in THIS conversation. Provide `task_id` (from \
 kubeclaw/list_tasks or from the task's start message). Cancelling a task that is no longer running is a no-op: \
 the reply has `already_finished: true` and the task's actual status (it is never reported as cancelled), and a \
-result that has not been delivered yet still arrives. A cancelled task never delivers a result; the capability is \
-told best-effort and may keep working.";
+result that has not been delivered yet still arrives. A cancelled task never delivers a result; a capability is \
+told best-effort and may keep working, and a background tool's Job is deleted.";
 
 /// The model's view of one task: NO result text, no principal, no capability-chosen id, no bookkeeping.
 pub(crate) fn render_task(row: &TaskRow) -> serde_json::Value {
     serde_json::json!({
         "id": row.id.0.to_string(),
+        "source": row.source,
         "capability": row.capability,
         "description": clip(&row.description),
         "status": row.status.as_str(),
@@ -150,9 +151,7 @@ impl BuiltinTool for CancelTaskBuiltin {
                 if let Ok(Some(row)) = task::get_task(&self.pool, id).await {
                     super::audit_task(
                         &self.pool,
-                        row.principal,
-                        row.id,
-                        &row.capability,
+                        &row,
                         "allow",
                         &format!("task cancelled by tool {}", ctx.principal.0),
                     )
@@ -177,6 +176,23 @@ mod tests {
     use kubeclaw_store::task::{DeliveryStatus, TaskId, TaskStatus};
     use kubeclaw_store::PrincipalId;
     use serde_json::json;
+
+    #[test]
+    fn the_model_view_of_a_task_carries_its_source() {
+        let mut r = row("scan", TaskStatus::Running);
+        assert_eq!(render_task(&r)["source"], "capability");
+        r.source = "job".into();
+        r.capability = "scan_site".into();
+        let v = render_task(&r);
+        assert_eq!(
+            (v["source"].as_str(), v["capability"].as_str()),
+            (Some("job"), Some("scan_site"))
+        );
+        assert!(
+            v.get("external_id").is_none(),
+            "still no capability-chosen id or bookkeeping"
+        );
+    }
 
     fn row(description: &str, status: TaskStatus) -> TaskRow {
         let now = chrono::Utc::now();

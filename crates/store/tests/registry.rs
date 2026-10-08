@@ -35,6 +35,7 @@ fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
         timeout_seconds: 30,
         needs_workspace: false,
         identity_claims: None,
+        background: None,
     }
 }
 
@@ -337,6 +338,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             timeout_seconds: 30,
             needs_workspace: false,
             identity_claims: None,
+            background: None,
         };
         handles.push(tokio::spawn(async move { put_tool(&pool, &m).await }));
     }
@@ -851,6 +853,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         needs_workspace: false,
         uses: Default::default(),
         identity_claims: None,
+        background: None,
     };
     assert_eq!(
         kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap(),
@@ -914,4 +917,86 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
             .identity_claims,
         cap.identity_claims
     );
+}
+
+#[tokio::test]
+async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_omitted_when_absent()
+{
+    use kubeclaw_store::registry::BackgroundDecl;
+    let (pool, _c) = test_pool().await;
+    let mut m = a_tool("scan_site", vec![]);
+    m.background = Some(BackgroundDecl {
+        deadline_seconds: 14400,
+    });
+    put_tool(&pool, &m).await.unwrap();
+    assert_eq!(
+        get_tool(&pool, "scan_site")
+            .await
+            .unwrap()
+            .unwrap()
+            .background,
+        Some(BackgroundDecl {
+            deadline_seconds: 14400
+        })
+    );
+    let col: Option<i32> = sqlx::query_scalar(
+        "SELECT background_deadline_seconds FROM tool_manifest WHERE name = 'scan_site'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(col, Some(14400));
+    // Re-registering WITHOUT it clears the column (the declaration is the manifest's, not sticky).
+    let mut plain = a_tool("scan_site", vec![]);
+    plain.background = None;
+    put_tool(&pool, &plain).await.unwrap();
+    let col: Option<i32> = sqlx::query_scalar(
+        "SELECT background_deadline_seconds FROM tool_manifest WHERE name = 'scan_site'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(col, None);
+    assert_eq!(
+        get_tool(&pool, "scan_site")
+            .await
+            .unwrap()
+            .unwrap()
+            .background,
+        None
+    );
+    // The boundaries are accepted and listed.
+    for (name, d) in [("bg_one", 1u32), ("bg_max", 604800)] {
+        let mut b = a_tool(name, vec![]);
+        b.background = Some(BackgroundDecl {
+            deadline_seconds: d,
+        });
+        put_tool(&pool, &b).await.unwrap();
+    }
+    let listed = list_tools(&pool).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|t| t.name == "bg_max")
+            .unwrap()
+            .background
+            .unwrap()
+            .deadline_seconds,
+        604800
+    );
+    // Serialization omits `background` when None; an unknown key inside it is refused by serde itself.
+    assert!(serde_json::to_value(&plain)
+        .unwrap()
+        .get("background")
+        .is_none());
+    assert!(serde_json::from_value::<BackgroundDecl>(
+        serde_json::json!({"deadline_seconds": 5, "x": 1})
+    )
+    .is_err());
+    // Out-of-range through put_tool is refused by the table CHECK (defence in depth behind the schema).
+    let mut bad = a_tool("bg_bad", vec![]);
+    bad.background = Some(BackgroundDecl {
+        deadline_seconds: 604801,
+    });
+    assert!(put_tool(&pool, &bad).await.is_err());
 }

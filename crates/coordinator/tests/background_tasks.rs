@@ -103,7 +103,7 @@ async fn a_valid_meta_creates_a_task_bound_to_the_pinned_context_and_the_model_s
         "c1",
     )
     .await;
-    let row = task::find_by_external_id(&w.pool, "echo", "scan-1")
+    let row = task::find_by_external_id(&w.pool, "capability", "echo", "scan-1")
         .await
         .unwrap()
         .expect("a task row");
@@ -217,7 +217,7 @@ async fn a_retried_tools_call_returns_the_current_state_and_never_a_second_row()
         .bind(w.principal.0).execute(&w.pool).await.unwrap();
     let meta = slow_task_meta("retry-1", 3600, "scan");
     let first = call(&w, fake(Some(meta.clone()), false), w.principal, "c1").await;
-    let id = task::find_by_external_id(&w.pool, "echo", "retry-1")
+    let id = task::find_by_external_id(&w.pool, "capability", "echo", "retry-1")
         .await
         .unwrap()
         .unwrap()
@@ -239,6 +239,7 @@ async fn a_retried_tools_call_returns_the_current_state_and_never_a_second_row()
     // After the capability completed it, a retry says so (never a fresh "running").
     task::complete_task(
         &w.pool,
+        "capability",
         "echo",
         "retry-1",
         &json!([{"type":"text","text":"r"}]),
@@ -375,7 +376,7 @@ async fn task_create_quota_is_charged_to_the_original_principal_and_exhaustion_b
     )
     .await;
     assert_eq!(seen, kubeclaw_coordinator::task::TASK_QUOTA_TEXT);
-    let burned = task::find_by_external_id(&w.pool, "echo", "q-2")
+    let burned = task::find_by_external_id(&w.pool, "capability", "echo", "q-2")
         .await
         .unwrap()
         .expect("the refused id is burned");
@@ -385,7 +386,7 @@ async fn task_create_quota_is_charged_to_the_original_principal_and_exhaustion_b
     );
     assert!(
         matches!(
-            task::complete_task(&w.pool, "echo", "q-2", &json!([]), false)
+            task::complete_task(&w.pool, "capability", "echo", "q-2", &json!([]), false)
                 .await
                 .unwrap(),
             task::CompleteOutcome::NotRunning
@@ -416,7 +417,7 @@ async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_can
     .await;
     assert_eq!(seen, kubeclaw_coordinator::task::TASK_LIMIT_TEXT);
     assert_eq!(
-        task::find_by_external_id(&w.pool, "echo", "t-20")
+        task::find_by_external_id(&w.pool, "capability", "echo", "t-20")
             .await
             .unwrap()
             .unwrap()
@@ -439,7 +440,7 @@ async fn the_twenty_first_running_task_is_refused_and_an_anonymous_principal_can
     )
     .await;
     assert_eq!(seen, kubeclaw_coordinator::task::TASK_ANONYMOUS_TEXT);
-    let burned = task::find_by_external_id(&w.pool, "echo", "anon-1")
+    let burned = task::find_by_external_id(&w.pool, "capability", "echo", "anon-1")
         .await
         .unwrap()
         .expect("the refused id is burned");
@@ -578,7 +579,7 @@ async fn cancelling_the_creating_turn_does_not_cancel_its_task() {
         .expect("the turn reached its second LLM call")
         .unwrap();
     // The tool call of THIS turn already created the task.
-    let row = task::find_by_external_id(&w.pool, "echo", "surv-1")
+    let row = task::find_by_external_id(&w.pool, "capability", "echo", "surv-1")
         .await
         .unwrap()
         .expect("created mid-turn");
@@ -599,7 +600,7 @@ async fn cancelling_the_creating_turn_does_not_cancel_its_task() {
         "positive control: the turn really ended cancelled"
     );
     // The turn is dead; the task is not.
-    let after = task::find_by_external_id(&w.pool, "echo", "surv-1")
+    let after = task::find_by_external_id(&w.pool, "capability", "echo", "surv-1")
         .await
         .unwrap()
         .unwrap();

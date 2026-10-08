@@ -137,6 +137,23 @@ pub fn external_key(external_id: &str) -> String {
     external_id.to_ascii_lowercase()
 }
 
+/// A job row's `external_id` is always `job:<task uuid>`; a capability-reported id may never start with it (D4).
+pub const JOB_KEY_PREFIX: &str = "job:";
+
+pub fn job_external_id(id: uuid::Uuid) -> String {
+    format!("{JOB_KEY_PREFIX}{id}")
+}
+
+/// The audit `via` of a task row: the TOOL for a job row, the CAPABILITY otherwise. The only Rust site that builds
+/// it; the two SQL sites (`timeout_overdue`, the 0030 trigger) use the same `CASE`.
+pub fn via_label(source: &str, name: &str) -> String {
+    if source == "job" {
+        format!("tool:{name}")
+    } else {
+        format!("capability:{name}")
+    }
+}
+
 /// Seconds to wait after `attempts_before` failed delivery attempts: 5 s doubling, capped at 1800 s (R7).
 pub fn delivery_backoff_secs(attempts_before: i32) -> i64 {
     let shift = attempts_before.clamp(0, 20) as u32;
@@ -279,6 +296,12 @@ fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
 }
 
 pub struct NewTask<'a> {
+    /// `"capability"` or `"job"`.
+    pub source: &'a str,
+    /// `Some` for jobs: the supervisor-set registration needs the id BEFORE the insert (SD1). `None` = DB default.
+    pub id: Option<uuid::Uuid>,
+    /// `Some(KUBECLAW_BACKGROUND_JOBS_MAX)` for jobs (D5); `None` for capability tasks.
+    pub global_cap: Option<i64>,
     pub capability: &'a str,
     pub external_id: &'a str,
     pub principal: PrincipalId,
@@ -306,12 +329,25 @@ pub enum CreateOutcome {
         row: TaskRow,
         reason: &'static str,
     },
+    /// source = 'job' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
+    CapacityReached,
 }
 
 /// One transaction under the principal's advisory lock (so the running cap is exact under
 /// concurrent turns): cap check, then `INSERT … ON CONFLICT DO NOTHING`, then — on a conflict — the
 /// existing row decides `Existing` or `InUse`.
 pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<CreateOutcome> {
+    anyhow::ensure!(
+        matches!(new.source, "capability" | "job"),
+        "invalid task source"
+    );
+    let is_job = new.source == "job";
+    if is_job {
+        anyhow::ensure!(
+            new.id.is_some() && new.global_cap.is_some(),
+            "a job task needs a pre-generated id and the global cap"
+        );
+    }
     anyhow::ensure!(valid_external_id(new.external_id), "invalid external_id");
     anyhow::ensure!(
         (1..=MAX_DEADLINE_SECONDS).contains(&new.deadline_seconds),
@@ -322,6 +358,8 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
         return Err(TaskInputError::InvalidDescription.into());
     }
     let mut tx = pool.begin().await?;
+    // Lock order is FIXED: the per-principal lock first, then (jobs only) the one global lock. No path takes
+    // them in the other order, and capability creates never take the global lock (spec §5.4).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("task_principal:{}", new.principal.0))
         .execute(&mut *tx)
@@ -338,16 +376,33 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
             refuse = Some("task_limit");
         }
     }
+    if refuse.is_none() && is_job {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('task_background_global', 0))")
+            .execute(&mut *tx)
+            .await?;
+        // Counted from the database, never an in-process counter: a restart or an adopted Job cannot skew it.
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let cap = new.global_cap.unwrap_or(0);
+        if running >= cap {
+            return Ok(CreateOutcome::CapacityReached); // the transaction rolls back on drop: nothing is written
+        }
+    }
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
-        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, \
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason) \
-         VALUES ('capability', $1, $2, $11, $3, $4, $5, $6, $7, $8, now() + $9::bigint * interval '1 second', \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at) \
+         VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
+            now() + $9::bigint * interval '1 second', \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
-            $10::text) \
-         ON CONFLICT (capability, external_key) DO NOTHING \
+            $10::text, \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END) \
+         ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
     .bind(new.capability)
@@ -361,6 +416,8 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     .bind(new.deadline_seconds as i64)
     .bind(refuse)
     .bind(external_key(new.external_id))
+    .bind(new.id)
+    .bind(new.source)
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -373,10 +430,11 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
         }
         None => {
             let existing: TaskRowRaw = sqlx::query_as(&format!(
-                "SELECT {COLS} FROM task WHERE capability = $1 AND external_key = $2"
+                "SELECT {COLS} FROM task WHERE source = $3 AND capability = $1 AND external_key = $2"
             ))
             .bind(new.capability)
             .bind(external_key(new.external_id))
+            .bind(new.source)
             .fetch_one(&mut *tx)
             .await?;
             let row = TaskRow::try_from(existing)?;
@@ -406,12 +464,14 @@ pub async fn get_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<TaskRo
 /// key is what makes another capability's id indistinguishable from an unknown one.
 pub async fn find_by_external_id(
     pool: &PgPool,
+    source: &str,
     capability: &str,
     external_id: &str,
 ) -> anyhow::Result<Option<TaskRow>> {
     let raw: Option<TaskRowRaw> = sqlx::query_as(&format!(
-        "SELECT {COLS} FROM task WHERE capability = $1 AND external_key = $2"
+        "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3"
     ))
+    .bind(source)
     .bind(capability)
     .bind(external_key(external_id))
     .fetch_optional(pool)
@@ -477,6 +537,7 @@ pub enum CompleteOutcome {
 /// result wins; a running row past its deadline becomes `timed_out` and the result is discarded (R12).
 pub async fn complete_task(
     pool: &PgPool,
+    source: &str,
     capability: &str,
     external_id: &str,
     content: &serde_json::Value,
@@ -494,8 +555,9 @@ pub async fn complete_task(
     let preview = preview_of(content);
     let mut tx = pool.begin().await?;
     let locked: Option<TaskRowRaw> = sqlx::query_as(&format!(
-        "SELECT {COLS} FROM task WHERE capability = $1 AND external_key = $2 FOR UPDATE"
+        "SELECT {COLS} FROM task WHERE source = $1 AND capability = $2 AND external_key = $3 FOR UPDATE"
     ))
+    .bind(source)
     .bind(capability)
     .bind(external_key(external_id))
     .fetch_optional(&mut *tx)
@@ -528,7 +590,7 @@ pub async fn complete_task(
              VALUES (NULL, 'invoke', $1, 'allow', 'task timed out: deadline passed', $2)",
         )
         .bind(format!("task:{}", row.id.0))
-        .bind(format!("capability:{}", row.capability))
+        .bind(via_label(&row.source, &row.capability))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -637,6 +699,7 @@ pub struct RunningTask {
     pub id: TaskId,
     pub principal: PrincipalId,
     pub capability: String,
+    pub source: String,
     pub channel_instance: String,
     pub conversation_ref: String,
     pub deadline_at: DateTime<Utc>,
@@ -645,21 +708,24 @@ pub struct RunningTask {
 /// `Some` only while `status = running AND deadline_at > now()` (the database clock). A database
 /// failure is an `Err`, never `None`: the caller must not read it as "the task ended".
 pub async fn running_task(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<RunningTask>> {
-    let row: Option<(uuid::Uuid, String, String, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT principal, capability, channel_instance_id, conversation_ref, deadline_at \
+    let row: Option<(uuid::Uuid, String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT principal, capability, source, channel_instance_id, conversation_ref, deadline_at \
          FROM task WHERE id = $1 AND status = 'running' AND deadline_at > now()",
     )
     .bind(id.0)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(
-        |(principal, capability, channel_instance, conversation_ref, deadline_at)| RunningTask {
-            id,
-            principal: PrincipalId(principal),
-            capability,
-            channel_instance,
-            conversation_ref,
-            deadline_at,
+        |(principal, capability, source, channel_instance, conversation_ref, deadline_at)| {
+            RunningTask {
+                id,
+                principal: PrincipalId(principal),
+                capability,
+                source,
+                channel_instance,
+                conversation_ref,
+                deadline_at,
+            }
         },
     ))
 }
@@ -726,11 +792,12 @@ pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Ta
          upd AS ( \
              UPDATE task t SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', \
                     next_attempt_at = now() \
-             FROM due WHERE t.id = due.id RETURNING t.id, t.capability), \
+             FROM due WHERE t.id = due.id RETURNING t.id, t.capability, t.source), \
          aud AS ( \
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
-                    'task timed out: deadline passed', 'capability:' || capability FROM upd) \
+                    'task timed out: deadline passed', \
+                    CASE WHEN source = 'job' THEN 'tool:' ELSE 'capability:' END || capability FROM upd) \
          SELECT id FROM upd",
     )
     .bind(limit)
@@ -763,6 +830,105 @@ pub async fn cancel_removed_capabilities(pool: &PgPool, limit: i64) -> anyhow::R
              INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
              SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
                     'task cancelled by system: ' || cancel_reason, 'capability:' || capability FROM upd) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
+}
+
+/// Reconciler input: running JOB rows, oldest first (served by `task_job_running_idx`). Metadata only.
+pub async fn running_job_rows(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND status = 'running' ORDER BY created_at, id LIMIT $1",
+        cols_without_content()
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+/// Reaper input: terminal JOB rows whose Kubernetes objects may still exist (served by `task_job_reap_idx`),
+/// oldest first. Metadata only: a result can be 16 MiB.
+pub async fn unreaped_job_rows(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND job_reaped_at IS NULL AND status <> 'running' \
+         ORDER BY ended_at, id LIMIT $1",
+        cols_without_content()
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows(raw)
+}
+
+/// `true` when this call marked the row (the table CHECK refuses a running or capability row).
+pub async fn mark_job_reaped(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "UPDATE task SET job_reaped_at = now() \
+         WHERE id = $1 AND source = 'job' AND status <> 'running' AND job_reaped_at IS NULL",
+    )
+    .bind(id.0)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// Sweeper step 2b: running JOB rows whose `tool_manifest` row is gone (`system:tool_removed`) or no longer
+/// declares `background` (`system:background_undeclared`). Batched, `SKIP LOCKED`, audited with a NULL principal in
+/// the same statement, exactly like `cancel_removed_capabilities`. A re-registration with a new digest or narrowed
+/// `uses` does NOT cancel (D7): only the declaration matters.
+pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT id FROM task \
+             WHERE status = 'running' AND source = 'job' \
+               AND NOT EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability \
+                               AND m.background_deadline_seconds IS NOT NULL) \
+             ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), \
+                    cancelled_by = 'system:' || CASE WHEN EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability) \
+                                                     THEN 'background_undeclared' ELSE 'tool_removed' END, \
+                    cancel_reason = CASE WHEN EXISTS (SELECT 1 FROM tool_manifest m WHERE m.name = task.capability) \
+                                         THEN 'background_undeclared' ELSE 'tool_removed' END \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
+}
+
+/// Cancels the RUNNING `job` rows whose principal is no longer `active` (`system:principal_disabled`): the row ending
+/// is what lets the reaper delete the Job, so a disabled user's stdin-fed tool (and its broker token) stops with
+/// them instead of running to its deadline. Batched, `SKIP LOCKED`, audited with a NULL principal in the same
+/// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
+pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT t.id FROM task t \
+             WHERE t.status = 'running' AND t.source = 'job' \
+               AND NOT EXISTS (SELECT 1 FROM \"user\" u WHERE u.id = t.principal AND u.status = 'active') \
+             ORDER BY t.created_at, t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), \
+                    cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
          SELECT id FROM upd",
     )
     .bind(limit)

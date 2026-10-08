@@ -5,7 +5,9 @@
 //! integration tests use instead of a live cluster.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use kubeclaw_broker::{Catalog, CredentialId, Destination};
+use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,10 @@ pub struct ToolManifestRow {
     pub uses: kubeclaw_store::registry::Uses,
     #[serde(default)]
     pub identity_claims: Option<kubeclaw_store::registry::IdentityClaimsDecl>,
+    /// `tool_manifest.background_deadline_seconds` (G5c): `Some` = this tool ALWAYS runs as a detached background
+    /// Job; the value is the manifest's requested lifetime (the operator ceiling is applied at start).
+    #[serde(default)]
+    pub background_deadline_seconds: Option<i32>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -97,6 +103,73 @@ pub enum JobResult {
     Timeout,
 }
 
+/// The error every defaulted background method returns (spec §7.1, SD3): a runner that only implements `run` must
+/// fail a background request loudly, never succeed vacuously.
+pub const BACKGROUND_NOT_SUPPORTED: &str = "background jobs are not supported by this runner";
+
+/// The typed form of [`BACKGROUND_NOT_SUPPORTED`]: `err.downcast_ref::<BackgroundNotSupported>()` tells a runner that
+/// cannot run background Jobs from a real infrastructure failure without comparing strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundNotSupported;
+
+impl std::fmt::Display for BackgroundNotSupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BACKGROUND_NOT_SUPPORTED)
+    }
+}
+
+impl std::error::Error for BackgroundNotSupported {}
+
+/// Everything `start_background` needs (spec §7.1). Deliberately no `Debug`: it holds tokens and attachment bytes.
+pub struct BackgroundStart {
+    pub task: TaskId,
+    pub tool: ToolManifestRow,
+    pub inv: ToolInvocation,
+    pub principal: PrincipalId,
+    pub attachments: Vec<WorkspaceAttachment>,
+    pub delegation: Option<String>,
+    pub identity: Option<String>,
+    pub deadline_seconds: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// How `start_background` ended without an infrastructure error: the invocation was fed, or the start failed with
+/// the opaque `tool_job_failed` / `workspace_failed` result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartOutcome {
+    Fed,
+    Failed(JobResult),
+}
+
+/// One inspection of a background Job (spec §7.1, §9.2). `fed` says whether the invocation was ever delivered
+/// (the Job's fed marker): a `Finished` that was never fed produced a result without input and must never be
+/// collected (SD9, plan note P1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgObservation {
+    Missing,
+    Terminating,
+    Pending {
+        fed: bool,
+    },
+    Running {
+        fed: bool,
+    },
+    Finished {
+        exit_code: i32,
+        reason: Option<String>,
+        fed: bool,
+    },
+    DeadlineExceeded,
+    PodLost,
+}
+
+/// `delete_background`: a 404 is `NotFound`, not an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    NotFound,
+}
+
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     /// A plain `async fn`, not something that reserves a thread: the
@@ -119,6 +192,25 @@ pub trait JobRunner: Send + Sync {
         // `None` otherwise. Delivered as a file only.
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult>;
+
+    /// G5c: create the detached Job, wait for its pod, feed the invocation, mark it fed. `Failed` carries the opaque
+    /// `tool_job_failed` / `workspace_failed` result; an `Err` is an unexpected infrastructure error (the caller treats
+    /// both as a failed start). Defaulted so `run` and every other implementor stay valid (SD3).
+    async fn start_background(&self, _req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        return Err(BackgroundNotSupported.into());
+    }
+    /// ONE inspection of the cluster. A non-404 API error is the `Err`: a failed measurement is never a state (SD4).
+    async fn observe_background(&self, _task: TaskId) -> anyhow::Result<BgObservation> {
+        return Err(BackgroundNotSupported.into());
+    }
+    /// Reads the main container's log and maps it to the result (exactly one JSON value, size-capped).
+    async fn collect_background(&self, _task: TaskId) -> anyhow::Result<JobResult> {
+        return Err(BackgroundNotSupported.into());
+    }
+    /// Deletes the Job by its deterministic name (`propagationPolicy: Background`); 404 is `NotFound`, not an error.
+    async fn delete_background(&self, _task: TaskId) -> anyhow::Result<DeleteOutcome> {
+        return Err(BackgroundNotSupported.into());
+    }
 }
 
 /// Where a tool's gateway delegation token lives inside the container
@@ -233,6 +325,7 @@ mod tests {
             timeout_seconds: 30,
             needs_workspace: false,
             identity_claims: None,
+            background_deadline_seconds: None,
         }
     }
 
@@ -357,6 +450,23 @@ mod tests {
         assert_eq!(
             ring.verify(&token).unwrap().creds,
             vec!["brave_search".to_string()]
+        );
+    }
+    #[test]
+    fn the_manifest_row_round_trips_the_background_column_and_defaults_when_absent() {
+        let mut row = manifest("scan_site", vec![]);
+        row.background_deadline_seconds = Some(14_400);
+        let back: ToolManifestRow =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(back.background_deadline_seconds, Some(14_400));
+        let mut v = serde_json::to_value(manifest("scan_site", vec![])).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("background_deadline_seconds");
+        let old: ToolManifestRow = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            old.background_deadline_seconds, None,
+            "a row serialized before this field existed still parses"
         );
     }
 }

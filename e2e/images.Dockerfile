@@ -36,11 +36,11 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
  && cargo build --release \
       -p kubeclaw-broker -p kubeclaw-coordinator \
       -p capability-echo -p capability-summarise \
-      -p tool-http-get -p tool-workspace-read -p fake-llm \
+      -p tool-http-get -p tool-workspace-read -p tool-slow -p fake-llm \
  && cargo-fresh.sh commit \
  && mkdir /out \
  && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise \
-             tool-http-get tool-workspace-read fake-llm; do \
+             tool-http-get tool-workspace-read tool-slow fake-llm; do \
       cp "target/release/$b" /out/; \
     done
 
@@ -95,6 +95,11 @@ FROM gcr.io/distroless/static-debian12:nonroot AS tool-workspace-read
 COPY --from=builder-musl /out/tool-workspace-read /usr/local/bin/tool-workspace-read
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/tool-workspace-read"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS tool-slow
+COPY --from=builder-musl /out/tool-slow /usr/local/bin/tool-slow
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/tool-slow"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS fake-llm
 COPY --from=builder-musl /out/fake-llm /usr/local/bin/fake-llm

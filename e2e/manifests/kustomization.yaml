@@ -46,6 +46,11 @@ patches:
         value:
           name: KUBECLAW_GATEWAY_CHAT_MODELS
           value: "fake-chat-1,fake-chat-fail"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_BACKGROUND_JOBS_MAX
+          value: "4"
   - path: broker-egress-patch.yaml
     target:
       kind: NetworkPolicy

@@ -361,6 +361,10 @@ that no `Inbound` you sent produced this `turn_id`. The undeliverable notice bel
   adapter's own terms (the same Slack thread, the same chat).
 - **Order against user messages.** A follow-up never runs while the conversation has a running turn or a
   queue: it waits and is retried with backoff (up to about a day). Your user can keep talking meanwhile.
+- **A follow-up waits for your session.** The coordinator starts a follow-up only while your instance has a live
+  `Connect` session. After a coordinator restart your adapter re-attaches on its own schedule; results that came due
+  meanwhile stay pending and are delivered, once, after you attach (the wait counts toward the same day / 50 attempt
+  cap). Nothing is lost and no LLM call is made for a reply nobody could receive, so there is nothing to replay.
 - **The undeliverable notice.** If a result could not be delivered for a day (the conversation was busy the
   whole time), the coordinator sends ONE generic error End, code `task_undeliverable`, text
   `a background task result could not be delivered`, with no task content, on a fresh `turn_id` after a Start.

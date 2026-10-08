@@ -685,6 +685,11 @@ async fn insert_channel(pool: &PgPool, id: &str) {
 
 fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(SqlPolicyEngine::new(pool)),
         llm: Arc::new(llm),

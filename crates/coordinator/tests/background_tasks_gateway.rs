@@ -742,7 +742,7 @@ async fn a_second_concurrent_completion_is_429_until_the_first_finishes() {
     assert_eq!(
         row(
             &gw,
-            task::find_by_external_id(&gw.pool, "echo", "second")
+            task::find_by_external_id(&gw.pool, "capability", "echo", "second")
                 .await
                 .unwrap()
                 .unwrap()
@@ -965,7 +965,7 @@ async fn a_task_delegation_is_refused_unless_the_task_is_running_and_before_its_
         .await
         .unwrap();
     new_task(&gw, "echo", "d").await;
-    task::complete_task(&gw.pool, "echo", "d", &json!([]), false)
+    task::complete_task(&gw.pool, "capability", "echo", "d", &json!([]), false)
         .await
         .unwrap();
     let past = new_task(&gw, "echo", "p").await;

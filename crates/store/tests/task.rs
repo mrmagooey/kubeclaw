@@ -35,6 +35,9 @@ async fn world() -> World {
 
 fn nt<'a>(w: &'a World, capability: &'a str, external_id: &'a str) -> NewTask<'a> {
     NewTask {
+        source: "capability",
+        id: None,
+        global_cap: None,
         capability,
         external_id,
         principal: w.principal,
@@ -103,14 +106,18 @@ async fn create_binds_the_pinned_context_and_is_idempotent_per_conversation() {
     // Positive control: the same id under another capability is a new task.
     created(&w, "other", "scan-1").await;
     // find_by_external_id folds case too and is capability-scoped.
-    assert!(task::find_by_external_id(&w.pool, "echo", "sCaN-1")
-        .await
-        .unwrap()
-        .is_some());
-    assert!(task::find_by_external_id(&w.pool, "nobody", "scan-1")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        task::find_by_external_id(&w.pool, "capability", "echo", "sCaN-1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        task::find_by_external_id(&w.pool, "capability", "nobody", "scan-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -199,6 +206,9 @@ async fn concurrent_creates_never_exceed_the_running_cap() {
         handles.push(tokio::spawn(async move {
             let id = format!("c-{i}");
             let new = NewTask {
+                source: "capability",
+                id: None,
+                global_cap: None,
                 capability: "echo",
                 external_id: &id,
                 principal,
@@ -257,6 +267,7 @@ async fn the_running_cap_is_per_principal_and_exact() {
     assert!(matches!(
         task::complete_task(
             &w.pool,
+            "capability",
             "echo",
             "t-0",
             &json!([{"type":"text","text":"x"}]),
@@ -279,7 +290,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     let w = world().await;
     created(&w, "echo", "a").await;
     let first = json!([{"type":"text","text":"first result"}]);
-    match task::complete_task(&w.pool, "echo", "A", &first, false)
+    match task::complete_task(&w.pool, "capability", "echo", "A", &first, false)
         .await
         .unwrap()
     {
@@ -295,6 +306,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     // A second completion changes nothing (first result wins).
     match task::complete_task(
         &w.pool,
+        "capability",
         "echo",
         "a",
         &json!([{"type":"text","text":"SECOND"}]),
@@ -311,7 +323,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     }
     // isError => failed.
     created(&w, "echo", "b").await;
-    match task::complete_task(&w.pool, "echo", "b", &first, true)
+    match task::complete_task(&w.pool, "capability", "echo", "b", &first, true)
         .await
         .unwrap()
     {
@@ -327,7 +339,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
         CancelTaskOutcome::Cancelled
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "echo", "c", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "c", &first, false)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -345,7 +357,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
         .await
         .unwrap();
     assert!(matches!(
-        task::complete_task(&w.pool, "echo", "d", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "d", &first, false)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -358,19 +370,19 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     // Unknown id and another capability's id are the same NotFound (positive control: the owner works).
     created(&w, "echo", "e").await;
     assert!(matches!(
-        task::complete_task(&w.pool, "other", "e", &first, false)
+        task::complete_task(&w.pool, "capability", "other", "e", &first, false)
             .await
             .unwrap(),
         CompleteOutcome::NotFound
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "echo", "never", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "never", &first, false)
             .await
             .unwrap(),
         CompleteOutcome::NotFound
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "echo", "e", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "e", &first, false)
             .await
             .unwrap(),
         CompleteOutcome::Completed(_)
@@ -382,7 +394,7 @@ async fn a_nul_byte_in_a_result_is_scrubbed_not_a_failure() {
     let w = world().await;
     created(&w, "echo", "nul").await;
     let content = json!([{"type":"text","text":"a\u{0}b"}]);
-    let row = match task::complete_task(&w.pool, "echo", "nul", &content, false)
+    let row = match task::complete_task(&w.pool, "capability", "echo", "nul", &content, false)
         .await
         .unwrap()
     {
@@ -439,6 +451,7 @@ async fn cancel_is_scoped_for_the_tool_unscoped_for_the_admin_and_a_noop_on_fini
     let done = created(&w, "echo", "done").await;
     task::complete_task(
         &w.pool,
+        "capability",
         "echo",
         "done",
         &json!([{"type":"text","text":"r"}]),
@@ -680,7 +693,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
         .await
         .unwrap();
     assert!(matches!(
-        task::complete_task(&w.pool, "echo", "late", &json!([]), false)
+        task::complete_task(&w.pool, "capability", "echo", "late", &json!([]), false)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -690,7 +703,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
     assert_eq!(n, 1);
     // The lease: a due pending row is leased out of the queue and no attempt is counted.
     let t = created(&w, "echo", "leased").await;
-    task::complete_task(&w.pool, "echo", "leased", &json!([]), false)
+    task::complete_task(&w.pool, "capability", "echo", "leased", &json!([]), false)
         .await
         .unwrap();
     assert!(
@@ -726,6 +739,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     created(&w, "echo", "inj").await;
     let row = match task::complete_task(
         &w.pool,
+        "capability",
         "echo",
         "inj",
         &json!([{"type":"text","text":"result"}]),
@@ -784,10 +798,10 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     assert_eq!(n, 2);
     // A different conversation id never matches (the row is bound to its conversation).
     created(&w, "echo", "inj2").await;
-    task::complete_task(&w.pool, "echo", "inj2", &json!([]), false)
+    task::complete_task(&w.pool, "capability", "echo", "inj2", &json!([]), false)
         .await
         .unwrap();
-    let id2 = task::find_by_external_id(&w.pool, "echo", "inj2")
+    let id2 = task::find_by_external_id(&w.pool, "capability", "echo", "inj2")
         .await
         .unwrap()
         .unwrap()
@@ -805,7 +819,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
 async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
     let w = world().await;
     created(&w, "echo", "defer").await;
-    let row = match task::complete_task(&w.pool, "echo", "defer", &json!([]), false)
+    let row = match task::complete_task(&w.pool, "capability", "echo", "defer", &json!([]), false)
         .await
         .unwrap()
     {
@@ -889,7 +903,7 @@ async fn notice_claims_and_capability_notifications_are_once_and_bounded() {
         .await
         .unwrap();
     let ended = created(&w, "echo", "ok").await;
-    task::complete_task(&w.pool, "echo", "ok", &json!([]), false)
+    task::complete_task(&w.pool, "capability", "echo", "ok", &json!([]), false)
         .await
         .unwrap();
     let pending = task::pending_capability_notices(&w.pool, 10).await.unwrap();
@@ -1096,7 +1110,7 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
     created(&w, "echo", "big").await;
     // ~2 MiB of text: the batch read must not carry it.
     let content = json!([{"type": "text", "text": "x".repeat(2 * 1024 * 1024)}]);
-    let row = match task::complete_task(&w.pool, "echo", "big", &content, false)
+    let row = match task::complete_task(&w.pool, "capability", "echo", "big", &content, false)
         .await
         .unwrap()
     {
@@ -1186,9 +1200,16 @@ async fn the_service_principal_state_is_read_by_the_capability_name() {
 async fn the_lease_is_a_compare_and_set_on_a_still_due_row() {
     let w = world().await;
     created(&w, "echo", "lease-cas").await;
-    let row = match task::complete_task(&w.pool, "echo", "lease-cas", &json!([]), false)
-        .await
-        .unwrap()
+    let row = match task::complete_task(
+        &w.pool,
+        "capability",
+        "echo",
+        "lease-cas",
+        &json!([]),
+        false,
+    )
+    .await
+    .unwrap()
     {
         CompleteOutcome::Completed(r) => r,
         other => panic!("{other:?}"),
@@ -1342,4 +1363,690 @@ async fn the_capability_notice_index_excludes_rows_whose_attempts_are_spent() {
         "the predicate must exclude spent rows: {def}"
     );
     assert_eq!(task::MAX_CAP_NOTIFY_ATTEMPTS, 3, "the literal in the index");
+}
+use std::sync::Arc;
+
+async fn user(w: &World, name: &str) -> PrincipalId {
+    PrincipalId(insert_user(&w.pool, name, None, "active").await)
+}
+
+fn jnt<'a>(
+    w: &'a World,
+    principal: PrincipalId,
+    id: uuid::Uuid,
+    ext: &'a str,
+    tool: &'a str,
+    cap: i64,
+    refuse: Option<&'static str>,
+) -> NewTask<'a> {
+    NewTask {
+        source: "job",
+        id: Some(id),
+        global_cap: Some(cap),
+        capability: tool,
+        external_id: ext,
+        principal,
+        channel_instance: &w.channel,
+        conversation_ref: "c1",
+        conversation_id: w.conv.0,
+        origin_turn_id: "turn-1",
+        description: "background tool slow",
+        deadline_seconds: 3600,
+        refuse,
+    }
+}
+
+async fn job_with(
+    w: &World,
+    principal: PrincipalId,
+    tool: &str,
+    cap: i64,
+    refuse: Option<&'static str>,
+) -> CreateOutcome {
+    let id = uuid::Uuid::new_v4();
+    let ext = task::job_external_id(id);
+    task::create_task(&w.pool, &jnt(w, principal, id, &ext, tool, cap, refuse))
+        .await
+        .unwrap()
+}
+
+async fn job(w: &World, principal: PrincipalId, tool: &str, cap: i64) -> CreateOutcome {
+    job_with(w, principal, tool, cap, None).await
+}
+
+async fn job_row(w: &World, tool: &str) -> task::TaskRow {
+    match job(w, w.principal, tool, 1000).await {
+        CreateOutcome::Created(r) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn count_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM task")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn reaped(pool: &PgPool, id: TaskId) -> bool {
+    sqlx::query_scalar("SELECT job_reaped_at IS NOT NULL FROM task WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn end_job(pool: &PgPool, id: TaskId) {
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:test', cancel_reason = 't' WHERE id = $1")
+        .bind(id.0)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn via_label_and_the_job_key_helpers_are_the_spec_strings() {
+    assert_eq!(task::via_label("job", "scan"), "tool:scan");
+    assert_eq!(task::via_label("capability", "scan"), "capability:scan");
+    assert_eq!(task::via_label("anything-else", "scan"), "capability:scan");
+    let id = uuid::Uuid::parse_str("0b0f6a52-1111-4222-8333-444455556666").unwrap();
+    assert_eq!(
+        task::job_external_id(id),
+        "job:0b0f6a52-1111-4222-8333-444455556666"
+    );
+    assert!(
+        task::valid_external_id(&task::job_external_id(id)),
+        "a job key passes the shared id validator"
+    );
+    assert_eq!(task::JOB_KEY_PREFIX, "job:");
+}
+
+#[tokio::test]
+async fn job_rows_live_in_their_own_key_space_and_every_lookup_is_source_qualified() {
+    let w = world().await;
+    // A capability and a tool share the NAME `slow`.
+    let cap_row = created(&w, "slow", "scan-1").await;
+    let CreateOutcome::Created(j) = job(&w, w.principal, "slow", 32).await else {
+        panic!("job not created")
+    };
+    assert_eq!((j.source.as_str(), j.capability.as_str()), ("job", "slow"));
+    assert_eq!(j.external_id, task::job_external_id(j.id.0));
+    assert_eq!(j.status, TaskStatus::Running);
+    assert!(j.deadline_at > Utc::now() + chrono::Duration::minutes(59));
+    assert!(!reaped(&w.pool, j.id).await, "a live job row is not reaped");
+
+    let find = |src: &'static str, ext: String| {
+        let pool = w.pool.clone();
+        async move {
+            task::find_by_external_id(&pool, src, "slow", &ext)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(find("job", j.external_id.clone()).await.is_some());
+    assert!(
+        find("capability", j.external_id.clone()).await.is_none(),
+        "a job key is invisible to the capability source"
+    );
+    assert!(
+        find("job", "scan-1".into()).await.is_none(),
+        "a capability key is invisible to the job source"
+    );
+    assert!(
+        find("capability", "scan-1".into()).await.is_some(),
+        "positive control"
+    );
+
+    // Completing through the WRONG source touches nothing.
+    let content = json!([{"type": "text", "text": "x"}]);
+    assert!(matches!(
+        task::complete_task(
+            &w.pool,
+            "capability",
+            "slow",
+            &j.external_id,
+            &content,
+            false
+        )
+        .await
+        .unwrap(),
+        CompleteOutcome::NotFound
+    ));
+    assert_eq!(
+        task::get_task(&w.pool, j.id).await.unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(matches!(
+        task::complete_task(&w.pool, "job", "slow", "scan-1", &content, false)
+            .await
+            .unwrap(),
+        CompleteOutcome::NotFound
+    ));
+    assert_eq!(
+        task::get_task(&w.pool, cap_row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Running
+    );
+    // Positive control: the right source completes it.
+    assert!(matches!(
+        task::complete_task(&w.pool, "job", "slow", &j.external_id, &content, false)
+            .await
+            .unwrap(),
+        CompleteOutcome::Completed(_)
+    ));
+    // The duplicate lookup inside create_task is qualified too: a capability create reusing the job's key is NOT
+    // an Existing/InUse hit against the job row (it is refused by the table CHECK as an error instead).
+    let mut clash = nt(&w, "slow", "scan-2");
+    clash.external_id = &j.external_id;
+    assert!(
+        task::create_task(&w.pool, &clash).await.is_err(),
+        "the reserved prefix is refused by the CHECK, not matched"
+    );
+}
+
+#[tokio::test]
+async fn the_global_cap_counts_running_job_rows_in_the_database_and_refuses_at_the_cap_without_a_row(
+) {
+    let w = world().await;
+    let (a, b, c, d) = (
+        w.principal,
+        user(&w, "b").await,
+        user(&w, "c").await,
+        user(&w, "d").await,
+    );
+    created(&w, "echo", "cap-1").await; // capability tasks never count against the job cap
+    assert!(matches!(
+        job(&w, a, "slow", 2).await,
+        CreateOutcome::Created(_)
+    ));
+    assert!(matches!(
+        job(&w, b, "slow", 2).await,
+        CreateOutcome::Created(_)
+    ));
+    let before = count_rows(&w.pool).await;
+    assert!(
+        matches!(job(&w, c, "slow", 2).await, CreateOutcome::CapacityReached),
+        "count == cap refuses"
+    );
+    assert_eq!(
+        count_rows(&w.pool).await,
+        before,
+        "CapacityReached writes NO row (no born-cancelled row)"
+    );
+    // Positive control: identical state, cap 3 admits.
+    let third = match job(&w, c, "slow", 3).await {
+        CreateOutcome::Created(r) => r,
+        other => panic!("{other:?}"),
+    };
+    // Ending one running job frees a slot.
+    assert!(matches!(
+        job(&w, d, "slow", 3).await,
+        CreateOutcome::CapacityReached
+    ));
+    end_job(&w.pool, third.id).await;
+    assert!(matches!(
+        job(&w, d, "slow", 3).await,
+        CreateOutcome::Created(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_job_is_born_cancelled_and_born_reaped_and_skips_the_cap() {
+    let w = world().await;
+    let (b, c) = (user(&w, "b").await, user(&w, "c").await);
+    assert!(matches!(
+        job(&w, w.principal, "slow", 1).await,
+        CreateOutcome::Created(_)
+    ));
+    // At the cap, a quota-refused create is still a born-cancelled row (the refusal wins; the cap is not consulted).
+    match job_with(&w, b, "slow", 1, Some("quota")).await {
+        CreateOutcome::Refused { row, reason } => {
+            assert_eq!(reason, "quota");
+            assert_eq!(row.status, TaskStatus::Cancelled);
+            assert_eq!(row.cancelled_by.as_deref(), Some("system:quota"));
+            assert!(
+                reaped(&w.pool, row.id).await,
+                "no Job ever existed: born reaped (SD8)"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Control: the same state without a refusal is CapacityReached.
+    assert!(matches!(
+        job(&w, c, "slow", 1).await,
+        CreateOutcome::CapacityReached
+    ));
+    // The per-principal cap counts BOTH sources: 19 capability + 1 job running, the next job is task_limit.
+    let p = user(&w, "p").await;
+    for i in 0..(MAX_RUNNING_TASKS_PER_PRINCIPAL - 1) {
+        let mut n = nt(&w, "echo", "unused");
+        let ext = format!("p-{i}");
+        n.external_id = &ext;
+        n.principal = p;
+        assert!(matches!(
+            task::create_task(&w.pool, &n).await.unwrap(),
+            CreateOutcome::Created(_)
+        ));
+    }
+    assert!(
+        matches!(job(&w, p, "slow", 1000).await, CreateOutcome::Created(_)),
+        "the 20th running task"
+    );
+    match job(&w, p, "slow", 1000).await {
+        CreateOutcome::Refused { row, reason } => {
+            assert_eq!(reason, "task_limit");
+            assert!(reaped(&w.pool, row.id).await);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_job_starts_across_principals_never_exceed_the_global_cap() {
+    // DISTINCT principals: the per-principal advisory lock would serialise a single principal and hide a missing
+    // global lock. Barrier-driven, repeated.
+    let w = world().await;
+    let mut principals = vec![w.principal];
+    for i in 1..8 {
+        principals.push(user(&w, &format!("p{i}")).await);
+    }
+    for round in 0..3 {
+        let barrier = Arc::new(tokio::sync::Barrier::new(principals.len()));
+        let mut handles = Vec::new();
+        for p in principals.clone() {
+            let (pool, barrier, channel, conv) =
+                (w.pool.clone(), barrier.clone(), w.channel.clone(), w.conv.0);
+            handles.push(tokio::spawn(async move {
+                let id = uuid::Uuid::new_v4();
+                let ext = task::job_external_id(id);
+                let new = NewTask {
+                    source: "job",
+                    id: Some(id),
+                    global_cap: Some(3),
+                    capability: "slow",
+                    external_id: &ext,
+                    principal: p,
+                    channel_instance: &channel,
+                    conversation_ref: "c1",
+                    conversation_id: conv,
+                    origin_turn_id: "turn-1",
+                    description: "background tool slow",
+                    deadline_seconds: 3600,
+                    refuse: None,
+                };
+                barrier.wait().await;
+                task::create_task(&pool, &new).await.unwrap()
+            }));
+        }
+        let (mut created, mut capped) = (0, 0);
+        for h in handles {
+            match h.await.unwrap() {
+                CreateOutcome::Created(_) => created += 1,
+                CreateOutcome::CapacityReached => capped += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((created, capped), (3, 5), "round {round}");
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task WHERE source = 'job' AND status = 'running'",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(running, 3, "round {round}");
+        sqlx::query("DELETE FROM task WHERE source = 'job'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_create_and_a_capability_create_for_one_principal_never_deadlock() {
+    let w = world().await;
+    let run = async {
+        for i in 0..50 {
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let (p1, c1) = (w.pool.clone(), w.channel.clone());
+            let (p2, c2) = (w.pool.clone(), w.channel.clone());
+            let (b1, b2) = (barrier.clone(), barrier);
+            let (principal, conv) = (w.principal, w.conv.0);
+            let j = tokio::spawn(async move {
+                let id = uuid::Uuid::new_v4();
+                let ext = task::job_external_id(id);
+                let new = NewTask {
+                    source: "job",
+                    id: Some(id),
+                    global_cap: Some(1000),
+                    capability: "slow",
+                    external_id: &ext,
+                    principal,
+                    channel_instance: &c1,
+                    conversation_ref: "c1",
+                    conversation_id: conv,
+                    origin_turn_id: "t",
+                    description: "d",
+                    deadline_seconds: 60,
+                    refuse: None,
+                };
+                b1.wait().await;
+                task::create_task(&p1, &new).await.unwrap()
+            });
+            let c = tokio::spawn(async move {
+                let ext = format!("lock-{i}");
+                let new = NewTask {
+                    source: "capability",
+                    id: None,
+                    global_cap: None,
+                    capability: "echo",
+                    external_id: &ext,
+                    principal,
+                    channel_instance: &c2,
+                    conversation_ref: "c1",
+                    conversation_id: conv,
+                    origin_turn_id: "t",
+                    description: "d",
+                    deadline_seconds: 60,
+                    refuse: None,
+                };
+                b2.wait().await;
+                task::create_task(&p2, &new).await.unwrap()
+            });
+            assert!(matches!(j.await.unwrap(), CreateOutcome::Created(_)));
+            assert!(matches!(c.await.unwrap(), CreateOutcome::Created(_)));
+            sqlx::query("DELETE FROM task")
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("the fixed lock order (principal, then global) never deadlocks");
+}
+
+#[tokio::test]
+async fn the_audit_via_follows_the_row_s_source_in_timeouts_and_late_completions() {
+    let w = world().await;
+    let CreateOutcome::Created(j1) = job(&w, w.principal, "slow", 32).await else {
+        panic!()
+    };
+    let c1 = created(&w, "slow", "cap-t").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = ANY($1)")
+        .bind(vec![j1.id.0, c1.id.0])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let ids = task::timeout_overdue(&w.pool, 10).await.unwrap();
+    assert_eq!(ids.len(), 2);
+    let via = |id: TaskId| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT via FROM authz_audit WHERE resource = $1",
+            )
+            .bind(format!("task:{}", id.0))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(via(j1.id).await.as_deref(), Some("tool:slow"));
+    assert_eq!(
+        via(c1.id).await.as_deref(),
+        Some("capability:slow"),
+        "positive control"
+    );
+    // A late completion (running row past its deadline) audits the same way.
+    let CreateOutcome::Created(j2) = job(&w, w.principal, "slow", 32).await else {
+        panic!()
+    };
+    let c2 = created(&w, "slow", "cap-late").await;
+    sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = ANY($1)")
+        .bind(vec![j2.id.0, c2.id.0])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let content = json!([{"type": "text", "text": "late"}]);
+    assert!(matches!(
+        task::complete_task(&w.pool, "job", "slow", &j2.external_id, &content, false)
+            .await
+            .unwrap(),
+        CompleteOutcome::NotRunning
+    ));
+    assert!(matches!(
+        task::complete_task(&w.pool, "capability", "slow", "cap-late", &content, false)
+            .await
+            .unwrap(),
+        CompleteOutcome::NotRunning
+    ));
+    assert_eq!(via(j2.id).await.as_deref(), Some("tool:slow"));
+    assert_eq!(via(c2.id).await.as_deref(), Some("capability:slow"));
+}
+
+#[tokio::test]
+async fn running_task_carries_the_source_and_the_job_row_lists_follow_the_reaper_contract() {
+    let w = world().await;
+    let CreateOutcome::Created(j) = job(&w, w.principal, "slow", 32).await else {
+        panic!()
+    };
+    let cap = created(&w, "slow", "cap-1").await;
+    assert_eq!(
+        task::running_task(&w.pool, j.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .source,
+        "job"
+    );
+    assert_eq!(
+        task::running_task(&w.pool, cap.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .source,
+        "capability"
+    );
+
+    // running_job_rows: only running JOB rows, oldest first.
+    let rows = task::running_job_rows(&w.pool, 100).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![j.id]);
+    let CreateOutcome::Created(j2) = job(&w, w.principal, "slow", 32).await else {
+        panic!()
+    };
+    let ids: Vec<_> = task::running_job_rows(&w.pool, 100)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids, vec![j.id, j2.id]);
+    assert_eq!(
+        task::running_job_rows(&w.pool, 1).await.unwrap().len(),
+        1,
+        "the limit is honoured"
+    );
+
+    // unreaped_job_rows: terminal job rows with job_reaped_at NULL, never a capability row, never a running row.
+    assert!(task::unreaped_job_rows(&w.pool, 50)
+        .await
+        .unwrap()
+        .is_empty());
+    end_job(&w.pool, j.id).await;
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:t', cancel_reason = 't' WHERE id = $1")
+        .bind(cap.id.0).execute(&w.pool).await.unwrap();
+    let un = task::unreaped_job_rows(&w.pool, 50).await.unwrap();
+    assert_eq!(
+        un.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![j.id],
+        "only the terminal JOB row"
+    );
+    assert!(
+        un[0].result_content.is_none(),
+        "the reaper list never loads result content"
+    );
+    // mark_job_reaped: true once, false after (idempotent), never on a running row.
+    assert!(task::mark_job_reaped(&w.pool, j.id).await.unwrap());
+    assert!(!task::mark_job_reaped(&w.pool, j.id).await.unwrap());
+    assert!(
+        !task::mark_job_reaped(&w.pool, j2.id).await.unwrap(),
+        "a running job is not reaped"
+    );
+    assert!(task::unreaped_job_rows(&w.pool, 50)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn cancel_removed_tools_cancels_only_job_rows_whose_tool_or_declaration_is_gone() {
+    let w = world().await;
+    let ins = |name: &'static str, bg: Option<i32>| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, \
+                 timeout_seconds, needs_workspace, background_deadline_seconds) \
+                 VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3)",
+            )
+            .bind(name).bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64))).bind(bg)
+            .execute(&pool).await.unwrap();
+        }
+    };
+    ins("kept", Some(60)).await;
+    ins("foreground_now", None).await;
+    let kept = job_row(&w, "kept").await;
+    let undeclared = job_row(&w, "foreground_now").await;
+    let gone = job_row(&w, "deleted_tool").await;
+    let cap = created(&w, "deleted_tool", "cap-1").await; // a capability task of the same NAME: untouched
+
+    assert_eq!(task::cancel_removed_tools(&w.pool, 100).await.unwrap(), 2);
+    let get = |id: TaskId| {
+        let pool = w.pool.clone();
+        async move { task::get_task(&pool, id).await.unwrap().unwrap() }
+    };
+    assert_eq!(
+        get(kept.id).await.status,
+        TaskStatus::Running,
+        "positive control: a declared tool's job survives"
+    );
+    assert_eq!(
+        get(cap.id).await.status,
+        TaskStatus::Running,
+        "capability rows are never touched"
+    );
+    let u = get(undeclared.id).await;
+    assert_eq!(
+        (u.status, u.cancelled_by.as_deref()),
+        (TaskStatus::Cancelled, Some("system:background_undeclared"))
+    );
+    let g = get(gone.id).await;
+    assert_eq!(
+        (g.status, g.cancelled_by.as_deref()),
+        (TaskStatus::Cancelled, Some("system:tool_removed"))
+    );
+    // Audited in the same statement, NULL principal, via tool:<name>.
+    let via: Option<String> =
+        sqlx::query_scalar("SELECT via FROM authz_audit WHERE resource = $1 AND principal IS NULL")
+            .bind(format!("task:{}", g.id.0))
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(via.as_deref(), Some("tool:deleted_tool"));
+    // Idempotent: a second pass finds nothing.
+    assert_eq!(task::cancel_removed_tools(&w.pool, 100).await.unwrap(), 0);
+    // The limit is honoured.
+    for t in ["gone_a", "gone_b", "gone_c"] {
+        job_row(&w, t).await;
+    }
+    assert_eq!(task::cancel_removed_tools(&w.pool, 2).await.unwrap(), 2);
+    assert_eq!(task::cancel_removed_tools(&w.pool, 2).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn cancel_disabled_principal_jobs_cancels_only_running_job_rows_of_disabled_users() {
+    let w = world().await;
+    let bob = PrincipalId(insert_user(&w.pool, "bob", None, "active").await);
+    let alice_job = job_row(&w, "slow").await; // alice stays active: positive control
+    let CreateOutcome::Created(bob_job) = job(&w, bob, "slow", 1000).await else {
+        panic!("bob's job not created")
+    };
+    let CreateOutcome::Created(bob_job2) = job(&w, bob, "other", 1000).await else {
+        panic!("bob's second job not created")
+    };
+    let bob_cap = {
+        let mut n = nt(&w, "echo", "bob-cap");
+        n.principal = bob;
+        match task::create_task(&w.pool, &n).await.unwrap() {
+            CreateOutcome::Created(r) => r,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Nothing disabled yet: nothing happens.
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 100)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(bob.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // The limit is honoured.
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 100)
+            .await
+            .unwrap(),
+        1
+    );
+    let get = |id: TaskId| {
+        let pool = w.pool.clone();
+        async move { task::get_task(&pool, id).await.unwrap().unwrap() }
+    };
+    for id in [bob_job.id, bob_job2.id] {
+        let r = get(id).await;
+        assert_eq!(
+            (
+                r.status,
+                r.cancelled_by.as_deref(),
+                r.cancel_reason.as_deref()
+            ),
+            (
+                TaskStatus::Cancelled,
+                Some("system:principal_disabled"),
+                Some("principal_disabled")
+            )
+        );
+    }
+    assert_eq!(get(alice_job.id).await.status, TaskStatus::Running);
+    assert_eq!(
+        get(bob_cap.id).await.status,
+        TaskStatus::Running,
+        "capability rows are never touched here"
+    );
+    let via: Option<String> =
+        sqlx::query_scalar("SELECT via FROM authz_audit WHERE resource = $1 AND principal IS NULL")
+            .bind(format!("task:{}", bob_job.id.0))
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(via.as_deref(), Some("tool:slow"));
+    // Idempotent.
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 100)
+            .await
+            .unwrap(),
+        0
+    );
 }

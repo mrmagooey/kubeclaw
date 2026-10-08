@@ -460,6 +460,12 @@ impl ConnectionRegistry {
             .map_or(0, |s| s.sessions.len())
     }
 
+    /// Whether `instance_id` has at least one live session now (a never-registered instance, or one whose
+    /// sessions all ended, has none).
+    pub fn has_session(&self, instance_id: &str) -> bool {
+        self.live_session_count(instance_id) > 0
+    }
+
     pub fn features(&self, instance_id: &str) -> Option<Features> {
         self.instances
             .lock()

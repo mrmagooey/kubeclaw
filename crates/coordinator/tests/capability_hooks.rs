@@ -168,6 +168,11 @@ impl OutboundSink for NoopSink {
 /// only present because `TurnDeps` bundles them for the whole turn loop.
 fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(SqlPolicyEngine::new(pool)),
         llm: Arc::new(FakeLlm::scripted(vec![])),

@@ -1,0 +1,777 @@
+//! G5c background tool Jobs after the start: the in-flight set, the supervisor (one detached task per Job), the pure
+//! `decide` shared with the reconciler, the reconciler (adoption after a restart) and the reaper — the ONLY code that
+//! deletes Kubernetes objects (docs/specs/2026-10-07-v2-background-tool-jobs.md §8-§10).
+
+use super::audit_task;
+use super::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_POD_LOST};
+use crate::config::BackgroundConfig;
+use crate::config::BACKGROUND_TOKEN_SLACK;
+use crate::jobs::{
+    BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, StartOutcome,
+    ToolInvocation, ToolManifestRow, WorkspaceAttachment,
+};
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::turn::{delegation, job_result_to_content, TurnContext, TurnDeps};
+use chrono::{DateTime, Utc};
+use futures::FutureExt;
+use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task::{CreateOutcome, NewTask};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+pub const RECONCILE_BATCH: i64 = 100;
+pub const REAP_BATCH: i64 = 50;
+/// `finish` retries a failing database write after these pauses; if all fail the supervisor returns and the
+/// reconciler re-collects on the next tick (the Job and its log still exist).
+const FINISH_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+/// Runs `fut` for at most `cap`, and never past `deadline` (the tick budget; `None` outside a tick). `None` = it timed
+/// out: the caller treats that exactly like an error of the call (an observation error decides nothing, a failed delete
+/// is retried next tick).
+async fn bounded<T>(
+    deadline: Option<tokio::time::Instant>,
+    cap: Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let limit = match deadline {
+        Some(d) => cap.min(d.saturating_duration_since(tokio::time::Instant::now())),
+        None => cap,
+    };
+    tokio::time::timeout(limit, fut).await.ok()
+}
+
+struct Inflight {
+    set: Mutex<HashSet<TaskId>>,
+    changed: Notify,
+}
+
+/// ponytail: supervisors are `tokio::spawn`ed from the turn (always on the runtime); the ceiling is that nothing can
+/// spawn one outside a Tokio runtime, which no caller does.
+pub struct BackgroundJobs {
+    pub config: BackgroundConfig,
+    inflight: Arc<Inflight>,
+}
+
+/// Removes the id on EVERY exit of the supervisor, including a panic (unwinding drops locals) and the early return of
+/// a refused `create_task`.
+pub struct InflightGuard {
+    id: TaskId,
+    inner: Arc<Inflight>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.inner.set.lock().unwrap().remove(&self.id);
+        self.inner.changed.notify_waiters();
+    }
+}
+
+impl BackgroundJobs {
+    pub fn new(config: BackgroundConfig) -> Self {
+        BackgroundJobs {
+            config,
+            inflight: Arc::new(Inflight {
+                set: Mutex::new(HashSet::new()),
+                changed: Notify::new(),
+            }),
+        }
+    }
+
+    /// `None` when the id is already present, so the reconciler can never double-drive a task.
+    pub fn register(&self, id: TaskId) -> Option<InflightGuard> {
+        if self.inflight.set.lock().unwrap().insert(id) {
+            Some(InflightGuard {
+                id,
+                inner: self.inflight.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_inflight(&self, id: TaskId) -> bool {
+        self.inflight.set.lock().unwrap().contains(&id)
+    }
+
+    /// Returns once the set is empty (an event, not a sleep). Callers in tests wrap it in a timeout.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.inflight.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable(); // armed BEFORE the check: a drop between check and await is not missed
+            if self.inflight.set.lock().unwrap().is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub enum Mode {
+    Fresh(Box<BackgroundStart>),
+    Adopt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Wait,
+    Adopt,
+    Collect,
+    Fail(&'static str),
+    Timeout,
+}
+
+/// The pure function of spec §9.2, shared by the supervisor and the reconciler. `age` is measured from the task row's
+/// `created_at`; `start_bound` is `KUBECLAW_BACKGROUND_JOB_START_SECONDS`. A failed observation never reaches it.
+pub fn decide(obs: &BgObservation, age: Duration, start_bound: Duration) -> Decision {
+    let overdue = age > start_bound;
+    match obs {
+        BgObservation::Missing => Decision::Fail(TOOL_COULD_NOT_BE_RUN),
+        BgObservation::Terminating | BgObservation::PodLost => Decision::Fail(TOOL_POD_LOST),
+        BgObservation::DeadlineExceeded => Decision::Timeout,
+        BgObservation::Finished { fed: true, .. } => Decision::Collect,
+        // SD9: a result produced without ever receiving the invocation is not trustworthy.
+        BgObservation::Finished { fed: false, .. } => Decision::Fail(TOOL_COULD_NOT_BE_RUN),
+        BgObservation::Pending { fed: true } => Decision::Fail(TOOL_POD_LOST),
+        BgObservation::Pending { fed: false } | BgObservation::Running { fed: false } => {
+            if overdue {
+                Decision::Fail(TOOL_COULD_NOT_BE_RUN)
+            } else {
+                Decision::Wait
+            }
+        }
+        BgObservation::Running { fed: true } => Decision::Adopt,
+    }
+}
+
+fn age_of(created_at: DateTime<Utc>) -> Duration {
+    (Utc::now() - created_at).to_std().unwrap_or(Duration::ZERO)
+}
+
+fn failed_result(text: &str) -> JobResult {
+    JobResult::Error {
+        exit_code: 1,
+        stderr_tail: text.to_string(),
+    }
+}
+
+/// Maps the result to MCP content and completes the row (`source = 'job'`). `true` when THIS call stored the result.
+#[doc(hidden)] // pub for tests/ (a separate crate), same idiom as task_tick_and_wait
+pub async fn finish(pool: &PgPool, row: &TaskRow, result: JobResult) -> bool {
+    finish_with(pool, row, result, &FINISH_BACKOFFS).await
+}
+
+#[doc(hidden)]
+pub async fn finish_with(
+    pool: &PgPool,
+    row: &TaskRow,
+    result: JobResult,
+    backoffs: &[Duration],
+) -> bool {
+    // job_result_to_content is MCP-shaped; the task row stores the block ARRAY and the flag separately (as G5b's completion does).
+    let wrapped = job_result_to_content(result);
+    let is_error = wrapped
+        .get("isError")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let content = wrapped
+        .get("content")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    for attempt in 0..=backoffs.len() {
+        match task::complete_task(
+            pool,
+            "job",
+            &row.capability,
+            &row.external_id,
+            &content,
+            is_error,
+        )
+        .await
+        {
+            Ok(CompleteOutcome::Completed(done)) => {
+                audit_task(
+                    pool,
+                    &done,
+                    "allow",
+                    &format!("task completed by tool {}", done.capability),
+                )
+                .await;
+                return true;
+            }
+            Ok(other) => {
+                // The result is discarded by design (cancelled, timed out, already completed). Never `{other:?}`:
+                // the row carries up to 16 MiB of result.
+                let what = match other {
+                    CompleteOutcome::AlreadyCompleted(_) => "already completed",
+                    CompleteOutcome::NotRunning => "no longer running",
+                    CompleteOutcome::NotFound => "not found",
+                    CompleteOutcome::Completed(_) => unreachable!("handled above"),
+                };
+                tracing::info!(task = %row.id.0, "a background Job's result was discarded: the row is {what}");
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(task = %row.id.0, error = ?e, "storing a background Job's result failed");
+                if let Some(pause) = backoffs.get(attempt) {
+                    tokio::time::sleep(*pause).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Spawns the supervisor with the guard already registered. A panic is caught, logged and the guard dropped; the
+/// reconciler then adopts the Job (fed) or fails it (not fed past the bound).
+pub fn spawn_supervisor(
+    pool: PgPool,
+    jobs: Arc<dyn JobRunner>,
+    bg: Arc<BackgroundJobs>,
+    guard: InflightGuard,
+    row: TaskRow,
+    mode: Mode,
+) {
+    tokio::spawn(async move {
+        let id = row.id;
+        let ran = AssertUnwindSafe(supervise(&pool, jobs.as_ref(), &bg.config, row, mode))
+            .catch_unwind()
+            .await;
+        if let Err(panic) = ran {
+            tracing::error!(task = %id.0, panic = %crate::panic_message(&*panic), "PANIC in a background Job supervisor -- recovered; the reconciler takes over");
+        }
+        drop(guard); // after the final `complete_task` returned: the reconciler cannot see "not in set, still running" mid-finish
+    });
+}
+
+async fn supervise(
+    pool: &PgPool,
+    jobs: &dyn JobRunner,
+    cfg: &BackgroundConfig,
+    row: TaskRow,
+    mode: Mode,
+) {
+    let id = row.id;
+    let start_bound = Duration::from_secs(cfg.start_seconds);
+    if let Mode::Fresh(req) = mode {
+        // The bound is measured from the ROW (the clock the reconciler uses): a slow supervisor eats its own budget.
+        let remaining = start_bound.saturating_sub(age_of(row.created_at));
+        let failure = if remaining.is_zero() {
+            Some(failed_result(TOOL_COULD_NOT_BE_RUN))
+        } else {
+            match tokio::time::timeout(remaining, jobs.start_background(&req)).await {
+                Ok(Ok(StartOutcome::Fed)) => None,
+                Ok(Ok(StartOutcome::Failed(result))) => Some(result),
+                Ok(Err(e)) => {
+                    tracing::warn!(task = %id.0, error = ?e, "starting a background Job failed");
+                    Some(failed_result(TOOL_COULD_NOT_BE_RUN))
+                }
+                Err(_) => {
+                    tracing::warn!(task = %id.0, "a background Job was not running and fed within the start bound");
+                    Some(failed_result(TOOL_COULD_NOT_BE_RUN))
+                }
+            }
+        };
+        if let Some(result) = failure {
+            // NO delete here (round-3 (a)): the row is now terminal and the reaper deletes the Job within a tick.
+            finish(pool, &row, result).await;
+            return;
+        }
+    }
+    loop {
+        match task::get_task(pool, id).await {
+            Ok(Some(r)) if r.status == TaskStatus::Running => {}
+            Ok(_) => return, // terminal (cancelled / timed out / completed elsewhere) or gone: stop, never cancel
+            Err(e) => {
+                tracing::warn!(task = %id.0, error = ?e, "reading a background task row failed; retrying")
+            }
+        }
+        match bounded(None, cfg.bounds.call, jobs.observe_background(id)).await {
+            // A failed (or timed out) measurement is never a decision (SD4).
+            None => {
+                tracing::warn!(task = %id.0, "observing a background Job timed out; retrying")
+            }
+            Some(Err(e)) => {
+                tracing::warn!(task = %id.0, error = ?e, "observing a background Job failed; retrying")
+            }
+            Some(Ok(obs)) => match decide(&obs, age_of(row.created_at), start_bound) {
+                Decision::Wait | Decision::Adopt => {}
+                Decision::Collect => {
+                    match bounded(None, cfg.bounds.collect, jobs.collect_background(id)).await {
+                        Some(Ok(result)) => {
+                            finish(pool, &row, result).await;
+                            return;
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!(task = %id.0, error = ?e, "collecting a background Job's result failed; retrying")
+                        }
+                        None => {
+                            tracing::warn!(task = %id.0, "collecting a background Job's result timed out; retrying")
+                        }
+                    }
+                }
+                Decision::Fail(text) => {
+                    finish(pool, &row, failed_result(text)).await;
+                    return;
+                }
+                Decision::Timeout => {
+                    finish(pool, &row, JobResult::Timeout).await;
+                    return;
+                }
+            },
+        }
+        tokio::time::sleep(cfg.poll_interval).await;
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub adopted: usize,
+    pub completed: usize,
+}
+
+/// Spec §9.1. For every running job row NOT in the in-flight set: observe, `decide`, apply. It never creates, feeds,
+/// mints for or deletes anything. Bounded (spec P10): every runner call has a timeout, the pass stops at the tick budget
+/// (the rest wait for the next tick), and a failing write is not retried inline (`finish_with` without backoffs: the Job
+/// and its log still exist, so the next tick re-collects).
+pub async fn reconcile(deps: &TurnDeps) -> anyhow::Result<ReconcileReport> {
+    reconcile_until(
+        deps,
+        tokio::time::Instant::now() + deps.background.config.bounds.tick_budget,
+    )
+    .await
+}
+
+pub async fn reconcile_until(
+    deps: &TurnDeps,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<ReconcileReport> {
+    let start_bound = Duration::from_secs(deps.background.config.start_seconds);
+    let bounds = deps.background.config.bounds;
+    let mut report = ReconcileReport::default();
+    for row in task::running_job_rows(&deps.pool, RECONCILE_BATCH).await? {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("the background Job reconcile hit its tick budget; the remaining rows wait for the next tick");
+            break;
+        }
+        if deps.background.is_inflight(row.id) {
+            continue;
+        }
+        let obs = match bounded(
+            Some(deadline),
+            bounds.call,
+            deps.jobs.observe_background(row.id),
+        )
+        .await
+        {
+            Some(Ok(o)) => o,
+            Some(Err(e)) => {
+                tracing::warn!(task = %row.id.0, error = ?e, "observing a background Job failed; no decision this tick");
+                continue;
+            }
+            None => {
+                tracing::warn!(task = %row.id.0, "observing a background Job timed out; no decision this tick");
+                continue;
+            }
+        };
+        match decide(&obs, age_of(row.created_at), start_bound) {
+            Decision::Wait => {}
+            Decision::Adopt => {
+                if let Some(guard) = deps.background.register(row.id) {
+                    report.adopted += 1;
+                    spawn_supervisor(
+                        deps.pool.clone(),
+                        deps.jobs.clone(),
+                        deps.background.clone(),
+                        guard,
+                        row,
+                        Mode::Adopt,
+                    );
+                }
+            }
+            Decision::Collect => {
+                match bounded(
+                    Some(deadline),
+                    bounds.collect,
+                    deps.jobs.collect_background(row.id),
+                )
+                .await
+                {
+                    Some(Ok(result)) => {
+                        report.completed +=
+                            usize::from(finish_with(&deps.pool, &row, result, &[]).await)
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(task = %row.id.0, error = ?e, "collecting a background Job's result failed; retrying next tick")
+                    }
+                    None => {
+                        tracing::warn!(task = %row.id.0, "collecting a background Job's result timed out; retrying next tick")
+                    }
+                }
+            }
+            Decision::Fail(text) => {
+                report.completed +=
+                    usize::from(finish_with(&deps.pool, &row, failed_result(text), &[]).await)
+            }
+            Decision::Timeout => {
+                report.completed +=
+                    usize::from(finish_with(&deps.pool, &row, JobResult::Timeout, &[]).await)
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReapReport {
+    pub reaped: usize,
+    pub failed: usize,
+}
+
+/// Spec §10.1. The ONLY deleter: terminal job rows with `job_reaped_at IS NULL`, oldest first. `Deleted` and `NotFound`
+/// (a Job that was never created, or is already TTL-deleted) mark the row reaped; any other error leaves it for the next
+/// tick. The token Secret is garbage-collected through its ownerReference.
+pub async fn reap(deps: &TurnDeps) -> anyhow::Result<ReapReport> {
+    reap_until(
+        deps,
+        tokio::time::Instant::now() + deps.background.config.bounds.tick_budget,
+    )
+    .await
+}
+
+/// `reap` with an explicit tick deadline (spec P10): each delete is bounded, the pass stops at the deadline, and a
+/// timed-out delete is a failed delete (retried next tick). A database error marking one row reaped skips that row
+/// (the Job is already gone, the delete is idempotent next tick) instead of aborting the batch.
+pub async fn reap_until(
+    deps: &TurnDeps,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<ReapReport> {
+    let mut report = ReapReport::default();
+    for row in task::unreaped_job_rows(&deps.pool, REAP_BATCH).await? {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("the background Job reaper hit its tick budget; the remaining rows wait for the next tick");
+            break;
+        }
+        // The supervisor still owns it (it may be inside start_background); the next tick reaps.
+        if deps.background.is_inflight(row.id) {
+            continue;
+        }
+        let gone = match bounded(
+            Some(deadline),
+            deps.background.config.bounds.call,
+            deps.jobs.delete_background(row.id),
+        )
+        .await
+        {
+            Some(Ok(DeleteOutcome::Deleted)) => true,
+            Some(Ok(DeleteOutcome::NotFound)) => true, // 404: the Job was never created, or is already gone
+            Some(Err(e)) => {
+                tracing::warn!(task = %row.id.0, error = ?e, "deleting a background Job failed; retried next tick");
+                false
+            }
+            None => {
+                tracing::warn!(task = %row.id.0, "deleting a background Job timed out; retried next tick");
+                false
+            }
+        };
+        if gone {
+            match task::mark_job_reaped(&deps.pool, row.id).await {
+                Ok(_) => report.reaped += 1,
+                Err(e) => {
+                    tracing::error!(task = %row.id.0, error = ?e, "marking a background Job reaped failed; retried next tick");
+                    report.failed += 1;
+                }
+            }
+        } else {
+            report.failed += 1;
+        }
+    }
+    Ok(report)
+}
+fn tool_error(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// `background tool <name>` clipped to 200 CHARACTERS (the table CHECK counts characters), never inside one (SD6).
+pub fn job_description(tool: &str) -> String {
+    format!("background tool {tool}")
+        .chars()
+        .take(task::MAX_DESCRIPTION_CHARS)
+        .collect()
+}
+
+/// Spec §5 steps 1-5. Returns the MCP-shaped tool result; every failure is a model-visible `isError`, never an `Err`.
+pub async fn start(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    manifest: &ToolManifestRow,
+    invocation: ToolInvocation,
+    attachments: Vec<WorkspaceAttachment>,
+) -> Value {
+    use super::background_text::*;
+    let name = manifest.name.as_str();
+    let Some(declared) = manifest
+        .background_deadline_seconds
+        .and_then(|d| u32::try_from(d).ok())
+        .filter(|d| *d >= 1)
+    else {
+        tracing::error!(tool = ?name, "a background tool row carries an out-of-range deadline");
+        return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+    };
+    let eff = deps.background.config.effective_deadline(declared);
+    let task_id = task::TaskId(uuid::Uuid::new_v4()); // SD1: the supervisor-set registration needs the id BEFORE the insert
+    let ttl = Duration::from_secs(eff) + BACKGROUND_TOKEN_SLACK;
+    // 1. Tokens BEFORE the row (SD2): a mint failure is a tool error with no row, no cap slot and no follow-up.
+    let delegation = match deps.keyring.as_ref() {
+        Some(keyring) => {
+            match delegation::job_task_delegation(keyring, ctx, task_id, name, &manifest.uses, ttl)
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::error!(error = ?e, tool = ?name, "minting a background tool delegation failed");
+                    return tool_error(&format!(
+                        "tool {name} could not be run: delegation unavailable for this turn"
+                    ));
+                }
+            }
+        }
+        None => None, // no keyring: a tool simply gets none (as foreground)
+    };
+    let identity = match crate::turn::tool_job_identity(deps, ctx, manifest, ttl).await {
+        Ok(i) => i,
+        Err(failed) => return failed,
+    };
+    // 2. Register the supervisor id BEFORE the insert; the guard drops on every early return below.
+    let Some(guard) = deps.background.register(task_id) else {
+        tracing::error!(task = %task_id.0, "a fresh task id was already in flight");
+        return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+    };
+    // 3. task_create quota, charged to the ORIGINAL principal (as `task::create::run`). A token is spent even when the cap refuses below.
+    let refuse = match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::TaskCreate,
+    )
+    .await
+    {
+        Ok(QuotaDecision::Allow) => None,
+        Ok(QuotaDecision::Exceeded { .. }) => Some("quota"),
+        Ok(QuotaDecision::AnonymousDenied) => Some("anonymous"),
+        Err(e) => {
+            tracing::error!(error = ?e, "the task_create quota check failed");
+            return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+        }
+    };
+    // 4. The row (the cap check is INSIDE create_task, after the quota, under the fixed lock order).
+    let description = job_description(name);
+    let external_id = task::job_external_id(task_id.0);
+    let outcome = task::create_task(
+        &deps.pool,
+        &NewTask {
+            source: "job",
+            id: Some(task_id.0),
+            global_cap: Some(deps.background.config.max_jobs),
+            capability: name,
+            external_id: &external_id,
+            principal: ctx.principal,
+            channel_instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            conversation_id: ctx.conversation.0,
+            origin_turn_id: &ctx.turn_id.0,
+            description: &description,
+            deadline_seconds: eff,
+            refuse,
+        },
+    )
+    .await;
+    match outcome {
+        Ok(CreateOutcome::Created(row)) => {
+            let started = job_started_json(&row, name);
+            let audited = row.clone();
+            let req = BackgroundStart {
+                task: task_id,
+                tool: manifest.clone(),
+                inv: invocation,
+                principal: ctx.principal,
+                attachments,
+                delegation,
+                identity,
+                deadline_seconds: eff,
+                created_at: row.created_at,
+            };
+            spawn_supervisor(
+                deps.pool.clone(),
+                deps.jobs.clone(),
+                deps.background.clone(),
+                guard,
+                row,
+                Mode::Fresh(Box::new(req)),
+            );
+            // After the spawn: no await sits between the insert and the supervisor owning the registration, so a
+            // cancel or reconciler tick during the audit write finds a supervised job.
+            audit_task(&deps.pool, &audited, "allow", "task created").await;
+            started
+        }
+        Ok(CreateOutcome::Refused { row, reason }) => {
+            audit_task(
+                &deps.pool,
+                &row,
+                "deny",
+                &format!("task creation refused: {reason}"),
+            )
+            .await;
+            tool_error(match reason {
+                "quota" => JOB_QUOTA_TEXT,
+                "anonymous" => JOB_ANONYMOUS_TEXT,
+                _ => JOB_LIMIT_TEXT,
+            })
+        }
+        Ok(CreateOutcome::CapacityReached) => tool_error(JOB_CAPACITY_TEXT),
+        // A fresh UUID cannot be Existing / InUse: an internal error, logged.
+        Ok(CreateOutcome::Existing(_) | CreateOutcome::InUse) => {
+            tracing::error!(task = %task_id.0, "create_task reported a duplicate for a fresh job id");
+            tool_error(JOB_REGISTRATION_FAILED_TEXT)
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, tool = ?name, "registering a background task failed");
+            tool_error(JOB_REGISTRATION_FAILED_TEXT)
+        }
+    }
+}
+
+fn job_started_json(row: &TaskRow, tool: &str) -> Value {
+    json!({"content": [{"type": "text", "text": super::background_text::job_started(&row.id.0.to_string(), tool)}], "isError": false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::BgObservation::*;
+    use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN as NOT_RUN, TOOL_POD_LOST as LOST};
+
+    const B: Duration = Duration::from_secs(300);
+    fn fin(fed: bool) -> BgObservation {
+        Finished {
+            exit_code: 0,
+            reason: Some("Completed".into()),
+            fed,
+        }
+    }
+
+    #[test]
+    fn decide_has_one_case_per_row_of_the_table() {
+        let young = Duration::from_secs(10);
+        // 1 / 2 / 5 / 8 / 9 (PodLost) / 3.
+        assert_eq!(decide(&Missing, young, B), Decision::Fail(NOT_RUN));
+        assert_eq!(decide(&Terminating, young, B), Decision::Fail(LOST));
+        assert_eq!(decide(&PodLost, young, B), Decision::Fail(LOST));
+        assert_eq!(decide(&DeadlineExceeded, young, B), Decision::Timeout);
+        // 4 / 6: finished AND fed -> collect. 7: finished, NOT fed -> fail, even with a valid log (SD9, mutation 13).
+        assert_eq!(decide(&fin(true), young, B), Decision::Collect);
+        assert_eq!(decide(&fin(false), young, B), Decision::Fail(NOT_RUN));
+        // 12: pending but fed is anomalous.
+        assert_eq!(
+            decide(&Pending { fed: true }, young, B),
+            Decision::Fail(LOST)
+        );
+        // 13: running and fed.
+        assert_eq!(decide(&Running { fed: true }, young, B), Decision::Adopt);
+        // 10 / 11 / 14: not fed -> wait while age <= bound, fail after. The boundary is exact.
+        for obs in [Pending { fed: false }, Running { fed: false }] {
+            assert_eq!(decide(&obs, young, B), Decision::Wait);
+            assert_eq!(
+                decide(&obs, B, B),
+                Decision::Wait,
+                "age == start_bound waits"
+            );
+            assert_eq!(
+                decide(&obs, B + Duration::from_secs(1), B),
+                Decision::Fail(NOT_RUN),
+                "start_bound + 1 s fails"
+            );
+        }
+        // Age is irrelevant to the fed / finished rows (a 7-day Job is not "too old").
+        let week = Duration::from_secs(604_800);
+        assert_eq!(decide(&Running { fed: true }, week, B), Decision::Adopt);
+        assert_eq!(decide(&fin(true), week, B), Decision::Collect);
+    }
+
+    #[test]
+    fn the_inflight_set_registers_once_and_the_guard_removes_the_id_even_on_a_panic() {
+        let bg = BackgroundJobs::new(BackgroundConfig::default());
+        let id = TaskId(uuid::Uuid::new_v4());
+        let g = bg.register(id).expect("first registration");
+        assert!(bg.is_inflight(id));
+        assert!(
+            bg.register(id).is_none(),
+            "a present id cannot be registered twice (the reconciler never double-drives)"
+        );
+        drop(g);
+        assert!(!bg.is_inflight(id));
+        let g2 = bg.register(id).expect("registrable again after the drop");
+        // A panic inside the guarded future unwinds through the guard (mutation 27).
+        let bg2 = Arc::new(bg);
+        let bgc = bg2.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = g2;
+            let _ = &bgc;
+            panic!("supervisor panic");
+        }));
+        assert!(r.is_err());
+        assert!(!bg2.is_inflight(id), "the guard dropped during unwinding");
+        assert!(bg2.register(id).is_some());
+    }
+
+    #[tokio::test]
+    async fn wait_idle_returns_when_the_last_guard_drops_and_immediately_when_empty() {
+        let bg = Arc::new(BackgroundJobs::new(BackgroundConfig::default()));
+        tokio::time::timeout(Duration::from_secs(5), bg.wait_idle())
+            .await
+            .expect("empty set is idle");
+        let g = bg.register(TaskId(uuid::Uuid::new_v4())).unwrap();
+        let waiter = {
+            let bg = bg.clone();
+            tokio::spawn(async move { bg.wait_idle().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "a held guard keeps the set busy");
+        drop(g);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("idle after the drop")
+            .unwrap();
+    }
+
+    #[test]
+    fn the_task_description_is_clipped_on_a_character_boundary() {
+        assert_eq!(job_description("scan_site"), "background tool scan_site");
+        let long = "é".repeat(300); // two-byte characters: a byte clip would split one
+        let d = job_description(&long);
+        assert_eq!(d.chars().count(), 200);
+        assert!(
+            d.starts_with("background tool é")
+                && d.chars()
+                    .all(|c| c == 'é' || "background tool ".contains(c))
+        );
+        assert!(
+            kubeclaw_store::task::valid_description(&d),
+            "the clipped text satisfies the table CHECK rule"
+        );
+        let exactly = "a".repeat(200 - "background tool ".len());
+        assert_eq!(
+            job_description(&exactly).chars().count(),
+            200,
+            "exactly 200 is untouched"
+        );
+    }
+}

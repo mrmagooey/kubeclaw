@@ -1,5 +1,7 @@
 # Using the LLM and other capabilities from a capability or tool
 
+See also `docs/tool-author-guide.md` for tools that run as background Jobs.
+
 Audience: authors of capabilities (MCP servers the coordinator dials) and tool
 images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
 (§6, §13 C10). It covers LLM calls (`POST /v1/messages`), embeddings
@@ -655,7 +657,7 @@ Return your normal result, plus the MCP `_meta` member (only on a SUCCESSFUL res
 
 | Field | Rule |
 |---|---|
-| `external_id` | YOU choose it. 1 to 128 ASCII characters of `[A-Za-z0-9._:-]`, the first one a letter or digit. **Unique per capability for ever**, compared case-insensitively after ASCII lowercasing (`Scan-1` and `scan-1` are one id): never reuse an id after the task ended, and treat ids as single-use. |
+| `external_id` | YOU choose it. 1 to 128 ASCII characters of `[A-Za-z0-9._:-]`, the first one a letter or digit. **Unique per capability for ever**, compared case-insensitively after ASCII lowercasing (`Scan-1` and `scan-1` are one id): never reuse an id after the task ended, and treat ids as single-use. Ids beginning with `job:` (any case) are reserved for background tool Jobs: such a `_meta` is treated as malformed (the call behaves as a normal result and one warning is logged). |
 | `deadline_seconds` | a JSON **integer** from 1 to 604800 (7 days). A float, a string or a larger number makes the `_meta` malformed. After the deadline the task times out. |
 | `description` | 1 to 200 characters after leading and trailing whitespace is trimmed, no control characters, newlines or U+2028/U+2029. The model sees it, so write it for the model. |
 

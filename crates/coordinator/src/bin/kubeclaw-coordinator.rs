@@ -1,3 +1,4 @@
+use kubeclaw_coordinator::task::background::BackgroundJobs;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -573,6 +574,7 @@ async fn run_server_inner(
         config.turn_max,
     ));
     let deps = Arc::new(TurnDeps {
+        background: Arc::new(BackgroundJobs::new(config.background.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,
@@ -661,18 +663,21 @@ async fn run_server_inner(
     // comment) doesn't unify with `AdminState::policy`'s bare
     // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
     // second `Arc::new(..)` is one line.
-    let admin_state = Arc::new(AdminState::new(
-        Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
-            Arc::new(LocalAuthenticator::new(pool.clone())),
-            oidc_authenticator,
-        )),
-        Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
-        pool.clone(),
-        Arc::new(catalog.clone()),
-        registry_for_admin,
-        keyring.clone(),
-        turn_control.clone(),
-    ));
+    let admin_state = Arc::new(
+        AdminState::new(
+            Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
+                Arc::new(LocalAuthenticator::new(pool.clone())),
+                oidc_authenticator,
+            )),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(catalog.clone()),
+            registry_for_admin,
+            keyring.clone(),
+            turn_control.clone(),
+        )
+        .with_background_max_seconds(config.background.max_deadline_seconds),
+    );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();
     let admin_task = tokio::spawn(async move {
@@ -921,6 +926,58 @@ struct SeedFixtureArgs {
     /// TEST-ONLY. Same, for `tool_manifest.identity_claims` and a `--register-tool` entry.
     #[arg(long = "tool-identity-claims")]
     tool_identity_claims: Vec<String>,
+    /// TEST-ONLY. `<tool name>:<deadline_seconds>`, repeatable: sets `tool_manifest.background_deadline_seconds` for a
+    /// `--register-tool` entry (G5c). Absent = NULL (a foreground tool). Applied on conflict too, so a re-seed replaces it.
+    #[arg(long = "tool-background")]
+    tool_background: Vec<String>,
+}
+
+/// TEST-ONLY. `<tool name>:<deadline_seconds>` with the deadline in `1..=604800` (the admin route's range).
+fn parse_background_override(spec: &str) -> anyhow::Result<(String, i32)> {
+    let (name, secs) = spec.split_once(':').with_context(|| {
+        format!("--tool-background must be <name>:<deadline_seconds>, got {spec:?}")
+    })?;
+    anyhow::ensure!(
+        !name.is_empty(),
+        "--tool-background has an empty name in {spec:?}"
+    );
+    let secs: i32 = secs.parse().with_context(|| {
+        format!("--tool-background deadline for {name:?} is not an integer: {secs:?}")
+    })?;
+    anyhow::ensure!(
+        (1..=604_800).contains(&secs),
+        "--tool-background deadline for {name:?} must be within 1..=604800, got {secs}"
+    );
+    Ok((name.to_string(), secs))
+}
+
+/// TEST-ONLY. The `background_deadline_seconds` to seed for each registered name: the last matching override, else
+/// `None` (SQL NULL, a foreground tool). Errors if an override names something not registered.
+fn resolve_background(
+    specs: &[String],
+    registered: &[&str],
+    flag: &str,
+) -> anyhow::Result<Vec<Option<i32>>> {
+    let overrides = specs
+        .iter()
+        .map(|s| parse_background_override(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (name, _) in &overrides {
+        anyhow::ensure!(
+            registered.contains(&name.as_str()),
+            "{flag} names {name:?}, which this call did not register"
+        );
+    }
+    Ok(registered
+        .iter()
+        .map(|n| {
+            overrides
+                .iter()
+                .rev()
+                .find(|(o, _)| o == n)
+                .map(|(_, v)| *v)
+        })
+        .collect())
 }
 
 /// TEST-ONLY. `<name>:<json>`; the JSON must be an object that deserializes as
@@ -1166,6 +1223,14 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
         "--tool-identity-claims",
     )?;
+    let tool_background = resolve_background(
+        &args.tool_background,
+        &register_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        "--tool-background",
+    )?;
     let capability_identity_claims = resolve_identity_claims(
         &args.capability_identity_claims,
         &register_capabilities
@@ -1295,10 +1360,11 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .await
         .context("inserting identity")?;
 
-    for ((tool, uses), claims) in register_tools
+    for (((tool, uses), claims), background) in register_tools
         .iter()
         .zip(&tool_uses)
         .zip(&tool_identity_claims)
+        .zip(&tool_background)
     {
         // Named override (--register-tool-resources) if this tool has one,
         // else the same `{}` every fixture-registered tool got before that
@@ -1333,11 +1399,12 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         // rows needed a manual `UPDATE` to clear exactly because of this
         // gap.
         sqlx::query(
-            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7, $8) \
+            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds) \
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7, $8, $9) \
              ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
              credentials = EXCLUDED.credentials, uses = EXCLUDED.uses, \
-             identity_claims = EXCLUDED.identity_claims",
+             identity_claims = EXCLUDED.identity_claims, \
+             background_deadline_seconds = EXCLUDED.background_deadline_seconds",
         )
         .bind(&tool.name)
         .bind(&tool.image)
@@ -1350,6 +1417,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         // TEST-ONLY --tool-identity-claims: applied on conflict too, so omitting the flag
         // CLEARS a previous run's declaration.
         .bind(claims)
+        // TEST-ONLY --tool-background (G5c): applied on conflict too; omitted = NULL (foreground).
+        .bind(background)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
@@ -1562,6 +1631,38 @@ mod tests {
         })
         .await;
         assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn tool_background_overrides_parse_range_check_and_must_name_a_registered_tool() {
+        assert_eq!(
+            parse_background_override("slow:14400").unwrap(),
+            ("slow".to_string(), 14_400)
+        );
+        assert_eq!(parse_background_override("slow:1").unwrap().1, 1);
+        assert_eq!(parse_background_override("slow:604800").unwrap().1, 604_800);
+        for bad in [
+            "slow",
+            "slow:0",
+            "slow:604801",
+            "slow:-1",
+            "slow:x",
+            ":5",
+            "slow:5:6",
+        ] {
+            assert!(parse_background_override(bad).is_err(), "{bad}");
+        }
+        let got = resolve_background(
+            &["slow:60".to_string()],
+            &["slow", "other"],
+            "--tool-background",
+        )
+        .unwrap();
+        assert_eq!(got, vec![Some(60), None]);
+        assert!(
+            resolve_background(&["ghost:60".to_string()], &["slow"], "--tool-background").is_err(),
+            "an unregistered name is refused"
+        );
     }
 
     #[test]

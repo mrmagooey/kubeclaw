@@ -226,6 +226,11 @@ async fn spawn_channel_grpc(
 ) -> std::net::SocketAddr {
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: pool.clone(),
         policy: Arc::new(SqlPolicyEngine::new(pool)),
         llm: Arc::new(FakeLlm::scripted(vec![])),

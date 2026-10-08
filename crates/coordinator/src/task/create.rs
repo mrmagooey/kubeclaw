@@ -119,7 +119,8 @@ async fn run(
     }
     // (2) A duplicate (a retried tools/call): the same conversation gets the CURRENT state, anyone else an error.
     if let Some(existing) =
-        task::find_by_external_id(&deps.pool, &capability.name, &m.external_id).await?
+        task::find_by_external_id(&deps.pool, "capability", &capability.name, &m.external_id)
+            .await?
     {
         return Ok(if same_conversation(&existing, ctx) {
             Attach::Existing(existing)
@@ -147,6 +148,9 @@ async fn run(
     let outcome = task::create_task(
         &deps.pool,
         &NewTask {
+            source: "capability",
+            id: None,
+            global_cap: None,
             capability: &capability.name,
             external_id: &m.external_id,
             principal: ctx.principal,
@@ -162,26 +166,17 @@ async fn run(
     .await?;
     Ok(match outcome {
         CreateOutcome::Created(row) => {
-            audit_task(
-                &deps.pool,
-                row.principal,
-                row.id,
-                &row.capability,
-                "allow",
-                "task created",
-            )
-            .await;
+            audit_task(&deps.pool, &row, "allow", "task created").await;
             Attach::Started(row)
         }
         // Lost a race with an identical retry: it is the same conversation by construction.
         CreateOutcome::Existing(row) => Attach::Existing(row),
         CreateOutcome::InUse => Attach::Replace(TASK_ID_IN_USE_TEXT),
+        CreateOutcome::CapacityReached => Attach::Replace(TASK_LIMIT_TEXT), // only job creates pass a global cap; fail closed
         CreateOutcome::Refused { row, reason } => {
             audit_task(
                 &deps.pool,
-                row.principal,
-                row.id,
-                &row.capability,
+                &row,
                 "deny",
                 &format!("task creation refused: {reason}"),
             )

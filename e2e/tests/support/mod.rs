@@ -2454,6 +2454,36 @@ pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
     })
 }
 
+/// Fails fast with the instruction when the cluster predates G5c: the coordinator lacks `KUBECLAW_BACKGROUND_JOBS_MAX=4` (the
+/// overlay is applied only at cluster-up), its Role cannot `patch` jobs, or `tool-slow:e2e` was never built.
+pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
+    let env = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[*].name}"])?;
+    let max = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_BACKGROUND_JOBS_MAX\")].value}"])?;
+    ensure!(
+        max.trim() == "4",
+        "PRECONDITION: KUBECLAW_BACKGROUND_JOBS_MAX is {max:?}, the cap test needs \"4\": re-apply with `kubectl apply -k e2e/manifests` (`cd e2e && ./cluster-up.sh`)"
+    );
+    ensure!(
+        env.split_whitespace().any(|n| n == "KUBECLAW_BACKGROUND_JOBS_MAX"),
+        "PRECONDITION: the coordinator has no KUBECLAW_BACKGROUND_JOBS_MAX: this cluster predates G5c -- rebuild and re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`) (env names seen: {env})"
+    );
+    // `kubectl auth can-i` exits 1 for "no": an Err here is the same finding.
+    let can = kubectl(&["-n", NAMESPACE, "auth", "can-i", "patch", "jobs.batch", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    ensure!(
+        can.trim() == "yes",
+        "PRECONDITION: the coordinator ServiceAccount cannot patch jobs (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
+    );
+    let inspect = Command::new("timeout")
+        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
+        .output()
+        .context("running `minikube ssh` to look for tool-slow:e2e")?;
+    ensure!(
+        inspect.status.success(),
+        "PRECONDITION: the image tool-slow:e2e is missing from the cluster's docker daemon -- run `cd e2e && ./cluster-up.sh`"
+    );
+    Ok(())
+}
+
 /// `prefix-<nanoseconds>`: a name unique per call, for conversations, idempotency keys and external ids.
 pub fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()

@@ -141,6 +141,11 @@ async fn world(verification: &str) -> World {
 
 fn deps(w: &World, script: Vec<Vec<StreamEvent>>, max_bytes: usize) -> TurnDeps {
     TurnDeps {
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
         pool: w.pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone())),
         llm: Arc::new(FakeLlm::scripted(script)),
