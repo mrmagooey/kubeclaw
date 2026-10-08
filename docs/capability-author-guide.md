@@ -964,7 +964,8 @@ Your capability may call a third-party API (a code host, a ticket system, a vend
 holds the upstream secret. You never see it, and neither does KubeClaw's database. Declaring what you need is asking;
 the operator decides.
 
-1. **Declare** the broker catalog entry ids in your manifest: `"credentials": ["github-api"]`. A capability manifest may
+1. **Ask the operator for the catalog entry id and base URL** (they author the entry and its Secret), then **declare**
+   the id in your manifest: `"credentials": ["github-api"]`. A capability manifest may
    list at most 16 (`kubeclaw-admin registry put` refuses more with a `400`). A manifest confers nothing.
 2. **The operator grants** `credential:<id>` to your service principal with a role bound to `svc:<capability>`
    (`kubeclaw-admin role put`, then `binding create --subject-kind user --subject svc:<capability>`). `registry put` warns,
@@ -985,7 +986,10 @@ the operator decides.
    is your own chart's configuration: set it from the entry's `base_url_envs` (for example
    `GITHUB_API_BASE_URL=http://broker.<kubeclaw-namespace>.svc.cluster.local:8443/github-api`); the exchange returns no URLs.
 5. **Refresh with the delegation.** One exchange yields both tokens with the same `expires_at`: cache them as a pair and
-   exchange again a minute before it, and on a `401` or `403` from the broker. If a reply lacks a `broker_token` you
+   exchange again a minute before it, and on a `401` or `403` from the broker. Refresh at most once per failed call and
+   back off between attempts (seconds, growing): a revoked or never-granted credential keeps answering `403` however
+   often you exchange, and every exchange spends from your 20-a-minute success allowance ([above](#the-exchange)), after
+   which you get `429 exchange_rate_limited`. If a reply lacks a `broker_token` you
    expected (the operator may not have granted it yet), do not cache that reply; exchange again on your next need.
 
 Remember: your token names ids, never keys. A leaked broker token lets its holder make the upstream calls the broker would
@@ -998,7 +1002,7 @@ If a credential you expect is missing, the operator reads one audit row:
 `kubeclaw-admin audit authz --resource service-token:<capability>` shows, for example,
 `exchanged;creds=gitlab-api;withheld=github-api:not_granted`. The reasons are `not_granted` (no
 `credential:<id>` grant), `not_in_catalog` (the coordinator's catalog has no such entry), `mode_not_usable` (a tunnel or
-verify-only entry) and `over_cap` (a stored manifest lists more than 16). A `503 credential_check_unavailable` means the
+verify-only entry) and `over_cap` (a stored manifest lists more than 16 DISTINCT ids; repeats do not count). A `503 credential_check_unavailable` means the
 operator's authorization check could not complete: you get NO tokens, retry with backoff. `reference/capability-external`
 implements all of this (its `third_party` tool).
 
@@ -1106,6 +1110,8 @@ Common causes:
 | 429 `exchange_rate_limited` | too many failed (or too many) exchanges for this ServiceAccount, or the cluster-wide review budget is used up: honour `Retry-After`, and exchange once per token lifetime rather than per request |
 | 503 `token_review_unavailable` | the coordinator could not reach the Kubernetes API, or its ServiceAccount lacks `system:auth-delegator`: the operator checks the binding (INSTALL, "Operating externally-deployed capabilities"), you retry with backoff |
 | 503 `credential_check_unavailable` on the token exchange | the coordinator could not read or record the authorization decisions for the credentials your manifest declares (a database problem); the exchange returns NO tokens. Retry with backoff; the operator checks the database. A manifest that declares no credentials is never affected |
+| 403 `credential not authorized` from the broker (third-party call) | the broker token does not name that entry: it was not granted, is not in the catalog, or your cached token predates the grant. Exchange again (once; then back off); the operator reads `withheld=` in the `service-token:<cap>` audit row |
+| 401 `invalid token` from the broker | the broker token expired (`broker_expires_at`) or was signed by a retired key: exchange again |
 | 404 `operation_not_configured` on `/v1/service-token` | the coordinator has no TokenReview client (a stripped build) |
 | 409 on `service-token mint` | the capability declares `workload`: obtain the token by exchange ([section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
 

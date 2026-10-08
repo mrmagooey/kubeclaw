@@ -1085,7 +1085,7 @@ Every refusal of the exchange is one `401 invalid_workload_token` body; the caus
 
 The same table, from the author's side, is [author guide section 7](capability-author-guide.md#7-diagnosing-a-refusal). A
 flood of forged tokens that name a registered ServiceAccount can drain that pair's failure budget (10 a minute) and so
-429 its next cache-miss re-exchange until the flood stops (risk 214; a per-source limiter is planned for G6b).
+429 its next cache-miss re-exchange until the flood stops (risk 214; a per-source limiter is planned for G6c).
 
 ### Troubleshooting: the coordinator cannot dial the capability
 
@@ -1192,8 +1192,20 @@ catalog), `mode_not_usable` (a tunnel or verify-only entry), `over_cap` (a store
 `exchanged;withheld=*:over_cap`). The row is cut at 512 bytes at a whole item and ends `,+N` for N dropped items.
 `kubeclaw-admin audit authz --resource credential:github-api` shows the per-credential decisions the policy engine made
 (`via capability:docs_index`). Each exchange of a capability with N surviving ids writes N of them (N at most 16) plus the
-exchange row (risk 222). A `503 credential_check_unavailable` means the authorization tables could not be read or written:
-the exchange returns no tokens (risk 223); capabilities that declare no credentials are unaffected.
+exchange row (risk 222). `over_cap` counts DISTINCT ids: a manifest that repeats an id is not over the cap until 17
+different ids are listed. A `503 credential_check_unavailable` means the authorization tables could not be read or
+written: the exchange returns no tokens (risk 223); capabilities that declare no credentials are unaffected. That
+refusal writes a verified `deny` row with reason `credential_check_unavailable`
+(`kubeclaw-admin audit authz --verdict deny --resource service-token:<cap>`); the row may be missing when the cause is
+that the database is down, so check the coordinator log (`credential check failed; refusing the exchange`) as well.
+
+**A broker `403 credential not authorized`.** The capability presented a valid broker token that does not name the
+catalog entry it called (a `401 invalid token` instead means a bad signature or an expired token, see Keyring rotation
+below). Read the capability's latest exchange row,
+`kubeclaw-admin audit authz --resource service-token:<cap>`, and look at `withheld=`: the entry's id with `not_granted`
+(grant `credential:<id>`), `not_in_catalog` (add the entry, restart broker and coordinator) or `mode_not_usable`. If the id
+is in `creds=`, the token the capability holds is older than your change: it works until its `exp`, and a new exchange
+returns the current set.
 
 **Revocation.** The broker is stateless: it checks a token's signature, expiry and entry list, never the database.
 
@@ -1224,7 +1236,7 @@ coordinator restarts; the broker is the final authority (risk 224). `mint-worklo
    policy (both are in `deploy/base`).
 3. Nothing changes for legacy capabilities: their `service-token mint` and `rotate` behave as before.
 4. Optional: `KUBECLAW_CAPABILITY_CA_BUNDLE`, only for `https` capability endpoints.
-5. No migration for G6b. Restart the coordinator (step 10b) and rebuild any capability image that should use the broker token.
+5. No migration for G6b. Restart the coordinator (it reads the catalog at startup) and rebuild any capability image that should use the broker token.
 
 ## Open items carried from the design
 
