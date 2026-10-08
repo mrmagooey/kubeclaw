@@ -50,10 +50,17 @@ fn host(id: &str) -> CatalogEntry {
     )
 }
 
-/// a, b, c and c00..c16 are Host entries; `tun` is a Tunnel and `ver` a Verify entry (never usable here).
+/// a, b, c and c00..c16 are Host entries; `rng` is a Range (usable too); `tun` is a Tunnel and `ver` a Verify entry (never usable here).
 fn catalog() -> Catalog {
     let mut entries: Vec<CatalogEntry> = ["a", "b", "c"].iter().map(|i| host(i)).collect();
     entries.extend((0..17).map(|i| host(&format!("c{i:02}"))));
+    entries.push(entry(
+        "rng",
+        Destination::Range {
+            cidr: "192.168.58.0/24".into(),
+            ports: vec![18080],
+        },
+    ));
     entries.push(entry(
         "tun",
         Destination::Tunnel {
@@ -426,6 +433,74 @@ async fn a_manifest_alone_confers_nothing_and_a_grant_confers_it_on_the_next_exc
     // Positive control: the operator's grant (a role bound to svc:ext) is what changes the answer.
     w.grant("a").await;
     assert_eq!(w.creds_of(&token).await, vec!["a".to_string()]);
+}
+
+#[tokio::test]
+async fn a_range_catalog_entry_is_usable() {
+    let w = world(&["rng"]).await;
+    w.grant("rng").await;
+    assert_eq!(w.creds_of(&valid_token()).await, vec!["rng".to_string()]);
+    assert_eq!(
+        w.audit("service-token:ext").await,
+        vec![row("exchanged;creds=rng", &w)]
+    );
+}
+
+#[tokio::test]
+async fn an_id_removed_from_the_catalog_after_a_successful_exchange_is_withheld_not_in_catalog() {
+    let w = world(&["a", "b"]).await;
+    w.grant("a").await;
+    w.grant("b").await;
+    assert_eq!(
+        w.creds_of(&valid_token()).await,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    // The coordinator restarts with a catalog that no longer holds `a` (its catalog view is a startup copy): same
+    // database, same grants, same keyring.
+    let mut reduced = catalog();
+    reduced.entries.retain(|e| e.id != "a");
+    let config = GatewayConfig::from_lookup(|_| None)
+        .unwrap()
+        .with_default_model("m");
+    let restarted = GatewayState::try_new(
+        w.pool.clone(),
+        Arc::new(SqlPolicyEngine::new(w.pool.clone())),
+        Some(w.ring.clone()),
+        Arc::new(LiveTurns::default()),
+        config,
+        "http://127.0.0.1:1",
+    )
+    .unwrap()
+    .with_exchange_clock(ManualClock::default().clock())
+    .with_token_reviewer(FakeTokenReviewer::trusting())
+    .with_catalog(Arc::new(reduced));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::new(restarted));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let r = tokio::time::timeout(
+        HANG,
+        w.client
+            .post(format!("http://{addr}/v1/service-token"))
+            .json(&json!({ "token": valid_token() }))
+            .send(),
+    )
+    .await
+    .expect("no hang")
+    .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let body: Value = r.json().await.unwrap();
+    let creds = w
+        .ring
+        .verify(body["broker_token"].as_str().unwrap())
+        .unwrap()
+        .creds;
+    assert_eq!(creds, vec!["b".to_string()]);
+    let rows = w.audit("service-token:ext").await;
+    assert_eq!(
+        rows.last().unwrap().1,
+        "exchanged;creds=b;withheld=a:not_in_catalog"
+    );
 }
 
 #[tokio::test]

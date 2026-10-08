@@ -241,7 +241,7 @@ fn capability_credentials_configured(env: &Env) -> Result<()> {
         ],
     )?;
     ensure!(
-        !ok && err.contains("16"),
+        !ok && err.contains("credentials") && err.contains("16"),
         "PRECONDITION: the deployed coordinator does not cap credentials at 16 (ok={ok}, stderr: {err}): it predates G6b -- `cd e2e && ./cluster-up.sh`"
     );
     Ok(())
@@ -317,6 +317,26 @@ fn a_granted_credential_reaches_the_third_party_with_the_broker_stamped_secret_a
     ensure!(
         out.to_lowercase().contains(ECHO_REAL_SECRET),
         "the upstream saw the credential the BROKER stamped (the pod never held it): {out}"
+    );
+    // The pod never held the secret: positive control first (the broker's Secret DOES hold it, so a miss below is
+    // meaningful), then the vehicle's whole pod spec (env, volumes, args) must not contain it.
+    let broker_secret = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "secret",
+        "broker-credentials",
+        "-o",
+        r#"go-template={{index .data "demo-secret-token" | base64decode}}"#,
+    ])?;
+    ensure!(
+        broker_secret.trim() == ECHO_REAL_SECRET,
+        "positive control: the broker's Secret holds the upstream secret"
+    );
+    let pods = kubectl(&["-n", EXT_NS, "get", "pods", "-o", "json"])?;
+    ensure!(
+        pods.contains(SA) && !pods.contains(ECHO_REAL_SECRET),
+        "the vehicle pod spec names the secret (or the listing is empty)"
     );
     // Declared in the manifest, never granted: absent from `creds`, so the broker refuses it before dialing.
     let denied = tool(&env, "third_party_denied")?;
@@ -422,7 +442,10 @@ fn seventeen_declared_credentials_are_refused_at_put_naming_the_bound() -> Resul
             file.to_str().unwrap(),
         ],
     )?;
-    ensure!(!ok && err.contains("16"), "17 credentials: ok={ok} {err}");
+    ensure!(
+        !ok && err.contains("credentials") && err.contains("16"),
+        "17 credentials: ok={ok} {err}"
+    );
     // Positive control: the 2-credential manifest env() registered is still stored.
     let stored = cli(
         &env.admin,
@@ -438,6 +461,25 @@ fn seventeen_declared_credentials_are_refused_at_put_naming_the_bound() -> Resul
 #[test]
 fn zz_teardown_deletes_the_capability_namespace() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    // Leave nothing a later (G6a) run would inherit: `external` back to no credentials, then the role (its bindings
+    // cascade) and the admin this file created. Cleanup always runs; a failed restore is reported after it.
+    let restored = (|| -> Result<()> {
+        let admin = admin_session(ADMIN, ADMIN_PW)?;
+        let file = tmp_json("restore", &external_manifest(&[]));
+        cli(
+            &admin,
+            &[
+                "registry",
+                "put",
+                "capability",
+                "--file",
+                file.to_str().unwrap(),
+            ],
+        )?;
+        Ok(())
+    })();
+    let _ = psql_scalar(&format!("DELETE FROM role WHERE name = '{ROLE}'"));
+    let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{ADMIN}'"#));
     let _ = kubectl(&[
         "delete",
         "namespace",
@@ -445,5 +487,5 @@ fn zz_teardown_deletes_the_capability_namespace() -> Result<()> {
         "--ignore-not-found",
         "--wait=false",
     ]);
-    Ok(())
+    restored
 }

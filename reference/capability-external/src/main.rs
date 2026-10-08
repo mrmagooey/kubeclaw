@@ -234,6 +234,13 @@ async fn exchange(app: &App) -> Result<Exchanged, String> {
     exchange_outcome(status, &body)
 }
 
+/// A real exchange whose result also fills the cache (every tool that exchanges for its own sake does this).
+async fn exchange_and_cache(app: &App) -> Result<Exchanged, String> {
+    let e = exchange(app).await?;
+    *app.cache.lock().unwrap() = Some(e.clone());
+    Ok(e)
+}
+
 async fn call_llm(app: &App, delegation: &str) -> Result<String, String> {
     let resp = app
         .http
@@ -283,17 +290,13 @@ async fn broker_get(app: &App, path: &str, token: &str) -> Result<(u16, String),
 async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
     match tool {
         // `exchange` and `hold` always do a REAL exchange (the e2e asserts what the coordinator says now, not a cache).
-        "exchange" => Ok(match exchange(app).await {
-            Ok(e) => {
-                *app.cache.lock().unwrap() = Some(e);
-                "exchange=200".to_string()
-            }
+        "exchange" => Ok(match exchange_and_cache(app).await {
+            Ok(_) => "exchange=200".to_string(),
             Err(e) => format!("exchange={e}"),
         }),
-        "hold" => Ok(match exchange(app).await {
+        "hold" => Ok(match exchange_and_cache(app).await {
             Ok(e) => {
-                *app.held.lock().unwrap() = Some(e.delegation.clone());
-                *app.cache.lock().unwrap() = Some(e);
+                *app.held.lock().unwrap() = Some(e.delegation);
                 "hold exchange=200".to_string()
             }
             Err(e) => format!("hold exchange={e}"),
@@ -360,11 +363,10 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
             let (status, body) = broker_get(app, DENIED_PATH, &token).await?;
             Ok(format!("third_party_denied status={status} body={body}"))
         }
-        "hold_broker" => Ok(match exchange(app).await {
+        "hold_broker" => Ok(match exchange_and_cache(app).await {
             Ok(e) => {
                 let has = e.broker.is_some();
-                *app.held_broker.lock().unwrap() = e.broker.as_ref().map(|(t, _)| t.clone());
-                *app.cache.lock().unwrap() = Some(e);
+                *app.held_broker.lock().unwrap() = e.broker.map(|(t, _)| t);
                 format!(
                     "hold_broker exchange=200 broker={}",
                     if has { "yes" } else { "no" }

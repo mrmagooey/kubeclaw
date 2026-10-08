@@ -754,6 +754,81 @@ pub(crate) async fn handler(
     }
 }
 
+/// Step 10b (G6b, spec §4/§5): the credential set, recomputed on EVERY exchange (cache hits included) from the live
+/// mapping row. Skipped ENTIRELY for a manifest that declares none: no catalog read, no authorizer call, so an
+/// authorizer or database failure cannot affect such a capability. An authorizer ERROR fails the whole exchange
+/// closed (SD10): a failed measurement is neither "granted" nor "not granted". It charges neither the failure
+/// bucket nor the success allowance, and a retry hits the review cache.
+async fn credential_set(
+    state: &GatewayState,
+    principal: Uuid,
+    capability: &str,
+    manifest_credentials: &[String],
+    via: &str,
+) -> Result<Effective, Reason> {
+    if manifest_credentials.is_empty() {
+        return Ok(Effective::default());
+    }
+    let plan = plan_credentials(manifest_credentials, &state.exchange.catalog);
+    match grant_credentials(
+        state.policy.as_ref(),
+        PrincipalId(principal),
+        capability,
+        plan,
+    )
+    .await
+    {
+        Ok(effective) => Ok(effective),
+        Err(e) => {
+            tracing::error!(error = ?e, capability = ?capability, "credential check failed; refusing the exchange");
+            let refusal = format!("service-token:{capability}");
+            // The 503 is returned either way; a missing refusal row is only worth a warning.
+            if record_verified(
+                state,
+                Some(principal),
+                &refusal,
+                false,
+                CREDENTIAL_CHECK_REASON,
+                via,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!(capability = ?capability, "the credential_check_unavailable refusal row was not written");
+            }
+            Err(Reason::CredentialCheckUnavailable)
+        }
+    }
+}
+
+/// The broker token, only for a non-empty effective set (never an empty-creds token). `exp` is the integer the
+/// response states. A failure is a 500 with nothing returned (SD8).
+fn mint_broker_token(
+    state: &GatewayState,
+    effective: &Effective,
+    capability: &str,
+    principal: Uuid,
+    exp: i64,
+) -> Result<Option<String>, Reason> {
+    if effective.creds.is_empty() {
+        return Ok(None);
+    }
+    let creds: Vec<CredentialId> = effective.creds.iter().cloned().map(CredentialId).collect();
+    state
+        .keyring
+        .mint_until(
+            &format!("capability:{capability}"),
+            &principal.to_string(),
+            &creds,
+            exp,
+        )
+        .map(Some)
+        .map_err(|e| {
+            tracing::error!(error = ?e, "minting the broker token failed");
+            Reason::Internal
+        })
+}
+
 async fn run(
     state: &Arc<GatewayState>,
     headers: &HeaderMap,
@@ -925,40 +1000,9 @@ async fn run(
             return Err(Reason::PrincipalDisabled);
         }
     };
-    // 10b. (G6b, spec §4/§5) The credential set, recomputed on EVERY exchange (cache hits included) from the live
-    // mapping row. Skipped ENTIRELY for a manifest that declares none: no catalog read, no authorizer call, so an
-    // authorizer or database failure cannot affect such a capability. An authorizer ERROR fails the whole exchange
-    // closed (SD10): a failed measurement is neither "granted" nor "not granted". It charges neither the failure
-    // bucket nor the success allowance, and a retry hits the review cache.
-    let effective = if manifest_credentials.is_empty() {
-        Effective::default()
-    } else {
-        let plan = plan_credentials(&manifest_credentials, &ex.catalog);
-        match grant_credentials(
-            state.policy.as_ref(),
-            PrincipalId(principal),
-            &capability,
-            plan,
-        )
-        .await
-        {
-            Ok(effective) => effective,
-            Err(e) => {
-                tracing::error!(error = ?e, capability = ?capability, "credential check failed; refusing the exchange");
-                let refusal = format!("service-token:{capability}");
-                let _ = record_verified(
-                    state,
-                    Some(principal),
-                    &refusal,
-                    false,
-                    CREDENTIAL_CHECK_REASON,
-                    &via,
-                )
-                .await;
-                return Err(Reason::CredentialCheckUnavailable);
-            }
-        }
-    };
+    // 10b. The credential set, recomputed on every exchange (see `credential_set`).
+    let effective =
+        credential_set(state, principal, &capability, &manifest_credentials, &via).await?;
     let granted = effective.creds.len();
     // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken
     // HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
@@ -986,28 +1030,9 @@ async fn run(
             tracing::error!(error = ?e, "minting the exchanged delegation failed");
             Reason::Internal
         })?;
-    // The broker token's `exp` is the SAME integer the response states (SD7): no second clock read. It exists only for
-    // a non-empty effective set, never as an empty-creds token. A failure here is a 500 with nothing returned (SD8).
-    let broker_exp = window.expires_at;
-    let broker_token = if effective.creds.is_empty() {
-        None
-    } else {
-        let creds: Vec<CredentialId> = effective.creds.iter().cloned().map(CredentialId).collect();
-        Some(
-            state
-                .keyring
-                .mint_until(
-                    &format!("capability:{capability}"),
-                    &principal.to_string(),
-                    &creds,
-                    broker_exp,
-                )
-                .map_err(|e| {
-                    tracing::error!(error = ?e, "minting the broker token failed");
-                    Reason::Internal
-                })?,
-        )
-    };
+    // The broker token's `exp` is the SAME integer the response states (SD7): no second clock read.
+    let broker_token =
+        mint_broker_token(state, &effective, &capability, principal, window.expires_at)?;
     // The credential-issuing path is never unaudited: no audit row, no token. ONE row per exchange (SD9); it is
     // written after both tokens exist and before the allowance is charged and the response is built.
     let resource = format!("service-token:{capability}");

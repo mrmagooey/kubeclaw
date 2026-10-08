@@ -164,6 +164,9 @@ fn fit(items: &[String], budget: usize) -> (String, bool) {
             return (s, dropped > 0);
         }
     }
+    // Unreachable in practice: `kept == 0` yields `+N` (a few bytes) against a budget of hundreds, or "" for no items.
+    // An empty string with `cut = true` is the conservative answer (nothing claimed, truncation flagged), never a
+    // plausible-looking list.
     (String::new(), true)
 }
 

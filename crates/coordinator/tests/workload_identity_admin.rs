@@ -3,9 +3,11 @@
 //! over a real Postgres; no gateway here (the exchange has its own suite).
 mod common;
 
-use common::{grant_role, http_login, spawn_admin_server, spawn_admin_server_with};
+use common::{
+    grant_role, http_login, spawn_admin_server, spawn_admin_server_with,
+    spawn_admin_server_with_policy,
+};
 use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, KeyRing};
-use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
 use kubeclaw_store::registry::{put_capability, CapabilityManifest, Uses, WorkloadDecl};
 use kubeclaw_store::PrincipalId;
@@ -942,21 +944,11 @@ impl PolicyEngine for FailingEffectiveGrants {
 async fn a_failure_to_read_the_grants_downgrades_to_no_warning_and_the_put_still_succeeds() {
     let e = env_with(async {
         let (pool, g) = kubeclaw_test_support::fresh_db().await;
-        let state = Arc::new(AdminState::new(
-            Arc::new(LocalAuthenticator::new(pool.clone())),
-            Arc::new(FailingEffectiveGrants {
-                inner: SqlPolicyEngine::new(pool.clone()),
-            }),
-            pool.clone(),
-            Arc::new(catalog_of(&ids_named(1))),
-            Arc::new(ConnectionRegistry::new()),
-            KeyRing::generate("k1"),
-            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = admin_router(state);
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let policy = Arc::new(FailingEffectiveGrants {
+            inner: SqlPolicyEngine::new(pool.clone()),
+        });
+        let addr =
+            spawn_admin_server_with_policy(pool.clone(), policy, catalog_of(&ids_named(1))).await;
         (addr, pool, g)
     })
     .await;
@@ -1016,16 +1008,16 @@ impl Env {
             .status()
             .as_u16()
     }
-    async fn bind_as(&self, token: &str, role: &str, subject: &str) -> u16 {
-        self.client
+    async fn bind_as(&self, token: &str, role: &str, subject: &str) -> (u16, String) {
+        let r = self
+            .client
             .post(format!("http://{}/admin/bindings", self.addr))
             .bearer_auth(token)
             .json(&json!({"role": role, "subject_kind": "user", "subject": subject}))
             .send()
             .await
-            .unwrap()
-            .status()
-            .as_u16()
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap_or_default())
     }
 }
 
@@ -1059,8 +1051,8 @@ async fn a_manifest_put_confers_nothing_and_only_an_actor_who_holds_the_grant_ca
     );
     assert_eq!(
         e.bind_as(&reg, "cred-c00", "svc:docs_index").await,
-        403,
-        "the dominance guard: the registrar cannot bind a grant it does not hold"
+        (403, "actor does not hold invoke credential:c00".to_string()),
+        "the dominance guard (the NotDominated body, not an empty admin-grant 403): the registrar cannot bind a grant it does not hold"
     );
     let (s, text) = e.put_as(&reg, "docs_index", &m).await;
     assert_eq!(
@@ -1070,7 +1062,10 @@ async fn a_manifest_put_confers_nothing_and_only_an_actor_who_holds_the_grant_ca
     );
     // The superuser holds the grant (it dominates everything), so the same binding is accepted: a binding to
     // `svc:<cap>` (subject_kind user) is a supported conferral path.
-    assert_eq!(e.bind_as(&e.token, "cred-c00", "svc:docs_index").await, 201);
+    assert_eq!(
+        e.bind_as(&e.token, "cred-c00", "svc:docs_index").await.0,
+        201
+    );
     let (s, text) = e.put_as(&reg, "docs_index", &m).await;
     assert_eq!(
         (s, text.as_str()),

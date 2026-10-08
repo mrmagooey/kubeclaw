@@ -589,9 +589,13 @@ fn mint_is_refused_a_duplicate_pair_is_409_and_a_wrong_namespace_endpoint_is_400
         !ok && err.contains("already declared by another capability"),
         "duplicate pair -> 409: {err}"
     );
+    let (ok, _, err) = cli_raw(
+        &env.admin,
+        &["registry", "get", "capability", "--name", "external2"],
+    )?;
     ensure!(
-        !cli_raw(&env.admin, &["registry", "get", "capability", "external2"])?.0,
-        "external2 was not stored"
+        !ok && err.contains("not found"),
+        "external2 was not stored (404): ok={ok} {err}"
     );
     let wrong = tmp_json(
         "wrong",

@@ -7,7 +7,7 @@ use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
-use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_policy::{PolicyEngine, SqlPolicyEngine};
 use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::schedule::create_schedule;
 use kubeclaw_store::PrincipalId;
@@ -355,15 +355,42 @@ pub async fn spawn_admin_server_with_turns(
     admin_server(pool, Catalog::default(), KeyRing::generate("k1"), turns).await
 }
 
+/// Like `spawn_admin_server_with`, but with a caller-supplied policy engine (e.g. one that fails a chosen call).
+pub async fn spawn_admin_server_with_policy(
+    pool: PgPool,
+    policy: Arc<dyn PolicyEngine>,
+    catalog: Catalog,
+) -> std::net::SocketAddr {
+    admin_server_with_policy(
+        pool,
+        policy,
+        catalog,
+        KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+    )
+    .await
+}
+
 async fn admin_server(
     pool: PgPool,
     catalog: Catalog,
     keyring: KeyRing,
     turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
 ) -> std::net::SocketAddr {
+    let policy = Arc::new(SqlPolicyEngine::new(pool.clone()));
+    admin_server_with_policy(pool, policy, catalog, keyring, turns).await
+}
+
+async fn admin_server_with_policy(
+    pool: PgPool,
+    policy: Arc<dyn PolicyEngine>,
+    catalog: Catalog,
+    keyring: KeyRing,
+    turns: Arc<kubeclaw_coordinator::turn::control::TurnControl>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
-        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        policy,
         pool,
         Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
