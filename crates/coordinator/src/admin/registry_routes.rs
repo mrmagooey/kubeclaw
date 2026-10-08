@@ -403,36 +403,34 @@ pub async fn put_capability_route(
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
-    let outcome = match registry::put_capability(&state.pool, &manifest).await {
-        Ok(o) => o,
-        Err(e) if e.downcast_ref::<registry::WorkloadTaken>().is_some() => {
-            return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()));
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, capability = ?manifest.name, "capability put failed");
-            return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
-        }
-    };
+    let (outcome, svc_id) =
+        match registry::put_capability_with_principal(&state.pool, &manifest).await {
+            Ok(o) => o,
+            Err(e) if e.downcast_ref::<registry::WorkloadTaken>().is_some() => {
+                return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()));
+            }
+            Err(e) => {
+                tracing::error!(error = ?e, capability = ?manifest.name, "capability put failed");
+                return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
+            }
+        };
     let status = match outcome {
         PutOutcome::Created => StatusCode::CREATED,
         PutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_capability_put(&principal, &manifest, &outcome);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
-    if manifest.workload.is_some() {
-        // The principal was created by the put itself; the default buckets are (re)ensured here (spec §6.4): no
-        // bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.
-        let svc = kubeclaw_store::identity::create_service_principal(&state.pool, &manifest.name)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = ?e, capability = ?manifest.name, "workload principal lookup after put failed");
-                no_body(StatusCode::INTERNAL_SERVER_ERROR)
-            })?;
-        super::service_principal::ensure_default_buckets(&state, svc.id).await?;
+    if let Some(svc_id) = svc_id {
+        // The principal was created (or found) by the put itself; the default buckets are (re)ensured here (spec
+        // §6.4): no bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.
+        super::service_principal::ensure_default_buckets(&state, svc_id).await?;
         let principal_status =
             kubeclaw_store::identity::service_principal_status(&state.pool, &manifest.name)
                 .await
-                .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+                .map_err(|e| {
+                    tracing::error!(error = ?e, capability = ?manifest.name, "workload principal status after put failed");
+                    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+                })?;
         warnings.extend(validation::workload_warnings(
             &manifest.name,
             principal_status.as_deref(),

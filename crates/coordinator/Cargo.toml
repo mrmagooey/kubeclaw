@@ -3,6 +3,11 @@ name = "kubeclaw-coordinator"
 edition.workspace = true
 version.workspace = true
 
+[features]
+# Test doubles that must never exist in a shipped binary (`FakeTokenReviewer`, which can trust an UNVERIFIED token).
+# Off by default; the integration suites get it through the self dev-dependency below.
+test-fakes = []
+
 [dependencies]
 kubeclaw-proto = { path = "../proto" }
 # Only used by src/ids.rs, which re-exports ConversationId/ScheduleId
@@ -98,6 +103,8 @@ base64 = "0.22"
 percent-encoding = "2"
 
 [dev-dependencies]
+# Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).
+kubeclaw-coordinator = { path = ".", features = ["test-fakes"] }
 # graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
 libc = "0.2"
 kubeclaw-test-support = { path = "../test-support" }

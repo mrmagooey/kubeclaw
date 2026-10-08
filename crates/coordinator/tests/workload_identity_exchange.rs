@@ -476,11 +476,9 @@ async fn review_refusals_are_one_uniform_401_with_the_cause_only_in_the_audit_ro
         let rows = w.audit("service-token:ext").await;
         let want = format!("{reason} (unverified claim)");
         assert!(
-            rows.iter().any(|(v, r2, via, p)| v == "deny"
-                && *r2 == want
-                && via.is_none()
-                && *p == Some(w.svc)),
-            "{reason}: {rows:?}"
+            rows.iter()
+                .any(|(v, r2, via, p)| v == "deny" && *r2 == want && via.is_none() && p.is_none()),
+            "{reason}: an unverified-claim row carries NO principal: {rows:?}"
         );
     }
     assert!(

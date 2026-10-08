@@ -508,10 +508,14 @@ pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<S
 /// reported in the put response so the operator knows the capability cannot exchange yet.
 pub fn workload_warnings(capability: &str, principal_status: Option<&str>) -> Vec<String> {
     match principal_status {
-        Some(status) if status != "active" => vec![format!(
-            "service principal svc:{capability} is {status}; run `kubeclaw-admin user enable svc:{capability}` before the capability can exchange"
+        Some("active") | None => Vec::new(),
+        Some("disabled") => vec![format!(
+            "service principal svc:{capability} is disabled; run `kubeclaw-admin user enable svc:{capability}` before the capability can exchange"
         )],
-        _ => Vec::new(),
+        // Only `disabled` exists today; never claim it (or prescribe `user enable`) for a status this code does not know.
+        Some(other) => vec![format!(
+            "service principal svc:{capability} has status {other:?}, not active; the capability cannot exchange until it is active"
+        )],
     }
 }
 
@@ -1444,6 +1448,15 @@ mod workload_tests {
         assert_eq!(
             workload_warnings("docs", Some("disabled")),
             vec!["service principal svc:docs is disabled; run `kubeclaw-admin user enable svc:docs` before the capability can exchange".to_string()]
+        );
+        // A status this code does not know is reported without claiming it is "disabled".
+        let other = workload_warnings("docs", Some("suspended"));
+        assert_eq!(other.len(), 1);
+        assert!(
+            other[0].contains("\"suspended\"")
+                && !other[0].contains("disabled")
+                && !other[0].contains("user enable"),
+            "{other:?}"
         );
     }
 }

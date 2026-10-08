@@ -2123,6 +2123,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kubeclaw-broker",
+ "kubeclaw-coordinator",
  "kubeclaw-policy",
  "kubeclaw-proto",
  "kubeclaw-store",

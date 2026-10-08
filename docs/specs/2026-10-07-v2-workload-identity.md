@@ -1397,3 +1397,11 @@ they differ. Earlier sections are left as written.
   the pair's FAILURE bucket and the review cache. It does write one unverified audit row (reason `review_unavailable`,
   deduplicated per `(resource, reason)` per minute as section 14 and SD9 require), so the dedup slot IS used. Read SD11
   as "never cached and never charged to the pair's failure bucket".
+
+* **F1 (audit principal of a refused TokenReview).** The section 14 row "refusal at TokenReview" says the principal is
+  the claimed pair's capability principal. The final-review fix writes principal NULL instead: the claim is unverified,
+  and a per-principal audit query must show only verified events. The reason suffix `(unverified claim)` and the resource
+  `service-token:<cap>` are unchanged. Read the principal cell of that row as NULL.
+* **F2 (test doubles).** `FakeTokenReviewer` (and `trusting()`) exist only under `cfg(any(test, feature = "test-fakes"))`
+  of `kubeclaw-coordinator`; the crate's integration suites enable the feature through a self dev-dependency. No
+  production build can construct a reviewer that trusts an unverified token.

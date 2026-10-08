@@ -54,7 +54,7 @@ pub enum Reason {
     ExchangeRateLimited {
         retry_after_secs: u64,
     },
-    /// G6a: the apiserver could not answer the TokenReview (error or timeout); never cached, never charged.
+    /// G6a: the apiserver could not answer the TokenReview (error or timeout); never cached, and it charges no failure bucket (it did take a global-limiter token).
     TokenReviewUnavailable,
 }
 
@@ -319,6 +319,8 @@ impl IntoResponse for Reason {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[tokio::test]
     async fn the_exchange_reasons_have_fixed_texts_types_and_retry_after() {
         use StatusCode as S;
@@ -384,8 +386,6 @@ mod tests {
             "positive control"
         );
     }
-
-    use super::*;
 
     /// Spec §4.12, verbatim: (status, error.type) per reason.
     #[test]

@@ -494,6 +494,18 @@ pub async fn delete_tool(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
 // ---------- capability_manifest ----------
 
 pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Result<PutOutcome> {
+    put_capability_with_principal(pool, m)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+/// `put_capability`, also returning the id of the capability's `svc:<name>` principal when the manifest declares a
+/// `workload` (created or found in the same transaction), else `None`. A manifest without a `workload` never touches
+/// the principal, so its name shape is not checked against the service-principal grammar.
+pub async fn put_capability_with_principal(
+    pool: &PgPool,
+    m: &CapabilityManifest,
+) -> anyhow::Result<(PutOutcome, Option<uuid::Uuid>)> {
     let mut tx = pool.begin().await?;
     // See put_tool's identical lock for why -- same create/update races, same fix, distinct key prefix so tool and
     // capability names never serialise against each other. It serialises two puts of the SAME name only; two
@@ -536,35 +548,52 @@ pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Re
     if let Err(e) = upserted {
         return Err(map_workload_taken(e)); // the open transaction rolls back on drop
     }
-    let username = crate::identity::service_username(&m.name)?;
-    if workload_change_requires_epoch_bump(old_workload.as_ref(), m.workload.as_ref()) {
+    let bump = workload_change_requires_epoch_bump(old_workload.as_ref(), m.workload.as_ref());
+    // Only a workload-bearing put (or one that removes/changes a workload) touches the principal; legacy puts are
+    // unaffected by the name shape.
+    let username = if bump || m.workload.is_some() {
+        Some(crate::identity::service_username(&m.name)?)
+    } else {
+        None
+    };
+    if let (true, Some(username)) = (bump, &username) {
         // Same SQL as `rotate_service_token_epoch`; a no-op when no principal exists yet.
         sqlx::query(
             r#"UPDATE "user" SET token_epoch = token_epoch + 1 WHERE username = $1 AND kind = 'service'"#,
         )
-        .bind(&username)
+        .bind(username)
         .execute(&mut *tx)
         .await?;
     }
-    if m.workload.is_some() {
+    let mut principal = None;
+    if let (Some(_), Some(username)) = (&m.workload, &username) {
         // Exactly `create_service_principal`'s insert, so a crash cannot leave a workload manifest without its
         // principal. An existing principal (even a disabled one, SD8) is left alone.
         sqlx::query(
             r#"INSERT INTO "user" (username, status, kind) VALUES ($1, 'active', 'service')
                ON CONFLICT (username) DO NOTHING"#,
         )
-        .bind(&username)
+        .bind(username)
         .execute(&mut *tx)
         .await?;
+        principal = Some(
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                r#"SELECT id FROM "user" WHERE username = $1 AND kind = 'service'"#,
+            )
+            .bind(username)
+            .fetch_one(&mut *tx)
+            .await?,
+        );
     }
     tx.commit().await?;
-    Ok(match existing {
+    let outcome = match existing {
         Some((old_credentials, old_claims, _, _)) => PutOutcome::Updated {
             old_credentials,
             old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
         },
         None => PutOutcome::Created,
-    })
+    };
+    Ok((outcome, principal))
 }
 
 type CapabilityRow = (

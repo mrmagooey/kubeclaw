@@ -312,6 +312,41 @@ async fn a_second_capability_cannot_claim_a_taken_pair_and_leaves_no_trace() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn put_returns_the_principal_id_only_for_a_workload_and_legacy_puts_ignore_the_name_shape() {
+    let (pool, _c) = test_pool().await;
+    // A workload put returns the id of the principal it created / found, and a re-put returns the SAME id.
+    let m = cap("docs_index", Some(wl("acme-docs", "docs-index")));
+    let (outcome, id) = registry::put_capability_with_principal(&pool, &m)
+        .await
+        .unwrap();
+    assert_eq!(outcome, PutOutcome::Created);
+    let id = id.expect("a workload put returns its principal");
+    assert_eq!(
+        id,
+        create_service_principal(&pool, "docs_index")
+            .await
+            .unwrap()
+            .id
+    );
+    let (_, again) = registry::put_capability_with_principal(&pool, &m)
+        .await
+        .unwrap();
+    assert_eq!(again, Some(id));
+    // A legacy (workload-less) put returns None and never builds a service username, so a name that is not a valid
+    // `svc:` shape (hyphen, capital) still registers.
+    let (outcome, none) = registry::put_capability_with_principal(&pool, &cap("Legacy-Name", None))
+        .await
+        .unwrap();
+    assert_eq!((outcome, none), (PutOutcome::Created, None));
+    // Positive control: the same shape WITH a workload is refused (the service-principal grammar still applies).
+    assert!(
+        put_capability(&pool, &cap("Legacy-Name2", Some(wl("acme", "x"))))
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sixteen_concurrent_puts_of_one_pair_yield_one_winner() {
     let (pool, _c) = test_pool().await;

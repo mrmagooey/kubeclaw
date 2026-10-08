@@ -1,7 +1,8 @@
 //! The TokenReview seam of the workload-identity exchange (docs/specs/2026-10-07-v2-workload-identity.md §7.6).
 //! `TokenReviewer` is the one place the coordinator asks the Kubernetes apiserver "is this ServiceAccount token
 //! authentic, for this audience, and which user/pod is behind it?". `K8sTokenReviewer` wraps the coordinator's existing
-//! `kube::Client`; `FakeTokenReviewer` is public (like `FakeCapability`) for the integration suites.
+//! `kube::Client`; `FakeTokenReviewer` exists only under `cfg(any(test, feature = "test-fakes"))`, so no production build can construct a
+//! reviewer that trusts an unverified token.
 //!
 //! A reviewer returns `Err` when it could not obtain an answer (transport, 401/403/5xx from the apiserver): the handler
 //! turns that into `503 token_review_unavailable` and never treats it as a verdict. An `Ok` is always a real answer,
@@ -11,7 +12,9 @@ use async_trait::async_trait;
 use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenReviewStatus};
 use kube::api::PostParams;
 use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-fakes"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(test, feature = "test-fakes"))]
 use std::sync::Arc;
 
 /// The audience a workload's projected ServiceAccount token must carry.
@@ -99,14 +102,20 @@ impl TokenReviewer for K8sTokenReviewer {
     }
 }
 
+#[cfg(any(test, feature = "test-fakes"))]
 type Answer = dyn Fn(&str) -> anyhow::Result<ReviewOutcome> + Send + Sync;
 
 /// A scripted reviewer that counts its calls (the integration suites assert "the apiserver was / was not asked").
+///
+/// WARNING: test-only (`cfg(any(test, feature = "test-fakes"))`). [`FakeTokenReviewer::trusting`] believes the token's
+/// own UNVERIFIED `sub`; it must never be reachable from a production build or wiring.
+#[cfg(any(test, feature = "test-fakes"))]
 pub struct FakeTokenReviewer {
     calls: AtomicUsize,
     answer: Box<Answer>,
 }
 
+#[cfg(any(test, feature = "test-fakes"))]
 impl FakeTokenReviewer {
     pub fn new(
         answer: impl Fn(&str) -> anyhow::Result<ReviewOutcome> + Send + Sync + 'static,
@@ -140,6 +149,7 @@ impl FakeTokenReviewer {
     }
 }
 
+#[cfg(any(test, feature = "test-fakes"))]
 fn unverified_parts(token: &str) -> (serde_json::Value, serde_json::Value) {
     use base64::Engine as _;
     let decode = |seg: Option<&str>| {
@@ -157,6 +167,7 @@ fn unverified_parts(token: &str) -> (serde_json::Value, serde_json::Value) {
     (header, payload)
 }
 
+#[cfg(any(test, feature = "test-fakes"))]
 #[async_trait]
 impl TokenReviewer for FakeTokenReviewer {
     async fn review(&self, token: &str) -> anyhow::Result<ReviewOutcome> {

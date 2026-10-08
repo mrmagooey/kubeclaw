@@ -769,11 +769,11 @@ async fn run(
         return Err(Reason::InvalidWorkloadToken);
     };
     let resource = format!("service-token:{}", first.capability);
-    let claimed_principal = first.principal;
     let t = (ex.clock)();
     let hash = token_key(&token);
-    let cached = ex.cache.get(&hash, now); // peeked once: a cache hit is exempt from the failure gate
-                                           // 6. Rate limits. The failure bucket is charged ONLY by failed reviews (clarification (b)).
+    // Peeked once: a cache hit is exempt from the failure gate.
+    let cached = ex.cache.get(&hash, now);
+    // 6. Rate limits. The failure bucket is charged ONLY by failed reviews (clarification (b)).
     if let Err(wait) = ex.success.check(&pair, t) {
         return Err(limited(state, &resource, "rate_limited_success", wait).await);
     }
@@ -814,7 +814,8 @@ async fn run(
                 ex.failure.charge(&pair, t);
                 tracing::warn!(ns = ?pair.0, sa = ?pair.1, reason = failure.reason(), "workload exchange refused");
                 let reason = format!("{} (unverified claim)", failure.reason());
-                record_unverified(state, claimed_principal, &resource, &reason).await;
+                // principal NULL: the claim is unverified, so per-principal audit queries must not show it.
+                record_unverified(state, None, &resource, &reason).await;
                 return Err(Reason::InvalidWorkloadToken);
             }
             let username = outcome.username.unwrap_or_default();
