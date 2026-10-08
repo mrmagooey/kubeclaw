@@ -92,7 +92,8 @@ pub fn delivery_resource(row: &kubeclaw_store::task::TaskRow) -> String {
     kubeclaw_store::task::via_label(&row.source, &row.capability)
 }
 
-/// One task tick: delivery of the results that are due. Called by `schedule::scheduler_tick` after the schedule
+/// One task tick: the sweeper, delivery of the results that are due, then the bounded background-Job reconcile and reap
+/// (a result they complete is delivered by the NEXT tick, 5 s later). Called by `schedule::scheduler_tick` after the schedule
 /// pass, in its own `catch_unwind`, so a panic here never stops the scheduler (the sweeper runs first).
 pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
     use futures::FutureExt;
@@ -106,30 +107,6 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
         Err(panic) => tracing::error!(
             panic = %crate::panic_message(&*panic),
             "PANIC in the task sweeper -- recovered; the sweep resumes on the next tick"
-        ),
-    }
-    let reconciled = std::panic::AssertUnwindSafe(background::reconcile(deps))
-        .catch_unwind()
-        .await;
-    match reconciled {
-        Ok(Ok(report)) if report == background::ReconcileReport::default() => {}
-        Ok(Ok(report)) => tracing::info!(?report, "background Job reconcile"),
-        Ok(Err(e)) => tracing::error!(error = %e, "background Job reconcile failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the background Job reconciler -- recovered; it resumes on the next tick"
-        ),
-    }
-    let reaped = std::panic::AssertUnwindSafe(background::reap(deps))
-        .catch_unwind()
-        .await;
-    match reaped {
-        Ok(Ok(report)) if report == background::ReapReport::default() => {}
-        Ok(Ok(report)) => tracing::info!(?report, "background Job reaper"),
-        Ok(Err(e)) => tracing::error!(error = %e, "background Job reaper failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the background Job reaper -- recovered; it resumes on the next tick"
         ),
     }
     let tick = std::panic::AssertUnwindSafe(delivery::deliver_pending(deps, chrono::Utc::now()))
@@ -151,6 +128,33 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
              This is an operational emergency: investigate the root cause."
         ),
     }
+    // Kubernetes work LAST and bounded (spec P10): a degraded API can slow reconcile/reap but never delays a delivery
+    // (capability tasks included) or the next schedule fire.
+    let deadline = tokio::time::Instant::now() + deps.background.config.bounds.tick_budget;
+    let reconciled = std::panic::AssertUnwindSafe(background::reconcile_until(deps, deadline))
+        .catch_unwind()
+        .await;
+    match reconciled {
+        Ok(Ok(report)) if report == background::ReconcileReport::default() => {}
+        Ok(Ok(report)) => tracing::info!(?report, "background Job reconcile"),
+        Ok(Err(e)) => tracing::error!(error = %e, "background Job reconcile failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in the background Job reconciler -- recovered; it resumes on the next tick"
+        ),
+    }
+    let reaped = std::panic::AssertUnwindSafe(background::reap_until(deps, deadline))
+        .catch_unwind()
+        .await;
+    match reaped {
+        Ok(Ok(report)) if report == background::ReapReport::default() => {}
+        Ok(Ok(report)) => tracing::info!(?report, "background Job reaper"),
+        Ok(Err(e)) => tracing::error!(error = %e, "background Job reaper failed"),
+        Err(panic) => tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in the background Job reaper -- recovered; it resumes on the next tick"
+        ),
+    }
 }
 
 /// `task_tick` that also awaits the follow-up turns it started and returns the outcomes, so a test waits for
@@ -162,19 +166,21 @@ pub async fn task_tick_and_wait(
     if let Err(e) = sweep::sweep(deps).await {
         tracing::error!(error = %e, "task sweep failed");
     }
-    if let Err(e) = background::reconcile(deps).await {
-        tracing::error!(error = %e, "background Job reconcile failed");
-    }
-    if let Err(e) = background::reap(deps).await {
-        tracing::error!(error = %e, "background Job reaper failed");
-    }
-    match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
+    let outcomes = match delivery::deliver_pending_and_wait(deps, chrono::Utc::now()).await {
         Ok(outcomes) => outcomes,
         Err(e) => {
             tracing::error!(error = %e, "task delivery tick failed");
             Vec::new()
         }
+    };
+    let deadline = tokio::time::Instant::now() + deps.background.config.bounds.tick_budget;
+    if let Err(e) = background::reconcile_until(deps, deadline).await {
+        tracing::error!(error = %e, "background Job reconcile failed");
     }
+    if let Err(e) = background::reap_until(deps, deadline).await {
+        tracing::error!(error = %e, "background Job reaper failed");
+    }
+    outcomes
 }
 
 /// One `authz_audit` row naming the task as the RESOURCE (`task:<id>`, spec R9), `via` the capability or, for a

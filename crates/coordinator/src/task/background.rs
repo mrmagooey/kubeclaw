@@ -34,6 +34,21 @@ const FINISH_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+/// Runs `fut` for at most `cap`, and never past `deadline` (the tick budget; `None` outside a tick). `None` = it timed
+/// out: the caller treats that exactly like an error of the call (an observation error decides nothing, a failed delete
+/// is retried next tick).
+async fn bounded<T>(
+    deadline: Option<tokio::time::Instant>,
+    cap: Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let limit = match deadline {
+        Some(d) => cap.min(d.saturating_duration_since(tokio::time::Instant::now())),
+        None => cap,
+    };
+    tokio::time::timeout(limit, fut).await.ok()
+}
+
 struct Inflight {
     set: Mutex<HashSet<TaskId>>,
     changed: Notify,
@@ -280,22 +295,30 @@ async fn supervise(
                 tracing::warn!(task = %id.0, error = ?e, "reading a background task row failed; retrying")
             }
         }
-        match jobs.observe_background(id).await {
-            // A failed measurement is never a decision (SD4).
-            Err(e) => {
+        match bounded(None, cfg.bounds.call, jobs.observe_background(id)).await {
+            // A failed (or timed out) measurement is never a decision (SD4).
+            None => {
+                tracing::warn!(task = %id.0, "observing a background Job timed out; retrying")
+            }
+            Some(Err(e)) => {
                 tracing::warn!(task = %id.0, error = ?e, "observing a background Job failed; retrying")
             }
-            Ok(obs) => match decide(&obs, age_of(row.created_at), start_bound) {
+            Some(Ok(obs)) => match decide(&obs, age_of(row.created_at), start_bound) {
                 Decision::Wait | Decision::Adopt => {}
-                Decision::Collect => match jobs.collect_background(id).await {
-                    Ok(result) => {
-                        finish(pool, &row, result).await;
-                        return;
+                Decision::Collect => {
+                    match bounded(None, cfg.bounds.collect, jobs.collect_background(id)).await {
+                        Some(Ok(result)) => {
+                            finish(pool, &row, result).await;
+                            return;
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!(task = %id.0, error = ?e, "collecting a background Job's result failed; retrying")
+                        }
+                        None => {
+                            tracing::warn!(task = %id.0, "collecting a background Job's result timed out; retrying")
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(task = %id.0, error = ?e, "collecting a background Job's result failed; retrying")
-                    }
-                },
+                }
                 Decision::Fail(text) => {
                     finish(pool, &row, failed_result(text)).await;
                     return;
@@ -317,18 +340,46 @@ pub struct ReconcileReport {
 }
 
 /// Spec §9.1. For every running job row NOT in the in-flight set: observe, `decide`, apply. It never creates, feeds,
-/// mints for or deletes anything.
+/// mints for or deletes anything. Bounded (spec P10): every runner call has a timeout, the pass stops at the tick budget
+/// (the rest wait for the next tick), and a failing write is not retried inline (`finish_with` without backoffs: the Job
+/// and its log still exist, so the next tick re-collects).
 pub async fn reconcile(deps: &TurnDeps) -> anyhow::Result<ReconcileReport> {
+    reconcile_until(
+        deps,
+        tokio::time::Instant::now() + deps.background.config.bounds.tick_budget,
+    )
+    .await
+}
+
+pub async fn reconcile_until(
+    deps: &TurnDeps,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<ReconcileReport> {
     let start_bound = Duration::from_secs(deps.background.config.start_seconds);
+    let bounds = deps.background.config.bounds;
     let mut report = ReconcileReport::default();
     for row in task::running_job_rows(&deps.pool, RECONCILE_BATCH).await? {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("the background Job reconcile hit its tick budget; the remaining rows wait for the next tick");
+            break;
+        }
         if deps.background.is_inflight(row.id) {
             continue;
         }
-        let obs = match deps.jobs.observe_background(row.id).await {
-            Ok(o) => o,
-            Err(e) => {
+        let obs = match bounded(
+            Some(deadline),
+            bounds.call,
+            deps.jobs.observe_background(row.id),
+        )
+        .await
+        {
+            Some(Ok(o)) => o,
+            Some(Err(e)) => {
                 tracing::warn!(task = %row.id.0, error = ?e, "observing a background Job failed; no decision this tick");
+                continue;
+            }
+            None => {
+                tracing::warn!(task = %row.id.0, "observing a background Job timed out; no decision this tick");
                 continue;
             }
         };
@@ -347,19 +398,33 @@ pub async fn reconcile(deps: &TurnDeps) -> anyhow::Result<ReconcileReport> {
                     );
                 }
             }
-            Decision::Collect => match deps.jobs.collect_background(row.id).await {
-                Ok(result) => {
-                    report.completed += usize::from(finish(&deps.pool, &row, result).await)
+            Decision::Collect => {
+                match bounded(
+                    Some(deadline),
+                    bounds.collect,
+                    deps.jobs.collect_background(row.id),
+                )
+                .await
+                {
+                    Some(Ok(result)) => {
+                        report.completed +=
+                            usize::from(finish_with(&deps.pool, &row, result, &[]).await)
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(task = %row.id.0, error = ?e, "collecting a background Job's result failed; retrying next tick")
+                    }
+                    None => {
+                        tracing::warn!(task = %row.id.0, "collecting a background Job's result timed out; retrying next tick")
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(task = %row.id.0, error = ?e, "collecting a background Job's result failed; retrying next tick")
-                }
-            },
+            }
             Decision::Fail(text) => {
-                report.completed += usize::from(finish(&deps.pool, &row, failed_result(text)).await)
+                report.completed +=
+                    usize::from(finish_with(&deps.pool, &row, failed_result(text), &[]).await)
             }
             Decision::Timeout => {
-                report.completed += usize::from(finish(&deps.pool, &row, JobResult::Timeout).await)
+                report.completed +=
+                    usize::from(finish_with(&deps.pool, &row, JobResult::Timeout, &[]).await)
             }
         }
     }
@@ -376,22 +441,55 @@ pub struct ReapReport {
 /// (a Job that was never created, or is already TTL-deleted) mark the row reaped; any other error leaves it for the next
 /// tick. The token Secret is garbage-collected through its ownerReference.
 pub async fn reap(deps: &TurnDeps) -> anyhow::Result<ReapReport> {
+    reap_until(
+        deps,
+        tokio::time::Instant::now() + deps.background.config.bounds.tick_budget,
+    )
+    .await
+}
+
+/// `reap` with an explicit tick deadline (spec P10): each delete is bounded, the pass stops at the deadline, and a
+/// timed-out delete is a failed delete (retried next tick). A database error marking one row reaped skips that row
+/// (the Job is already gone, the delete is idempotent next tick) instead of aborting the batch.
+pub async fn reap_until(
+    deps: &TurnDeps,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<ReapReport> {
     let mut report = ReapReport::default();
     for row in task::unreaped_job_rows(&deps.pool, REAP_BATCH).await? {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("the background Job reaper hit its tick budget; the remaining rows wait for the next tick");
+            break;
+        }
         if deps.background.is_inflight(row.id) {
             continue;
         } // the supervisor still owns it (it may be inside start_background); the next tick reaps
-        let gone = match deps.jobs.delete_background(row.id).await {
-            Ok(DeleteOutcome::Deleted) => true,
-            Ok(DeleteOutcome::NotFound) => true, // 404: the Job was never created, or is already gone
-            Err(e) => {
+        let gone = match bounded(
+            Some(deadline),
+            deps.background.config.bounds.call,
+            deps.jobs.delete_background(row.id),
+        )
+        .await
+        {
+            Some(Ok(DeleteOutcome::Deleted)) => true,
+            Some(Ok(DeleteOutcome::NotFound)) => true, // 404: the Job was never created, or is already gone
+            Some(Err(e)) => {
                 tracing::warn!(task = %row.id.0, error = ?e, "deleting a background Job failed; retried next tick");
+                false
+            }
+            None => {
+                tracing::warn!(task = %row.id.0, "deleting a background Job timed out; retried next tick");
                 false
             }
         };
         if gone {
-            task::mark_job_reaped(&deps.pool, row.id).await?;
-            report.reaped += 1;
+            match task::mark_job_reaped(&deps.pool, row.id).await {
+                Ok(_) => report.reaped += 1,
+                Err(e) => {
+                    tracing::error!(task = %row.id.0, error = ?e, "marking a background Job reaped failed; retried next tick");
+                    report.failed += 1;
+                }
+            }
         } else {
             report.failed += 1;
         }

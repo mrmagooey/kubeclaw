@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use kubeclaw_coordinator::config::BackgroundConfig;
+use kubeclaw_coordinator::config::{BackgroundConfig, RunnerBounds};
 use kubeclaw_coordinator::jobs::fake::{FakeDelete, FakeStart};
 use kubeclaw_coordinator::jobs::{
     BackgroundStart, BgObservation, JobResult, ToolInvocation, ToolManifestRow,
@@ -34,6 +34,10 @@ struct W {
 }
 
 async fn world_with(start_seconds: u64, replies: usize) -> W {
+    world_bounded(start_seconds, replies, RunnerBounds::default()).await
+}
+
+async fn world_bounded(start_seconds: u64, replies: usize, bounds: RunnerBounds) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     insert_background_tool(&pool, "slow", 3600, json!({})).await;
@@ -60,6 +64,7 @@ async fn world_with(start_seconds: u64, replies: usize) -> W {
     deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         start_seconds,
         poll_interval: Duration::from_millis(10),
+        bounds,
         ..BackgroundConfig::default()
     }));
     W {
@@ -851,19 +856,26 @@ async fn the_reaper_retries_a_failed_delete_treats_404_as_reaped_and_never_sends
 
 #[tokio::test]
 async fn one_tick_adopts_finishes_reaps_and_delivers_after_a_restart() {
-    // A restart: no supervisor, a running row whose Job already finished. The SAME tick completes it, deletes the Job
-    // and delivers the follow-up (sweep -> reconcile -> reap -> deliver).
+    // A restart: no supervisor, a running row whose Job already finished. One tick completes it and deletes the Job
+    // (sweep -> deliver -> reconcile -> reap: Kubernetes work is last so it can never delay a delivery); the NEXT tick
+    // delivers the follow-up.
     let w = world().await;
     let row = job(&w, "c1").await;
     w.fake.script_observations(row.id, vec![Ok(finished())]);
     w.fake
         .script_collect(row.id, vec![Ok(ok_result("after the restart"))]);
+    let first = tokio::time::timeout(HANG, task_tick_and_wait(&w.deps))
+        .await
+        .unwrap();
+    assert!(first.is_empty(), "nothing was ready when the tick began");
+    assert_eq!(fresh(&w, row.id).await.status, TaskStatus::Completed);
+    assert_eq!(count(&w.fake.deleted(), row.id), 1);
     let out = tokio::time::timeout(HANG, task_tick_and_wait(&w.deps))
         .await
         .unwrap();
     assert_eq!(out, vec![(row.id, DeliveryOutcome::Started)]);
     assert!(w.fake.started().is_empty());
-    assert_eq!(count(&w.fake.deleted(), row.id), 1);
+    assert_eq!(count(&w.fake.deleted(), row.id), 1, "deleted once");
     assert!(result_text(&w.llm.requests()[0], &tool_use_id(row.id)).contains("after the restart"));
 }
 
@@ -917,4 +929,108 @@ async fn disabling_the_principal_cancels_their_running_job_and_the_reaper_delete
     assert!(reaped(&w, row.id).await);
     background::reap(&w.deps).await.unwrap();
     assert_eq!(count(&w.fake.deleted(), row.id), 1, "never deleted twice");
+}
+
+fn tiny_bounds() -> RunnerBounds {
+    RunnerBounds {
+        call: Duration::from_millis(200),
+        collect: Duration::from_millis(200),
+        tick_budget: Duration::from_millis(450),
+    }
+}
+
+/// Final review #3: a degraded Kubernetes API (calls that never return) must not stall the shared tick. Every runner
+/// call is bounded, reconcile and reap obey the tick budget, and G5b/G5c delivery runs BEFORE them, so a ready result
+/// is still delivered in the same tick.
+#[tokio::test]
+async fn hung_runner_calls_never_stall_a_tick_and_delivery_still_happens_in_it() {
+    let w = world_bounded(300, 2, tiny_bounds()).await;
+    let ready = completed_task(
+        &w.pool,
+        w.principal,
+        "c1",
+        "ready",
+        json!([{"type": "text", "text": "done"}]),
+        false,
+    )
+    .await;
+    let observing = job(&w, "c-obs").await;
+    w.fake.hang_observe(observing.id);
+    let collecting = job(&w, "c-col").await;
+    w.fake
+        .script_observations(collecting.id, vec![Ok(finished())]);
+    w.fake.hang_collect(collecting.id);
+    let cancelled = job(&w, "c-del").await;
+    task::admin_cancel_task(&w.pool, cancelled.id, w.principal)
+        .await
+        .unwrap();
+    w.fake.hang_delete(cancelled.id);
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(HANG, task_tick_and_wait(&w.deps))
+        .await
+        .expect("the tick must return");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bounded by the tick budget, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        out,
+        vec![(ready.id, DeliveryOutcome::Started)],
+        "delivery is not delayed by the hung runner"
+    );
+    // Nothing was decided from a failed measurement.
+    for id in [observing.id, collecting.id] {
+        assert_eq!(fresh(&w, id).await.status, TaskStatus::Running);
+    }
+    assert!(
+        !reaped(&w, cancelled.id).await,
+        "a timed-out delete is a failed delete"
+    );
+    // The next tick tries again (nothing was marked done).
+    let before = w.fake.deleted().len();
+    tokio::time::timeout(HANG, task_tick_and_wait(&w.deps))
+        .await
+        .unwrap();
+    assert!(w.fake.deleted().len() > before, "the delete is retried");
+}
+
+#[tokio::test]
+async fn reconcile_stops_at_the_tick_budget_and_leaves_the_rest_for_the_next_tick() {
+    let w = world_bounded(300, 2, tiny_bounds()).await;
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let r = job(&w, &format!("c{i}")).await;
+        w.fake.hang_observe(r.id);
+        ids.push(r.id);
+    }
+    let started = std::time::Instant::now();
+    background::reconcile(&w.deps).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let observed: usize = ids.iter().map(|id| w.fake.observed(*id)).sum();
+    assert!(
+        (1..6).contains(&observed),
+        "the budget (450 ms) covers 1-3 hung calls of 200 ms, not all six: {observed}"
+    );
+}
+
+/// The supervisor treats a hung observation as a failed one: it retries, never decides.
+#[tokio::test]
+async fn a_hung_observation_in_a_supervisor_is_retried_not_decided() {
+    let w = world_bounded(300, 2, tiny_bounds()).await;
+    let row = job(&w, "c1").await;
+    w.fake.hang_observe(row.id);
+    adopt(&w, row.clone());
+    tokio::time::timeout(HANG, async {
+        while w.fake.observed(row.id) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a second observation after the first timed out");
+    assert_eq!(fresh(&w, row.id).await.status, TaskStatus::Running);
+    task::admin_cancel_task(&w.pool, row.id, w.principal)
+        .await
+        .unwrap();
+    idle(&w).await;
 }

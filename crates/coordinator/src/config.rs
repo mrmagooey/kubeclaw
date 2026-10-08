@@ -224,6 +224,28 @@ pub const BACKGROUND_POLL_INTERVAL: std::time::Duration = std::time::Duration::f
 /// Added to the effective deadline for the broker token and the delegation `exp` (D9, D10).
 pub const BACKGROUND_TOKEN_SLACK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Time bounds of the scheduler-tick work on Kubernetes (G5c final review, spec P10). Not environment variables: they
+/// exist so a test can run a hung runner in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunnerBounds {
+    /// One `observe_background` / `delete_background` call.
+    pub call: std::time::Duration,
+    /// One `collect_background` call (reads up to 8 MiB of log).
+    pub collect: std::time::Duration,
+    /// Reconcile and reap together may spend at most this long per tick; leftover rows wait for the next tick.
+    pub tick_budget: std::time::Duration,
+}
+
+impl Default for RunnerBounds {
+    fn default() -> Self {
+        RunnerBounds {
+            call: std::time::Duration::from_secs(10),
+            collect: std::time::Duration::from_secs(30),
+            tick_budget: std::time::Duration::from_secs(20),
+        }
+    }
+}
+
 /// G5c knobs (spec §16). `poll_interval` is not an environment variable: it exists so a test can run a supervisor at 10 ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundConfig {
@@ -231,6 +253,7 @@ pub struct BackgroundConfig {
     pub start_seconds: u64,
     pub max_deadline_seconds: u64,
     pub poll_interval: std::time::Duration,
+    pub bounds: RunnerBounds,
 }
 
 impl Default for BackgroundConfig {
@@ -240,6 +263,7 @@ impl Default for BackgroundConfig {
             start_seconds: 300,
             max_deadline_seconds: 86_400,
             poll_interval: BACKGROUND_POLL_INTERVAL,
+            bounds: RunnerBounds::default(),
         }
     }
 }
@@ -265,6 +289,7 @@ impl BackgroundConfig {
                 604_800,
             )?,
             poll_interval: d.poll_interval,
+            bounds: d.bounds,
         })
     }
 
@@ -785,7 +810,8 @@ mod tests {
                 max_jobs: 32,
                 start_seconds: 300,
                 max_deadline_seconds: 86_400,
-                poll_interval: BACKGROUND_POLL_INTERVAL
+                poll_interval: BACKGROUND_POLL_INTERVAL,
+                bounds: RunnerBounds::default()
             }
         );
         assert_eq!(d, BackgroundConfig::default());

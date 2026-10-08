@@ -61,6 +61,10 @@ struct Bg {
     observe: HashMap<TaskId, Script<Result<BgObservation, String>>>,
     collect: HashMap<TaskId, Script<Result<JobResult, String>>>,
     delete: HashMap<TaskId, Script<FakeDelete>>,
+    /// Tasks whose observe / collect / delete never returns (a degraded Kubernetes API).
+    hang_observe: std::collections::HashSet<TaskId>,
+    hang_collect: std::collections::HashSet<TaskId>,
+    hang_delete: std::collections::HashSet<TaskId>,
     started: Vec<StartRecord>,
     observed: HashMap<TaskId, usize>,
     collected: Vec<TaskId>,
@@ -122,6 +126,21 @@ impl FakeJobRunner {
             .unwrap()
             .delete
             .insert(task, Script(seq.into()));
+    }
+
+    /// `observe_background(task)` never returns (it still counts as observed).
+    pub fn hang_observe(&self, task: TaskId) {
+        self.bg.lock().unwrap().hang_observe.insert(task);
+    }
+
+    /// `collect_background(task)` never returns (it is still recorded as collected).
+    pub fn hang_collect(&self, task: TaskId) {
+        self.bg.lock().unwrap().hang_collect.insert(task);
+    }
+
+    /// `delete_background(task)` never returns (it is still recorded as deleted).
+    pub fn hang_delete(&self, task: TaskId) {
+        self.bg.lock().unwrap().hang_delete.insert(task);
     }
 
     pub fn started(&self) -> Vec<StartRecord> {
@@ -241,8 +260,15 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn observe_background(&self, task: TaskId) -> anyhow::Result<BgObservation> {
+        let hang = {
+            let mut g = self.bg.lock().unwrap();
+            *g.observed.entry(task).or_default() += 1;
+            g.hang_observe.contains(&task)
+        };
+        if hang {
+            return std::future::pending().await;
+        }
         let mut g = self.bg.lock().unwrap();
-        *g.observed.entry(task).or_default() += 1;
         match g.observe.get_mut(&task).and_then(Script::next) {
             Some(Ok(o)) => Ok(o),
             Some(Err(m)) => Err(anyhow::anyhow!(m)),
@@ -251,8 +277,15 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn collect_background(&self, task: TaskId) -> anyhow::Result<JobResult> {
+        let hang = {
+            let mut g = self.bg.lock().unwrap();
+            g.collected.push(task);
+            g.hang_collect.contains(&task)
+        };
+        if hang {
+            return std::future::pending().await;
+        }
         let mut g = self.bg.lock().unwrap();
-        g.collected.push(task);
         match g.collect.get_mut(&task).and_then(Script::next) {
             Some(Ok(r)) => Ok(r),
             Some(Err(m)) => Err(anyhow::anyhow!(m)),
@@ -261,8 +294,15 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn delete_background(&self, task: TaskId) -> anyhow::Result<DeleteOutcome> {
+        let hang = {
+            let mut g = self.bg.lock().unwrap();
+            g.deleted.push(task);
+            g.hang_delete.contains(&task)
+        };
+        if hang {
+            return std::future::pending().await;
+        }
         let mut g = self.bg.lock().unwrap();
-        g.deleted.push(task);
         match g.delete.get_mut(&task).and_then(Script::next) {
             Some(FakeDelete::Deleted) | None => Ok(DeleteOutcome::Deleted),
             Some(FakeDelete::NotFound) => Ok(DeleteOutcome::NotFound),
