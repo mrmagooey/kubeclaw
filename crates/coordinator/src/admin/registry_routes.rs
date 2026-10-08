@@ -276,7 +276,7 @@ pub async fn delete_tool_route(
 
 // ---------- capabilities ----------
 
-const WORKLOAD_TAKEN_MSG: &str = "workload (namespace, service_account) is already declared by another capability; use a dedicated ServiceAccount per capability";
+pub const WORKLOAD_TAKEN_MSG: &str = "workload (namespace, service_account) is already declared by another capability; use a dedicated ServiceAccount per capability";
 
 /// R3. `endpoint` is validated on PUT for the scheme (every manifest) and, for a manifest that declares `workload`
 /// (G6a), the host must be exactly `<svc>.<workload.namespace>.svc.cluster.local` and `workload.namespace` may not

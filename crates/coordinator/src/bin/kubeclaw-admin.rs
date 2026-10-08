@@ -1019,9 +1019,6 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
     }
 }
 
-/// Distinguishing text of the coordinator's 409 for a duplicate workload pair (`WORKLOAD_TAKEN_MSG`).
-const WORKLOAD_TAKEN_MARKER: &str = "already declared by another capability";
-
 /// Maps a registry route's (non-2xx) response status to an exit message.
 /// 400's body IS the useful part (the schema/semantic validation failure
 /// naming exactly what was wrong with the manifest), unlike every other
@@ -1029,10 +1026,11 @@ const WORKLOAD_TAKEN_MARKER: &str = "already declared by another capability";
 fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::BAD_REQUEST {
         format!("manifest rejected: {body}")
-    } else if status == reqwest::StatusCode::CONFLICT && body.contains(WORKLOAD_TAKEN_MARKER) {
-        // A capability put refused because another capability already declares the workload pair: the body names it.
+    } else if status == reqwest::StatusCode::CONFLICT && !body.trim().is_empty() {
+        // A 409 with a body (e.g. a taken workload pair) says what conflicted; show it.
         body.trim().to_string()
     } else if status == reqwest::StatusCode::CONFLICT {
+        // Empty body: the delete-channel InUse 409.
         "in use: a channel_instance still references this channel manifest; delete it first"
             .to_string()
     } else if status == reqwest::StatusCode::NOT_FOUND {
@@ -2545,13 +2543,22 @@ mod tests {
 
     #[test]
     fn a_409_on_a_registry_delete_names_the_in_use_reason() {
-        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, "ignored");
+        // The coordinator's delete-channel InUse 409 has an empty body.
+        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, "");
+        assert!(msg.contains("channel_instance"));
+        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, "  \n");
         assert!(msg.contains("channel_instance"));
     }
 
     #[test]
+    fn a_non_empty_409_body_is_shown_verbatim_trimmed() {
+        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, " some other conflict\n");
+        assert_eq!(msg, "some other conflict");
+    }
+
+    #[test]
     fn a_409_naming_a_taken_workload_pair_surfaces_the_body_not_the_channel_in_use_text() {
-        let body = "workload (namespace, service_account) is already declared by another capability; use a dedicated ServiceAccount per capability";
+        let body = kubeclaw_coordinator::admin::WORKLOAD_TAKEN_MSG;
         let msg = registry_error_message(reqwest::StatusCode::CONFLICT, body);
         assert_eq!(msg, body);
     }

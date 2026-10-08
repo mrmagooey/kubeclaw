@@ -32,6 +32,9 @@ pub(crate) mod escalation;
 mod group_routes;
 mod quota_routes;
 mod registry_routes;
+/// Re-exported so the admin CLI tests pin its 409 handling to the real message.
+#[doc(hidden)]
+pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 mod schedule_routes;
 mod service_principal;
