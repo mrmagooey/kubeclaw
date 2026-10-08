@@ -24,7 +24,9 @@ pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, RangeError, SecretRef,
     ServableCatalog, UpstreamScheme,
 };
-pub use dns_filter::{is_resolver_denied, FilteringResolver, ResolverDenied};
+pub use dns_filter::{
+    cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
+};
 pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
 pub use token::{
     within_token_budget, Claims, DelegationClaims, DelegationMode, GroupClaim, IdentityClaims,

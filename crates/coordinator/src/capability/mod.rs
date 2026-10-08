@@ -110,6 +110,43 @@ pub trait CapabilityClient: Send + Sync {
     }
 }
 
+/// Optional PEM bundle of extra CA roots for capability endpoints (G6a, spec §11). Built-in roots stay enabled; the
+/// bundle is global (any listed CA can vouch for any capability host, R212).
+pub const CA_BUNDLE_ENV: &str = "KUBECLAW_CAPABILITY_CA_BUNDLE";
+
+/// Reads the bundle once at startup. Unreadable, not PEM, an invalid certificate or ZERO certificates is an error that
+/// names the variable and the path: never ignored, never a silent fallback to system roots only.
+pub fn load_extra_roots(path: &std::path::Path) -> anyhow::Result<Vec<reqwest::Certificate>> {
+    let pem = std::fs::read(path)
+        .map_err(|e| anyhow::anyhow!("{CA_BUNDLE_ENV}: cannot read {}: {e}", path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        anyhow::anyhow!(
+            "{CA_BUNDLE_ENV}: {} is not a valid PEM certificate bundle: {e}",
+            path.display()
+        )
+    })?;
+    if certs.is_empty() {
+        anyhow::bail!(
+            "{CA_BUNDLE_ENV}: {} contains no certificates",
+            path.display()
+        );
+    }
+    // `from_pem_bundle` only base64-decodes: a CERTIFICATE block holding garbage DER would load here and then PANIC in
+    // `with_extra_roots`' `.build().expect(..)` with no variable or path named. Prove each one is usable NOW.
+    for cert in &certs {
+        reqwest::Client::builder()
+            .add_root_certificate(cert.clone())
+            .build()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{CA_BUNDLE_ENV}: {} holds a certificate that cannot be used as a root: {e}",
+                    path.display()
+                )
+            })?;
+    }
+    Ok(certs)
+}
+
 /// One notification a fake capability received: `(endpoint, bearer token, external_id, status)`.
 pub type TaskNotice = (String, String, String, String);
 
@@ -157,5 +194,86 @@ mod tests {
     fn delegation_ttl_is_the_call_timeout_plus_five_seconds() {
         assert_eq!(CAPABILITY_CALL_TIMEOUT, Duration::from_secs(30));
         assert_eq!(delegation_ttl(), Duration::from_secs(35));
+    }
+}
+
+#[cfg(test)]
+mod ca_bundle_tests {
+    use super::*;
+
+    fn cert_pem(name: &str) -> String {
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        cert.pem()
+    }
+
+    fn write(dir: &tempfile::TempDir, name: &str, text: &str) -> std::path::PathBuf {
+        let p = dir.path().join(name);
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn load_extra_roots_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (cert_pem("a.test"), cert_pem("b.test"));
+        let key_only = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        assert_eq!(
+            load_extra_roots(&write(&dir, "one.pem", &one))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_extra_roots(&write(&dir, "two.pem", &format!("{one}{two}")))
+                .unwrap()
+                .len(),
+            2
+        );
+        for (what, path) in [
+            ("missing file", dir.path().join("nope.pem")),
+            ("empty file", write(&dir, "empty.pem", "")),
+            (
+                "garbage text",
+                write(&dir, "garbage.pem", "this is not pem at all"),
+            ),
+            ("a private key only", write(&dir, "key.pem", key_only)),
+            ("whitespace only", write(&dir, "ws.pem", "\n\n  \n")),
+            ("a directory", dir.path().to_path_buf()),
+            // valid base64, not DER: only the throwaway client build catches it
+            (
+                "a CERTIFICATE block with garbage DER",
+                write(
+                    &dir,
+                    "der.pem",
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                ),
+            ),
+        ] {
+            let err = load_extra_roots(&path).expect_err(what).to_string();
+            assert!(
+                err.contains(CA_BUNDLE_ENV),
+                "{what}: the error must name the variable: {err}"
+            );
+            assert!(
+                err.contains(&path.display().to_string()),
+                "{what}: and the path: {err}"
+            );
+        }
+        // Trailing garbage after valid certificates: the certificates still load (the PEM reader ignores non-PEM text
+        // between and after blocks), exactly as `openssl` does; documented rather than refused.
+        assert_eq!(
+            load_extra_roots(&write(
+                &dir,
+                "trail.pem",
+                &format!("{one}\ntrailing text\n")
+            ))
+            .unwrap()
+            .len(),
+            1
+        );
+        // A PEM block that is not valid base64/DER is refused, not skipped.
+        let broken = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        assert!(load_extra_roots(&write(&dir, "broken.pem", broken)).is_err());
     }
 }

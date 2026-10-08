@@ -463,6 +463,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "capability-external"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kubeclaw-broker",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
 name = "capability-summarise"
 version = "0.1.0"
 dependencies = [
@@ -2107,6 +2123,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kubeclaw-broker",
+ "kubeclaw-coordinator",
  "kubeclaw-policy",
  "kubeclaw-proto",
  "kubeclaw-store",
@@ -2114,6 +2131,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "rsa",
  "rustls",
@@ -2123,6 +2141,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",

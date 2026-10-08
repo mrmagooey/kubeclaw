@@ -749,3 +749,94 @@ fn timeout_seconds_stays_required_for_a_background_tool_and_uses_tasks_stays_imp
     let v = bg_tool_with(json!({"uses": {"tasks": true}}));
     assert!(validate(SchemaKind::ManifestTool, &v).is_err());
 }
+
+// ---------- G6a: capability `workload` ----------
+
+fn capability_with_workload(workload: serde_json::Value) -> serde_json::Value {
+    let mut m = capability_with(json!({}));
+    m["workload"] = workload;
+    m
+}
+
+#[test]
+fn the_workload_declaration_is_a_strict_dns1123_pair() {
+    let ok = |w: serde_json::Value| {
+        validate(SchemaKind::ManifestCapability, &capability_with_workload(w)).is_ok()
+    };
+    assert!(ok(
+        json!({"namespace": "acme-docs", "service_account": "docs-index"})
+    ));
+    assert!(
+        ok(json!({"namespace": "a", "service_account": "a.b-c.d"})),
+        "a subdomain ServiceAccount name"
+    );
+    assert!(
+        ok(json!({"namespace": "9ns", "service_account": "0"})),
+        "labels may start with a digit"
+    );
+    for (why, w) in [
+        ("missing namespace", json!({"service_account": "sa"})),
+        ("missing service_account", json!({"namespace": "ns"})),
+        (
+            "extra key",
+            json!({"namespace": "ns", "service_account": "sa", "x": 1}),
+        ),
+        (
+            "uppercase namespace",
+            json!({"namespace": "Acme", "service_account": "sa"}),
+        ),
+        (
+            "leading dash namespace",
+            json!({"namespace": "-ns", "service_account": "sa"}),
+        ),
+        (
+            "trailing dash namespace",
+            json!({"namespace": "ns-", "service_account": "sa"}),
+        ),
+        (
+            "64-char namespace",
+            json!({"namespace": "a".repeat(64), "service_account": "sa"}),
+        ),
+        (
+            "colon in namespace",
+            json!({"namespace": "a:b", "service_account": "sa"}),
+        ),
+        (
+            "dot in namespace",
+            json!({"namespace": "a.b", "service_account": "sa"}),
+        ),
+        (
+            "slash in service_account",
+            json!({"namespace": "ns", "service_account": "a/b"}),
+        ),
+        (
+            "254-char service_account",
+            json!({"namespace": "ns", "service_account": "a".repeat(254)}),
+        ),
+        (
+            "empty label in service_account",
+            json!({"namespace": "ns", "service_account": "a..b"}),
+        ),
+        (
+            "colon in service_account",
+            json!({"namespace": "ns", "service_account": "a:b"}),
+        ),
+        (
+            "trailing newline",
+            json!({"namespace": "ns\n", "service_account": "sa"}),
+        ),
+        ("workload of the wrong type", json!("acme-docs")),
+        ("workload null", json!(null)),
+    ] {
+        assert!(!ok(w.clone()), "{why}: {w}");
+    }
+    assert!(
+        ok(json!({"namespace": "a".repeat(63), "service_account": "a".repeat(253)})),
+        "the boundaries themselves are legal"
+    );
+    // A manifest WITHOUT the field still validates (every legacy row), and the root stays closed.
+    assert!(validate(SchemaKind::ManifestCapability, &capability_with(json!({}))).is_ok());
+    let mut bad_root = capability_with(json!({}));
+    bad_root["workloads"] = json!({});
+    assert!(validate(SchemaKind::ManifestCapability, &bad_root).is_err());
+}

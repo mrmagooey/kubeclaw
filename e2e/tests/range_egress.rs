@@ -21,6 +21,8 @@
 
 mod support;
 
+use support::kubectl_cmd;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -108,7 +110,7 @@ fn bring_up_broker() -> Result<KeyRing> {
         .to_json()
         .context("failed to serialise the freshly generated KeyRing")?;
     let path = write_temp_file(keyring_json.as_bytes())?;
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "secret",
@@ -118,7 +120,7 @@ fn bring_up_broker() -> Result<KeyRing> {
             "--ignore-not-found",
         ])
         .output();
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args([
             "create",
             "secret",
@@ -276,7 +278,7 @@ enum JobOutcome {
 }
 
 fn delete_if_exists(kind: &str, name: &str) {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             kind,
@@ -291,7 +293,7 @@ fn delete_if_exists(kind: &str, name: &str) {
 }
 
 fn kubectl_apply(yaml: &str) -> Result<()> {
-    let mut child = Command::new("kubectl")
+    let mut child = kubectl_cmd()
         .args(["apply", "-n", NAMESPACE, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -725,7 +727,7 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
     let mut guard = RestoreInternalRanges { restored: false };
 
     // Expect this to time out or fail -- the broker must never report Ready.
-    let rollout = Command::new("kubectl")
+    let rollout = kubectl_cmd()
         .args([
             "-n",
             NAMESPACE,

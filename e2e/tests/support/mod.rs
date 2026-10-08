@@ -19,6 +19,18 @@ use anyhow::{bail, ensure, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
+
+/// The kubectl context every command is pinned to. minikube names the context after the profile
+/// (`e2e/cluster-up.sh`: `PROFILE="kubeclaw-v2"`), and a test in `kube_context_pin.rs` keeps the two equal.
+pub const KUBE_CONTEXT: &str = "kubeclaw-v2";
+
+/// The ONLY place a `kubectl` process is built: pinned to [`KUBE_CONTEXT`] so a changed shared current-context
+/// (another agent's `kubectl config use-context`) cannot redirect a test to another cluster.
+pub fn kubectl_cmd() -> Command {
+    let mut cmd = Command::new("kubectl");
+    cmd.args(["--context", KUBE_CONTEXT]);
+    cmd
+}
 // Every e2e run shares this one namespace on the live cluster, so two
 // runs launched at once still corrupt each other -- namespace-per-run
 // would fix that but is out of scope for M2b task 1. `scripts/test.sh`'s
@@ -37,7 +49,7 @@ pub const SIGNING_KID: &str = "e2e-kid-1";
 /// finding #5: the two were previously a verbatim duplicate of each other
 /// except for that one field).
 fn kubectl_with_stdin(args: &[&str], stdin: Stdio) -> Result<String> {
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(args)
         .stdin(stdin)
         .output()
@@ -76,9 +88,14 @@ pub fn kubectl_run_rm(args: &[&str]) -> Result<String> {
 }
 
 pub fn kubectl_apply(yaml: &str) -> Result<()> {
+    kubectl_apply_in(NAMESPACE, yaml)
+}
+
+/// `kubectl apply -n <namespace> -f -` (the G6a capability lives in its OWN namespace).
+pub fn kubectl_apply_in(namespace: &str, yaml: &str) -> Result<()> {
     use std::io::Write;
-    let mut child = Command::new("kubectl")
-        .args(["apply", "-n", NAMESPACE, "-f", "-"])
+    let mut child = kubectl_cmd()
+        .args(["apply", "-n", namespace, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -101,7 +118,7 @@ pub fn kubectl_apply(yaml: &str) -> Result<()> {
 }
 
 pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Result<()> {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "secret",
@@ -113,7 +130,7 @@ pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Resul
         .output();
     let path = std::env::temp_dir().join(format!("kubeclaw-e2e-turn-{}-{key}", std::process::id()));
     std::fs::write(&path, bytes).context("failed to write temp file for kubectl create secret")?;
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args([
             "create",
             "secret",
@@ -140,7 +157,7 @@ pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Resul
 /// the one Secret channel-web's manifest mounts twice, at two different
 /// paths.
 pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) -> Result<()> {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "secret",
@@ -172,7 +189,7 @@ pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) 
         args.push("--from-file".into());
         args.push(f.clone());
     }
-    let status = Command::new("kubectl")
+    let status = kubectl_cmd()
         .args(&args)
         .status()
         .context("failed to spawn kubectl create secret")?;
@@ -399,7 +416,7 @@ pub enum RolloutOutcome {
 pub fn wait_for_deployment(name: &str, timeout: Duration) -> RolloutOutcome {
     let deadline = Instant::now() + timeout;
     loop {
-        let ok = Command::new("kubectl")
+        let ok = kubectl_cmd()
             .args([
                 "-n",
                 NAMESPACE,
@@ -707,7 +724,7 @@ pub fn seed_e2e_fixture(
         args.push(format!("{name}:{image}:{credential_id}"));
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -751,7 +768,7 @@ pub fn seed_e2e_fixture(
     // directly: `kubectl get pod` showed `Succeeded` while this call sat
     // blocked in `.output()` for 13+ minutes). An explicit null stdin
     // closes immediately, so kubectl's own exit follows the pod's.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -807,7 +824,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         args.push((*name).into());
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -837,7 +854,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
     full_args.extend(arg_refs.iter());
     // See `seed_e2e_fixture`'s own comment above for why stdin is
     // explicitly null.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -899,7 +916,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
         args.push(format!("{name}:{resources_json}"));
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -927,7 +944,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
     ];
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1025,7 +1042,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
         args.push((*a).to_string());
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -1063,7 +1080,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     // directly: `kubectl get pod` showed `Succeeded` while this call sat
     // blocked in `.output()` for 13+ minutes). An explicit null stdin
     // closes immediately, so kubectl's own exit follows the pod's.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1120,7 +1137,7 @@ pub fn seed_e2e_fixture_web_channel(
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
     }
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -1149,7 +1166,7 @@ pub fn seed_e2e_fixture_web_channel(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
     // See the two sibling functions above for why stdin is explicitly null.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1200,7 +1217,7 @@ pub fn seed_e2e_fixture_matrix_channel(
         principal_username.into(),
     ];
     let pod_name = format!("seed-{channel_instance_id}");
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             "pod",
@@ -1229,7 +1246,7 @@ pub fn seed_e2e_fixture_matrix_channel(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
     // See the sibling seed functions above for why stdin is explicitly null.
-    let out = Command::new("kubectl")
+    let out = kubectl_cmd()
         .args(&full_args)
         .stdin(Stdio::null())
         .output()
@@ -1312,12 +1329,16 @@ pub struct PortForward {
 
 impl PortForward {
     pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
+        Self::start_in(NAMESPACE, service, remote_port)
+    }
+
+    pub fn start_in(namespace: &str, service: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
-        let child = Command::new("kubectl")
+        let child = kubectl_cmd()
             .args([
                 "port-forward",
                 "-n",
-                NAMESPACE,
+                namespace,
                 &format!("svc/{service}"),
                 &format!("{local_port}:{remote_port}"),
             ])
@@ -1332,7 +1353,7 @@ impl PortForward {
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "HARNESS_BROKEN: kubectl port-forward to svc/{service}:{remote_port} never \
+                    "HARNESS_BROKEN: kubectl port-forward to {namespace}/svc/{service}:{remote_port} never \
                      accepted a local connection on 127.0.0.1:{local_port}"
                 );
             }
@@ -2678,4 +2699,53 @@ impl AdminSession {
         serde_json::from_str(&out)
             .with_context(|| format!("kubeclaw-admin {args:?} stdout was not JSON: {out}"))
     }
+}
+
+/// `POST http://127.0.0.1:<broker_local_port>/kubeclaw-gateway/v1/service-token` with `{"token": <sa_token>}` through a
+/// port-forward to the BROKER (workloads reach the gateway only through its passthrough route). Status and parsed body.
+pub fn exchange_via_broker(broker_local_port: u16, sa_token: &str) -> Result<(u16, serde_json::Value)> {
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://127.0.0.1:{broker_local_port}/kubeclaw-gateway/v1/service-token"))
+        .json(&serde_json::json!({ "token": sa_token }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST /v1/service-token through the broker's kubeclaw-gateway route")?;
+    let status = resp.status().as_u16();
+    let text = resp.text().context("reading the exchange response body")?;
+    Ok((status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)))
+}
+
+/// Fails fast with the instruction when the cluster predates G6a (the overlay and the images are applied only at
+/// cluster-up): the coordinator's `system:auth-delegator` binding, the `coordinator-egress` capability-namespace peer,
+/// the exchange route on the DEPLOYED coordinator image and the `capability-external:e2e` image.
+pub fn workload_identity_configured() -> Result<()> {
+    let can = kubectl(&["auth", "can-i", "create", "tokenreviews.authentication.k8s.io", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    ensure!(
+        can.trim() == "yes",
+        "PRECONDITION: the coordinator ServiceAccount cannot create tokenreviews (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
+    );
+    let egress = kubectl(&["-n", NAMESPACE, "get", "networkpolicy", "coordinator-egress", "-o", "json"])?;
+    ensure!(
+        egress.contains("kubeclaw.io/capability-namespace"),
+        "PRECONDITION: coordinator-egress has no capability-namespace peer: this cluster predates G6a -- `cd e2e && ./cluster-up.sh`"
+    );
+    let inspect = Command::new("timeout")
+        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect capability-external:e2e --format ok"])
+        .output()
+        .context("running `minikube ssh` to look for capability-external:e2e")?;
+    ensure!(
+        inspect.status.success(),
+        "PRECONDITION: the image capability-external:e2e is missing from the cluster's docker daemon -- run `cd e2e && ./cluster-up.sh`"
+    );
+    // The deployed coordinator serves the route: GET through the broker is the gateway's 405, a stale image's is a 404.
+    let pf = PortForward::start("broker", 8443)?;
+    let status = reqwest::blocking::get(format!("http://127.0.0.1:{}/kubeclaw-gateway/v1/service-token", pf.local_port))
+        .context("GET /v1/service-token through the broker")?
+        .status()
+        .as_u16();
+    ensure!(
+        status == 405,
+        "PRECONDITION: GET /kubeclaw-gateway/v1/service-token answered {status}, want 405: the deployed coordinator image predates G6a -- `cd e2e && ./cluster-up.sh`"
+    );
+    Ok(())
 }

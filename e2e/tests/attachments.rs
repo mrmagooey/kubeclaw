@@ -24,8 +24,10 @@
 // this suite's setup assumes serial execution against one shared cluster).
 mod support;
 
+use support::kubectl_cmd;
+
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -283,7 +285,7 @@ fn an_audio_attachment_without_on_attachment_capability_is_refused() -> Result<(
 // ---------- test 4: T1/T3 blob-port NetworkPolicy probe ----------
 
 fn delete_if_exists(kind: &str, name: &str) {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             kind,
@@ -329,7 +331,7 @@ fn job_logs(name: &str) -> Result<String> {
 }
 
 fn kubectl_apply(yaml: &str) -> Result<()> {
-    let mut child = Command::new("kubectl")
+    let mut child = kubectl_cmd()
         .args(["apply", "-n", NAMESPACE, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

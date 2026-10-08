@@ -6,7 +6,7 @@
 
 use kubeclaw_broker::{Catalog, Destination};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
-use kubeclaw_store::registry::{GroupsForm, IdentityClaimsDecl, Uses};
+use kubeclaw_store::registry::{GroupsForm, IdentityClaimsDecl, Uses, WorkloadDecl};
 
 /// Names/types reserved for the coordinator's own namespace. Ruling
 /// (docs/plans/2026-09-24-v2-registry-manifests.md): the manifest name
@@ -463,6 +463,60 @@ pub fn background_warnings(
         ));
     }
     warnings
+}
+
+/// G6a (spec §5): the endpoint rules, evaluated on PUT only (a stored manifest is never re-validated at load, R216).
+/// An unparsable URL yields `endpoint is not a valid URL` and nothing else. Otherwise a scheme other than http or https
+/// is reported (every put, SD5). Without a `workload` that is all. With one, userinfo is refused, as is an IP literal
+/// or a missing host, and the host must be exactly `<service>.<workload.namespace>.svc.cluster.local`, compared
+/// label-wise (a suffix match is spoofable and the coordinator's `dnsConfig` has no search domains, so a short name
+/// never resolves). Port, path and query are not constrained.
+pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<String> {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return vec!["endpoint is not a valid URL".to_string()];
+    };
+    let mut errs = Vec::new();
+    if !matches!(url.scheme(), "http" | "https") {
+        errs.push(format!(
+            "endpoint scheme must be http or https, got {:?}",
+            url.scheme()
+        ));
+    }
+    let Some(w) = workload else {
+        return errs;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        errs.push("endpoint must not contain userinfo".to_string());
+    }
+    // `domain()` is None for an IP literal and for a URL with no host.
+    let Some(host) = url.domain() else {
+        errs.push("endpoint host must be the service's DNS name, not an IP address".to_string());
+        return errs;
+    };
+    let host_ok = kubeclaw_broker::cluster_local_service_parts(host)
+        .is_some_and(|(_service, namespace)| namespace == w.namespace);
+    if !host_ok {
+        errs.push(format!(
+            "endpoint host must be exactly <service>.{}.svc.cluster.local (got {host:?})",
+            w.namespace
+        ));
+    }
+    errs
+}
+
+/// G6a SD8: a put never re-enables a principal; a `disabled` one (e.g. retired by an earlier capability delete) is
+/// reported in the put response so the operator knows the capability cannot exchange yet.
+pub fn workload_warnings(capability: &str, principal_status: Option<&str>) -> Vec<String> {
+    match principal_status {
+        Some("active") | None => Vec::new(),
+        Some("disabled") => vec![format!(
+            "service principal svc:{capability} is disabled; run `kubeclaw-admin user enable svc:{capability}` before the capability can exchange"
+        )],
+        // Only `disabled` exists today; never claim it (or prescribe `user enable`) for a status this code does not know.
+        Some(other) => vec![format!(
+            "service principal svc:{capability} has status {other:?}, not active; the capability cannot exchange until it is active"
+        )],
+    }
 }
 
 #[cfg(test)]
@@ -1262,6 +1316,193 @@ mod tests {
         assert_eq!(
             BACKGROUND_TIMEOUT_IGNORED_WARNING,
             "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod workload_tests {
+    use super::*;
+    use kubeclaw_store::registry::WorkloadDecl;
+
+    fn wl(ns: &str) -> WorkloadDecl {
+        WorkloadDecl {
+            namespace: ns.into(),
+            service_account: "sa".into(),
+        }
+    }
+
+    #[test]
+    fn endpoint_errors_matrix() {
+        let w = wl("ns");
+        let host_rule = |got: &str| {
+            format!("endpoint host must be exactly <service>.ns.svc.cluster.local (got \"{got}\")")
+        };
+        // Accepted (workload): any port, any path, https, a missing port, an uppercase host.
+        for ok in [
+            "http://x.ns.svc.cluster.local:8080/mcp",
+            "https://x.ns.svc.cluster.local/mcp",
+            "http://x.ns.svc.cluster.local",
+            "http://x.ns.svc.cluster.local:1/a/b?c=d#e",
+            "http://X.NS.SVC.CLUSTER.LOCAL/mcp",
+        ] {
+            assert_eq!(endpoint_errors(ok, Some(&w)), Vec::<String>::new(), "{ok}");
+        }
+        // Refused (workload), with the exact message.
+        for (bad, want) in [
+            ("http://x.ns.svc/mcp", vec![host_rule("x.ns.svc")]),
+            ("http://x/mcp", vec![host_rule("x")]),
+            ("http://x.ns/mcp", vec![host_rule("x.ns")]),
+            // (the `url` crate keeps the trailing dot of an FQDN; if a future version strips it this row moves to the accepted list)
+            (
+                "http://x.ns.svc.cluster.local./mcp",
+                vec![host_rule("x.ns.svc.cluster.local.")],
+            ),
+            (
+                "http://a.x.ns.svc.cluster.local/mcp",
+                vec![host_rule("a.x.ns.svc.cluster.local")],
+            ),
+            (
+                "http://x.ns.svc.cluster.local.attacker.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.attacker.example")],
+            ),
+            (
+                "http://x.ns.svc.cluster.local%2eattacker.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.attacker.example")],
+            ),
+            (
+                "http://x.other.svc.cluster.local/mcp",
+                vec![host_rule("x.other.svc.cluster.local")],
+            ),
+            (
+                "http://ns.svc.cluster.local/mcp",
+                vec![host_rule("ns.svc.cluster.local")],
+            ),
+            (
+                "http://u:p@x.ns.svc.cluster.local/mcp",
+                vec!["endpoint must not contain userinfo".to_string()],
+            ),
+            (
+                "http://u@x.ns.svc.cluster.local/mcp",
+                vec!["endpoint must not contain userinfo".to_string()],
+            ),
+            (
+                "http://10.0.0.5/mcp",
+                vec!["endpoint host must be the service's DNS name, not an IP address".to_string()],
+            ),
+            (
+                "http://[::1]:80/mcp",
+                vec!["endpoint host must be the service's DNS name, not an IP address".to_string()],
+            ),
+            (
+                "ftp://x.ns.svc.cluster.local/mcp",
+                vec!["endpoint scheme must be http or https, got \"ftp\"".to_string()],
+            ),
+            (
+                "ws://x.ns.svc.cluster.local/mcp",
+                vec!["endpoint scheme must be http or https, got \"ws\"".to_string()],
+            ),
+            (
+                "http://:8080/mcp",
+                vec!["endpoint is not a valid URL".to_string()],
+            ),
+            (
+                "x.ns.svc.cluster.local",
+                vec!["endpoint is not a valid URL".to_string()],
+            ),
+            ("", vec!["endpoint is not a valid URL".to_string()]),
+        ] {
+            assert_eq!(endpoint_errors(bad, Some(&w)), want, "{bad}");
+        }
+        // Fuzz-found url-crate edge cases (final review): none may smuggle a different dial host past the exact match.
+        for ok in [
+            // `\` and `#` end the authority in a special-scheme URL: the host is unchanged, the rest is path/fragment.
+            "http://x.ns.svc.cluster.local\\@evil.example/mcp",
+            "http://x.ns.svc.cluster.local#@evil.example/mcp",
+        ] {
+            assert_eq!(endpoint_errors(ok, Some(&w)), Vec::<String>::new(), "{ok}");
+            let url = reqwest::Url::parse(ok).unwrap();
+            assert_eq!(url.host_str(), Some("x.ns.svc.cluster.local"), "{ok}");
+            assert!(
+                url.username().is_empty() && url.password().is_none(),
+                "{ok}"
+            );
+        }
+        for (bad, want) in [
+            // Tab and newline are stripped by the parser, which makes the host longer (not shorter).
+            (
+                "http://x.ns.svc.cluster.local\t.evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            (
+                "http://x.ns.svc.cluster.local\n.evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            // IDNA maps U+FF0E / U+3002 to an ASCII dot.
+            (
+                "http://x.ns.svc.cluster.local\u{FF0E}evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            (
+                "http://x.ns.svc.cluster.local\u{3002}evil.example/mcp",
+                vec![host_rule("x.ns.svc.cluster.local.evil.example")],
+            ),
+            // Short IPv4 forms are IP literals.
+            (
+                "http://0x7f.1/mcp",
+                vec!["endpoint host must be the service's DNS name, not an IP address".to_string()],
+            ),
+            // A percent-encoded `@` decodes into the host, a forbidden host code point.
+            (
+                "http://evil%40x.ns.svc.cluster.local/mcp",
+                vec!["endpoint is not a valid URL".to_string()],
+            ),
+        ] {
+            assert_eq!(endpoint_errors(bad, Some(&w)), want, "{bad}");
+        }
+        // A scheme error AND a host error are both reported ("return every failing message").
+        assert_eq!(endpoint_errors("ftp://x/mcp", Some(&w)).len(), 2);
+        // `file:` has no host at all.
+        assert!(endpoint_errors("file:///etc/passwd", Some(&w)).len() >= 2);
+        // Legacy (no workload): ONLY the scheme rule (SD5); any host, userinfo and IP literals are accepted.
+        for ok in [
+            "http://capability-echo:8080/mcp",
+            "https://anywhere.example/mcp",
+            "http://u:p@legacy/mcp",
+            "http://10.1.2.3:80/mcp",
+            "http://x.other.svc.cluster.local/mcp",
+        ] {
+            assert_eq!(endpoint_errors(ok, None), Vec::<String>::new(), "{ok}");
+        }
+        assert_eq!(
+            endpoint_errors("ftp://legacy/mcp", None),
+            vec!["endpoint scheme must be http or https, got \"ftp\"".to_string()]
+        );
+        assert_eq!(
+            endpoint_errors("nonsense", None),
+            vec!["endpoint is not a valid URL".to_string()]
+        );
+    }
+
+    #[test]
+    fn workload_warnings_only_name_a_non_active_principal() {
+        assert!(workload_warnings("docs", Some("active")).is_empty());
+        assert!(
+            workload_warnings("docs", None).is_empty(),
+            "no principal row: the put creates it, nothing to warn about"
+        );
+        assert_eq!(
+            workload_warnings("docs", Some("disabled")),
+            vec!["service principal svc:docs is disabled; run `kubeclaw-admin user enable svc:docs` before the capability can exchange".to_string()]
+        );
+        // A status this code does not know is reported without claiming it is "disabled".
+        let other = workload_warnings("docs", Some("suspended"));
+        assert_eq!(other.len(), 1);
+        assert!(
+            other[0].contains("\"suspended\"")
+                && !other[0].contains("disabled")
+                && !other[0].contains("user enable"),
+            "{other:?}"
         );
     }
 }

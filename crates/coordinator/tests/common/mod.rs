@@ -317,6 +317,35 @@ pub async fn spawn_admin_server_with(
     .await
 }
 
+/// Like `spawn_admin_server`, but the coordinator's own namespace (the value `workload.namespace` may not take) is
+/// `namespace`. (G6a: `KUBECLAW_NAMESPACE` in production.)
+pub async fn spawn_admin_server_with_namespace(
+    pool: PgPool,
+    namespace: &str,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(Catalog::default()),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_kubeclaw_namespace(namespace),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
 /// Like `spawn_admin_server`, but the admin surface reads/cancels the given `TurnControl`
 /// (the SAME registry a test also drives directly).
 pub async fn spawn_admin_server_with_turns(
@@ -917,4 +946,34 @@ pub fn gateway_code(body: &str) -> String {
                 .map(|m| m.split(':').next().unwrap_or("").to_string())
         })
         .unwrap_or_default()
+}
+
+/// An (unsigned) SA-token-shaped JWT. The exchange pre-check never verifies the signature; TokenReview does, and the
+/// integration suites fake TokenReview.
+pub fn sa_token(payload: serde_json::Value) -> String {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    format!(
+        "{}.{}.{}",
+        b64(br#"{"alg":"RS256","kid":"k"}"#),
+        b64(payload.to_string().as_bytes()),
+        b64(b"sig")
+    )
+}
+
+/// Claims of a projected SA token for `system:serviceaccount:<ns>:<sa>`, expiring `expires_in_secs` after the REAL
+/// now (the exchange's unix clock is the real one).
+pub fn sa_claims(
+    namespace: &str,
+    service_account: &str,
+    expires_in_secs: i64,
+) -> serde_json::Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    serde_json::json!({
+        "aud": ["kubeclaw"], "exp": now + expires_in_secs, "iat": now,
+        "sub": format!("system:serviceaccount:{namespace}:{service_account}"),
+    })
 }

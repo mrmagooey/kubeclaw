@@ -2,12 +2,13 @@
 //! mint the long-lived service delegation token a capability uses for
 //! background (turn-less) gateway calls. Gated by `admin:capabilities`.
 
+use super::service_principal::ensure_default_buckets;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use crate::quota::{self, QuotaKind};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_store::registry::WorkloadDecl;
 use kubeclaw_store::{identity, registry};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -17,9 +18,6 @@ const GRANT: &str = "admin:capabilities";
 /// Spec §4.10: default 30 d, max 90 d.
 const DEFAULT_TTL_SECS: u64 = 2_592_000;
 const MAX_TTL_SECS: u64 = 7_776_000;
-/// Default buckets for a NEW service principal: 60 calls, refilling 60/hour.
-const DEFAULT_BUCKET_CAPACITY: f64 = 60.0;
-const DEFAULT_BUCKET_REFILL_PER_SECOND: f64 = 60.0 / 3600.0;
 
 #[derive(Deserialize, Default)]
 pub(crate) struct ServiceTokenRequest {
@@ -74,6 +72,25 @@ fn mint(
     Ok(Json(ServiceTokenResponse { token }))
 }
 
+/// G6a: a capability that declares `workload` obtains its service token by EXCHANGE, never by a copied secret; the
+/// two credential paths never coexist (spec invariant 9).
+fn workload_mint_refusal(capability: &str, workload: Option<&WorkloadDecl>) -> Option<String> {
+    workload.map(|_| {
+        format!(
+            "capability {capability:?} declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens"
+        )
+    })
+}
+
+/// The rotate body: a legacy capability gets its fresh token (byte-identical to the pre-G6a body), a workload
+/// capability gets the new epoch and NO token (SD7: one credential path).
+fn rotate_reply(token: Option<String>, epoch: i32) -> serde_json::Value {
+    match token {
+        Some(token) => serde_json::json!({ "token": token }),
+        None => serde_json::json!({ "rotated": true, "epoch": epoch }),
+    }
+}
+
 const DISABLED_MSG: &str =
     "service principal is disabled; enable it first (user enable svc:<capability>)";
 
@@ -92,31 +109,6 @@ async fn refuse_if_disabled(
     }
 }
 
-/// Insert-if-absent on EVERY mint/rotate, so a bucket lost to a partial
-/// failure is repaired (no bucket = unmetered) and operator-tuned values are
-/// never overwritten.
-async fn ensure_default_buckets(
-    state: &AdminState,
-    id: uuid::Uuid,
-) -> Result<(), (StatusCode, String)> {
-    for kind in [
-        QuotaKind::LlmCall,
-        QuotaKind::ToolInvocation,
-        QuotaKind::EmbeddingCall,
-    ] {
-        quota::ensure_principal_bucket(
-            &state.pool,
-            id,
-            kind,
-            DEFAULT_BUCKET_CAPACITY,
-            DEFAULT_BUCKET_REFILL_PER_SECOND,
-        )
-        .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    }
-    Ok(())
-}
-
 pub async fn mint_service_token_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -130,15 +122,17 @@ pub async fn mint_service_token_route(
         .await
         .map_err(no_body)?;
     let ttl = ttl(&body)?;
-    if registry::get_capability(&state.pool, &capability)
+    let Some(manifest) = registry::get_capability(&state.pool, &capability)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
-        .is_none()
-    {
+    else {
         return Err((
             StatusCode::NOT_FOUND,
             format!("capability {capability:?} is not registered"),
         ));
+    };
+    if let Some(msg) = workload_mint_refusal(&capability, manifest.workload.as_ref()) {
+        return Err((StatusCode::CONFLICT, msg));
     }
     let svc = identity::create_service_principal(&state.pool, &capability)
         .await
@@ -148,16 +142,21 @@ pub async fn mint_service_token_route(
     }
     // Mint/delete race: the capability may have been deleted (and its
     // principal retired) since the check above. Retire again and 404.
-    if registry::get_capability(&state.pool, &capability)
+    // Mint/put-workload race (spec invariant 9): this re-read happens AFTER the epoch was read, so a put that added
+    // `workload` before the epoch read is seen here (409), and one committing later bumps the epoch, revoking the
+    // token minted below. Not deterministically testable without a hook between the reads.
+    let Some(current) = registry::get_capability(&state.pool, &capability)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
-        .is_none()
-    {
+    else {
         let _ = identity::retire_service_principal(&state.pool, &capability).await;
         return Err((
             StatusCode::NOT_FOUND,
             format!("capability {capability:?} is not registered"),
         ));
+    };
+    if let Some(msg) = workload_mint_refusal(&capability, current.workload.as_ref()) {
+        return Err((StatusCode::CONFLICT, msg));
     }
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, created = svc.created, "admin service-token minted");
@@ -169,15 +168,25 @@ pub async fn rotate_service_token_route(
     headers: HeaderMap,
     Path(capability): Path<String>,
     AdminJson(body): AdminJson<ServiceTokenRequest>,
-) -> Result<Json<ServiceTokenResponse>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let admin = authenticated_principal(&state, &headers)
         .await
         .map_err(no_body)?;
     require_admin_grant(state.policy.as_ref(), admin, GRANT)
         .await
         .map_err(no_body)?;
-    let ttl = ttl(&body)?;
     refuse_if_disabled(&state, &capability).await?;
+    // ponytail: a pre-rotate read is only a hint for whether `ttl_secs` is validated up front (a workload rotate
+    // ignores it); the response shape below is decided from the POST-rotate manifest.
+    let hinted_workload = registry::get_capability(&state.pool, &capability)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .is_some_and(|m| m.workload.is_some());
+    let early_ttl = if hinted_workload {
+        None
+    } else {
+        Some(ttl(&body)?)
+    };
     let Some(svc) = identity::rotate_service_token_epoch(&state.pool, &capability)
         .await
         .map_err(|e| {
@@ -197,5 +206,58 @@ pub async fn rotate_service_token_route(
     };
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, epoch = svc.token_epoch, "admin service-token rotated");
-    mint(&state, &capability, svc.id, svc.token_epoch, ttl)
+    // Read AFTER the rotate (spec invariant 9): a put adding `workload` before this read is seen and no token is
+    // returned; one committing later bumps the epoch again, revoking the token. Not deterministically testable
+    // without a hook between the rotate and this read.
+    let workload = registry::get_capability(&state.pool, &capability)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .is_some_and(|m| m.workload.is_some());
+    let token = if workload {
+        None
+    } else {
+        let ttl = match early_ttl {
+            Some(t) => t,
+            None => ttl(&body)?,
+        };
+        let Json(minted) = mint(&state, &capability, svc.id, svc.token_epoch, ttl)?;
+        Some(minted.token)
+    };
+    Ok(Json(rotate_reply(token, svc.token_epoch)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workload_capability_refuses_mint_with_the_documented_text_and_a_legacy_one_does_not() {
+        let w = WorkloadDecl {
+            namespace: "ns".into(),
+            service_account: "sa".into(),
+        };
+        assert_eq!(
+            workload_mint_refusal("docs_index", Some(&w)).as_deref(),
+            Some("capability \"docs_index\" declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens")
+        );
+        assert_eq!(
+            workload_mint_refusal("docs_index", None),
+            None,
+            "legacy capabilities keep manual mint"
+        );
+    }
+
+    #[test]
+    fn the_rotate_reply_carries_a_token_or_the_epoch_never_both() {
+        assert_eq!(
+            rotate_reply(Some("T".into()), 3),
+            serde_json::json!({"token": "T"}),
+            "legacy body is byte-identical to today's"
+        );
+        assert_eq!(
+            rotate_reply(None, 3),
+            serde_json::json!({"rotated": true, "epoch": 3})
+        );
+        assert!(rotate_reply(None, 3).get("token").is_none());
+    }
 }

@@ -112,6 +112,7 @@ fn a_capability(name: &str) -> CapabilityManifest {
         credentials: vec![],
         hooks: vec!["kubeclaw/on_turn_pre".to_string()],
         identity_claims: None,
+        workload: None,
     }
 }
 
@@ -903,6 +904,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         hooks: vec![],
         uses: Default::default(),
         identity_claims: Some(serde_json::from_value(serde_json::json!({"groups": true})).unwrap()),
+        workload: None,
     };
     kubeclaw_store::registry::put_capability(&pool, &cap)
         .await

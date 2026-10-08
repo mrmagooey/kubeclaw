@@ -41,6 +41,7 @@ IMAGES=(
   "fake-llm:e2e=fake-llm"
   "capability-echo:e2e=capability-echo"
   "capability-summarise:e2e=capability-summarise"
+  "capability-external:e2e=capability-external"
   "kubeclaw-channel-local:e2e=channel-local"
   "kubeclaw-channel-web:e2e=channel-web"
   "kubeclaw-channel-matrix:e2e=channel-matrix"

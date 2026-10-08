@@ -2573,3 +2573,89 @@ async fn migration_0030_the_conversation_trigger_audits_the_row_s_source_label()
         "positive control: capability rows keep their label"
     );
 }
+
+// ---------- migration 0031 (G6a): workload identity ----------
+
+async fn raw_capability(
+    pool: &PgPool,
+    name: &str,
+    ns: Option<&str>,
+    sa: Option<&str>,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, workload_namespace, workload_service_account) \
+         VALUES ($1, $2, 'http://x.acme.svc.cluster.local:8080/mcp', '{}', '{}', $3, $4)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(ns)
+    .bind(sa)
+    .execute(pool)
+    .await
+}
+
+fn violated(e: &sqlx::Error) -> Option<String> {
+    e.as_database_error()
+        .and_then(|d| d.constraint())
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn migration_0031_adds_workload_columns_checks_and_a_partial_unique_index() {
+    let (pool, _c) = test_pool().await;
+    // Legacy shape: both NULL, any number of rows (the unique index is partial).
+    raw_capability(&pool, "legacy_a", None, None).await.unwrap();
+    raw_capability(&pool, "legacy_b", None, None).await.unwrap();
+    // Positive control: a valid pair.
+    raw_capability(&pool, "ok_one", Some("acme-docs"), Some("docs-index"))
+        .await
+        .unwrap();
+    // Both-or-neither.
+    for (ns, sa) in [(Some("ns"), None), (None, Some("sa"))] {
+        let e = raw_capability(&pool, "half", ns, sa).await.unwrap_err();
+        assert_eq!(
+            violated(&e).as_deref(),
+            Some("capability_workload_both_or_neither"),
+            "{e}"
+        );
+    }
+    // Shapes (the same rules as the JSON schema).
+    let long_ns = "a".repeat(64);
+    let long_sa = "a".repeat(254);
+    for (ns, sa, want) in [
+        ("Bad", "sa", "capability_workload_namespace_shape"),
+        ("-ns", "sa", "capability_workload_namespace_shape"),
+        ("a.b", "sa", "capability_workload_namespace_shape"),
+        (
+            long_ns.as_str(),
+            "sa",
+            "capability_workload_namespace_shape",
+        ),
+        ("ns", "a/b", "capability_workload_sa_shape"),
+        ("ns", "a..b", "capability_workload_sa_shape"),
+        ("ns", "-a", "capability_workload_sa_shape"),
+        ("ns", long_sa.as_str(), "capability_workload_sa_shape"),
+    ] {
+        let e = raw_capability(&pool, "shape", Some(ns), Some(sa))
+            .await
+            .unwrap_err();
+        assert_eq!(violated(&e).as_deref(), Some(want), "{ns:?}/{sa:?}: {e}");
+    }
+    let (n63, s253) = ("a".repeat(63), "a".repeat(253));
+    raw_capability(&pool, "boundary", Some(n63.as_str()), Some(s253.as_str()))
+        .await
+        .unwrap();
+    // The unique index is the race-safe one-capability-per-pair rule.
+    let e = raw_capability(&pool, "ok_two", Some("acme-docs"), Some("docs-index"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        violated(&e).as_deref(),
+        Some("capability_manifest_workload_idx"),
+        "{e}"
+    );
+    // Positive control: same namespace, different ServiceAccount is a different pair.
+    raw_capability(&pool, "ok_three", Some("acme-docs"), Some("other"))
+        .await
+        .unwrap();
+}

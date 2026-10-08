@@ -97,6 +97,13 @@ patches:
       - op: replace
         path: /roleRef/name
         value: kubeclaw-broker-dns-e2e
+  - target:
+      kind: ClusterRoleBinding
+      name: kubeclaw-coordinator-auth-delegator
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-coordinator-auth-delegator-e2e
 replacements:
   - source:
       kind: Namespace

@@ -189,6 +189,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             credentials: vec!["typo-cred".to_string()],
             hooks: vec![],
             identity_claims: None,
+            workload: None,
         },
     )
     .await

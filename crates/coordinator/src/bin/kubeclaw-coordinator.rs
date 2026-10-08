@@ -391,6 +391,16 @@ async fn run_server_inner(
 
     let config = CoordinatorConfig::from_env()?;
 
+    // G6a: operator CA roots for capability endpoints. Read ONCE, here, before the database and before any listener:
+    // a bad bundle stops the process (never a silent fallback to system roots), and the ONE client built from it below
+    // is shared by the turn loop and the gateway's `/mcp` callee dials (SD12).
+    let capability_roots = match std::env::var_os(kubeclaw_coordinator::capability::CA_BUNDLE_ENV) {
+        Some(path) => {
+            kubeclaw_coordinator::capability::load_extra_roots(std::path::Path::new(&path))?
+        }
+        None => Vec::new(),
+    };
+
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .connect(&config.database_url)
@@ -428,6 +438,8 @@ async fn run_server_inner(
     let kube_client = kube::Client::try_default()
         .await
         .context("building an in-cluster Kubernetes client")?;
+    // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
+    let review_client = kube_client.clone();
     let jobs: Arc<dyn JobRunner> = Arc::new(K8sJobRunner::new(
         kube_client,
         config.namespace.clone(),
@@ -503,8 +515,9 @@ async fn run_server_inner(
         )),
     ];
 
-    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::with_extra_roots(
         kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT,
+        capability_roots,
     ));
 
     // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
@@ -581,7 +594,7 @@ async fn run_server_inner(
         jobs,
         outbound: sink.clone(),
         builtins,
-        capabilities,
+        capabilities: capabilities.clone(),
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         identity_token_max_bytes: config.gateway.identity_token_max_bytes,
@@ -596,14 +609,20 @@ async fn run_server_inner(
 
     // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
     // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
-    let gateway_state = Arc::new(kubeclaw_coordinator::gateway::GatewayState::try_new(
-        pool.clone(),
-        policy.clone(),
-        deps.keyring.clone(),
-        live_turns.clone(),
-        config.gateway.clone().with_default_model(&deps.model),
-        &broker_bare_base_url,
-    )?);
+    let gateway_state = Arc::new(
+        kubeclaw_coordinator::gateway::GatewayState::try_new(
+            pool.clone(),
+            policy.clone(),
+            deps.keyring.clone(),
+            live_turns.clone(),
+            config.gateway.clone().with_default_model(&deps.model),
+            &broker_bare_base_url,
+        )?
+        .with_capabilities(capabilities.clone())
+        .with_token_reviewer(Arc::new(
+            kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
+        )),
+    );
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;
@@ -676,7 +695,8 @@ async fn run_server_inner(
             keyring.clone(),
             turn_control.clone(),
         )
-        .with_background_max_seconds(config.background.max_deadline_seconds),
+        .with_background_max_seconds(config.background.max_deadline_seconds)
+        .with_kubeclaw_namespace(config.namespace.clone()),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();
@@ -2040,6 +2060,22 @@ mod tests {
             .file_type()
             .is_symlink());
         let _ = err;
+    }
+
+    /// Green tests are not a wired binary (G5a's lesson): `main` must give the gateway its TokenReview client and the
+    /// admin surface the coordinator's own namespace.
+    #[test]
+    fn main_wires_the_token_reviewer_and_the_kubeclaw_namespace() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        for needle in [
+            ".with_token_reviewer(",
+            ".with_capabilities(capabilities.clone())",
+            "K8sTokenReviewer::new(review_client)",
+            ".with_kubeclaw_namespace(config.namespace.clone())",
+        ] {
+            assert!(main_src.contains(needle), "main lost: {needle}");
+        }
     }
 
     /// G5a's lesson: green tests are not a wired binary. `main` must register both task tools and spawn the

@@ -74,8 +74,10 @@
 //!    `crates/coordinator/tests/admin_registry.rs`.
 mod support;
 
+use support::kubectl_cmd;
+
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -158,7 +160,7 @@ enum JobOutcome {
 }
 
 fn delete_if_exists(kind: &str, name: &str) {
-    let _ = Command::new("kubectl")
+    let _ = kubectl_cmd()
         .args([
             "delete",
             kind,
@@ -173,7 +175,7 @@ fn delete_if_exists(kind: &str, name: &str) {
 }
 
 fn kubectl_apply(yaml: &str) -> Result<()> {
-    let mut child = Command::new("kubectl")
+    let mut child = kubectl_cmd()
         .args(["apply", "-n", NAMESPACE, "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

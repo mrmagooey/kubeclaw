@@ -113,11 +113,24 @@ impl HttpMcpClient {
     /// no legitimate reason to run for minutes, so callers should pass
     /// something tool-Job-sized, not LLM-sized.
     pub fn new(timeout: Duration) -> Self {
+        Self::with_extra_roots(timeout, Vec::new())
+    }
+
+    /// `new` plus operator-supplied CA roots (`KUBECLAW_CAPABILITY_CA_BUNDLE`, G6a). The built-in roots stay enabled
+    /// (extra, not replacement) and hostname verification is reqwest's default ON: there is no
+    /// `danger_accept_invalid_*` anywhere. Redirects are never followed: a capability answering 3xx must not steer the
+    /// coordinator, with its identity bearer and `x-kubeclaw-delegation` header, to another host.
+    pub fn with_extra_roots(timeout: Duration, roots: Vec<reqwest::Certificate>) -> Self {
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
         HttpMcpClient {
-            http: reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .expect("reqwest client with only a timeout set cannot fail to build"),
+            http: builder.build().expect(
+                "reqwest client with only a timeout, a redirect policy and root certificates set cannot fail to build",
+            ),
             next_id: AtomicU64::new(1),
         }
     }

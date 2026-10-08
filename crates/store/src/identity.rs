@@ -1028,7 +1028,7 @@ pub struct ServicePrincipal {
     pub created: bool,
 }
 
-fn service_username(capability: &str) -> anyhow::Result<String> {
+pub(crate) fn service_username(capability: &str) -> anyhow::Result<String> {
     let name = format!("svc:{capability}");
     if !crate::rbac::valid_service_principal_name(&name) {
         return Err(crate::rbac::InvalidUserInput(format!(
