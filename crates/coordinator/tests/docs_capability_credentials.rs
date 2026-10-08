@@ -10,9 +10,16 @@ const ROADMAP: &str = include_str!("../../../docs/plans/2026-10-04-v2-interface-
 
 #[test]
 fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
-    let start = AUTHOR.find("### Third-party credentials").expect("the subsection exists");
-    let end = AUTHOR.find("### Verify the coordinator's calls").expect("the next subsection exists");
-    assert!(start < end, "Third-party credentials sits inside section 5h, before the verify subsection");
+    let start = AUTHOR
+        .find("### Third-party credentials")
+        .expect("the subsection exists");
+    let end = AUTHOR
+        .find("### Verify the coordinator's calls")
+        .expect("the next subsection exists");
+    assert!(
+        start < end,
+        "Third-party credentials sits inside section 5h, before the verify subsection"
+    );
     let section = &AUTHOR[start..end];
     for needle in [
         "credentials",
@@ -38,11 +45,19 @@ fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
         "exchange again",
         "reference/capability-external",
     ] {
-        assert!(section.contains(needle), "the Third-party credentials subsection lacks {needle:?}");
+        assert!(
+            section.contains(needle),
+            "the Third-party credentials subsection lacks {needle:?}"
+        );
     }
     // The refusal code comes from the code itself, so a renamed code fails here; it is in the diagnosis table too.
-    let table = &AUTHOR[AUTHOR.find("## 7. Diagnosing a refusal").expect("section 7 exists")..];
-    assert!(table.contains(Reason::CredentialCheckUnavailable.code()), "section 7 lacks the new code");
+    let table = &AUTHOR[AUTHOR
+        .find("## 7. Diagnosing a refusal")
+        .expect("section 7 exists")..];
+    assert!(
+        table.contains(Reason::CredentialCheckUnavailable.code()),
+        "section 7 lacks the new code"
+    );
     assert!(
         !AUTHOR.contains("declarative support is planned"), // single-line fragment (the G6a sentence is hard-wrapped, so a multi-word needle would pass vacuously)
         "the G6a sentence that G6b makes false is gone"
@@ -53,7 +68,9 @@ fn the_author_guide_documents_third_party_credentials_and_the_new_refusal() {
 fn the_install_guide_documents_the_grant_the_audit_grammar_revocation_and_keyring_rotation() {
     let heading = "### Third-party credentials for a workload capability (G6b)";
     let start = INSTALL.find(heading).expect("the subsection exists");
-    let end = INSTALL.find("## Open items carried from the design").unwrap();
+    let end = INSTALL
+        .find("## Open items carried from the design")
+        .unwrap();
     assert!(start < end);
     let section = &INSTALL[start..end];
     for needle in [
@@ -82,24 +99,47 @@ fn the_install_guide_documents_the_grant_the_audit_grammar_revocation_and_keyrin
         "risk 226",
         "mint-workload-token",
     ] {
-        assert!(section.contains(needle), "the G6b INSTALL subsection lacks {needle:?}");
+        assert!(
+            section.contains(needle),
+            "the G6b INSTALL subsection lacks {needle:?}"
+        );
     }
     // Section 12 points workload capabilities away from the hand-minted token.
-    let s12 = &INSTALL[INSTALL.find("## 12. Register manifests and mint credentials").unwrap()
-        ..INSTALL.find("## 13. Verify").unwrap()];
-    assert!(s12.contains("legacy capabilities only"), "section 12 says mint-workload-token is for legacy capabilities");
+    let s12 = &INSTALL[INSTALL
+        .find("## 12. Register manifests and mint credentials")
+        .unwrap()..INSTALL.find("## 13. Verify").unwrap()];
+    assert!(
+        s12.contains("legacy capabilities only"),
+        "section 12 says mint-workload-token is for legacy capabilities"
+    );
 }
 
 #[test]
 fn project_state_carries_risks_221_to_226_and_relabels_what_moved_to_g6c() {
     for n in 221..=226 {
-        assert!(STATE.contains(&format!("\n{n}. **")), "PROJECT-STATE lacks risk {n}");
+        assert!(
+            STATE.contains(&format!("\n{n}. **")),
+            "PROJECT-STATE lacks risk {n}"
+        );
     }
-    assert!(STATE.contains("Capability credentials (G6b)"), "the feature row");
-    for stale in ["mTLS is G6b", "broker ingress policy (G6b)", "Admission-enforced variant: G6b"] {
-        assert!(!STATE.contains(stale), "risk text still points at G6b: {stale:?}");
+    assert!(
+        STATE.contains("Capability credentials (G6b)"),
+        "the feature row"
+    );
+    for stale in [
+        "mTLS is G6b",
+        "broker ingress policy (G6b)",
+        "Admission-enforced variant: G6b",
+    ] {
+        assert!(
+            !STATE.contains(stale),
+            "risk text still points at G6b: {stale:?}"
+        );
     }
-    assert!(STATE.contains("Resolved for workload capabilities by G6b"), "risk 217 is annotated");
+    assert!(
+        STATE.contains("Resolved for workload capabilities by G6b"),
+        "risk 217 is annotated"
+    );
     assert!(STATE.contains("G6c"));
 }
 
@@ -107,5 +147,8 @@ fn project_state_carries_risks_221_to_226_and_relabels_what_moved_to_g6c() {
 fn the_roadmap_marks_g6b_as_credentials_and_adds_g6c() {
     assert!(ROADMAP.contains("| G6b |") && ROADMAP.contains("third-party credentials"));
     assert!(ROADMAP.contains("| G6c |") && ROADMAP.contains("health/readiness"));
-    assert!(!ROADMAP.contains("| G6b, G7 | — | not started |"), "the status table moved on");
+    assert!(
+        !ROADMAP.contains("| G6b, G7 | — | not started |"),
+        "the status table moved on"
+    );
 }
