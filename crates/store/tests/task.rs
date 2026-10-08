@@ -1965,3 +1965,88 @@ async fn cancel_removed_tools_cancels_only_job_rows_whose_tool_or_declaration_is
     assert_eq!(task::cancel_removed_tools(&w.pool, 2).await.unwrap(), 2);
     assert_eq!(task::cancel_removed_tools(&w.pool, 2).await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn cancel_disabled_principal_jobs_cancels_only_running_job_rows_of_disabled_users() {
+    let w = world().await;
+    let bob = PrincipalId(insert_user(&w.pool, "bob", None, "active").await);
+    let alice_job = job_row(&w, "slow").await; // alice stays active: positive control
+    let CreateOutcome::Created(bob_job) = job(&w, bob, "slow", 1000).await else {
+        panic!("bob's job not created")
+    };
+    let CreateOutcome::Created(bob_job2) = job(&w, bob, "other", 1000).await else {
+        panic!("bob's second job not created")
+    };
+    let bob_cap = {
+        let mut n = nt(&w, "echo", "bob-cap");
+        n.principal = bob;
+        match task::create_task(&w.pool, &n).await.unwrap() {
+            CreateOutcome::Created(r) => r,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Nothing disabled yet: nothing happens.
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 100)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(bob.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // The limit is honoured.
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 100)
+            .await
+            .unwrap(),
+        1
+    );
+    let get = |id: TaskId| {
+        let pool = w.pool.clone();
+        async move { task::get_task(&pool, id).await.unwrap().unwrap() }
+    };
+    for id in [bob_job.id, bob_job2.id] {
+        let r = get(id).await;
+        assert_eq!(
+            (
+                r.status,
+                r.cancelled_by.as_deref(),
+                r.cancel_reason.as_deref()
+            ),
+            (
+                TaskStatus::Cancelled,
+                Some("system:principal_disabled"),
+                Some("principal_disabled")
+            )
+        );
+    }
+    assert_eq!(get(alice_job.id).await.status, TaskStatus::Running);
+    assert_eq!(
+        get(bob_cap.id).await.status,
+        TaskStatus::Running,
+        "capability rows are never touched here"
+    );
+    let via: Option<String> =
+        sqlx::query_scalar("SELECT via FROM authz_audit WHERE resource = $1 AND principal IS NULL")
+            .bind(format!("task:{}", bob_job.id.0))
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(via.as_deref(), Some("tool:slow"));
+    // Idempotent.
+    assert_eq!(
+        task::cancel_disabled_principal_jobs(&w.pool, 100)
+            .await
+            .unwrap(),
+        0
+    );
+}

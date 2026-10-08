@@ -909,6 +909,34 @@ pub async fn cancel_removed_tools(pool: &PgPool, limit: i64) -> anyhow::Result<u
     Ok(ids.len() as u64)
 }
 
+/// Cancels the RUNNING `job` rows whose principal is no longer `active` (`system:principal_disabled`): the row ending
+/// is what lets the reaper delete the Job, so a disabled user's stdin-fed tool (and its broker token) stops with
+/// them instead of running to its deadline. Batched, `SKIP LOCKED`, audited with a NULL principal in the same
+/// statement, exactly like `cancel_removed_tools`. Capability rows are not touched (their delivery is refused).
+pub async fn cancel_disabled_principal_jobs(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "WITH due AS ( \
+             SELECT t.id FROM task t \
+             WHERE t.status = 'running' AND t.source = 'job' \
+               AND NOT EXISTS (SELECT 1 FROM \"user\" u WHERE u.id = t.principal AND u.status = 'active') \
+             ORDER BY t.created_at, t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED), \
+         upd AS ( \
+             UPDATE task SET status = 'cancelled', ended_at = now(), \
+                    cancelled_by = 'system:principal_disabled', cancel_reason = 'principal_disabled' \
+             FROM due WHERE task.id = due.id \
+             RETURNING task.id, task.capability, task.cancel_reason), \
+         aud AS ( \
+             INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via) \
+             SELECT NULL::uuid, 'invoke', 'task:' || id::text, 'allow', \
+                    'task cancelled by system: ' || cancel_reason, 'tool:' || capability FROM upd) \
+         SELECT id FROM upd",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.len() as u64)
+}
+
 /// Whether the user exists and is `active` (the delivery worker's explicit principal check).
 pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyhow::Result<bool> {
     let active: Option<bool> =

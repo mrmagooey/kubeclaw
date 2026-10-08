@@ -883,3 +883,38 @@ async fn the_reaper_skips_a_row_whose_supervisor_is_still_in_flight() {
     assert_eq!(background::reap(&w.deps).await.unwrap().reaped, 1);
     assert_eq!(count(&w.fake.deleted(), row.id), 1);
 }
+
+/// Disabling a user ends their running Jobs: the sweeper cancels the row (`system:principal_disabled`, audited) and the
+/// reaper then deletes the Job exactly once (final review, risk 199).
+#[tokio::test]
+async fn disabling_the_principal_cancels_their_running_job_and_the_reaper_deletes_it_once() {
+    let w = world().await;
+    let row = job(&w, "c1").await;
+    let report = kubeclaw_coordinator::task::sweep::sweep(&w.deps)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.principal_disabled, 0,
+        "positive control: an active user's job runs on"
+    );
+    assert_eq!(fresh(&w, row.id).await.status, TaskStatus::Running);
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.principal.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let report = kubeclaw_coordinator::task::sweep::sweep(&w.deps)
+        .await
+        .unwrap();
+    assert_eq!(report.principal_disabled, 1);
+    let r = fresh(&w, row.id).await;
+    assert_eq!(
+        (r.status, r.cancelled_by.as_deref()),
+        (TaskStatus::Cancelled, Some("system:principal_disabled"))
+    );
+    background::reap(&w.deps).await.unwrap();
+    assert_eq!(count(&w.fake.deleted(), row.id), 1);
+    assert!(reaped(&w, row.id).await);
+    background::reap(&w.deps).await.unwrap();
+    assert_eq!(count(&w.fake.deleted(), row.id), 1, "never deleted twice");
+}
