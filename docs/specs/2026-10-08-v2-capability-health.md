@@ -255,7 +255,8 @@ outcome by one pure function `observe(&anyhow::Result<T>, Source) -> Option<Obse
 | Outcome | Opportunistic source (turn, `/mcp`, hook, call) | Prober |
 |---------|--------------------------------------------------|--------|
 | `Ok(_)` (including `isError: true`, SD3) | `Success` | `Success` |
-| classified, advancing class | `Failure(class, status)` | `Failure(..)` |
+| classified, advancing class (a **call/hook** site: only `connect_refused`, `dns`, `tls`, `connection` — C4) | `Failure(class, status)` | `Failure(..)` |
+| `timeout` / `http_5xx` / `invalid_response` from a **call/hook** site (C4) | `None` — argument-dependent | n/a (the prober never calls) |
 | `Http4xx` / `McpError` | `None` — never recorded, never advances, never clears (user-specific) | `Reachable(code)` |
 | unclassified | `None` | `Failure(Error)` (code `error`) |
 
@@ -504,7 +505,8 @@ null), through a new pure `render_capability_table(&Value) -> String` (unit test
    header, never call `tools/call` (the prober has no such code path), and so can
    neither start G5b tasks nor trigger `notifications/cancelled`.
 3. **One user cannot hide a capability from everyone through user-specific
-   outcomes** (9.3); the residual timeout case is bounded by the prober (R228).
+   outcomes** (9.3) **or through argument-dependent failures of their own calls**: a
+   call/hook site records only failures before the capability answered (C4).
 4. **The breaker only hides.** It never grants, never widens a decision; an
    `unreachable` capability's tools are omitted exactly as an erroring one's already
    were. Authorization audit rows are unchanged.
@@ -731,9 +733,10 @@ adding an environment variable later is compatible.
 * **R228. Admin health can lag memory by up to 60 s, and a few races self-correct on
   the next probe.** `last_ok_at`/`last_checked_at` persist at most once a minute (a
   status change is immediate); an in-flight write straddling a re-`PUT` reset can land
-  after it; a user who can make a capability's tool call time out can contribute
-  `timeout` failures (three in a row hide the tools until the next successful probe,
-  <= ~36 s). No data loss, no privilege effect.
+  after it. (A user's tool arguments cannot hide a capability: call/hook sites ignore
+  timeouts, 5xx and invalid bodies, C4; the cost is that a capability whose calls
+  always hang while its `tools/list` answers is only detected by the prober, which
+  does answer.) No data loss, no privilege effect.
 * **R229. The prober assumes a single coordinator replica.** Two replicas would each
   probe and write (idempotent, `updated_at`-ordered); no lock, no leader election.
 * **R230. Probing has side effects on the capability and the seed path can leave stale
@@ -812,3 +815,4 @@ above (SD1-SD12 and the two marked constants in section 16).
 - C1 `kubeclaw-admin registry list capability` stays JSON like every other kind; each entry carries a `health` object (`status`, `consecutive_failures`, `last_ok_at`, `last_checked_at`, `last_error`). No TSV table.
 - C2 Write ordering uses a sequence, not a timestamp (pre-flight review M3; supersedes SD6's `updated_at` predicate and the `updated_at`-ordering mentions in sections 4, 9.3 and 14). `capability_health` gains `seq BIGINT NOT NULL DEFAULT 0` and the upsert's guard is `WHERE capability_health.seq <= EXCLUDED.seq`. `seq` is a strictly increasing per-process counter assigned under the entry lock (so seq order is state order), seeded from the table's `max(seq)` on `load` so a restart never issues a number the table refuses. `updated_at` remains the observation's wall time for display and the 60 s refresh throttle and is never an ordering key (it can tie after microsecond truncation). Two replicas have independent counters, so their writes are not ordered against each other (the single-replica invariant stands).
 - C3 Epochs are globally monotonic (pre-flight review I4; refines SD5). `reset` takes the next value of a handle-wide counter instead of `current + 1`, so `forget` followed by `reset` (delete then re-register) can never reissue an epoch that an in-flight observation of the old registration still carries.
+- C4 Call and hook sites count only pre-response failures (final review; supersedes the "transport-level failures" wording of decision 2(b), clarification (c) and section 9 for sites 2, 3 and 5). A `tools/call` or hook request carries user-chosen arguments, so a `timeout`, `http_5xx` or `invalid_response` from it can be the arguments' doing and must not let one user hide a capability from everyone. `observe` takes a three-valued `Source` (`Listing`, `Call`, `Probe`): from `Call`, only `connect_refused`, `dns`, `tls` and `connection` (the capability could not be dialled) advance; every other failure is ignored (recorded nowhere); a success still heals. Listing sites (1, 4) and the prober keep the full advancing set (their requests carry no user input). To make "before the capability answered" exact, a connection failure while READING a body whose status line already arrived is classified `invalid_response`, never `connection`.

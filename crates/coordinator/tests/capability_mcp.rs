@@ -843,7 +843,7 @@ async fn a_stalled_capability_is_a_timeout() {
 }
 
 #[tokio::test]
-async fn a_reset_mid_body_is_connection() {
+async fn a_reset_mid_body_is_a_truncated_answer() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -864,7 +864,8 @@ async fn a_reset_mid_body_is_connection() {
     let (class, _, code, _) = failure_of(&client(), &format!("http://127.0.0.1:{port}/mcp")).await;
     assert_eq!(
         (class, code.as_str()),
-        (ErrorClass::Connection, "connection")
+        (ErrorClass::InvalidResponse, "invalid_response"),
+        "a body cut off after the status line is a truncated ANSWER, not a pre-response connection failure (C4)"
     );
 }
 

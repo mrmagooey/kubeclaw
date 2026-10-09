@@ -62,8 +62,12 @@ pub enum Observation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// A real listing, call or hook: user-specific outcomes are ignored (spec 9.3).
-    Opportunistic,
+    /// A real `tools/list` (per-turn or `/mcp`): no user arguments are in the request, so every transport-level failure
+    /// advances; user-specific outcomes are ignored (spec 9.3).
+    Listing,
+    /// A real `tools/call` or hook call. Its request carries user-chosen arguments, so a 5xx / invalid body / timeout
+    /// can be argument-dependent; only failures BEFORE the capability answers (it cannot be dialled) advance (Correction C4).
+    Call,
     /// The background prober: its identity is not a user, so an answer of any kind proves the server is up.
     Probe,
 }
@@ -73,15 +77,19 @@ pub fn observe<T>(outcome: &anyhow::Result<T>, source: Source) -> Option<Observa
     match outcome {
         Ok(_) => Some(Observation::Success),
         Err(e) => match (classify(e), source) {
+            (Some((class, status)), Source::Call) if class.before_response() => {
+                Some(Observation::Failure(class, status))
+            }
+            (Some(_), Source::Call) => None,
             (Some((class, status)), _) if class.advances() => {
                 Some(Observation::Failure(class, status))
             }
             (Some((class, status)), Source::Probe) => {
                 Some(Observation::Reachable(class.code(status)))
             }
-            (Some(_), Source::Opportunistic) => None,
+            (Some(_), Source::Listing) => None,
             (None, Source::Probe) => Some(Observation::Failure(ErrorClass::Unclassified, None)),
-            (None, Source::Opportunistic) => None,
+            (None, Source::Listing | Source::Call) => None,
         },
     }
 }
@@ -339,8 +347,15 @@ impl CapabilityHealth {
             .flatten()
     }
 
-    pub fn record_call<T>(&self, name: &str, epoch: u64, outcome: &anyhow::Result<T>) {
-        if let Some(obs) = observe(outcome, Source::Opportunistic) {
+    /// Records the outcome of a real listing (`Source::Listing`) or call/hook (`Source::Call`).
+    pub fn record_outcome<T>(
+        &self,
+        name: &str,
+        epoch: u64,
+        source: Source,
+        outcome: &anyhow::Result<T>,
+    ) {
+        if let Some(obs) = observe(outcome, source) {
             self.record(name, epoch, obs);
         }
     }
@@ -479,12 +494,9 @@ mod tests {
         use ErrorClass::*;
         let ok: anyhow::Result<()> = Ok(());
         // Ok (including a tools/call whose result had isError: true, SD3) is a success from either source.
-        assert_eq!(
-            observe(&ok, Source::Opportunistic),
-            Some(Observation::Success)
-        );
+        assert_eq!(observe(&ok, Source::Listing), Some(Observation::Success));
         assert_eq!(observe(&ok, Source::Probe), Some(Observation::Success));
-        // Transport-level classes advance from either source.
+        // Transport-level classes advance from a listing and from the prober.
         for (c, s) in [
             (ConnectRefused, None),
             (Dns, None),
@@ -495,7 +507,7 @@ mod tests {
             (InvalidResponse, None),
         ] {
             assert_eq!(
-                observe(&typed(c, s), Source::Opportunistic),
+                observe(&typed(c, s), Source::Listing),
                 Some(fail(c, s)),
                 "{c:?}"
             );
@@ -505,12 +517,33 @@ mod tests {
                 "{c:?}"
             );
         }
+        // A call/hook carries user-chosen arguments: ONLY a failure before the capability answers advances (C4).
+        for (c, s) in [
+            (ConnectRefused, None),
+            (Dns, None),
+            (Tls, None),
+            (Connection, None),
+        ] {
+            assert_eq!(
+                observe(&typed(c, s), Source::Call),
+                Some(fail(c, s)),
+                "{c:?}"
+            );
+        }
+        for (c, s) in [
+            (Timeout, None),
+            (Http5xx, Some(503)),
+            (InvalidResponse, None),
+            (Http4xx, Some(401)),
+            (McpError, None),
+            (Unclassified, None),
+        ] {
+            assert_eq!(observe(&typed(c, s), Source::Call), None, "{c:?}");
+        }
+        assert_eq!(observe(&ok, Source::Call), Some(Observation::Success));
         // User-specific classes: NO observation opportunistically (not recorded, not even last_checked_at) ...
-        assert_eq!(
-            observe(&typed(Http4xx, Some(401)), Source::Opportunistic),
-            None
-        );
-        assert_eq!(observe(&typed(McpError, None), Source::Opportunistic), None);
+        assert_eq!(observe(&typed(Http4xx, Some(401)), Source::Listing), None);
+        assert_eq!(observe(&typed(McpError, None), Source::Listing), None);
         // ... but a probe that was ANSWERED is reachable, with the code kept (clarification (b)).
         assert_eq!(
             observe(&typed(Http4xx, Some(401)), Source::Probe),
@@ -522,7 +555,7 @@ mod tests {
         );
         // Unclassified: ignored opportunistically, a failure of class `error` for the prober (SD2).
         let untyped: anyhow::Result<()> = Err(anyhow::anyhow!("FakeCapability: unreachable"));
-        assert_eq!(observe(&untyped, Source::Opportunistic), None);
+        assert_eq!(observe(&untyped, Source::Listing), None);
         assert_eq!(
             observe(&untyped, Source::Probe),
             Some(fail(Unclassified, None))

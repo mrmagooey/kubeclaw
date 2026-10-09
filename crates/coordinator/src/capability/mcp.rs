@@ -246,10 +246,12 @@ impl HttpMcpClient {
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| {
+                    // The status line already arrived: the capability ANSWERED, so this is never `Connection` (a
+                    // pre-response class that may advance the breaker from a call site, Correction C4).
                     let class = if e.is_timeout() {
                         ErrorClass::Timeout
                     } else {
-                        ErrorClass::Connection
+                        ErrorClass::InvalidResponse
                     };
                     CapabilityError::err(
                         class,

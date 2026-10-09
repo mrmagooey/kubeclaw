@@ -9,6 +9,7 @@ use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };
+use crate::capability::health::Source;
 use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
@@ -382,7 +383,9 @@ async fn tools_list(
     )
     .await;
     for ((y, _, _, epoch), result) in dials.iter().zip(listed) {
-        state.health.record_call(y, *epoch, &result);
+        state
+            .health
+            .record_outcome(y, *epoch, Source::Listing, &result);
         match result {
             Ok(tools) => {
                 for t in tools {
@@ -557,7 +560,7 @@ async fn tools_call(
             delegation.as_deref(),
         )
         .await;
-    state.health.record_call(y, epoch, &called); // spec 9.1 site 5
+    state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     let value = match called {
         Ok(r) => json!({"content": r.content, "isError": r.is_error}),
         Err(e) => {

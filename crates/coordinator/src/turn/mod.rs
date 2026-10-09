@@ -14,6 +14,7 @@ pub mod tools;
 pub(crate) mod workspace;
 
 use crate::auth::matrix::MatrixVerifier;
+use crate::capability::health::Source;
 use crate::capability::CapabilityClient;
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
@@ -697,7 +698,8 @@ async fn run_one_tool_call(
                 )
                 .await;
             // Spec 9.1 site 2: a response (even `isError: true`) is a success signal; user-specific errors are ignored.
-            deps.health.record_call(&capability.name, epoch, &called);
+            deps.health
+                .record_outcome(&capability.name, epoch, Source::Call, &called);
             match called {
                 Ok(outcome) => {
                     let mut value = serde_json::json!({

@@ -39,6 +39,16 @@ impl ErrorClass {
         !matches!(self, Self::Http4xx | Self::McpError)
     }
 
+    /// Whether a failure of this class happened BEFORE the capability answered (it could not be dialled). The only
+    /// classes that may advance the breaker from a call/hook site, whose request carries user-chosen arguments: a 5xx, an
+    /// invalid body or a timeout there can be the arguments' doing (Correction C4).
+    pub fn before_response(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectRefused | Self::Dns | Self::Tls | Self::Connection
+        )
+    }
+
     /// The `last_error` token. Always matches `^[a-z0-9_]+$` and is far below the 256-character column bound.
     pub fn code(self, status: Option<u16>) -> String {
         match (self, status) {

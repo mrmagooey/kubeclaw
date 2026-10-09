@@ -868,13 +868,13 @@ async fn a_turn_tool_call_feeds_the_state_machine_and_a_user_error_does_not() {
             .expect("a capability outage never fails the turn");
         }
     };
-    // 1. a transport failure on the call itself (503): the listing succeeded (healthy), the call failed (degraded).
-    fake.set_call_error(Some((ErrorClass::Http5xx, Some(503))));
+    // 1. a pre-response failure on the call itself (connect refused): the listing succeeded (healthy), the call failed.
+    fake.set_call_error(Some((ErrorClass::ConnectRefused, None)));
     run(script_tool_call_then_done()).await;
     let s = health.snapshot("rag").unwrap();
     assert_eq!(
         (s.status, s.consecutive_failures, s.last_error.as_deref()),
-        (Status::Degraded, 1, Some("http_503"))
+        (Status::Degraded, 1, Some("connect_refused"))
     );
     // 2. a user-specific failure (403): the listing heals it, the 403 itself changes nothing.
     fake.set_call_error(Some((ErrorClass::Http4xx, Some(403))));
@@ -902,7 +902,7 @@ async fn a_failing_hook_counts_toward_the_state_machine_and_still_fails_open() {
     grant_both(&pool, &principal, "chan", "capability:rag").await;
     let health = CapabilityHealth::in_memory(system_clock());
     let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
-    fake.set_call_error(Some((ErrorClass::Http5xx, Some(503)))); // only the hook is a call here
+    fake.set_call_error(Some((ErrorClass::ConnectRefused, None))); // only the hook is a call here
     let mut deps = test_deps(pool.clone());
     deps.keyring = Some(KeyRing::generate("k1"));
     deps.capabilities = fake.clone();
@@ -920,8 +920,8 @@ async fn a_failing_hook_counts_toward_the_state_machine_and_still_fails_open() {
     let s = health.snapshot("rag").unwrap();
     assert_eq!(
         (s.status, s.consecutive_failures, s.last_error.as_deref()),
-        (Status::Degraded, 1, Some("http_503")),
-        "listing success, then the hook's 503"
+        (Status::Degraded, 1, Some("connect_refused")),
+        "listing success, then the hook's refused connection"
     );
 }
 
@@ -1107,7 +1107,7 @@ async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
         Status::Healthy,
         "a 403 is not an outage"
     );
-    fake.set_call_error(Some((ErrorClass::Http5xx, Some(503))));
+    fake.set_call_error(Some((ErrorClass::ConnectRefused, None)));
     let (_, v) = call("down__search").await;
     assert_eq!(
         v["result"]["isError"], true,
@@ -1115,6 +1115,108 @@ async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
     );
     let s = health.snapshot("down").unwrap();
     assert_eq!((s.status, s.consecutive_failures), (Status::Degraded, 1));
+}
+
+#[tokio::test]
+async fn an_mcp_tool_call_that_the_capability_answers_with_a_failure_never_hides_it_but_a_refused_connection_does(
+) {
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    let health = CapabilityHealth::in_memory(system_clock());
+    let gw = gateway(fake.clone(), health.clone()).await;
+    let call = || {
+        rpc(
+            &gw,
+            "tools/call",
+            json!({"name": "down__search", "arguments": {"q": "poison"}}),
+        )
+    };
+    // Argument-dependent failures (the capability ANSWERED 500 / garbage / hung up on a timeout): ignored (Correction C4).
+    for (class, status) in [
+        (ErrorClass::Http5xx, Some(500)),
+        (ErrorClass::InvalidResponse, None),
+        (ErrorClass::Timeout, None),
+    ] {
+        fake.set_call_error(Some((class, status)));
+        for _ in 0..3 {
+            let (_, v) = call().await;
+            assert_eq!(v["result"]["isError"], true);
+        }
+    }
+    assert!(!health.is_unreachable("down"));
+    assert!(
+        health
+            .snapshot("down")
+            .is_none_or(|s| s.consecutive_failures == 0),
+        "nine answered failures counted for nothing: {:?}",
+        health.snapshot("down")
+    );
+    let (_, v) = rpc(&gw, "tools/list", json!({})).await;
+    assert_eq!(
+        listed(&v),
+        vec!["down__search", "up__search"],
+        "still listed"
+    );
+    // Positive control: the same number of failures before the capability answers DOES hide it.
+    fake.set_call_error(Some((ErrorClass::ConnectRefused, None)));
+    for _ in 0..3 {
+        call().await;
+    }
+    assert!(health.is_unreachable("down"));
+    let (_, v) = rpc(&gw, "tools/list", json!({})).await;
+    assert_eq!(listed(&v), vec!["up__search"]);
+}
+
+#[tokio::test]
+async fn three_turn_tool_calls_answered_500_leave_the_capability_healthy_and_three_refused_connections_hide_it(
+) {
+    let (pool, _c) = test_pool().await;
+    let (ctx0, _policy, ring) = world(&pool, &fake_endpoints(&["rag"])).await;
+    let principal = ctx0.principal;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    let three_calls = || {
+        FakeLlm::scripted(vec![
+            common::tool_call("c1", "rag__search", json!({"q": "x"})),
+            common::tool_call("c2", "rag__search", json!({"q": "x"})),
+            common::tool_call("c3", "rag__search", json!({"q": "x"})),
+            common::done(),
+        ])
+    };
+    let run = |llm: FakeLlm| {
+        let mut deps = test_deps(pool.clone());
+        deps.keyring = Some(ring.clone());
+        deps.capabilities = fake.clone();
+        deps.llm = Arc::new(llm);
+        deps.health = health.clone();
+        let pool = pool.clone();
+        async move {
+            let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
+            )
+            .await
+            .expect("no hang")
+            .expect("a capability outage never fails the turn");
+        }
+    };
+    fake.set_call_error(Some((ErrorClass::Http5xx, Some(500))));
+    run(three_calls()).await;
+    let s = health.snapshot("rag").unwrap();
+    assert_eq!(
+        (s.status, s.consecutive_failures),
+        (Status::Healthy, 0),
+        "three 500s to user-chosen arguments are not evidence of an outage"
+    );
+    // Its tools stay listed.
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
+    let names = list_names(&pool, &policy, &ctx, fake.as_ref(), &ring, &health).await;
+    assert_eq!(names, vec!["rag__search"]);
+    // Positive control: three connection failures in the same turn hide it.
+    fake.set_call_error(Some((ErrorClass::ConnectRefused, None)));
+    run(three_calls()).await;
+    assert!(health.is_unreachable("rag"));
 }
 
 // ---------- admin surface (Task 6) ----------

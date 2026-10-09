@@ -5,7 +5,7 @@
 //! row.
 
 use super::TurnContext;
-use crate::capability::health::{CapabilityHealth, Observation};
+use crate::capability::health::{CapabilityHealth, Observation, Source};
 use crate::capability::{CapabilityClient, ErrorClass};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -439,7 +439,7 @@ async fn visible_capability_tools(
         let finished = &finished;
         async move {
             let listed = capabilities.list_tools(&row.endpoint, token).await;
-            health.record_call(&row.name, *epoch, &listed);
+            health.record_outcome(&row.name, *epoch, Source::Listing, &listed);
             finished
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

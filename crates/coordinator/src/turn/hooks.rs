@@ -16,6 +16,7 @@
 
 use super::tools::authorize_capability;
 use super::{TurnContext, TurnDeps};
+use crate::capability::health::Source;
 use kubeclaw_store::capability::load_all_capability_manifests;
 
 /// Ceiling on bytes the coordinator will inline into an MCP call. Distinct
@@ -216,7 +217,8 @@ pub async fn run_hooks(
     {
         // Spec 9.1 site 3: an `Ok` with `is_error` is still a success signal (the server answered), although the hook
         // itself is treated as failed below.
-        deps.health.record_call(&row.name, epoch, &result);
+        deps.health
+            .record_outcome(&row.name, epoch, Source::Call, &result);
         let outcome = result.and_then(|call| {
             if call.is_error {
                 anyhow::bail!("capability returned isError: true");
