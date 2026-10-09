@@ -5,6 +5,7 @@ mod text;
 pub mod attachment;
 pub mod audit;
 pub mod capability;
+pub mod capability_health;
 pub mod conversation;
 pub mod identity;
 pub mod inbound;

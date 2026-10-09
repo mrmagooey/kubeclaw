@@ -1,0 +1,272 @@
+//! G6c capability health store (docs/specs/2026-10-08-v2-capability-health.md section 4): one row per capability, idempotent
+//! ordered upserts, cascade on delete, a closed `last_error` vocabulary enforced by the database.
+use chrono::{DateTime, Duration, SubsecRound, Utc};
+use kubeclaw_store::capability_health::{self as health, HealthRow, Upserted};
+use kubeclaw_store::registry::{self, put_capability, CapabilityManifest};
+use sqlx::PgPool;
+
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
+}
+
+fn cap(name: &str) -> CapabilityManifest {
+    CapabilityManifest {
+        name: name.to_string(),
+        image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+        endpoint: format!("http://{name}.acme.svc.cluster.local:8080/mcp"),
+        credentials: vec![],
+        hooks: vec![],
+        uses: Default::default(),
+        identity_claims: None,
+        workload: None,
+    }
+}
+
+/// Postgres stores microseconds; truncate so equality assertions are exact.
+fn now() -> DateTime<Utc> {
+    Utc::now().trunc_subsecs(6)
+}
+
+fn row(name: &str, status: &str, failures: i32, updated_at: DateTime<Utc>) -> HealthRow {
+    HealthRow {
+        seq: 1,
+        name: name.to_string(),
+        status: status.to_string(),
+        consecutive_failures: failures,
+        last_ok_at: Some(updated_at),
+        last_checked_at: Some(updated_at),
+        last_error: Some("http_503".to_string()),
+        updated_at,
+    }
+}
+
+#[tokio::test]
+async fn upsert_inserts_then_updates_and_every_reader_sees_it() {
+    let (pool, _c) = test_pool().await;
+    put_capability(&pool, &cap("docs")).await.unwrap();
+    assert!(
+        health::get(&pool, "docs").await.unwrap().is_none(),
+        "no row means unknown"
+    );
+    let t0 = now();
+    let first = row("docs", "degraded", 1, t0);
+    assert_eq!(
+        health::upsert(&pool, &first).await.unwrap(),
+        Upserted::Written
+    );
+    assert_eq!(
+        health::get(&pool, "docs").await.unwrap(),
+        Some(first.clone())
+    );
+    let second = HealthRow {
+        status: "unreachable".into(),
+        consecutive_failures: 3,
+        last_error: None,
+        ..row("docs", "x", 0, t0 + Duration::seconds(5))
+    };
+    assert_eq!(
+        health::upsert(&pool, &second).await.unwrap(),
+        Upserted::Written
+    );
+    let all = health::load_all(&pool).await.unwrap();
+    assert_eq!(
+        all,
+        vec![second.clone()],
+        "an update replaces the row, it does not add one"
+    );
+    assert_eq!(
+        health::list_by_name(&pool).await.unwrap().get("docs"),
+        Some(&second)
+    );
+    assert!(health::delete(&pool, "docs").await.unwrap());
+    assert!(
+        !health::delete(&pool, "docs").await.unwrap(),
+        "a second delete finds nothing"
+    );
+}
+
+#[tokio::test]
+async fn upsert_for_a_missing_capability_writes_nothing_and_reports_not_written() {
+    let (pool, _c) = test_pool().await;
+    // Positive control: the same row for a registered capability is written.
+    put_capability(&pool, &cap("present")).await.unwrap();
+    let t = now();
+    assert_eq!(
+        health::upsert(&pool, &row("present", "healthy", 0, t))
+            .await
+            .unwrap(),
+        Upserted::Written
+    );
+    // The capability was deleted (or never existed): no row, no error, and NOT the FK-race path (the EXISTS guard answered).
+    assert_eq!(
+        health::upsert(&pool, &row("ghost", "healthy", 0, t))
+            .await
+            .unwrap(),
+        Upserted::NotWritten
+    );
+    assert!(health::get(&pool, "ghost").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_lower_seq_never_overwrites_a_higher_one_whatever_the_timestamps_say() {
+    let (pool, _c) = test_pool().await;
+    put_capability(&pool, &cap("docs")).await.unwrap();
+    let t = now();
+    let newer = HealthRow {
+        seq: 5,
+        ..row("docs", "unreachable", 3, t)
+    };
+    assert_eq!(
+        health::upsert(&pool, &newer).await.unwrap(),
+        Upserted::Written
+    );
+    // A spawned write that lost the race arrives late carrying an OLDER sequence number (SD6, Correction C2) ...
+    let older = HealthRow {
+        seq: 4,
+        ..row("docs", "healthy", 0, t - Duration::seconds(30))
+    };
+    assert_eq!(
+        health::upsert(&pool, &older).await.unwrap(),
+        Upserted::NotWritten
+    );
+    // ... and so does one whose wall time is LATER or EQUAL (timestamps can tie after microsecond truncation, so they must
+    // not decide): the lower seq still loses.
+    let lower_but_later = HealthRow {
+        seq: 4,
+        ..row("docs", "healthy", 0, t + Duration::seconds(30))
+    };
+    assert_eq!(
+        health::upsert(&pool, &lower_but_later).await.unwrap(),
+        Upserted::NotWritten
+    );
+    let lower_same_instant = HealthRow {
+        seq: 4,
+        ..row("docs", "healthy", 0, t)
+    };
+    assert_eq!(
+        health::upsert(&pool, &lower_same_instant).await.unwrap(),
+        Upserted::NotWritten
+    );
+    assert_eq!(
+        health::get(&pool, "docs").await.unwrap(),
+        Some(newer.clone())
+    );
+    // Positive controls: an equal seq (an idempotent re-run) and a higher seq with an EARLIER wall time both replace it.
+    let same_seq = HealthRow {
+        status: "degraded".into(),
+        consecutive_failures: 1,
+        ..row("docs", "x", 0, t)
+    };
+    let same_seq = HealthRow { seq: 5, ..same_seq };
+    assert_eq!(
+        health::upsert(&pool, &same_seq).await.unwrap(),
+        Upserted::Written
+    );
+    assert_eq!(
+        health::get(&pool, "docs").await.unwrap().unwrap().status,
+        "degraded"
+    );
+    let higher_but_earlier = HealthRow {
+        seq: 6,
+        ..row("docs", "healthy", 0, t - Duration::seconds(60))
+    };
+    assert_eq!(
+        health::upsert(&pool, &higher_but_earlier).await.unwrap(),
+        Upserted::Written
+    );
+    assert_eq!(
+        health::get(&pool, "docs").await.unwrap().unwrap().status,
+        "healthy"
+    );
+}
+
+#[tokio::test]
+async fn deleting_the_capability_cascades_the_health_row() {
+    let (pool, _c) = test_pool().await;
+    put_capability(&pool, &cap("docs")).await.unwrap();
+    put_capability(&pool, &cap("other")).await.unwrap();
+    let t = now();
+    health::upsert(&pool, &row("docs", "healthy", 0, t))
+        .await
+        .unwrap();
+    health::upsert(&pool, &row("other", "healthy", 0, t))
+        .await
+        .unwrap();
+    assert!(registry::delete_capability(&pool, "docs").await.unwrap());
+    let names: Vec<String> = health::load_all(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["other".to_string()],
+        "only the deleted capability's row went with it"
+    );
+}
+
+#[tokio::test]
+async fn the_database_refuses_anything_outside_the_last_error_and_status_vocabulary() {
+    let (pool, _c) = test_pool().await;
+    put_capability(&pool, &cap("docs")).await.unwrap();
+    let t = now();
+    for good in [
+        "http_503",
+        "connect_refused",
+        "tls",
+        "dns",
+        "timeout",
+        "connection",
+        "invalid_response",
+        "mcp_error",
+        "error",
+    ] {
+        let r = HealthRow {
+            last_error: Some(good.to_string()),
+            ..row("docs", "degraded", 1, t)
+        };
+        assert_eq!(
+            health::upsert(&pool, &r).await.unwrap(),
+            Upserted::Written,
+            "{good} is in the vocabulary"
+        );
+    }
+    let too_long = "a".repeat(257);
+    for bad in [
+        "http://user:s3cret@host:8080/mcp?token=abc",
+        "Connect Refused",
+        "http_503 ",
+        "a-b",
+        "",
+        &too_long,
+    ] {
+        let r = HealthRow {
+            last_error: Some(bad.to_string()),
+            ..row("docs", "degraded", 1, t + Duration::seconds(1))
+        };
+        assert!(
+            health::upsert(&pool, &r).await.is_err(),
+            "{bad:?} must be refused by the CHECK constraint"
+        );
+    }
+    let bad_status = HealthRow {
+        status: "healthy-ish".into(),
+        ..row("docs", "x", 0, t + Duration::seconds(1))
+    };
+    assert!(
+        health::upsert(&pool, &bad_status).await.is_err(),
+        "an unknown status is refused"
+    );
+    let negative = row("docs", "degraded", -1, t + Duration::seconds(1));
+    assert!(
+        health::upsert(&pool, &negative).await.is_err(),
+        "a negative failure count is refused"
+    );
+    // A NULL last_error is fine (a healthy capability).
+    let ok = HealthRow {
+        last_error: None,
+        ..row("docs", "healthy", 0, t + Duration::seconds(2))
+    };
+    assert_eq!(health::upsert(&pool, &ok).await.unwrap(), Upserted::Written);
+}
