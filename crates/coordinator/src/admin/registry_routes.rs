@@ -13,10 +13,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, validate_args_json_schema, SchemaKind};
+use kubeclaw_store::capability_health::HealthRow;
 use kubeclaw_store::registry::{
     self, CapabilityManifest, ChannelManifest, ChannelPutOutcome, PutOutcome, ToolManifest,
 };
 use kubeclaw_store::PrincipalId;
+
+use crate::capability::health::HealthView;
 
 use super::escalation;
 use super::validation;
@@ -469,6 +472,17 @@ pub async fn put_capability_route(
         PutOutcome::Created => StatusCode::CREATED,
         PutOutcome::Updated { .. } => StatusCode::OK,
     };
+    // G6c SD12: a new or CHANGED manifest resets health to `unknown` (the put transaction already deleted the row).
+    if matches!(
+        outcome,
+        PutOutcome::Created
+            | PutOutcome::Updated {
+                manifest_changed: true,
+                ..
+            }
+    ) {
+        state.health.reset(&manifest.name);
+    }
     log_capability_put(&principal, &manifest, &outcome);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
     if let Some(svc_id) = svc_id {
@@ -504,30 +518,60 @@ pub async fn put_capability_route(
     Ok(put_response(status, warnings))
 }
 
+/// A capability manifest plus its health (G6c, spec section 12): the manifest members are flattened, byte-for-byte as before.
+#[derive(serde::Serialize)]
+pub(super) struct CapabilityView {
+    #[serde(flatten)]
+    manifest: CapabilityManifest,
+    health: HealthView,
+}
+
+fn view_of(manifest: CapabilityManifest, row: Option<&HealthRow>) -> CapabilityView {
+    CapabilityView {
+        manifest,
+        health: row
+            .map(HealthView::from_row)
+            .unwrap_or_else(HealthView::unknown),
+    }
+}
+
 pub async fn get_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<CapabilityManifest>, StatusCode> {
+) -> Result<Json<CapabilityView>, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
-    registry::get_capability(&state.pool, &name)
+    let manifest = registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let row = kubeclaw_store::capability_health::get(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(view_of(manifest, row.as_ref())))
 }
 
 pub async fn list_capabilities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<CapabilityManifest>>, StatusCode> {
+) -> Result<Json<Vec<CapabilityView>>, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    let manifests = registry::list_capabilities(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = kubeclaw_store::capability_health::list_by_name(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
-        registry::list_capabilities(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        manifests
+            .into_iter()
+            .map(|m| {
+                let row = rows.get(&m.name);
+                view_of(m, row)
+            })
+            .collect(),
     ))
 }
 
@@ -557,6 +601,7 @@ pub async fn delete_capability_route(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted {
+        state.health.forget(&name);
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {

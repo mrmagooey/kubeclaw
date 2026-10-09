@@ -14,6 +14,7 @@ pub mod tools;
 pub(crate) mod workspace;
 
 use crate::auth::matrix::MatrixVerifier;
+use crate::capability::health::Source;
 use crate::capability::CapabilityClient;
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
@@ -266,6 +267,9 @@ pub struct TurnDeps {
     /// whose manifest declares `signed_webhook` is refused in that case,
     /// the same fail-closed rule `oidc`/`matrix: None` already enforce.
     pub signed_webhook: Option<Arc<crate::auth::SignedWebhookVerifier>>,
+    /// G6c: the capability health handle (circuit breaker + opportunistic signals). `CapabilityHealth::disabled()` in
+    /// tests and wherever no prober runs; the coordinator binary wires the live one (loaded from the table at startup).
+    pub health: crate::capability::health::CapabilityHealth,
 }
 
 /// A9: one MCP content block per attachment, wrapped under an
@@ -682,7 +686,8 @@ async fn run_one_tool_call(
             // not a turn error -- the model can recover from a failed tool
             // call, matching the Job path's behaviour above. Fail open per
             // architecture §7.2: a capability outage must not fail the turn.
-            match deps
+            let epoch = deps.health.epoch(&capability.name);
+            let called = deps
                 .capabilities
                 .call_tool_with_meta(
                     &capability.endpoint,
@@ -691,8 +696,11 @@ async fn run_one_tool_call(
                     arguments,
                     delegation.as_deref(),
                 )
-                .await
-            {
+                .await;
+            // Spec 9.1 site 2: a response (even `isError: true`) is a success signal; user-specific errors are ignored.
+            deps.health
+                .record_outcome(&capability.name, epoch, Source::Call, &called);
+            match called {
                 Ok(outcome) => {
                     let mut value = serde_json::json!({
                         "content": outcome.result.content,
@@ -1264,6 +1272,7 @@ async fn run_turn_body(
         deps.capabilities.as_ref(),
         deps.keyring.as_ref(),
         deps.capability_token_ttl,
+        &deps.health,
     )
     .await?;
 
@@ -2316,6 +2325,7 @@ mod claims_site_tests {
             oidc: None,
             matrix: None,
             signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
         }
     }
 

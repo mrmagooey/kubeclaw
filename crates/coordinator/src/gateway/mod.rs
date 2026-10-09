@@ -392,6 +392,8 @@ pub struct GatewayState {
     pub upstream: Arc<UpstreamClient>,
     /// The client `/mcp tools/list` and `tools/call` dial capabilities with.
     pub capabilities: Arc<dyn CapabilityClient>,
+    /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
+    pub health: crate::capability::health::CapabilityHealth,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) completion_permits: Arc<Semaphore>,
     pub(crate) probe_limiter: tasks::ProbeLimiter,
@@ -431,6 +433,7 @@ impl GatewayState {
             capabilities: Arc::new(HttpMcpClient::new(
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
+            health: crate::capability::health::CapabilityHealth::disabled(),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
             probe_limiter: tasks::ProbeLimiter::default(),
@@ -482,6 +485,12 @@ impl GatewayState {
     /// ONE client built from `KUBECLAW_CAPABILITY_CA_BUNDLE`, shared with the turn loop (G6a, SD12).
     pub fn with_capabilities(mut self, c: Arc<dyn CapabilityClient>) -> Self {
         self.capabilities = c;
+        self
+    }
+
+    /// G6c: the live capability health handle (production: the one `main` loaded and the prober feeds).
+    pub fn with_health(mut self, health: crate::capability::health::CapabilityHealth) -> Self {
+        self.health = health;
         self
     }
 

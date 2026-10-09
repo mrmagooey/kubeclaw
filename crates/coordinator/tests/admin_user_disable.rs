@@ -708,6 +708,7 @@ fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     }
 }
 

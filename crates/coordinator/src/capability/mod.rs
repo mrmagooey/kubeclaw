@@ -15,8 +15,108 @@
 
 use async_trait::async_trait;
 
+/// Why a capability call failed, as far as the coordinator can tell from the transport (G6c, spec section 5.2). The
+/// closed set is what makes `last_error` safe to store and serve: it is built from the class and the HTTP status ONLY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorClass {
+    ConnectRefused,
+    Dns,
+    Timeout,
+    Tls,
+    Connection,
+    Http5xx,
+    InvalidResponse,
+    Http4xx,
+    McpError,
+    /// An error that carries no `CapabilityError` (a fake, a future client). Never produced by `HttpMcpClient`.
+    Unclassified,
+}
+
+impl ErrorClass {
+    /// Whether an OPPORTUNISTIC observation of this class counts toward unreachability. A 4xx or an MCP application
+    /// error is user-specific (a bad token, a bad argument): one user must not be able to hide a capability from everyone.
+    pub fn advances(self) -> bool {
+        !matches!(self, Self::Http4xx | Self::McpError)
+    }
+
+    /// Whether a failure of this class happened BEFORE the capability answered (it could not be dialled). The only
+    /// classes that may advance the breaker from a call/hook site, whose request carries user-chosen arguments: a 5xx, an
+    /// invalid body or a timeout there can be the arguments' doing (Correction C4).
+    pub fn before_response(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectRefused | Self::Dns | Self::Tls | Self::Connection
+        )
+    }
+
+    /// The `last_error` token. Always matches `^[a-z0-9_]+$` and is far below the 256-character column bound.
+    pub fn code(self, status: Option<u16>) -> String {
+        match (self, status) {
+            (Self::ConnectRefused, _) => "connect_refused".to_string(),
+            (Self::Dns, _) => "dns".to_string(),
+            (Self::Timeout, _) => "timeout".to_string(),
+            (Self::Tls, _) => "tls".to_string(),
+            (Self::Connection, _) => "connection".to_string(),
+            (Self::Http5xx | Self::Http4xx | Self::InvalidResponse, Some(s)) => format!("http_{s}"),
+            (Self::Http5xx | Self::Http4xx, None) => "http_error".to_string(),
+            (Self::InvalidResponse, None) => "invalid_response".to_string(),
+            (Self::McpError, _) => "mcp_error".to_string(),
+            (Self::Unclassified, _) => "error".to_string(),
+        }
+    }
+}
+
+/// The typed error `HttpMcpClient` attaches to every failure (attached with `anyhow::Error::new`, read back with
+/// `classify`). `Display` is the message the untyped error always had, so logs and the model-visible tool-error text are
+/// unchanged; the message may name the endpoint and is NEVER used for `last_error` (SD1).
+#[derive(Debug)]
+pub struct CapabilityError {
+    pub class: ErrorClass,
+    pub status: Option<u16>,
+    message: String,
+}
+
+impl CapabilityError {
+    pub fn err(
+        class: ErrorClass,
+        status: Option<u16>,
+        message: impl Into<String>,
+    ) -> anyhow::Error {
+        anyhow::Error::new(CapabilityError {
+            class,
+            status,
+            message: message.into(),
+        })
+    }
+}
+
+impl std::fmt::Display for CapabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CapabilityError {}
+
+/// The class and status of a capability failure, if it carries a `CapabilityError` anywhere in its context chain.
+pub fn classify(e: &anyhow::Error) -> Option<(ErrorClass, Option<u16>)> {
+    e.downcast_ref::<CapabilityError>()
+        .map(|c| (c.class, c.status))
+}
+
+/// The class of a non-2xx answer (5xx, 4xx, or a 1xx/3xx that is never followed).
+pub(crate) fn classify_status(status: u16) -> ErrorClass {
+    match status {
+        500..=599 => ErrorClass::Http5xx,
+        400..=499 => ErrorClass::Http4xx,
+        _ => ErrorClass::InvalidResponse,
+    }
+}
+
 pub mod fake;
+pub mod health;
 pub mod mcp;
+pub mod probe;
 
 pub use fake::FakeCapability;
 pub use mcp::HttpMcpClient;
@@ -154,6 +254,108 @@ pub type TaskNotice = (String, String, String, String);
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn error_class_codes_table() {
+        use ErrorClass::*;
+        for (class, status, want) in [
+            (ConnectRefused, None, "connect_refused"),
+            (Dns, None, "dns"),
+            (Timeout, None, "timeout"),
+            (Tls, None, "tls"),
+            (Connection, None, "connection"),
+            (Http5xx, Some(503), "http_503"),
+            (Http5xx, Some(500), "http_500"),
+            (Http4xx, Some(401), "http_401"),
+            (Http4xx, Some(404), "http_404"),
+            (InvalidResponse, None, "invalid_response"),
+            (InvalidResponse, Some(302), "http_302"),
+            (McpError, None, "mcp_error"),
+            (Unclassified, None, "error"),
+            (Http5xx, None, "http_error"),
+        ] {
+            assert_eq!(class.code(status), want, "{class:?} {status:?}");
+        }
+    }
+
+    #[test]
+    fn every_error_class_code_matches_the_stored_vocabulary() {
+        use ErrorClass::*;
+        let classes = [
+            ConnectRefused,
+            Dns,
+            Timeout,
+            Tls,
+            Connection,
+            Http5xx,
+            InvalidResponse,
+            Http4xx,
+            McpError,
+            Unclassified,
+        ];
+        for class in classes {
+            for status in std::iter::once(None).chain((100u16..=599).map(Some)) {
+                let code = class.code(status);
+                assert!(
+                    code.len() <= 256 && !code.is_empty(),
+                    "{class:?} {status:?}: {code:?}"
+                );
+                assert!(
+                    code.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                    "{class:?} {status:?} -> {code:?} is outside ^[a-z0-9_]+$ (the DB CHECK)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_user_specific_classes_do_not_advance() {
+        use ErrorClass::*;
+        for c in [
+            ConnectRefused,
+            Dns,
+            Timeout,
+            Tls,
+            Connection,
+            Http5xx,
+            InvalidResponse,
+        ] {
+            assert!(c.advances(), "{c:?} is transport-level");
+        }
+        for c in [Http4xx, McpError] {
+            assert!(
+                !c.advances(),
+                "{c:?} is user-specific and must never hide a capability"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_reads_the_typed_error_through_context_and_display_is_the_message_only() {
+        let e = CapabilityError::err(
+            ErrorClass::Http5xx,
+            Some(503),
+            "capability at http://x answered HTTP 503",
+        );
+        assert_eq!(
+            e.to_string(),
+            "capability at http://x answered HTTP 503",
+            "SD1: Display is the message"
+        );
+        assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
+        let wrapped = e.context("hook kubeclaw/on_turn_pre on capability 'x' failed");
+        assert_eq!(
+            classify(&wrapped),
+            Some((ErrorClass::Http5xx, Some(503))),
+            "context must not hide the class"
+        );
+        assert_eq!(
+            classify(&anyhow::anyhow!("untyped")),
+            None,
+            "an untyped error is unclassified (SD2)"
+        );
+    }
 
     struct Plain;
 

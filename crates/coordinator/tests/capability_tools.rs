@@ -133,9 +133,18 @@ async fn capability_tools_appear_qualified_and_hooks_are_hidden() {
         HashMap::new(),
     );
 
-    let visible = visible_tool_list(&pool, &policy, &ctx, &[], &fake, Some(&keyring), TTL)
-        .await
-        .unwrap();
+    let visible = visible_tool_list(
+        &pool,
+        &policy,
+        &ctx,
+        &[],
+        &fake,
+        Some(&keyring),
+        TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
     let names: Vec<&str> = visible.iter().map(|v| v.name.as_str()).collect();
 
     assert!(
@@ -171,9 +180,18 @@ async fn an_unauthorized_capability_contributes_no_tools() {
     let keyring = KeyRing::generate("test");
     let fake = FakeCapability::new(vec![tool("search")], HashMap::new());
 
-    let visible = visible_tool_list(&pool, &policy, &ctx, &[], &fake, Some(&keyring), TTL)
-        .await
-        .unwrap();
+    let visible = visible_tool_list(
+        &pool,
+        &policy,
+        &ctx,
+        &[],
+        &fake,
+        Some(&keyring),
+        TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
     assert!(
         !visible.iter().any(|v| v.name.starts_with("rag__")),
         "an unauthorized capability must be invisible"
@@ -182,9 +200,18 @@ async fn an_unauthorized_capability_contributes_no_tools() {
     // Positive control: grant it and the tool appears, so the assertion
     // above cannot pass merely because listing itself is broken.
     grant(&pool, &principal, "chan-b", "capability:rag").await;
-    let visible2 = visible_tool_list(&pool, &policy, &ctx, &[], &fake, Some(&keyring), TTL)
-        .await
-        .unwrap();
+    let visible2 = visible_tool_list(
+        &pool,
+        &policy,
+        &ctx,
+        &[],
+        &fake,
+        Some(&keyring),
+        TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
     assert!(visible2.iter().any(|v| v.name == "rag__search"));
 }
 
@@ -213,6 +240,7 @@ async fn an_unreachable_capability_is_omitted_and_the_turn_continues() {
         &FakeCapability::unreachable(),
         Some(&keyring),
         TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .expect("an unreachable capability must NOT fail the turn");
@@ -282,9 +310,18 @@ async fn two_capabilities_producing_the_same_qualified_name_both_lose_it() {
     );
     let routing = RoutingCapability { by_endpoint };
 
-    let visible = visible_tool_list(&pool, &policy, &ctx, &[], &routing, Some(&keyring), TTL)
-        .await
-        .unwrap();
+    let visible = visible_tool_list(
+        &pool,
+        &policy,
+        &ctx,
+        &[],
+        &routing,
+        Some(&keyring),
+        TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
     let names: Vec<&str> = visible.iter().map(|v| v.name.as_str()).collect();
 
     assert!(
@@ -391,6 +428,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
 
     let principal_str = ctx.principal.0.to_string();

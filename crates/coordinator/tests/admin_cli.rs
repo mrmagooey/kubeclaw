@@ -2100,3 +2100,114 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     );
     assert!(!denied.status_ok);
 }
+
+/// C1: `registry list|get capability` stay pretty JSON like every other kind, and each entry carries its health object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_list_and_get_capability_print_the_health_object_as_json() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+    for name in ["probed", "fresh"] {
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-admin-cli-health-{name}-{}.json",
+            Uuid::new_v4()
+        ));
+        std::fs::write(&path, serde_json::json!({
+            "name": name, "image": format!("ghcr.io/x/{name}@sha256:{}", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            "endpoint": format!("http://{name}.acme.svc.cluster.local:8080/mcp"), "credentials": [], "hooks": []
+        }).to_string()).unwrap();
+        let put = run_cli(
+            &[
+                "--url",
+                &url,
+                "registry",
+                "put",
+                "capability",
+                "--file",
+                path.to_str().unwrap(),
+                "--token",
+                &token,
+            ],
+            None,
+        );
+        assert!(put.status_ok, "{}", put.stderr);
+    }
+    let now = chrono::Utc::now();
+    kubeclaw_store::capability_health::upsert(
+        &pool,
+        &kubeclaw_store::capability_health::HealthRow {
+            name: "probed".into(),
+            status: "degraded".into(),
+            consecutive_failures: 2,
+            last_ok_at: Some(now),
+            last_checked_at: Some(now),
+            last_error: Some("http_503".into()),
+            seq: 1,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+
+    let list = run_cli(
+        &[
+            "--url",
+            &url,
+            "registry",
+            "list",
+            "capability",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(list.status_ok, "{}", list.stderr);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&list.stdout).expect("the list is JSON, not a table (C1)");
+    let by_name: std::collections::HashMap<&str, &serde_json::Value> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["name"].as_str().unwrap(), e))
+        .collect();
+    assert_eq!(by_name["probed"]["health"]["status"], "degraded");
+    assert_eq!(by_name["probed"]["health"]["consecutive_failures"], 2);
+    assert_eq!(by_name["probed"]["health"]["last_error"], "http_503");
+    assert_eq!(
+        by_name["fresh"]["health"]["status"], "unknown",
+        "positive control: an unprobed capability still has the object"
+    );
+    let get = run_cli(
+        &[
+            "--url",
+            &url,
+            "registry",
+            "get",
+            "capability",
+            "--name",
+            "probed",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(get.status_ok, "{}", get.stderr);
+    let one: serde_json::Value = serde_json::from_str(&get.stdout).unwrap();
+    assert_eq!(one["health"]["status"], "degraded");
+}

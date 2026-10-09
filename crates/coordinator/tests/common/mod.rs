@@ -208,6 +208,7 @@ pub fn test_deps(pool: PgPool) -> TurnDeps {
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
         pool,
     }
 }
@@ -315,6 +316,34 @@ pub async fn spawn_admin_server_with(
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     )
     .await
+}
+
+/// Like `spawn_admin_server`, but the admin surface resets/forgets through the given health handle (G6c).
+pub async fn spawn_admin_server_with_health(
+    pool: PgPool,
+    health: kubeclaw_coordinator::capability::health::CapabilityHealth,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(Catalog::default()),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_health(health),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
 }
 
 /// Like `spawn_admin_server`, but the coordinator's own namespace (the value `workload.namespace` may not take) is

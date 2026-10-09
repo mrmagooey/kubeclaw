@@ -213,6 +213,16 @@ async fn a_capability_redirect_is_not_followed_and_the_call_fails_cleanly() {
     )
     .await;
     assert!(res.is_err(), "a 3xx is an error result, not a followed hop");
+    let (class, status) =
+        kubeclaw_coordinator::capability::classify(res.as_ref().unwrap_err()).expect("typed");
+    assert_eq!(
+        (class, class.code(status).as_str()),
+        (
+            kubeclaw_coordinator::capability::ErrorClass::InvalidResponse,
+            "http_302"
+        ),
+        "a redirect is a misconfigured endpoint: invalid_response with the status"
+    );
     assert!(
         redirector_hits.load(Ordering::SeqCst) >= 1,
         "the redirector was reached"
@@ -221,5 +231,27 @@ async fn a_capability_redirect_is_not_followed_and_the_call_fails_cleanly() {
         target_hits.load(Ordering::SeqCst),
         0,
         "the redirect target must receive no request"
+    );
+}
+
+/// An untrusted certificate (the operator CA is not loaded) is a `tls` failure and the code names nothing else.
+#[tokio::test]
+async fn an_untrusted_certificate_is_tls() {
+    use kubeclaw_coordinator::capability::{classify, ErrorClass};
+    install_ring();
+    let pki = pki();
+    let addr = serve_https(&pki, "localhost").await;
+    let without_ca = kubeclaw_coordinator::HttpMcpClient::new(Duration::from_secs(10));
+    let e = list(
+        &without_ca,
+        &format!("https://localhost:{}/mcp", addr.port()),
+    )
+    .await
+    .expect_err("untrusted");
+    let (class, status) = classify(&e).expect("typed");
+    assert_eq!(
+        (class, class.code(status).as_str()),
+        (ErrorClass::Tls, "tls"),
+        "{e:#}"
     );
 }

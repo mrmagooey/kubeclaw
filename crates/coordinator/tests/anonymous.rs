@@ -201,6 +201,7 @@ async fn an_unlinked_identity_resolves_to_anonymous_and_gets_no_tools() {
         &fake,
         None,
         std::time::Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .unwrap();
@@ -228,6 +229,7 @@ async fn an_unlinked_identity_resolves_to_anonymous_and_gets_no_tools() {
         &fake,
         None,
         std::time::Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .unwrap();

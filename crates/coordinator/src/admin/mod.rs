@@ -216,6 +216,8 @@ pub struct AdminState {
     /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
     /// (G6a SD4; the `coordinator`, `broker` and `restricted-dns` ServiceAccounts live there).
     pub kubeclaw_namespace: String,
+    /// G6c: reset on a changed PUT, forgotten on DELETE; the GET routes read the TABLE.
+    pub health: crate::capability::health::CapabilityHealth,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -245,7 +247,14 @@ impl AdminState {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             kubeclaw_namespace: "kubeclaw".to_string(),
+            health: crate::capability::health::CapabilityHealth::disabled(),
         }
+    }
+
+    /// G6c: the live capability health handle (`main` passes the one the turn loop and the prober share).
+    pub fn with_health(mut self, health: crate::capability::health::CapabilityHealth) -> Self {
+        self.health = health;
+        self
     }
 
     /// Sets the namespace `put_capability_route` refuses for `workload.namespace` (`main` passes `config.namespace`).

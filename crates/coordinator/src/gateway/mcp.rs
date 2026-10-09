@@ -9,6 +9,7 @@ use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };
+use crate::capability::health::Source;
 use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
@@ -362,15 +363,29 @@ async fn tools_list(
             }
             continue;
         }
-        dials.push((y.clone(), cap.endpoint, identity_for(state, &claims, y)?));
+        // G6c breaker: the audited decision above still ran (audit rows are unchanged); an unreachable capability is
+        // simply not dialled. `degraded`/`unknown` are dialled.
+        if state.health.is_unreachable(y) {
+            tracing::debug!(capability = ?y, "gateway tools/list: capability health is unreachable; not dialled");
+            continue;
+        }
+        dials.push((
+            y.clone(),
+            cap.endpoint,
+            identity_for(state, &claims, y)?,
+            state.health.epoch(y),
+        ));
     }
     let listed = futures::future::join_all(
         dials
             .iter()
-            .map(|(_, endpoint, identity)| state.capabilities.list_tools(endpoint, identity)),
+            .map(|(_, endpoint, identity, _)| state.capabilities.list_tools(endpoint, identity)),
     )
     .await;
-    for ((y, _, _), result) in dials.iter().zip(listed) {
+    for ((y, _, _, epoch), result) in dials.iter().zip(listed) {
+        state
+            .health
+            .record_outcome(y, *epoch, Source::Listing, &result);
         match result {
             Ok(tools) => {
                 for t in tools {
@@ -534,7 +549,8 @@ async fn tools_call(
             }
         }
     };
-    let value = match state
+    let epoch = state.health.epoch(y);
+    let called = state
         .capabilities
         .call_tool(
             &cap.endpoint,
@@ -543,8 +559,9 @@ async fn tools_call(
             arguments,
             delegation.as_deref(),
         )
-        .await
-    {
+        .await;
+    state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
+    let value = match called {
         Ok(r) => json!({"content": r.content, "isError": r.is_error}),
         Err(e) => {
             tracing::warn!(error = ?e, capability = ?y, "gateway tools/call: the callee failed");

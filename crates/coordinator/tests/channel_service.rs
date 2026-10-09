@@ -335,6 +335,7 @@ async fn spawn_server_configured(
         oidc,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     configure(&mut deps);
     let deps = Arc::new(deps);

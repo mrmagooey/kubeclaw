@@ -21,6 +21,12 @@ use crate::catalog::CredentialId;
 /// token, minted only via the coordinator's admin surface (never offline).
 pub const TYP_BROKER: &str = "broker";
 pub const TYP_IDENTITY: &str = "identity";
+
+/// G6c: the reserved identity subject and purpose of the coordinator's capability health probes (spec section 8). The
+/// subject is deliberately NOT a UUID, so no `PrincipalId` can equal it and the workload gateway (which parses a delegation
+/// `sub` with `Uuid::parse_str`) fails closed on it.
+pub const PROBE_SUBJECT: &str = "kubeclaw-probe";
+pub const PROBE_PURPOSE: &str = "probe";
 pub const TYP_TUNNEL: &str = "tunnel";
 
 /// Gateway delegation tokens (docs/specs/2026-10-02-v2-capability-composition.md
@@ -146,6 +152,9 @@ struct IdentityTokenClaims {
     email: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     groups: Option<Vec<GroupClaim>>,
+    /// G6c: `probe` on health-probe tokens, absent on every other identity token; older verifiers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purpose: Option<String>,
 }
 
 /// What a capability learns after successfully verifying an identity token:
@@ -164,6 +173,8 @@ pub struct IdentityClaims {
     /// `None` = not disclosed; `Some(None)` = declared, no email on record.
     pub email: Option<Option<String>>,
     pub groups: Option<Vec<GroupClaim>>,
+    /// `Some("probe")` for the coordinator's health probes.
+    pub purpose: Option<String>,
 }
 
 /// A minted token over the configured byte budget (spec §3.4).
@@ -420,6 +431,7 @@ impl VerifyingKeyRing {
             username: claims.username,
             email: claims.email,
             groups: claims.groups,
+            purpose: claims.purpose,
         })
     }
 }
@@ -614,6 +626,43 @@ impl KeyRing {
         claims: &PrincipalClaims,
         ttl: Duration,
     ) -> anyhow::Result<String> {
+        self.mint_identity_wire(
+            principal,
+            channel_instance,
+            conversation_ref,
+            audience,
+            claims,
+            None,
+            ttl,
+        )
+    }
+
+    /// The coordinator's health-probe identity (G6c): `sub = channel_instance = conversation_ref = PROBE_SUBJECT`,
+    /// `purpose = "probe"`, no principal claims (clarification (d)). Claim-free like `mint_identity`.
+    pub fn mint_probe_identity(&self, audience: &str, ttl: Duration) -> anyhow::Result<String> {
+        self.mint_identity_wire(
+            PROBE_SUBJECT,
+            PROBE_SUBJECT,
+            PROBE_SUBJECT,
+            audience,
+            &PrincipalClaims::default(),
+            Some(PROBE_PURPOSE),
+            ttl,
+        )
+    }
+
+    // ponytail: eight positional arguments is the honest shape of the one shared signer (as `build_job_spec`).
+    #[allow(clippy::too_many_arguments)]
+    fn mint_identity_wire(
+        &self,
+        principal: &str,
+        channel_instance: &str,
+        conversation_ref: &str,
+        audience: &str,
+        claims: &PrincipalClaims,
+        purpose: Option<&str>,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
         let exp = Self::expiry_secs(ttl)?;
         let wire = IdentityTokenClaims {
             typ: TYP_IDENTITY.to_string(),
@@ -626,6 +675,7 @@ impl KeyRing {
             username: claims.username.clone(),
             email: claims.email.clone(),
             groups: claims.groups.clone(),
+            purpose: purpose.map(str::to_string),
         };
         self.sign(&wire)
     }
@@ -1171,6 +1221,7 @@ mod tests {
                 username: None,
                 email: None,
                 groups: None,
+                purpose: None,
             })
             .unwrap();
         assert!(
@@ -1785,6 +1836,7 @@ mod tests {
                 username: None,
                 email: None,
                 groups: None,
+                purpose: None,
             })
             .unwrap();
         let v = ring.verifying_only();
@@ -2448,5 +2500,88 @@ mod tests {
         );
         let ok = ring.mint_until("w", "p", &[], 4_000_000_000).unwrap();
         assert!(ring.verify(&ok).is_ok(), "positive control");
+    }
+
+    #[test]
+    fn a_probe_identity_verifies_for_its_audience_and_carries_the_probe_claims() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_probe_identity("docs", Duration::from_secs(10))
+            .unwrap();
+        let c = ring.verifying_only().verify_identity(&tok, "docs").unwrap();
+        assert_eq!(c.principal, "kubeclaw-probe");
+        assert_eq!(c.purpose.as_deref(), Some("probe"));
+        assert_eq!(
+            (c.channel_instance.as_str(), c.conversation_ref.as_str()),
+            (PROBE_SUBJECT, PROBE_SUBJECT)
+        );
+        assert_eq!(
+            (c.channel_verified, c.username, c.email, c.groups),
+            (None, None, None, None),
+            "no G1 claims on a probe token (clarification (d))"
+        );
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&tok, "other")
+                .is_err(),
+            "audience-pinned: no cross-capability replay"
+        );
+    }
+
+    #[test]
+    fn ordinary_identity_tokens_carry_no_purpose_member_and_a_probe_token_does() {
+        let ring = KeyRing::generate("k1");
+        let plain = ring
+            .mint_identity("p", "c", "r", "docs", Duration::from_secs(60))
+            .unwrap();
+        let with = ring
+            .mint_identity_with(
+                "p",
+                "c",
+                "r",
+                "docs",
+                &all_claims(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        for t in [&plain, &with] {
+            assert!(
+                payload_json(t).get("purpose").is_none(),
+                "wire bytes of existing mints are unchanged"
+            );
+            assert_eq!(
+                ring.verifying_only()
+                    .verify_identity(t, "docs")
+                    .unwrap()
+                    .purpose,
+                None
+            );
+        }
+        let probe = ring
+            .mint_probe_identity("docs", Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(payload_json(&probe)["purpose"], "probe");
+    }
+
+    #[test]
+    fn an_old_verifier_view_reads_a_probe_token_and_its_ttl_is_honoured() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_probe_identity("docs", Duration::from_secs(10))
+            .unwrap();
+        let old: OldVerifierView = serde_json::from_value(payload_json(&tok)).unwrap();
+        assert_eq!(
+            (old.sub.as_str(), old.aud.as_str()),
+            (PROBE_SUBJECT, "docs")
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            (old.exp - now - 10).abs() <= 2,
+            "exp is now + the ttl: {}",
+            old.exp - now
+        );
     }
 }

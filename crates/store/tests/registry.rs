@@ -88,6 +88,7 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
         PutOutcome::Updated {
             old_credentials: vec!["echo-passthrough".to_string()],
             old_identity_claims: None,
+            manifest_changed: true,
         }
     );
 

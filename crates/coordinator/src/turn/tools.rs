@@ -5,7 +5,8 @@
 //! row.
 
 use super::TurnContext;
-use crate::capability::CapabilityClient;
+use crate::capability::health::{CapabilityHealth, Observation, Source};
+use crate::capability::{CapabilityClient, ErrorClass};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::capability::CapabilityRow;
@@ -283,6 +284,8 @@ fn base_tool_description(row: &ToolManifestRow) -> String {
 /// -- a coordinator that cannot prove who it's calling on behalf of must
 /// not call a capability anonymously. Registry and builtin tools are
 /// unaffected either way.
+///
+/// `health` is the circuit breaker's handle (G6c): an `unreachable` capability is not dialled.
 #[allow(clippy::too_many_arguments)]
 pub async fn visible_tool_list(
     pool: &sqlx::PgPool,
@@ -292,6 +295,7 @@ pub async fn visible_tool_list(
     capabilities: &dyn CapabilityClient,
     keyring: Option<&KeyRing>,
     capability_token_ttl: Duration,
+    health: &CapabilityHealth,
 ) -> anyhow::Result<Vec<VisibleTool>> {
     let mut visible = Vec::new();
 
@@ -326,6 +330,7 @@ pub async fn visible_tool_list(
                 capabilities,
                 keyring,
                 capability_token_ttl,
+                health,
             )
             .await?,
         );
@@ -375,6 +380,7 @@ async fn visible_capability_tools(
     capabilities: &dyn CapabilityClient,
     keyring: &KeyRing,
     capability_token_ttl: Duration,
+    health: &CapabilityHealth,
 ) -> anyhow::Result<Vec<VisibleTool>> {
     // qualified name -> every (capability, raw tool name, tool) that
     // produced it. Collected in full before any decision is made, so
@@ -389,9 +395,15 @@ async fn visible_capability_tools(
     // Authorize and mint FIRST, serially: both are local (a policy query and
     // an EdDSA signature), and an unauthorized capability must never be
     // dialled at all, so this cannot be folded into the fan-out below.
-    let mut to_list: Vec<(CapabilityRow, String)> = Vec::new();
+    let mut to_list: Vec<(CapabilityRow, String, u64)> = Vec::new();
     for row in kubeclaw_store::capability::load_all_capability_manifests(pool).await? {
         if !authorize_capability(policy, ctx, &row.name).await? {
+            continue;
+        }
+        // G6c circuit breaker (SD9): an `unreachable` capability is neither minted for nor dialled this turn. Recovery is
+        // the prober's job (<= ~36 s); there is no half-open dial from here.
+        if health.is_unreachable(&row.name) {
+            tracing::debug!(capability = ?row.name, "capability health is unreachable; not listed this turn");
             continue;
         }
         // Listing is additive: a capability whose identity cannot be minted is
@@ -403,7 +415,9 @@ async fn visible_capability_tools(
                 continue;
             }
         };
-        to_list.push((row, token));
+        // Read BEFORE dialling (SD5): a re-PUT during the listing drops this observation.
+        let epoch = health.epoch(&row.name);
+        to_list.push((row, token, epoch));
     }
 
     // The network calls run CONCURRENTLY under one overall budget (spec §2).
@@ -418,14 +432,37 @@ async fn visible_capability_tools(
     // The per-request timeout inside `CapabilityClient` still bounds each
     // call; this bounds the PHASE, so adding capabilities cannot lengthen a
     // turn without limit.
-    let listings = futures::future::join_all(
-        to_list
-            .iter()
-            .map(|(row, token)| capabilities.list_tools(&row.endpoint, token)),
-    );
+    //
+    // Each listing records its own outcome AS IT FINISHES, so a budget overrun can be blamed on the right capability.
+    let finished = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
+    let listings = futures::future::join_all(to_list.iter().map(|(row, token, epoch)| {
+        let finished = &finished;
+        async move {
+            let listed = capabilities.list_tools(&row.endpoint, token).await;
+            health.record_outcome(&row.name, *epoch, Source::Listing, &listed);
+            finished
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(row.name.clone());
+            listed
+        }
+    }));
     let results = match tokio::time::timeout(CAPABILITY_LISTING_BUDGET, listings).await {
         Ok(results) => results,
         Err(_) => {
+            // Spec 9.2: the capabilities that never completed are the timeouts. The budget behaviour itself is unchanged.
+            {
+                let done = finished.lock().unwrap_or_else(|p| p.into_inner());
+                for (row, _, epoch) in &to_list {
+                    if !done.contains(&row.name) {
+                        health.record(
+                            &row.name,
+                            *epoch,
+                            Observation::Failure(ErrorClass::Timeout, None),
+                        );
+                    }
+                }
+            }
             // Fail open, exactly as an individual unreachable capability
             // does (§7.2): the turn proceeds with no capability tools rather
             // than failing. Loud, because a turn silently losing every
@@ -439,7 +476,7 @@ async fn visible_capability_tools(
         }
     };
 
-    for ((row, _token), listed) in to_list.into_iter().zip(results) {
+    for ((row, _token, _epoch), listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
                 for tool in tools {
