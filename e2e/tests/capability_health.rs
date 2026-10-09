@@ -26,6 +26,9 @@ const ADMIN_PW: &str = "ch-admin-password-1";
 const SIBLING_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 const CHANNEL: &str = "http-e2e-health";
 const USER: &str = "health-user";
+/// The native identity `seed-e2e-fixture` links to the principal (fixed by the seeder): any other `say` user is
+/// unresolved -> anonymous -> refused with "no access on this channel".
+const NATIVE_USER: &str = "e2e-user";
 
 /// A LEGACY registration (no `workload`): the probe works for every capability, no service principal needed.
 fn manifest() -> Value {
@@ -214,7 +217,7 @@ fn scale(replicas: u32) -> Result<()> {
 /// One turn through the channel: the final text and how long the whole turn took.
 fn turn(env: &Env, text: &str) -> Result<(String, Duration)> {
     let started = Instant::now();
-    let out = env.adapter.say(USER, &unique("conv-health"), text, &unique("hk"))?;
+    let out = env.adapter.say(NATIVE_USER, &unique("conv-health"), text, &unique("hk"))?;
     Ok((out, started.elapsed()))
 }
 
