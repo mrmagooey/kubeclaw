@@ -332,3 +332,100 @@ async fn a_changed_manifest_deletes_the_health_row_in_the_same_transaction_and_a
         );
     }
 }
+
+/// The remaining manifest columns each count as a change (image, credentials, the jsonb `uses`, the nullable jsonb
+/// `identity_claims` in both NULL directions), and re-sending the same values is still NOT a change.
+#[tokio::test]
+async fn every_remaining_manifest_column_counts_as_a_change_including_jsonb_and_null() {
+    use kubeclaw_store::registry::IdentityClaimsDecl;
+    let (pool, _c) = test_pool().await;
+    put_capability(&pool, &cap("docs")).await.unwrap();
+    let mut image = cap("docs");
+    image.image = format!("registry.example/docs@sha256:{}", "1".repeat(64));
+    let mut credentials = cap("docs");
+    credentials.credentials = vec!["db".into()];
+    let mut uses = cap("docs");
+    uses.uses.llm = true;
+    let mut claims_set = cap("docs");
+    claims_set.identity_claims = Some(IdentityClaimsDecl {
+        username: true,
+        ..Default::default()
+    });
+    let mut claims_other = claims_set.clone();
+    claims_other.identity_claims = Some(IdentityClaimsDecl {
+        email: true,
+        ..Default::default()
+    });
+    // Order matters: each step changes relative to the PREVIOUS stored row.
+    for (what, m, want) in [
+        ("image", image.clone(), true),
+        ("image resent", image, false),
+        ("credentials", credentials.clone(), true),
+        ("credentials resent", credentials, false),
+        ("uses", uses.clone(), true),
+        ("uses resent", uses, false),
+        ("identity_claims NULL -> set", claims_set.clone(), true),
+        ("identity_claims resent", claims_set, false),
+        ("identity_claims set -> other", claims_other.clone(), true),
+        ("identity_claims other -> NULL", cap("docs"), true),
+        ("identity_claims NULL resent", cap("docs"), false),
+    ] {
+        health::upsert(&pool, &row("docs", "unreachable", 3, now()))
+            .await
+            .unwrap();
+        match put_capability(&pool, &m).await.unwrap() {
+            PutOutcome::Updated {
+                manifest_changed, ..
+            } => assert_eq!(manifest_changed, want, "{what}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(
+            health::get(&pool, "docs").await.unwrap().is_none(),
+            want,
+            "{what}: the health row is cleared exactly when the manifest changed"
+        );
+    }
+}
+
+/// Deterministic FK race: connection A deletes the capability and holds the transaction open; the upsert's `EXISTS` guard
+/// still sees the row (MVCC), so it reaches the INSERT and blocks on the foreign-key check's lock of the deleted row. We wait
+/// until Postgres says so (a `Lock` wait on that statement), then commit: the insert fails with 23503 on the
+/// `capability_health_name_fkey` constraint, reported as `ForeignKeyRace`, and no row exists.
+#[tokio::test]
+async fn an_upsert_racing_a_delete_reports_foreign_key_race_and_leaves_no_row() {
+    let (pool, _c) = test_pool().await;
+    put_capability(&pool, &cap("racy")).await.unwrap();
+    let mut deleter = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *deleter).await.unwrap();
+    sqlx::query("DELETE FROM capability_manifest WHERE name = 'racy'")
+        .execute(&mut *deleter)
+        .await
+        .unwrap();
+    let upsert = {
+        let pool = pool.clone();
+        let r = row("racy", "healthy", 0, now());
+        tokio::spawn(async move { health::upsert(&pool, &r).await })
+    };
+    let mut waited = false;
+    for _ in 0..1000 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO capability_health%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked == 1 {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waited, "the upsert never blocked on the delete's lock");
+    sqlx::query("COMMIT").execute(&mut *deleter).await.unwrap();
+    assert_eq!(
+        upsert.await.unwrap().unwrap(),
+        Upserted::ForeignKeyRace,
+        "the delete landed between the guard and the insert"
+    );
+    assert!(health::get(&pool, "racy").await.unwrap().is_none());
+}

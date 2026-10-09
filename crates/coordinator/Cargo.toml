@@ -106,6 +106,8 @@ percent-encoding = "2"
 [dev-dependencies]
 # Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).
 kubeclaw-coordinator = { path = ".", features = ["test-fakes"] }
+# tests/capability_health.rs drives the prober loop on a paused clock (tokio::time::pause).
+tokio = { workspace = true, features = ["test-util"] }
 # graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
 libc = "0.2"
 kubeclaw-test-support = { path = "../test-support" }

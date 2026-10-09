@@ -90,6 +90,9 @@ ON CONFLICT (name) DO UPDATE SET status = EXCLUDED.status, consecutive_failures 
   seq = EXCLUDED.seq, updated_at = EXCLUDED.updated_at
 WHERE capability_health.seq <= EXCLUDED.seq";
 
+/// The `name -> capability_manifest` foreign key (Postgres' default name for the inline `REFERENCES` of migration 0032).
+const FOREIGN_KEY_CONSTRAINT: &str = "capability_health_name_fkey";
+
 /// Idempotent upsert, ordered by `seq` (Correction C2; never by `updated_at`, which can tie): two spawned writes cannot land
 /// out of order.
 pub async fn upsert(pool: &PgPool, row: &HealthRow) -> anyhow::Result<Upserted> {
@@ -107,7 +110,10 @@ pub async fn upsert(pool: &PgPool, row: &HealthRow) -> anyhow::Result<Upserted> 
     match res {
         Ok(r) if r.rows_affected() == 1 => Ok(Upserted::Written),
         Ok(_) => Ok(Upserted::NotWritten),
-        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("23503") => {
+        Err(sqlx::Error::Database(d))
+            if d.code().as_deref() == Some("23503")
+                && d.constraint() == Some(FOREIGN_KEY_CONSTRAINT) =>
+        {
             tracing::debug!(capability = ?row.name, "capability deleted while its health was being written; dropped");
             Ok(Upserted::ForeignKeyRace)
         }

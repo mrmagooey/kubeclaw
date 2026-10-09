@@ -91,6 +91,7 @@ pub async fn run_hooks(
         kubeclaw_store::capability::CapabilityRow,
         String,
         Option<String>,
+        u64, // the health epoch, read before dialling (SD5)
     )> = Vec::new();
     for row in rows {
         if !row.hooks.iter().any(|h| h == kind.reserved_name()) {
@@ -155,7 +156,8 @@ pub async fn run_hooks(
                 continue;
             }
         };
-        to_call.push((row, token, delegation));
+        let epoch = deps.health.epoch(&row.name);
+        to_call.push((row, token, delegation, epoch));
     }
 
     // Checked once, before any call: the payload is the same for every hook
@@ -182,11 +184,7 @@ pub async fn run_hooks(
     // unbounded-turn-cost class of 9d1acd0 multiplied by capability count,
     // and it was fixed on the tool-listing path one task earlier; leaving
     // the sibling path serial would reintroduce it by a different door.
-    let epochs: Vec<u64> = to_call
-        .iter()
-        .map(|(row, _, _)| deps.health.epoch(&row.name))
-        .collect();
-    let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation)| {
+    let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation, _)| {
         deps.capabilities.call_tool(
             &row.endpoint,
             token,
@@ -212,9 +210,7 @@ pub async fn run_hooks(
         }
     };
 
-    for (((row, _token, _delegation), result), epoch) in
-        to_call.into_iter().zip(results).zip(epochs)
-    {
+    for ((row, _token, _delegation, epoch), result) in to_call.into_iter().zip(results) {
         // Spec 9.1 site 3: an `Ok` with `is_error` is still a success signal (the server answered), although the hook
         // itself is treated as failed below.
         deps.health

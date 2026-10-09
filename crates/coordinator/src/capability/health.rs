@@ -6,6 +6,7 @@ use super::{classify, ErrorClass};
 use chrono::{DateTime, Utc};
 use kubeclaw_store::capability_health::{self as store, HealthRow};
 use sqlx::PgPool;
+use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -180,7 +181,11 @@ impl Entry {
     }
 
     fn from_row(r: &HealthRow) -> Self {
-        let status = Status::parse(&r.status).unwrap_or(Status::Unknown);
+        let status = Status::parse(&r.status).unwrap_or_else(|| {
+            // The DB CHECK makes this unreachable; if it ever happens, say so rather than silently restart as unknown.
+            tracing::warn!(capability = ?r.name, status = ?r.status, "unparsable persisted capability health status; treating as unknown");
+            Status::Unknown
+        });
         let failures = u32::try_from(r.consecutive_failures)
             .unwrap_or(0)
             .min(FAILURE_SATURATION);
@@ -365,7 +370,13 @@ impl CapabilityHealth {
         let now = (inner.clock)();
         let write = {
             let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
-            let entry = map.entry(name.to_string()).or_insert_with(Entry::unknown);
+            // No entry: only a never-registered/never-reset name (epoch 0) starts one. An observation carrying a
+            // non-zero epoch belongs to a registration that `forget` removed; it must not leave a ghost entry.
+            let entry = match map.entry(name.to_string()) {
+                Occupied(e) => e.into_mut(),
+                Vacant(v) if epoch == 0 => v.insert(Entry::unknown()),
+                Vacant(_) => return,
+            };
             if entry.epoch != epoch {
                 return; // an observation of a superseded registration (SD5)
             }
@@ -417,8 +428,9 @@ impl CapabilityHealth {
         // Globally monotonic (review I4): deriving it from the current entry restarts at 1 after `forget`, so an
         // observation read at epoch 1 BEFORE a delete would be accepted by the re-registered capability.
         let Some(inner) = &self.inner else { return };
-        let epoch = inner.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        // Allocated UNDER the entries lock, so two racing resets cannot publish their epochs in the opposite order.
         self.with_entries(|m| {
+            let epoch = inner.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
             m.insert(
                 name.to_string(),
                 Entry {
@@ -429,9 +441,9 @@ impl CapabilityHealth {
         });
     }
 
-    /// The capability was deleted: drop its memory entry. ponytail: a late in-flight observation can re-create an
-    /// `unknown` entry at epoch 0 for the deleted name; a re-registration `reset`s it, and the upsert's EXISTS guard keeps
-    /// the table clean.
+    /// The capability was deleted: drop its memory entry. An in-flight observation that carries a non-zero epoch is dropped
+    /// by `record` (no ghost entry). ponytail: one that read epoch 0 (a name never `reset` since start) can still re-create
+    /// an `unknown` entry; a re-registration `reset`s it, and the upsert's EXISTS guard keeps the table clean.
     pub fn forget(&self, name: &str) {
         self.with_entries(|m| m.remove(name));
     }
@@ -877,6 +889,95 @@ mod tests {
         );
         assert_eq!(off.epoch("x"), 0);
         assert_eq!(off.snapshot("x"), None);
+    }
+
+    #[test]
+    fn a_late_observation_of_a_forgotten_registration_leaves_no_ghost_entry() {
+        let h = CapabilityHealth::in_memory(system_clock());
+        h.reset("docs");
+        let old = h.epoch("docs");
+        h.forget("docs");
+        h.record("docs", old, Observation::Success); // the in-flight probe reports after the delete
+        assert_eq!(h.snapshot("docs"), None, "no entry was re-created");
+        assert_eq!(h.writes_started(), 0, "and nothing was written");
+        // A never-registered name (epoch 0) still starts an entry: the common path is unchanged.
+        h.record("fresh", h.epoch("fresh"), Observation::Success);
+        assert_eq!(h.snapshot("fresh").unwrap().status, Status::Healthy);
+    }
+
+    #[test]
+    fn failures_past_the_third_do_not_write() {
+        let m = ManualClock::new();
+        let h = CapabilityHealth::in_memory(m.clock());
+        let e = h.epoch("x");
+        for _ in 0..3 {
+            h.record("x", e, fail(ErrorClass::Timeout, None));
+        }
+        assert_eq!(h.writes_started(), 3, "failures 1, 2, 3 each write");
+        for _ in 4..200 {
+            h.record("x", e, fail(ErrorClass::Timeout, None));
+        }
+        assert_eq!(
+            h.writes_started(),
+            3,
+            "failures 4..n inside the window write nothing"
+        );
+        m.advance(61);
+        h.record("x", e, fail(ErrorClass::Timeout, None));
+        assert_eq!(
+            h.writes_started(),
+            4,
+            "but the row is still refreshed when stale"
+        );
+    }
+
+    #[test]
+    fn concurrent_observations_write_once_per_change() {
+        let h = CapabilityHealth::in_memory(system_clock());
+        let e = h.epoch("x");
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        h.record("x", e, Observation::Success);
+                    }
+                });
+            }
+        });
+        assert_eq!(h.writes_started(), 1, "800 racing successes: one write");
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        h.record("x", e, fail(ErrorClass::Timeout, None));
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            h.writes_started(),
+            1 + 3,
+            "800 racing failures: exactly the first three write (1, 2, 3)"
+        );
+        assert_eq!(h.snapshot("x").unwrap().consecutive_failures, 800);
+    }
+
+    #[test]
+    fn an_unparsable_persisted_status_restores_as_unknown() {
+        let t = Utc::now();
+        let row = HealthRow {
+            name: "x".into(),
+            status: "bogus".into(),
+            consecutive_failures: 2,
+            last_ok_at: None,
+            last_checked_at: None,
+            last_error: None,
+            seq: 1,
+            updated_at: t,
+        };
+        let e = Entry::from_row(&row);
+        assert_eq!(e.state.status, Status::Unknown);
+        assert_eq!(e.state.consecutive_failures, 2);
     }
 
     #[test]

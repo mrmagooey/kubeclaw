@@ -13,13 +13,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, validate_args_json_schema, SchemaKind};
+use kubeclaw_store::capability_health::HealthRow;
 use kubeclaw_store::registry::{
     self, CapabilityManifest, ChannelManifest, ChannelPutOutcome, PutOutcome, ToolManifest,
 };
 use kubeclaw_store::PrincipalId;
 
 use crate::capability::health::HealthView;
-use kubeclaw_store::capability_health::HealthRow;
 
 use super::escalation;
 use super::validation;

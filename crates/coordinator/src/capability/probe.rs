@@ -41,8 +41,14 @@ impl ProbeConfig {
 
 /// `unit` is uniform in `[0, 1)`: the wait is uniform in `interval * (1 +- jitter)`.
 pub fn next_wait(cfg: &ProbeConfig, unit: f64) -> Duration {
+    let unit = unit.clamp(0.0, 1.0);
     cfg.interval
         .mul_f64((1.0 - cfg.jitter + 2.0 * cfg.jitter * unit).max(0.0))
+}
+
+/// The sleep before the next tick, scheduled from the START of the previous one: an overrunning tick waits zero.
+pub fn wait_after_tick(cfg: &ProbeConfig, unit: f64, elapsed: Duration) -> Duration {
+    next_wait(cfg, unit).saturating_sub(elapsed)
 }
 
 pub fn first_delay(cfg: &ProbeConfig, unit: f64) -> Duration {
@@ -55,7 +61,7 @@ async fn probe_one(
     keyring: &KeyRing,
     cfg: &ProbeConfig,
     row: CapabilityRow,
-) {
+) -> bool {
     // Read BEFORE dialling: a re-PUT during the probe bumps the epoch and this observation is dropped (SD5).
     let epoch = health.epoch(&row.name);
     let token = match keyring.mint_probe_identity(&row.name, cfg.token_ttl()) {
@@ -63,7 +69,7 @@ async fn probe_one(
         Err(e) => {
             // A skipped probe records NOTHING: a failed measurement must not return a plausible value.
             tracing::warn!(error = ?e, capability = ?row.name, "minting the probe identity failed; probe skipped");
-            return;
+            return false;
         }
     };
     let outcome = tokio::time::timeout(cfg.timeout, client.list_tools(&row.endpoint, &token)).await;
@@ -74,10 +80,12 @@ async fn probe_one(
     if let Some(obs) = observation {
         health.record(&row.name, epoch, obs);
     }
+    true
 }
 
 /// One tick: probes every registered capability (including the ones the breaker is hiding: that is how they recover) with
-/// bounded concurrency. Returns how many were probed.
+/// bounded concurrency. Returns how many were actually dialled (a capability whose probe identity could not be minted is
+/// skipped and not counted).
 pub async fn probe_once(
     pool: &PgPool,
     health: &CapabilityHealth,
@@ -87,11 +95,11 @@ pub async fn probe_once(
 ) -> anyhow::Result<usize> {
     // Re-read every tick: a deleted name is never probed, a re-endpointed one is picked up at once.
     let rows = kubeclaw_store::capability::load_all_capability_manifests(pool).await?;
-    let probed = rows.len();
-    futures::stream::iter(rows)
-        .for_each_concurrent(cfg.concurrency.max(1), |row| {
-            probe_one(health, client, keyring, cfg, row)
-        })
+    let probed = futures::stream::iter(rows)
+        .map(|row| probe_one(health, client, keyring, cfg, row))
+        .buffer_unordered(cfg.concurrency.max(1))
+        .filter(|dialled| futures::future::ready(*dialled))
+        .count()
         .await;
     Ok(probed)
 }
@@ -121,7 +129,7 @@ pub async fn run_capability_prober(
                 }
             }
         }
-        wait = next_wait(&cfg, rand::random::<f64>()).saturating_sub(started.elapsed());
+        wait = wait_after_tick(&cfg, rand::random::<f64>(), started.elapsed());
     }
 }
 
@@ -156,6 +164,27 @@ mod tests {
                 "{w:?}"
             );
         }
+    }
+
+    #[test]
+    fn next_wait_clamps_a_unit_outside_zero_one() {
+        let c = ProbeConfig::default();
+        assert_eq!(next_wait(&c, -5.0), Duration::from_secs(24));
+        assert_eq!(next_wait(&c, 7.0), Duration::from_secs(36));
+        assert_eq!(next_wait(&c, f64::NEG_INFINITY), Duration::from_secs(24));
+    }
+
+    #[test]
+    fn a_tick_that_overruns_its_interval_starts_the_next_immediately() {
+        let c = ProbeConfig::default();
+        assert_eq!(
+            wait_after_tick(&c, 0.5, Duration::from_secs(50)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_after_tick(&c, 0.5, Duration::from_secs(10)),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]

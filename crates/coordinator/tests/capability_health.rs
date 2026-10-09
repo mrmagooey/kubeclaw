@@ -378,7 +378,7 @@ async fn a_probe_that_outlasts_its_timeout_is_recorded_as_a_timeout() {
     let (pool, _c) = test_pool().await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
         .mount(&server)
         .await;
     put_capability(&pool, &manifest("slow", &server.uri()))
@@ -395,7 +395,7 @@ async fn a_probe_that_outlasts_its_timeout_is_recorded_as_a_timeout() {
     probe_once(&pool, &health, &client, &KeyRing::generate("k1"), &quick)
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_millis(1500));
     assert_eq!(
         health.snapshot("slow").unwrap().last_error.as_deref(),
         Some("timeout")
@@ -519,11 +519,12 @@ async fn a_deleted_capability_is_never_probed_or_written() {
 #[tokio::test]
 async fn the_prober_loop_probes_and_stops_on_shutdown() {
     let (pool, _c) = test_pool().await;
-    let (server, _switch) = toggled_capability(&pool, "loop", 200).await;
+    seed(&pool, "loop").await;
     let health = CapabilityHealth::new(pool.clone());
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
     let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
-    let fast = ProbeConfig {
-        interval: Duration::from_millis(100),
+    let ticking = ProbeConfig {
+        interval: Duration::from_secs(30),
         jitter: 0.0,
         first_tick_max: Duration::ZERO,
         ..cfg()
@@ -531,25 +532,31 @@ async fn the_prober_loop_probes_and_stops_on_shutdown() {
     let task = tokio::spawn(run_capability_prober(
         pool.clone(),
         health.clone(),
-        Arc::new(HttpMcpClient::new(Duration::from_secs(5))),
+        fake.clone(),
         KeyRing::generate("k1"),
-        fast,
+        ticking,
         shutdown,
     ));
-    let mut seen = 0;
-    for _ in 0..100 {
-        seen = methods_received(&server).await.len();
-        if seen >= 4 {
-            break; // two full probes
+    // Paused clock (after the real-I/O setup): the 30 s interval costs no wall time, and the tick count is exact.
+    tokio::time::pause();
+    let probes = |f: &FakeCapability| f.calls().len();
+    for _ in 0..2000 {
+        if probes(&fake) >= 3 {
+            break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    assert!(seen >= 4, "the loop probes on its own: {seen}");
+    assert!(
+        probes(&fake) >= 3,
+        "three ticks of 30 s elapsed in virtual time: {}",
+        probes(&fake)
+    );
     trigger.fire();
     tokio::time::timeout(Duration::from_secs(3), task)
         .await
         .expect("the prober stops on shutdown")
         .unwrap();
+    tokio::time::resume();
     health.wait_for_writes().await;
     assert_eq!(health.snapshot("loop").unwrap().status, Status::Healthy);
 }
@@ -797,20 +804,16 @@ async fn a_listing_budget_overrun_marks_the_unfinished_capability_as_timed_out()
         names.is_empty(),
         "unchanged behaviour: an overrun drops ALL capability tools for that turn"
     );
-    let fast = health.snapshot("fast").unwrap();
     assert_eq!(
-        fast.status,
-        Status::Healthy,
+        health.snapshot("fast").map(|s| s.status),
+        Some(Status::Healthy),
         "the one that finished is credited with its success"
     );
-    let black = health.snapshot("black").unwrap();
     assert_eq!(
-        (
-            black.status,
-            black.consecutive_failures,
-            black.last_error.as_deref()
-        ),
-        (Status::Degraded, 1, Some("timeout")),
+        health
+            .snapshot("black")
+            .map(|s| (s.status, s.consecutive_failures, s.last_error.clone())),
+        Some((Status::Degraded, 1, Some("timeout".to_string()))),
         "the one that did not finish is blamed, not its sibling"
     );
     // Once the black hole is hidden, the sibling is no longer starved by the all-or-nothing budget.
@@ -1217,6 +1220,121 @@ async fn three_turn_tool_calls_answered_500_leave_the_capability_healthy_and_thr
     fake.set_call_error(Some((ErrorClass::ConnectRefused, None)));
     run(three_calls()).await;
     assert!(health.is_unreachable("rag"));
+}
+
+fn is_error_results() -> HashMap<String, CallResult> {
+    let mut results = HashMap::new();
+    results.insert(
+        "search".to_string(),
+        CallResult {
+            content: json!([{"type": "text", "text": "bad arguments"}]),
+            is_error: true,
+        },
+    );
+    results
+}
+
+#[tokio::test]
+async fn an_mcp_tools_list_records_its_outcome_and_dials_a_degraded_capability() {
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    let health = CapabilityHealth::in_memory(system_clock());
+    let gw = gateway(fake.clone(), health.clone()).await;
+    // Site 4: a failed listing counts against EVERY capability it dialled ...
+    fake.set_list_error(Some((ErrorClass::ConnectRefused, None)));
+    rpc(&gw, "tools/list", json!({})).await;
+    for y in ["up", "down"] {
+        assert_eq!(
+            health
+                .snapshot(y)
+                .map(|s| (s.status, s.consecutive_failures, s.last_error)),
+            Some((Status::Degraded, 1, Some("connect_refused".to_string()))),
+            "{y}"
+        );
+    }
+    // ... a degraded (not unreachable) capability is still dialled and still listed once it answers ...
+    fake.set_list_error(None);
+    let dials_before = fake.calls().len();
+    let (_, v) = rpc(&gw, "tools/list", json!({})).await;
+    assert_eq!(listed(&v), vec!["down__search", "up__search"]);
+    assert_eq!(fake.calls().len(), dials_before + 2, "both were dialled");
+    // ... and the success heals both.
+    for y in ["up", "down"] {
+        assert_eq!(
+            health
+                .snapshot(y)
+                .map(|s| (s.status, s.consecutive_failures)),
+            Some((Status::Healthy, 0)),
+            "{y}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_tool_result_with_is_error_is_a_success_signal() {
+    let fake = Arc::new(FakeCapability::new(
+        vec![tool("search")],
+        is_error_results(),
+    ));
+    let health = CapabilityHealth::in_memory(system_clock());
+    let gw = gateway(fake.clone(), health.clone()).await;
+    let e = health.epoch("down");
+    health.record(
+        "down",
+        e,
+        Observation::Failure(ErrorClass::ConnectRefused, None),
+    );
+    assert_eq!(health.snapshot("down").unwrap().status, Status::Degraded);
+    let (_, v) = rpc(
+        &gw,
+        "tools/call",
+        json!({"name": "down__search", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "the capability said isError");
+    assert_eq!(
+        health
+            .snapshot("down")
+            .map(|s| (s.status, s.consecutive_failures)),
+        Some((Status::Healthy, 0)),
+        "it ANSWERED: the server is up (site 5)"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_tool_result_with_is_error_is_a_success_signal() {
+    let (pool, _c) = test_pool().await;
+    let (ctx0, _policy, ring) = world(&pool, &fake_endpoints(&["rag"])).await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let e = health.epoch("rag");
+    health.record(
+        "rag",
+        e,
+        Observation::Failure(ErrorClass::ConnectRefused, None),
+    );
+    let fake = Arc::new(FakeCapability::new(
+        vec![tool("search")],
+        is_error_results(),
+    ));
+    let mut deps = test_deps(pool.clone());
+    deps.keyring = Some(ring.clone());
+    deps.capabilities = fake.clone();
+    deps.llm = Arc::new(script_tool_call_then_done());
+    deps.health = health.clone();
+    let ctx = turn_ctx(&pool, ctx0.principal, "chan", "thread-1").await;
+    run_turn(&deps, ctx, Some("hi".to_string()), Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        fake.calls().iter().any(|(_, _, t)| t == "search"),
+        "the tool WAS called (site 2)"
+    );
+    assert_eq!(
+        health
+            .snapshot("rag")
+            .map(|s| (s.status, s.consecutive_failures, s.last_error)),
+        Some((Status::Healthy, 0, None)),
+        "an isError result is not a failure of the server"
+    );
 }
 
 // ---------- admin surface (Task 6) ----------

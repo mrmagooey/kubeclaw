@@ -206,7 +206,8 @@ impl HttpMcpClient {
         })?;
 
         let status = resp.status();
-        if !status.is_success() && !status.is_client_error() {
+        let client_error = status.is_client_error();
+        if !status.is_success() && !client_error {
             // 5xx, or a 1xx/3xx (redirects are never followed): the body is not read.
             return Err(CapabilityError::err(
                 classify_status(status.as_u16()),
@@ -214,7 +215,6 @@ impl HttpMcpClient {
                 format!("capability at {endpoint} answered HTTP {status}"),
             ));
         }
-        let client_error = status.is_client_error();
 
         let session_id_out = resp
             .headers()
@@ -370,6 +370,9 @@ fn classify_transport(e: &reqwest::Error) -> ErrorClass {
             tls |= io_holds_rustls(io);
         }
         tls |= c.downcast_ref::<rustls::Error>().is_some();
+        // ponytail: hyper-util marks a failed lookup ONLY by this fixed text -- its `ConnectError` type is not exported, so
+        // there is no type to downcast to (checked against hyper-util 0.1.20). It is a constant of the connector, not
+        // endpoint-derived text; the error's message is never stored.
         dns |= c.to_string().contains("dns error");
         cause = c.source();
     }

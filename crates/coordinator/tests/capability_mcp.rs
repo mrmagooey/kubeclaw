@@ -870,6 +870,37 @@ async fn a_reset_mid_body_is_a_truncated_answer() {
 }
 
 #[tokio::test]
+async fn a_4xx_whose_body_stalls_until_the_timeout_is_still_http4xx() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                // A 401 whose promised body never arrives: the body read hits the CLIENT timeout, which must not turn a
+                // user-specific 4xx into the advancing `timeout` class.
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 1000\r\n\r\npartial")
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let short = HttpMcpClient::new(std::time::Duration::from_millis(300));
+    let (class, status, code, _) =
+        failure_of(&short, &format!("http://127.0.0.1:{port}/mcp")).await;
+    assert_eq!(
+        (class, status, code.as_str()),
+        (ErrorClass::Http4xx, Some(401), "http_401")
+    );
+}
+
+#[tokio::test]
 async fn a_4xx_whose_body_cannot_be_read_is_still_http4xx() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // oversize (> 1 MiB), non-UTF-8: still the user-specific class, never InvalidResponse

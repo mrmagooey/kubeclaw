@@ -2140,6 +2140,29 @@ mod tests {
                 < main_src.find("let deps = Arc::new(TurnDeps").unwrap(),
             "the handle is loaded before anything can serve"
         );
+        // ONE instance: a second handle (another load, or a disabled/in-memory one) would split the breaker from the
+        // state the prober and the admin surface report.
+        assert_eq!(main_src.matches("CapabilityHealth::load(").count(), 1);
+        for other in [
+            "CapabilityHealth::new(",
+            "CapabilityHealth::new_with_clock(",
+            "CapabilityHealth::in_memory(",
+            "CapabilityHealth::disabled(",
+        ] {
+            assert!(
+                !main_src.contains(other),
+                "main builds a second health handle: {other}"
+            );
+        }
+        // The prober is given a CLONE of that handle (it shares the Arc), not anything else.
+        let at = main_src
+            .find("capability::probe::run_capability_prober(")
+            .unwrap();
+        let call = &main_src[at..at + main_src[at..].find("shutdown.clone(),").unwrap()];
+        assert!(
+            call.contains("health.clone(),"),
+            "the prober must be handed health.clone(): {call}"
+        );
     }
 
     /// Follow-up fix: a failure on the SECOND attachment (after the first
