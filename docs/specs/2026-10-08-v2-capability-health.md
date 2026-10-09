@@ -283,8 +283,10 @@ State changes are logged once: `tracing::warn!(capability, from, to, last_error,
 only.
 
 Time to hide a dead capability: failures arrive from probes at <= 36 s intervals and
-from turns on every dial; three counting failures are reached after the probe at t0,
-t0+~30 s, t0+~60 s (~60-90 s), or sooner through failing turns.
+from turns on every listing dial; three counting failures are reached by the third failing
+probe: the first lands <= 36 s after the outage, the next two 24-36 s apart, each recorded up
+to 5 s (the probe timeout) after its tick starts, i.e. roughly 50 s to 2 minutes, or sooner
+through failing turns.
 
 ## 7. The prober (`capability/probe.rs`)
 

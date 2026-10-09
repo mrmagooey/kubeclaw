@@ -37,6 +37,9 @@ fn the_author_guide_documents_the_probe_contract() {
         "5xx",
         "30 s",
         "tools/call",
+        r#"claims.purpose == "probe""#,
+        "isError: true",
+        "still probed every tick",
     ] {
         assert!(
             section.contains(needle),
@@ -80,6 +83,11 @@ fn the_install_guide_documents_states_the_breaker_recovery_and_every_code() {
         "risk 230",
         "risk 231",
         "risk 232",
+        "capability health changed",
+        "a capability's tools vanished",
+        "http_404",
+        "`http_error`",
+        "debug",
     ] {
         assert!(
             section.contains(needle),
@@ -135,11 +143,7 @@ fn the_roadmap_marks_g6c_health_done_and_names_the_remainder() {
         .lines()
         .find(|l| l.starts_with("| G6c |"))
         .expect("the G6c row");
-    assert!(row.contains("health/readiness"), "{row}");
-    assert!(
-        row.contains("feat/capability-health"),
-        "health shipped: {row}"
-    );
+    assert!(row.contains("Health/readiness shipped"), "{row}");
     assert!(
         row.contains("mTLS") && row.contains("ingress policy"),
         "the remainder is named: {row}"

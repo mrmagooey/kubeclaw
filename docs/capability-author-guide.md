@@ -1018,7 +1018,8 @@ NetworkPolicy's broker egress allows it. Do not skip the check because the calle
 The coordinator probes every registered capability about every 30 s: one `initialize` followed by one `tools/list`, nothing
 else (never `tools/call`), with a bearer identity token like any other, except that its `sub` is the reserved string
 `kubeclaw-probe` and it carries `purpose` = `probe` (read `purpose` from the verified token if you want to tell probes from
-users; `channel_instance` and `conversation_ref` are also `kubeclaw-probe`, and there are no principal claims). Verify it as
+users, for example `if claims.purpose == "probe" { skip_metering(); }`; `channel_instance` and `conversation_ref` are also
+`kubeclaw-probe`, and there are no principal claims). Verify it as
 usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What you must do:
 
 - **Accept the token.** A 4xx still counts as reachable, but the operator sees `last_error = http_401` and knows your capability
@@ -1026,8 +1027,14 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
 - **Do not look the `sub` up as a principal** on `initialize` or `tools/list`: it is not a database id, and it is not a UUID.
 - **Keep both methods side-effect free, uncharged and cheap**: they run twice a minute whether or not anyone is using you.
 - **Return a 5xx only when you are genuinely unavailable.** Three consecutive failures (transport errors, timeouts, 5xx) from
-  probes or real traffic mark you `unreachable`, and your tools disappear from turns until the next successful probe (at most
-  about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you.
+  probes or tool listings mark you `unreachable`, and your tools disappear from turns until the next successful probe (at most
+  about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you, and neither does a
+  5xx or a timeout on a `tools/call` or a hook (the arguments are the user's, so it is not evidence you are down); only a
+  refused or broken connection on a call does.
+- **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
+- **Return tool errors as 200 with `isError: true`** (or as a 4xx with a JSON-RPC error body). The coordinator does not read the
+  body of a 5xx, so the model sees only "answered HTTP 500", not your message; a 200 with `isError: true` reaches the model
+  verbatim and also counts as a healthy answer.
 
 Operator view: [INSTALL.md, "Capability health and the circuit breaker (G6c)"](INSTALL.md#capability-health-and-the-circuit-breaker-g6c).
 `reference/capability-echo`, `reference/capability-external` and `reference/capability-summarise` already satisfy all of this.
