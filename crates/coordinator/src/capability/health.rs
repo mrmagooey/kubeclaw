@@ -1,0 +1,824 @@
+//! G6c capability health (docs/specs/2026-10-08-v2-capability-health.md sections 6, 9, 10, 13): the pure state machine, the
+//! write throttle and the shared handle. In-memory state is authoritative for the circuit breaker (no DB read per turn); the
+//! database feeds the admin surface and restores hysteresis across a restart. `last_error` is built ONLY from an error class
+//! and an HTTP status (decision 7): this module never sees a reqwest error, a URL, a body or a header.
+use super::{classify, ErrorClass};
+use chrono::{DateTime, Utc};
+use kubeclaw_store::capability_health::{self as store, HealthRow};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const DEGRADED_AFTER: u32 = 1;
+pub const UNREACHABLE_AFTER: u32 = 3;
+/// The column is INTEGER; a counter that large is "a very long outage", not a reason to overflow.
+pub const FAILURE_SATURATION: u32 = 1_000_000;
+/// A steady-state row is rewritten at most this often (spec section 10).
+pub const WRITE_REFRESH_SECS: i64 = 60;
+
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(Utc::now)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Unknown,
+    Healthy,
+    Degraded,
+    Unreachable,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Unknown => "unknown",
+            Status::Healthy => "healthy",
+            Status::Degraded => "degraded",
+            Status::Unreachable => "unreachable",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Status> {
+        match s {
+            "unknown" => Some(Status::Unknown),
+            "healthy" => Some(Status::Healthy),
+            "degraded" => Some(Status::Degraded),
+            "unreachable" => Some(Status::Unreachable),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observation {
+    Success,
+    /// The capability ANSWERED (a 4xx or an MCP error to a probe): healthy for breaker purposes, code kept (clarification (b)).
+    Reachable(String),
+    Failure(ErrorClass, Option<u16>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A real listing, call or hook: user-specific outcomes are ignored (spec 9.3).
+    Opportunistic,
+    /// The background prober: its identity is not a user, so an answer of any kind proves the server is up.
+    Probe,
+}
+
+/// The ONE place the transport-only rule lives (spec 6.2, 9.3).
+pub fn observe<T>(outcome: &anyhow::Result<T>, source: Source) -> Option<Observation> {
+    match outcome {
+        Ok(_) => Some(Observation::Success),
+        Err(e) => match (classify(e), source) {
+            (Some((class, status)), _) if class.advances() => {
+                Some(Observation::Failure(class, status))
+            }
+            (Some((class, status)), Source::Probe) => {
+                Some(Observation::Reachable(class.code(status)))
+            }
+            (Some(_), Source::Opportunistic) => None,
+            (None, Source::Probe) => Some(Observation::Failure(ErrorClass::Unclassified, None)),
+            (None, Source::Opportunistic) => None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthState {
+    pub status: Status,
+    pub consecutive_failures: u32,
+    pub last_ok_at: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+impl HealthState {
+    pub fn unknown() -> Self {
+        HealthState {
+            status: Status::Unknown,
+            consecutive_failures: 0,
+            last_ok_at: None,
+            last_checked_at: None,
+            last_error: None,
+        }
+    }
+
+    pub fn step(&self, obs: &Observation, now: DateTime<Utc>) -> HealthState {
+        let mut next = self.clone();
+        match obs {
+            Observation::Success => next.heal(now, None),
+            Observation::Reachable(code) => next.heal(now, Some(code.clone())),
+            Observation::Failure(class, status) => {
+                let code = class.code(*status);
+                next.consecutive_failures = self
+                    .consecutive_failures
+                    .saturating_add(1)
+                    .min(FAILURE_SATURATION);
+                next.last_checked_at = Some(now);
+                next.last_error = Some(code);
+                if next.consecutive_failures >= UNREACHABLE_AFTER {
+                    next.status = Status::Unreachable;
+                } else if next.consecutive_failures >= DEGRADED_AFTER {
+                    next.status = Status::Degraded;
+                }
+            }
+        }
+        next
+    }
+
+    fn heal(&mut self, now: DateTime<Utc>, last_error: Option<String>) {
+        self.status = Status::Healthy;
+        self.consecutive_failures = 0;
+        self.last_ok_at = Some(now);
+        self.last_checked_at = Some(now);
+        self.last_error = last_error;
+    }
+}
+
+/// What the last DB write decision recorded (the throttle's memory).
+#[derive(Debug, Clone)]
+struct Persisted {
+    at: DateTime<Utc>,
+    status: Status,
+    failures_bucket: u32,
+}
+
+/// Spec section 10: write on a state change, when `min(failures, 3)` changed (the first three failures persist; the
+/// saturated counter does not write per probe), when nothing was persisted yet (fresh or reset), or when the row is stale.
+fn write_due(persisted: Option<&Persisted>, state: &HealthState, now: DateTime<Utc>) -> bool {
+    let Some(p) = persisted else { return true };
+    p.status != state.status
+        || p.failures_bucket != state.consecutive_failures.min(UNREACHABLE_AFTER)
+        || now - p.at >= chrono::Duration::seconds(WRITE_REFRESH_SECS)
+}
+
+struct Entry {
+    state: HealthState,
+    /// Issued by `reset` from the handle's global counter; an observation carrying another epoch is dropped (SD5).
+    epoch: u64,
+    persisted: Option<Persisted>,
+}
+
+impl Entry {
+    fn unknown() -> Self {
+        Entry {
+            state: HealthState::unknown(),
+            epoch: 0,
+            persisted: None,
+        }
+    }
+
+    fn from_row(r: &HealthRow) -> Self {
+        let status = Status::parse(&r.status).unwrap_or(Status::Unknown);
+        let failures = u32::try_from(r.consecutive_failures)
+            .unwrap_or(0)
+            .min(FAILURE_SATURATION);
+        Entry {
+            state: HealthState {
+                status,
+                consecutive_failures: failures,
+                last_ok_at: r.last_ok_at,
+                last_checked_at: r.last_checked_at,
+                last_error: r.last_error.clone(),
+            },
+            epoch: 0,
+            persisted: Some(Persisted {
+                at: r.updated_at,
+                status,
+                failures_bucket: failures.min(UNREACHABLE_AFTER),
+            }),
+        }
+    }
+}
+
+fn row_of(name: &str, s: &HealthState, seq: i64, now: DateTime<Utc>) -> HealthRow {
+    HealthRow {
+        name: name.to_string(),
+        status: s.status.as_str().to_string(),
+        consecutive_failures: i32::try_from(s.consecutive_failures).unwrap_or(i32::MAX),
+        last_ok_at: s.last_ok_at,
+        last_checked_at: s.last_checked_at,
+        last_error: s.last_error.clone(),
+        seq,
+        updated_at: now,
+    }
+}
+
+struct Inner {
+    pool: Option<PgPool>,
+    clock: Clock,
+    entries: Mutex<HashMap<String, Entry>>,
+    writes: AtomicU64,
+    pending: AtomicU64,
+    /// Write ordering (Correction C2): handed out under the `entries` lock, so seq order == state order. Seeded from the
+    /// table's `max(seq)` on `load`, so a restarted process never issues a seq the table already refuses.
+    last_seq: AtomicI64,
+    /// Epoch source (review I4): globally monotonic across `reset`/`forget`, so a deleted-then-re-registered name can never
+    /// reuse an epoch an in-flight observation still carries.
+    next_epoch: AtomicU64,
+}
+
+/// The shared health handle (SD4). Cloning is cheap. `disabled()` is the default of every constructor except the
+/// coordinator binary's, so existing tests keep their behaviour.
+#[derive(Clone)]
+pub struct CapabilityHealth {
+    inner: Option<Arc<Inner>>,
+}
+
+impl CapabilityHealth {
+    pub fn disabled() -> Self {
+        CapabilityHealth { inner: None }
+    }
+
+    fn build(
+        pool: Option<PgPool>,
+        clock: Clock,
+        entries: HashMap<String, Entry>,
+        last_seq: i64,
+    ) -> Self {
+        CapabilityHealth {
+            inner: Some(Arc::new(Inner {
+                pool,
+                clock,
+                entries: Mutex::new(entries),
+                writes: AtomicU64::new(0),
+                pending: AtomicU64::new(0),
+                last_seq: AtomicI64::new(last_seq),
+                next_epoch: AtomicU64::new(0),
+            })),
+        }
+    }
+
+    pub fn new(pool: PgPool) -> Self {
+        Self::build(Some(pool), system_clock(), HashMap::new(), 0)
+    }
+
+    pub fn new_with_clock(pool: PgPool, clock: Clock) -> Self {
+        Self::build(Some(pool), clock, HashMap::new(), 0)
+    }
+
+    pub fn in_memory(clock: Clock) -> Self {
+        Self::build(None, clock, HashMap::new(), 0)
+    }
+
+    /// Restores every persisted row (spec 13): an `unreachable` capability stays hidden from the very first turn, a
+    /// `degraded` one keeps its failure count. A capability with no row is simply `unknown`.
+    pub async fn load(pool: PgPool) -> anyhow::Result<Self> {
+        let mut entries = HashMap::new();
+        let mut last_seq = 0;
+        for row in store::load_all(&pool).await? {
+            last_seq = last_seq.max(row.seq);
+            entries.insert(row.name.clone(), Entry::from_row(&row));
+        }
+        Ok(Self::build(Some(pool), system_clock(), entries, last_seq))
+    }
+
+    fn with_entries<R>(&self, f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> Option<R> {
+        let inner = self.inner.as_ref()?;
+        let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
+        Some(f(&mut map))
+    }
+
+    /// Memory only (no DB read per turn): the breaker's one question.
+    pub fn is_unreachable(&self, name: &str) -> bool {
+        self.with_entries(|m| {
+            m.get(name)
+                .is_some_and(|e| e.state.status == Status::Unreachable)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Read BEFORE dialling; pass it back with the observation (SD5).
+    pub fn epoch(&self, name: &str) -> u64 {
+        self.with_entries(|m| m.get(name).map_or(0, |e| e.epoch))
+            .unwrap_or(0)
+    }
+
+    pub fn snapshot(&self, name: &str) -> Option<HealthState> {
+        self.with_entries(|m| m.get(name).map(|e| e.state.clone()))
+            .flatten()
+    }
+
+    pub fn record_call<T>(&self, name: &str, epoch: u64, outcome: &anyhow::Result<T>) {
+        if let Some(obs) = observe(outcome, Source::Opportunistic) {
+            self.record(name, epoch, obs);
+        }
+    }
+
+    pub fn record(&self, name: &str, epoch: u64, obs: Observation) {
+        let Some(inner) = &self.inner else { return };
+        let now = (inner.clock)();
+        let write = {
+            let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = map.entry(name.to_string()).or_insert_with(Entry::unknown);
+            if entry.epoch != epoch {
+                return; // an observation of a superseded registration (SD5)
+            }
+            let before = entry.state.status;
+            let next = entry.state.step(&obs, now);
+            if next.status != before {
+                // Names and codes only (security invariant 1).
+                let (from, to) = (before.as_str(), next.status.as_str());
+                if next.status == Status::Healthy {
+                    tracing::info!(capability = ?name, from, to, "capability health changed");
+                } else {
+                    tracing::warn!(capability = ?name, from, to, last_error = ?next.last_error, "capability health changed");
+                }
+            }
+            entry.state = next;
+            if write_due(entry.persisted.as_ref(), &entry.state, now) {
+                entry.persisted = Some(Persisted {
+                    at: now,
+                    status: entry.state.status,
+                    failures_bucket: entry.state.consecutive_failures.min(UNREACHABLE_AFTER),
+                });
+                // Under the lock: seq order is state order, whatever order the spawned writes run in.
+                let seq = inner.last_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                Some(row_of(name, &entry.state, seq, now))
+            } else {
+                None
+            }
+        };
+        let Some(row) = write else { return };
+        inner.writes.fetch_add(1, Ordering::Relaxed);
+        let (Some(pool), Ok(handle)) = (inner.pool.clone(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        inner.pending.fetch_add(1, Ordering::SeqCst);
+        let inner = inner.clone();
+        handle.spawn(async move {
+            // Ordered by `seq` in SQL (SD6, Correction C2); a failure leaves the in-memory state standing.
+            if let Err(e) = store::upsert(&pool, &row).await {
+                tracing::warn!(error = ?e, capability = ?row.name, "persisting capability health failed; the in-memory state stands");
+            }
+            inner.pending.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    /// A manifest changed (or was created): back to `unknown`, observations of the old registration are dropped, and the
+    /// next observation writes. The PUT transaction already deleted the row.
+    pub fn reset(&self, name: &str) {
+        // Globally monotonic (review I4): deriving it from the current entry restarts at 1 after `forget`, so an
+        // observation read at epoch 1 BEFORE a delete would be accepted by the re-registered capability.
+        let Some(inner) = &self.inner else { return };
+        let epoch = inner.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        self.with_entries(|m| {
+            m.insert(
+                name.to_string(),
+                Entry {
+                    epoch,
+                    ..Entry::unknown()
+                },
+            );
+        });
+    }
+
+    /// The capability was deleted: drop its memory entry. ponytail: a late in-flight observation can re-create an
+    /// `unknown` entry at epoch 0 for the deleted name; a re-registration `reset`s it, and the upsert's EXISTS guard keeps
+    /// the table clean.
+    pub fn forget(&self, name: &str) {
+        self.with_entries(|m| m.remove(name));
+    }
+
+    #[doc(hidden)]
+    pub fn writes_started(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |i| i.writes.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: waits (at most 10 s) until every spawned write has finished.
+    #[doc(hidden)]
+    pub async fn wait_for_writes(&self) {
+        let Some(inner) = &self.inner else { return };
+        for _ in 0..1000 {
+            if inner.pending.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::{CapabilityError, ErrorClass};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct ManualClock(Arc<Mutex<DateTime<Utc>>>);
+    impl ManualClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Utc::now())))
+        }
+        fn advance(&self, secs: i64) {
+            *self.0.lock().unwrap() += chrono::Duration::seconds(secs);
+        }
+        fn clock(&self) -> Clock {
+            let t = self.0.clone();
+            Arc::new(move || *t.lock().unwrap())
+        }
+    }
+
+    fn typed(class: ErrorClass, status: Option<u16>) -> anyhow::Result<()> {
+        Err(CapabilityError::err(
+            class,
+            status,
+            "capability at http://u:p@h/mcp?token=abc answered HTTP",
+        ))
+    }
+
+    fn fail(c: ErrorClass, s: Option<u16>) -> Observation {
+        Observation::Failure(c, s)
+    }
+
+    #[test]
+    fn observe_table() {
+        use ErrorClass::*;
+        let ok: anyhow::Result<()> = Ok(());
+        // Ok (including a tools/call whose result had isError: true, SD3) is a success from either source.
+        assert_eq!(
+            observe(&ok, Source::Opportunistic),
+            Some(Observation::Success)
+        );
+        assert_eq!(observe(&ok, Source::Probe), Some(Observation::Success));
+        // Transport-level classes advance from either source.
+        for (c, s) in [
+            (ConnectRefused, None),
+            (Dns, None),
+            (Timeout, None),
+            (Tls, None),
+            (Connection, None),
+            (Http5xx, Some(503)),
+            (InvalidResponse, None),
+        ] {
+            assert_eq!(
+                observe(&typed(c, s), Source::Opportunistic),
+                Some(fail(c, s)),
+                "{c:?}"
+            );
+            assert_eq!(
+                observe(&typed(c, s), Source::Probe),
+                Some(fail(c, s)),
+                "{c:?}"
+            );
+        }
+        // User-specific classes: NO observation opportunistically (not recorded, not even last_checked_at) ...
+        assert_eq!(
+            observe(&typed(Http4xx, Some(401)), Source::Opportunistic),
+            None
+        );
+        assert_eq!(observe(&typed(McpError, None), Source::Opportunistic), None);
+        // ... but a probe that was ANSWERED is reachable, with the code kept (clarification (b)).
+        assert_eq!(
+            observe(&typed(Http4xx, Some(401)), Source::Probe),
+            Some(Observation::Reachable("http_401".into()))
+        );
+        assert_eq!(
+            observe(&typed(McpError, None), Source::Probe),
+            Some(Observation::Reachable("mcp_error".into()))
+        );
+        // Unclassified: ignored opportunistically, a failure of class `error` for the prober (SD2).
+        let untyped: anyhow::Result<()> = Err(anyhow::anyhow!("FakeCapability: unreachable"));
+        assert_eq!(observe(&untyped, Source::Opportunistic), None);
+        assert_eq!(
+            observe(&untyped, Source::Probe),
+            Some(fail(Unclassified, None))
+        );
+    }
+
+    #[test]
+    fn the_state_machine_walk() {
+        let t0 = Utc::now();
+        let s = HealthState::unknown();
+        assert_eq!(
+            (s.status, s.consecutive_failures, s.last_ok_at),
+            (Status::Unknown, 0, None)
+        );
+        let s = s.step(&Observation::Success, t0);
+        assert_eq!(
+            (
+                s.status,
+                s.consecutive_failures,
+                s.last_ok_at,
+                s.last_checked_at,
+                s.last_error.clone()
+            ),
+            (Status::Healthy, 0, Some(t0), Some(t0), None)
+        );
+        let t1 = t0 + chrono::Duration::seconds(30);
+        let s = s.step(&fail(ErrorClass::Http5xx, Some(503)), t1);
+        assert_eq!(
+            (s.status, s.consecutive_failures, s.last_error.as_deref()),
+            (Status::Degraded, 1, Some("http_503")),
+            "healthy -> degraded on the 1st failure"
+        );
+        assert_eq!(s.last_ok_at, Some(t0), "a failure keeps last_ok_at");
+        assert_eq!(s.last_checked_at, Some(t1));
+        let s = s.step(&fail(ErrorClass::Timeout, None), t1);
+        assert_eq!(
+            (s.status, s.consecutive_failures, s.last_error.as_deref()),
+            (Status::Degraded, 2, Some("timeout")),
+            "the 2nd failure leaves it degraded"
+        );
+        let s = s.step(&fail(ErrorClass::ConnectRefused, None), t1);
+        assert_eq!(
+            (s.status, s.consecutive_failures, s.last_error.as_deref()),
+            (Status::Unreachable, 3, Some("connect_refused")),
+            "degraded -> unreachable on the 3rd"
+        );
+        let t2 = t1 + chrono::Duration::seconds(30);
+        let s = s.step(&Observation::Success, t2);
+        assert_eq!(
+            (
+                s.status,
+                s.consecutive_failures,
+                s.last_error.clone(),
+                s.last_ok_at
+            ),
+            (Status::Healthy, 0, None, Some(t2)),
+            "any success heals from unreachable"
+        );
+    }
+
+    #[test]
+    fn a_failure_from_unknown_reaches_unreachable_on_the_third() {
+        let t = Utc::now();
+        let mut s = HealthState::unknown();
+        for (i, want) in [Status::Degraded, Status::Degraded, Status::Unreachable]
+            .into_iter()
+            .enumerate()
+        {
+            s = s.step(&fail(ErrorClass::Dns, None), t);
+            assert_eq!((s.status, s.consecutive_failures), (want, i as u32 + 1));
+        }
+        assert_eq!(
+            s.last_ok_at, None,
+            "never healthy, still unreachable after three failures"
+        );
+    }
+
+    #[test]
+    fn a_success_between_failures_resets_the_counter() {
+        let t = Utc::now();
+        let mut s = HealthState::unknown();
+        s = s.step(&fail(ErrorClass::Timeout, None), t);
+        s = s.step(&fail(ErrorClass::Timeout, None), t);
+        s = s.step(&Observation::Success, t);
+        s = s.step(&fail(ErrorClass::Timeout, None), t);
+        assert_eq!(
+            (s.status, s.consecutive_failures),
+            (Status::Degraded, 1),
+            "two + success + one is NOT three in a row"
+        );
+    }
+
+    #[test]
+    fn a_reachable_observation_is_healthy_with_the_code_recorded() {
+        let t = Utc::now();
+        let s = HealthState::unknown().step(&Observation::Reachable("http_401".into()), t);
+        assert_eq!(
+            (
+                s.status,
+                s.consecutive_failures,
+                s.last_error.as_deref(),
+                s.last_ok_at
+            ),
+            (Status::Healthy, 0, Some("http_401"), Some(t))
+        );
+    }
+
+    #[test]
+    fn the_failure_counter_saturates_and_never_overflows() {
+        let t = Utc::now();
+        let mut s = HealthState::unknown();
+        s.consecutive_failures = FAILURE_SATURATION;
+        s.status = Status::Unreachable;
+        let s = s.step(&fail(ErrorClass::Timeout, None), t);
+        assert_eq!(s.consecutive_failures, FAILURE_SATURATION);
+        let mut huge = HealthState::unknown();
+        huge.consecutive_failures = u32::MAX;
+        assert_eq!(
+            huge.step(&fail(ErrorClass::Timeout, None), t)
+                .consecutive_failures,
+            FAILURE_SATURATION,
+            "a hand-built state cannot overflow either"
+        );
+        assert!(
+            i32::try_from(FAILURE_SATURATION).is_ok(),
+            "the DB column is INTEGER"
+        );
+    }
+
+    #[test]
+    fn status_round_trips_its_database_spelling() {
+        for s in [
+            Status::Unknown,
+            Status::Healthy,
+            Status::Degraded,
+            Status::Unreachable,
+        ] {
+            assert_eq!(Status::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(Status::parse("HEALTHY"), None);
+        assert_eq!(Status::parse(""), None);
+    }
+
+    #[test]
+    fn write_due_table() {
+        let t = Utc::now();
+        let healthy = |f: u32| HealthState {
+            status: Status::Healthy,
+            consecutive_failures: f,
+            ..HealthState::unknown()
+        };
+        let p = |status, bucket| Persisted {
+            at: t,
+            status,
+            failures_bucket: bucket,
+        };
+        assert!(
+            write_due(None, &healthy(0), t),
+            "nothing persisted yet (fresh or reset): write"
+        );
+        let steady = p(Status::Healthy, 0);
+        assert!(
+            !write_due(
+                Some(&steady),
+                &healthy(0),
+                t + chrono::Duration::seconds(59)
+            ),
+            "same state within 60 s: no write"
+        );
+        assert!(
+            write_due(
+                Some(&steady),
+                &healthy(0),
+                t + chrono::Duration::seconds(60)
+            ),
+            "60 s stale: refresh"
+        );
+        let degraded = |f: u32| HealthState {
+            status: Status::Degraded,
+            consecutive_failures: f,
+            ..HealthState::unknown()
+        };
+        assert!(
+            write_due(Some(&steady), &degraded(1), t),
+            "a status change writes immediately"
+        );
+        // failures 1, 2, 3 each write (bucket changes); 4..n do not.
+        assert!(write_due(Some(&p(Status::Degraded, 1)), &degraded(2), t));
+        assert!(write_due(
+            Some(&p(Status::Degraded, 2)),
+            &HealthState {
+                status: Status::Unreachable,
+                consecutive_failures: 3,
+                ..HealthState::unknown()
+            },
+            t
+        ));
+        let unreachable = |f: u32| HealthState {
+            status: Status::Unreachable,
+            consecutive_failures: f,
+            ..HealthState::unknown()
+        };
+        for f in 4..50 {
+            assert!(
+                !write_due(
+                    Some(&p(Status::Unreachable, 3)),
+                    &unreachable(f),
+                    t + chrono::Duration::seconds(1)
+                ),
+                "failure {f}: the saturated bucket does not write per probe"
+            );
+        }
+    }
+
+    #[test]
+    fn rapid_observations_write_at_most_once_per_window() {
+        let m = ManualClock::new();
+        let h = CapabilityHealth::in_memory(m.clock());
+        let e = h.epoch("docs");
+        for _ in 0..200 {
+            h.record("docs", e, Observation::Success);
+        }
+        assert_eq!(
+            h.writes_started(),
+            1,
+            "200 successes inside one window: one write"
+        );
+        m.advance(59);
+        h.record("docs", e, Observation::Success);
+        assert_eq!(h.writes_started(), 1);
+        m.advance(2);
+        h.record("docs", e, Observation::Success);
+        assert_eq!(h.writes_started(), 2, "61 s later the row is refreshed");
+        h.record("docs", e, fail(ErrorClass::Http5xx, Some(503)));
+        assert_eq!(h.writes_started(), 3, "a state change is immediate");
+    }
+
+    #[test]
+    fn a_stale_epoch_observation_is_dropped() {
+        let h = CapabilityHealth::in_memory(system_clock());
+        let before = h.epoch("docs");
+        h.reset("docs"); // a re-PUT happened while a probe of the OLD endpoint was in flight
+        for _ in 0..3 {
+            h.record("docs", before, fail(ErrorClass::ConnectRefused, None));
+        }
+        assert!(
+            !h.is_unreachable("docs"),
+            "observations of the old endpoint must not poison the new one"
+        );
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Unknown);
+        // Positive control: the same observations with the CURRENT epoch count.
+        let now = h.epoch("docs");
+        assert_ne!(now, before);
+        for _ in 0..3 {
+            h.record("docs", now, fail(ErrorClass::ConnectRefused, None));
+        }
+        assert!(h.is_unreachable("docs"));
+    }
+
+    #[test]
+    fn a_stale_epoch_survives_neither_forget_nor_reregistration() {
+        // Review I4: delete + re-register must not restart the epoch at a value an in-flight observation already holds.
+        let h = CapabilityHealth::in_memory(system_clock());
+        h.reset("docs");
+        let old = h.epoch("docs"); // a probe read this, then dialled the OLD registration
+        h.forget("docs"); // the capability was deleted ...
+        h.reset("docs"); // ... and re-registered under the same name
+        assert_ne!(h.epoch("docs"), old, "an epoch is never reused");
+        for _ in 0..3 {
+            h.record("docs", old, fail(ErrorClass::ConnectRefused, None)); // the old probe finally reports
+        }
+        assert!(
+            !h.is_unreachable("docs"),
+            "the stale observation is dropped, not counted against the new registration"
+        );
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Unknown);
+    }
+
+    #[test]
+    fn reset_returns_to_unknown_and_the_first_observation_after_it_writes() {
+        let m = ManualClock::new();
+        let h = CapabilityHealth::in_memory(m.clock());
+        let e = h.epoch("docs");
+        h.record("docs", e, Observation::Success);
+        assert_eq!(h.writes_started(), 1);
+        h.reset("docs");
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Unknown);
+        h.record("docs", h.epoch("docs"), Observation::Success);
+        assert_eq!(
+            h.writes_started(),
+            2,
+            "throttle bookkeeping was cleared: no stale 'already persisted'"
+        );
+    }
+
+    #[test]
+    fn the_breaker_selects_only_unreachable_and_disabled_never_hides() {
+        let h = CapabilityHealth::in_memory(system_clock());
+        let e = h.epoch("x");
+        assert!(!h.is_unreachable("x"), "unknown is dialled");
+        assert!(
+            !h.is_unreachable("never-seen"),
+            "a capability with no entry is unknown, never hidden"
+        );
+        h.record("x", e, fail(ErrorClass::Timeout, None));
+        assert!(!h.is_unreachable("x"), "degraded is dialled");
+        h.record("x", e, fail(ErrorClass::Timeout, None));
+        h.record("x", e, fail(ErrorClass::Timeout, None));
+        assert!(h.is_unreachable("x"));
+        h.record("x", e, Observation::Success);
+        assert!(!h.is_unreachable("x"), "healthy is dialled");
+        let off = CapabilityHealth::disabled();
+        for _ in 0..10 {
+            off.record("x", 0, fail(ErrorClass::Timeout, None));
+        }
+        assert!(
+            !off.is_unreachable("x"),
+            "disabled records nothing and never opens the breaker"
+        );
+        assert_eq!(off.epoch("x"), 0);
+        assert_eq!(off.snapshot("x"), None);
+    }
+
+    #[test]
+    fn forget_drops_the_entry() {
+        let h = CapabilityHealth::in_memory(system_clock());
+        let e = h.epoch("x");
+        for _ in 0..3 {
+            h.record("x", e, fail(ErrorClass::Timeout, None));
+        }
+        assert!(h.is_unreachable("x"));
+        h.forget("x");
+        assert!(!h.is_unreachable("x"));
+        assert_eq!(h.snapshot("x"), None);
+    }
+}
