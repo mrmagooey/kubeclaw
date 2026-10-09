@@ -240,8 +240,8 @@ impl HttpMcpClient {
         // Streamed rather than `resp.text()` so the cap is enforced as bytes
         // arrive, not after they have already been buffered -- checking the
         // length of a String you have already built does not bound anything.
-        let mut body_bytes: Vec<u8> = Vec::new();
-        {
+        let body_read: anyhow::Result<String> = async {
+            let mut body_bytes: Vec<u8> = Vec::new();
             use futures::StreamExt;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
@@ -265,25 +265,22 @@ impl HttpMcpClient {
                 }
                 body_bytes.extend_from_slice(&chunk);
             }
+            String::from_utf8(body_bytes).map_err(|e| {
+                invalid(format!(
+                    "capability response from {endpoint} was not valid UTF-8: {e}"
+                ))
+            })
         }
-        let body_text = String::from_utf8(body_bytes).map_err(|e| {
-            invalid(format!(
-                "capability response from {endpoint} was not valid UTF-8: {e}"
-            ))
-        })?;
+        .await;
 
         if client_error {
-            // A 4xx is user-specific (spec 5.3): keep a JSON-RPC error text for the model, classify by status only.
-            let rpc_message = serde_json::from_str::<serde_json::Value>(&body_text)
+            // A 4xx is user-specific (spec 5.3): it is Http4xx by status ONLY. Any failure reading its body
+            // (oversize, non-UTF-8, reset, timeout) just means "no JSON-RPC message"; it must never become a class
+            // that advances the breaker, or one user's 4xx could hide a capability from everyone.
+            let rpc_message = body_read
                 .ok()
-                .and_then(|v| {
-                    v.get("error").map(|e| {
-                        e.get("message")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("capability returned a JSON-RPC error with no message")
-                            .to_string()
-                    })
-                });
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| rpc_error_message(&v));
             let message = match rpc_message {
                 Some(m) => format!("capability {endpoint} returned a JSON-RPC error: {m}"),
                 None => format!("capability at {endpoint} answered HTTP {status}"),
@@ -305,6 +302,7 @@ impl HttpMcpClient {
         // so a test server emitting SSE cannot always be trusted to carry
         // the header a real capability would. Body-shape is the ground
         // truth either way.
+        let body_text = body_read?;
         let trimmed = body_text.trim_start();
         let looks_like_sse = content_type.contains("text/event-stream")
             || trimmed.starts_with("data:")
@@ -319,11 +317,7 @@ impl HttpMcpClient {
             })?
         };
 
-        if let Some(error) = envelope.get("error") {
-            let message = error
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("capability returned a JSON-RPC error with no message");
+        if let Some(message) = rpc_error_message(&envelope) {
             return Err(CapabilityError::err(
                 ErrorClass::McpError,
                 None,
@@ -402,6 +396,16 @@ fn io_holds_rustls(io: &std::io::Error) -> bool {
         };
     }
     false
+}
+
+/// The `error.message` of a JSON-RPC envelope carrying an `error` member (a fixed text when it has no message).
+fn rpc_error_message(envelope: &serde_json::Value) -> Option<String> {
+    envelope.get("error").map(|e| {
+        e.get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("capability returned a JSON-RPC error with no message")
+            .to_string()
+    })
 }
 
 fn invalid(message: String) -> anyhow::Error {

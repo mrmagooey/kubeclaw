@@ -867,3 +867,102 @@ async fn a_reset_mid_body_is_connection() {
         (ErrorClass::Connection, "connection")
     );
 }
+
+#[tokio::test]
+async fn a_4xx_whose_body_cannot_be_read_is_still_http4xx() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // oversize (> 1 MiB), non-UTF-8: still the user-specific class, never InvalidResponse
+    let s = mock_with(401, &"x".repeat(1024 * 1024 + 16)).await;
+    let (class, st, _, _) = failure_of(&client(), &s.uri()).await;
+    assert_eq!(
+        (class, st),
+        (ErrorClass::Http4xx, Some(401)),
+        "oversize 4xx body"
+    );
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(403).set_body_bytes(vec![0xff, 0xfe, 0xfd]))
+        .mount(&server)
+        .await;
+    let (class, st, _, _) = failure_of(&client(), &server.uri()).await;
+    assert_eq!(
+        (class, st),
+        (ErrorClass::Http4xx, Some(403)),
+        "non-UTF-8 4xx body"
+    );
+    // body fails mid-stream
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 1000\r\n\r\npartial")
+                    .await;
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+    let (class, st, code, _) = failure_of(&client(), &format!("http://127.0.0.1:{port}/mcp")).await;
+    assert_eq!(
+        (class, st, code.as_str()),
+        (ErrorClass::Http4xx, Some(403), "http_403"),
+        "mid-stream failure"
+    );
+}
+
+#[tokio::test]
+async fn notify_task_ended_failures_are_typed() {
+    let server = mock_with(503, "x").await;
+    // initialize itself answers 503 here, so the failure is the 5xx class
+    let e = client()
+        .notify_task_ended(&server.uri(), "tok", "ext", "failed")
+        .await
+        .unwrap_err();
+    assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
+    // initialize ok, the notification itself refused with 404
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
+    )
+    .mount(&server)
+    .await;
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "notifications/cancelled"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(404))
+    .mount(&server)
+    .await;
+    let e = client()
+        .notify_task_ended(&server.uri(), "tok", "ext", "failed")
+        .await
+        .unwrap_err();
+    assert_eq!(classify(&e), Some((ErrorClass::Http4xx, Some(404))));
+    // connection refused on the notification path
+    let port = {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let e = client()
+        .notify_task_ended(
+            &format!("http://127.0.0.1:{port}/mcp"),
+            "tok",
+            "ext",
+            "failed",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(classify(&e), Some((ErrorClass::ConnectRefused, None)));
+}
