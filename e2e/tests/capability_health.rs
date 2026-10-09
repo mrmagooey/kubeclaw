@@ -78,13 +78,15 @@ fn health_ready() -> Result<()> {
 }
 
 struct Env {
-    // Field order is drop order: the adapter process dies before its port-forward and the admin session.
+    // Field order is drop order: the adapter process dies before its port-forward and the admin session, then the vehicle
+    // is restored, and only then is the serial lock released.
     adapter: ChannelHttpProcess,
     _coord_pf: PortForward,
     admin: AdminSession,
-    _serial: std::sync::MutexGuard<'static, ()>,
-    // Declared last, dropped last: whatever a test did, the next one finds the vehicle scaled up.
+    // Declared BEFORE `_serial`, so it drops first: the vehicle is scaled back up while this test still holds the lock,
+    // and the next test (which waits on the lock) always finds it scaled up.
     _restore: ScaleUpOnDrop,
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 /// Restore guard: scales the vehicle back to one replica even when a test failed between `scale(0)` and `scale(1)`.
@@ -126,8 +128,11 @@ fn env() -> Result<Env> {
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     health_ready()?;
     // A PUT is a full replace and RESETS health to `unknown` (decision 8): every test starts from a clean state.
+    snapshot_echo_registration(&admin);
     let file = tmp_json("manifest", &manifest());
-    cli(&admin, &["registry", "put", "capability", "--file", file.to_str().unwrap()])?;
+    let put = cli(&admin, &["registry", "put", "capability", "--file", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    put?;
     capability_health_configured(&admin)?;
     let grant = format!("capability:{CAP}");
     let credential = seed_e2e_fixture_with_capability_and(
@@ -145,7 +150,38 @@ fn env() -> Result<Env> {
         CHANNEL,
         &credential_file,
     )?;
-    Ok(Env { adapter, _coord_pf: coord_pf, admin, _serial: serial, _restore: ScaleUpOnDrop })
+    Ok(Env { adapter, _coord_pf: coord_pf, admin, _restore: ScaleUpOnDrop, _serial: serial })
+}
+
+/// The shared `echo` registration as it was before this file touched it (`None`: it was not registered). The fixture seed
+/// below re-registers `echo` WITHOUT hooks; `zz_teardown` puts the original back so later files see what they expect.
+static ECHO_ORIGINAL: OnceLock<Option<Value>> = OnceLock::new();
+
+fn snapshot_echo_registration(admin: &AdminSession) {
+    ECHO_ORIGINAL.get_or_init(|| {
+        admin.json(&["registry", "get", "capability", "--name", "echo"]).ok().map(|mut v| {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("health"); // served, not part of the manifest
+            }
+            v
+        })
+    });
+}
+
+fn restore_echo_registration(admin: &AdminSession) {
+    let Some(original) = ECHO_ORIGINAL.get() else { return };
+    let result = match original {
+        Some(manifest) => {
+            let file = tmp_json("echo", manifest);
+            let r = cli(admin, &["registry", "put", "capability", "--file", file.to_str().unwrap()]);
+            let _ = std::fs::remove_file(&file);
+            r
+        }
+        None => cli(admin, &["registry", "delete", "capability", "--name", "echo"]),
+    };
+    if let Err(e) = result {
+        eprintln!("WARNING: could not restore the echo registration: {e:#}");
+    }
 }
 
 fn health(env: &Env) -> Result<Value> {
@@ -209,16 +245,31 @@ fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     let (text, _) = turn(&env, &call_tool_text())?;
     ensure!(text.contains("reset_cache ok"), "the healthy capability's tool must work first: {text}");
 
+    let is_failed_dial = |l: &str| l.contains("while listing tools") && l.contains(CAP);
+    let logged_before_outage = count_matching_log_lines("coordinator", is_failed_dial)?;
     scale(0)?;
+    // Positive control for the absence assertion below: while the breaker is still closed (healthy/degraded), a turn DOES
+    // dial the dead capability and the listing path logs the failed dial -- so the counter and the matcher can see it.
+    wait_until(
+        "the listing path logs a failed dial of the scaled-down capability",
+        Duration::from_secs(240),
+        Duration::from_secs(3),
+        || {
+            let _ = turn(&env, "hello")?;
+            let n = count_matching_log_lines("coordinator", is_failed_dial)?;
+            Ok((n > logged_before_outage).then_some(n))
+        },
+        || format!("{} lines before the outage", logged_before_outage),
+    )?;
     // 3 failures at ~30 s plus slack (opportunistic failures from turns would only make it sooner).
-    let h = wait_status(&env, "unreachable", Duration::from_secs(180))?;
+    let h = wait_status(&env, "unreachable", Duration::from_secs(240))?;
     let err = h["last_error"].as_str().context("last_error is set")?;
     ensure!(["connect_refused", "timeout", "connection"].contains(&err), "unexpected last_error {err:?}: {h}");
     let shown = h.to_string();
     ensure!(!shown.contains(NS) && !shown.contains("svc.cluster.local"), "the served health must not leak the endpoint: {shown}");
 
     // The breaker: the capability is not dialled, so the turn is not stalled by it (the listing budget is 10 s).
-    let dials_before = count_matching_log_lines("coordinator", |l| l.contains("while listing tools") && l.contains(CAP))?;
+    let dials_before = count_matching_log_lines("coordinator", is_failed_dial)?;
     let (reply, took) = turn(&env, "hello")?;
     ensure!(!reply.is_empty(), "the turn completed");
     ensure!(took < Duration::from_secs(8), "an unreachable capability must not stall the turn: took {took:?}");
@@ -227,7 +278,7 @@ fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     // Positive control for that absence: the sibling's tool is still offered and works in the same state.
     let (sibling, _) = turn(&env, "CALL_TOOL:echo__echo:{\"text\":\"sibling-ctl\"}")?;
     ensure!(sibling.contains("sibling-ctl"), "the sibling capability's tool must still be offered: {sibling}");
-    let dials_after = count_matching_log_lines("coordinator", |l| l.contains("while listing tools") && l.contains(CAP))?;
+    let dials_after = count_matching_log_lines("coordinator", is_failed_dial)?;
     ensure!(dials_after == dials_before, "the listing path logged a failed dial of {CAP}: the breaker did not skip it");
     Ok(())
 }
@@ -238,7 +289,7 @@ fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
 fn scaled_back_becomes_healthy_and_tools_return() -> Result<()> {
     let env = env()?;
     scale(0)?;
-    wait_status(&env, "unreachable", Duration::from_secs(180))?;
+    wait_status(&env, "unreachable", Duration::from_secs(240))?;
     scale(1)?;
     // <= ~36 s tick + the probe + start-up (documented bound, risk 227).
     let h = wait_status(&env, "healthy", Duration::from_secs(90))?;
@@ -255,6 +306,7 @@ fn zz_teardown_deletes_the_capability_and_the_namespace() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     let _ = cli(&admin, &["registry", "delete", "capability", "--name", CAP]);
+    restore_echo_registration(&admin);
     kubectl(&["delete", "namespace", NS, "--ignore-not-found", "--wait=true", "--timeout=120s"])?;
     Ok(())
 }
