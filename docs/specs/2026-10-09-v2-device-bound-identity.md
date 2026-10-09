@@ -1,10 +1,12 @@
 # KubeClaw v2 — device-bound channel identity (interface gap G7)
 
-STATUS: Design study — not implemented; implementation gated on the user decision in section 1 and on a third-party device-bound adapter needing it (roadmap). Approved decision log: auto-develop round 2 (round 1 rejected, round 2 approved, 2026-10-09). Base: `v2` @ `7259b2a7` (G6c merged). Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G7 row line 42: "design study"; line 52: "G7 is a design study, not code, until a third party needs it"). No product code, no migration and no proto change ships with this document.
+STATUS: Approved for implementation. User decision (2026-10-09, verbatim): "Yes their own trust levels" — option A (`adapter_attested` + protected `attested-ceiling`). Implementation proceeds on `feat/device-bound-identity`; the reference device vehicle stands in for the third-party adapter. Approved decision log: auto-develop round 2 (round 1 rejected, round 2 approved, 2026-10-09). Base: `v2` @ `7259b2a7` (G6c merged). Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G7 row line 42: "design study"; line 52: "G7 is a design study, not code, until a third party needs it"). No product code, no migration and no proto change ships with this document.
 
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (trust tiers), `docs/specs/2026-09-29-v2-unverified-ceiling.md` (U1-U9, which this study generalises), `docs/channel-adapter-guide.md` (the adapter contract), the channel verification schemes (migration 0014, M2d, signed-webhook spec `docs/specs/2026-10-01-v2-signed-webhook.md`), G5a turn control (`docs/specs/2026-10-05-v2-turn-control.md`).
 
 ## 1. The decision for the user
+
+**Decided 2026-10-09: option A.** The user answered "Yes their own trust levels".
 
 **One question; everything else in this study is mechanical once it is answered.**
 
