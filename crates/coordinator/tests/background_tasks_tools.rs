@@ -380,6 +380,7 @@ async fn visible_names(pool: &PgPool, ctx: &TurnContext) -> Vec<String> {
         &none,
         None,
         std::time::Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .unwrap()

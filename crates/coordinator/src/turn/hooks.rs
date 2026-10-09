@@ -181,6 +181,10 @@ pub async fn run_hooks(
     // unbounded-turn-cost class of 9d1acd0 multiplied by capability count,
     // and it was fixed on the tool-listing path one task earlier; leaving
     // the sibling path serial would reintroduce it by a different door.
+    let epochs: Vec<u64> = to_call
+        .iter()
+        .map(|(row, _, _)| deps.health.epoch(&row.name))
+        .collect();
     let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation)| {
         deps.capabilities.call_tool(
             &row.endpoint,
@@ -207,7 +211,12 @@ pub async fn run_hooks(
         }
     };
 
-    for ((row, _token, _delegation), result) in to_call.into_iter().zip(results) {
+    for (((row, _token, _delegation), result), epoch) in
+        to_call.into_iter().zip(results).zip(epochs)
+    {
+        // Spec 9.1 site 3: an `Ok` with `is_error` is still a success signal (the server answered), although the hook
+        // itself is treated as failed below.
+        deps.health.record_call(&row.name, epoch, &result);
         let outcome = result.and_then(|call| {
             if call.is_error {
                 anyhow::bail!("capability returned isError: true");

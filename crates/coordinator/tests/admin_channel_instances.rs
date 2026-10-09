@@ -249,6 +249,7 @@ async fn spawn_channel_grpc(
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     });
     let service = ChannelServiceImpl::new(registry, deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

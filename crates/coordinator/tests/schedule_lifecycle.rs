@@ -477,6 +477,7 @@ async fn visible(pool: &PgPool, ctx: &kubeclaw_coordinator::turn::TurnContext) -
         &none,
         None,
         std::time::Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .unwrap()

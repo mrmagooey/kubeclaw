@@ -219,6 +219,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     }
 }
 
@@ -531,6 +532,7 @@ async fn read_message_is_absent_without_a_grant_and_present_once_granted() {
         &capabilities,
         None,
         Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .expect("visible_tool_list");
@@ -548,6 +550,7 @@ async fn read_message_is_absent_without_a_grant_and_present_once_granted() {
         &capabilities,
         None,
         Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .expect("visible_tool_list");

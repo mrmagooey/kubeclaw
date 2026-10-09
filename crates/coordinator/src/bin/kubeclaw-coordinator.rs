@@ -586,6 +586,12 @@ async fn run_server_inner(
     let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
         config.turn_max,
     ));
+    // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
+    // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
+    // and the prober.
+    let health = kubeclaw_coordinator::capability::health::CapabilityHealth::load(pool.clone())
+        .await
+        .context("loading capability health")?;
     let deps = Arc::new(TurnDeps {
         background: Arc::new(BackgroundJobs::new(config.background.clone())),
         pool: pool.clone(),
@@ -605,6 +611,7 @@ async fn run_server_inner(
         oidc,
         matrix,
         signed_webhook,
+        health: health.clone(),
     });
 
     // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
@@ -619,6 +626,7 @@ async fn run_server_inner(
             &broker_bare_base_url,
         )?
         .with_capabilities(capabilities.clone())
+        .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_token_reviewer(Arc::new(
             kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
@@ -667,6 +675,18 @@ async fn run_server_inner(
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
+
+    // G6c: the background capability prober (one initialize + tools/list per capability per ~30 s; stops on shutdown).
+    tokio::spawn(
+        kubeclaw_coordinator::capability::probe::run_capability_prober(
+            pool.clone(),
+            health.clone(),
+            capabilities.clone(),
+            keyring.clone(),
+            kubeclaw_coordinator::capability::probe::ProbeConfig::default(),
+            shutdown.clone(),
+        ),
+    );
 
     // M2d follow-ups #3: `inbound_seen` (Matrix/M7 dedupe) otherwise grows
     // without bound. Its own `pool` handle, not `deps.pool.clone()` through
@@ -2093,6 +2113,27 @@ mod tests {
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }
+    }
+
+    /// Lesson of "workspace tests mask startup panics": the health handle must be loaded before the first listener, shared
+    /// with the turn loop and the gateway, and the prober must be spawned. (Task 6 adds the admin surface to this pin.)
+    #[test]
+    fn main_loads_capability_health_wires_it_and_spawns_the_prober() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        for needle in [
+            "CapabilityHealth::load(pool.clone())",
+            "health: health.clone(),",
+            ".with_health(health.clone())",
+            "capability::probe::run_capability_prober(",
+        ] {
+            assert!(main_src.contains(needle), "main lost: {needle}");
+        }
+        assert!(
+            main_src.find("CapabilityHealth::load").unwrap()
+                < main_src.find("let deps = Arc::new(TurnDeps").unwrap(),
+            "the handle is loaded before anything can serve"
+        );
     }
 
     /// Follow-up fix: a failure on the SECOND attachment (after the first

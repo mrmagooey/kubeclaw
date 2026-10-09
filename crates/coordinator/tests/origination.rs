@@ -910,6 +910,7 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
         &no_capabilities,
         None,
         std::time::Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .expect("visible_tool_list for authorized principal");
@@ -935,6 +936,7 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
         &no_capabilities,
         None,
         std::time::Duration::from_secs(60),
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     )
     .await
     .expect("visible_tool_list for unauthorized principal");

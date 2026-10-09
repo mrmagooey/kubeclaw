@@ -208,6 +208,7 @@ pub fn test_deps(pool: PgPool) -> TurnDeps {
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
         pool,
     }
 }

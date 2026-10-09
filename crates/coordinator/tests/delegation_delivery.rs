@@ -252,6 +252,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let conv = load_or_create_conversation(&pool, "chan-dd", "thread-dd")
         .await

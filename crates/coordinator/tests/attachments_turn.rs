@@ -238,6 +238,7 @@ fn test_deps_with_window(
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     }
 }
 
@@ -832,6 +833,7 @@ fn workspace_test_deps(
         oidc: None,
         matrix: None,
         signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     }
 }
 

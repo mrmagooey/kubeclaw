@@ -1,18 +1,34 @@
 //! G6c capability health, integration level (docs/specs/2026-10-08-v2-capability-health.md section 15.2): real Postgres,
 //! the real handle, later tasks add the prober, the breaker and the admin routes to this file.
+mod common;
+
 use chrono::{DateTime, Utc};
+use common::{
+    grant_both, grant_role, insert_channel, insert_user, seed_capability, test_deps, tool, turn_ctx,
+};
 use kubeclaw_broker::KeyRing;
-use kubeclaw_coordinator::capability::health::{CapabilityHealth, Clock, Observation, Status};
+use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_coordinator::capability::health::{
+    system_clock, CapabilityHealth, Clock, Observation, Status,
+};
 use kubeclaw_coordinator::capability::probe::{probe_once, run_capability_prober, ProbeConfig};
 use kubeclaw_coordinator::capability::ErrorClass;
-use kubeclaw_coordinator::{FakeCapability, HttpMcpClient};
+use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::live::LiveTurns;
+use kubeclaw_coordinator::turn::tools::visible_tool_list;
+use kubeclaw_coordinator::turn::TurnContext;
+use kubeclaw_coordinator::{run_turn, CallResult, CapabilityClient, FakeCapability, HttpMcpClient};
+use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::capability_health as store;
 use kubeclaw_store::registry::{put_capability, CapabilityManifest};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 use wiremock::{matchers::method, Mock, MockServer, Respond, ResponseTemplate};
 
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
@@ -535,4 +551,567 @@ async fn the_prober_loop_probes_and_stops_on_shutdown() {
         .unwrap();
     health.wait_for_writes().await;
     assert_eq!(health.snapshot("loop").unwrap().status, Status::Healthy);
+}
+
+// ---------- the breaker and the five signals (Task 5) ----------
+
+const TTL: Duration = Duration::from_secs(60);
+
+/// Registers `(name, endpoint)` capabilities, a user granted all of them (grants AND channel ceiling), and a pinned context.
+async fn world(
+    pool: &PgPool,
+    caps: &[(String, String)],
+) -> (TurnContext, SqlPolicyEngine, KeyRing) {
+    let principal = insert_user(pool, "alice").await;
+    insert_channel(pool, "chan").await;
+    for (name, endpoint) in caps {
+        seed_capability(pool, name, endpoint, &[]).await;
+        grant_both(pool, &principal, "chan", &format!("capability:{name}")).await;
+    }
+    let ctx = turn_ctx(pool, principal, "chan", "thread-1").await;
+    (
+        ctx,
+        SqlPolicyEngine::new(pool.clone()),
+        KeyRing::generate("k1"),
+    )
+}
+
+fn fake_endpoints(names: &[&str]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|n| (n.to_string(), format!("http://{n}.test/mcp")))
+        .collect()
+}
+
+async fn list_names(
+    pool: &PgPool,
+    policy: &SqlPolicyEngine,
+    ctx: &TurnContext,
+    client: &dyn CapabilityClient,
+    ring: &KeyRing,
+    health: &CapabilityHealth,
+) -> Vec<String> {
+    let mut names: Vec<String> =
+        visible_tool_list(pool, policy, ctx, &[], client, Some(ring), TTL, health)
+            .await
+            .expect("a capability outage never fails the listing")
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+    names.sort();
+    names
+}
+
+fn dialled(fake: &FakeCapability) -> Vec<String> {
+    let mut e: Vec<String> = fake
+        .calls()
+        .into_iter()
+        .map(|(endpoint, _, _)| endpoint)
+        .collect();
+    e.sort();
+    e.dedup();
+    e
+}
+
+fn mark_unreachable(health: &CapabilityHealth, name: &str) {
+    let e = health.epoch(name);
+    for _ in 0..3 {
+        health.record(name, e, Observation::Failure(ErrorClass::Timeout, None));
+    }
+    assert!(health.is_unreachable(name));
+}
+
+#[tokio::test]
+async fn the_turn_listing_skips_an_unreachable_capability_and_never_dials_it() {
+    let (pool, _c) = test_pool().await;
+    let (ctx, policy, ring) = world(&pool, &fake_endpoints(&["up", "down"])).await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    // Positive control: with both healthy/unknown, both are listed and both are dialled.
+    let all = FakeCapability::new(vec![tool("search")], HashMap::new());
+    assert_eq!(
+        list_names(&pool, &policy, &ctx, &all, &ring, &health).await,
+        vec!["down__search", "up__search"]
+    );
+    assert_eq!(
+        dialled(&all),
+        vec!["http://down.test/mcp", "http://up.test/mcp"]
+    );
+
+    mark_unreachable(&health, "down");
+    let fresh = FakeCapability::new(vec![tool("search")], HashMap::new());
+    let started = std::time::Instant::now();
+    assert_eq!(
+        list_names(&pool, &policy, &ctx, &fresh, &ring, &health).await,
+        vec!["up__search"],
+        "its tools are absent"
+    );
+    assert_eq!(
+        dialled(&fresh),
+        vec!["http://up.test/mcp"],
+        "ZERO requests to the unreachable capability"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "no stall: {:?}",
+        started.elapsed()
+    );
+    // No identity token was minted for it either (SD9): the fake saw exactly one token, for `up`.
+    assert_eq!(fresh.calls().len(), 1);
+    // `disabled()` never hides anything.
+    let off = FakeCapability::new(vec![tool("search")], HashMap::new());
+    list_names(
+        &pool,
+        &policy,
+        &ctx,
+        &off,
+        &ring,
+        &CapabilityHealth::disabled(),
+    )
+    .await;
+    assert_eq!(dialled(&off).len(), 2);
+}
+
+#[tokio::test]
+async fn degraded_and_unknown_capabilities_are_still_dialled() {
+    let (pool, _c) = test_pool().await;
+    let (ctx, policy, ring) = world(&pool, &fake_endpoints(&["deg", "unk"])).await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let e = health.epoch("deg");
+    for _ in 0..2 {
+        health.record("deg", e, Observation::Failure(ErrorClass::Timeout, None));
+    }
+    assert_eq!(health.snapshot("deg").unwrap().status, Status::Degraded);
+    let fake = FakeCapability::new(vec![tool("search")], HashMap::new());
+    assert_eq!(
+        list_names(&pool, &policy, &ctx, &fake, &ring, &health).await,
+        vec!["deg__search", "unk__search"]
+    );
+    assert_eq!(dialled(&fake).len(), 2);
+}
+
+#[tokio::test]
+async fn user_specific_failures_never_hide_a_capability_but_three_503s_do() {
+    let (pool, _c) = test_pool().await;
+    // A real wiremock capability behind the real HttpMcpClient: the whole path from the wire to the breaker.
+    let server = MockServer::start().await;
+    let switch = Arc::new(AtomicU16::new(200));
+    Mock::given(method("POST"))
+        .respond_with(Toggle(switch.clone()))
+        .mount(&server)
+        .await;
+    let (ctx, policy, ring) = world(&pool, &[("live".to_string(), server.uri())]).await;
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    let health = CapabilityHealth::in_memory(system_clock());
+    assert_eq!(
+        list_names(&pool, &policy, &ctx, &client, &ring, &health).await,
+        vec!["live__search"]
+    );
+    let baseline = health.snapshot("live").unwrap();
+    assert_eq!(baseline.status, Status::Healthy);
+
+    switch.store(403, Ordering::SeqCst);
+    for _ in 0..10 {
+        assert!(list_names(&pool, &policy, &ctx, &client, &ring, &health)
+            .await
+            .is_empty());
+    }
+    assert_eq!(
+        health.snapshot("live").unwrap(),
+        baseline,
+        "ten user-specific 403s changed NOTHING, not even last_checked_at"
+    );
+
+    switch.store(503, Ordering::SeqCst);
+    list_names(&pool, &policy, &ctx, &client, &ring, &health).await;
+    assert_eq!(health.snapshot("live").unwrap().status, Status::Degraded);
+    list_names(&pool, &policy, &ctx, &client, &ring, &health).await;
+    list_names(&pool, &policy, &ctx, &client, &ring, &health).await;
+    assert!(
+        health.is_unreachable("live"),
+        "clarification (c): three failed turns hide it"
+    );
+
+    let before = server.received_requests().await.unwrap().len();
+    let started = std::time::Instant::now();
+    assert!(list_names(&pool, &policy, &ctx, &client, &ring, &health)
+        .await
+        .is_empty());
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        before,
+        "the 4th turn made ZERO requests to it"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // Recovery is the prober's job: one successful probe and the next turn lists it again.
+    switch.store(200, Ordering::SeqCst);
+    probe_once(&pool, &health, &client, &ring, &ProbeConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        list_names(&pool, &policy, &ctx, &client, &ring, &health).await,
+        vec!["live__search"]
+    );
+}
+
+/// Hangs forever for an endpoint containing "black", lists one tool for everything else.
+struct BlackHole;
+#[async_trait::async_trait]
+impl CapabilityClient for BlackHole {
+    async fn list_tools(
+        &self,
+        endpoint: &str,
+        _token: &str,
+    ) -> anyhow::Result<Vec<kubeclaw_coordinator::McpTool>> {
+        if endpoint.contains("black") {
+            std::future::pending::<()>().await;
+        }
+        Ok(vec![tool("search")])
+    }
+    async fn call_tool(
+        &self,
+        _e: &str,
+        _t: &str,
+        _tool: &str,
+        _a: Value,
+        _d: Option<&str>,
+    ) -> anyhow::Result<CallResult> {
+        anyhow::bail!("not scripted")
+    }
+}
+
+/// The listing budget is a `const` (10 s), so this test really waits it out once; everything else in this file is fast.
+#[tokio::test]
+async fn a_listing_budget_overrun_marks_the_unfinished_capability_as_timed_out() {
+    let (pool, _c) = test_pool().await;
+    let (ctx, policy, ring) = world(&pool, &fake_endpoints(&["fast", "black"])).await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let names = tokio::time::timeout(
+        Duration::from_secs(30),
+        list_names(&pool, &policy, &ctx, &BlackHole, &ring, &health),
+    )
+    .await
+    .expect("the budget bounds the phase");
+    assert!(
+        names.is_empty(),
+        "unchanged behaviour: an overrun drops ALL capability tools for that turn"
+    );
+    let fast = health.snapshot("fast").unwrap();
+    assert_eq!(
+        fast.status,
+        Status::Healthy,
+        "the one that finished is credited with its success"
+    );
+    let black = health.snapshot("black").unwrap();
+    assert_eq!(
+        (
+            black.status,
+            black.consecutive_failures,
+            black.last_error.as_deref()
+        ),
+        (Status::Degraded, 1, Some("timeout")),
+        "the one that did not finish is blamed, not its sibling"
+    );
+    // Once the black hole is hidden, the sibling is no longer starved by the all-or-nothing budget.
+    mark_unreachable(&health, "black");
+    let started = std::time::Instant::now();
+    assert_eq!(
+        list_names(&pool, &policy, &ctx, &BlackHole, &ring, &health).await,
+        vec!["fast__search"]
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+fn script_tool_call_then_done() -> FakeLlm {
+    FakeLlm::scripted(vec![
+        common::tool_call("call-1", "rag__search", json!({"q": "x"})),
+        vec![
+            StreamEvent::TextDelta("done".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ])
+}
+
+#[tokio::test]
+async fn a_turn_tool_call_feeds_the_state_machine_and_a_user_error_does_not() {
+    let (pool, _c) = test_pool().await;
+    let (ctx0, _policy, ring) = world(&pool, &fake_endpoints(&["rag"])).await;
+    let principal = ctx0.principal;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let mut results = HashMap::new();
+    results.insert(
+        "search".to_string(),
+        CallResult {
+            content: json!([{"type": "text", "text": "found"}]),
+            is_error: false,
+        },
+    );
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], results));
+    let run = |llm: FakeLlm| {
+        let mut deps = test_deps(pool.clone());
+        deps.keyring = Some(ring.clone());
+        deps.capabilities = fake.clone();
+        deps.llm = Arc::new(llm);
+        deps.health = health.clone();
+        let pool = pool.clone();
+        async move {
+            let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
+            )
+            .await
+            .expect("no hang")
+            .expect("a capability outage never fails the turn");
+        }
+    };
+    // 1. a transport failure on the call itself (503): the listing succeeded (healthy), the call failed (degraded).
+    fake.set_call_error(Some((ErrorClass::Http5xx, Some(503))));
+    run(script_tool_call_then_done()).await;
+    let s = health.snapshot("rag").unwrap();
+    assert_eq!(
+        (s.status, s.consecutive_failures, s.last_error.as_deref()),
+        (Status::Degraded, 1, Some("http_503"))
+    );
+    // 2. a user-specific failure (403): the listing heals it, the 403 itself changes nothing.
+    fake.set_call_error(Some((ErrorClass::Http4xx, Some(403))));
+    run(script_tool_call_then_done()).await;
+    let s = health.snapshot("rag").unwrap();
+    assert_eq!(
+        (s.status, s.consecutive_failures),
+        (Status::Healthy, 0),
+        "a 403 on a call is not evidence of an outage"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_hook_counts_toward_the_state_machine_and_still_fails_open() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan").await;
+    seed_capability(
+        &pool,
+        "rag",
+        "http://rag.test/mcp",
+        &["kubeclaw/on_turn_pre"],
+    )
+    .await;
+    grant_both(&pool, &principal, "chan", "capability:rag").await;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    fake.set_call_error(Some((ErrorClass::Http5xx, Some(503)))); // only the hook is a call here
+    let mut deps = test_deps(pool.clone());
+    deps.keyring = Some(KeyRing::generate("k1"));
+    deps.capabilities = fake.clone();
+    deps.health = health.clone();
+    let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
+    run_turn(&deps, ctx, Some("hi".to_string()), Vec::new())
+        .await
+        .expect("a fail-open hook never fails the turn");
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|(_, _, t)| t == "kubeclaw/on_turn_pre"),
+        "the hook WAS called"
+    );
+    let s = health.snapshot("rag").unwrap();
+    assert_eq!(
+        (s.status, s.consecutive_failures, s.last_error.as_deref()),
+        (Status::Degraded, 1, Some("http_503")),
+        "listing success, then the hook's 503"
+    );
+}
+
+// ---------- the gateway's /mcp paths ----------
+
+struct Gw {
+    addr: std::net::SocketAddr,
+    pool: PgPool,
+    token: String,
+    _c: kubeclaw_test_support::Guard,
+}
+
+/// A service principal `svc:summarise` (capability `summarise`, `uses.capabilities = up, down`) with `capability:up` and
+/// `capability:down` granted, a gateway whose capability client is `fake` and whose health handle is `health`.
+async fn gateway(fake: Arc<FakeCapability>, health: CapabilityHealth) -> Gw {
+    let (pool, c) = test_pool().await;
+    let ring = KeyRing::generate("k1");
+    let svc: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:summarise', 'service') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (name, uses) in [
+        (
+            "summarise",
+            json!({"llm": false, "capabilities": ["up", "down"]}),
+        ),
+        ("up", json!({})),
+        ("down", json!({})),
+    ] {
+        sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ($1, $2, $3, '{}', '{}', $4)")
+            .bind(name).bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64))).bind(format!("http://{name}:8080/mcp")).bind(&uses)
+            .execute(&pool).await.unwrap();
+    }
+    for y in ["up", "down"] {
+        grant_role(
+            &pool,
+            "user",
+            &svc.to_string(),
+            "invoke",
+            &format!("capability:{y}"),
+        )
+        .await;
+    }
+    let state = GatewayState::try_new(
+        pool.clone(),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        Some(ring.clone()),
+        Arc::new(LiveTurns::default()),
+        GatewayConfig::from_lookup(|_| None).unwrap(),
+        "http://127.0.0.1:1",
+    )
+    .unwrap()
+    .with_capabilities(fake)
+    .with_health(health);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::new(state));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let claims = DelegationClaims {
+        sub: svc.to_string(),
+        via: "capability:summarise".into(),
+        mode: DelegationMode::Service,
+        turn_id: None,
+        channel_instance: None,
+        conversation_ref: None,
+        depth: 1,
+        epoch: Some(0),
+        task_id: None,
+    };
+    let token = ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap();
+    Gw {
+        addr,
+        pool,
+        token,
+        _c: c,
+    }
+}
+
+async fn rpc(gw: &Gw, method: &str, params: Value) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", &gw.token)
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    (
+        resp.status().as_u16(),
+        resp.json::<Value>().await.unwrap_or(Value::Null),
+    )
+}
+
+fn listed(v: &Value) -> Vec<String> {
+    let mut n: Vec<String> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    n.sort();
+    n
+}
+
+async fn allow_rows(pool: &PgPool, resource: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verdict = 'allow' AND via = 'capability:summarise'")
+        .bind(resource).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_mcp_listing_skips_an_unreachable_capability_but_still_audits_the_decision() {
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    let health = CapabilityHealth::in_memory(system_clock());
+    let gw = gateway(fake.clone(), health.clone()).await;
+    let (s, v) = rpc(&gw, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        listed(&v),
+        vec!["down__search", "up__search"],
+        "positive control: both healthy/unknown"
+    );
+    assert_eq!(allow_rows(&gw.pool, "capability:down").await, 1);
+    let before = fake
+        .calls()
+        .iter()
+        .filter(|(e, _, _)| e.contains("down"))
+        .count();
+    assert_eq!(before, 1);
+
+    mark_unreachable(&health, "down");
+    let (s, v) = rpc(&gw, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        listed(&v),
+        vec!["up__search"],
+        "the unreachable capability is skipped, its sibling still listed"
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|(e, _, _)| e.contains("down"))
+            .count(),
+        before,
+        "ZERO new dials of it"
+    );
+    assert_eq!(
+        allow_rows(&gw.pool, "capability:down").await,
+        2,
+        "the audited decision still ran: audit rows are unchanged"
+    );
+}
+
+#[tokio::test]
+async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
+    let mut results = HashMap::new();
+    results.insert(
+        "search".to_string(),
+        CallResult {
+            content: json!([{"type": "text", "text": "ok"}]),
+            is_error: false,
+        },
+    );
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], results));
+    let health = CapabilityHealth::in_memory(system_clock());
+    let gw = gateway(fake.clone(), health.clone()).await;
+    mark_unreachable(&health, "down");
+    let call = |name: &str| rpc(&gw, "tools/call", json!({"name": name, "arguments": {}}));
+    // Not gated: a call to an unreachable capability is still dialled (decision 5) ...
+    let (s, v) = call("down__search").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false);
+    // ... and its success heals it (the next listing offers it again).
+    assert_eq!(health.snapshot("down").unwrap().status, Status::Healthy);
+    // A transport failure counts; a user-specific one does not.
+    fake.set_call_error(Some((ErrorClass::Http4xx, Some(403))));
+    let (_, v) = call("down__search").await;
+    assert_eq!(v["result"]["isError"], true);
+    assert_eq!(
+        health.snapshot("down").unwrap().status,
+        Status::Healthy,
+        "a 403 is not an outage"
+    );
+    fake.set_call_error(Some((ErrorClass::Http5xx, Some(503))));
+    let (_, v) = call("down__search").await;
+    assert_eq!(
+        v["result"]["isError"], true,
+        "the unchanged generic `capability call failed` result"
+    );
+    let s = health.snapshot("down").unwrap();
+    assert_eq!((s.status, s.consecutive_failures), (Status::Degraded, 1));
 }
