@@ -1160,6 +1160,73 @@ Hostname verification is always on, and the coordinator never follows a redirect
 - A ServiceAccount token the apiserver already verified stays exchangeable until its own expiry, at most 10 minutes with
   the documented projected-volume snippet (risk 213); the delegation it yields never outlives that token.
 
+### Capability health and the circuit breaker (G6c)
+
+The coordinator keeps a health state for every registered capability and uses it as a circuit breaker on tool listing, so a
+dead capability degrades predictably instead of stalling every turn for the 10 s listing budget. Nothing to configure: the
+migration (migration 0032, one small table) runs with the others and there is no operator action on upgrade. Author view:
+[capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart), "Health
+probes". Spec: [2026-10-08-v2-capability-health.md](specs/2026-10-08-v2-capability-health.md).
+
+| State | Meaning | Dialled by turns? |
+|-------|---------|-------------------|
+| `unknown` | just registered, or a `registry put` changed the manifest (endpoint, workload, anything) | yes |
+| `healthy` | the last observation succeeded | yes |
+| `degraded` | one or two consecutive failures | yes |
+| `unreachable` | three consecutive failures | **no**: its tools are absent from the turn's tool list and from `/mcp` `tools/list` |
+
+Any success returns a capability to `healthy` (failures reset to 0), from any state. A re-`put` that changes nothing (the
+idempotent helm re-apply) does not reset the state.
+
+```bash
+kubeclaw-admin registry list capability --token "$T"                  # JSON; every entry carries a "health" object
+kubeclaw-admin registry get capability --name docs_index --token "$T" # the same object for one capability
+```
+
+```json
+"health": { "status": "unreachable", "consecutive_failures": 7,
+            "last_ok_at": "2026-10-08T13:58:03Z", "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused" }
+```
+
+**What feeds it.** A background prober sends every registered capability an `initialize` followed by a `tools/list` about every
+30 s (24-36 s, jittered; at most 8 at once, 5 s timeout each) carrying an identity token whose subject is `kubeclaw-probe` and
+whose `purpose` is `probe` (the capability must accept it: purpose=probe tokens are not real users, see the author guide).
+Real traffic adds evidence for free: a turn's tool listing, the `/mcp` listing, a tool call and a hook each count a
+TRANSPORT-level failure (refused, timeout, TLS, 5xx, an invalid MCP response) or any success. A 401, 403 or other 4xx and an MCP
+application error from real traffic never count, so one user cannot hide a capability from everyone. A dead capability is hidden
+after about three failed turns or 60-90 s of probes, whichever comes first.
+
+**What the breaker does and does not do.** While `unreachable`, the capability is not dialled for listing: turns stay fast and
+the sibling capabilities' tools are not lost to the all-or-nothing budget. Tool calls to it, its hooks, tasks and `/mcp`
+`tools/call` are NOT blocked and fail on their own timeouts exactly as before; a successful call heals it. There is no half-open
+dial from the turn path: a recovered capability returns on the next successful probe, at most about 36 s after it accepts
+connections (plus the probe's own duration, at most 5 s).
+
+**A blocked NetworkPolicy shows as `unreachable`.** The probe uses the same endpoint, client, CA bundle and network path as real
+calls, so a namespace that lacks the `kubeclaw.io/capability-namespace=true` label or the reference NetworkPolicy is reported
+`unreachable` with `connect_refused` or `timeout`: that is the truth for the breaker.
+
+`last_error` is built from the failure class and the HTTP status only (never a URL, a body or a header):
+
+| `last_error` | Meaning and first thing to check |
+|--------------|----------------------------------|
+| `connect_refused` | nothing listens on the endpoint's port: the Deployment is scaled to zero or crashed, or the Service has no endpoints |
+| `dns` | the endpoint's host does not resolve: a typo in `registry put`, or the Service does not exist |
+| `timeout` | the connection or the answer exceeded the timeout: a NetworkPolicy drop, an overloaded pod |
+| `tls` | the certificate is not trusted or does not match the host: see `KUBECLAW_CAPABILITY_CA_BUNDLE` (G6a) |
+| `connection` | the connection broke mid-request (reset, closed early) |
+| `http_503` (any `http_5xx`) | the capability answered a server error |
+| `http_401` (any `http_4xx`) | the capability is reachable but rejects probe tokens: your capability rejects probe tokens (it must accept `sub = kubeclaw-probe`, `purpose=probe`); shown as `healthy` with this code |
+| `invalid_response` | HTTP 2xx but not a valid MCP answer (not JSON, oversize, no `tools` array); a 1xx or 3xx answer shows as `http_<status>` (redirects are never followed) |
+| `mcp_error` | the capability answered an MCP error to the probe: reachable, shown `healthy` with this code |
+| `error` | an error the coordinator could not classify (prober only) |
+
+Limits to know (PROJECT-STATE risks): recovery is prober-bound, up to about 36 s (risk 227); the admin view can lag memory by up
+to 60 s for the timestamps, and a few races self-correct on the next probe (risk 228); the prober assumes ONE coordinator replica
+(risk 229); probing costs a capable one `initialize` + `tools/list` per ~30 s, and the seed-fixture path can leave stale state
+(risk 230); "reachable" is not "usable" (risk 231); health is the coordinator's own view, with no metrics export (risk 232).
+The cadence constants are not configurable; an environment variable can be added later compatibly.
+
 ### Third-party credentials for a workload capability (G6b)
 
 A workload capability that calls a third-party API through the broker needs no copied secret: its exchange returns a
