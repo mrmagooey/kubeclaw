@@ -3,9 +3,17 @@
 //! over a real Postgres; no gateway here (the exchange has its own suite).
 mod common;
 
-use common::{grant_role, http_login, spawn_admin_server};
+use common::{
+    grant_role, http_login, spawn_admin_server, spawn_admin_server_with,
+    spawn_admin_server_with_policy,
+};
+use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, KeyRing};
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
+use kubeclaw_store::registry::{put_capability, CapabilityManifest, Uses, WorkloadDecl};
+use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::sync::Arc;
 
 struct Env {
     addr: std::net::SocketAddr,
@@ -733,4 +741,427 @@ async fn a_workload_rotate_ignores_ttl_secs_and_a_legacy_rotate_still_validates_
         400,
         "positive control: the legacy path still validates ttl"
     );
+}
+
+// ---------- G6b: the credentials cap and the ungranted-credential warning ----------
+
+fn host_entry(id: &str) -> CatalogEntry {
+    CatalogEntry {
+        websocket: false,
+        id: id.to_string(),
+        destination: Destination::Host {
+            host: "api.example.com".into(),
+            port: 443,
+        },
+        scheme: Default::default(),
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+    }
+}
+
+fn catalog_of(ids: &[String]) -> Catalog {
+    Catalog {
+        entries: ids.iter().map(|i| host_entry(i)).collect(),
+    }
+}
+
+async fn env_with_catalog(ids: Vec<String>) -> Env {
+    env_with(async move {
+        let (pool, g) = kubeclaw_test_support::fresh_db().await;
+        let addr =
+            spawn_admin_server_with(pool.clone(), catalog_of(&ids), KeyRing::generate("k1")).await;
+        (addr, pool, g)
+    })
+    .await
+}
+
+fn ids_named(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("c{i:02}")).collect()
+}
+
+fn warn(cap: &str, id: &str) -> String {
+    format!("credential {id:?} is declared but svc:{cap} holds no credential:{id} grant; the capability gets no broker token for it until an operator binds a role granting it")
+}
+
+fn warnings(body: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["warnings"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect()
+}
+
+async fn svc_id(e: &Env, cap: &str) -> uuid::Uuid {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+        .bind(format!("svc:{cap}"))
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sixteen_credentials_are_accepted_and_seventeen_are_a_400_naming_the_bound() {
+    let all = ids_named(17);
+    let e = env_with_catalog(all.clone()).await;
+    let mut m = ext("docs_index");
+    m["credentials"] = json!(&all[..16]);
+    let (s, _) = e.put("docs_index", &m).await;
+    assert_eq!(s, 201, "positive control: exactly 16 is accepted");
+    m["credentials"] = json!(&all);
+    let (s, text) = e.put("docs_index", &m).await;
+    assert_eq!(s, 400, "{text}");
+    assert!(
+        text.contains("credentials") && text.contains("16"),
+        "the body names the field and the bound: {text}"
+    );
+    let (_, got) = e.get("docs_index").await;
+    let stored: Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(
+        stored["credentials"].as_array().unwrap().len(),
+        16,
+        "the refused put stored nothing"
+    );
+    // The cap applies to a legacy (no workload) capability too.
+    let mut legacy = manifest("legacy_cap", "http://legacy-cap:8080/mcp", None);
+    legacy["credentials"] = json!(&all);
+    assert_eq!(e.put("legacy_cap", &legacy).await.0, 400);
+    legacy["credentials"] = json!(&all[..16]);
+    assert_eq!(
+        e.put("legacy_cap", &legacy).await.0,
+        201,
+        "positive control"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_over_cap_manifest_loads_but_must_be_trimmed_on_re_put() {
+    let all = ids_named(17);
+    let e = env_with_catalog(all.clone()).await;
+    // A stored manifest is never re-validated (R216): write 17 ids straight through the store.
+    put_capability(
+        &e.pool,
+        &CapabilityManifest {
+            name: "docs_index".into(),
+            image: format!("registry.example/docs_index@sha256:{}", "0".repeat(64)),
+            endpoint: "http://docs-index.acme-docs.svc.cluster.local:8080/mcp".into(),
+            credentials: all.clone(),
+            hooks: vec![],
+            uses: Uses::default(),
+            identity_claims: None,
+            workload: Some(WorkloadDecl {
+                namespace: "acme-docs".into(),
+                service_account: "docs-index".into(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let (s, got) = e.get("docs_index").await;
+    assert_eq!(s, 200, "the stored over-cap manifest still loads");
+    assert_eq!(
+        serde_json::from_str::<Value>(&got).unwrap()["credentials"]
+            .as_array()
+            .unwrap()
+            .len(),
+        17
+    );
+    let mut m = ext("docs_index");
+    m["credentials"] = json!(&all);
+    assert_eq!(
+        e.put("docs_index", &m).await.0,
+        400,
+        "re-putting it unchanged is refused"
+    );
+    m["credentials"] = json!(&all[..16]);
+    assert_eq!(
+        e.put("docs_index", &m).await.0,
+        200,
+        "trimmed, it is accepted"
+    );
+}
+
+#[tokio::test]
+async fn a_workload_put_warns_for_each_declared_credential_the_principal_is_not_granted() {
+    let e = env_with_catalog(ids_named(3)).await;
+    let mut m = ext("docs_index");
+    m["credentials"] = json!(["c01", "c00", "c00"]); // unsorted and duplicated
+    let (s, text) = e.put("docs_index", &m).await;
+    assert_eq!(s, 201, "the warning never changes the status: {text}");
+    assert_eq!(
+        warnings(&text),
+        vec![warn("docs_index", "c00"), warn("docs_index", "c01")]
+    );
+    let svc = svc_id(&e, "docs_index").await.to_string();
+    grant_role(&e.pool, "user", &svc, "invoke", "credential:c00").await;
+    let (s, text) = e.put("docs_index", &m).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        warnings(&text),
+        vec![warn("docs_index", "c01")],
+        "granted ids drop out"
+    );
+    // A `read` grant on the other id does not count.
+    grant_role(&e.pool, "user", &svc, "read", "credential:c01").await;
+    assert_eq!(
+        warnings(&e.put("docs_index", &m).await.1),
+        vec![warn("docs_index", "c01")]
+    );
+    // The wildcard grant covers everything: an empty body, as before this cycle.
+    grant_role(&e.pool, "user", &svc, "invoke", "credential:*").await;
+    assert_eq!(e.put("docs_index", &m).await, (200, String::new()));
+    // A legacy capability (no workload) has no exchange, hence no warning.
+    let mut legacy = manifest("legacy_cap", "http://legacy-cap:8080/mcp", None);
+    legacy["credentials"] = json!(["c00"]);
+    assert_eq!(e.put("legacy_cap", &legacy).await, (201, String::new()));
+    // The warning reads the grants without an audit row.
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'credential:%'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// Delegates `authorize` to the real engine (so the admin's own grant check passes) but fails `effective_grants`.
+struct FailingEffectiveGrants {
+    inner: SqlPolicyEngine,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for FailingEffectiveGrants {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        self.inner.authorize(req).await
+    }
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        anyhow::bail!("simulated effective_grants failure")
+    }
+}
+
+#[tokio::test]
+async fn a_failure_to_read_the_grants_downgrades_to_no_warning_and_the_put_still_succeeds() {
+    let e = env_with(async {
+        let (pool, g) = kubeclaw_test_support::fresh_db().await;
+        let policy = Arc::new(FailingEffectiveGrants {
+            inner: SqlPolicyEngine::new(pool.clone()),
+        });
+        let addr =
+            spawn_admin_server_with_policy(pool.clone(), policy, catalog_of(&ids_named(1))).await;
+        (addr, pool, g)
+    })
+    .await;
+    let mut m = ext("docs_index");
+    m["credentials"] = json!(["c00"]);
+    assert_eq!(
+        e.put("docs_index", &m).await,
+        (201, String::new()),
+        "stored, no warning, no failure"
+    );
+    let (_, got) = e.get("docs_index").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&got).unwrap()["credentials"],
+        json!(["c00"])
+    );
+}
+
+async fn actor(e: &Env, name: &str, grants: &[(&str, &str)]) -> String {
+    let hash = kubeclaw_store::rbac::hash_password(ADMIN_PW).unwrap();
+    let id: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(name)
+    .bind(&hash)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    for (verb, resource) in grants {
+        grant_role(&e.pool, "user", &id.to_string(), verb, resource).await;
+    }
+    http_login(e.addr, name, ADMIN_PW).await
+}
+
+impl Env {
+    async fn put_as(&self, token: &str, name: &str, body: &Value) -> (u16, String) {
+        let r = self
+            .client
+            .put(format!(
+                "http://{}/admin/registry/capabilities/{name}",
+                self.addr
+            ))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap_or_default())
+    }
+    async fn put_role(&self, name: &str, permissions: Value) -> u16 {
+        self.client
+            .put(format!("http://{}/admin/roles/{name}", self.addr))
+            .bearer_auth(&self.token)
+            .json(&json!({ "permissions": permissions }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+    async fn bind_as(&self, token: &str, role: &str, subject: &str) -> (u16, String) {
+        let r = self
+            .client
+            .post(format!("http://{}/admin/bindings", self.addr))
+            .bearer_auth(token)
+            .json(&json!({"role": role, "subject_kind": "user", "subject": subject}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap_or_default())
+    }
+}
+
+#[tokio::test]
+async fn a_manifest_put_confers_nothing_and_only_an_actor_who_holds_the_grant_can_bind_it() {
+    let e = env_with_catalog(ids_named(1)).await;
+    // The registering actor can write manifests and roles but holds no `invoke credential:c00`.
+    let reg = actor(
+        &e,
+        "registrar",
+        &[("admin", "admin:capabilities"), ("admin", "admin:roles")],
+    )
+    .await;
+    let mut m = ext("docs_index");
+    m["credentials"] = json!(["c00"]);
+    let (s, text) = e.put_as(&reg, "docs_index", &m).await;
+    assert_eq!(s, 201, "{text}");
+    assert_eq!(
+        warnings(&text),
+        vec![warn("docs_index", "c00")],
+        "the put granted nothing"
+    );
+    assert_eq!(
+        e.put_role(
+            "cred-c00",
+            json!([{"verb": "invoke", "resource": "credential:c00"}])
+        )
+        .await,
+        201, // the role PUT answers 201 on create
+        "the superuser defines the role"
+    );
+    assert_eq!(
+        e.bind_as(&reg, "cred-c00", "svc:docs_index").await,
+        (403, "actor does not hold invoke credential:c00".to_string()),
+        "the dominance guard (the NotDominated body, not an empty admin-grant 403): the registrar cannot bind a grant it does not hold"
+    );
+    let (s, text) = e.put_as(&reg, "docs_index", &m).await;
+    assert_eq!(
+        (s, warnings(&text)),
+        (200, vec![warn("docs_index", "c00")]),
+        "still ungranted after the refused binding"
+    );
+    // The superuser holds the grant (it dominates everything), so the same binding is accepted: a binding to
+    // `svc:<cap>` (subject_kind user) is a supported conferral path.
+    assert_eq!(
+        e.bind_as(&e.token, "cred-c00", "svc:docs_index").await.0,
+        201
+    );
+    let (s, text) = e.put_as(&reg, "docs_index", &m).await;
+    assert_eq!(
+        (s, text.as_str()),
+        (200, ""),
+        "the next put sees the grant and warns about nothing"
+    );
+}
+
+/// Re-pointing `workload` at another ServiceAccount hands that ServiceAccount the `svc:<cap>` principal's grants
+/// (they live on the principal and survive manifest PUTs), so setting/changing the pair must clear the same
+/// dominance guard the role and binding routes apply.
+fn repointed(name: &str, sa: &str) -> Value {
+    let mut m = ext(name);
+    m["workload"] = json!({"namespace": "acme-docs", "service_account": sa});
+    m
+}
+
+async fn stored_epoch_and_manifest(e: &Env, cap: &str) -> (Option<i32>, String) {
+    (e.epoch(cap).await, e.get(cap).await.1)
+}
+
+#[tokio::test]
+async fn repointing_a_granted_capabilitys_workload_needs_the_actor_to_dominate_its_grants() {
+    let e = env_with_catalog(ids_named(1)).await;
+    let reg = actor(&e, "registrar", &[("admin", "admin:capabilities")]).await;
+    let holder = actor(
+        &e,
+        "holder",
+        &[
+            ("admin", "admin:capabilities"),
+            ("invoke", "credential:c00"),
+        ],
+    )
+    .await;
+
+    // A granted capability and an ungranted one, both registered by the superuser.
+    assert_eq!(e.put("docs_index", &ext("docs_index")).await.0, 201);
+    assert_eq!(e.put("plain_cap", &ext("plain_cap")).await.0, 201);
+    let svc = svc_id(&e, "docs_index").await.to_string();
+    grant_role(&e.pool, "user", &svc, "invoke", "credential:c00").await;
+
+    // Registrar re-pointing the granted capability: 403, the NotDominated body, nothing stored, epoch unchanged.
+    let before = stored_epoch_and_manifest(&e, "docs_index").await;
+    let (s, body) = e
+        .put_as(&reg, "docs_index", &repointed("docs_index", "attacker-sa"))
+        .await;
+    assert_eq!(s, 403, "{body}");
+    assert_eq!(body, "actor does not hold invoke credential:c00");
+    assert_eq!(stored_epoch_and_manifest(&e, "docs_index").await, before);
+
+    // Removing the workload only reduces access: allowed for the same actor.
+    let legacy = manifest("docs_index", "http://docs-index:8080/mcp", None);
+    assert_eq!(e.put_as(&reg, "docs_index", &legacy).await.0, 200);
+    // ...but setting it again (the principal still holds the grant) is the same escalation.
+    let before = stored_epoch_and_manifest(&e, "docs_index").await;
+    let (s, _) = e.put_as(&reg, "docs_index", &ext("docs_index")).await;
+    assert_eq!(s, 403, "absent -> set on a granted principal");
+    assert_eq!(stored_epoch_and_manifest(&e, "docs_index").await, before);
+
+    // An actor that holds the grants may re-point.
+    assert_eq!(
+        e.put_as(&holder, "docs_index", &repointed("docs_index", "new-sa"))
+            .await
+            .0,
+        200
+    );
+
+    // The same registrar on a capability whose principal holds nothing is unrestricted.
+    assert_eq!(
+        e.put_as(&reg, "plain_cap", &repointed("plain_cap", "other-sa"))
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn re_creating_a_deleted_capability_name_inherits_no_grants_so_the_guard_has_nothing_to_refuse(
+) {
+    let e = env_with_catalog(ids_named(1)).await;
+    let reg = actor(&e, "registrar", &[("admin", "admin:capabilities")]).await;
+    assert_eq!(e.put("docs_index", &ext("docs_index")).await.0, 201);
+    let svc = svc_id(&e, "docs_index").await.to_string();
+    grant_role(&e.pool, "user", &svc, "invoke", "credential:c00").await;
+    let r = e
+        .client
+        .delete(format!(
+            "http://{}/admin/registry/capabilities/docs_index",
+            e.addr
+        ))
+        .bearer_auth(&e.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    // Delete retires the principal and deletes its bindings, so a re-creation by the registrar is not an inheritance.
+    let (s, body) = e.put_as(&reg, "docs_index", &ext("docs_index")).await;
+    assert_eq!(s, 201, "{body}");
 }

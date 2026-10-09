@@ -56,6 +56,10 @@ pub enum Reason {
     },
     /// G6a: the apiserver could not answer the TokenReview (error or timeout); never cached, and it charges no failure bucket (it did take a global-limiter token).
     TokenReviewUnavailable,
+    /// G6b: the authorizer could not answer a `credential:<id>` question during the exchange (a database error, or the
+    /// engine's own audit-write failure). Fails the WHOLE exchange closed: no delegation, no broker token. It is never
+    /// "not granted" and never "granted" (SD10).
+    CredentialCheckUnavailable,
 }
 
 impl Reason {
@@ -199,6 +203,11 @@ impl Reason {
                 "api_error",
                 "token_review_unavailable: the cluster could not verify the token; retry",
             ),
+            Reason::CredentialCheckUnavailable => (
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "credential_check_unavailable: the credential check could not complete; retry",
+            ),
             Reason::ConcurrencyCap => (
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -274,7 +283,8 @@ impl Reason {
             | UpstreamResponseTooLarge
             | GatewayTimeout
             | Internal
-            | TokenReviewUnavailable => "server_error",
+            | TokenReviewUnavailable
+            | CredentialCheckUnavailable => "server_error",
         }
     }
 
@@ -352,6 +362,14 @@ mod tests {
                 "token_review_unavailable: the cluster could not verify the token; retry",
                 "server_error",
             ),
+            (
+                Reason::CredentialCheckUnavailable,
+                S::SERVICE_UNAVAILABLE,
+                "api_error",
+                "credential_check_unavailable",
+                "credential_check_unavailable: the credential check could not complete; retry",
+                "server_error",
+            ),
         ] {
             assert_eq!(
                 (reason.status(), reason.error_type(), reason.code()),
@@ -384,6 +402,14 @@ mod tests {
                 .get("retry-after")
                 .is_none(),
             "positive control"
+        );
+        assert!(
+            Reason::CredentialCheckUnavailable
+                .into_response()
+                .headers()
+                .get("retry-after")
+                .is_none(),
+            "no Retry-After on a credential-check failure"
         );
     }
 
@@ -724,6 +750,12 @@ mod tests {
                 "server_error",
                 "token_review_unavailable",
             ),
+            (
+                Reason::CredentialCheckUnavailable,
+                S::SERVICE_UNAVAILABLE,
+                "server_error",
+                "credential_check_unavailable",
+            ),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -762,12 +794,13 @@ mod tests {
             Reason::InvalidWorkloadToken => 31,
             Reason::ExchangeRateLimited { .. } => 32,
             Reason::TokenReviewUnavailable => 33,
+            Reason::CredentialCheckUnavailable => 34,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..34).collect::<Vec<_>>(),
+            (0..35).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {

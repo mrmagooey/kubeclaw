@@ -405,15 +405,20 @@ async fn workload_mapping_reports_the_capability_its_principal_status_and_epoch(
             .is_empty(),
         "unregistered"
     );
-    put_capability(&pool, &cap("docs", Some(wl("acme", "sa"))))
-        .await
-        .unwrap();
+    let mut docs = cap("docs", Some(wl("acme", "sa")));
+    docs.credentials = vec!["b".to_string(), "a".to_string()];
+    put_capability(&pool, &docs).await.unwrap();
     let rows = workload_mapping(&pool, "acme", "sa").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].capability, "docs");
     assert_eq!(rows[0].status.as_deref(), Some("active"));
     assert_eq!(rows[0].token_epoch, Some(0));
     assert!(rows[0].principal.is_some());
+    assert_eq!(
+        rows[0].credentials,
+        vec!["b".to_string(), "a".to_string()],
+        "the manifest's credentials come from the SAME query, as stored (the plan sorts them)"
+    );
     assert!(
         workload_mapping(&pool, "acme", "other")
             .await

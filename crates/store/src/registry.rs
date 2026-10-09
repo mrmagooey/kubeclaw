@@ -644,10 +644,19 @@ pub struct WorkloadMappingRow {
     pub principal: Option<uuid::Uuid>,
     pub status: Option<String>,
     pub token_epoch: Option<i32>,
+    /// The manifest's declared `credentials`, as stored (unsorted, possibly with duplicates, possibly over the cap:
+    /// stored manifests are never re-validated). Read in the same query as the mapping so there is one live read.
+    pub credentials: Vec<String>,
 }
 
 /// Row shape of the mapping query (a named alias keeps `clippy::type_complexity` quiet).
-type MappingTuple = (String, Option<uuid::Uuid>, Option<String>, Option<i32>);
+type MappingTuple = (
+    String,
+    Option<uuid::Uuid>,
+    Option<String>,
+    Option<i32>,
+    Vec<String>,
+);
 
 /// The capability (and its service principal) declared for a VERIFIED `(namespace, service_account)`. `LIMIT 2`: the
 /// unique index makes more than one row impossible, and two rows are the caller's fail-closed `mapping_ambiguous`
@@ -658,7 +667,7 @@ pub async fn workload_mapping(
     service_account: &str,
 ) -> anyhow::Result<Vec<WorkloadMappingRow>> {
     let rows: Vec<MappingTuple> = sqlx::query_as(
-        r#"SELECT c.name, u.id, u.status, u.token_epoch
+        r#"SELECT c.name, u.id, u.status, u.token_epoch, c.credentials
              FROM capability_manifest c
              LEFT JOIN "user" u ON u.username = 'svc:' || c.name AND u.kind = 'service'
             WHERE c.workload_namespace = $1 AND c.workload_service_account = $2
@@ -671,11 +680,12 @@ pub async fn workload_mapping(
     Ok(rows
         .into_iter()
         .map(
-            |(capability, principal, status, token_epoch)| WorkloadMappingRow {
+            |(capability, principal, status, token_epoch, credentials)| WorkloadMappingRow {
                 capability,
                 principal,
                 status,
                 token_epoch,
+                credentials,
             },
         )
         .collect())

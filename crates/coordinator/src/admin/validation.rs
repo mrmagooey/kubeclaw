@@ -4,7 +4,9 @@
 //! unit-tested directly here, independent of the HTTP layer and independent
 //! of whatever the JSON Schema also happens to catch.
 
+use crate::gateway::credentials::CREDENTIAL_CAP;
 use kubeclaw_broker::{Catalog, Destination};
+use kubeclaw_policy::{PermissionSet, Verb};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
 use kubeclaw_store::registry::{GroupsForm, IdentityClaimsDecl, Uses, WorkloadDecl};
 
@@ -519,10 +521,104 @@ pub fn workload_warnings(capability: &str, principal_status: Option<&str>) -> Ve
     }
 }
 
+/// G6b SD11: one message per declared credential id (sorted, deduped, at most `CREDENTIAL_CAP`) that the service
+/// principal does not hold `invoke credential:<id>` for. Informational only: a manifest confers nothing, the role and
+/// binding routes do (spec §10, decision 1).
+pub fn ungranted_credential_warnings(
+    capability: &str,
+    declared: &[String],
+    grants: &PermissionSet,
+) -> Vec<String> {
+    let mut ids: Vec<&str> = declared.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .take(CREDENTIAL_CAP)
+        .filter(|id| !grants.allows(Verb::Invoke, &format!("credential:{id}")))
+        .map(|id| {
+            format!("credential {id:?} is declared but svc:{capability} holds no credential:{id} grant; the capability gets no broker token for it until an operator binds a role granting it")
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kubeclaw_store::registry::IdentityClaimsDecl;
+
+    use kubeclaw_policy::{Grant, ResourceRef};
+
+    fn grants(list: &[(Verb, &str)]) -> PermissionSet {
+        PermissionSet(
+            list.iter()
+                .map(|(verb, resource)| Grant {
+                    verb: *verb,
+                    resource: ResourceRef((*resource).to_string()),
+                })
+                .collect(),
+        )
+    }
+
+    fn warn(cap: &str, id: &str) -> String {
+        format!("credential {id:?} is declared but svc:{cap} holds no credential:{id} grant; the capability gets no broker token for it until an operator binds a role granting it")
+    }
+
+    #[test]
+    fn ungranted_credential_warnings_table() {
+        let declared = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let none = grants(&[]);
+        assert!(
+            ungranted_credential_warnings("docs", &[], &none).is_empty(),
+            "nothing declared, nothing to warn about"
+        );
+        assert_eq!(
+            ungranted_credential_warnings("docs", &declared(&["b", "a", "a"]), &none),
+            vec![warn("docs", "a"), warn("docs", "b")],
+            "sorted, deduped"
+        );
+        assert_eq!(
+            ungranted_credential_warnings(
+                "docs",
+                &declared(&["a", "b"]),
+                &grants(&[(Verb::Invoke, "credential:a")])
+            ),
+            vec![warn("docs", "b")],
+            "a granted id is not warned about"
+        );
+        assert!(
+            ungranted_credential_warnings(
+                "docs",
+                &declared(&["a", "b"]),
+                &grants(&[(Verb::Invoke, "credential:*")])
+            )
+            .is_empty(),
+            "a wildcard credential grant covers every id"
+        );
+        // Only `invoke credential:<id>` counts: another verb or another kind does not suppress the warning.
+        assert_eq!(
+            ungranted_credential_warnings(
+                "docs",
+                &declared(&["a"]),
+                &grants(&[(Verb::Read, "credential:a"), (Verb::Invoke, "tool:a")])
+            ),
+            vec![warn("docs", "a")]
+        );
+        // An id that is not a plain token is Debug-escaped in the message (it is operator-authored but unbounded).
+        assert_eq!(
+            ungranted_credential_warnings("docs", &declared(&["x\ny"]), &none),
+            vec![warn("docs", "x\ny")]
+        );
+        assert!(
+            warn("docs", "x\ny").contains("\"x\\ny\""),
+            "escaped, not raw"
+        );
+        // At most CREDENTIAL_CAP messages even for a hostile list.
+        let many: Vec<String> = (0..40).map(|i| format!("c{i:02}")).collect();
+        assert_eq!(
+            ungranted_credential_warnings("docs", &many, &none).len(),
+            CREDENTIAL_CAP
+        );
+    }
 
     fn uses(llm: bool, caps: &[&str]) -> Uses {
         Uses {

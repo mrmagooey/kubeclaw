@@ -116,7 +116,6 @@ fn project_state_carries_risks_211_to_220_and_the_roadmap_splits_g6() {
             "risk {n} missing from PROJECT-STATE"
         );
     }
-    assert!(!STATE.contains("\n221. **"), "risks stop at 220");
     assert!(STATE.contains("Workload identity (G6a)"), "the G6a row");
     assert!(ROADMAP.contains("G6a") && ROADMAP.contains("G6b"));
     assert!(

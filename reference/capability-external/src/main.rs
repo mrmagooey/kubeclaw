@@ -10,6 +10,10 @@
 //!   llm_as_service  exchange, then /v1/messages -> `exchange=<status> llm=<status> [<code>]`
 //!   direct_llm      TCP-connect to the mock LLM directly -> `direct_llm connected | could not connect`
 //!   reset_cache     forget the cached service token (test control) -> `reset_cache ok`
+//!   third_party     exchange, then GET the `echo-credentialed` route with the broker token -> `third_party status=<n> body=...`
+//!   third_party_denied  the same broker token against the declared-but-ungranted `chat` route (never retried)
+//!   hold_broker     exchange and remember the broker token -> `hold_broker exchange=200 broker=yes|no`
+//!   use_held_broker replay the held broker token against `echo-credentialed` -> `use_held_broker status=<n> body=...`
 //!
 //! Inbound: every `/mcp` request must carry `Authorization: Bearer <identity token>`, verified exactly as the guide
 //! says (EdDSA via the broker's `GET /keys`, `aud` = this capability's name, not expired, one key refresh on a failure);
@@ -64,12 +68,22 @@ impl Config {
     }
 }
 
+/// What one exchange returned: the delegation and, iff the operator granted any declared credential (G6b), the broker
+/// token with its expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Exchanged {
+    delegation: String,
+    expires_at: i64,
+    broker: Option<(String, i64)>,
+}
+
 struct App {
     cfg: Config,
     http: reqwest::Client,
     held: Mutex<Option<String>>,
-    /// `(service token, expires_at unix seconds)` from the last exchange.
-    cache: Mutex<Option<(String, i64)>>,
+    held_broker: Mutex<Option<String>>,
+    /// The last exchange (delegation, and the broker token iff the operator granted a declared credential).
+    cache: Mutex<Option<Exchanged>>,
     /// Refreshed once on a verification failure (the broker rotated), never on a schedule.
     keys: RwLock<VerifyingKeyRing>,
 }
@@ -81,12 +95,18 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// The cached token while it is more than `REFRESH_MARGIN_SECS` from expiry, else `None`.
-fn usable(cache: &Option<(String, i64)>, now: i64) -> Option<String> {
+/// The cached exchange while it is more than `REFRESH_MARGIN_SECS` from the EARLIER of its two expiries, else `None`.
+fn usable(cache: &Option<Exchanged>, now: i64) -> Option<Exchanged> {
     cache
         .as_ref()
-        .filter(|(_, exp)| now < exp - REFRESH_MARGIN_SECS)
-        .map(|(t, _)| t.clone())
+        .filter(|e| {
+            let soonest = e
+                .broker
+                .as_ref()
+                .map_or(e.expires_at, |(_, b)| e.expires_at.min(*b));
+            now < soonest - REFRESH_MARGIN_SECS
+        })
+        .cloned()
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -142,12 +162,21 @@ fn error_code(body: &str) -> String {
         .unwrap_or_else(|| "unparsable".to_string())
 }
 
-/// `Ok((delegation, expires_at))` for a 200 with a token and an expiry, else `Err("<status> <code>")`.
-fn exchange_outcome(status: u16, body: &str) -> Result<(String, i64), String> {
+/// `Ok(Exchanged)` for a 200 with a token and an expiry, else `Err("<status> <code>")`.
+fn exchange_outcome(status: u16, body: &str) -> Result<Exchanged, String> {
     if status == 200 {
         let v = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        let broker = match (v["broker_token"].as_str(), v["broker_expires_at"].as_i64()) {
+            (Some(t), Some(exp)) => Some((t.to_string(), exp)),
+            (None, _) => None,
+            (Some(_), None) => return Err("200 no_broker_expiry".to_string()),
+        };
         return match (v["token"].as_str(), v["expires_at"].as_i64()) {
-            (Some(t), Some(exp)) => Ok((t.to_string(), exp)),
+            (Some(t), Some(exp)) => Ok(Exchanged {
+                delegation: t.to_string(),
+                expires_at: exp,
+                broker,
+            }),
             (None, _) => Err("200 no_token".to_string()),
             (Some(_), None) => Err("200 no_expiry".to_string()),
         };
@@ -179,6 +208,10 @@ fn tools_list() -> Value {
         tool("llm_as_service", "Exchange, then call the gateway LLM"),
         tool("direct_llm", "Try to reach the mock LLM directly (must fail under the reference policy)"),
         tool("reset_cache", "TEST CONTROL, not part of the capability contract: forget the cached service token"),
+        tool("third_party", "Exchange, then GET the echo-credentialed route with the broker token"),
+        tool("third_party_denied", "Exchange, then GET the declared-but-ungranted chat route with the broker token (expect 403)"),
+        tool("hold_broker", "Exchange and remember the broker token"),
+        tool("use_held_broker", "GET the echo-credentialed route with the held broker token"),
     ]})
 }
 
@@ -187,7 +220,7 @@ fn text_result(text: String) -> Value {
 }
 
 /// A real exchange, every time (the SA token file is re-read: kubelet rotates it in place).
-async fn exchange(app: &App) -> Result<(String, i64), String> {
+async fn exchange(app: &App) -> Result<Exchanged, String> {
     let sa = read_token(&app.cfg.token_path)?;
     let resp = app
         .http
@@ -199,6 +232,13 @@ async fn exchange(app: &App) -> Result<(String, i64), String> {
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
     exchange_outcome(status, &body)
+}
+
+/// A real exchange whose result also fills the cache (every tool that exchanges for its own sake does this).
+async fn exchange_and_cache(app: &App) -> Result<Exchanged, String> {
+    let e = exchange(app).await?;
+    *app.cache.lock().unwrap() = Some(e.clone());
+    Ok(e)
 }
 
 async fn call_llm(app: &App, delegation: &str) -> Result<String, String> {
@@ -216,31 +256,47 @@ async fn call_llm(app: &App, delegation: &str) -> Result<String, String> {
     Ok(status_line(status, &body))
 }
 
-/// The cached service token, else a real exchange (which fills the cache). `true` when it came from the cache.
-async fn service_token(app: &App) -> Result<(String, bool), String> {
+/// The cached exchange, else a real one (which fills the cache). `true` when it came from the cache. With
+/// `need_broker`, an exchange without a broker token is NOT served from the cache: the operator may have granted the
+/// credential since, and an exchange is cheap (author guide: exchange again whenever you lack what you need).
+async fn service_exchange(app: &App, need_broker: bool) -> Result<(Exchanged, bool), String> {
     let cached = usable(&app.cache.lock().unwrap(), now_secs());
-    if let Some(t) = cached {
-        return Ok((t, true));
+    if let Some(e) = cached.filter(|e| !need_broker || e.broker.is_some()) {
+        return Ok((e, true));
     }
-    let (t, exp) = exchange(app).await?;
-    *app.cache.lock().unwrap() = Some((t.clone(), exp));
-    Ok((t, false))
+    let e = exchange(app).await?;
+    *app.cache.lock().unwrap() = Some(e.clone());
+    Ok((e, false))
+}
+
+const THIRD_PARTY_PATH: &str = "echo-credentialed/headers";
+const DENIED_PATH: &str = "chat/v1/messages";
+
+/// `GET <broker>/<path>` with the broker token in `x-kubeclaw-token`; the status and a one-line body snippet.
+async fn broker_get(app: &App, path: &str, token: &str) -> Result<(u16, String), String> {
+    let resp = app
+        .http
+        .get(format!("{}/{path}", app.cfg.broker_url))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .map_err(|e| format!("broker unreachable: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok((status, line.chars().take(2000).collect()))
 }
 
 async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
     match tool {
         // `exchange` and `hold` always do a REAL exchange (the e2e asserts what the coordinator says now, not a cache).
-        "exchange" => Ok(match exchange(app).await {
-            Ok((t, exp)) => {
-                *app.cache.lock().unwrap() = Some((t, exp));
-                "exchange=200".to_string()
-            }
+        "exchange" => Ok(match exchange_and_cache(app).await {
+            Ok(_) => "exchange=200".to_string(),
             Err(e) => format!("exchange={e}"),
         }),
-        "hold" => Ok(match exchange(app).await {
-            Ok((t, exp)) => {
-                *app.cache.lock().unwrap() = Some((t.clone(), exp));
-                *app.held.lock().unwrap() = Some(t);
+        "hold" => Ok(match exchange_and_cache(app).await {
+            Ok(e) => {
+                *app.held.lock().unwrap() = Some(e.delegation);
                 "hold exchange=200".to_string()
             }
             Err(e) => format!("hold exchange={e}"),
@@ -253,16 +309,16 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
             Ok(format!("use_held llm={}", call_llm(app, &held).await?))
         }
         "llm_as_service" => {
-            let (token, cached) = match service_token(app).await {
+            let (e, cached) = match service_exchange(app, false).await {
                 Ok(x) => x,
                 Err(e) => return Ok(format!("exchange={e}")),
             };
-            let mut llm = call_llm(app, &token).await?;
+            let mut llm = call_llm(app, &e.delegation).await?;
             // A cached token the coordinator revoked (rotate) or disabled: drop it and exchange once more.
             if cached && (llm.starts_with("401") || llm.starts_with("403")) {
                 *app.cache.lock().unwrap() = None;
-                match service_token(app).await {
-                    Ok((t, _)) => llm = call_llm(app, &t).await?,
+                match service_exchange(app, false).await {
+                    Ok((e, _)) => llm = call_llm(app, &e.delegation).await?,
                     Err(e) => return Ok(format!("exchange={e}")),
                 }
             }
@@ -271,6 +327,60 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
         "reset_cache" => {
             *app.cache.lock().unwrap() = None;
             Ok("reset_cache ok".to_string())
+        }
+        "third_party" => {
+            let (e, cached) = match service_exchange(app, true).await {
+                Ok(x) => x,
+                Err(e) => return Ok(format!("third_party exchange={e}")),
+            };
+            let Some((token, _)) = e.broker else {
+                return Ok("third_party no_broker_token".to_string());
+            };
+            let (mut status, mut body) = broker_get(app, THIRD_PARTY_PATH, &token).await?;
+            // A cached token the broker refuses (its exp, a removed grant, a rotated key): exchange once more.
+            if cached && (status == 401 || status == 403) {
+                *app.cache.lock().unwrap() = None;
+                let fresh = match service_exchange(app, true).await {
+                    Ok((e, _)) => e,
+                    Err(e) => return Ok(format!("third_party exchange={e}")),
+                };
+                let Some((token, _)) = fresh.broker else {
+                    return Ok("third_party no_broker_token".to_string());
+                };
+                (status, body) = broker_get(app, THIRD_PARTY_PATH, &token).await?;
+            }
+            Ok(format!("third_party status={status} body={body}"))
+        }
+        // The declared-but-never-granted route: the 403 IS the expected answer, so it is never retried.
+        "third_party_denied" => {
+            let (e, _) = match service_exchange(app, true).await {
+                Ok(x) => x,
+                Err(e) => return Ok(format!("third_party_denied exchange={e}")),
+            };
+            let Some((token, _)) = e.broker else {
+                return Ok("third_party_denied no_broker_token".to_string());
+            };
+            let (status, body) = broker_get(app, DENIED_PATH, &token).await?;
+            Ok(format!("third_party_denied status={status} body={body}"))
+        }
+        "hold_broker" => Ok(match exchange_and_cache(app).await {
+            Ok(e) => {
+                let has = e.broker.is_some();
+                *app.held_broker.lock().unwrap() = e.broker.map(|(t, _)| t);
+                format!(
+                    "hold_broker exchange=200 broker={}",
+                    if has { "yes" } else { "no" }
+                )
+            }
+            Err(e) => format!("hold_broker exchange={e}"),
+        }),
+        "use_held_broker" => {
+            let held = app.held_broker.lock().unwrap().clone();
+            let Some(held) = held else {
+                return Ok("use_held_broker no held broker token".to_string());
+            };
+            let (status, body) = broker_get(app, THIRD_PARTY_PATH, &held).await?;
+            Ok(format!("use_held_broker status={status} body={body}"))
         }
         "direct_llm" => {
             let connect = tokio::net::TcpStream::connect(app.cfg.direct_llm_addr.clone());
@@ -346,6 +456,7 @@ async fn main() {
         cfg,
         http,
         held: Mutex::new(None),
+        held_broker: Mutex::new(None),
         cache: Mutex::new(None),
         keys: RwLock::new(keys),
     });
@@ -381,28 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn exchange_outcome_distinguishes_a_token_from_every_refusal() {
-        assert_eq!(
-            exchange_outcome(200, r#"{"token":"T","expires_in":900,"expires_at":1}"#),
-            Ok(("T".to_string(), 1))
-        );
-        assert_eq!(exchange_outcome(200, "{}"), Err("200 no_token".to_string()));
-        assert_eq!(
-            exchange_outcome(200, r#"{"token":"T"}"#),
-            Err("200 no_expiry".to_string())
-        );
-        let refused = r#"{"error":{"message":"principal_disabled: the principal behind this token is disabled"}}"#;
-        assert_eq!(
-            exchange_outcome(403, refused),
-            Err("403 principal_disabled".to_string())
-        );
-        assert_eq!(
-            exchange_outcome(503, "boom"),
-            Err("503 unparsable".to_string())
-        );
-    }
-
-    #[test]
     fn status_line_names_the_code_only_for_a_failure() {
         assert_eq!(status_line(200, "{}"), "200");
         assert_eq!(
@@ -422,32 +511,12 @@ mod tests {
         assert!(err.contains("missing"), "{err}");
     }
 
-    #[test]
-    fn the_tool_list_names_the_tools_the_e2e_calls() {
-        let names: Vec<String> = tools_list()["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "exchange",
-                "hold",
-                "use_held",
-                "llm_as_service",
-                "direct_llm",
-                "reset_cache"
-            ]
-        );
-    }
-
     fn app_with(cfg: Config, keys: VerifyingKeyRing) -> App {
         App {
             cfg,
             http: reqwest::Client::new(),
             held: Mutex::new(None),
+            held_broker: Mutex::new(None),
             cache: Mutex::new(None),
             keys: RwLock::new(keys),
         }
@@ -486,19 +555,6 @@ mod tests {
             .await
             .unwrap()
             .starts_with("exchange=cannot read the projected token"));
-    }
-
-    #[test]
-    fn a_cached_token_is_usable_until_sixty_seconds_before_expiry() {
-        let c = Some(("T".to_string(), 1000));
-        assert_eq!(usable(&c, 939), Some("T".to_string()));
-        assert_eq!(
-            usable(&c, 940),
-            None,
-            "exactly at the margin: exchange again"
-        );
-        assert_eq!(usable(&c, 2000), None);
-        assert_eq!(usable(&None, 0), None);
     }
 
     #[tokio::test]
@@ -620,5 +676,297 @@ mod tests {
             "re-exchanged once after the 401"
         );
         drop((exchange, revoked));
+    }
+
+    #[test]
+    fn exchange_outcome_distinguishes_a_token_from_every_refusal() {
+        let ex = |d: &str, exp: i64, broker: Option<(&str, i64)>| Exchanged {
+            delegation: d.to_string(),
+            expires_at: exp,
+            broker: broker.map(|(t, e)| (t.to_string(), e)),
+        };
+        assert_eq!(
+            exchange_outcome(200, r#"{"token":"T","expires_in":900,"expires_at":1}"#),
+            Ok(ex("T", 1, None)),
+            "no broker fields: G6a's body"
+        );
+        assert_eq!(
+            exchange_outcome(
+                200,
+                r#"{"token":"T","expires_in":900,"expires_at":1,"broker_token":"B","broker_expires_at":1}"#
+            ),
+            Ok(ex("T", 1, Some(("B", 1))))
+        );
+        assert_eq!(
+            exchange_outcome(200, r#"{"token":"T","expires_at":1,"broker_token":"B"}"#),
+            Err("200 no_broker_expiry".to_string()),
+            "a broker token without its expiry is not usable"
+        );
+        assert_eq!(exchange_outcome(200, "{}"), Err("200 no_token".to_string()));
+        assert_eq!(
+            exchange_outcome(200, r#"{"token":"T"}"#),
+            Err("200 no_expiry".to_string())
+        );
+        let refused = r#"{"error":{"message":"principal_disabled: the principal behind this token is disabled"}}"#;
+        assert_eq!(
+            exchange_outcome(403, refused),
+            Err("403 principal_disabled".to_string())
+        );
+        let unavailable = r#"{"error":{"message":"credential_check_unavailable: the credential check could not complete; retry"}}"#;
+        assert_eq!(
+            exchange_outcome(503, unavailable),
+            Err("503 credential_check_unavailable".to_string())
+        );
+        assert_eq!(
+            exchange_outcome(503, "boom"),
+            Err("503 unparsable".to_string())
+        );
+    }
+
+    #[test]
+    fn a_cached_token_is_usable_until_sixty_seconds_before_the_earlier_expiry() {
+        let ex = |exp: i64, broker: Option<(&str, i64)>| {
+            Some(Exchanged {
+                delegation: "T".to_string(),
+                expires_at: exp,
+                broker: broker.map(|(t, e)| (t.to_string(), e)),
+            })
+        };
+        let c = ex(1000, None);
+        assert_eq!(usable(&c, 939).map(|e| e.delegation), Some("T".to_string()));
+        assert_eq!(
+            usable(&c, 940),
+            None,
+            "exactly at the margin: exchange again"
+        );
+        assert_eq!(usable(&c, 2000), None);
+        assert_eq!(usable(&None, 0), None);
+        let c = ex(1000, Some(("B", 500)));
+        assert!(usable(&c, 439).is_some());
+        assert!(
+            usable(&c, 440).is_none(),
+            "the broker token's earlier expiry governs"
+        );
+    }
+
+    #[test]
+    fn the_tool_list_names_the_tools_the_e2e_calls() {
+        let names: Vec<String> = tools_list()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "exchange",
+                "hold",
+                "use_held",
+                "llm_as_service",
+                "direct_llm",
+                "reset_cache",
+                "third_party",
+                "third_party_denied",
+                "hold_broker",
+                "use_held_broker"
+            ]
+        );
+    }
+
+    // ---------- G6b: the broker token ----------
+
+    fn exchange_reply(broker: Option<&str>) -> Value {
+        let exp = now_secs() + 900;
+        let mut v = json!({"token": "D", "expires_in": 900, "expires_at": exp});
+        if let Some(b) = broker {
+            v["broker_token"] = json!(b);
+            v["broker_expires_at"] = json!(exp);
+        }
+        v
+    }
+
+    fn exchange_mock(body: Value) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/kubeclaw-gateway/v1/service-token",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+    }
+
+    fn get_mock(path: &str, token: &str, status: u16, body: &str) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .and(wiremock::matchers::header("x-kubeclaw-token", token))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+    }
+
+    fn app_for(server: &wiremock::MockServer) -> App {
+        let dir =
+            std::env::temp_dir().join(format!("cap-ext-bt-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = dir.join("token");
+        std::fs::write(&tok, "sa.jwt\n").unwrap();
+        app_with(
+            cfg_for(&server.uri(), tok.to_str().unwrap()),
+            KeyRing::generate("k").verifying_only(),
+        )
+    }
+
+    async fn count(server: &wiremock::MockServer, method: &str, path: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == method && r.url.path() == path)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn third_party_sends_the_broker_token_in_x_kubeclaw_token_and_never_the_delegation() {
+        let server = wiremock::MockServer::start().await;
+        exchange_mock(exchange_reply(Some("B")))
+            .mount(&server)
+            .await;
+        get_mock(
+            "/echo-credentialed/headers",
+            "B",
+            200,
+            "{\"headers\": {\n \"Authorization\": [\"Bearer stamped\"]}}",
+        )
+        .mount(&server)
+        .await;
+        let app = app_for(&server);
+        let out = run_tool(&app, "third_party").await.unwrap();
+        assert!(out.starts_with("third_party status=200 body="), "{out}");
+        assert!(
+            out.contains("Bearer stamped") && !out.contains('\n'),
+            "whitespace collapsed: {out}"
+        );
+        let got = server.received_requests().await.unwrap();
+        let get = got.iter().find(|r| r.method.as_str() == "GET").unwrap();
+        assert_eq!(
+            get.headers
+                .get("x-kubeclaw-token")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "B"
+        );
+        assert!(
+            get.headers.get("x-kubeclaw-delegation").is_none()
+                && get.headers.get("authorization").is_none(),
+            "the delegation is never presented to a third party route"
+        );
+        // A second call reuses the cached exchange: one exchange for two calls.
+        run_tool(&app, "third_party").await.unwrap();
+        assert_eq!(
+            count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn third_party_without_a_broker_token_says_so_and_never_calls_the_third_party() {
+        let server = wiremock::MockServer::start().await;
+        exchange_mock(exchange_reply(None)).mount(&server).await;
+        let app = app_for(&server);
+        assert_eq!(
+            run_tool(&app, "third_party").await.unwrap(),
+            "third_party no_broker_token"
+        );
+        assert_eq!(
+            run_tool(&app, "third_party_denied").await.unwrap(),
+            "third_party_denied no_broker_token"
+        );
+        assert_eq!(count(&server, "GET", "/echo-credentialed/headers").await, 0);
+        // An exchange with NO broker token is never served from the cache: a grant added later is picked up.
+        assert_eq!(
+            count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn third_party_re_exchanges_once_after_a_403_from_a_cached_token_but_denied_never_retries(
+    ) {
+        let server = wiremock::MockServer::start().await;
+        exchange_mock(exchange_reply(Some("B1")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        exchange_mock(exchange_reply(Some("B2")))
+            .mount(&server)
+            .await;
+        get_mock(
+            "/echo-credentialed/headers",
+            "B1",
+            403,
+            "credential not authorized",
+        )
+        .mount(&server)
+        .await;
+        get_mock("/echo-credentialed/headers", "B2", 200, "ok")
+            .mount(&server)
+            .await;
+        get_mock("/chat/v1/messages", "B2", 403, "credential not authorized")
+            .mount(&server)
+            .await;
+        let app = app_for(&server);
+        // A FRESH token is not retried: the 403 is reported as is.
+        assert_eq!(
+            run_tool(&app, "third_party").await.unwrap(),
+            "third_party status=403 body=credential not authorized"
+        );
+        // The CACHED B1 is refused: drop it, exchange once more (B2), retry once.
+        assert_eq!(
+            run_tool(&app, "third_party").await.unwrap(),
+            "third_party status=200 body=ok"
+        );
+        assert_eq!(
+            count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
+            2
+        );
+        // third_party_denied expects its 403 and must never exchange again to "fix" it.
+        assert_eq!(
+            run_tool(&app, "third_party_denied").await.unwrap(),
+            "third_party_denied status=403 body=credential not authorized"
+        );
+        assert_eq!(
+            count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
+            2
+        );
+        assert_eq!(count(&server, "GET", "/chat/v1/messages").await, 1);
+    }
+
+    #[tokio::test]
+    async fn hold_broker_remembers_the_broker_token_and_use_held_broker_replays_it_without_exchanging(
+    ) {
+        let server = wiremock::MockServer::start().await;
+        exchange_mock(exchange_reply(Some("B")))
+            .mount(&server)
+            .await;
+        get_mock("/echo-credentialed/headers", "B", 200, "ok")
+            .mount(&server)
+            .await;
+        let app = app_for(&server);
+        assert_eq!(
+            run_tool(&app, "use_held_broker").await.unwrap(),
+            "use_held_broker no held broker token"
+        );
+        assert_eq!(
+            run_tool(&app, "hold_broker").await.unwrap(),
+            "hold_broker exchange=200 broker=yes"
+        );
+        run_tool(&app, "reset_cache").await.unwrap();
+        assert_eq!(
+            run_tool(&app, "use_held_broker").await.unwrap(),
+            "use_held_broker status=200 body=ok"
+        );
+        assert_eq!(
+            count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
+            1
+        );
     }
 }

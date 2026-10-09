@@ -840,3 +840,51 @@ fn the_workload_declaration_is_a_strict_dns1123_pair() {
     bad_root["workloads"] = json!({});
     assert!(validate(SchemaKind::ManifestCapability, &bad_root).is_err());
 }
+
+// ---------- G6b: a capability's `credentials` is capped at 16 ----------
+
+fn capability_with_credentials(ids: &[String]) -> serde_json::Value {
+    let mut m = capability_with(json!({}));
+    m["credentials"] = json!(ids);
+    m
+}
+
+fn credential_ids(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("cred-{i:02}")).collect()
+}
+
+#[test]
+fn a_capability_may_declare_at_most_sixteen_credentials() {
+    let ok = |ids: &[String]| {
+        validate(
+            SchemaKind::ManifestCapability,
+            &capability_with_credentials(ids),
+        )
+        .is_ok()
+    };
+    assert!(ok(&credential_ids(0)));
+    assert!(ok(&credential_ids(16)), "16 is the limit and passes");
+    let err = validate(
+        SchemaKind::ManifestCapability,
+        &capability_with_credentials(&credential_ids(17)),
+    )
+    .expect_err("17 entries are over the cap")
+    .to_string();
+    assert!(
+        err.contains("credentials") && err.contains("16"),
+        "the 400 body must name the field and the bound: {err}"
+    );
+    // The bound counts list ENTRIES, not distinct ids (no `uniqueItems`; the exchange dedupes).
+    assert!(
+        !ok(&vec!["a".to_string(); 17]),
+        "17 copies are over the cap"
+    );
+    assert!(
+        ok(&vec!["a".to_string(); 16]),
+        "positive control: 16 copies pass"
+    );
+    // Tool manifests are untouched by this cycle.
+    let mut tool = tool_with(json!({}));
+    tool["credentials"] = json!(credential_ids(17));
+    assert!(validate(SchemaKind::ManifestTool, &tool).is_ok());
+}

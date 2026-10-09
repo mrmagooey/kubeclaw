@@ -619,6 +619,7 @@ async fn run_server_inner(
             &broker_bare_base_url,
         )?
         .with_capabilities(capabilities.clone())
+        .with_catalog(Arc::new(catalog.clone()))
         .with_token_reviewer(Arc::new(
             kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
         )),

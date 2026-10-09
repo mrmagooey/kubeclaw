@@ -363,6 +363,10 @@ kubeclaw-coordinator mint-workload-token \
 Seed the printed `TOKEN=...` into the Secret that capability's Deployment
 manifest expects.
 
+> **`mint-workload-token` is for legacy capabilities only.** A capability registered with `workload` (G6a) gets its broker
+> token from the exchange: grant `credential:<id>` to `svc:<capability>` instead (see "Operating externally-deployed
+> capabilities", "Third-party credentials for a workload capability (G6b)").
+
 Per channel, mint its tunnel/session credential through the coordinator
 (this path enforces the channel type's `allowed_entries`, unlike
 `mint-workload-token`):
@@ -1081,7 +1085,7 @@ Every refusal of the exchange is one `401 invalid_workload_token` body; the caus
 
 The same table, from the author's side, is [author guide section 7](capability-author-guide.md#7-diagnosing-a-refusal). A
 flood of forged tokens that name a registered ServiceAccount can drain that pair's failure budget (10 a minute) and so
-429 its next cache-miss re-exchange until the flood stops (risk 214; a per-source limiter is planned for G6b).
+429 its next cache-miss re-exchange until the flood stops (risk 214; a per-source limiter is planned for G6c).
 
 ### Troubleshooting: the coordinator cannot dial the capability
 
@@ -1156,6 +1160,75 @@ Hostname verification is always on, and the coordinator never follows a redirect
 - A ServiceAccount token the apiserver already verified stays exchangeable until its own expiry, at most 10 minutes with
   the documented projected-volume snippet (risk 213); the delegation it yields never outlives that token.
 
+### Third-party credentials for a workload capability (G6b)
+
+A workload capability that calls a third-party API through the broker needs no copied secret: its exchange returns a
+short-lived broker token naming exactly the catalog entries that (a) its manifest declares (`credentials`, at most 16),
+(b) you granted to `svc:<capability>` as `credential:<id>`, and (c) are still `Host` or `Range` entries of the coordinator's
+catalog. Declaring a credential in a manifest confers nothing; your grant is the decision. Author view:
+[capability-author-guide.md section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart),
+"Third-party credentials". Spec: [2026-10-08-v2-capability-credentials.md](specs/2026-10-08-v2-capability-credentials.md).
+
+```bash
+# 1. the catalog entry exists (section 8; its credential_ref names a Secret the BROKER mounts) and the coordinator was
+#    restarted with the same catalog file (it filters against its startup copy)
+# 2. the manifest declares it ("credentials": ["github-api"]); the put warns for every id not yet granted
+kubeclaw-admin registry put capability --file docs-index.json
+# 3. grant it (the role file holds {"verb": "invoke", "resource": "credential:github-api"} among its permissions)
+kubeclaw-admin role put docs-index-role --file docs-index-role.json
+kubeclaw-admin binding create --role docs-index-role --subject-kind user --subject svc:docs_index
+# 4. after the pod exchanges, read the one summary row
+kubeclaw-admin audit authz --resource service-token:docs_index
+```
+
+The binding is escalation-guarded: you can bind a role granting `credential:github-api` only if your own effective grants
+dominate it. `admin:capabilities` writes the manifest (the ceiling) but cannot confer the grant.
+For the same reason, an `admin:capabilities` actor cannot set or change the `workload` of a capability whose principal already holds grants unless its own grants dominate them (403 `actor does not hold ...`, nothing stored); removing `workload` is always allowed, and deleting a capability removes its grants.
+
+**Reading the audit row.** `exchanged` (the manifest declares no credentials), `exchanged;creds=a,b` (all survived),
+`exchanged;creds=a;withheld=b:not_granted,c:not_in_catalog` and `exchanged;withheld=b:not_granted` (none survived: no
+broker token). Reasons: `not_granted` (no `credential:<id>` grant), `not_in_catalog` (not an entry of the coordinator's
+catalog), `mode_not_usable` (a tunnel or verify-only entry), `over_cap` (a stored manifest lists more than 16:
+`exchanged;withheld=*:over_cap`). The row is cut at 512 bytes at a whole item and ends `,+N` for N dropped items.
+`kubeclaw-admin audit authz --resource credential:github-api` shows the per-credential decisions the policy engine made
+(`via capability:docs_index`). Each exchange of a capability with N surviving ids writes N of them (N at most 16) plus the
+exchange row (risk 222). `over_cap` counts DISTINCT ids: a manifest that repeats an id is not over the cap until 17
+different ids are listed. A `503 credential_check_unavailable` means the authorization tables could not be read or
+written: the exchange returns no tokens (risk 223); capabilities that declare no credentials are unaffected. That
+refusal writes a verified `deny` row with reason `credential_check_unavailable`
+(`kubeclaw-admin audit authz --verdict deny --resource service-token:<cap>`); the row may be missing when the cause is
+that the database is down, so check the coordinator log (`credential check failed; refusing the exchange`) as well.
+
+**A broker `403 credential not authorized`.** The capability presented a valid broker token that does not name the
+catalog entry it called (a `401 invalid token` instead means a bad signature or an expired token, see Keyring rotation
+below). Read the capability's latest exchange row,
+`kubeclaw-admin audit authz --resource service-token:<cap>`, and look at `withheld=`: the entry's id with `not_granted`
+(grant `credential:<id>`), `not_in_catalog` (add the entry, restart broker and coordinator) or `mode_not_usable`. If the id
+is in `creds=`, the token the capability holds is older than your change: it works until its `exp`, and a new exchange
+returns the current set.
+
+**Revocation.** The broker is stateless: it checks a token's signature, expiry and entry list, never the database.
+
+| You do | New exchanges | A broker token already issued |
+|--------|---------------|-------------------------------|
+| remove the grant (unbind or edit the role) | omit the id from the next exchange, cached review included | valid until its `exp` (at most 15 minutes) |
+| re-`put` the manifest without the id | omit the id | same |
+| `user disable svc:<cap>` | refused (`principal_disabled`) | same; the delegation dies at once, the broker token does not |
+| remove `workload` / delete the capability | refused | same |
+| `service-token rotate <cap>` | forces a re-exchange (epoch) | **not revoked**: the broker never sees the epoch |
+| remove the entry from the catalog and restart BOTH broker and coordinator | `not_in_catalog` | refused by the broker at once (unknown entry) |
+
+The residual is at most 15 minutes (risk 221). **Keyring rotation:** the broker token is signed with the active key at
+exchange time, so retire an old key only 15 minutes or more after the last token it signed (add the new key as active,
+keep the old one verifying, remove it after the window); retiring earlier makes in-flight broker tokens fail at the broker
+(`401 invalid token`) until the capability exchanges again. This is the same overlap rule as the delegation token.
+
+Two capabilities granted one credential each get their own token naming it; the broker does not partition upstream quota by
+workload (risk 225). Define two catalog entries with two secrets if you need separate quotas. A manifest lists at most 16
+credentials; a re-put of a larger stored manifest is refused until trimmed (risk 226). The coordinator's catalog view is
+loaded at startup, so a broker restarted with a different catalog and a coordinator that was not can disagree until the
+coordinator restarts; the broker is the final authority (risk 224). `mint-workload-token` remains for legacy capabilities only.
+
 ### Existing-install checklist
 
 1. The coordinator's normal migration run applies `0031_workload_identity.sql`.
@@ -1163,6 +1236,7 @@ Hostname verification is always on, and the coordinator never follows a redirect
    policy (both are in `deploy/base`).
 3. Nothing changes for legacy capabilities: their `service-token mint` and `rotate` behave as before.
 4. Optional: `KUBECLAW_CAPABILITY_CA_BUNDLE`, only for `https` capability endpoints.
+5. No migration for G6b. Restart the coordinator (it reads the catalog at startup) and rebuild any capability image that should use the broker token.
 
 ## Open items carried from the design
 
