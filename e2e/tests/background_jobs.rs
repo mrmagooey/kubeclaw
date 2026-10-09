@@ -306,13 +306,25 @@ fn a_background_job_reaches_the_llm_as_the_user_and_is_refused_after_a_cancel() 
     let calls_before = chat_calls(&env)?;
     let before = env.unsolicited()?.len();
     let id = Env::handle(&env.start(&unique("bgjob-conv"), json!({"seconds": 120, "llm": true}))?)?;
-    wait_for("a chat call from the Job", || env.describe(&id), || Ok((chat_calls(&env)? > calls_before).then_some(())))?;
-    // Cancel mid-run: the pod calls every ~250 ms, so a call is refused task_ended long before the reaper (5 s tick) deletes the Job.
-    env.admin.json(&["task", "cancel", &id])?;
-    wait_for("a task_ended refusal for the Job's token (if the Job vanished first, the vehicle did not call fast enough or the reaper won)", || env.describe(&id), || {
-        let n = psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE verdict = 'deny' AND via = 'tool:slow' AND reason LIKE '%task_ended%' AND principal = '{principal}'"))?;
-        Ok((n.parse::<i64>()? >= 1).then_some(()))
+    wait_for("a chat call from the Job", || env.describe(&id), || {
+        ensure!(env.job_exists(&id)?, "the Job vanished before it made a chat call: {}", env.describe(&id));
+        Ok((chat_calls(&env)? > calls_before).then_some(()))
     })?;
+    // The Job's own delegation, read from its token Secret (test-only) and replayed through the broker's gateway route with the
+    // same LLM call shape the pod makes. The refusal below no longer depends on the pod being alive when the reaper runs.
+    let delegation = kubectl(&["-n", NAMESPACE, "get", "secret", &format!("kubeclaw-bg-token-{id}"), "-o", "go-template={{index .data \"delegation\" | base64decode}}"])?;
+    let delegation = delegation.trim();
+    let chat = json!({"model": "fake-chat-1", "max_completion_tokens": 64, "messages": [{"role": "user", "content": "replayed delegation"}]});
+    // Positive control: before the cancel the same delegation reaches the LLM (billed to the user like the pod's own calls).
+    let (status, body) = gateway_post_via_broker(env.broker_pf.local_port, "/v1/chat/completions", delegation, &chat)?;
+    assert_eq!(status, 200, "a running Job's delegation reaches the LLM: {body}");
+    let audit_high_water: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?.parse().context("max(authz_audit.id)")?;
+    env.admin.json(&["task", "cancel", &id])?;
+    let (status, body) = gateway_post_via_broker(env.broker_pf.local_port, "/v1/chat/completions", delegation, &chat)?;
+    assert_eq!((status, error_code(&body).as_str()), (401, "task_ended"), "{body}");
+    // The refusal is audited (only rows after the cancel count; the pod's own refused calls may add more).
+    let denied = psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE id > {audit_high_water} AND verdict = 'deny' AND via = 'tool:slow' AND reason LIKE '%task_ended%' AND principal = '{principal}'"))?;
+    assert!(denied.parse::<i64>()? >= 1, "no task_ended deny audit row after the cancel (count {denied})");
     assert_eq!(env.column(&id, "status")?, "cancelled");
     wait_for("the Job to be reaped", || env.describe(&id), || Ok((!env.job_exists(&id)?).then_some(())))?;
     // Billed to the ORIGINAL user, exactly once per call the mock LLM saw (refused calls never reach it and cost nothing).
