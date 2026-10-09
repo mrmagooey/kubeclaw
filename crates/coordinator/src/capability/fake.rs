@@ -3,7 +3,7 @@
 //! tests for the turn loop (Task 4 onward) script a capability's tools and
 //! results through this rather than a live MCP server.
 
-use super::{CallResult, CapabilityClient, McpTool};
+use super::{CallResult, CapabilityClient, CapabilityError, ErrorClass, McpTool};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -21,6 +21,8 @@ pub struct FakeCapability {
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
     notices: Mutex<Vec<crate::capability::TaskNotice>>,
     notices_failing: std::sync::atomic::AtomicBool,
+    list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
+    call_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
 }
 
 /// (endpoint, token, tool) of one recorded call.
@@ -36,6 +38,8 @@ impl FakeCapability {
             records: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
+            list_error: Mutex::new(None),
+            call_error: Mutex::new(None),
         }
     }
 
@@ -51,7 +55,44 @@ impl FakeCapability {
             records: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
+            list_error: Mutex::new(None),
+            call_error: Mutex::new(None),
         }
+    }
+
+    /// A capability whose every `list_tools` and `call_tool` fails with a CLASSIFIED error (G6c): the fake's analogue of
+    /// a server answering 503, refusing connections, ... `unreachable()` stays untyped (unclassified, SD2).
+    pub fn failing_with(class: ErrorClass, status: Option<u16>) -> Self {
+        let f = Self::new(Vec::new(), HashMap::new());
+        f.set_list_error(Some((class, status)));
+        f.set_call_error(Some((class, status)));
+        f
+    }
+
+    /// Makes `list_tools` fail with a classified error (or work again with `None`); switchable at run time.
+    pub fn set_list_error(&self, e: Option<(ErrorClass, Option<u16>)>) {
+        *self
+            .list_error
+            .lock()
+            .expect("FakeCapability list_error mutex poisoned") = e;
+    }
+
+    /// Same for `call_tool` / `call_tool_with_meta`.
+    pub fn set_call_error(&self, e: Option<(ErrorClass, Option<u16>)>) {
+        *self
+            .call_error
+            .lock()
+            .expect("FakeCapability call_error mutex poisoned") = e;
+    }
+
+    fn typed(e: Option<(ErrorClass, Option<u16>)>, endpoint: &str) -> Option<anyhow::Error> {
+        e.map(|(class, status)| {
+            CapabilityError::err(
+                class,
+                status,
+                format!("FakeCapability: endpoint {endpoint} failed ({class:?})"),
+            )
+        })
     }
 
     /// The result of `tool` carries this `_meta` object when called through `call_tool_with_meta`.
@@ -118,6 +159,13 @@ impl CapabilityClient for FakeCapability {
         if self.unreachable {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
         }
+        let injected = *self
+            .list_error
+            .lock()
+            .expect("FakeCapability list_error mutex poisoned");
+        if let Some(e) = Self::typed(injected, endpoint) {
+            return Err(e);
+        }
         Ok(self.tools.clone())
     }
 
@@ -132,6 +180,13 @@ impl CapabilityClient for FakeCapability {
         self.record(endpoint, token, tool, delegation);
         if self.unreachable {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
+        }
+        let injected = *self
+            .call_error
+            .lock()
+            .expect("FakeCapability call_error mutex poisoned");
+        if let Some(e) = Self::typed(injected, endpoint) {
+            return Err(e);
         }
         self.results
             .get(tool)
@@ -193,6 +248,39 @@ mod tests {
             description: "a fake tool".to_string(),
             input_schema: serde_json::json!({"type": "object"}),
         }
+    }
+
+    #[tokio::test]
+    async fn failing_with_is_classified_and_set_list_error_toggles() {
+        use crate::capability::classify;
+        let fake = FakeCapability::failing_with(ErrorClass::Http5xx, Some(503));
+        let e = fake.list_tools("http://cap", "tok").await.unwrap_err();
+        assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
+        let e = fake
+            .call_tool("http://cap", "tok", "t", serde_json::json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
+        assert_eq!(fake.calls().len(), 2, "the dial is still recorded");
+
+        fake.set_list_error(None);
+        assert!(fake.list_tools("http://cap", "tok").await.is_ok());
+        assert!(
+            fake.call_tool("http://cap", "tok", "t", serde_json::json!({}), None)
+                .await
+                .is_err(),
+            "clearing the list error leaves the call error in place"
+        );
+        fake.set_call_error(None);
+        let e = fake
+            .call_tool("http://cap", "tok", "t", serde_json::json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), None, "no canned result: untyped");
+
+        let down = FakeCapability::unreachable();
+        let e = down.list_tools("http://cap", "tok").await.unwrap_err();
+        assert_eq!(classify(&e), None, "SD2: unreachable() stays unclassified");
     }
 
     #[tokio::test]

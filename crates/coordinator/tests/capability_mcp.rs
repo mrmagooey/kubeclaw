@@ -2,7 +2,9 @@
 //! the same treatment `AnthropicProvider` gets from the broker side in
 //! `crates/coordinator/src/llm/anthropic.rs`'s `broker_tests`.
 
+use kubeclaw_coordinator::capability::{classify, ErrorClass};
 use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
+use wiremock::matchers::{body_partial_json, method};
 
 #[tokio::test]
 async fn a_stalled_capability_times_out_rather_than_hanging() {
@@ -630,4 +632,238 @@ async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_i
         .notify_task_ended(&refusing.uri(), "tok", "x", "cancelled")
         .await
         .is_err());
+}
+
+// ---------- G6c: every failure is classified; `last_error` never leaks (spec section 5.2) ----------
+
+/// The class, status and `code()` of the error `list_tools` returns, with `Display` for message assertions.
+async fn failure_of(
+    client: &HttpMcpClient,
+    endpoint: &str,
+) -> (ErrorClass, Option<u16>, String, String) {
+    let e = client
+        .list_tools(endpoint, "tok")
+        .await
+        .expect_err("this fixture must fail");
+    let (class, status) =
+        classify(&e).unwrap_or_else(|| panic!("an UNTYPED error escaped the client: {e:#}"));
+    (class, status, class.code(status), e.to_string())
+}
+
+/// The code is built from class + status only: it names neither the endpoint nor anything the server said.
+fn assert_clean(code: &str, forbidden: &[&str]) {
+    assert!(
+        code.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "{code:?}"
+    );
+    for f in forbidden {
+        assert!(!code.contains(f), "last_error {code:?} leaked {f:?}");
+    }
+}
+
+fn client() -> HttpMcpClient {
+    HttpMcpClient::new(std::time::Duration::from_secs(5))
+}
+
+async fn mock_with(status: u16, body: &str) -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_503_is_http5xx_and_its_code_leaks_neither_the_endpoint_nor_the_body() {
+    for status in [500u16, 503] {
+        let server = mock_with(status, "SECRET-BODY-TEXT internal stack trace").await;
+        let (class, st, code, shown) = failure_of(&client(), &server.uri()).await;
+        assert_eq!((class, st), (ErrorClass::Http5xx, Some(status)));
+        assert_eq!(code, format!("http_{status}"));
+        assert_clean(&code, &["SECRET", "127.0.0.1", "stack"]);
+        assert!(
+            shown.contains(&format!("answered HTTP {status}")),
+            "Display keeps the endpoint for LOGS: {shown}"
+        );
+        assert!(
+            !shown.contains("SECRET-BODY"),
+            "a 5xx body is never read: {shown}"
+        );
+    }
+    // Positive control: the identical mock answering 200 with a valid body is NOT a failure.
+    let ok = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}})),
+        )
+        .mount(&ok)
+        .await;
+    assert!(client().list_tools(&ok.uri(), "tok").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_4xx_is_http4xx_keeps_a_jsonrpc_message_and_never_advances() {
+    for status in [401u16, 403, 404] {
+        let server = mock_with(status, "no json here").await;
+        let (class, st, code, _) = failure_of(&client(), &server.uri()).await;
+        assert_eq!((class, st), (ErrorClass::Http4xx, Some(status)), "{status}");
+        assert_eq!(code, format!("http_{status}"));
+        assert!(!class.advances(), "a user-specific answer never counts");
+    }
+    // A 4xx carrying a JSON-RPC error keeps the capability's own text for the model, class unchanged.
+    let server = mock_with(
+        403,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"forbidden for this user"}}"#,
+    )
+    .await;
+    let (class, st, _, shown) = failure_of(&client(), &server.uri()).await;
+    assert_eq!((class, st), (ErrorClass::Http4xx, Some(403)));
+    assert!(
+        shown.contains("returned a JSON-RPC error: forbidden for this user"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_2xx_jsonrpc_error_is_mcp_error_and_does_not_advance() {
+    let server = mock_with(
+        200,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad params"}}"#,
+    )
+    .await;
+    let (class, st, code, shown) = failure_of(&client(), &server.uri()).await;
+    assert_eq!(
+        (class, st, code.as_str()),
+        (ErrorClass::McpError, None, "mcp_error")
+    );
+    assert!(shown.contains("returned a JSON-RPC error: bad params"));
+    assert!(!class.advances());
+}
+
+#[tokio::test]
+async fn invalid_responses_are_classified_invalid_response() {
+    // not JSON
+    let s = mock_with(200, "<html>hello</html>").await;
+    assert_eq!(
+        failure_of(&client(), &s.uri()).await.0,
+        ErrorClass::InvalidResponse
+    );
+    // SSE stream without a JSON-RPC response
+    let s = mock_with(200, "event: ping\n\n").await;
+    let (class, _, code, _) = failure_of(&client(), &s.uri()).await;
+    assert_eq!(
+        (class, code.as_str()),
+        (ErrorClass::InvalidResponse, "invalid_response")
+    );
+    // oversize (the cap is 1 MiB)
+    let s = mock_with(200, &"x".repeat(1024 * 1024 + 16)).await;
+    assert_eq!(
+        failure_of(&client(), &s.uri()).await.0,
+        ErrorClass::InvalidResponse
+    );
+    // an envelope with neither result nor error
+    let s = mock_with(200, r#"{"jsonrpc":"2.0","id":1}"#).await;
+    assert_eq!(
+        failure_of(&client(), &s.uri()).await.0,
+        ErrorClass::InvalidResponse
+    );
+    // tools/list without a `tools` array, and a tool without a name
+    for tools_result in [
+        serde_json::json!({}),
+        serde_json::json!({"tools": [{"description": "nameless"}]}),
+    ] {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(body_partial_json(
+            serde_json::json!({"method": "initialize"}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
+        )
+        .mount(&server)
+        .await;
+        wiremock::Mock::given(body_partial_json(
+            serde_json::json!({"method": "tools/list"}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools_result})),
+        )
+        .mount(&server)
+        .await;
+        assert_eq!(
+            failure_of(&client(), &server.uri()).await.0,
+            ErrorClass::InvalidResponse,
+            "{tools_result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_connect_refused() {
+    // Bind then drop: the port is free and nothing listens.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    // The endpoint carries userinfo and a query token: neither may reach the code.
+    let endpoint = format!("http://user:s3cret@127.0.0.1:{port}/mcp?token=abc");
+    let (class, _, code, _) = failure_of(&client(), &endpoint).await;
+    assert_eq!(
+        (class, code.as_str()),
+        (ErrorClass::ConnectRefused, "connect_refused")
+    );
+    assert_clean(&code, &["s3cret", "abc", "127.0.0.1", &port.to_string()]);
+}
+
+#[tokio::test]
+async fn an_unresolvable_host_is_dns() {
+    // `.invalid` is reserved (RFC 6761): a conforming resolver answers NXDOMAIN without any network. This is the most
+    // host-independent name there is; a resolver that hijacks NXDOMAIN (some captive/ISP DNS) would make this test fail
+    // on that host, not the product: run it on a normal resolver.
+    let (class, _, code, _) = failure_of(&client(), "http://no-such-host.invalid:8080/mcp").await;
+    assert_eq!((class, code.as_str()), (ErrorClass::Dns, "dns"));
+}
+
+#[tokio::test]
+async fn a_stalled_capability_is_a_timeout() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)),
+        )
+        .mount(&server)
+        .await;
+    let short = HttpMcpClient::new(std::time::Duration::from_millis(300));
+    let (class, _, code, _) = failure_of(&short, &server.uri()).await;
+    assert_eq!((class, code.as_str()), (ErrorClass::Timeout, "timeout"));
+}
+
+#[tokio::test]
+async fn a_reset_mid_body_is_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                // Promise 1000 bytes, deliver 7, then close: the body read fails after the status line.
+                let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\npartial").await;
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+    let (class, _, code, _) = failure_of(&client(), &format!("http://127.0.0.1:{port}/mcp")).await;
+    assert_eq!(
+        (class, code.as_str()),
+        (ErrorClass::Connection, "connection")
+    );
 }

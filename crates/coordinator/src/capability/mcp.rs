@@ -10,7 +10,10 @@
 //! real off-the-shelf MCP server, the fallback is the `rmcp` SDK — and
 //! keeping this small is what makes that switch cheap.
 
-use super::{CallOutcome, CallResult, CapabilityClient, McpTool};
+use super::{
+    classify_status, CallOutcome, CallResult, CapabilityClient, CapabilityError, ErrorClass,
+    McpTool,
+};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -194,10 +197,24 @@ impl HttpMcpClient {
             req = req.header("x-kubeclaw-delegation", v);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("calling capability at {endpoint}: {e}"))?;
+        let resp = req.send().await.map_err(|e| {
+            CapabilityError::err(
+                classify_transport(&e),
+                None,
+                format!("calling capability at {endpoint}: {e}"),
+            )
+        })?;
+
+        let status = resp.status();
+        if !status.is_success() && !status.is_client_error() {
+            // 5xx, or a 1xx/3xx (redirects are never followed): the body is not read.
+            return Err(CapabilityError::err(
+                classify_status(status.as_u16()),
+                Some(status.as_u16()),
+                format!("capability at {endpoint} answered HTTP {status}"),
+            ));
+        }
+        let client_error = status.is_client_error();
 
         let session_id_out = resp
             .headers()
@@ -229,20 +246,54 @@ impl HttpMcpClient {
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| {
-                    anyhow::anyhow!("reading capability response body from {endpoint}: {e}")
+                    let class = if e.is_timeout() {
+                        ErrorClass::Timeout
+                    } else {
+                        ErrorClass::Connection
+                    };
+                    CapabilityError::err(
+                        class,
+                        None,
+                        format!("reading capability response body from {endpoint}: {e}"),
+                    )
                 })?;
                 if body_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    anyhow::bail!(
+                    return Err(invalid(format!(
                         "capability response from {endpoint} exceeded \
                          {MAX_RESPONSE_BYTES} bytes; aborting to bound memory"
-                    );
+                    )));
                 }
                 body_bytes.extend_from_slice(&chunk);
             }
         }
         let body_text = String::from_utf8(body_bytes).map_err(|e| {
-            anyhow::anyhow!("capability response from {endpoint} was not valid UTF-8: {e}")
+            invalid(format!(
+                "capability response from {endpoint} was not valid UTF-8: {e}"
+            ))
         })?;
+
+        if client_error {
+            // A 4xx is user-specific (spec 5.3): keep a JSON-RPC error text for the model, classify by status only.
+            let rpc_message = serde_json::from_str::<serde_json::Value>(&body_text)
+                .ok()
+                .and_then(|v| {
+                    v.get("error").map(|e| {
+                        e.get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("capability returned a JSON-RPC error with no message")
+                            .to_string()
+                    })
+                });
+            let message = match rpc_message {
+                Some(m) => format!("capability {endpoint} returned a JSON-RPC error: {m}"),
+                None => format!("capability at {endpoint} answered HTTP {status}"),
+            };
+            return Err(CapabilityError::err(
+                ErrorClass::Http4xx,
+                Some(status.as_u16()),
+                message,
+            ));
+        }
 
         // Prefer the declared content-type, but a real SSE body is also
         // unambiguous by its own shape (`data:`/`event:` lines, never a
@@ -259,10 +310,12 @@ impl HttpMcpClient {
             || trimmed.starts_with("data:")
             || trimmed.starts_with("event:");
         let envelope: serde_json::Value = if looks_like_sse {
-            decode_sse_response(&body_text)?
+            decode_sse_response(&body_text).map_err(|e| invalid(e.to_string()))?
         } else {
             serde_json::from_str(&body_text).map_err(|e| {
-                anyhow::anyhow!("capability response at {endpoint} is not valid JSON: {e}")
+                invalid(format!(
+                    "capability response at {endpoint} is not valid JSON: {e}"
+                ))
             })?
         };
 
@@ -271,11 +324,17 @@ impl HttpMcpClient {
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("capability returned a JSON-RPC error with no message");
-            anyhow::bail!("capability {endpoint} returned a JSON-RPC error: {message}");
+            return Err(CapabilityError::err(
+                ErrorClass::McpError,
+                None,
+                format!("capability {endpoint} returned a JSON-RPC error: {message}"),
+            ));
         }
 
         let result = envelope.get("result").cloned().ok_or_else(|| {
-            anyhow::anyhow!("capability {endpoint} response has neither 'result' nor 'error'")
+            invalid(format!(
+                "capability {endpoint} response has neither 'result' nor 'error'"
+            ))
         })?;
         Ok((result, session_id_out))
     }
@@ -298,6 +357,55 @@ impl HttpMcpClient {
             .await?;
         Ok(session_id)
     }
+}
+
+/// Classifies a reqwest transport failure from its source chain ONLY (never its text, except the connector's fixed
+/// "dns error" marker): `tls` when a rustls error is in the chain, `connect_refused` when an `io::Error` says so, `dns`
+/// for a failed name lookup, `timeout` for the client timeout, else `connection`.
+fn classify_transport(e: &reqwest::Error) -> ErrorClass {
+    if e.is_timeout() {
+        return ErrorClass::Timeout;
+    }
+    let (mut refused, mut dns, mut tls) = (false, false, false);
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cause {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            refused |= io.kind() == std::io::ErrorKind::ConnectionRefused;
+            tls |= io_holds_rustls(io);
+        }
+        tls |= c.downcast_ref::<rustls::Error>().is_some();
+        dns |= c.to_string().contains("dns error");
+        cause = c.source();
+    }
+    if tls {
+        ErrorClass::Tls
+    } else if refused {
+        ErrorClass::ConnectRefused
+    } else if dns && e.is_connect() {
+        ErrorClass::Dns
+    } else {
+        ErrorClass::Connection
+    }
+}
+
+/// `io::Error::source()` skips the boxed inner error and tokio-rustls nests `Other(InvalidData(rustls::Error))`:
+/// walk `get_ref()` through every nested `io::Error` (a single `get_ref().downcast_ref::<rustls::Error>()` is false).
+fn io_holds_rustls(io: &std::io::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = io.get_ref().map(|e| e as _);
+    while let Some(c) = cur {
+        if c.downcast_ref::<rustls::Error>().is_some() {
+            return true;
+        }
+        cur = match c.downcast_ref::<std::io::Error>() {
+            Some(i) => i.get_ref().map(|e| e as _),
+            None => c.source(),
+        };
+    }
+    false
+}
+
+fn invalid(message: String) -> anyhow::Error {
+    CapabilityError::err(ErrorClass::InvalidResponse, None, message)
 }
 
 /// The JSON-RPC NOTIFICATION (no `id`) telling a capability its task ended without a completion (spec §6).
@@ -353,7 +461,9 @@ impl CapabilityClient for HttpMcpClient {
             .get("tools")
             .and_then(|v| v.as_array())
             .ok_or_else(|| {
-                anyhow::anyhow!("tools/list result at {endpoint} is missing a 'tools' array")
+                invalid(format!(
+                    "tools/list result at {endpoint} is missing a 'tools' array"
+                ))
             })?;
 
         tools
@@ -363,7 +473,9 @@ impl CapabilityClient for HttpMcpClient {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("a tool in {endpoint}'s tools/list is missing 'name'")
+                        invalid(format!(
+                            "a tool in {endpoint}'s tools/list is missing 'name'"
+                        ))
                     })?
                     .to_string();
                 let description = t
@@ -465,16 +577,22 @@ impl CapabilityClient for HttpMcpClient {
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("notifying capability at {endpoint}: {e}"))?;
+        let resp = req.send().await.map_err(|e| {
+            CapabilityError::err(
+                classify_transport(&e),
+                None,
+                format!("notifying capability at {endpoint}: {e}"),
+            )
+        })?;
         // A notification has no JSON-RPC response: any 2xx (normally 202) means it was received.
-        anyhow::ensure!(
-            resp.status().is_success(),
-            "capability at {endpoint} answered the task notification with {}",
-            resp.status()
-        );
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CapabilityError::err(
+                classify_status(status.as_u16()),
+                Some(status.as_u16()),
+                format!("capability at {endpoint} answered the task notification with {status}"),
+            ));
+        }
         Ok(())
     }
 }
