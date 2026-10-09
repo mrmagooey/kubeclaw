@@ -194,6 +194,43 @@ impl Entry {
     }
 }
 
+/// What the admin API serves (spec section 12). Built from the TABLE row; `unknown()` is the shape of a capability with no
+/// row. Timestamps are RFC 3339 UTC with seconds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HealthView {
+    pub status: String,
+    pub consecutive_failures: i32,
+    pub last_ok_at: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+impl HealthView {
+    pub fn unknown() -> Self {
+        HealthView {
+            status: Status::Unknown.as_str().to_string(),
+            consecutive_failures: 0,
+            last_ok_at: None,
+            last_checked_at: None,
+            last_error: None,
+        }
+    }
+
+    pub fn from_row(r: &HealthRow) -> Self {
+        HealthView {
+            status: r.status.clone(),
+            consecutive_failures: r.consecutive_failures,
+            last_ok_at: r.last_ok_at.map(rfc3339),
+            last_checked_at: r.last_checked_at.map(rfc3339),
+            last_error: r.last_error.clone(),
+        }
+    }
+}
+
 fn row_of(name: &str, s: &HealthState, seq: i64, now: DateTime<Utc>) -> HealthRow {
     HealthRow {
         name: name.to_string(),
@@ -820,5 +857,34 @@ mod tests {
         h.forget("x");
         assert!(!h.is_unreachable("x"));
         assert_eq!(h.snapshot("x"), None);
+    }
+
+    #[test]
+    fn health_view_unknown_is_the_all_null_object() {
+        assert_eq!(
+            serde_json::to_value(HealthView::unknown()).unwrap(),
+            serde_json::json!({"status": "unknown", "consecutive_failures": 0, "last_ok_at": null, "last_checked_at": null, "last_error": null})
+        );
+    }
+
+    #[test]
+    fn health_view_renders_rfc3339_utc_with_seconds_and_keeps_the_code() {
+        use chrono::TimeZone;
+        let t = Utc.with_ymd_and_hms(2026, 10, 8, 14, 2, 11).unwrap();
+        let row = HealthRow {
+            name: "docs".into(),
+            status: "unreachable".into(),
+            consecutive_failures: 7,
+            last_ok_at: Some(t),
+            last_checked_at: Some(t + chrono::Duration::seconds(28)),
+            last_error: Some("connect_refused".into()),
+            seq: 1,
+            updated_at: t,
+        };
+        assert_eq!(
+            serde_json::to_value(HealthView::from_row(&row)).unwrap(),
+            serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11Z",
+                               "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused"})
+        );
     }
 }

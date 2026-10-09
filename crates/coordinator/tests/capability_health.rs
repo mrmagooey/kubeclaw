@@ -4,7 +4,8 @@ mod common;
 
 use chrono::{DateTime, Utc};
 use common::{
-    grant_both, grant_role, insert_channel, insert_user, seed_capability, test_deps, tool, turn_ctx,
+    grant_both, grant_role, http_login, insert_channel, insert_user, seed_capability,
+    spawn_admin_server_with_health, test_deps, tool, turn_ctx,
 };
 use kubeclaw_broker::KeyRing;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
@@ -1114,4 +1115,327 @@ async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
     );
     let s = health.snapshot("down").unwrap();
     assert_eq!((s.status, s.consecutive_failures), (Status::Degraded, 1));
+}
+
+// ---------- admin surface (Task 6) ----------
+
+struct Admin {
+    addr: std::net::SocketAddr,
+    token: String,
+    pool: PgPool,
+    health: CapabilityHealth,
+    client: reqwest::Client,
+    _g: kubeclaw_test_support::Guard,
+}
+
+const PW: &str = "admin password 123";
+
+async fn admin(grant: &str) -> Admin {
+    let (pool, g) = test_pool().await;
+    let health = CapabilityHealth::new(pool.clone());
+    let addr = spawn_admin_server_with_health(pool.clone(), health.clone()).await;
+    let hash = kubeclaw_store::rbac::hash_password(PW).unwrap();
+    let id: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status, password_hash) VALUES ('admin', 'active', $1) RETURNING id"#)
+        .bind(&hash).fetch_one(&pool).await.unwrap();
+    grant_role(&pool, "user", &id.to_string(), "admin", grant).await;
+    let token = http_login(addr, "admin", PW).await;
+    Admin {
+        addr,
+        token,
+        pool,
+        health,
+        client: reqwest::Client::new(),
+        _g: g,
+    }
+}
+
+fn cap_body(name: &str, endpoint: &str, workload: Option<(&str, &str)>) -> Value {
+    let mut m = json!({"name": name, "image": format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+                       "endpoint": endpoint, "credentials": [], "hooks": []});
+    if let Some((namespace, service_account)) = workload {
+        m["workload"] = json!({"namespace": namespace, "service_account": service_account});
+    }
+    m
+}
+
+impl Admin {
+    async fn put(&self, body: &Value) -> u16 {
+        self.client
+            .put(format!(
+                "http://{}/admin/registry/capabilities/{}",
+                self.addr,
+                body["name"].as_str().unwrap()
+            ))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let r = self
+            .client
+            .get(format!(
+                "http://{}/admin/registry/capabilities{path}",
+                self.addr
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn delete(&self, name: &str) -> u16 {
+        self.client
+            .delete(format!(
+                "http://{}/admin/registry/capabilities/{name}",
+                self.addr
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+    async fn make_unreachable(&self, name: &str) {
+        let e = self.health.epoch(name);
+        for _ in 0..3 {
+            self.health.record(
+                name,
+                e,
+                Observation::Failure(ErrorClass::Http5xx, Some(503)),
+            );
+        }
+        self.health.wait_for_writes().await;
+    }
+}
+
+#[tokio::test]
+async fn admin_get_and_list_show_health_with_the_manifest_members_unchanged() {
+    let a = admin("admin:capabilities").await;
+    let probed = cap_body(
+        "probed",
+        "http://probed.acme.svc.cluster.local:8080/mcp",
+        None,
+    );
+    let fresh = cap_body(
+        "fresh",
+        "http://fresh.acme.svc.cluster.local:8080/mcp",
+        None,
+    );
+    assert_eq!(a.put(&probed).await, 201);
+    assert_eq!(a.put(&fresh).await, 201);
+    a.make_unreachable("probed").await;
+
+    let (s, one) = a.get("/probed").await;
+    assert_eq!(s, 200, "{one}");
+    let h = &one["health"];
+    assert_eq!(
+        (
+            h["status"].as_str(),
+            h["consecutive_failures"].as_i64(),
+            h["last_error"].as_str()
+        ),
+        (Some("unreachable"), Some(3), Some("http_503"))
+    );
+    assert!(h["last_ok_at"].is_null(), "never healthy");
+    let checked = h["last_checked_at"].as_str().expect("an RFC 3339 string");
+    assert!(
+        checked.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(checked).is_ok(),
+        "{checked}"
+    );
+    // The manifest members are exactly what the PUT stored (health is the ONLY addition).
+    for key in ["name", "image", "endpoint", "credentials", "hooks"] {
+        assert_eq!(one[key], probed[key], "{key}");
+    }
+    let mut without_health = one.as_object().unwrap().clone();
+    without_health.remove("health");
+    assert!(
+        without_health.keys().all(|k| [
+            "name",
+            "image",
+            "endpoint",
+            "credentials",
+            "hooks",
+            "uses"
+        ]
+        .contains(&k.as_str())),
+        "{without_health:?}"
+    );
+
+    // A capability that was never probed is the all-unknown object.
+    let (_, fresh_view) = a.get("/fresh").await;
+    assert_eq!(
+        fresh_view["health"],
+        json!({"status": "unknown", "consecutive_failures": 0, "last_ok_at": null, "last_checked_at": null, "last_error": null})
+    );
+
+    // The list carries one health object per entry, joined by name.
+    let (s, list) = a.get("").await;
+    assert_eq!(s, 200);
+    let by_name: HashMap<&str, &Value> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["name"].as_str().unwrap(), e))
+        .collect();
+    assert_eq!(by_name["probed"]["health"]["status"], "unreachable");
+    assert_eq!(by_name["fresh"]["health"]["status"], "unknown");
+    assert_eq!(a.get("/ghost").await.0, 404, "unchanged");
+}
+
+#[tokio::test]
+async fn health_is_visible_only_with_the_existing_capabilities_grant() {
+    let a = admin("admin:tools").await; // a different kind's grant
+    assert_eq!(a.get("").await.0, 403);
+    assert_eq!(a.get("/anything").await.0, 403);
+    // Positive control: the right grant reads it (a fresh deployment, so seed the grant on a new admin).
+    let ok = admin("admin:capabilities").await;
+    assert_eq!(ok.get("").await.0, 200);
+}
+
+#[tokio::test]
+async fn an_identical_reput_does_not_reset_health_but_an_endpoint_or_workload_change_does() {
+    let a = admin("admin:*").await;
+    let docs = cap_body(
+        "docs_index",
+        "http://docs-index.acme-docs.svc.cluster.local:8080/mcp",
+        Some(("acme-docs", "docs-index")),
+    );
+    assert_eq!(a.put(&docs).await, 201);
+    a.make_unreachable("docs_index").await;
+    assert!(a.health.is_unreachable("docs_index"));
+
+    assert_eq!(a.put(&docs).await, 200, "identical re-PUT");
+    assert!(
+        a.health.is_unreachable("docs_index"),
+        "memory survives an identical re-PUT"
+    );
+    assert!(
+        store::get(&a.pool, "docs_index").await.unwrap().is_some(),
+        "and so does the row"
+    );
+
+    let old_epoch = a.health.epoch("docs_index");
+    let moved = cap_body(
+        "docs_index",
+        "http://docs-index-v2.acme-docs.svc.cluster.local:8080/mcp",
+        Some(("acme-docs", "docs-index")),
+    );
+    assert_eq!(a.put(&moved).await, 200);
+    assert_eq!(
+        a.health.snapshot("docs_index").unwrap().status,
+        Status::Unknown,
+        "endpoint change: memory reset"
+    );
+    assert!(
+        a.health.epoch("docs_index") > old_epoch,
+        "the epoch was bumped"
+    );
+    assert!(
+        store::get(&a.pool, "docs_index").await.unwrap().is_none(),
+        "and the row is gone"
+    );
+    // An in-flight observation of the OLD endpoint reports late: dropped.
+    for _ in 0..3 {
+        a.health.record(
+            "docs_index",
+            old_epoch,
+            Observation::Failure(ErrorClass::ConnectRefused, None),
+        );
+    }
+    assert!(
+        !a.health.is_unreachable("docs_index"),
+        "a stale-epoch observation cannot poison the new registration"
+    );
+
+    // A workload-only change resets too.
+    a.make_unreachable("docs_index").await;
+    let rebound = cap_body(
+        "docs_index",
+        "http://docs-index-v2.acme-docs.svc.cluster.local:8080/mcp",
+        Some(("acme-docs", "docs-index-2")),
+    );
+    assert_eq!(a.put(&rebound).await, 200);
+    assert_eq!(
+        a.health.snapshot("docs_index").unwrap().status,
+        Status::Unknown,
+        "workload-only change: reset"
+    );
+}
+
+#[tokio::test]
+async fn a_created_put_clears_a_stale_memory_entry_and_delete_forgets_and_cascades() {
+    let a = admin("admin:capabilities").await;
+    // Stale memory for a name that is about to be (re-)registered.
+    let e = a.health.epoch("late");
+    for _ in 0..3 {
+        a.health
+            .record("late", e, Observation::Failure(ErrorClass::Timeout, None));
+    }
+    assert!(a.health.is_unreachable("late"));
+    let late = cap_body("late", "http://late.acme.svc.cluster.local:8080/mcp", None);
+    assert_eq!(a.put(&late).await, 201);
+    assert_eq!(
+        a.health.snapshot("late").unwrap().status,
+        Status::Unknown,
+        "Created resets any stale entry"
+    );
+
+    a.make_unreachable("late").await;
+    assert!(store::get(&a.pool, "late").await.unwrap().is_some());
+    assert_eq!(a.delete("late").await, 204);
+    assert_eq!(
+        a.health.snapshot("late"),
+        None,
+        "forget dropped the memory entry"
+    );
+    assert!(
+        store::get(&a.pool, "late").await.unwrap().is_none(),
+        "ON DELETE CASCADE removed the row"
+    );
+}
+
+#[tokio::test]
+async fn last_error_never_leaks_the_endpoint_userinfo_or_query_token() {
+    let a = admin("admin:capabilities").await;
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let leaky = cap_body(
+        "leaky",
+        &format!("http://user:s3cret@127.0.0.1:{port}/mcp?token=abc"),
+        None,
+    );
+    assert_eq!(a.put(&leaky).await, 201);
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    for _ in 0..3 {
+        probe_once(
+            &a.pool,
+            &a.health,
+            &client,
+            &KeyRing::generate("k1"),
+            &ProbeConfig::default(),
+        )
+        .await
+        .unwrap();
+    }
+    a.health.wait_for_writes().await;
+    let row = store::get(&a.pool, "leaky").await.unwrap().unwrap();
+    let (_, view) = a.get("/leaky").await;
+    let served = view["health"].to_string();
+    for haystack in [format!("{row:?}"), served.clone()] {
+        for secret in ["s3cret", "abc", "127.0.0.1", &port.to_string(), "user:"] {
+            assert!(
+                !haystack.contains(secret),
+                "{secret:?} leaked into {haystack}"
+            );
+        }
+    }
+    assert_eq!(view["health"]["last_error"], "connect_refused");
+    assert_eq!(view["health"]["status"], "unreachable");
 }

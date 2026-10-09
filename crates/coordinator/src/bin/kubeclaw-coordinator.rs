@@ -717,7 +717,8 @@ async fn run_server_inner(
             turn_control.clone(),
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
-        .with_kubeclaw_namespace(config.namespace.clone()),
+        .with_kubeclaw_namespace(config.namespace.clone())
+        .with_health(health.clone()),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();
@@ -2129,6 +2130,11 @@ mod tests {
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }
+        assert_eq!(
+            main_src.matches(".with_health(health.clone())").count(),
+            2,
+            "gateway AND admin"
+        );
         assert!(
             main_src.find("CapabilityHealth::load").unwrap()
                 < main_src.find("let deps = Arc::new(TurnDeps").unwrap(),

@@ -317,6 +317,9 @@ pub enum PutOutcome {
     Updated {
         old_credentials: Vec<String>,
         old_identity_claims: Option<IdentityClaimsDecl>,
+        /// Capability puts only: whether any manifest column differs from the stored row; `put_tool` always reports
+        /// `true` (tools have no health and never read it).
+        manifest_changed: bool,
     },
 }
 
@@ -400,6 +403,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
         Some((old_credentials, old_claims)) => PutOutcome::Updated {
             old_credentials,
             old_identity_claims: identity_claims_from_db("tool", &m.name, old_claims),
+            manifest_changed: true,
         },
         None => PutOutcome::Created,
     })
@@ -524,6 +528,28 @@ pub async fn put_capability_with_principal(
     let old_workload = existing
         .as_ref()
         .and_then(|(_, _, ns, sa)| workload_from_columns(ns.clone(), sa.clone()));
+    // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
+    // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
+    let changed: bool = if existing.is_some() {
+        sqlx::query_scalar(
+            "SELECT (image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account) \
+             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::jsonb, $7::jsonb, $8::text, $9::text) \
+             FROM capability_manifest WHERE name = $1",
+        )
+        .bind(&m.name)
+        .bind(&m.image)
+        .bind(&m.endpoint)
+        .bind(&m.credentials)
+        .bind(&m.hooks)
+        .bind(serde_json::to_value(&m.uses)?)
+        .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
+        .bind(m.workload.as_ref().map(|w| w.namespace.as_str()))
+        .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        false
+    };
     let upserted = sqlx::query(
         "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -547,6 +573,13 @@ pub async fn put_capability_with_principal(
     .await;
     if let Err(e) = upserted {
         return Err(map_workload_taken(e)); // the open transaction rolls back on drop
+    }
+    if changed {
+        // The health of the OLD registration says nothing about the new one; a missing row IS `unknown`.
+        sqlx::query("DELETE FROM capability_health WHERE name = $1")
+            .bind(&m.name)
+            .execute(&mut *tx)
+            .await?;
     }
     let bump = workload_change_requires_epoch_bump(old_workload.as_ref(), m.workload.as_ref());
     // Only a workload-bearing put (or one that removes/changes a workload) touches the principal; legacy puts are
@@ -590,6 +623,7 @@ pub async fn put_capability_with_principal(
         Some((old_credentials, old_claims, _, _)) => PutOutcome::Updated {
             old_credentials,
             old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
+            manifest_changed: changed,
         },
         None => PutOutcome::Created,
     };

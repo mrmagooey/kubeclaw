@@ -2,7 +2,9 @@
 //! ordered upserts, cascade on delete, a closed `last_error` vocabulary enforced by the database.
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use kubeclaw_store::capability_health::{self as health, HealthRow, Upserted};
-use kubeclaw_store::registry::{self, put_capability, CapabilityManifest};
+use kubeclaw_store::registry::{
+    self, put_capability, CapabilityManifest, PutOutcome, WorkloadDecl,
+};
 use sqlx::PgPool;
 
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
@@ -269,4 +271,64 @@ async fn the_database_refuses_anything_outside_the_last_error_and_status_vocabul
         ..row("docs", "healthy", 0, t + Duration::seconds(2))
     };
     assert_eq!(health::upsert(&pool, &ok).await.unwrap(), Upserted::Written);
+}
+
+#[tokio::test]
+async fn a_changed_manifest_deletes_the_health_row_in_the_same_transaction_and_an_identical_put_does_not(
+) {
+    let (pool, _c) = test_pool().await;
+    let created = put_capability(&pool, &cap("docs")).await.unwrap();
+    assert_eq!(created, PutOutcome::Created);
+    let seed_row = || async {
+        health::upsert(&pool, &row("docs", "unreachable", 3, now()))
+            .await
+            .unwrap();
+    };
+    seed_row().await;
+
+    // Identical re-PUT (the idempotent helm re-apply): NOT a change, the row survives (SD12).
+    match put_capability(&pool, &cap("docs")).await.unwrap() {
+        PutOutcome::Updated {
+            manifest_changed, ..
+        } => assert!(!manifest_changed),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        health::get(&pool, "docs").await.unwrap().is_some(),
+        "an identical put must not reset"
+    );
+
+    // Each of these changes the manifest and must clear the row; the row is re-seeded between them.
+    let mut endpoint = cap("docs");
+    endpoint.endpoint = "http://elsewhere.acme.svc.cluster.local:8080/mcp".into();
+    let mut hooks = cap("docs");
+    hooks.hooks = vec!["kubeclaw/on_turn_pre".into()];
+    let mut workload = cap("docs");
+    workload.workload = Some(WorkloadDecl {
+        namespace: "acme-docs".into(),
+        service_account: "docs".into(),
+    });
+    let mut workload_only = workload.clone();
+    workload_only.workload = Some(WorkloadDecl {
+        namespace: "acme-docs".into(),
+        service_account: "docs-2".into(),
+    });
+    for (what, m) in [
+        ("endpoint", endpoint),
+        ("hooks", hooks),
+        ("workload added", workload),
+        ("workload only", workload_only),
+    ] {
+        seed_row().await;
+        match put_capability(&pool, &m).await.unwrap() {
+            PutOutcome::Updated {
+                manifest_changed, ..
+            } => assert!(manifest_changed, "{what}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(
+            health::get(&pool, "docs").await.unwrap().is_none(),
+            "{what}: the same transaction deleted the row"
+        );
+    }
 }
