@@ -1,0 +1,174 @@
+//! G6c: the background capability prober (docs/specs/2026-10-08-v2-capability-health.md section 7). Every tick it re-reads
+//! the manifest list and dials each capability with `initialize` + `tools/list` ONLY, carrying a probe identity token. There
+//! is no code path from here to `tools/call`: the prober holds the client as the trait object and calls `list_tools`.
+use super::health::{observe, CapabilityHealth, Observation, Source};
+use super::{CapabilityClient, ErrorClass};
+use futures::StreamExt;
+use kubeclaw_broker::shutdown::Shutdown;
+use kubeclaw_broker::KeyRing;
+use kubeclaw_store::capability::CapabilityRow;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct ProbeConfig {
+    pub interval: Duration,
+    pub jitter: f64,
+    pub first_tick_max: Duration,
+    pub concurrency: usize,
+    pub timeout: Duration,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        ProbeConfig {
+            interval: Duration::from_secs(30),
+            jitter: 0.2,
+            first_tick_max: Duration::from_secs(5),
+            concurrency: 8,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl ProbeConfig {
+    /// Clarification (d): the probe's timeout plus 5 s.
+    pub fn token_ttl(&self) -> Duration {
+        self.timeout + Duration::from_secs(5)
+    }
+}
+
+/// `unit` is uniform in `[0, 1)`: the wait is uniform in `interval * (1 +- jitter)`.
+pub fn next_wait(cfg: &ProbeConfig, unit: f64) -> Duration {
+    cfg.interval
+        .mul_f64((1.0 - cfg.jitter + 2.0 * cfg.jitter * unit).max(0.0))
+}
+
+pub fn first_delay(cfg: &ProbeConfig, unit: f64) -> Duration {
+    cfg.first_tick_max.mul_f64(unit.clamp(0.0, 1.0))
+}
+
+async fn probe_one(
+    health: &CapabilityHealth,
+    client: &dyn CapabilityClient,
+    keyring: &KeyRing,
+    cfg: &ProbeConfig,
+    row: CapabilityRow,
+) {
+    // Read BEFORE dialling: a re-PUT during the probe bumps the epoch and this observation is dropped (SD5).
+    let epoch = health.epoch(&row.name);
+    let token = match keyring.mint_probe_identity(&row.name, cfg.token_ttl()) {
+        Ok(t) => t,
+        Err(e) => {
+            // A skipped probe records NOTHING: a failed measurement must not return a plausible value.
+            tracing::warn!(error = ?e, capability = ?row.name, "minting the probe identity failed; probe skipped");
+            return;
+        }
+    };
+    let outcome = tokio::time::timeout(cfg.timeout, client.list_tools(&row.endpoint, &token)).await;
+    let observation = match outcome {
+        Ok(result) => observe(&result, Source::Probe),
+        Err(_) => Some(Observation::Failure(ErrorClass::Timeout, None)),
+    };
+    if let Some(obs) = observation {
+        health.record(&row.name, epoch, obs);
+    }
+}
+
+/// One tick: probes every registered capability (including the ones the breaker is hiding: that is how they recover) with
+/// bounded concurrency. Returns how many were probed.
+pub async fn probe_once(
+    pool: &PgPool,
+    health: &CapabilityHealth,
+    client: &dyn CapabilityClient,
+    keyring: &KeyRing,
+    cfg: &ProbeConfig,
+) -> anyhow::Result<usize> {
+    // Re-read every tick: a deleted name is never probed, a re-endpointed one is picked up at once.
+    let rows = kubeclaw_store::capability::load_all_capability_manifests(pool).await?;
+    let probed = rows.len();
+    futures::stream::iter(rows)
+        .for_each_concurrent(cfg.concurrency.max(1), |row| {
+            probe_one(health, client, keyring, cfg, row)
+        })
+        .await;
+    Ok(probed)
+}
+
+/// The long-running task `main` spawns. The first tick is a random 0-`first_tick_max` after start (SD11); ticks are
+/// scheduled from the tick START, so a tick that overruns starts the next immediately. Stops on `shutdown`.
+pub async fn run_capability_prober(
+    pool: PgPool,
+    health: CapabilityHealth,
+    client: Arc<dyn CapabilityClient>,
+    keyring: KeyRing,
+    cfg: ProbeConfig,
+    shutdown: Shutdown,
+) {
+    let mut wait = first_delay(&cfg, rand::random::<f64>());
+    loop {
+        tokio::select! {
+            _ = shutdown.clone().wait() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            _ = shutdown.clone().wait() => return,
+            res = probe_once(&pool, &health, client.as_ref(), &keyring, &cfg) => {
+                if let Err(e) = res {
+                    tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
+                }
+            }
+        }
+        wait = next_wait(&cfg, rand::random::<f64>()).saturating_sub(started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_matches_the_spec_constants() {
+        let c = ProbeConfig::default();
+        assert_eq!(c.interval, Duration::from_secs(30));
+        assert_eq!(c.first_tick_max, Duration::from_secs(5));
+        assert_eq!((c.concurrency, c.timeout), (8, Duration::from_secs(5)));
+        assert!((c.jitter - 0.2).abs() < f64::EPSILON);
+        assert_eq!(
+            c.token_ttl(),
+            Duration::from_secs(10),
+            "timeout + 5 s (clarification (d))"
+        );
+    }
+
+    #[test]
+    fn next_wait_stays_within_the_jitter_band() {
+        let c = ProbeConfig::default();
+        assert_eq!(next_wait(&c, 0.0), Duration::from_secs(24));
+        assert_eq!(next_wait(&c, 0.5), Duration::from_secs(30));
+        assert!(next_wait(&c, 0.999_999) < Duration::from_secs(36) + Duration::from_millis(1));
+        for i in 0..=100 {
+            let w = next_wait(&c, f64::from(i) / 101.0);
+            assert!(
+                w >= Duration::from_secs(24) && w <= Duration::from_secs(36),
+                "{w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_subject_can_never_be_a_principal_id() {
+        // `PrincipalId` is a Uuid and the gateway parses a delegation `sub` with `Uuid::parse_str` (gateway/mcp.rs, tasks.rs,
+        // mod.rs): a probe token fails closed there (spec section 8). The broker crate has no `uuid` dependency; this crate does.
+        assert!(uuid::Uuid::parse_str(kubeclaw_broker::PROBE_SUBJECT).is_err());
+    }
+
+    #[test]
+    fn the_first_tick_is_within_the_first_five_seconds() {
+        let c = ProbeConfig::default();
+        assert_eq!(first_delay(&c, 0.0), Duration::ZERO);
+        assert!(first_delay(&c, 0.999) < Duration::from_secs(5));
+    }
+}

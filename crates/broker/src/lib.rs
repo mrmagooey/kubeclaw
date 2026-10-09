@@ -31,7 +31,8 @@ pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValu
 pub use token::{
     within_token_budget, Claims, DelegationClaims, DelegationMode, GroupClaim, IdentityClaims,
     IdentityClaimsTooLarge, KeyRing, PrincipalClaims, VerifyingKeyRing, GATEWAY_AUDIENCE,
-    IDENTITY_CLAIMS_TOO_LARGE, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY, TYP_TUNNEL,
+    IDENTITY_CLAIMS_TOO_LARGE, PROBE_PURPOSE, PROBE_SUBJECT, TYP_BROKER, TYP_DELEGATION,
+    TYP_IDENTITY, TYP_TUNNEL,
 };
 pub use websocket::production_client_config;
 

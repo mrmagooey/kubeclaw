@@ -39,6 +39,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 futures = "0.3"
+rand = "0.8"
 async-stream = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 bytes = "1"
@@ -130,7 +131,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 # tokens with and publishes as a JWKS. Never a runtime dependency -- the
 # coordinator only ever *verifies* against keys an IdP publishes.
 rsa = "0.9"
-rand = "0.8"
 # Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s.rs's own
 # `#[cfg(test)]` module build a real `kube::Client` over a fake (non-
 # cluster) apiserver via `Client::new(service, ns)` (kube 0.95 accepts any

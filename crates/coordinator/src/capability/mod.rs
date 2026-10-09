@@ -106,6 +106,7 @@ pub(crate) fn classify_status(status: u16) -> ErrorClass {
 pub mod fake;
 pub mod health;
 pub mod mcp;
+pub mod probe;
 
 pub use fake::FakeCapability;
 pub use mcp::HttpMcpClient;
