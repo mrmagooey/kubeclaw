@@ -85,7 +85,7 @@ Plus a follow-up that shaped the whole security design:
 | **M2e piece A** | CONNECT tunnel + `credential_mode: local` (`docs/specs/2026-09-24-v2-m2e-tunnel.md`) | **Merged to `v2`** |
 | **M2e piece B** | `allowed_entries` on the channel manifest, centralized channel-token minting (`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`) | **Merged to `v2`** |
 | **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
-| **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
+| **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** — third party; the KubeClaw-side identity interfaces are designed in `docs/specs/2026-10-09-v2-device-bound-identity.md` (design study, G7; awaiting the user's trust-tier decision) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 | **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
 | **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
