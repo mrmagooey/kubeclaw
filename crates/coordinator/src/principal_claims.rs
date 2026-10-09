@@ -178,7 +178,10 @@ pub async fn mint_workload_identity(
         }
         ClaimsContext::Channel(id) => {
             let verified = match kubeclaw_store::channel_verification(req.pool, id).await {
-                Ok(v) => !kubeclaw_policy::is_unverified(Some(v.as_db_str())),
+                Ok(v) => {
+                    kubeclaw_policy::channel_trust(Some(v.as_db_str()))
+                        == kubeclaw_policy::ChannelTrust::Verified
+                }
                 Err(e) => return Err(ClaimsMintError::lookup(e)),
             };
             (id, Some(verified))

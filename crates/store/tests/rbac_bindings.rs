@@ -812,3 +812,45 @@ async fn create_binding_checks_the_permissions_as_of_the_lock_not_a_stale_read()
          under the lock), not a stale pre-widen read: {observed:?}"
     );
 }
+
+#[tokio::test]
+async fn bind_and_delete_of_attested_ceiling_are_refused_for_every_subject_kind_and_put_is_allowed()
+{
+    let (pool, _c) = test_pool().await;
+    seed_user(&pool, "kira").await;
+    for (kind, subject) in [
+        ("user", "kira"),
+        ("group", "some-group"),
+        ("channel_instance", "dev-x"),
+    ] {
+        let err = create_binding(&pool, "attested-ceiling", kind, subject, |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<ProtectedRole>().is_some(),
+            "bind to {kind} must be refused"
+        );
+    }
+    let del = delete_binding(&pool, "attested-ceiling", "user", "kira", |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(del.downcast_ref::<ProtectedRole>().is_some());
+    // PUT is allowed (that is how an operator widens it) and positive control: an ordinary role binds fine.
+    put_role(
+        &pool,
+        "attested-ceiling",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:x".into(),
+        }],
+    )
+    .await
+    .expect("PUT attested-ceiling must be allowed");
+    put_role(&pool, "ordinary-role", &[]).await.unwrap();
+    assert!(matches!(
+        create_binding(&pool, "ordinary-role", "user", "kira", |_| Ok(()))
+            .await
+            .unwrap(),
+        CreateBindingOutcome::Created
+    ));
+}

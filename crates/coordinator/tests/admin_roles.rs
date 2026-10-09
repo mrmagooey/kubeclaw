@@ -1151,3 +1151,48 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_put_and_del
         "a 500 from a failed effective_grants must not have deleted the role"
     );
 }
+
+#[tokio::test]
+async fn attested_ceiling_put_succeeds_but_delete_is_refused_with_409() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-attested-ceiling", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-attested-ceiling", "root password 123").await;
+    let put = client
+        .put(format!("http://{addr}/admin/roles/attested-ceiling"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:probe"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        put.status().is_success(),
+        "PUT attested-ceiling must succeed, got {}",
+        put.status()
+    );
+    let del = client
+        .delete(format!("http://{addr}/admin/roles/attested-ceiling"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), reqwest::StatusCode::CONFLICT);
+    // Positive control: an ordinary role of the same shape IS deletable, so the 409 above is the protection and not a routing accident.
+    let ord = client
+        .put(format!("http://{addr}/admin/roles/ordinary-att"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:probe"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(ord.status().is_success());
+    let del = client
+        .delete(format!("http://{addr}/admin/roles/ordinary-att"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert!(del.status().is_success(), "{}", del.status());
+}

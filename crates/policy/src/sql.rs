@@ -8,13 +8,6 @@ pub struct SqlPolicyEngine {
 }
 
 impl SqlPolicyEngine {
-    /// D4 (docs/specs/2026-09-29-v2-unverified-ceiling.md, U1): the
-    /// per-install role whose permissions cap every `verification: 'none'`
-    /// channel's ceiling. Never bound to anything via `role_binding` --
-    /// read by name only (see `crates/store/src/rbac.rs`'s
-    /// `is_bind_or_delete_protected_role_name`, which refuses binding it).
-    const UNVERIFIED_CEILING_ROLE: &'static str = "unverified-ceiling";
-
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -133,27 +126,60 @@ fn has_exact_grant(set: &PermissionSet, verb: Verb, resource: &str) -> bool {
         .any(|g| g.verb == verb && g.resource.0 == resource)
 }
 
-/// D4 U1/U3, spec delta 1: true for every `verification` value that is
-/// NOT one of the two cryptographically-checked schemes -- `Some("none")`
-/// and `None` (no `channel_manifest` row) both count. Fail closed by
-/// construction: this can only ever narrow (return `true` for) an
-/// unrecognized state, never widen.
-///
-/// `pub` (quality-review follow-up, D4 Task 2): `crates/coordinator/src/
-/// admin/binding_routes.rs`'s U5 `unverified_cap_warnings` needs the exact
-/// same classification to decide whether to compute a warning at all, and
-/// a hand-copied second definition would silently drift if a third
-/// verification method is ever added here without a corresponding edit
-/// there. Reused via `kubeclaw_policy::is_unverified`, not duplicated.
-///
-/// V9 (docs/specs/2026-10-01-v2-signed-webhook.md): `signed_webhook` joins
-/// `oidc_jwt`/`matrix_event` on the verified side of the allow-list --
-/// purely additive, same shape as adding `matrix_event` was.
-pub fn is_unverified(verification: Option<&str>) -> bool {
-    !matches!(
-        verification,
-        Some("oidc_jwt") | Some("matrix_event") | Some("signed_webhook")
-    )
+/// Three-state trust classification of a channel's `channel_manifest.verification` (docs/specs/2026-10-09-v2-device-bound-identity.md
+/// section 4). Replaces the old boolean classifier, which is deliberately gone: a retained boolean would read `Attested` as
+/// "not unverified", i.e. verified. Unknown strings classify `Unverified`, NEVER `Attested`: fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelTrust {
+    /// A third party the coordinator itself consults vouches for the sender (oidc_jwt, matrix_event, signed_webhook): no cap.
+    Verified,
+    /// `adapter_attested`: the adapter asserts the sender; capped by the protected `attested-ceiling` role.
+    Attested,
+    /// `none`, missing, or anything unrecognised: capped by the protected `unverified-ceiling` role.
+    Unverified,
+}
+
+pub const UNVERIFIED_CEILING_ROLE: &str = "unverified-ceiling";
+pub const ATTESTED_CEILING_ROLE: &str = "attested-ceiling";
+
+pub fn channel_trust(verification: Option<&str>) -> ChannelTrust {
+    match verification {
+        Some("oidc_jwt" | "matrix_event" | "signed_webhook") => ChannelTrust::Verified,
+        Some("adapter_attested") => ChannelTrust::Attested,
+        _ => ChannelTrust::Unverified,
+    }
+}
+
+impl ChannelTrust {
+    /// The protected cap role for this trust level; `None` for Verified.
+    pub fn ceiling_role(self) -> Option<&'static str> {
+        match self {
+            ChannelTrust::Verified => None,
+            ChannelTrust::Attested => Some(ATTESTED_CEILING_ROLE),
+            ChannelTrust::Unverified => Some(UNVERIFIED_CEILING_ROLE),
+        }
+    }
+    /// The claim string: "verified" | "attested" | "unverified".
+    pub fn as_claim(self) -> &'static str {
+        match self {
+            ChannelTrust::Verified => "verified",
+            ChannelTrust::Attested => "attested",
+            ChannelTrust::Unverified => "unverified",
+        }
+    }
+}
+
+/// U6: the deny reason when the channel's own ceiling granted a permission but the trust cap removed it. Both texts contain
+/// their role name, so `reason.contains("unverified-ceiling")` assertions elsewhere stay valid.
+fn cap_denial(trust: ChannelTrust, verb: Verb, resource: &str) -> String {
+    match trust {
+        ChannelTrust::Attested => format!(
+            "channel is adapter-attested; attested-ceiling does not permit {verb:?} on {resource}"
+        ),
+        _ => format!(
+            "channel is unverified; unverified-ceiling does not permit {verb:?} on {resource}"
+        ),
+    }
 }
 
 impl SqlPolicyEngine {
@@ -206,12 +232,12 @@ impl SqlPolicyEngine {
         .map_err(Into::into)
     }
 
-    /// U1/U4: role `unverified-ceiling`'s own permissions, read by name
+    /// U1/U4: the named cap role's (`unverified-ceiling` / `attested-ceiling`) own permissions, read by name
     /// (never via `role_binding`). Zero rows -- whether because the role
     /// was never widened (U3's seeded default) or, contrary to U4's
     /// protection, is somehow missing entirely -- yields an empty
     /// `PermissionSet` either way: fail closed, not "no restriction."
-    async fn load_unverified_ceiling(&self) -> anyhow::Result<PermissionSet> {
+    async fn load_ceiling_role(&self, role: &str) -> anyhow::Result<PermissionSet> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             r#"
             SELECT rp.verb, rp.resource
@@ -220,7 +246,7 @@ impl SqlPolicyEngine {
             WHERE r.name = $1
             "#,
         )
-        .bind(Self::UNVERIFIED_CEILING_ROLE)
+        .bind(role)
         .fetch_all(&self.pool)
         .await?;
         rows_to_permission_set(rows)
@@ -331,7 +357,7 @@ impl PolicyEngine for SqlPolicyEngine {
         // doc comment above has the full reasoning + evidence) -- they
         // are not a bindable capability, so they are out of U1's scope.
         // ponytail: `load_channel_ceiling`/`load_channel_verification`/
-        // `load_unverified_ceiling` below are three separate statements
+        // `load_ceiling_role` below are three separate statements
         // with no shared snapshot (no transaction), so a concurrent write
         // between them could see a torn mix of old and new state; accepted
         // because it self-corrects on the very next `authorize()` call --
@@ -354,12 +380,14 @@ impl PolicyEngine for SqlPolicyEngine {
             // exempts.
             let exempt =
                 is_schedule_self_resource(resource) && has_exact_grant(&raw, req.verb, resource);
-            if is_unverified(verification.as_deref()) && !exempt {
-                let restricted = self.load_unverified_ceiling().await?;
-                let capped = PermissionSet::effective(&raw, Some(&restricted));
-                (Some(capped), Some(raw))
-            } else {
-                (Some(raw), None)
+            let trust = channel_trust(verification.as_deref());
+            match trust.ceiling_role() {
+                Some(role) if !exempt => {
+                    let restricted = self.load_ceiling_role(role).await?;
+                    let capped = PermissionSet::effective(&raw, Some(&restricted));
+                    (Some(capped), Some((raw, trust)))
+                }
+                _ => (Some(raw), None),
             }
         } else {
             (None, None)
@@ -372,7 +400,7 @@ impl PolicyEngine for SqlPolicyEngine {
             Decision::Deny {
                 reason: format!("principal has no grant for {:?} on {resource}", req.verb),
             }
-        } else if let Some(raw_ceiling) = &capped_from {
+        } else if let Some((raw_ceiling, trust)) = &capped_from {
             // U6: distinguish "the channel's OWN ceiling never granted
             // this" from "the channel's ceiling granted it, but the
             // unverified-channel cap removed it" -- recompute what the
@@ -381,10 +409,7 @@ impl PolicyEngine for SqlPolicyEngine {
             let pre_cap_effective = PermissionSet::effective(&user_grants, Some(raw_ceiling));
             if pre_cap_effective.allows(req.verb, resource) {
                 Decision::Deny {
-                    reason: format!(
-                        "channel is unverified; unverified-ceiling does not permit {:?} on {resource}",
-                        req.verb
-                    ),
+                    reason: cap_denial(*trust, req.verb, resource),
                 }
             } else {
                 Decision::Deny {
@@ -450,24 +475,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oidc_jwt_and_matrix_event_and_signed_webhook_are_verified_none_and_missing_are_not() {
-        assert!(!is_unverified(Some("oidc_jwt")));
-        assert!(!is_unverified(Some("matrix_event")));
-        assert!(!is_unverified(Some("signed_webhook")));
-        assert!(is_unverified(Some("none")));
-        assert!(is_unverified(None));
+    fn channel_trust_classifies_the_five_known_values() {
+        for v in ["oidc_jwt", "matrix_event", "signed_webhook"] {
+            assert_eq!(channel_trust(Some(v)), ChannelTrust::Verified, "{v}");
+        }
+        assert_eq!(
+            channel_trust(Some("adapter_attested")),
+            ChannelTrust::Attested
+        );
+        assert_eq!(channel_trust(Some("none")), ChannelTrust::Unverified);
+        assert_eq!(channel_trust(None), ChannelTrust::Unverified);
     }
 
-    /// Guards against a typo/case mismatch silently being read as
-    /// verified -- `channel_manifest.verification`'s own CHECK constraint
-    /// (migration 0014) only ever allows the three lowercase values
-    /// tested above, but this function has no such constraint of its own
-    /// to lean on.
+    /// Guards against a typo/case mismatch silently being read as a STRONGER state: `channel_manifest.verification`'s CHECK
+    /// only allows the five lowercase values, but this function has no such constraint of its own to lean on. Never Attested,
+    /// never Verified.
     #[test]
-    fn an_unrecognized_value_is_treated_as_unverified() {
-        assert!(is_unverified(Some("OIDC_JWT")));
-        assert!(is_unverified(Some("")));
-        assert!(is_unverified(Some("matrix")));
+    fn unknown_strings_and_case_variants_are_unverified_never_attested() {
+        for v in [
+            "ADAPTER_ATTESTED",
+            "Adapter_Attested",
+            "adapter-attested",
+            "attested",
+            "",
+            " adapter_attested",
+            "adapter_attested ",
+            "adapter_attested\0",
+            "OIDC_JWT",
+            "matrix",
+            "signed-webhook",
+        ] {
+            assert_eq!(channel_trust(Some(v)), ChannelTrust::Unverified, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn each_trust_level_names_its_own_cap_role_and_claim() {
+        assert_eq!(ChannelTrust::Verified.ceiling_role(), None);
+        assert_eq!(
+            ChannelTrust::Attested.ceiling_role(),
+            Some("attested-ceiling")
+        );
+        assert_eq!(
+            ChannelTrust::Unverified.ceiling_role(),
+            Some("unverified-ceiling")
+        );
+        assert_eq!(
+            (
+                ChannelTrust::Verified.as_claim(),
+                ChannelTrust::Attested.as_claim(),
+                ChannelTrust::Unverified.as_claim()
+            ),
+            ("verified", "attested", "unverified")
+        );
+    }
+
+    #[test]
+    fn the_deny_text_names_the_cap_role_that_removed_the_grant() {
+        let a = cap_denial(ChannelTrust::Attested, Verb::Invoke, "tool:x");
+        assert_eq!(
+            a,
+            "channel is adapter-attested; attested-ceiling does not permit Invoke on tool:x"
+        );
+        let u = cap_denial(ChannelTrust::Unverified, Verb::Invoke, "tool:x");
+        assert_eq!(
+            u,
+            "channel is unverified; unverified-ceiling does not permit Invoke on tool:x"
+        );
+        assert!(a.contains("attested-ceiling") && !a.contains("unverified-ceiling"));
     }
 
     /// Gate-4 regression: only a literal `schedule:<uuid>` is exempt from

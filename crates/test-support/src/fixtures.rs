@@ -118,3 +118,13 @@ pub async fn widen_unverified_ceiling(pool: &PgPool, resource: &str) {
     sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT $1, 'invoke', $2 WHERE NOT EXISTS (SELECT 1 FROM role_permission WHERE role_id = $1 AND resource = $2)")
           .bind(role).bind(resource).execute(pool).await.unwrap();
 }
+
+/// The documented operator step for an attested channel: widen the global `attested-ceiling` role.
+pub async fn widen_attested_ceiling(pool: &PgPool, resource: &str) {
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = 'attested-ceiling'")
+        .fetch_one(pool)
+        .await
+        .expect("attested-ceiling must exist (migration 0033)");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT $1, 'invoke', $2 WHERE NOT EXISTS (SELECT 1 FROM role_permission WHERE role_id = $1 AND resource = $2)")
+        .bind(role).bind(resource).execute(pool).await.unwrap();
+}

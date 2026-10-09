@@ -1517,12 +1517,11 @@ async fn run() -> anyhow::Result<()> {
                 // narrow silently -- print any warnings so the operator
                 // sees it at the moment they act.
                 let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::json!({}));
+                let ceiling = body.get("ceiling").and_then(|c| c.as_str());
                 if let Some(warnings) = body.get("warnings").and_then(|w| w.as_array()) {
                     for w in warnings {
                         if let Some(w) = w.as_str() {
-                            println!(
-                                "warning: channel is unverified; unverified-ceiling does not permit {w}"
-                            );
+                            println!("{}", cap_warning_line(ceiling, w));
                         }
                     }
                 }
@@ -2134,8 +2133,37 @@ async fn login(
     Ok(())
 }
 
+/// U5/spec section 4 consumer 8: the warning names the cap the response says applied; an older coordinator sends no `ceiling`.
+fn cap_warning_line(ceiling: Option<&str>, permission: &str) -> String {
+    match ceiling {
+        Some("attested-ceiling") => format!(
+            "warning: channel is adapter-attested; attested-ceiling does not permit {permission}"
+        ),
+        _ => format!(
+            "warning: channel is unverified; unverified-ceiling does not permit {permission}"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cli_warning_names_the_ceiling_the_response_names() {
+        assert_eq!(
+            cap_warning_line(Some("attested-ceiling"), "invoke tool:x"),
+            "warning: channel is adapter-attested; attested-ceiling does not permit invoke tool:x"
+        );
+        assert_eq!(
+            cap_warning_line(Some("unverified-ceiling"), "invoke tool:x"),
+            "warning: channel is unverified; unverified-ceiling does not permit invoke tool:x"
+        );
+        assert_eq!(
+            cap_warning_line(None, "invoke tool:x"),
+            "warning: channel is unverified; unverified-ceiling does not permit invoke tool:x",
+            "an older coordinator"
+        );
+    }
+
     use super::*;
 
     #[test]

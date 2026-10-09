@@ -220,3 +220,157 @@ pub fn device_env() -> &'static DeviceEnv {
         env
     })
 }
+
+/// Read-modify-write on a GLOBAL ceiling role through the real admin CLI (`role put` REPLACES the set). `add`/`remove` are
+/// resource strings (`tool:x`). Serial e2e only (the GET-then-PUT is not atomic across callers).
+pub fn set_ceiling_role(env: &DeviceEnv, role: &str, add: &[&str], remove: &[&str]) -> Result<()> {
+    let current = env.admin.json(&["role", "get", role])?;
+    let mut perms: Vec<serde_json::Value> = current["permissions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    perms.retain(|p| !(p["verb"] == "invoke" && remove.iter().any(|r| p["resource"] == *r)));
+    for r in add {
+        if !perms
+            .iter()
+            .any(|p| p["verb"] == "invoke" && p["resource"] == *r)
+        {
+            perms.push(serde_json::json!({"verb": "invoke", "resource": r}));
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-device-{role}-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, serde_json::json!({"permissions": perms}).to_string())?;
+    let (ok, _out, err) = run_admin_cli(
+        &env.admin.binary,
+        &env.admin.addr,
+        &[
+            "role",
+            "put",
+            role,
+            "--file",
+            path.to_str().unwrap(),
+            "--token",
+            &env.admin.token,
+        ],
+        None,
+    )?;
+    let _ = std::fs::remove_file(&path);
+    ensure!(ok, "role put {role} failed: {err}");
+    Ok(())
+}
+
+/// Registers a pid-unique probe tool and grants it to `DEVICE_USER` AND the device instance's ceiling (both halves of the
+/// intersection `authorize()` requires). It is NOT added to any ceiling role. Dropping the guard removes everything (best effort).
+pub struct ProbeTool {
+    pub name: String,
+    env: &'static DeviceEnv,
+    role: String,
+}
+pub fn grant_probe_tool(env: &'static DeviceEnv, suffix: &str) -> Result<ProbeTool> {
+    let name = format!("g7_{suffix}_{}", std::process::id());
+    let role = format!("g7-role-{suffix}-{}", std::process::id());
+    let image =
+        resolve_registry_digest_ref("e2e").context("resolving the registry-addon digest ref")?;
+    let dir = std::env::temp_dir();
+    let write = |n: &str, v: serde_json::Value| -> Result<std::path::PathBuf> {
+        let p = dir.join(format!("kubeclaw-e2e-g7-{n}-{}.json", std::process::id()));
+        std::fs::write(&p, v.to_string())?;
+        Ok(p)
+    };
+    let tool_file = write(
+        &name,
+        serde_json::json!({"name": name, "image": image, "description": "g7 probe",
+        "args_json_schema": {"type": "object"}, "credentials": ["echo-passthrough"], "resources": {}, "timeout_seconds": 30, "needs_workspace": false}),
+    )?;
+    let role_file = write(
+        &role,
+        serde_json::json!({"permissions": [
+        {"verb": "invoke", "resource": format!("tool:{name}")}, {"verb": "invoke", "resource": "credential:echo-passthrough"}]}),
+    )?;
+    let run = |args: &[&str]| -> Result<()> {
+        let mut full = args.to_vec();
+        full.extend(["--token", &env.admin.token]);
+        let (ok, _o, e) = run_admin_cli(&env.admin.binary, &env.admin.addr, &full, None)?;
+        ensure!(ok, "kubeclaw-admin {args:?} failed: {e}");
+        Ok(())
+    };
+    run(&[
+        "registry",
+        "put",
+        "tool",
+        "--file",
+        tool_file.to_str().unwrap(),
+    ])?;
+    run(&["role", "put", &role, "--file", role_file.to_str().unwrap()])?;
+    run(&[
+        "binding",
+        "create",
+        "--role",
+        &role,
+        "--subject-kind",
+        "user",
+        "--subject",
+        DEVICE_USER,
+    ])?;
+    run(&[
+        "binding",
+        "create",
+        "--role",
+        &role,
+        "--subject-kind",
+        "channel_instance",
+        "--subject",
+        DEVICE_INSTANCE,
+    ])?;
+    let _ = (
+        std::fs::remove_file(tool_file),
+        std::fs::remove_file(role_file),
+    );
+    Ok(ProbeTool { name, env, role })
+}
+impl Drop for ProbeTool {
+    fn drop(&mut self) {
+        let run = |args: &[&str]| {
+            let mut full = args.to_vec();
+            full.extend(["--token", &self.env.admin.token]);
+            let _ = run_admin_cli(&self.env.admin.binary, &self.env.admin.addr, &full, None);
+        };
+        let _ = set_ceiling_role(
+            self.env,
+            "attested-ceiling",
+            &[],
+            &[&format!("tool:{}", self.name)],
+        );
+        let _ = set_ceiling_role(
+            self.env,
+            "unverified-ceiling",
+            &[],
+            &[&format!("tool:{}", self.name)],
+        );
+        run(&[
+            "binding",
+            "delete",
+            "--role",
+            &self.role,
+            "--subject-kind",
+            "user",
+            "--subject",
+            DEVICE_USER,
+        ]);
+        run(&[
+            "binding",
+            "delete",
+            "--role",
+            &self.role,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            DEVICE_INSTANCE,
+        ]);
+        run(&["role", "delete", &self.role]);
+        run(&["registry", "delete", "tool", "--name", &self.name]);
+    }
+}

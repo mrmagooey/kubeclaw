@@ -398,7 +398,7 @@ pub fn is_protected_role_name(name: &str) -> bool {
 /// D4 U4: `true` for a role name whose DELETE and BIND are refused via
 /// the admin API. Strictly wider than `is_protected_role_name` (PUT-time
 /// protection): everything protected from PUT is protected here too,
-/// PLUS `unverified-ceiling` -- deleting it would reopen the unverified-
+/// PLUS the two trust-cap roles (`unverified-ceiling`, `attested-ceiling`) -- deleting it would reopen the unverified-
 /// channel cap it enforces, and binding it directly to a user, group, or
 /// channel_instance would let it act as an ordinary grantor/ceiling
 /// contributor instead of the read-by-name sentinel
@@ -407,7 +407,7 @@ pub fn is_protected_role_name(name: &str) -> bool {
 /// operator must still be able to `PUT /admin/roles/unverified-ceiling`
 /// to widen or narrow it, exactly like any other role.
 pub fn is_bind_or_delete_protected_role_name(name: &str) -> bool {
-    is_protected_role_name(name) || name == "unverified-ceiling"
+    is_protected_role_name(name) || name == "unverified-ceiling" || name == "attested-ceiling"
 }
 
 fn safe_charset(s: &str) -> bool {
@@ -1273,6 +1273,23 @@ pub async fn list_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attested_ceiling_is_bind_and_delete_protected_but_not_put_protected() {
+        assert!(is_bind_or_delete_protected_role_name("attested-ceiling"));
+        assert!(
+            is_bind_or_delete_protected_role_name("unverified-ceiling"),
+            "the sibling stays protected (positive control)"
+        );
+        assert!(
+            !is_protected_role_name("attested-ceiling"),
+            "an operator must still be able to PUT it to widen it"
+        );
+        assert!(
+            !is_bind_or_delete_protected_role_name("attested-ceilings"),
+            "exact match only"
+        );
+    }
     use argon2::password_hash::PasswordHash;
     use argon2::PasswordVerifier;
 

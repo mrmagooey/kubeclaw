@@ -11,4 +11,6 @@ mod sql;
 pub use engine::{AuthzRequest, Decision, PolicyEngine};
 pub use permission::{dominates, first_uncovered, Grant, PermissionSet, Verb, SUPERUSER};
 pub use resource::ResourceRef;
-pub use sql::{is_unverified, SqlPolicyEngine};
+pub use sql::{
+    channel_trust, ChannelTrust, SqlPolicyEngine, ATTESTED_CEILING_ROLE, UNVERIFIED_CEILING_ROLE,
+};
