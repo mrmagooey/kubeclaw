@@ -64,6 +64,28 @@ enum Control {
   CONTROL_CANCEL = 1;
 }
 
+// Whether the conversation is one-to-one. ADAPTER-ASSERTED. proto3: an adapter that never sets it sends UNSPECIFIED (0); a
+// coordinator treats UNSPECIFIED and every value it does not know as GROUP (fail closed).
+enum ConversationKind {
+  CONVERSATION_KIND_UNSPECIFIED = 0;
+  CONVERSATION_KIND_DIRECT = 1;
+  CONVERSATION_KIND_GROUP = 2;
+}
+
+enum IdentityEventKind {
+  IDENTITY_EVENT_KIND_UNSPECIFIED = 0;  // refused (applies nothing)
+  IDENTITY_EVENT_KIND_KEY_CHANGED = 1;
+  IDENTITY_EVENT_KIND_DEVICE_ADDED = 2;
+  IDENTITY_EVENT_KIND_DEVICE_REMOVED = 3;
+}
+
+// A transport-level identity event for a sender. NOT a message: it never creates a turn. ADAPTER-ASSERTED.
+message IdentityEvent {
+  string native_identity = 1;   // un-namespaced, same rule as Inbound.native_identity
+  IdentityEventKind kind = 2;
+  string fingerprint = 3;       // the NEW fingerprint, when the kind has one (never stored: a re-link pins the trusted one)
+}
+
 message Inbound {
   string conversation_ref = 1;
   string native_identity = 2;
@@ -75,6 +97,10 @@ message Inbound {
   bytes signed_payload = 8;
   SignedRequest signed_request = 9;   // new, additive (proto3 field addition is wire-compatible)
   Control control = 10;               // new, additive; 0 = a normal message
+  ConversationKind conversation_kind = 11;  // new, additive; 0 = unspecified (treated as GROUP)
+  // The sender's current transport key fingerprint (e.g. a Signal safety-number digest). Adapter-asserted. Empty = "not
+  // asserting one for this message". Read only on weak schemes (none, adapter_attested); at most 256 bytes.
+  string attested_fingerprint = 12;
 }
 
 message Ack {
@@ -93,6 +119,7 @@ message ChannelMsg {
     Inbound inbound = 2;
     Ack ack = 3;
     Error error = 4;
+    IdentityEvent identity_event = 5;
   }
 }
 

@@ -206,6 +206,8 @@ pub fn to_inbound(m: &MatrixMessage) -> Inbound {
         signed_payload: m.event_id.clone().into_bytes(),
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     }
 }
 

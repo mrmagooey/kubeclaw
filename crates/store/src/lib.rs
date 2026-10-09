@@ -87,11 +87,16 @@ pub enum Verification {
     /// `channel_manifest.verification_config` + `channel_instance.
     /// verification_credential`/`.verification_namespace` vary.
     SignedWebhook,
+    /// G7 (docs/specs/2026-10-09-v2-device-bound-identity.md): the channel's adapter is the transport's cryptographic endpoint
+    /// and ASSERTS who the sender is; the coordinator trusts only the adapter's own channel credential. Identity resolves
+    /// exactly as for `None` (an exact `identity` row, else the anonymous principal) but the channel is capped by the protected
+    /// `attested-ceiling` role instead of `unverified-ceiling`. A weak scheme: nothing is cryptographically verified here.
+    AdapterAttested,
 }
 
 impl Verification {
     /// Parses the `channel_manifest.verification` column's text value.
-    /// Anything outside the three known strings is an `Err` -- the CHECK
+    /// Anything outside the known strings is an `Err` -- the CHECK
     /// constraint `channel_manifest_verification_check` should make that
     /// unreachable for a row this process wrote, but a value this code
     /// doesn't recognize must never silently become `None` (that would be
@@ -102,6 +107,7 @@ impl Verification {
             "oidc_jwt" => Ok(Self::OidcJwt),
             "matrix_event" => Ok(Self::MatrixEvent),
             "signed_webhook" => Ok(Self::SignedWebhook),
+            "adapter_attested" => Ok(Self::AdapterAttested),
             other => anyhow::bail!("unrecognized channel_manifest.verification value: {other:?}"),
         }
     }
@@ -112,6 +118,7 @@ impl Verification {
             Self::OidcJwt => "oidc_jwt",
             Self::MatrixEvent => "matrix_event",
             Self::SignedWebhook => "signed_webhook",
+            Self::AdapterAttested => "adapter_attested",
         }
     }
 }
@@ -163,5 +170,30 @@ mod tests {
         // Positive control for the test above: the fail-closed `bail!` arm
         // still exists and still rejects, now that a fourth real value exists.
         assert!(Verification::from_db_str("something_else").is_err());
+    }
+
+    #[test]
+    fn adapter_attested_round_trips_through_db_str_and_nothing_else_does() {
+        assert_eq!(
+            Verification::from_db_str("adapter_attested").unwrap(),
+            Verification::AdapterAttested
+        );
+        assert_eq!(
+            Verification::AdapterAttested.as_db_str(),
+            "adapter_attested"
+        );
+        // Fail closed, never a downgrade to None: case variants and near-misses are Err.
+        for bad in [
+            "ADAPTER_ATTESTED",
+            "adapter-attested",
+            "attested",
+            " adapter_attested",
+            "",
+        ] {
+            assert!(
+                Verification::from_db_str(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }

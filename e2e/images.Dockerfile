@@ -57,11 +57,11 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry-glibc,sharing=locked,targe
     cargo-fresh.sh prepare \
  && cargo build --release \
       -p kubeclaw-channel-local -p kubeclaw-channel-web \
-      -p kubeclaw-channel-matrix -p kubeclaw-channel-irc -p kubeclaw-tcp-echo \
+      -p kubeclaw-channel-matrix -p kubeclaw-channel-irc -p kubeclaw-tcp-echo -p kubeclaw-channel-device \
  && cargo-fresh.sh commit \
  && mkdir /out \
  && for b in kubeclaw-channel-local kubeclaw-channel-web kubeclaw-channel-matrix \
-             kubeclaw-channel-irc kubeclaw-tcp-echo; do \
+             kubeclaw-channel-irc kubeclaw-tcp-echo kubeclaw-channel-device; do \
       cp "target/release/$b" /out/; \
     done
 
@@ -121,6 +121,11 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS channel-web
 COPY --from=builder-glibc /out/kubeclaw-channel-web /usr/local/bin/kubeclaw-channel-web
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-web"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS channel-device
+COPY --from=builder-glibc /out/kubeclaw-channel-device /usr/local/bin/kubeclaw-channel-device
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/kubeclaw-channel-device"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS channel-matrix
 COPY --from=builder-glibc /out/kubeclaw-channel-matrix /usr/local/bin/kubeclaw-channel-matrix

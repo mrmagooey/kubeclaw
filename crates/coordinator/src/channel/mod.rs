@@ -403,7 +403,8 @@ async fn verify_inbound(
 ) -> Result<Verified, &'static str> {
     let mut signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
     let principal = match verification {
-        kubeclaw_store::Verification::None => {
+        // G7: adapter_attested resolves identity exactly like none (an exact identity row, else anonymous); the cap differs, not the lookup.
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => {
             if !inbound.signed_payload.is_empty() {
                 // Never guess a scheme (M2d spec §4): a payload presented on
                 // a `none` channel is rejected outright rather than run
@@ -603,7 +604,8 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     match verification {
         // No signed message exists to capture and replay; the adapter is already the authority
         // for identity and text on a `none` channel.
-        kubeclaw_store::Verification::None => true,
+        // adapter_attested: no signed artefact exists to capture and replay (same reasoning as none).
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => true,
         // oidc_jwt: the ID token authenticates identity only; matrix_event: the event id
         // authenticates room, sender and body; signed_webhook: the HMAC covers the signed
         // request body. `control` is part of none of them, so a captured signed message could
@@ -1254,7 +1256,9 @@ fn dedupe_key(
         kubeclaw_store::Verification::MatrixEvent => std::str::from_utf8(&inbound.signed_payload)
             .map(|s| Some(s.to_string()))
             .map_err(|e| anyhow::anyhow!("verified matrix event_id is not valid UTF-8: {e}")),
-        kubeclaw_store::Verification::None | kubeclaw_store::Verification::OidcJwt => {
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::OidcJwt
+        | kubeclaw_store::Verification::AdapterAttested => {
             if inbound.idempotency_key.is_empty() {
                 Ok(None)
             } else {
@@ -1403,6 +1407,8 @@ mod dedupe_key_tests {
             signed_payload: signed_payload.to_vec(),
             signed_request: None,
             control: 0,
+            conversation_kind: 0,
+            attested_fingerprint: String::new(),
         }
     }
 

@@ -892,6 +892,9 @@ async fn serve_gateway(
 /// themselves.
 #[derive(Parser, Debug)]
 struct SeedFixtureArgs {
+    /// Test-only: set ONLY to rewrite the channel type's scheme; only `none` and `adapter_attested` are seeded.
+    #[arg(long)]
+    verification: Option<String>,
     #[arg(long)]
     database_url: String,
     #[arg(long)]
@@ -1226,6 +1229,28 @@ fn parse_register_capability(spec: &str) -> anyhow::Result<ParsedCapability> {
 }
 
 async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
+    let explicit = args
+        .verification
+        .as_deref()
+        .map(kubeclaw_store::Verification::from_db_str)
+        .transpose()
+        .context("--verification")?;
+    if let Some(v) = explicit {
+        if !matches!(
+            v,
+            kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested
+        ) {
+            anyhow::bail!("--verification: seed-e2e-fixture only seeds none and adapter_attested");
+        }
+    }
+    let ceiling_role = if matches!(
+        explicit,
+        Some(kubeclaw_store::Verification::AdapterAttested)
+    ) {
+        "attested-ceiling"
+    } else {
+        "unverified-ceiling"
+    };
     let register_tools = args
         .register_tool
         .iter()
@@ -1338,23 +1363,31 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .await
         .context("clearing prior e2e-fixture channel_instance")?;
 
-    sqlx::query(
+    // Ruling 9: only an explicit --verification rewrites an existing manifest's scheme (the web/matrix/signed e2e seeds rely on
+    // a pre-existing manifest being left alone).
+    let manifest_sql = if explicit.is_some() {
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
-         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb, $3) \
-         ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(&args.channel_type)
-    .bind(format!(
-        "registry.example/kubeclaw-channel-{}@sha256:{}",
-        args.channel_type,
-        "0".repeat(64)
-    ))
-    // ponytail: empty, per task-1's controller ruling -- later tasks decide
-    // the e2e-fixture allowed_entries contents.
-    .bind(Vec::<String>::new())
-    .execute(&mut *tx)
-    .await
-    .context("inserting channel_manifest")?;
+         VALUES ($1, $2, 'brokered', $4, '{}'::jsonb, $3) \
+         ON CONFLICT (type) DO UPDATE SET verification = EXCLUDED.verification"
+    } else {
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ($1, $2, 'brokered', $4, '{}'::jsonb, $3) \
+         ON CONFLICT (type) DO NOTHING"
+    };
+    sqlx::query(manifest_sql)
+        .bind(&args.channel_type)
+        .bind(format!(
+            "registry.example/kubeclaw-channel-{}@sha256:{}",
+            args.channel_type,
+            "0".repeat(64)
+        ))
+        // ponytail: empty, per task-1's controller ruling -- later tasks decide
+        // the e2e-fixture allowed_entries contents.
+        .bind(Vec::<String>::new())
+        .bind(explicit.map_or("none", |v| v.as_db_str()))
+        .execute(&mut *tx)
+        .await
+        .context("inserting channel_manifest")?;
 
     sqlx::query(
         "INSERT INTO channel_instance (id, type, config, credential_ref) \
@@ -1472,6 +1505,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             &args.channel_instance_id,
             user_id,
             &format!("tool:{tool_name}"),
+            ceiling_role,
         )
         .await?;
     }
@@ -1502,6 +1536,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
                 &args.channel_instance_id,
                 user_id,
                 &format!("credential:{}", tool.credential_id),
+                ceiling_role,
             )
             .await?;
         }
@@ -1550,7 +1585,14 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // verbatim -- e.g. `capability:echo` -- so a fixture can grant
     // anything `PolicyEngine::authorize` checks, not only registry tools.
     for resource in &args.grant {
-        grant_resource(&mut tx, &args.channel_instance_id, user_id, resource).await?;
+        grant_resource(
+            &mut tx,
+            &args.channel_instance_id,
+            user_id,
+            resource,
+            ceiling_role,
+        )
+        .await?;
     }
 
     tx.commit()
@@ -1572,6 +1614,7 @@ async fn grant_resource(
     channel_instance_id: &str,
     user_id: Uuid,
     resource: &str,
+    ceiling_role: &str,
 ) -> anyhow::Result<()> {
     let role_id: Uuid = sqlx::query_scalar("INSERT INTO role (name) VALUES ($1) RETURNING id")
         .bind(format!("e2e-fixture-{resource}-{}", Uuid::new_v4()))
@@ -1613,10 +1656,13 @@ async fn grant_resource(
     // fixture never deletes/recreates (unlike the per-resource role
     // above), so a second grant of the same resource must be a no-op.
     let unverified_ceiling_role_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM role WHERE name = 'unverified-ceiling'")
+        sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
+            .bind(ceiling_role)
             .fetch_one(&mut **tx)
             .await
-            .context("looking up the unverified-ceiling role (migration 0023 must have run)")?;
+            .with_context(|| {
+                format!("looking up the {ceiling_role} role (migrations 0023/0033 must have run)")
+            })?;
     sqlx::query(
         "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2) \
          ON CONFLICT (role_id, verb, resource) DO NOTHING",
@@ -1625,7 +1671,7 @@ async fn grant_resource(
     .bind(resource)
     .execute(&mut **tx)
     .await
-    .context("widening unverified-ceiling for the e2e fixture (U8a)")?;
+    .with_context(|| format!("widening {ceiling_role} for the e2e fixture (U8a)"))?;
     Ok(())
 }
 

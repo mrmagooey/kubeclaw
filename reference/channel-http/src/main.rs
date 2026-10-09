@@ -159,6 +159,8 @@ fn build_inbound(
         signed_payload: Vec::new(),
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     }
 }
 
@@ -194,6 +196,8 @@ fn build_cancel(conversation: &str, user: &str) -> Inbound {
         signed_payload: Vec::new(),
         signed_request: None,
         control: kubeclaw_proto::channel::Control::Cancel as i32,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     }
 }
 

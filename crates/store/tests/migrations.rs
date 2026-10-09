@@ -2659,3 +2659,130 @@ async fn migration_0031_adds_workload_columns_checks_and_a_partial_unique_index(
         .await
         .unwrap();
 }
+
+/// Migration 0033 (G7): the `adapter_attested` scheme, the protected-by-seed `attested-ceiling` role (EMPTY), the two identity
+/// columns and the `link_code` table.
+#[tokio::test]
+async fn migration_0033_seeds_attested_ceiling_empty_accepts_the_scheme_and_adds_identity_and_link_code_shapes(
+) {
+    let (pool, _container) = test_pool().await;
+
+    // Role seeded, and EMPTY (guard first: the zero-permission assertion is vacuous without the row).
+    let role: i64 = sqlx::query_scalar("SELECT count(*) FROM role WHERE name = 'attested-ceiling'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, 1, "attested-ceiling role row must exist");
+    let perms: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM role_permission rp JOIN role r ON r.id = rp.role_id WHERE r.name = 'attested-ceiling'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        perms, 0,
+        "attested-ceiling must start exactly as restricted as none"
+    );
+    // The sibling cap is untouched (positive control: both roles exist, only the new one was added).
+    let sibling: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM role WHERE name = 'unverified-ceiling'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sibling, 1);
+
+    // CHECK accepts the new value and still refuses an invented one.
+    let insert = |scheme: &'static str, ty: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+                 VALUES ($1, $2, 'brokered', $3, '{}'::jsonb)",
+            )
+            .bind(ty)
+            .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+            .bind(scheme)
+            .execute(&pool)
+            .await
+        }
+    };
+    insert("adapter_attested", "device-type")
+        .await
+        .expect("adapter_attested must be accepted");
+    let err = insert("telepathy", "bad-type")
+        .await
+        .expect_err("an invented scheme must be refused");
+    assert!(
+        err.to_string()
+            .contains("channel_manifest_verification_check"),
+        "{err}"
+    );
+    // adapter_attested carries no verification_config (the 0024 pairing CHECK is unchanged).
+    let with_cfg = sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
+         VALUES ('device-cfg', $1, 'brokered', 'adapter_attested', '{}'::jsonb, '{\"x\":1}'::jsonb)",
+    )
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(&pool).await;
+    assert!(
+        with_cfg.is_err(),
+        "verification_config is only for signed_webhook"
+    );
+
+    // identity columns: legacy rows are NULL / false; the CHECK confines needs_relink to channel providers.
+    let user: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('g7-user') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ('channel:dev', 'aci-1', $1)",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (fp, nr): (Option<String>, bool) =
+        sqlx::query_as("SELECT fingerprint, needs_relink FROM identity WHERE provider='channel:dev' AND subject='aci-1'")
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!((fp, nr), (None, false));
+    sqlx::query(
+        "UPDATE identity SET needs_relink = true WHERE provider='channel:dev' AND subject='aci-1'",
+    )
+    .execute(&pool)
+    .await
+    .expect("a channel identity may be flagged");
+    sqlx::query(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ('oidc:iss', 'sub-1', $1)",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let flag_oidc =
+        sqlx::query("UPDATE identity SET needs_relink = true WHERE provider='oidc:iss'")
+            .execute(&pool)
+            .await;
+    assert!(flag_oidc
+        .expect_err("an OIDC row can never be needs_relink")
+        .to_string()
+        .contains("identity_needs_relink_channel_only"));
+
+    // link_code: one live row per (instance, hash); a USED row with the same hash does not block a new one.
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ('dev', 'device-type', '{}'::jsonb, NULL)")
+        .execute(&pool).await.unwrap();
+    let ins = |used: bool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO link_code (instance_id, target_native_identity, requester_user_id, requested_via, code_hash, expires_at, used_at) \
+                 VALUES ('dev', 'aci-1', $1, 'web-e2e', '\\x0102'::bytea, now() + interval '10 minutes', CASE WHEN $2 THEN now() END)",
+            ).bind(user).bind(used).execute(&pool).await
+        }
+    };
+    ins(false).await.expect("first live code");
+    assert!(
+        ins(false).await.is_err(),
+        "a second LIVE row with the same (instance, hash) must violate link_code_live_hash_idx"
+    );
+    ins(true).await.expect(
+        "a used row with the same hash is allowed (positive control for the partial index)",
+    );
+}

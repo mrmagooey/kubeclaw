@@ -415,6 +415,8 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
             signed_payload: vec![],
             signed_request: None,
             control: 0,
+            conversation_kind: 0,
+            attested_fingerprint: String::new(),
         })),
     });
     tokio::time::sleep(Duration::from_millis(300)).await;

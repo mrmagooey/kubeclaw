@@ -2362,6 +2362,8 @@ pub fn inbound_from_privmsg(
         signed_payload: vec![],
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     })
 }
 

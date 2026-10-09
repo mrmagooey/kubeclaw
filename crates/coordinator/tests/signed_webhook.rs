@@ -612,6 +612,8 @@ fn signed_slack_event(
             signed_payload: vec![],
             signed_request: Some(SignedRequest { body, headers }),
             control: 0,
+            conversation_kind: 0,
+            attested_fingerprint: String::new(),
         },
     }
 }
@@ -919,6 +921,8 @@ async fn a_missing_required_pointer_is_refused() {
         signed_payload: vec![],
         signed_request: Some(SignedRequest { body, headers }),
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     };
     assert_turn_refused(addr, chan, inbound).await;
     let _ = registry;
@@ -1105,6 +1109,8 @@ async fn a_sibling_none_verification_channel_is_still_capped() {
         signed_payload: vec![],
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     };
     let end = run_inbound_and_capture_turn(addr, chan, inbound).await;
     assert!(end.error.is_none(), "expected success: {:?}", end.error);

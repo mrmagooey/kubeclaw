@@ -187,6 +187,8 @@ fn build_inbound(
         signed_payload,
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     }
 }
 
