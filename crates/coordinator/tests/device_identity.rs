@@ -1431,3 +1431,283 @@ async fn the_stored_hash_binds_the_declared_target_independently_of_the_row_colu
     h.send(dm(ACI_A, "dm-a", "hb2", &code)).await;
     assert!(h.end().await.text.starts_with("This will link"));
 }
+
+async fn audit_rows(h: &H, resource: &str) -> Vec<(Option<Uuid>, String)> {
+    sqlx::query_as("SELECT principal, reason FROM authz_audit WHERE resource = $1 ORDER BY id")
+        .bind(resource)
+        .fetch_all(&h.pool)
+        .await
+        .unwrap()
+}
+
+fn has(rows: &[(Option<Uuid>, String)], who: Option<Uuid>, prefix: &str) -> bool {
+    rows.iter()
+        .any(|(p, r)| r.starts_with(prefix) && (who.is_none() || *p == who))
+}
+
+#[tokio::test]
+async fn the_refresh_clear_is_audited_on_identity_key_and_every_outcome_has_its_audit_string() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let inst = h.instance.clone();
+    // Prompt + refresh redemption (flagged row owned by the requester).
+    sqlx::query("INSERT INTO identity (provider, subject, user_id, fingerprint, needs_relink) VALUES ($1, $2, $3, 'old', true)")
+        .bind(h.provider()).bind(ACI_A).bind(req).execute(&h.pool).await.unwrap();
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(with_fp(dm(ACI_A, "dm-1", "a1", &code), "new")).await;
+    h.end().await;
+    h.send(with_fp(dm(ACI_A, "dm-1", "a2", "YES"), "new")).await;
+    h.end().await;
+    let link = audit_rows(&h, "identity:link").await;
+    let target = kubeclaw_store::link_code::target_hash8(ACI_A);
+    assert!(
+        has(
+            &link,
+            Some(req),
+            &format!("consent_prompted;instance={inst};target_hash={target}")
+        ),
+        "{link:?}"
+    );
+    assert!(
+        has(
+            &link,
+            Some(req),
+            &format!("redeemed;instance={inst};fingerprint=pinned;refresh=1")
+        ),
+        "{link:?}"
+    );
+    assert!(
+        !link
+            .iter()
+            .any(|(_, r)| r.starts_with("needs_relink_cleared")),
+        "the clear is not on identity:link: {link:?}"
+    );
+    let key = audit_rows(&h, "identity:key").await;
+    assert!(
+        has(
+            &key,
+            Some(req),
+            &format!("needs_relink_cleared;via=code;instance={inst}")
+        ),
+        "{key:?}"
+    );
+    // Burned in a group.
+    let code = code_for(&h, req, ACI_B).await;
+    let mut m = dm(ACI_B, "grp", "g1", &code);
+    m.conversation_kind = ConversationKind::Group as i32;
+    h.send(m).await;
+    h.end().await;
+    // Burned already-linked (someone else owns ACI_B now).
+    let other = requester(&h, "bob").await;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(h.provider())
+        .bind(ACI_B)
+        .bind(other)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let code = code_for(&h, req, ACI_B).await;
+    h.send(dm(ACI_B, "dm-b", "b1", &code)).await;
+    h.end().await;
+    // Ineligible requester at step 1.
+    let carol = requester(&h, "carol").await;
+    let code = code_for(&h, carol, "aci-c").await;
+    h.send(dm("aci-c", "dm-c", "c1", &code)).await;
+    h.end().await;
+    let link = audit_rows(&h, "identity:link").await;
+    assert!(has(&link, Some(req), "burned;reason=group"), "{link:?}");
+    assert!(
+        has(&link, Some(req), "burned;reason=already_linked"),
+        "{link:?}"
+    );
+    assert!(
+        has(
+            &link,
+            Some(carol),
+            &format!("redemption_refused;instance={inst}")
+        ),
+        "{link:?}"
+    );
+}
+
+/// A trigger on `inbound_seen` (written in the sequenced section, after prepare saw the prompt fresh) ages the pending code by 5 minutes:
+/// the YES was intercepted, but by the time it is confirmed the window has lapsed.
+#[tokio::test]
+async fn a_yes_that_lapses_between_interception_and_confirmation_is_silent_audited_once_with_the_requester_and_burns_the_code(
+) {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "l1", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    sqlx::raw_sql(
+        "CREATE FUNCTION age_pending() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           UPDATE link_code SET matched_at = matched_at - interval '300 seconds' WHERE matched_at IS NOT NULL AND used_at IS NULL; RETURN NULL; END $$; \
+         CREATE TRIGGER age_pending AFTER INSERT ON inbound_seen FOR EACH ROW EXECUTE FUNCTION age_pending();",
+    )
+    .execute(&h.pool).await.unwrap();
+    h.send(dm(ACI_A, "dm-1", "l2", "YES")).await;
+    h.expect_silence(Duration::from_millis(1000)).await;
+    assert!(
+        h.identity_state(ACI_A).await.is_none(),
+        "a lapsed consent links nothing"
+    );
+    let used: bool = sqlx::query_scalar("SELECT used_at IS NOT NULL FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(used, "the lapsed code is burned");
+    let link = audit_rows(&h, "identity:link").await;
+    let n = link
+        .iter()
+        .filter(|(p, r)| {
+            *p == Some(req) && r.starts_with(&format!("consent_lapsed;instance={}", h.instance))
+        })
+        .count();
+    assert_eq!(n, 1, "{link:?}");
+}
+
+#[tokio::test]
+async fn two_concurrent_yes_messages_link_once_and_reply_once() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "k1", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    h.send(dm(ACI_A, "dm-1", "k2", "YES")).await;
+    h.send(dm(ACI_A, "dm-1", "k3", "YES")).await;
+    assert_eq!(h.end().await.text, "This account is now linked.");
+    h.expect_silence(Duration::from_millis(800)).await;
+    assert_eq!(link_count(&h).await, 1);
+    let link = audit_rows(&h, "identity:link").await;
+    assert!(
+        !link.iter().any(|(_, r)| r.starts_with("consent_lapsed")),
+        "the losing YES is not a lapse: {link:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_requester_who_lost_the_grant_or_a_target_linked_meanwhile_is_refused_at_step_two_and_the_code_is_burned(
+) {
+    for scenario in ["grant_revoked", "target_linked_meanwhile"] {
+        let mut h = H::start("adapter_attested").await;
+        let req = requester(&h, "alice").await;
+        may_link(&h, req).await;
+        let code = code_for(&h, req, ACI_A).await;
+        h.send(dm(ACI_A, "dm-1", "s1", &code)).await;
+        assert!(
+            h.end().await.text.starts_with("This will link"),
+            "{scenario}"
+        );
+        if scenario == "grant_revoked" {
+            sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1")
+                .bind(req.to_string())
+                .execute(&h.pool)
+                .await
+                .unwrap();
+        } else {
+            let other = requester(&h, "bob").await;
+            sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+                .bind(h.provider())
+                .bind(ACI_A)
+                .bind(other)
+                .execute(&h.pool)
+                .await
+                .unwrap();
+        }
+        h.send(dm(ACI_A, "dm-1", "s2", "YES")).await;
+        assert_eq!(
+            h.end().await.error.map(|x| x.code),
+            Some(LINK_CODE_REFUSED_CODE.to_string()),
+            "{scenario}"
+        );
+        if scenario == "grant_revoked" {
+            assert!(h.identity_state(ACI_A).await.is_none(), "nothing linked");
+        }
+        let used: bool = sqlx::query_scalar("SELECT used_at IS NOT NULL FROM link_code")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert!(used, "{scenario}: no lingering matched code");
+        // Nothing pending any more: YES is ordinary text.
+        h.send(dm(ACI_A, "dm-1", "s3", "YES")).await;
+        assert_eq!(h.end().await.text, "ok", "{scenario}");
+    }
+    // Positive control: with the grant intact the same flow links.
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "p1", &code)).await;
+    h.end().await;
+    h.send(dm(ACI_A, "dm-1", "p2", "YES")).await;
+    assert_eq!(h.end().await.text, "This account is now linked.");
+}
+
+#[tokio::test]
+async fn the_cap_refusal_is_the_same_for_a_linked_and_an_unlinked_target() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    h.link(ACI_B, "bob").await;
+    // Control: under the cap a linked target gets the generic refusal.
+    assert_eq!(
+        call_tool(&h, "web-1", req, args(&h.instance, ACI_B))
+            .await
+            .unwrap_err()
+            .to_string(),
+        REFUSAL
+    );
+    for i in 0..3 {
+        call_tool(&h, "web-1", req, args(&h.instance, &format!("aci-cap-{i}")))
+            .await
+            .unwrap();
+    }
+    let linked = call_tool(&h, "web-1", req, args(&h.instance, ACI_B))
+        .await
+        .unwrap_err()
+        .to_string();
+    let free = call_tool(&h, "web-1", req, args(&h.instance, "aci-free"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(linked, "too many link codes; wait and try again");
+    assert_eq!(
+        linked, free,
+        "at the cap, linked and unlinked are indistinguishable"
+    );
+}
+
+#[tokio::test]
+async fn link_device_refuses_a_service_principal() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let svc: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:bot', 'service') RETURNING id"#,
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    kubeclaw_test_support::fixtures::grant_role(&h.pool, "user", &svc.to_string(), "identity:link")
+        .await;
+    kubeclaw_test_support::fixtures::grant_role(
+        &h.pool,
+        "channel_instance",
+        "web-1",
+        "identity:link",
+    )
+    .await;
+    let e = call_tool(&h, "web-1", svc, args(&h.instance, ACI_A))
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_string(), "not permitted");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(audit_count(&h, "request_refused;not_permitted").await, 1);
+}

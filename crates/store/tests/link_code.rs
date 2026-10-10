@@ -639,3 +639,105 @@ async fn peek_requester_sees_only_a_live_unmatched_code_for_the_declared_target(
         "expired"
     );
 }
+
+#[tokio::test]
+async fn a_refused_confirm_burns_the_code_and_a_lapsed_prompt_is_taken_exactly_once() {
+    let (pool, _g, req) = pool_with_instance().await;
+    let other: Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('other') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let code = issue(&pool, "dev", "aci-1", req, "web-e2e")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        start_redemption(
+            &pool,
+            "dev",
+            "aci-1",
+            &code_hash("dev", "aci-1", &code),
+            "dm",
+            true,
+            true
+        )
+        .await
+        .unwrap(),
+        Step1::Prompt(_)
+    ));
+    sqlx::query(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ('channel:dev', 'aci-1', $1)",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        confirm(&pool, "dev", "aci-1", "dm", None).await.unwrap(),
+        Step2::Refused(req)
+    );
+    let used: bool = sqlx::query_scalar("SELECT used_at IS NOT NULL FROM link_code")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(used, "burned, not left matched");
+    // take_lapsed: nothing while fresh; once after the window; never twice.
+    let c2 = issue(&pool, "dev", "aci-2", req, "web-e2e")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        start_redemption(
+            &pool,
+            "dev",
+            "aci-2",
+            &code_hash("dev", "aci-2", &c2),
+            "dm",
+            true,
+            true
+        )
+        .await
+        .unwrap(),
+        Step1::Prompt(_)
+    ));
+    assert_eq!(
+        take_lapsed(&pool, "dev", "aci-2", "dm").await.unwrap(),
+        None,
+        "still fresh"
+    );
+    sqlx::query("UPDATE link_code SET matched_at = now() - interval '121 seconds' WHERE target_native_identity = 'aci-2'").execute(&pool).await.unwrap();
+    assert_eq!(
+        take_lapsed(&pool, "dev", "aci-2", "dm").await.unwrap(),
+        Some(req)
+    );
+    assert_eq!(
+        take_lapsed(&pool, "dev", "aci-2", "dm").await.unwrap(),
+        None,
+        "once per code"
+    );
+    // burn_pending and caps_exceeded.
+    let c3 = issue(&pool, "dev", "aci-3", req, "web-e2e")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        start_redemption(
+            &pool,
+            "dev",
+            "aci-3",
+            &code_hash("dev", "aci-3", &c3),
+            "dm",
+            true,
+            true
+        )
+        .await
+        .unwrap(),
+        Step1::Prompt(_)
+    ));
+    assert!(!burn_pending(&pool, "dev", "aci-3", "other-conv")
+        .await
+        .unwrap());
+    assert!(burn_pending(&pool, "dev", "aci-3", "dm").await.unwrap());
+    assert_eq!(caps_exceeded(&pool, req).await.unwrap(), None);
+}

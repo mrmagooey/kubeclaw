@@ -47,15 +47,27 @@ fn via(instance_id: &str) -> String {
 }
 
 async fn audit(pool: &PgPool, principal: Option<Uuid>, verdict: &str, reason: &str, via: &str) {
-    if let Err(e) = insert_identity_audit(
+    audit_on(
         pool,
-        principal,
         IDENTITY_LINK_RESOURCE,
+        principal,
         verdict,
         reason,
-        Some(via),
+        via,
     )
     .await
+}
+
+async fn audit_on(
+    pool: &PgPool,
+    resource: &str,
+    principal: Option<Uuid>,
+    verdict: &str,
+    reason: &str,
+    via: &str,
+) {
+    if let Err(e) =
+        insert_identity_audit(pool, principal, resource, verdict, reason, Some(via)).await
     {
         tracing::error!(error = %e, "writing a link-code audit row failed");
     }
@@ -115,6 +127,24 @@ impl BuiltinTool for LinkDeviceBuiltin {
             .await;
             anyhow::bail!("this tool is not available on this channel");
         }
+        // Only a human requester may link a device (a service principal is refused like a missing grant).
+        let human: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND kind = 'human')"#,
+        )
+        .bind(requester)
+        .fetch_one(&self.pool)
+        .await?;
+        if !human {
+            audit(
+                &self.pool,
+                Some(requester),
+                "deny",
+                "request_refused;not_permitted",
+                &via,
+            )
+            .await;
+            anyhow::bail!("not permitted");
+        }
         // (2) The CALLING channel's ceiling applies.
         let allowed = self
             .policy
@@ -154,6 +184,13 @@ impl BuiltinTool for LinkDeviceBuiltin {
             Ok(Verification::None | Verification::AdapterAttested)
         ) {
             anyhow::bail!(GENERIC_REFUSAL);
+        }
+        // Caps first: a cap refusal must not depend on link state (no oracle).
+        if link_code::caps_exceeded(&self.pool, requester)
+            .await?
+            .is_some()
+        {
+            anyhow::bail!(TOO_MANY_MESSAGE);
         }
         // (4) Already linked (other than the requester's own flagged row): the same generic refusal.
         match kubeclaw_store::identity::get_row(&self.pool, &format!("channel:{instance}"), native)
@@ -283,6 +320,22 @@ async fn requester_eligible(deps: &TurnDeps, requester: Uuid) -> bool {
     )
 }
 
+/// Audits a lapsed consent once per code (the code is burned by `take_lapsed`; a redelivered or concurrent YES finds nothing).
+async fn lapse(
+    pool: &PgPool,
+    instance_id: &str,
+    native: &str,
+    conv: &str,
+    reason: &str,
+    via: &str,
+) {
+    match link_code::take_lapsed(pool, instance_id, native, conv).await {
+        Ok(Some(req)) => audit(pool, Some(req), "deny", reason, via).await,
+        Ok(None) => {}
+        Err(e) => tracing::error!(error = %e, "recording a lapsed link code failed"),
+    }
+}
+
 pub(crate) async fn handle_attempt(
     deps: &TurnDeps,
     instance_id: &str,
@@ -382,10 +435,20 @@ async fn run_attempt(
                 link_code::pending_requester(pool, instance_id, native, &attempt.conversation_ref)
                     .await?
             else {
-                audit(pool, None, "deny", &lapsed, &via).await;
+                lapse(
+                    pool,
+                    instance_id,
+                    native,
+                    &attempt.conversation_ref,
+                    &lapsed,
+                    &via,
+                )
+                .await;
                 return Ok(LinkReply::Silent);
             };
             if !requester_eligible(deps, req).await {
+                link_code::burn_pending(pool, instance_id, native, &attempt.conversation_ref)
+                    .await?;
                 audit(
                     pool,
                     Some(req),
@@ -415,8 +478,9 @@ async fn run_attempt(
                         )
                         .await;
                         if refresh {
-                            audit(
+                            audit_on(
                                 pool,
+                                "identity:key",
                                 Some(requester),
                                 "allow",
                                 &format!("needs_relink_cleared;via=code;instance={instance_id}"),
@@ -427,7 +491,15 @@ async fn run_attempt(
                         LinkReply::Ack(LINKED_TEXT.to_string())
                     }
                     Step2::NoPending => {
-                        audit(pool, None, "deny", &lapsed, &via).await;
+                        lapse(
+                            pool,
+                            instance_id,
+                            native,
+                            &attempt.conversation_ref,
+                            &lapsed,
+                            &via,
+                        )
+                        .await;
                         LinkReply::Silent
                     }
                     Step2::Refused(req) => {

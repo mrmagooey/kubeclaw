@@ -77,6 +77,35 @@ pub enum IssueError {
     RateLimited,
 }
 
+async fn cap_exceeded(
+    conn: &mut sqlx::PgConnection,
+    requester: Uuid,
+) -> anyhow::Result<Option<IssueError>> {
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM link_code WHERE requester_user_id = $1 AND used_at IS NULL AND expires_at > now()",
+    )
+    .bind(requester)
+    .fetch_one(&mut *conn)
+    .await?;
+    if live >= MAX_LIVE_PER_REQUESTER {
+        return Ok(Some(IssueError::TooManyLive));
+    }
+    let hourly: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM link_code WHERE requester_user_id = $1 AND created_at > now() - interval '1 hour'",
+    )
+    .bind(requester)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((hourly >= MAX_ISSUED_PER_HOUR).then_some(IssueError::RateLimited))
+}
+
+/// Read-only: which issuance cap (if any) `requester` has reached. `issue` re-checks atomically; this lets the caller refuse on the caps
+/// BEFORE any link-state check so the refusal text cannot tell a linked identity from an unlinked one.
+pub async fn caps_exceeded(pool: &PgPool, requester: Uuid) -> anyhow::Result<Option<IssueError>> {
+    let mut c = pool.acquire().await?;
+    cap_exceeded(&mut c, requester).await
+}
+
 /// Issues a code for `target` on `instance_id`; returns the raw code (the only time it exists outside the requester's reply).
 pub async fn issue(
     pool: &PgPool,
@@ -91,23 +120,8 @@ pub async fn issue(
         .bind(requester)
         .fetch_optional(&mut *tx)
         .await?;
-    let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM link_code WHERE requester_user_id = $1 AND used_at IS NULL AND expires_at > now()",
-    )
-    .bind(requester)
-    .fetch_one(&mut *tx)
-    .await?;
-    if live >= MAX_LIVE_PER_REQUESTER {
-        return Ok(Err(IssueError::TooManyLive));
-    }
-    let hourly: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM link_code WHERE requester_user_id = $1 AND created_at > now() - interval '1 hour'",
-    )
-    .bind(requester)
-    .fetch_one(&mut *tx)
-    .await?;
-    if hourly >= MAX_ISSUED_PER_HOUR {
-        return Ok(Err(IssueError::RateLimited));
+    if let Some(e) = cap_exceeded(&mut tx, requester).await? {
+        return Ok(Err(e));
     }
     let code = generate_code();
     sqlx::query(
@@ -320,7 +334,8 @@ pub async fn confirm(
             refresh: true,
         });
     }
-    tx.rollback().await?;
+    // The code is already spent (`used_at` set above): commit, so a refused redemption leaves no lingering matched code.
+    tx.commit().await?;
     Ok(Step2::Refused(requester))
 }
 
@@ -333,4 +348,44 @@ pub async fn prune(pool: &PgPool) -> anyhow::Result<u64> {
     .execute(pool)
     .await?
     .rows_affected())
+}
+
+/// A prompted code whose consent window has lapsed is burned and its requester returned EXACTLY ONCE (a redelivered or concurrent YES
+/// finds nothing), so the caller audits the lapse once per code.
+pub async fn take_lapsed(
+    pool: &PgPool,
+    instance_id: &str,
+    target: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE link_code SET used_at = now() WHERE instance_id = $1 AND target_native_identity = $2 AND pending_conversation_ref = $3 \
+         AND matched_at IS NOT NULL AND used_at IS NULL AND matched_at <= now() - make_interval(secs => $4) RETURNING requester_user_id",
+    )
+    .bind(instance_id)
+    .bind(target)
+    .bind(conversation_ref)
+    .bind(CONSENT_WINDOW_SECS as f64)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Burns the pending (prompted, unused) code for this sender and conversation; returns whether one was burned.
+pub async fn burn_pending(
+    pool: &PgPool,
+    instance_id: &str,
+    target: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE link_code SET used_at = now() WHERE instance_id = $1 AND target_native_identity = $2 AND pending_conversation_ref = $3 \
+         AND matched_at IS NOT NULL AND used_at IS NULL",
+    )
+    .bind(instance_id)
+    .bind(target)
+    .bind(conversation_ref)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
 }
