@@ -787,35 +787,48 @@ pub async fn put_channel_route(
     };
     log_channel_put(&principal, &manifest, &outcome);
     let mut warnings = Vec::new();
-    if let ChannelPutOutcome::Updated {
-        old_verification, ..
-    } = &outcome
-    {
-        let attested = "adapter_attested";
-        let flipped = *old_verification != manifest.verification
-            && (old_verification == attested || manifest.verification == attested);
-        if flipped {
-            // ponytail: two statements, not one transaction -- `put_channel` owns its own transaction.
-            if let Err(e) = kubeclaw_store::audit::insert_identity_audit(
-                &state.pool,
-                Some(principal.0),
-                &format!("channel-manifest:{}", manifest.type_),
-                "allow",
-                &format!(
-                    "verification:{}->{}",
-                    old_verification, manifest.verification
-                ),
-                None,
-            )
-            .await
-            {
-                tracing::error!(error = %e, "channel verification flip committed but its audit row failed");
-                return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
-            }
+    let attested = "adapter_attested";
+    // A brand-new manifest has no previous verification: audited as `(new)`.
+    let old_verification: Option<&str> = match &outcome {
+        ChannelPutOutcome::Created => None,
+        ChannelPutOutcome::Updated {
+            old_verification, ..
+        } => Some(old_verification.as_str()),
+    };
+    let flipped = match old_verification {
+        None => manifest.verification == attested,
+        Some(old) => {
+            old != manifest.verification && (old == attested || manifest.verification == attested)
         }
-        if manifest.verification == attested {
-            warnings = attested_flip_warnings(&state.pool, &manifest.type_).await;
+    };
+    if flipped {
+        // ponytail: two statements, not one transaction -- `put_channel` owns its own transaction.
+        if let Err(e) = kubeclaw_store::audit::insert_identity_audit(
+            &state.pool,
+            Some(principal.0),
+            &format!("channel-manifest:{}", manifest.type_),
+            "allow",
+            &format!(
+                "verification:{}->{}",
+                old_verification.unwrap_or("(new)"),
+                manifest.verification
+            ),
+            None,
+        )
+        .await
+        {
+            tracing::error!(error = %e, "channel verification flip committed but its audit row failed");
+            return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
         }
+    }
+    if manifest.verification == attested && old_verification.is_some() {
+        warnings = attested_flip_warnings(&state.pool, &manifest.type_).await;
+    }
+    if old_verification == Some(attested) && manifest.verification == "none" {
+        warnings.push(format!(
+            "channel type {:?} moved from adapter_attested to none: the unverified ceiling may be wider than the attested ceiling, so roles bound to its instances can now exceed what they had",
+            manifest.type_
+        ));
     }
     Ok((status, Json(PutChannelResponse { warnings })))
 }

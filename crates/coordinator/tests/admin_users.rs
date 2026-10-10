@@ -984,6 +984,78 @@ async fn the_a10_guard_still_applies_to_unlinking_a_needs_relink_row() {
     );
 }
 
+/// Mutation target: remove the A10 block in `clear_relink_route`.
+#[tokio::test]
+async fn clear_relink_is_escalation_guarded_per_identity_and_in_bulk() {
+    let (pool, _c) = test_pool().await;
+    let strong = seed_local_user(&pool, "relink-strong", "correct-horse-battery-51").await;
+    grant(&pool, &strong, "admin", "admin:*").await;
+    let weak = seed_local_user(&pool, "relink-weak", "correct-horse-battery-52").await;
+    grant(&pool, &weak, "admin", "admin:users").await;
+    sqlx::query(r#"INSERT INTO "user" (username) VALUES ('relink-plain')"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // aci-s belongs to the privileged user, aci-p to an unprivileged one.
+    link_identity(&pool, "channel:dev-g", "aci-s", "relink-strong")
+        .await
+        .unwrap();
+    link_identity(&pool, "channel:dev-g", "aci-p", "relink-plain")
+        .await
+        .unwrap();
+    for s in ["aci-s", "aci-p"] {
+        mark_needs_relink(&pool, "channel:dev-g", s).await.unwrap();
+    }
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let wt = login(&client, addr, "relink-weak", "correct-horse-battery-52").await;
+    let st = login(&client, addr, "relink-strong", "correct-horse-battery-51").await;
+    let post = |tok: String, body: Value| {
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://{addr}/admin/identities/clear-relink"))
+                .bearer_auth(tok)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let flagged = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM identity WHERE provider='channel:dev-g' AND needs_relink",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    // per-identity: narrow admin refused, row still flagged
+    let r = post(
+        wt.clone(),
+        json!({"instance": "dev-g", "native_identity": "aci-s"}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(flagged(pool.clone()).await, 2, "nothing cleared");
+    // control: the narrow admin may clear a user it dominates
+    let r = post(
+        wt.clone(),
+        json!({"instance": "dev-g", "native_identity": "aci-p"}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert_eq!(flagged(pool.clone()).await, 1);
+    // bulk: one flagged row (aci-s) is not dominated -> refused, nothing cleared
+    let r = post(wt.clone(), json!({"instance": "dev-g"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(flagged(pool.clone()).await, 1, "bulk refused wholesale");
+    // positive control: the dominating admin succeeds
+    let r = post(st, json!({"instance": "dev-g"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert_eq!(flagged(pool.clone()).await, 0);
+}
+
 #[tokio::test]
 async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audited() {
     let (pool, _c) = test_pool().await;

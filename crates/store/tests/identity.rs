@@ -1219,6 +1219,39 @@ async fn resolve_principal_returns_none_for_a_needs_relink_row_and_get_row_still
     );
 }
 
+/// M4: nothing presented takes the plain-read path, yet a flagged row still answers Flagged (never Unprotected).
+#[tokio::test]
+async fn apply_fingerprint_with_nothing_presented_still_reports_a_flagged_row() {
+    let (pool, _c) = test_pool().await;
+    linked(&pool, "channel:dev", "aci-e", "fp-e").await;
+    let mut asked = false;
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-e", "", || {
+            asked = true;
+            true
+        })
+        .await
+        .unwrap(),
+        FpOutcome::Unprotected
+    );
+    mark_needs_relink(&pool, "channel:dev", "aci-e")
+        .await
+        .unwrap();
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-e", "", || true)
+            .await
+            .unwrap(),
+        FpOutcome::Flagged { persisted: false }
+    );
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "no-such", "", || true)
+            .await
+            .unwrap(),
+        FpOutcome::Unprotected
+    );
+    assert!(!asked, "the limiter is never asked without a mismatch");
+}
+
 #[tokio::test]
 async fn apply_fingerprint_walks_pin_same_and_mismatch_and_asks_the_limiter_only_on_mismatch() {
     let (pool, _c) = test_pool().await;

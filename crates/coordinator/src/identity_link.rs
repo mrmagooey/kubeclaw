@@ -378,8 +378,16 @@ async fn run_attempt(
         AttemptKind::Code(c) => {
             let hash = link_code::code_hash(instance_id, native, c);
             // Nothing live matches: no reply, no state change (no oracle).
-            let Some(req) = link_code::peek_requester(pool, instance_id, native, &hash).await?
-            else {
+            // A DB error here is infrastructure, not a verdict on the message: stay silent (and log) rather than
+            // answer an arbitrary code-shaped message.
+            let peeked = match link_code::peek_requester(pool, instance_id, native, &hash).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(error = %e, instance_id = %instance_id, "link-code peek failed");
+                    return Ok(LinkReply::Silent);
+                }
+            };
+            let Some(req) = peeked else {
                 return Ok(LinkReply::Silent);
             };
             let eligible = requester_eligible(deps, req).await;
@@ -446,6 +454,11 @@ async fn run_attempt(
             })
         }
         AttemptKind::Yes => {
+            // Defence in depth (spec section 8): step 2 is a DIRECT conversation only. The stored conversation_ref
+            // already came from a DIRECT step 1; a non-DIRECT YES is ordinary text to nobody, so say nothing.
+            if !attempt.direct {
+                return Ok(LinkReply::Silent);
+            }
             let lapsed = format!("consent_lapsed;instance={instance_id}");
             let Some(req) =
                 link_code::pending_requester(pool, instance_id, native, &attempt.conversation_ref)
@@ -535,7 +548,6 @@ async fn run_attempt(
     }
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;

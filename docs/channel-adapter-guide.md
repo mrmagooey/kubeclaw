@@ -450,9 +450,11 @@ An `adapter_attested` sender starts as the anonymous principal. To link a device
 
 Notes for the adapter: a `YES` sent before the code message has been processed is treated as ordinary
 text (the user must resend `YES` once the prompt has arrived). A code sent in a group is burned
-(`link_code_burned`: request a new one and send it in a direct message). Every other failure (wrong,
-expired, used, mismatched sender, lapsed consent) is `link_code_refused`, deliberately identical so it is
-no oracle. A message that has the shape of a code but matches nothing gets no reply at all. Show the End
+(`link_code_burned`: request a new one and send it in a direct message). `link_code_refused` is returned
+only when the requester is no longer eligible, the device identity is already linked (the code is burned),
+or step 2 hits a conflict. Everything else (a wrong, expired or used code, a different sender, a message
+that merely has the shape of a code) gets no reply at all, so the reply is no oracle. A `YES` sent after
+the 2-minute window is ordinary text. Show the End
 error text to the user verbatim.
 
 ### Key changes

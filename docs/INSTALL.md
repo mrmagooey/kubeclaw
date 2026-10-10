@@ -338,6 +338,10 @@ independent: widening one never widens the other.
   audited, and the response lists warnings naming what the empty cap narrows. It can NARROW instances that
   relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
   `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
+- **Rolling back:** an older coordinator binary on the `0033` schema does not know `needs_relink` (it re-trusts
+  flagged identities in `resolve_principal`) or `adapter_attested` (it fails closed, but caps such a channel as
+  unverified). Do not roll back without first moving every `adapter_attested` channel type to `none` and clearing
+  or unlinking the flagged identities (`identity list --needs-relink`).
 - **Widening the cap:** `kubeclaw-admin role put attested-ceiling --file /tmp/attested-ceiling.json`.
   Desired-state replace: `role get attested-ceiling` first and include every permission you want to keep.
 - **Letting users link devices:** grant `identity:link` and `tool:kubeclaw/link_device` to the roles whose

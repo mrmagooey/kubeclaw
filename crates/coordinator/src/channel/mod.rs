@@ -51,7 +51,8 @@ pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this 
 /// A queued message whose admitting channel credential was revoked/rotated before it got its
 /// turn (G5a final review): it is ended, never run.
 pub const SESSION_REVOKED_CODE: &str = "session_revoked";
-/// A queued message ends with this when its sender's device identity was flagged `needs_relink` while it waited (G7).
+pub const SESSION_REVOKED_MESSAGE: &str =
+    "the channel credential that sent this message was revoked";
 pub const LINK_CODE_REFUSED_CODE: &str = "link_code_refused";
 pub const LINK_CODE_REFUSED_MESSAGE: &str = crate::identity_link::LINK_CODE_REFUSED_MESSAGE;
 pub const LINK_CODE_BURNED_CODE: &str = "link_code_burned";
@@ -60,11 +61,10 @@ pub const LINK_CODE_BURNED_MESSAGE: &str = crate::identity_link::LINK_CODE_BURNE
 pub const GROUP_TOOLS_DISABLED_CODE: &str = "group_tools_disabled";
 pub const GROUP_TOOLS_DISABLED_MESSAGE: &str =
     "this bot does not run in group conversations; send it a direct message";
+/// A queued message ends with this when its sender's device identity was flagged `needs_relink` while it waited (G7).
 pub const IDENTITY_NEEDS_RELINK_CODE: &str = "identity_needs_relink";
 pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
     "this account's device identity changed and must be re-linked";
-pub const SESSION_REVOKED_MESSAGE: &str =
-    "the channel credential that sent this message was revoked";
 /// The success ack of a CANCEL (R4): a plain End, no error.
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
 

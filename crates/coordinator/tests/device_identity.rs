@@ -1114,6 +1114,54 @@ async fn a_flagged_identity_owned_by_the_requester_is_refreshed_by_redemption() 
     );
 }
 
+/// M8: a linked owner whose key changed (pinned fingerprint, then a mismatching one) is flagged by the fingerprint
+/// check and then re-linked by redeeming a code: prompt, YES, needs_relink cleared, the new fingerprint pinned.
+#[tokio::test]
+async fn a_key_changed_owner_redeems_a_code_and_is_refreshed_with_the_new_fingerprint() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id, fingerprint, needs_relink) VALUES ($1, $2, $3, 'old', false)")
+        .bind(h.provider()).bind(ACI_A).bind(req).execute(&h.pool).await.unwrap();
+    let code = code_for(&h, req, ACI_A).await;
+    // The code message itself carries the mismatching fingerprint: flagged first, then the redemption path runs.
+    h.send(with_fp(dm(ACI_A, "dm-1", "k1", &code), "new")).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("old".into()), true)),
+        "flagged by the fingerprint check, old pin kept until confirmation"
+    );
+    h.send(with_fp(dm(ACI_A, "dm-1", "k2", "YES"), "new")).await;
+    assert_eq!(h.end().await.text, "This account is now linked.");
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("new".into()), false))
+    );
+    assert_eq!(link_count(&h).await, 1, "refresh=1, not a second link");
+}
+
+/// M3: step 2 requires a DIRECT conversation; a non-DIRECT YES never confirms (and the pending prompt survives).
+#[tokio::test]
+async fn a_yes_from_a_non_direct_conversation_never_confirms() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "n1", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    let mut g = dm(ACI_A, "dm-1", "n2", "YES");
+    g.conversation_kind = ConversationKind::Group as i32;
+    h.send(g).await;
+    h.expect_silence(Duration::from_millis(800)).await;
+    assert!(
+        h.identity_state(ACI_A).await.is_none(),
+        "a group YES must not link"
+    );
+    h.send(dm(ACI_A, "dm-1", "n3", "YES")).await; // control: the DIRECT YES links
+    assert_eq!(h.end().await.text, "This account is now linked.");
+}
+
 #[tokio::test]
 async fn an_adapter_that_never_sends_conversation_kind_cannot_redeem_on_none_either() {
     let mut h = H::start("none").await;

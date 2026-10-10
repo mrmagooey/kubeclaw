@@ -8,9 +8,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::audit::insert_identity_audit;
 use kubeclaw_store::identity::{self, RelinkEntry};
+use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::escalation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:users";
@@ -57,6 +59,43 @@ pub async fn clear_relink_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     let provider = format!("channel:{}", req.instance);
+    // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
+    // affected owner (unfiltered lookup: the rows are flagged). Bulk: one non-dominated owner refuses the whole call.
+    let owners: Vec<uuid::Uuid> = match req.native_identity.as_deref() {
+        Some(subject) => identity::get_row(&state.pool, &provider, subject)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map(|r| r.user_id)
+            .into_iter()
+            .collect(),
+        None => identity::needs_relink_owners(&state.pool, &provider)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    };
+    if !owners.is_empty() {
+        let actor_grants = state
+            .policy
+            .effective_grants(principal)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for owner in owners {
+            let target_grants = state
+                .policy
+                .effective_grants(PrincipalId(owner))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+                escalation::log_refusal(
+                    principal,
+                    "user",
+                    &owner.to_string(),
+                    "clear_relink",
+                    &err,
+                );
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
     let cleared = identity::clear_relink(&state.pool, &provider, req.native_identity.as_deref())
         .await
         .map_err(|e| {

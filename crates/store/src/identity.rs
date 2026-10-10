@@ -535,7 +535,7 @@ pub enum FpOutcome {
     Flagged { persisted: bool },
 }
 
-/// One transaction, `SELECT .. FOR UPDATE` then at most one UPDATE. `flag_allowed` is consulted ONLY on a mismatch.
+/// One transaction, `SELECT .. FOR UPDATE` then at most one UPDATE (a plain read when nothing is presented). `flag_allowed` is consulted ONLY on a mismatch.
 pub async fn apply_fingerprint(
     pool: &PgPool,
     provider: &str,
@@ -543,6 +543,21 @@ pub async fn apply_fingerprint(
     presented: &str,
     flag_allowed: impl FnOnce() -> bool,
 ) -> anyhow::Result<FpOutcome> {
+    // Nothing presented (all IRC traffic): no write is possible, so a plain read suffices (no transaction, no row
+    // lock). A flagged row still answers Flagged so the sender stays anonymous.
+    if presented.is_empty() {
+        let flagged: Option<bool> = sqlx::query_scalar(
+            "SELECT needs_relink FROM identity WHERE provider = $1 AND subject = $2",
+        )
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(pool)
+        .await?;
+        return Ok(match flagged {
+            Some(true) => FpOutcome::Flagged { persisted: false },
+            _ => FpOutcome::Unprotected,
+        });
+    }
     let mut tx = pool.begin().await?;
     let row: Option<(Option<String>, bool)> = sqlx::query_as(
         "SELECT fingerprint, needs_relink FROM identity WHERE provider = $1 AND subject = $2 FOR UPDATE",
@@ -663,6 +678,16 @@ pub async fn clear_relink(
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
+}
+
+/// Distinct owners of the `needs_relink` rows on one provider (the bulk clear's escalation guard needs them).
+pub async fn needs_relink_owners(pool: &PgPool, provider: &str) -> anyhow::Result<Vec<uuid::Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM identity WHERE provider = $1 AND needs_relink",
+    )
+    .bind(provider)
+    .fetch_all(pool)
+    .await?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

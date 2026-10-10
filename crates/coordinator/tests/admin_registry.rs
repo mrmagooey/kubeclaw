@@ -2379,9 +2379,17 @@ async fn a_none_to_attested_put_narrows_audits_and_warns() {
     );
     assert_eq!(audit(pool.clone()).await.len(), 1, "no second audit row");
 
-    // Back to none: audited, and no warnings (the cap being left was not the narrower one).
+    // Back to none: audited, and one warning that the unverified ceiling may be wider than the attested one.
     let back: serde_json::Value = put(channel_json("dev-flip")).await.json().await.unwrap();
-    assert!(back.get("warnings").is_none(), "{back}");
+    let back_warnings = back["warnings"].as_array().expect("a warning is returned");
+    assert_eq!(back_warnings.len(), 1, "{back}");
+    assert!(
+        back_warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("unverified ceiling may be wider"),
+        "{back}"
+    );
     assert_eq!(
         audit(pool.clone()).await.last().map(String::as_str),
         Some("verification:adapter_attested->none")
@@ -2391,4 +2399,55 @@ async fn a_none_to_attested_put_narrows_audits_and_warns() {
     oidc["verification"] = serde_json::json!("oidc_jwt");
     assert_eq!(put(oidc).await.status(), reqwest::StatusCode::OK);
     assert_eq!(audit(pool.clone()).await.len(), 2);
+}
+
+/// A manifest created directly as `adapter_attested` is audited too (reason `verification:(new)->adapter_attested`);
+/// a brand-new `none` manifest is not.
+#[tokio::test]
+async fn creating_a_manifest_directly_as_attested_is_audited() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-new", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-new", "root password 123").await;
+    let put = |body: serde_json::Value, name: &'static str| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/channels/{name}"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let audit = |pool: PgPool, name: &'static str| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT reason FROM authz_audit WHERE resource = $1 ORDER BY id",
+        )
+        .bind(format!("channel-manifest:{name}"))
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Control: a new `none` manifest writes nothing.
+    assert_eq!(
+        put(channel_json("dev-newnone"), "dev-newnone")
+            .await
+            .status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert!(audit(pool.clone(), "dev-newnone").await.is_empty());
+    let mut attested = channel_json("dev-newatt");
+    attested["verification"] = serde_json::json!("adapter_attested");
+    assert_eq!(
+        put(attested, "dev-newatt").await.status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert_eq!(
+        audit(pool.clone(), "dev-newatt").await,
+        vec!["verification:(new)->adapter_attested".to_string()]
+    );
 }
