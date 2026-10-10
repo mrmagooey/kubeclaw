@@ -2267,6 +2267,7 @@ async fn a_background_tool_is_registered_with_its_warnings_and_a_malformed_decla
         "the failed puts changed nothing"
     );
 }
+
 #[tokio::test]
 async fn a_none_to_attested_put_narrows_audits_and_warns() {
     let (pool, _c) = test_pool().await;
@@ -2310,6 +2311,26 @@ async fn a_none_to_attested_put_narrows_audits_and_warns() {
     let audit = |pool: PgPool| async move {
         sqlx::query_scalar::<_, String>("SELECT reason FROM authz_audit WHERE resource = 'channel-manifest:dev-flip' ORDER BY id").fetch_all(&pool).await.unwrap()
     };
+    // A covered role (attested-ceiling is widened for tool:y): bound too, and must NOT be listed.
+    kubeclaw_test_support::fixtures::widen_attested_ceiling(&pool, "tool:y").await;
+    let covered: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('flip-covered') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:y')",
+    )
+    .bind(covered)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'dev-flip-1')")
+        .bind(covered)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Positive control for the NO-audit case: an identical re-PUT changes nothing and writes nothing.
     assert_eq!(
         put(channel_json("dev-flip")).await.status(),
@@ -2341,6 +2362,22 @@ async fn a_none_to_attested_put_narrows_audits_and_warns() {
     .await
     .unwrap();
     assert_eq!(who, Some(root.0), "the admin is the principal");
+
+    assert!(
+        !body["warnings"].to_string().contains("tool:y"),
+        "a covered grant is not warned: {body}"
+    );
+    // Identical attested re-PUT: not a flip (no second audit row), warnings still returned.
+    let again: serde_json::Value = put(attested.clone()).await.json().await.unwrap();
+    assert!(
+        again["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "dev-flip-1: invoke tool:x"),
+        "{again}"
+    );
+    assert_eq!(audit(pool.clone()).await.len(), 1, "no second audit row");
 
     // Back to none: audited, and no warnings (the cap being left was not the narrower one).
     let back: serde_json::Value = put(channel_json("dev-flip")).await.json().await.unwrap();

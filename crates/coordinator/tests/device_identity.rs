@@ -207,8 +207,11 @@ impl H {
 
     /// Proves ABSENCE: nothing at all (no Start, no End) arrives within `d`. Callers pair it with a positive control.
     pub async fn expect_silence(&mut self, d: Duration) {
-        if let Ok(Ok(Some(m))) = tokio::time::timeout(d, self.stream.message()).await {
-            panic!("expected silence, got {m:?}");
+        match tokio::time::timeout(d, self.stream.message()).await {
+            Err(_elapsed) => {}
+            Ok(Ok(Some(m))) => panic!("expected silence, got {m:?}"),
+            Ok(Ok(None)) => panic!("expected silence, but the stream closed"),
+            Ok(Err(e)) => panic!("expected silence, but the stream errored: {e}"),
         }
     }
 
