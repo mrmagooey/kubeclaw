@@ -1137,6 +1137,7 @@ fn claims_follow_the_channels_trust_level_and_the_manifest_declaration() -> Resu
         first_json_object(&text)?,
         serde_json::json!({
             "channel_verified": true,
+            "channel_trust": "verified",
             "username": username,
             "groups": [{"name": "authors", "source": format!("oidc:{DEX_ISSUER}")}],
         }),
@@ -1247,6 +1248,11 @@ fn claims_follow_the_channels_trust_level_and_the_manifest_declaration() -> Resu
     assert_eq!(
         obj.get("channel_verified"),
         Some(&serde_json::json!(false)),
+        "{text}"
+    );
+    assert_eq!(
+        obj.get("channel_trust"),
+        Some(&serde_json::json!("unverified")),
         "{text}"
     );
     for absent in ["username", "email", "groups"] {

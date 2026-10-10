@@ -79,3 +79,26 @@ fn attested_ceiling_gates_a_real_turn_until_widened_and_unverified_ceiling_is_in
     );
     Ok(())
 }
+
+/// Task 2: the capability (declared username+groups) receives `channel_verified: false` and `channel_trust: attested` and nothing
+/// else on the attested channel (D4 suppression), as the seeded native identity.
+#[test]
+fn a_capability_on_an_attested_channel_sees_channel_trust_attested_and_no_user_attributes(
+) -> Result<()> {
+    let env = device_env();
+    // The operator step for this channel: widen attested-ceiling for the capability (idempotent).
+    set_ceiling_role(env, "attested-ceiling", &["capability:echo"], &[])?;
+    let reply = env.say(
+        "e2e-user",
+        &unique("conv-claims"),
+        "CALL_TOOL:echo__whoami:{}",
+    )?;
+    let claims = first_json_object(&reply.text)?;
+    assert_eq!(
+        claims,
+        serde_json::json!({"channel_verified": false, "channel_trust": "attested"}),
+        "exactly the two trust claims; username/groups were declared but must be suppressed: {}",
+        reply.text
+    );
+    Ok(())
+}

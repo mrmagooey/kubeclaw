@@ -281,6 +281,53 @@ async fn a_capability_call_receives_exactly_the_declared_claims() {
     assert_eq!(c.principal, u.0.to_string());
 }
 
+/// Attested analogue of `an_undeclared_capability_gets_only_channel_verified`: an
+/// `adapter_attested` channel delivers `channel_verified: false` plus `channel_trust: attested`.
+#[tokio::test]
+async fn an_undeclared_capability_on_an_attested_channel_gets_the_two_trust_claims() {
+    let w = world("adapter_attested").await;
+    let u = user(
+        &w.pool,
+        "ursula",
+        Some("ursula@example.com"),
+        "chan-ic",
+        &["plain"],
+        &[("authors", "local")],
+    )
+    .await;
+    kubeclaw_test_support::fixtures::widen_attested_ceiling(&w.pool, "capability:plain").await;
+    register_capability(&w.pool, "plain", &[], None).await;
+    run_turn(
+        &deps(
+            &w,
+            call_script(&["plain"]),
+            DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+        ),
+        ctx(&w, u, "t1", "turn-1").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let claims = call_claims(&w, "plain", "echo");
+    assert_eq!(
+        claims.len(),
+        1,
+        "the call happened (attested-ceiling widened)"
+    );
+    let c = &claims[0];
+    assert_eq!(
+        (
+            c.channel_verified,
+            c.channel_trust.as_deref(),
+            c.username.clone(),
+            c.email.clone(),
+            c.groups.clone()
+        ),
+        (Some(false), Some("attested"), None, None, None)
+    );
+}
+
 #[tokio::test]
 async fn an_undeclared_capability_gets_only_channel_verified() {
     let w = world("oidc_jwt").await;
@@ -914,7 +961,7 @@ async fn the_disclosed_claim_names_are_logged_and_no_value_is() {
     assert!(
         log.lines().any(|l| l.contains("workload=capability:logcap")
             && l.contains(
-                "identity_claims=[\"channel_verified\", \"username\", \"email\", \"groups\"]"
+                "identity_claims=[\"channel_verified\", \"channel_trust\", \"username\", \"email\", \"groups\"]"
             )),
         "the workload and the claim NAMES are logged: {log}"
     );
