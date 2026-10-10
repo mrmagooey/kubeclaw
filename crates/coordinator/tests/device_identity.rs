@@ -768,3 +768,91 @@ async fn a_queued_message_whose_owner_turned_needs_relink_ends_coded_and_release
     h.send(H::inb(ACI_B, "conv-q", "m3", "third")).await;
     assert!(h.end().await.error.is_none(), "the slot is free");
 }
+
+/// Exhausts the per-instance limiter with 30 events for unlinked ids and waits until all are applied.
+async fn exhaust_limiter(h: &H) {
+    for i in 0..30 {
+        h.send_event(
+            &format!("aci-exhaust-{i}"),
+            IdentityEventKind::KeyChanged as i32,
+            "",
+        )
+        .await;
+    }
+    eventually("30 events applied", || async {
+        h.audit_reasons("identity:key")
+            .await
+            .iter()
+            .filter(|x| x.starts_with("key_changed"))
+            .count()
+            == 30
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_mismatch_with_the_limiter_exhausted_is_anonymous_and_not_persisted_but_persists_when_admitted(
+) {
+    // Positive control: limiter not exhausted -> the flag is persisted.
+    let mut c = H::start("adapter_attested").await;
+    let carol = c.link(ACI_A, "carol").await;
+    sqlx::query("UPDATE identity SET fingerprint = 'fp-A' WHERE subject = $1")
+        .bind(ACI_A)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    c.grant_tool(carol, "probe_tool").await;
+    widen_attested_ceiling(&c.pool, "tool:probe_tool").await;
+    c.send(with_fp(H::inb(ACI_A, "c1", "k1", "hi"), "fp-B"))
+        .await;
+    assert!(c.end().await.error.is_none());
+    assert!(!c.tools_in_request(0).iter().any(|t| t == "probe_tool"));
+    assert_eq!(
+        c.identity_state(ACI_A).await,
+        Some((Some("fp-A".into()), true)),
+        "control: admitted -> flag persisted"
+    );
+
+    // Exhausted: still anonymous (never the linked principal), flag not persisted.
+    let mut h = H::start("adapter_attested").await;
+    let alice = h.link(ACI_A, "alice").await;
+    sqlx::query("UPDATE identity SET fingerprint = 'fp-A' WHERE subject = $1")
+        .bind(ACI_A)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.grant_tool(alice, "probe_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:probe_tool").await;
+    exhaust_limiter(&h).await;
+    h.send(with_fp(H::inb(ACI_A, "c1", "k1", "hi"), "fp-B"))
+        .await;
+    assert!(h.end().await.error.is_none());
+    assert!(
+        !h.tools_in_request(0).iter().any(|t| t == "probe_tool"),
+        "a limiter-declined mismatch is still anonymous"
+    );
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("fp-A".into()), false)),
+        "the flag was not persisted"
+    );
+}
+
+#[tokio::test]
+async fn a_row_flagged_before_the_fingerprint_check_is_anonymous_not_unprotected() {
+    // The store-level race window (flag lands between resolve and lock) is covered in the store test; here the end state: a flagged
+    // row never serves its linked principal, with a matching fingerprint too.
+    let mut h = H::start("adapter_attested").await;
+    let alice = h.link(ACI_A, "alice").await;
+    h.grant_tool(alice, "probe_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:probe_tool").await;
+    sqlx::query("UPDATE identity SET fingerprint = 'fp-A', needs_relink = true WHERE subject = $1")
+        .bind(ACI_A)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(with_fp(H::inb(ACI_A, "c1", "k1", "hi"), "fp-A"))
+        .await;
+    assert!(h.end().await.error.is_none());
+    assert!(!h.tools_in_request(0).iter().any(|t| t == "probe_tool"));
+}

@@ -1418,3 +1418,38 @@ async fn clear_relink_keeps_fingerprints_filters_by_provider_and_subject_and_lis
         "fingerprints stay so a changed key flags again"
     );
 }
+
+#[tokio::test]
+async fn apply_fingerprint_on_an_already_flagged_row_is_never_unprotected() {
+    let (pool, _c) = test_pool().await;
+    linked(&pool, "channel:dev", "aci-1", "flagged-u").await;
+    linked(&pool, "channel:dev", "aci-2", "unflagged-u").await;
+    mark_needs_relink(&pool, "channel:dev", "aci-1")
+        .await
+        .unwrap();
+    // Flagged between resolve and lock: anonymous outcome, with or without a fingerprint, and nothing is pinned.
+    for fp in ["", "fp-A"] {
+        assert_eq!(
+            apply_fingerprint(&pool, "channel:dev", "aci-1", fp, || true)
+                .await
+                .unwrap(),
+            FpOutcome::Flagged { persisted: false },
+            "{fp:?}"
+        );
+    }
+    assert_eq!(
+        get_row(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .fingerprint,
+        None
+    );
+    // Positive control: an unflagged row behaves as before.
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-2", "", || true)
+            .await
+            .unwrap(),
+        FpOutcome::Unprotected
+    );
+}

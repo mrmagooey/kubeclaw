@@ -544,16 +544,20 @@ pub async fn apply_fingerprint(
     flag_allowed: impl FnOnce() -> bool,
 ) -> anyhow::Result<FpOutcome> {
     let mut tx = pool.begin().await?;
-    let row: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT fingerprint FROM identity WHERE provider = $1 AND subject = $2 AND NOT needs_relink FOR UPDATE",
+    let row: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT fingerprint, needs_relink FROM identity WHERE provider = $1 AND subject = $2 FOR UPDATE",
     )
     .bind(provider)
     .bind(subject)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((old,)) = row else {
+    let Some((old, already_flagged)) = row else {
         return Ok(FpOutcome::Unprotected);
     };
+    // Flagged between the caller's resolve_principal and this lock: the sender must still be anonymous (never Unprotected).
+    if already_flagged {
+        return Ok(FpOutcome::Flagged { persisted: false });
+    }
     let outcome = match decide_fingerprint(old.as_deref(), presented) {
         FpDecision::Skip => FpOutcome::Unprotected,
         FpDecision::Same => FpOutcome::Same,

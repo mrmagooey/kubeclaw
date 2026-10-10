@@ -342,7 +342,7 @@ No new audit table. Reuse `authz_audit` (`principal` nullable and not a foreign 
 | Redemption refused | `identity:link` | deny | `redemption_refused;instance=<i>` | requester if matched, else NULL |
 | Code burned | `identity:link` | deny | `burned;reason=group\|already_linked` | requester |
 | `KEY_CHANGED` received | `identity:key` | allow | `key_changed;instance=<i>;linked=0\|1` | linked user or NULL |
-| `needs_relink` set / cleared | `identity:key` | allow | `needs_relink_set;via=event\|fingerprint` / `needs_relink_cleared;via=code\|bulk` (operator unlink + link creates a new row and is logged by `tracing`, not as a clear) | user |
+| `needs_relink` set / cleared | `identity:key` | allow | `needs_relink_set;via=event\|fingerprint` / `needs_relink_cleared;via=code\|admin_one\|admin_bulk` (operator unlink + link creates a new row and is logged by `tracing`, not as a clear) | user |
 | TOFU pin | `identity:key` | allow | `tofu_pinned;instance=<i>` | user |
 | Unknown event kind | `identity:key` | deny | `unknown_kind;instance=<i>` | NULL |
 | Scheme change | `channel-manifest:<type>` | allow | `verification:<old>-><new>` | admin |
