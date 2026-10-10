@@ -741,3 +741,83 @@ async fn a_refused_confirm_burns_the_code_and_a_lapsed_prompt_is_taken_exactly_o
     assert!(burn_pending(&pool, "dev", "aci-3", "dm").await.unwrap());
     assert_eq!(caps_exceeded(&pool, req).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn two_concurrent_confirms_link_exactly_once_and_the_sweep_takes_a_lapsed_code_once() {
+    let (pool, _g, req) = pool_with_instance().await;
+    let code = issue(&pool, "dev", "aci-1", req, "web-e2e")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        start_redemption(
+            &pool,
+            "dev",
+            "aci-1",
+            &code_hash("dev", "aci-1", &code),
+            "dm",
+            true,
+            true
+        )
+        .await
+        .unwrap(),
+        Step1::Prompt(_)
+    ));
+    let (a, b) = tokio::join!(
+        confirm(&pool, "dev", "aci-1", "dm", Some("fp")),
+        confirm(&pool, "dev", "aci-1", "dm", Some("fp"))
+    );
+    let mut got = [format!("{:?}", a.unwrap()), format!("{:?}", b.unwrap())];
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            format!(
+                "{:?}",
+                Step2::Linked {
+                    requester: req,
+                    refresh: false
+                }
+            ),
+            format!("{:?}", Step2::NoPending)
+        ]
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM identity WHERE subject = 'aci-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // Sweep: a used code is never reported; a lapsed one exactly once.
+    sqlx::query("UPDATE link_code SET matched_at = now() - interval '200 seconds'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        take_all_lapsed(&pool).await.unwrap().is_empty(),
+        "a used code is not lapsed"
+    );
+    let c2 = issue(&pool, "dev", "aci-2", req, "web-e2e")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        start_redemption(
+            &pool,
+            "dev",
+            "aci-2",
+            &code_hash("dev", "aci-2", &c2),
+            "dm",
+            true,
+            true
+        )
+        .await
+        .unwrap(),
+        Step1::Prompt(_)
+    ));
+    sqlx::query("UPDATE link_code SET matched_at = now() - interval '200 seconds' WHERE target_native_identity = 'aci-2'").execute(&pool).await.unwrap();
+    assert_eq!(
+        take_all_lapsed(&pool).await.unwrap(),
+        vec![(req, "dev".to_string())]
+    );
+    assert!(take_all_lapsed(&pool).await.unwrap().is_empty());
+}

@@ -389,3 +389,15 @@ pub async fn burn_pending(
     .rows_affected()
         > 0)
 }
+
+/// Burns every prompted code whose consent window lapsed with no YES, returning `(requester, instance)` for each exactly once (the
+/// pruner audits them; `take_lapsed` shares the same burn so neither path reports a code twice).
+pub async fn take_all_lapsed(pool: &PgPool) -> anyhow::Result<Vec<(Uuid, String)>> {
+    Ok(sqlx::query_as(
+        "UPDATE link_code SET used_at = now() WHERE matched_at IS NOT NULL AND used_at IS NULL \
+         AND matched_at <= now() - make_interval(secs => $1) RETURNING requester_user_id, instance_id",
+    )
+    .bind(CONSENT_WINDOW_SECS as f64)
+    .fetch_all(pool)
+    .await?)
+}

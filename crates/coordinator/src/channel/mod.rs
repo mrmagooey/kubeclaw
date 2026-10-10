@@ -1522,9 +1522,14 @@ pub async fn run_link_code_pruner(pool: sqlx::PgPool) {
     let mut interval = tokio::time::interval(LINK_CODE_PRUNE_INTERVAL);
     loop {
         interval.tick().await;
-        let tick = AssertUnwindSafe(kubeclaw_store::link_code::prune(&pool))
-            .catch_unwind()
-            .await;
+        let tick = AssertUnwindSafe(async {
+            if let Err(e) = crate::identity_link::sweep_lapsed(&pool).await {
+                tracing::error!(error = %e, "link_code lapse sweep failed");
+            }
+            kubeclaw_store::link_code::prune(&pool).await
+        })
+        .catch_unwind()
+        .await;
         match tick {
             Ok(Ok(pruned)) => tracing::debug!(pruned, "link_code prune tick"),
             Ok(Err(e)) => tracing::error!(error = %e, "link_code prune failed"),

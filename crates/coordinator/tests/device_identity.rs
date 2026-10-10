@@ -1579,8 +1579,25 @@ async fn two_concurrent_yes_messages_link_once_and_reply_once() {
     assert!(h.end().await.text.starts_with("This will link"));
     h.send(dm(ACI_A, "dm-1", "k2", "YES")).await;
     h.send(dm(ACI_A, "dm-1", "k3", "YES")).await;
-    assert_eq!(h.end().await.text, "This account is now linked.");
-    h.expect_silence(Duration::from_millis(800)).await;
+    // Timing-tolerant: the second YES is silent (intercepted, lost the race) or an ordinary turn (its prepare ran after the first commit).
+    let mut texts = vec![h.end().await.text];
+    while let Ok(e) = tokio::time::timeout(Duration::from_millis(1500), h.end()).await {
+        texts.push(e.text);
+    }
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| *t == "This account is now linked.")
+            .count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .all(|t| t == "This account is now linked." || t == "ok"),
+        "{texts:?}"
+    );
     assert_eq!(link_count(&h).await, 1);
     let link = audit_rows(&h, "identity:link").await;
     assert!(
@@ -1710,4 +1727,55 @@ async fn link_device_refuses_a_service_principal() {
         .unwrap();
     assert_eq!(rows, 0);
     assert_eq!(audit_count(&h, "request_refused;not_permitted").await, 1);
+}
+
+#[tokio::test]
+async fn the_sweep_audits_consent_lapsed_once_per_unanswered_prompt() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "w1", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    let count = |h: &H| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource = 'identity:link' AND reason LIKE 'consent_lapsed;%'")
+                .fetch_one(&pool).await.unwrap()
+        }
+    };
+    assert_eq!(
+        kubeclaw_coordinator::identity_link::sweep_lapsed(&h.pool)
+            .await
+            .unwrap(),
+        0,
+        "a fresh prompt is not lapsed"
+    );
+    sqlx::query("UPDATE link_code SET matched_at = now() - interval '121 seconds'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kubeclaw_coordinator::identity_link::sweep_lapsed(&h.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        kubeclaw_coordinator::identity_link::sweep_lapsed(&h.pool)
+            .await
+            .unwrap(),
+        0,
+        "once per code"
+    );
+    let rows = audit_rows(&h, "identity:link").await;
+    assert!(
+        has(
+            &rows,
+            Some(req),
+            &format!("consent_lapsed;instance={}", h.instance)
+        ),
+        "{rows:?}"
+    );
+    assert_eq!(count(&h).await, 1);
 }

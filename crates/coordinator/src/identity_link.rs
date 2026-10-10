@@ -336,6 +336,22 @@ async fn lapse(
     }
 }
 
+/// Audits `consent_lapsed` (requester principal) once for every code whose consent window lapsed with no YES. Run by the pruner.
+pub async fn sweep_lapsed(pool: &PgPool) -> anyhow::Result<usize> {
+    let lapsed = link_code::take_all_lapsed(pool).await?;
+    for (req, instance) in &lapsed {
+        audit(
+            pool,
+            Some(*req),
+            "deny",
+            &format!("consent_lapsed;instance={instance}"),
+            &via(instance),
+        )
+        .await;
+    }
+    Ok(lapsed.len())
+}
+
 pub(crate) async fn handle_attempt(
     deps: &TurnDeps,
     instance_id: &str,
