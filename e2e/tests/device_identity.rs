@@ -57,7 +57,7 @@ fn attested_ceiling_gates_a_real_turn_until_widened_and_unverified_ceiling_is_in
     set_ceiling_role(
         env,
         "unverified-ceiling",
-        &[&format!("tool:{}", tool.name)],
+        &[&format!("tool:{}", tool.name), PROBE_CREDENTIAL],
         &[],
     )?;
     let still = call(&unique("conv-cap-2"))?;
@@ -70,12 +70,12 @@ fn attested_ceiling_gates_a_real_turn_until_widened_and_unverified_ceiling_is_in
     set_ceiling_role(
         env,
         "attested-ceiling",
-        &[&format!("tool:{}", tool.name)],
+        &[&format!("tool:{}", tool.name), PROBE_CREDENTIAL],
         &[],
     )?;
     let allowed = call(&unique("conv-cap-3"))?;
     assert!(
-        allowed.text.contains("tool result received:"),
+        dispatched(&allowed.text),
         "must dispatch once attested-ceiling is widened: {allowed:?}"
     );
     Ok(())
@@ -104,20 +104,35 @@ fn a_capability_on_an_attested_channel_sees_channel_trust_attested_and_no_user_a
     Ok(())
 }
 
+/// The probe tool's credential (`grant_probe_tool` declares it): the attested cap applies to credentials too.
+const PROBE_CREDENTIAL: &str = "credential:echo-passthrough";
+
+/// The tool really ran: fake-llm renders refusals as tool results too, so "tool result received:" alone proves nothing.
+fn dispatched(text: &str) -> bool {
+    text.contains("tool result received:")
+        && !text.contains("not permitted")
+        && !text.contains("unknown tool")
+}
+
+/// An anonymous sender: the tool is invisible, or the anonymous principal is refused (no channel quota bucket).
+fn anonymous_refusal(text: &str) -> bool {
+    text.contains("unknown tool") || text.contains("not permitted: this identity has no access on this channel")
+}
+
 /// Task 3: through the vehicle, a LINKED sender is capped by attested-ceiling, an UNLINKED sender is anonymous, cancel works.
 #[test]
 fn a_linked_sender_is_capped_an_unlinked_one_is_anonymous_and_cancel_is_honoured() -> Result<()> {
     let env = device_env();
     let tool = grant_probe_tool(env, "plumb")?;
-    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name)], &[])?;
+    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name), PROBE_CREDENTIAL], &[])?;
     let call = format!("CALL_TOOL:{}:{{\"path\":\"/get\"}}", tool.name);
     // linked (the seeded e2e-user): the widened tool dispatches
     let linked = env.say("e2e-user", &unique("conv-plumb-1"), &call)?;
-    assert!(linked.text.contains("tool result received:"), "{linked:?}");
+    assert!(dispatched(&linked.text), "{linked:?}");
     // unlinked (a fresh ACI): same call, anonymous, the tool is not even visible (needs the channel's anonymous quota bucket)
     let ghost = env.say("0b1c2d3e-0000-4000-8000-0000000000ee", &unique("conv-plumb-2"), &call)?;
     assert_eq!(ghost.error_code, None, "precondition: the anonymous turn ran (funded bucket), it was not refused: {ghost:?}");
-    assert!(ghost.text.contains("unknown tool"), "an unlinked sender is anonymous: {ghost:?}");
+    assert!(anonymous_refusal(&ghost.text), "an unlinked sender is anonymous: {ghost:?}");
     // cancel: honoured on this scheme -> `nothing_to_cancel`, never `cancel_not_supported`
     let after = env.vehicle.last_seq()?;
     let conv = unique("conv-plumb-3");
@@ -134,22 +149,22 @@ fn a_linked_sender_is_capped_an_unlinked_one_is_anonymous_and_cancel_is_honoured
 fn a_key_change_event_makes_the_next_message_anonymous_and_clear_relink_recovers_it() -> Result<()> {
     let env = device_env();
     let tool = grant_probe_tool(env, "kc")?;
-    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name)], &[])?;
+    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name), PROBE_CREDENTIAL], &[])?;
     let aci = fresh_aci();
     env.link_aci(&aci, Some("fp-1"))?;
     let call = format!("CALL_TOOL:{}:{{\"path\":\"/get\"}}", tool.name);
     let before = env.say_full(&aci, &unique("conv-kc-1"), "direct", &call, "fp-1", &unique("m"))?;
-    assert!(before.text.contains("tool result received:"), "control: linked and pinned, the tool dispatches: {before:?}");
+    assert!(dispatched(&before.text), "control: linked and pinned, the tool dispatches: {before:?}");
     assert_eq!(env.vehicle.post_identity_event(&aci, "key_changed", "fp-2")?, 202);
     wait_until("the identity to be flagged", Duration::from_secs(30), Duration::from_millis(500), || {
         Ok(env.admin_cli(&["identity", "list", "--needs-relink", "--instance", DEVICE_INSTANCE])?.contains(&aci).then_some(()))
     }, || "the identity is not in `identity list --needs-relink` yet".to_string())?;
     let after = env.say_full(&aci, &unique("conv-kc-2"), "direct", &call, "fp-1", &unique("m"))?;
-    assert!(after.text.contains("unknown tool"), "a flagged identity is anonymous: {after:?}");
+    assert!(anonymous_refusal(&after.text), "a flagged identity is anonymous: {after:?}");
     let cleared = env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
     assert!(cleared.contains("cleared: 1"), "{cleared}");
     let recovered = env.say_full(&aci, &unique("conv-kc-3"), "direct", &call, "fp-1", &unique("m"))?;
-    assert!(recovered.text.contains("tool result received:"), "the fingerprint was kept, so the original key works again: {recovered:?}");
+    assert!(dispatched(&recovered.text), "the fingerprint was kept, so the original key works again: {recovered:?}");
     env.unlink_aci(&aci);
     Ok(())
 }
@@ -160,7 +175,7 @@ fn a_key_change_event_makes_the_next_message_anonymous_and_clear_relink_recovers
 fn a_queued_message_behind_a_long_turn_ends_coded_when_its_sender_is_flagged() -> Result<()> {
     let env = device_env();
     let tool = grant_probe_tool(env, "q")?;
-    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name)], &[])?;
+    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name), PROBE_CREDENTIAL], &[])?;
     let aci = fresh_aci();
     env.link_aci(&aci, Some("fp-q"))?;
     let conv = unique("conv-q");
@@ -177,7 +192,7 @@ fn a_queued_message_behind_a_long_turn_ends_coded_when_its_sender_is_flagged() -
         Ok((r.iter().filter(|x| x.conversation_ref == conv).count() >= 2).then_some(r))
     }, || "fewer than two replies on the conversation".to_string())?;
     let mine: Vec<_> = replies.iter().filter(|r| r.conversation_ref == conv).collect();
-    assert!(mine.iter().any(|r| r.text.contains("tool result received:")), "the RUNNING turn completed: {mine:?}");
+    assert!(mine.iter().any(|r| dispatched(&r.text)), "the RUNNING turn completed: {mine:?}");
     assert!(mine.iter().any(|r| r.error_code.as_deref() == Some("identity_needs_relink")), "the queued one ended coded: {mine:?}");
     env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
     env.unlink_aci(&aci);
@@ -225,7 +240,7 @@ fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_
     let probe = "CALL_TOOL:echo__whoami:{}";
     // --- before redemption: anonymous => the capability is not visible ---
     let anon = env.say_full(&aci, &unique("conv-lc-0"), "direct", probe, "fp-lc", &unique("m"))?;
-    assert!(anon.text.contains("unknown tool"), "unlinked: anonymous: {anon:?}");
+    assert!(anonymous_refusal(&anon.text), "unlinked: anonymous: {anon:?}");
     // --- a shape-matching message that matches nothing: SILENT and consumes nothing (the real code works right after) ---
     let conv = unique("conv-lc-1");
     let after = env.vehicle.last_seq()?;
@@ -236,7 +251,7 @@ fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_
     assert!(prompt.text.starts_with("This will link this device to account ") && prompt.text.ends_with("Reply YES within 2 minutes to confirm."), "{prompt:?}");
     assert!(!prompt.text.contains(&code[5..]), "the prompt does not echo the code");
     let still = env.say_full(&aci, &unique("conv-lc-2"), "direct", probe, "fp-lc", &unique("m"))?;
-    assert!(still.text.contains("unknown tool"), "nothing links before YES: {still:?}");
+    assert!(anonymous_refusal(&still.text), "nothing links before YES: {still:?}");
     let linked = env.say_full(&aci, &conv, "direct", "YES", "fp-lc", &unique("m"))?;
     assert_eq!(linked.text, "This account is now linked.");
     let owner = psql_scalar(&format!("SELECT user_id::text FROM identity WHERE provider = 'channel:{DEVICE_INSTANCE}' AND subject = '{aci}'"))?;
