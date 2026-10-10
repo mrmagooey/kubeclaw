@@ -1,6 +1,7 @@
 use kubeclaw_store::identity::{
     apply_fingerprint, clear_relink, decide_fingerprint, fingerprint_is_valid, get_row,
-    link_identity_pinned, list_needs_relink, mark_needs_relink, FpDecision, FpOutcome, Marked,
+    link_identity_pinned, list_needs_relink, mark_needs_relink, needs_relink_owners, FpDecision,
+    FpOutcome, Marked,
 };
 
 use kubeclaw_store::identity::{
@@ -1425,13 +1426,25 @@ async fn clear_relink_keeps_fingerprints_filters_by_provider_and_subject_and_lis
         3,
         "control: no filter lists every instance"
     );
+    let owners = needs_relink_owners(&pool, "channel:dev").await.unwrap();
     assert_eq!(
-        clear_relink(&pool, "channel:dev", Some("a")).await.unwrap(),
+        clear_relink(&pool, "channel:dev", Some("a"), &[])
+            .await
+            .unwrap(),
+        0,
+        "a row whose owner was not checked is never cleared"
+    );
+    assert_eq!(
+        clear_relink(&pool, "channel:dev", Some("a"), &owners)
+            .await
+            .unwrap(),
         1,
         "per-identity form"
     );
     assert_eq!(
-        clear_relink(&pool, "channel:dev", None).await.unwrap(),
+        clear_relink(&pool, "channel:dev", None, &owners)
+            .await
+            .unwrap(),
         1,
         "bulk form clears the rest of the instance only"
     );

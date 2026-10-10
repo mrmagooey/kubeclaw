@@ -78,7 +78,7 @@ pub async fn clear_relink_route(
             .effective_grants(principal)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        for owner in owners {
+        for &owner in &owners {
             let target_grants = state
                 .policy
                 .effective_grants(PrincipalId(owner))
@@ -96,12 +96,17 @@ pub async fn clear_relink_route(
             }
         }
     }
-    let cleared = identity::clear_relink(&state.pool, &provider, req.native_identity.as_deref())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "clearing needs_relink failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let cleared = identity::clear_relink(
+        &state.pool,
+        &provider,
+        req.native_identity.as_deref(),
+        &owners,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "clearing needs_relink failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let via = if req.native_identity.is_some() {
         "admin_one"
     } else {

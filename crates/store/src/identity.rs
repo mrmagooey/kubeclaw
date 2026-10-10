@@ -665,16 +665,20 @@ pub async fn mark_needs_relink(
 }
 
 /// Clears `needs_relink` for a whole provider, or one subject. Fingerprints are KEPT so a changed key flags again.
+/// Only rows owned by `owners` (the users the caller's escalation guard already checked) are cleared, so a row
+/// flagged between that check and this UPDATE is left alone.
 pub async fn clear_relink(
     pool: &PgPool,
     provider: &str,
     subject: Option<&str>,
+    owners: &[uuid::Uuid],
 ) -> anyhow::Result<u64> {
     let res = sqlx::query(
-        "UPDATE identity SET needs_relink = false WHERE provider = $1 AND needs_relink AND ($2::text IS NULL OR subject = $2)",
+        "UPDATE identity SET needs_relink = false WHERE provider = $1 AND needs_relink AND ($2::text IS NULL OR subject = $2) AND user_id = ANY($3)",
     )
     .bind(provider)
     .bind(subject)
+    .bind(owners)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
