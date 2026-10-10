@@ -56,6 +56,10 @@ pub const LINK_CODE_REFUSED_CODE: &str = "link_code_refused";
 pub const LINK_CODE_REFUSED_MESSAGE: &str = crate::identity_link::LINK_CODE_REFUSED_MESSAGE;
 pub const LINK_CODE_BURNED_CODE: &str = "link_code_burned";
 pub const LINK_CODE_BURNED_MESSAGE: &str = crate::identity_link::LINK_CODE_BURNED_MESSAGE;
+/// A non-DIRECT message on an `adapter_attested` instance ends with this (spec section 10, `dm_only`).
+pub const GROUP_TOOLS_DISABLED_CODE: &str = "group_tools_disabled";
+pub const GROUP_TOOLS_DISABLED_MESSAGE: &str =
+    "this bot does not run in group conversations; send it a direct message";
 pub const IDENTITY_NEEDS_RELINK_CODE: &str = "identity_needs_relink";
 pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
     "this account's device identity changed and must be re-linked";
@@ -663,6 +667,18 @@ impl Admit {
     }
 }
 
+/// Spec section 10: `dm_only` is a constant of the `adapter_attested` scheme. Anything that is not DIRECT (UNSPECIFIED, GROUP,
+/// an unknown number) is refused: fail closed. Exhaustive on the scheme on purpose (a new scheme is a compile error here).
+fn refuse_for_dm_only(verification: kubeclaw_store::Verification, raw_kind: i32) -> bool {
+    match verification {
+        kubeclaw_store::Verification::AdapterAttested => !device::conversation_is_direct(raw_kind),
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::OidcJwt
+        | kubeclaw_store::Verification::MatrixEvent
+        | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
 /// May a CANCEL be honoured on a channel with this verification scheme? Only where `control`
 /// is bound to what the scheme authenticates (spec D8, §7). Exhaustive on purpose: a new
 /// scheme is a compile error here, never a silent default.
@@ -761,6 +777,9 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
                 idem.clone(),
             ));
         }
+    }
+    if refuse_for_dm_only(verification, inbound.conversation_kind) {
+        return Admit::refuse(GROUP_TOOLS_DISABLED_CODE, GROUP_TOOLS_DISABLED_MESSAGE);
     }
     if control == Control::Cancel {
         // `text` and `attachments` are ignored on a CANCEL. A NON-EMPTY idempotency key is
@@ -1778,8 +1797,34 @@ mod session_guard_tests {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{cancel_covered, Control};
+    use super::{cancel_covered, refuse_for_dm_only, Control};
     use kubeclaw_store::Verification;
+
+    #[test]
+    fn the_dm_only_gate_applies_to_adapter_attested_only_and_only_non_direct_kinds_are_refused() {
+        use kubeclaw_proto::channel::ConversationKind as K;
+        for raw in [K::Unspecified as i32, K::Group as i32, 3, -1, i32::MAX] {
+            assert!(
+                refuse_for_dm_only(Verification::AdapterAttested, raw),
+                "{raw}"
+            );
+        }
+        assert!(
+            !refuse_for_dm_only(Verification::AdapterAttested, K::Direct as i32),
+            "DIRECT proceeds"
+        );
+        for v in [
+            Verification::None,
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+        ] {
+            assert!(
+                !refuse_for_dm_only(v, K::Group as i32),
+                "{v:?}: the gate is skipped on every other scheme"
+            );
+        }
+    }
 
     #[test]
     fn cancel_is_covered_on_adapter_attested_and_on_none_but_on_no_verified_scheme() {

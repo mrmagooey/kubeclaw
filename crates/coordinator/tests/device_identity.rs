@@ -1779,3 +1779,76 @@ async fn the_sweep_audits_consent_lapsed_once_per_unanswered_prompt() {
     );
     assert_eq!(count(&h).await, 1);
 }
+
+use kubeclaw_coordinator::channel::GROUP_TOOLS_DISABLED_CODE;
+
+#[tokio::test]
+async fn a_group_message_on_an_attested_instance_ends_group_tools_disabled_before_any_quota_or_dedupe_effect(
+) {
+    let mut h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    sqlx::query("DELETE FROM quota_bucket")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    for kind in [
+        ConversationKind::Group as i32,
+        ConversationKind::Unspecified as i32,
+        7,
+        -1,
+    ] {
+        let mut m = H::inb(ACI_A, "grp", &format!("g{kind}"), "hi");
+        m.conversation_kind = kind;
+        h.send(m).await;
+        let e = h.end().await;
+        assert_eq!(
+            e.error.map(|x| x.code),
+            Some(GROUP_TOOLS_DISABLED_CODE.to_string()),
+            "kind {kind}"
+        );
+    }
+    assert_eq!(h.user_messages("grp").await, 0, "no turn ran");
+    // Accepted effect (ruling 15): the gate runs after verify_inbound, so a fingerprinted group message still pins the sender's key.
+    let mut with_key = H::inb(ACI_A, "grp", "g-fp", "hi");
+    with_key.conversation_kind = ConversationKind::Group as i32;
+    with_key.attested_fingerprint = "fp-from-group".into();
+    h.send(with_key).await;
+    assert_eq!(
+        h.end().await.error.map(|x| x.code),
+        Some(GROUP_TOOLS_DISABLED_CODE.to_string())
+    );
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("fp-from-group".into()), false)),
+        "ruling 15"
+    );
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM inbound_seen")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(seen, 0, "no dedupe row: the refusal precedes record_seen");
+    // Positive control: the same sender, the same instance, DIRECT proceeds (a linked principal needs no bucket).
+    h.send(H::inb(ACI_A, "dm", "d1", "hi")).await;
+    assert!(h.end().await.error.is_none());
+}
+
+#[tokio::test]
+async fn a_cancel_in_a_group_is_refused_and_none_instances_are_unaffected() {
+    let mut h = H::start("adapter_attested").await;
+    let mut c = H::inb(ACI_A, "grp", "c1", "");
+    c.control = kubeclaw_proto::channel::Control::Cancel as i32;
+    c.conversation_kind = ConversationKind::Group as i32;
+    h.send(c).await;
+    assert_eq!(
+        h.end().await.error.map(|x| x.code),
+        Some(GROUP_TOOLS_DISABLED_CODE.to_string())
+    );
+    let mut none = H::start("none").await;
+    let mut m = H::inb(ACI_A, "grp", "n1", "hi");
+    m.conversation_kind = ConversationKind::Group as i32;
+    none.send(m).await;
+    assert!(
+        none.end().await.error.is_none(),
+        "a none instance's group message is processed exactly as before"
+    );
+}

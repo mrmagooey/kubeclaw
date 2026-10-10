@@ -276,3 +276,16 @@ fn a_link_code_sent_in_a_group_or_with_an_unspecified_kind_is_burned() -> Result
     }
     Ok(())
 }
+
+/// Task 7: through the vehicle, GROUP vs DIRECT on the attested instance. Positive control: the DM from the same identity works.
+#[test]
+fn a_group_message_on_the_attested_instance_is_refused_and_a_dm_from_the_same_identity_is_not() -> Result<()> {
+    let env = device_env();
+    let group = env.say_full("e2e-user", &unique("conv-grp"), "group", "hello group", "", &unique("m"))?;
+    assert_eq!(group.error_code.as_deref(), Some("group_tools_disabled"), "{group:?}");
+    let unspecified = env.say_full("e2e-user", &unique("conv-unspec"), "unspecified", "hello", "", &unique("m"))?;
+    assert_eq!(unspecified.error_code.as_deref(), Some("group_tools_disabled"), "an adapter that never sets the kind is refused (fail closed): {unspecified:?}");
+    let dm = env.say_full("e2e-user", &unique("conv-dm"), "direct", "hello dm", "", &unique("m"))?;
+    assert_eq!((dm.error_code, dm.text.as_str()), (None, "echo: hello dm"), "control");
+    Ok(())
+}
