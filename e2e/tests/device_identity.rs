@@ -102,3 +102,27 @@ fn a_capability_on_an_attested_channel_sees_channel_trust_attested_and_no_user_a
     );
     Ok(())
 }
+
+/// Task 3: through the vehicle, a LINKED sender is capped by attested-ceiling, an UNLINKED sender is anonymous, cancel works.
+#[test]
+fn a_linked_sender_is_capped_an_unlinked_one_is_anonymous_and_cancel_is_honoured() -> Result<()> {
+    let env = device_env();
+    let tool = grant_probe_tool(env, "plumb")?;
+    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name)], &[])?;
+    let call = format!("CALL_TOOL:{}:{{\"path\":\"/get\"}}", tool.name);
+    // linked (the seeded e2e-user): the widened tool dispatches
+    let linked = env.say("e2e-user", &unique("conv-plumb-1"), &call)?;
+    assert!(linked.text.contains("tool result received:"), "{linked:?}");
+    // unlinked (a fresh ACI): same call, anonymous, the tool is not even visible (needs the channel's anonymous quota bucket)
+    let ghost = env.say("0b1c2d3e-0000-4000-8000-0000000000ee", &unique("conv-plumb-2"), &call)?;
+    assert_eq!(ghost.error_code, None, "precondition: the anonymous turn ran (funded bucket), it was not refused: {ghost:?}");
+    assert!(ghost.text.contains("unknown tool"), "an unlinked sender is anonymous: {ghost:?}");
+    // cancel: honoured on this scheme -> `nothing_to_cancel`, never `cancel_not_supported`
+    let after = env.vehicle.last_seq()?;
+    let conv = unique("conv-plumb-3");
+    let (s, b) = env.vehicle.post_inbound(&serde_json::json!({"native_identity": "e2e-user", "conversation_ref": conv, "control": "cancel", "kind": "direct", "message_id": unique("c")}))?;
+    assert_eq!(s, 202, "{b}");
+    let r = env.vehicle.wait_reply(&conv, after, std::time::Duration::from_secs(30))?;
+    assert_eq!(r.error_code.as_deref(), Some("nothing_to_cancel"), "{r:?}");
+    Ok(())
+}

@@ -98,7 +98,7 @@ pub(crate) struct CreateBindingResponse {
 /// informational read, never allowed to fail the write it rides along
 /// with) but is traced via `tracing::warn!` first, so a failed read is
 /// never wire-indistinguishable from "nothing to warn about."
-async fn ceiling_cap_warnings(
+pub(crate) async fn ceiling_cap_warnings(
     pool: &sqlx::PgPool,
     role_name: &str,
     subject_kind: &str,

@@ -131,6 +131,19 @@ pub async fn insert_exchange_audit(
     Ok(())
 }
 
+/// G7 identity/key/link/scheme-change audit (spec section 12): like `insert_exchange_audit` (verb fixed `invoke`), `via` set by the
+/// coordinator (`channel:<instance>` for channel-originated events), never from request input.
+pub async fn insert_identity_audit(
+    pool: &PgPool,
+    principal: Option<Uuid>,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    insert_exchange_audit(pool, principal, resource, verdict, reason, via).await
+}
+
 /// Spec §4.7 step 7: a gateway refusal at steps 4-6 (depth, mode/liveness,
 /// declared) after a verified `sub` is never invisible -- it writes the
 /// same deny row `authorize()` would, carrying `via`. `via` must come only

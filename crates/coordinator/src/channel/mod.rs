@@ -1413,6 +1413,19 @@ mod dedupe_key_tests {
     }
 
     #[test]
+    fn adapter_attested_dedupes_on_the_adapters_idempotency_key() {
+        assert_eq!(
+            dedupe_key(Verification::AdapterAttested, &inbound("k3", &[]), None).unwrap(),
+            Some("k3".to_string())
+        );
+        assert_eq!(
+            dedupe_key(Verification::AdapterAttested, &inbound("", &[]), None).unwrap(),
+            None,
+            "an empty key is not a key"
+        );
+    }
+
+    #[test]
     fn none_scheme_uses_the_idempotency_key_when_present() {
         assert_eq!(
             dedupe_key(Verification::None, &inbound("k1", &[]), None).unwrap(),
@@ -1575,6 +1588,22 @@ mod session_guard_tests {
 mod control_tests {
     use super::{cancel_covered, Control};
     use kubeclaw_store::Verification;
+
+    #[test]
+    fn cancel_is_covered_on_adapter_attested_and_on_none_but_on_no_verified_scheme() {
+        assert!(
+            cancel_covered(Verification::AdapterAttested),
+            "no signed artefact exists to capture and replay"
+        );
+        assert!(cancel_covered(Verification::None), "control");
+        for v in [
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+        ] {
+            assert!(!cancel_covered(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn only_a_none_channel_covers_cancel() {

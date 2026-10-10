@@ -758,7 +758,7 @@ pub async fn put_channel_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<PutChannelResponse>), (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
         .map_err(no_body)?;
@@ -786,7 +786,80 @@ pub async fn put_channel_route(
         ChannelPutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_channel_put(&principal, &manifest, &outcome);
-    Ok(status)
+    let mut warnings = Vec::new();
+    if let ChannelPutOutcome::Updated {
+        old_verification, ..
+    } = &outcome
+    {
+        let attested = "adapter_attested";
+        let flipped = *old_verification != manifest.verification
+            && (old_verification == attested || manifest.verification == attested);
+        if flipped {
+            // ponytail: two statements, not one transaction -- `put_channel` owns its own transaction.
+            if let Err(e) = kubeclaw_store::audit::insert_identity_audit(
+                &state.pool,
+                Some(principal.0),
+                &format!("channel-manifest:{}", manifest.type_),
+                "allow",
+                &format!(
+                    "verification:{}->{}",
+                    old_verification, manifest.verification
+                ),
+                None,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "channel verification flip committed but its audit row failed");
+                return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
+            }
+        }
+        if manifest.verification == attested {
+            warnings = attested_flip_warnings(&state.pool, &manifest.type_).await;
+        }
+    }
+    Ok((status, Json(PutChannelResponse { warnings })))
+}
+
+/// Body of `PUT /admin/registry/channels/:type`: `{}` or `{"warnings": [...]}`.
+#[derive(serde::Serialize)]
+pub struct PutChannelResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+/// Best-effort (a failed read only traces): every role bound to an instance of `type_` that the (now attested) ceiling
+/// cuts, as `"<instance>: <verb> <resource>"`.
+async fn attested_flip_warnings(pool: &sqlx::PgPool, type_: &str) -> Vec<String> {
+    let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT ci.id, r.name FROM channel_instance ci \
+         JOIN role_binding rb ON rb.subject_kind = 'channel_instance' AND rb.subject_id = ci.id \
+         JOIN role r ON r.id = rb.role_id WHERE ci.type = $1 ORDER BY ci.id, r.name",
+    )
+    .bind(type_)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "attested-flip warning read failed");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (instance, role) in rows {
+        match super::binding_routes::ceiling_cap_warnings(
+            pool,
+            &role,
+            "channel_instance",
+            &instance,
+        )
+        .await
+        {
+            Ok((ws, _)) => out.extend(ws.into_iter().map(|w| format!("{instance}: {w}"))),
+            Err(e) => tracing::warn!(error = %e, "attested-flip warning read failed"),
+        }
+    }
+    out
 }
 
 pub async fn get_channel_route(
