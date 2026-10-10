@@ -32,6 +32,9 @@ protocol handling, not its HTTP surface.
   or unfurl, and neutralise your surface's markup and mention syntax in titles
   (section 6).
 - **Never decide who a user is**: send `native_identity` un-namespaced.
+- **Device-bound transports (Signal and the like): read section 13.** Your adapter is the
+  cryptographic endpoint and the verifier of sender identity; send a stable account id (never a
+  phone number), a key fingerprint on every message, the conversation kind, and key-change events.
 - **Do not offer cancel on a verified channel.** The coordinator refuses `CONTROL_CANCEL` on
   `oidc_jwt`, `matrix_event` and `signed_webhook` channels (`cancel_not_supported`), so a captured
   signed message cannot be replayed as a cancel. See section 10, "Where it works", for how to know
@@ -198,7 +201,13 @@ same features.
 are presented raw; the coordinator verifies. A channel whose verification is
 `none` is capped by the unverified ceiling
 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
-coordinator honours a CANCEL from you: only `none` does (section 10, "Where it works").
+coordinator honours a CANCEL from you: `none` and `adapter_attested` do (section 10, "Where it works").
+
+A type whose manifest declares `adapter_attested` is capped by the protected `attested-ceiling` role
+(seeded empty, so it starts exactly as restricted as `none`); an unlinked sender is the anonymous
+principal. The adapter can never upgrade its own scheme: the operator chooses it. Moving a type to
+`adapter_attested` can NARROW an instance that relied on a widened `unverified-ceiling`, because the
+new cap starts empty. Section 13 is the contract for such an adapter.
 
 ## 9. Conformance
 
@@ -217,6 +226,12 @@ does it.
 The suite also has one OPTIONAL check, `cancel_control_wellformed`, decided only if your adapter sends a
 control `Inbound` (a CANCEL, section 10): it must be `control = CONTROL_CANCEL` and carry no attachments.
 An adapter that never sends one is conformant.
+
+Three more OPTIONAL advisories (section 13) are reported as warnings and never fail an adapter:
+`native_identity_is_stable_account_id` (a phone-number-shaped `native_identity` was sent),
+`attested_fingerprint_present` (no Inbound carried `attested_fingerprint`) and `conversation_kind_set`
+(an Inbound left `conversation_kind` UNSPECIFIED). The CLI prints them as `WARN <check> — <detail>`;
+the exit code depends only on failures. An adapter that sent no message is not warned about.
 
 ## 10. Ordering, cancel and the turn deadline
 
@@ -290,6 +305,7 @@ not ignored.
   | verification | CANCEL |
   |---|---|
   | `none` | honoured (there is no signed message to replay) |
+  | `adapter_attested` | honoured (like `none`: there is no signed message to replay) |
   | `oidc_jwt` | refused, `cancel_not_supported` (the token proves identity only) |
   | `matrix_event` | refused (the event id covers room, sender, body, not `control`) |
   | `signed_webhook` | refused (the HMAC covers the request body, not `control`) |
@@ -380,3 +396,78 @@ A channel uses a third-party system through a capability's tools, hooks or task 
 authorization. There is **no channel-to-capability path** by design: the model and the turn are the single policy point.
 A capability installed in its own namespace by its own chart (capability-author-guide section 5h) is reached exactly like
 any other.
+
+## 13. Device-bound adapters (`adapter_attested`)
+
+Spec: `docs/specs/2026-10-09-v2-device-bound-identity.md`. Risks 233-246. For a transport where the
+user's identity is a device and a key (Signal and the like) and your adapter holds the cryptographic
+session. The operator declares `"verification": "adapter_attested"` on your channel type's manifest.
+
+**The trust model, stated plainly.** On `adapter_attested` the adapter is the cryptographic endpoint and
+the verifier of sender identity; KubeClaw trusts its channel credential and caps what it can do with the
+protected `attested-ceiling` role. A compromised adapter can impersonate every linked identity on its
+instance, within that cap (risk 233). Everything below narrows accidents; none of it stops an adapter you
+do not control.
+
+What you must do:
+
+1. **Subject.** `native_identity` MUST be a stable account identifier (Signal: the ACI UUID), never a phone number.
+   Numbers are reassigned. A number may be shown only as display metadata in a reply, never
+   sent as the identity.
+2. **Idempotency.** `idempotency_key` MUST be the transport's message id (Signal: timestamp plus sender
+   ACI). The coordinator cannot detect adapter replay.
+3. **Fingerprints.** Send `attested_fingerprint` on every Inbound (the sender's current identity-key
+   fingerprint, at most 256 bytes, no control characters). An adapter that never sends fingerprints gets
+   no key-change protection (conformance warns).
+4. **`IdentityEvent`.** Send `KEY_CHANGED` the moment the transport reports a safety-number or
+   identity-key change, `DEVICE_ADDED`/`DEVICE_REMOVED` for audit. Un-namespaced `native_identity`, as
+   everywhere. It is a `ChannelMsg` payload, not a message: it never creates a turn. Events are
+   rate-limited per instance (30 per minute); an unknown kind applies nothing.
+5. **`conversation_kind`.** Set `CONVERSATION_KIND_DIRECT` for one-to-one conversations and
+   `CONVERSATION_KIND_GROUP` for groups. A coordinator treats anything else (including UNSPECIFIED) as
+   GROUP; lying is a trust breach. An adapter that sends no `conversation_kind` cannot redeem link codes
+   and, on an `adapter_attested` instance, gets every message refused (`group_tools_disabled`).
+6. **Link codes.** Do not forward, log or store a link code; send it as a normal message from the user.
+   It will be intercepted; do not echo it.
+7. **One live instance per transport account**, and a stable instance id across redeploys (a rename
+   orphans every link; run one live instance per account, because two double-deliver and are unsupported).
+8. **Upgrade the adapter BEFORE moving its type to `adapter_attested`.** An adapter that sends
+   `conversation_kind = 0` is refused under `dm_only` and cannot redeem link codes on any weak scheme.
+9. **State the model to your users**: the adapter verifies the sender; KubeClaw does not.
+10. **Cancel is honoured** on `adapter_attested` (section 10's table).
+
+### Link codes
+
+An `adapter_attested` sender starts as the anonymous principal. To link a device to a KubeClaw user:
+
+1. The user asks, on a channel where they are verified, for a code. The model calls the
+   `kubeclaw/link_device` tool (the user needs `identity:link` and `tool:kubeclaw/link_device`; nobody but
+   `admin` holds them by default), declaring the account id of the device identity to link. The reply
+   carries a code `LINK-XXXX-XXXX-XXXX` (single use, valid 10 minutes, bound to that declared id).
+2. The user sends that code as an ordinary direct message from the device. The coordinator intercepts a
+   whole message of that shape before any gate or the model, names the account, and asks the user to
+   reply `YES` within **2 minutes**.
+3. The user replies `YES`; the identity is linked and pinned to the fingerprint on that message.
+
+Notes for the adapter: a `YES` sent before the code message has been processed is treated as ordinary
+text (the user must resend `YES` once the prompt has arrived). A code sent in a group is burned
+(`link_code_burned`: request a new one and send it in a direct message). Every other failure (wrong,
+expired, used, mismatched sender, lapsed consent) is `link_code_refused`, deliberately identical so it is
+no oracle. A message that has the shape of a code but matches nothing gets no reply at all. Show the End
+error text to the user verbatim.
+
+### Key changes
+
+When the pinned fingerprint changes, or you send `KEY_CHANGED`, the identity is marked `needs_relink`.
+New messages from it are then treated as the anonymous principal, and a message that was already queued
+ends with `identity_needs_relink` ("this account's device identity changed and must be re-linked"). The
+user re-links with a fresh link code (the redemption pins the new trusted fingerprint), or an operator
+clears the flag (`kubeclaw-admin identity clear-relink`, INSTALL section 11a). What is NOT revoked:
+running turns, minted delegation tokens, background tasks and schedules owned by the principal
+(risk 237); only new channel resolution and the dequeue of queued messages are affected.
+
+### Groups
+
+`attested` instances are `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
+`group_tools_disabled` before any gate or the model. The bot does not run tools, and sends no model reply,
+in groups on an attested instance (risk 241).

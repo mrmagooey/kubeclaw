@@ -81,13 +81,13 @@ pub(crate) struct CreateBindingResponse {
 /// guarantee, this exists so an operator sees the narrowing at the
 /// moment they bind, not only later via `kubeclaw-admin audit authz`.
 /// Non-empty only when `subject_kind == "channel_instance"`, the target
-/// instance's channel type is unverified (same fail-closed rule as
+/// instance's channel type is capped (unverified or attested; same fail-closed rule as
 /// `sql.rs`'s `authorize()`, and literally the SAME classification --
 /// `kubeclaw_policy::channel_trust` -- so the two can never drift apart),
-/// and the just-bound role grants at least one permission `unverified-
-/// ceiling` does not FULLY cover. "Fully cover" is `first_uncovered`'s
+/// and the just-bound role grants at least one permission its cap role (`unverified-ceiling`
+/// or `attested-ceiling`) does not FULLY cover. "Fully cover" is `first_uncovered`'s
 /// existing subsumption check (`resource::matches_pattern`), not mere
-/// non-empty overlap: a role granting `tool:*` against a ceiling that
+/// non-empty overlap: a role granting `tool:*` against a cap that
 /// only grants `tool:a` must warn (the ceiling still narrows it down to
 /// exactly `tool:a` at bind time) even though the two sets DO intersect --
 /// `PermissionSet::effective(...).is_empty()` would miss this case

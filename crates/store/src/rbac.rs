@@ -398,8 +398,8 @@ pub fn is_protected_role_name(name: &str) -> bool {
 /// D4 U4: `true` for a role name whose DELETE and BIND are refused via
 /// the admin API. Strictly wider than `is_protected_role_name` (PUT-time
 /// protection): everything protected from PUT is protected here too,
-/// PLUS the two trust-cap roles (`unverified-ceiling`, `attested-ceiling`) -- deleting it would reopen the unverified-
-/// channel cap it enforces, and binding it directly to a user, group, or
+/// PLUS the two trust-cap roles (`unverified-ceiling`, `attested-ceiling`) -- deleting either would reopen the trust
+/// cap it enforces (the unverified-channel cap or the attested-channel cap), and binding either directly to a user, group, or
 /// channel_instance would let it act as an ordinary grantor/ceiling
 /// contributor instead of the read-by-name sentinel
 /// `SqlPolicyEngine::authorize()` expects. `unverified-ceiling` is
