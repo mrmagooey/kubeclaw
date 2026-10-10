@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
-    ChannelServiceImpl, NOTHING_TO_CANCEL_CODE, SETUP_FAILED_CODE,
+    ChannelServiceImpl, IDENTITY_NEEDS_RELINK_CODE, NOTHING_TO_CANCEL_CODE, SETUP_FAILED_CODE,
 };
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, FakeLlm, RegistryOutboundSink};
@@ -15,7 +15,7 @@ use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, ConversationKind, CoordinatorMsg, Features,
-    IdentityEvent, Inbound, OutboundEnd, Register,
+    IdentityEvent, IdentityEventKind, Inbound, OutboundEnd, Register,
 };
 use kubeclaw_test_support::fixtures::widen_attested_ceiling;
 use sqlx::PgPool;
@@ -25,6 +25,8 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Server;
 use tonic::Request;
 use uuid::Uuid;
+
+mod common;
 
 pub const ACI_A: &str = "0b1c2d3e-0000-4000-8000-00000000000a";
 pub const ACI_B: &str = "0b1c2d3e-0000-4000-8000-00000000000b";
@@ -407,4 +409,362 @@ async fn a_duplicate_delivery_on_an_attested_channel_starts_exactly_one_turn() {
         2,
         "control: a new key is processed"
     );
+}
+
+fn with_fp(mut i: Inbound, fp: &str) -> Inbound {
+    i.attested_fingerprint = fp.into();
+    i
+}
+
+/// Marker-flush for IDENTITY EVENTS ONLY: events are applied inline in frame order, so once the marker's flag shows up every earlier
+/// EVENT has been processed. It proves NOTHING about an earlier Inbound (Inbound frames are `tokio::spawn`ed): never use it for an
+/// absence assertion about a message.
+async fn settle(h: &H) {
+    let marker = format!("marker-{}", Uuid::new_v4());
+    h.link(&marker, &marker).await;
+    h.send_event(&marker, IdentityEventKind::KeyChanged as i32, "")
+        .await;
+    for _ in 0..50 {
+        if matches!(h.identity_state(&marker).await, Some((_, true))) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the marker event was never applied");
+}
+
+async fn eventually<F: std::future::Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
+    for _ in 0..100 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+#[tokio::test]
+async fn a_legacy_row_pins_the_first_fingerprint_it_sees_and_audits_it() {
+    let mut h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    assert_eq!(h.identity_state(ACI_A).await, Some((None, false)));
+    h.send(with_fp(H::inb(ACI_A, "c1", "k1", "hi"), "fp-1"))
+        .await;
+    assert!(h.end().await.error.is_none());
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("fp-1".into()), false))
+    );
+    let tofu = format!("tofu_pinned;instance={}", h.instance);
+    assert_eq!(h.audit_reasons("identity:key").await, vec![tofu.clone()]);
+    // Equal fingerprint: no change and no second audit row (positive control for the differing case below).
+    h.send(with_fp(H::inb(ACI_A, "c1", "k2", "hi"), "fp-1"))
+        .await;
+    assert!(h.end().await.error.is_none());
+    assert_eq!(h.audit_reasons("identity:key").await, vec![tofu]);
+}
+
+#[tokio::test]
+async fn a_differing_fingerprint_makes_that_message_and_every_later_one_anonymous() {
+    let mut h = H::start("adapter_attested").await;
+    let alice = h.link(ACI_A, "alice").await;
+    sqlx::query("UPDATE identity SET fingerprint = 'fp-A' WHERE subject = $1")
+        .bind(ACI_A)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.grant_tool(alice, "probe_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:probe_tool").await;
+    h.send(with_fp(H::inb(ACI_A, "c1", "k1", "hi"), "fp-A"))
+        .await;
+    assert!(h.end().await.error.is_none());
+    assert!(
+        h.tools_in_request(0).iter().any(|t| t == "probe_tool"),
+        "control: the matching fingerprint keeps the principal"
+    );
+    h.send(with_fp(H::inb(ACI_A, "c1", "k2", "hi"), "fp-B"))
+        .await;
+    assert!(h.end().await.error.is_none(), "anonymous, not refused");
+    assert!(
+        !h.tools_in_request(1).iter().any(|t| t == "probe_tool"),
+        "the mismatching message is anonymous"
+    );
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("fp-A".into()), true)),
+        "flagged; the OLD fingerprint is kept"
+    );
+    h.send(with_fp(H::inb(ACI_A, "c1", "k3", "hi"), "fp-A"))
+        .await;
+    assert!(h.end().await.error.is_none());
+    assert!(
+        !h.tools_in_request(2).iter().any(|t| t == "probe_tool"),
+        "every later message from the identity is anonymous until re-linked"
+    );
+    assert!(h
+        .audit_reasons("identity:key")
+        .await
+        .contains(&"needs_relink_set;via=fingerprint".to_string()));
+}
+
+#[tokio::test]
+async fn an_empty_fingerprint_on_a_pinned_row_is_processed_unprotected() {
+    let mut h = H::start("adapter_attested").await;
+    let alice = h.link(ACI_A, "alice").await;
+    sqlx::query("UPDATE identity SET fingerprint = 'fp-A' WHERE subject = $1")
+        .bind(ACI_A)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.grant_tool(alice, "probe_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:probe_tool").await;
+    h.send(H::inb(ACI_A, "c1", "k1", "hi")).await; // no fingerprint asserted
+    assert!(h.end().await.error.is_none());
+    assert!(
+        h.tools_in_request(0).iter().any(|t| t == "probe_tool"),
+        "the adapter asserted nothing to compare: processed unprotected"
+    );
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("fp-A".into()), false)),
+        "and nothing changed"
+    );
+}
+
+#[tokio::test]
+async fn an_over_long_or_malformed_fingerprint_is_refused_not_truncated() {
+    let mut h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    for (n, bad) in [
+        ("257", "a".repeat(257)),
+        ("nul", "a\0b".to_string()),
+        ("ctl", "a\u{1}b".to_string()),
+    ] {
+        h.send(with_fp(
+            H::inb(ACI_A, "c1", &format!("bad-{n}"), "hi"),
+            &bad,
+        ))
+        .await;
+        assert_eq!(
+            h.end().await.error.map(|e| e.code),
+            Some(SETUP_FAILED_CODE.to_string()),
+            "{n}"
+        );
+        assert_eq!(
+            h.identity_state(ACI_A).await,
+            Some((None, false)),
+            "{n}: nothing was pinned, truncated or otherwise stored"
+        );
+    }
+    h.send(with_fp(
+        H::inb(ACI_A, "c1", "ok-256", "hi"),
+        &"a".repeat(256),
+    ))
+    .await; // control: exactly at the bound
+    assert!(h.end().await.error.is_none());
+    assert_eq!(
+        h.identity_state(ACI_A).await.unwrap().0.map(|f| f.len()),
+        Some(256),
+        "stored in full"
+    );
+}
+
+#[tokio::test]
+async fn a_key_changed_event_flags_the_linked_row_and_the_next_message_is_anonymous() {
+    let mut h = H::start("adapter_attested").await;
+    let alice = h.link(ACI_A, "alice").await;
+    h.grant_tool(alice, "probe_tool").await;
+    widen_attested_ceiling(&h.pool, "tool:probe_tool").await;
+    h.send(H::inb(ACI_A, "c1", "k1", "hi")).await;
+    assert!(h.end().await.error.is_none());
+    assert!(
+        h.tools_in_request(0).iter().any(|t| t == "probe_tool"),
+        "control: linked before the event"
+    );
+    h.send_event(ACI_A, IdentityEventKind::KeyChanged as i32, "the-new-key")
+        .await;
+    eventually("the row is flagged", || async {
+        matches!(h.identity_state(ACI_A).await, Some((_, true)))
+    })
+    .await;
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((None, true)),
+        "the event's fingerprint is NOT stored (a re-link pins the trusted one)"
+    );
+    h.send(H::inb(ACI_A, "c1", "k2", "hi")).await;
+    assert!(h.end().await.error.is_none());
+    assert!(!h.tools_in_request(1).iter().any(|t| t == "probe_tool"));
+    let want = vec![
+        format!("key_changed;instance={};linked=1", h.instance),
+        "needs_relink_set;via=event".to_string(),
+    ];
+    assert_eq!(h.audit_reasons("identity:key").await, want);
+}
+
+#[tokio::test]
+async fn device_events_and_events_for_unlinked_identities_audit_without_changing_state() {
+    let h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    h.send_event(ACI_A, IdentityEventKind::DeviceAdded as i32, "")
+        .await;
+    h.send_event(ACI_A, IdentityEventKind::DeviceRemoved as i32, "")
+        .await;
+    h.send_event(ACI_B, IdentityEventKind::KeyChanged as i32, "x")
+        .await; // unlinked
+    settle(&h).await;
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((None, false)),
+        "devices fold into the account id: audited only"
+    );
+    assert_eq!(
+        h.identity_state(ACI_B).await,
+        None,
+        "an event for an unlinked identity creates nothing"
+    );
+    let key = h.audit_reasons("identity:key").await;
+    for want in [
+        format!("device_added;instance={};linked=1", h.instance),
+        format!("device_removed;instance={};linked=1", h.instance),
+        format!("key_changed;instance={};linked=0", h.instance),
+    ] {
+        assert!(key.contains(&want), "{want} missing from {key:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_identity_event_kind_changes_nothing_and_is_audited() {
+    let h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    for raw in [0, 9, -1] {
+        h.send_event(ACI_A, raw, "").await;
+    }
+    settle(&h).await;
+    assert_eq!(h.identity_state(ACI_A).await, Some((None, false)));
+    let denied: Vec<(String, String)> = sqlx::query_as("SELECT verdict, reason FROM authz_audit WHERE resource = 'identity:key' AND reason LIKE 'unknown_kind%'")
+        .fetch_all(&h.pool).await.unwrap();
+    assert_eq!(denied.len(), 3);
+    assert!(denied
+        .iter()
+        .all(|(v, r)| v == "deny" && *r == format!("unknown_kind;instance={}", h.instance)));
+    // Positive control: a KNOWN kind in the same session is applied.
+    h.send_event(ACI_A, IdentityEventKind::KeyChanged as i32, "")
+        .await;
+    eventually("known kind applied", || async {
+        matches!(h.identity_state(ACI_A).await, Some((_, true)))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn identity_events_on_a_strong_scheme_instance_are_refused() {
+    let strong = H::start("oidc_jwt").await;
+    strong.link(ACI_A, "alice").await;
+    strong
+        .send_event(ACI_A, IdentityEventKind::KeyChanged as i32, "")
+        .await;
+    let weak = H::start("adapter_attested").await;
+    weak.link(ACI_A, "alice").await;
+    weak.send_event(ACI_A, IdentityEventKind::KeyChanged as i32, "")
+        .await;
+    eventually("the attested control is flagged", || async {
+        matches!(weak.identity_state(ACI_A).await, Some((_, true)))
+    })
+    .await;
+    settle_after_control(&strong).await;
+    assert_eq!(
+        strong.identity_state(ACI_A).await,
+        Some((None, false)),
+        "no state change on a strong scheme"
+    );
+    assert_eq!(
+        strong.audit_reasons("identity:key").await,
+        vec!["scheme_not_supported".to_string()]
+    );
+}
+
+/// On a strong scheme a marker event is itself refused, so flush by waiting for the refusal row (it is written in order).
+async fn settle_after_control(h: &H) {
+    eventually("the refusal row", || async {
+        !h.audit_reasons("identity:key").await.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_thirty_first_event_in_a_minute_is_ignored_with_one_audit_row() {
+    let h = H::start("adapter_attested").await;
+    for i in 0..40 {
+        h.send_event(
+            &format!("aci-flood-{i}"),
+            IdentityEventKind::KeyChanged as i32,
+            "",
+        )
+        .await;
+    }
+    eventually("30 applied and one limiter row", || async {
+        let r = h.audit_reasons("identity:key").await;
+        r.iter().filter(|x| x.starts_with("key_changed")).count() == 30
+            && r.iter().filter(|x| *x == "event_rate_limited").count() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = h.audit_reasons("identity:key").await;
+    assert_eq!(
+        r.iter().filter(|x| x.starts_with("key_changed")).count(),
+        30,
+        "events 31..40 are dropped"
+    );
+    assert_eq!(
+        r.iter().filter(|x| *x == "event_rate_limited").count(),
+        1,
+        "ONE audit row per window, not one per dropped event"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_message_whose_owner_turned_needs_relink_ends_coded_and_releases_the_slot() {
+    use kubeclaw_coordinator::turn::control::TurnState;
+    let (llm, mut started, release) = common::gated();
+    let mut h = H::start_with("adapter_attested", llm, None).await;
+    h.link(ACI_A, "alice").await;
+    h.link(ACI_B, "bob").await;
+    h.send(H::inb(ACI_A, "conv-q", "m1", "first")).await;
+    assert_eq!(started.recv().await, Some(1), "m1 is running");
+    h.send(H::inb(ACI_A, "conv-q", "m2", "second")).await;
+    eventually("m2 is queued behind m1", || async {
+        h.deps
+            .turn_control
+            .snapshot()
+            .iter()
+            .any(|t| t.state == TurnState::Queued)
+    })
+    .await;
+    h.send_event(ACI_A, IdentityEventKind::KeyChanged as i32, "")
+        .await;
+    eventually("flagged while m2 waits", || async {
+        matches!(h.identity_state(ACI_A).await, Some((_, true)))
+    })
+    .await;
+    release.add_permits(1);
+    let first = h.end().await;
+    assert!(
+        first.error.is_none(),
+        "the RUNNING turn is not interrupted (risk 237): {first:?}"
+    );
+    let second = h.end().await;
+    assert_eq!(
+        second.error.as_ref().map(|e| e.code.as_str()),
+        Some(IDENTITY_NEEDS_RELINK_CODE),
+        "{second:?}"
+    );
+    assert!(
+        started.try_recv().is_err(),
+        "the queued message never reached the LLM"
+    );
+    // The slot was released: another identity's message in the SAME conversation runs.
+    release.add_permits(1);
+    h.send(H::inb(ACI_B, "conv-q", "m3", "third")).await;
+    assert!(h.end().await.error.is_none(), "the slot is free");
 }

@@ -1,4 +1,5 @@
 pub mod auth;
+mod device;
 pub mod gate;
 pub mod registry;
 pub mod sink;
@@ -49,6 +50,10 @@ pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this 
 /// A queued message whose admitting channel credential was revoked/rotated before it got its
 /// turn (G5a final review): it is ended, never run.
 pub const SESSION_REVOKED_CODE: &str = "session_revoked";
+/// A queued message ends with this when its sender's device identity was flagged `needs_relink` while it waited (G7).
+pub const IDENTITY_NEEDS_RELINK_CODE: &str = "identity_needs_relink";
+pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
+    "this account's device identity changed and must be re-linked";
 pub const SESSION_REVOKED_MESSAGE: &str =
     "the channel credential that sent this message was revoked";
 /// The success ack of a CANCEL (R4): a plain End, no error.
@@ -350,7 +355,8 @@ async fn handle_connection_body(
             msg = inbound.next() => {
                 match msg {
                     Some(Ok(msg)) => {
-                        if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
+                        match msg.payload {
+                            Some(ChannelPayload::Inbound(inbound_msg)) => {
                             // Each Inbound still runs in its own task (verification runs in
                             // parallel, and this loop never blocks on a turn), but its ordering
                             // slot is reserved HERE, in arrival order, so everything with a wire
@@ -366,9 +372,19 @@ async fn handle_connection_body(
                                 inbound_msg,
                                 slot,
                             ));
+                            }
+                            // G7: applied INLINE (not spawned) so an event is in force before any later Inbound's task is spawned.
+                            Some(ChannelPayload::IdentityEvent(ev)) => {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    device::handle_identity_event(&deps.pool, &instance_id, ev),
+                                )
+                                .await;
+                            }
+                            // Ack/Error: read and discarded, matching Task 1's
+                            // original scope.
+                            _ => {}
                         }
-                        // Ack/Error: read and discarded, matching Task 1's
-                        // original scope.
                     }
                     _ => break, // stream error or clean EOF from the peer
                 }
@@ -390,6 +406,8 @@ struct Origin {
 struct Verified {
     principal: kubeclaw_store::PrincipalId,
     signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook>,
+    /// `Some(native)` only when the scheme is weak and the principal resolved to a linked, non-flagged user.
+    weak_sender: Option<String>,
 }
 
 /// Architecture §7 steps 2-3, unchanged: resolves the principal for `verification`'s
@@ -402,6 +420,7 @@ async fn verify_inbound(
     inbound: &Inbound,
 ) -> Result<Verified, &'static str> {
     let mut signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
+    let mut weak_sender: Option<String> = None;
     let principal = match verification {
         // G7: adapter_attested resolves identity exactly like none (an exact identity row, else anonymous); the cap differs, not the lookup.
         kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => {
@@ -416,11 +435,35 @@ async fn verify_inbound(
                 );
                 return Err("this channel does not accept signed payloads");
             }
+            // G7: the fingerprint is adapter-asserted free text. Refuse (never truncate) before it can reach SQL.
+            if !kubeclaw_store::identity::fingerprint_is_valid(&inbound.attested_fingerprint) {
+                return Err("the attested fingerprint is invalid");
+            }
             let provider = format!("channel:{instance_id}");
             match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
                 .await
             {
-                Ok(Some(p)) => p,
+                Ok(Some(p)) => match device::check_fingerprint(
+                    &deps.pool,
+                    instance_id,
+                    &provider,
+                    &inbound.native_identity,
+                    &inbound.attested_fingerprint,
+                    p,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        weak_sender = Some(inbound.native_identity.clone());
+                        p
+                    }
+                    // The identity is (or just became) needs_relink: this message is anonymous.
+                    Ok(false) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+                    Err(e) => {
+                        tracing::error!(error = %e, instance_id = %instance_id, "fingerprint check failed");
+                        return Err("looking up identity failed");
+                    }
+                },
                 // Architecture §4.2 and §7 step 3: an unresolved identity is
                 // not a rejection, it is the built-in anonymous principal --
                 // "a conversation and zero tools". `ANONYMOUS_PRINCIPAL` is
@@ -568,6 +611,7 @@ async fn verify_inbound(
     Ok(Verified {
         principal,
         signed_webhook,
+        weak_sender,
     })
 }
 
@@ -586,6 +630,8 @@ struct Accepted {
     idem: Option<String>,
     text: String,
     attachments: Vec<AttachmentRef>,
+    /// See `Verified::weak_sender`; re-checked at dequeue.
+    weak_sender: Option<String>,
 }
 
 impl Admit {
@@ -683,6 +729,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         idem,
         text,
         attachments: inbound.attachments.clone(),
+        weak_sender: verified.weak_sender,
     })
 }
 
@@ -1035,6 +1082,25 @@ async fn handle_inbound_body(
                         &turn_id,
                         SESSION_REVOKED_CODE,
                         SESSION_REVOKED_MESSAGE,
+                    )
+                    .await;
+                }
+                Ok(guard)
+                    if device::owner_needs_relink(
+                        &deps.pool,
+                        &instance_id,
+                        m.weak_sender.as_deref(),
+                    )
+                    .await =>
+                {
+                    tracing::warn!(instance_id = %instance_id, turn_id = %turn_id,
+                        "ending a queued message: its sender's device identity needs a re-link; slot released");
+                    drop(guard);
+                    end_coded(
+                        &sink,
+                        &turn_id,
+                        IDENTITY_NEEDS_RELINK_CODE,
+                        IDENTITY_NEEDS_RELINK_MESSAGE,
                     )
                     .await;
                 }

@@ -40,6 +40,10 @@ pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
 /// coordinator) is responsible for falling back to `ANONYMOUS_PRINCIPAL`
 /// per spec §4.2 -- this function only reports what the `identity` table
 /// actually holds; it never returns `ANONYMOUS_PRINCIPAL` itself.
+///
+/// A `needs_relink` identity does not resolve for turns (G7): its device key
+/// changed and it must be re-linked. Admin paths that must still SEE such a
+/// row (the A10 unlink guard) use `identity::get_row`, which is unfiltered.
 pub async fn resolve_principal(
     pool: &PgPool,
     provider: &str,
@@ -49,7 +53,8 @@ pub async fn resolve_principal(
         // `u.kind = 'human'`: a service principal never resolves through ANY identity.
         sqlx::query_scalar(
             r#"SELECT i.user_id FROM identity i JOIN "user" u ON u.id = i.user_id
-               WHERE i.provider = $1 AND i.subject = $2 AND u.kind = 'human'"#,
+               WHERE i.provider = $1 AND i.subject = $2 AND u.kind = 'human'
+                 AND NOT i.needs_relink"#,
         )
         .bind(provider)
         .bind(subject)

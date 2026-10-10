@@ -927,3 +927,208 @@ async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
         "no log line may contain the failed-authenticate password: {log_text}"
     );
 }
+
+use kubeclaw_store::identity::{link_identity, mark_needs_relink};
+
+/// Mutation target: use `kubeclaw_store::resolve_principal` (filtered) instead of `identity::get_row` in `unlink_identity_route`.
+#[tokio::test]
+async fn the_a10_guard_still_applies_to_unlinking_a_needs_relink_row() {
+    let (pool, _c) = test_pool().await;
+    let target = seed_local_user(&pool, "relink-target-admin", "correct-horse-battery-41").await;
+    grant(&pool, &target, "admin", "admin:*").await;
+    link_identity(&pool, "channel:dev-9", "aci-9", "relink-target-admin")
+        .await
+        .unwrap();
+    assert!(matches!(
+        mark_needs_relink(&pool, "channel:dev-9", "aci-9")
+            .await
+            .unwrap(),
+        kubeclaw_store::identity::Marked::NewlySet(_)
+    ));
+    let weak = seed_local_user(&pool, "weak-unlinker-2", "correct-horse-battery-42").await;
+    grant(&pool, &weak, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(&client, addr, "weak-unlinker-2", "correct-horse-battery-42").await;
+    let strong_token = login(
+        &client,
+        addr,
+        "relink-target-admin",
+        "correct-horse-battery-41",
+    )
+    .await;
+    let body = json!({"provider": "channel:dev-9", "subject": "aci-9"});
+    let refused = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&weak_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a needs_relink row must still be guarded"
+    );
+    let allowed = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&strong_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "control: the dominating actor can unlink it"
+    );
+}
+
+#[tokio::test]
+async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audited() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "relink-admin", "correct-horse-battery-43").await;
+    grant(&pool, &admin, "admin", "admin:users").await;
+    let other = seed_local_user(&pool, "relink-outsider", "correct-horse-battery-44").await;
+    grant(&pool, &other, "admin", "admin:roles").await;
+    for (p, s) in [
+        ("channel:dev-a", "x"),
+        ("channel:dev-a", "y"),
+        ("channel:dev-b", "x"),
+    ] {
+        sqlx::query(r#"INSERT INTO "user" (username) VALUES ($1) ON CONFLICT DO NOTHING"#)
+            .bind(format!("u-{p}-{s}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        link_identity(&pool, p, s, &format!("u-{p}-{s}"))
+            .await
+            .unwrap();
+        mark_needs_relink(&pool, p, s).await.unwrap();
+    }
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let t = login(&client, addr, "relink-admin", "correct-horse-battery-43").await;
+    let wrong = login(&client, addr, "relink-outsider", "correct-horse-battery-44").await;
+    // gate (with its positive control right below)
+    let r = client
+        .get(format!("http://{addr}/admin/identities?needs_relink=true"))
+        .bearer_auth(&wrong)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+    let all: Vec<Value> = client
+        .get(format!("http://{addr}/admin/identities?needs_relink=true"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    let a: Vec<Value> = client
+        .get(format!(
+            "http://{addr}/admin/identities?needs_relink=true&instance=dev-a"
+        ))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a.len(), 2, "filtered to one instance");
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/admin/identities"))
+            .bearer_auth(&t)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    // per-identity clear, then bulk clear: counts, audit, fingerprints kept
+    let c1: Value = client
+        .post(format!("http://{addr}/admin/identities/clear-relink"))
+        .bearer_auth(&t)
+        .json(&json!({"instance": "dev-a", "native_identity": "x"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c1["cleared"], 1);
+    let c2: Value = client
+        .post(format!("http://{addr}/admin/identities/clear-relink"))
+        .bearer_auth(&t)
+        .json(&json!({"instance": "dev-a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c2["cleared"], 1, "only the rest of dev-a; dev-b untouched");
+    let left: Vec<Value> = client
+        .get(format!("http://{addr}/admin/identities?needs_relink=true"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1);
+    let audited: Vec<String> = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'identity:key' AND reason LIKE 'needs_relink_cleared%' ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        audited,
+        vec![
+            "needs_relink_cleared;via=admin_one;instance=dev-a;count=1",
+            "needs_relink_cleared;via=admin_bulk;instance=dev-a;count=1"
+        ],
+        "the per-identity and the bulk clear are told apart"
+    );
+    let denied = client
+        .post(format!("http://{addr}/admin/identities/clear-relink"))
+        .bearer_auth(&wrong)
+        .json(&json!({"instance": "dev-b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn link_identity_accepts_a_fingerprint_and_refuses_an_invalid_one_with_400() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "fp-admin", "correct-horse-battery-45").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let t = login(&client, addr, "fp-admin", "correct-horse-battery-45").await;
+    let url = format!("http://{addr}/admin/identities");
+    let bad = client.post(&url).bearer_auth(&t)
+        .json(&json!({"provider": "channel:dev-fp", "subject": "s1", "username": "fp-admin", "fingerprint": "a".repeat(257)}))
+        .send().await.unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        kubeclaw_store::identity::get_row(&pool, "channel:dev-fp", "s1")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing linked"
+    );
+    let ok = client.post(&url).bearer_auth(&t)
+        .json(&json!({"provider": "channel:dev-fp", "subject": "s1", "username": "fp-admin", "fingerprint": "fp-1"}))
+        .send().await.unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+    let row = kubeclaw_store::identity::get_row(&pool, "channel:dev-fp", "s1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.fingerprint.as_deref(), Some("fp-1"));
+}

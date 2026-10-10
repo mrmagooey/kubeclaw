@@ -1,4 +1,9 @@
 use kubeclaw_store::identity::{
+    apply_fingerprint, clear_relink, decide_fingerprint, fingerprint_is_valid, get_row,
+    link_identity_pinned, list_needs_relink, mark_needs_relink, FpDecision, FpOutcome, Marked,
+};
+
+use kubeclaw_store::identity::{
     add_member, link_identity, oidc_source, reconcile_groups, remove_member, unlink_identity,
     AddMemberOutcome, EmptyField, InvalidProvider, LinkOutcome, SOURCE_LOCAL,
 };
@@ -1117,5 +1122,299 @@ async fn remove_member_checks_the_permissions_as_of_the_lock_not_a_stale_read() 
             .any(|p| p.verb == "admin" && p.resource == "admin:*"),
         "remove_member's check closure must see the WIDENED permission set (the one committed \
          under the lock), not a stale pre-widen read: {observed:?}"
+    );
+}
+
+#[test]
+fn decide_table() {
+    assert_eq!(
+        decide_fingerprint(None, ""),
+        FpDecision::Skip,
+        "nothing asserted: skip, even for a NULL row"
+    );
+    assert_eq!(
+        decide_fingerprint(Some("a"), ""),
+        FpDecision::Skip,
+        "nothing asserted on a pinned row: unprotected"
+    );
+    assert_eq!(decide_fingerprint(None, "a"), FpDecision::Pin);
+    assert_eq!(decide_fingerprint(Some("a"), "a"), FpDecision::Same);
+    assert_eq!(decide_fingerprint(Some("a"), "b"), FpDecision::Mismatch);
+    assert_eq!(
+        decide_fingerprint(Some("a"), "A"),
+        FpDecision::Mismatch,
+        "byte-exact, no case folding"
+    );
+}
+
+#[test]
+fn fingerprint_validity_bounds_length_and_rejects_control_characters() {
+    assert!(fingerprint_is_valid("") && fingerprint_is_valid(&"a".repeat(256)));
+    assert!(
+        !fingerprint_is_valid(&"a".repeat(257)),
+        "257 bytes is refused, never truncated"
+    );
+    for bad in ["a\0b", "a\nb", "\u{7f}", "tab\there"] {
+        assert!(!fingerprint_is_valid(bad), "{bad:?}");
+    }
+    assert!(
+        !fingerprint_is_valid(&"é".repeat(129)),
+        "the bound is BYTES: 129 two-byte characters = 258"
+    );
+}
+
+async fn linked(pool: &PgPool, provider: &str, subject: &str, username: &str) -> PrincipalId {
+    let u = insert_named_user(pool, username).await;
+    link_identity_pinned(pool, provider, subject, username, None)
+        .await
+        .unwrap();
+    u
+}
+
+#[tokio::test]
+async fn resolve_principal_returns_none_for_a_needs_relink_row_and_get_row_still_sees_it() {
+    let (pool, _c) = test_pool().await;
+    let u = linked(&pool, "channel:dev", "aci-1", "relink-u").await;
+    assert_eq!(
+        resolve_principal(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap(),
+        Some(u),
+        "control: resolves before the flag"
+    );
+    assert_eq!(
+        mark_needs_relink(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap(),
+        Marked::NewlySet(u.0)
+    );
+    assert_eq!(
+        resolve_principal(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap(),
+        None,
+        "a flagged identity does not resolve for turns"
+    );
+    let row = get_row(&pool, "channel:dev", "aci-1")
+        .await
+        .unwrap()
+        .expect("the admin lookup is UNFILTERED");
+    assert_eq!((row.user_id, row.needs_relink), (u.0, true));
+    assert_eq!(
+        mark_needs_relink(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap(),
+        Marked::AlreadySet(u.0)
+    );
+    assert_eq!(
+        mark_needs_relink(&pool, "channel:dev", "nobody")
+            .await
+            .unwrap(),
+        Marked::NoSuchRow
+    );
+    assert_eq!(
+        mark_needs_relink(&pool, "oidc:iss", "x").await.unwrap(),
+        Marked::NoSuchRow,
+        "never an OIDC provider"
+    );
+}
+
+#[tokio::test]
+async fn apply_fingerprint_walks_pin_same_and_mismatch_and_asks_the_limiter_only_on_mismatch() {
+    let (pool, _c) = test_pool().await;
+    linked(&pool, "channel:dev", "aci-1", "fp-u").await;
+    let mut asked = 0;
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-1", "", || {
+            asked += 1;
+            true
+        })
+        .await
+        .unwrap(),
+        FpOutcome::Unprotected
+    );
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-1", "fp-A", || {
+            asked += 1;
+            true
+        })
+        .await
+        .unwrap(),
+        FpOutcome::Pinned
+    );
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-1", "fp-A", || {
+            asked += 1;
+            true
+        })
+        .await
+        .unwrap(),
+        FpOutcome::Same
+    );
+    assert_eq!(asked, 0, "the limiter is consulted only on a mismatch");
+    // Declined flag: the caller still treats the message as anonymous, but nothing is persisted.
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-1", "fp-B", || false)
+            .await
+            .unwrap(),
+        FpOutcome::Flagged { persisted: false }
+    );
+    assert!(
+        !get_row(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .needs_relink
+    );
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "aci-1", "fp-B", || true)
+            .await
+            .unwrap(),
+        FpOutcome::Flagged { persisted: true }
+    );
+    let row = get_row(&pool, "channel:dev", "aci-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.fingerprint.as_deref(), row.needs_relink),
+        (Some("fp-A"), true),
+        "the OLD fingerprint is kept; the new one is not trusted"
+    );
+    // No row at all: nothing to protect.
+    assert_eq!(
+        apply_fingerprint(&pool, "channel:dev", "ghost", "fp-A", || true)
+            .await
+            .unwrap(),
+        FpOutcome::Unprotected
+    );
+}
+
+#[tokio::test]
+async fn concurrent_first_messages_pin_exactly_once() {
+    let (pool, _c) = test_pool().await;
+    linked(&pool, "channel:dev", "aci-1", "race-u").await;
+    let (p1, p2) = (pool.clone(), pool.clone());
+    let a = tokio::spawn(async move {
+        apply_fingerprint(&p1, "channel:dev", "aci-1", "fp-X", || true)
+            .await
+            .unwrap()
+    });
+    let b = tokio::spawn(async move {
+        apply_fingerprint(&p2, "channel:dev", "aci-1", "fp-X", || true)
+            .await
+            .unwrap()
+    });
+    let mut got = [a.await.unwrap(), b.await.unwrap()];
+    got.sort_by_key(|o| format!("{o:?}"));
+    assert_eq!(
+        got,
+        [FpOutcome::Pinned, FpOutcome::Same],
+        "one pins, the other compares (FOR UPDATE serialises them)"
+    );
+    assert_eq!(
+        get_row(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .fingerprint
+            .as_deref(),
+        Some("fp-X")
+    );
+}
+
+#[tokio::test]
+async fn link_identity_pinned_stores_the_fingerprint_and_plain_link_stores_none() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "pin-u").await;
+    assert_eq!(
+        link_identity_pinned(&pool, "channel:dev", "aci-1", "pin-u", Some("fp-1"))
+            .await
+            .unwrap(),
+        LinkOutcome::Linked
+    );
+    assert_eq!(
+        get_row(&pool, "channel:dev", "aci-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .fingerprint
+            .as_deref(),
+        Some("fp-1")
+    );
+    assert_eq!(
+        link_identity(&pool, "channel:dev", "aci-2", "pin-u")
+            .await
+            .unwrap(),
+        LinkOutcome::Linked
+    );
+    assert_eq!(
+        get_row(&pool, "channel:dev", "aci-2")
+            .await
+            .unwrap()
+            .unwrap()
+            .fingerprint,
+        None
+    );
+}
+
+#[tokio::test]
+async fn clear_relink_keeps_fingerprints_filters_by_provider_and_subject_and_list_shows_only_flagged_rows(
+) {
+    let (pool, _c) = test_pool().await;
+    for (p, s, u) in [
+        ("channel:dev", "a", "u1"),
+        ("channel:dev", "b", "u2"),
+        ("channel:other", "a", "u3"),
+    ] {
+        insert_named_user(&pool, u).await;
+        link_identity_pinned(&pool, p, s, u, Some("fp"))
+            .await
+            .unwrap();
+        mark_needs_relink(&pool, p, s).await.unwrap();
+    }
+    insert_named_user(&pool, "u4").await;
+    link_identity(&pool, "channel:dev", "healthy", "u4")
+        .await
+        .unwrap();
+    let listed = list_needs_relink(&pool, Some("channel:dev")).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|e| e.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"],
+        "only flagged rows of THIS provider"
+    );
+    assert!(listed.iter().all(|e| e.fingerprint_pinned));
+    assert_eq!(
+        list_needs_relink(&pool, None).await.unwrap().len(),
+        3,
+        "control: no filter lists every instance"
+    );
+    assert_eq!(
+        clear_relink(&pool, "channel:dev", Some("a")).await.unwrap(),
+        1,
+        "per-identity form"
+    );
+    assert_eq!(
+        clear_relink(&pool, "channel:dev", None).await.unwrap(),
+        1,
+        "bulk form clears the rest of the instance only"
+    );
+    assert_eq!(
+        list_needs_relink(&pool, None).await.unwrap().len(),
+        1,
+        "the other instance's flag is untouched"
+    );
+    assert_eq!(
+        get_row(&pool, "channel:dev", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .fingerprint
+            .as_deref(),
+        Some("fp"),
+        "fingerprints stay so a changed key flags again"
     );
 }

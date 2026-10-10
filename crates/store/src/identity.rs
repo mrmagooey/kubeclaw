@@ -406,9 +406,25 @@ pub async fn link_identity(
     subject: &str,
     username: &str,
 ) -> anyhow::Result<LinkOutcome> {
+    link_identity_pinned(pool, provider, subject, username, None).await
+}
+
+/// `link_identity` that also pins the sender's key `fingerprint` (G7), so a later change is caught. `None` = legacy / unpinned.
+pub async fn link_identity_pinned(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+    username: &str,
+    fingerprint: Option<&str>,
+) -> anyhow::Result<LinkOutcome> {
     require_channel_provider(provider)?;
     require_nonempty("subject", subject)?;
     require_nonempty("username", username)?;
+    if let Some(fp) = fingerprint {
+        if !fingerprint_is_valid(fp) {
+            return Err(InvalidFingerprint.into());
+        }
+    }
 
     let provider = scrub_nul_str(provider);
     let subject = scrub_nul_str(subject);
@@ -422,12 +438,13 @@ pub async fn link_identity(
     }
 
     let result = sqlx::query(
-        r#"INSERT INTO identity (provider, subject, user_id)
-           SELECT $1, $2, id FROM "user" WHERE username = $3 AND kind = 'human'"#,
+        r#"INSERT INTO identity (provider, subject, user_id, fingerprint)
+           SELECT $1, $2, id, $4 FROM "user" WHERE username = $3 AND kind = 'human'"#,
     )
     .bind(provider.as_ref())
     .bind(subject.as_ref())
     .bind(username)
+    .bind(fingerprint.filter(|f| !f.is_empty()))
     .execute(pool)
     .await;
 
@@ -461,6 +478,219 @@ pub async fn unlink_identity(pool: &PgPool, provider: &str, subject: &str) -> an
         .execute(pool)
         .await?;
     Ok(res.rows_affected() == 1)
+}
+
+// ---------- G7: device-bound key-change handling ----------
+
+/// Longest fingerprint the wire accepts (docs/specs/2026-10-09-v2-device-bound-identity.md section 6). Over-long is a REFUSED turn,
+/// never truncated.
+pub const MAX_FINGERPRINT_BYTES: usize = 256;
+
+/// Empty means "not asserting one". Otherwise at most 256 BYTES and no control character (Postgres would also refuse a NUL).
+pub fn fingerprint_is_valid(fp: &str) -> bool {
+    fp.len() <= MAX_FINGERPRINT_BYTES && !fp.chars().any(char::is_control)
+}
+
+/// A fingerprint failed `fingerprint_is_valid`; the admin surface maps it to 400.
+#[derive(Debug)]
+pub struct InvalidFingerprint;
+
+impl std::fmt::Display for InvalidFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid fingerprint: at most {MAX_FINGERPRINT_BYTES} bytes and no control characters"
+        )
+    }
+}
+
+impl std::error::Error for InvalidFingerprint {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpDecision {
+    Skip,
+    Pin,
+    Same,
+    Mismatch,
+}
+
+/// The key-change state machine, pure. `old` is the pinned fingerprint (`None` = never pinned: trust on first use); `presented`
+/// is the Inbound's `attested_fingerprint`. A needs_relink row never reaches this (it does not resolve).
+pub fn decide_fingerprint(old: Option<&str>, presented: &str) -> FpDecision {
+    if presented.is_empty() {
+        return FpDecision::Skip;
+    }
+    match old {
+        None => FpDecision::Pin,
+        Some(o) if o == presented => FpDecision::Same,
+        Some(_) => FpDecision::Mismatch,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpOutcome {
+    Unprotected,
+    Pinned,
+    Same,
+    Flagged { persisted: bool },
+}
+
+/// One transaction, `SELECT .. FOR UPDATE` then at most one UPDATE. `flag_allowed` is consulted ONLY on a mismatch.
+pub async fn apply_fingerprint(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+    presented: &str,
+    flag_allowed: impl FnOnce() -> bool,
+) -> anyhow::Result<FpOutcome> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT fingerprint FROM identity WHERE provider = $1 AND subject = $2 AND NOT needs_relink FOR UPDATE",
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((old,)) = row else {
+        return Ok(FpOutcome::Unprotected);
+    };
+    let outcome = match decide_fingerprint(old.as_deref(), presented) {
+        FpDecision::Skip => FpOutcome::Unprotected,
+        FpDecision::Same => FpOutcome::Same,
+        FpDecision::Pin => {
+            sqlx::query(
+                "UPDATE identity SET fingerprint = $3 WHERE provider = $1 AND subject = $2",
+            )
+            .bind(provider)
+            .bind(subject)
+            .bind(presented)
+            .execute(&mut *tx)
+            .await?;
+            FpOutcome::Pinned
+        }
+        FpDecision::Mismatch if flag_allowed() => {
+            sqlx::query(
+                "UPDATE identity SET needs_relink = true WHERE provider = $1 AND subject = $2",
+            )
+            .bind(provider)
+            .bind(subject)
+            .execute(&mut *tx)
+            .await?;
+            FpOutcome::Flagged { persisted: true }
+        }
+        FpDecision::Mismatch => FpOutcome::Flagged { persisted: false },
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRow {
+    pub user_id: uuid::Uuid,
+    pub fingerprint: Option<String>,
+    pub needs_relink: bool,
+}
+
+/// UNFILTERED lookup (human users only): sees `needs_relink` rows, which `resolve_principal` hides. Admin paths use this.
+pub async fn get_row(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+) -> anyhow::Result<Option<IdentityRow>> {
+    let row: Option<(uuid::Uuid, Option<String>, bool)> = sqlx::query_as(
+        r#"SELECT i.user_id, i.fingerprint, i.needs_relink FROM identity i JOIN "user" u ON u.id = i.user_id
+           WHERE i.provider = $1 AND i.subject = $2 AND u.kind = 'human'"#,
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(user_id, fingerprint, needs_relink)| IdentityRow {
+        user_id,
+        fingerprint,
+        needs_relink,
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marked {
+    NewlySet(uuid::Uuid),
+    AlreadySet(uuid::Uuid),
+    NoSuchRow,
+}
+
+/// Flags a channel identity `needs_relink` (never an OIDC row). Idempotent.
+pub async fn mark_needs_relink(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+) -> anyhow::Result<Marked> {
+    let newly: Option<uuid::Uuid> = sqlx::query_scalar(
+        "UPDATE identity SET needs_relink = true WHERE provider = $1 AND subject = $2 \
+         AND provider LIKE 'channel:%' AND NOT needs_relink RETURNING user_id",
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(u) = newly {
+        return Ok(Marked::NewlySet(u));
+    }
+    let existing: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2 AND provider LIKE 'channel:%'")
+            .bind(provider)
+            .bind(subject)
+            .fetch_optional(pool)
+            .await?;
+    Ok(existing.map_or(Marked::NoSuchRow, Marked::AlreadySet))
+}
+
+/// Clears `needs_relink` for a whole provider, or one subject. Fingerprints are KEPT so a changed key flags again.
+pub async fn clear_relink(
+    pool: &PgPool,
+    provider: &str,
+    subject: Option<&str>,
+) -> anyhow::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE identity SET needs_relink = false WHERE provider = $1 AND needs_relink AND ($2::text IS NULL OR subject = $2)",
+    )
+    .bind(provider)
+    .bind(subject)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RelinkEntry {
+    pub provider: String,
+    pub subject: String,
+    pub username: String,
+    pub fingerprint_pinned: bool,
+}
+
+pub async fn list_needs_relink(
+    pool: &PgPool,
+    provider: Option<&str>,
+) -> anyhow::Result<Vec<RelinkEntry>> {
+    let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        r#"SELECT i.provider, i.subject, u.username, i.fingerprint IS NOT NULL FROM identity i JOIN "user" u ON u.id = i.user_id
+           WHERE i.needs_relink AND ($1::text IS NULL OR i.provider = $1) ORDER BY i.provider, i.subject"#,
+    )
+    .bind(provider)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(provider, subject, username, fingerprint_pinned)| RelinkEntry {
+                provider,
+                subject,
+                username,
+                fingerprint_pinned,
+            },
+        )
+        .collect())
 }
 
 // ---------- group administration (S3-T2, docs/specs/2026-09-25-v2-registry-authz.md A22) ----------

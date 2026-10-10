@@ -30,6 +30,7 @@ mod channel_instance_routes;
 mod channel_token_routes;
 pub(crate) mod escalation;
 mod group_routes;
+mod identity_routes;
 mod quota_routes;
 mod registry_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
@@ -309,7 +310,13 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
-            post(link_identity_route).delete(unlink_identity_route),
+            get(identity_routes::list_identities_route)
+                .post(link_identity_route)
+                .delete(unlink_identity_route),
+        )
+        .route(
+            "/admin/identities/clear-relink",
+            post(identity_routes::clear_relink_route),
         )
         .route(
             "/admin/registry/tools",
@@ -596,6 +603,9 @@ struct LinkIdentityRequest {
     provider: String,
     subject: String,
     username: String,
+    /// G7: the sender's current key fingerprint; pinned so a later change is caught.
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 /// `true` iff `e` is one of `link_identity`/`unlink_identity`'s two
@@ -605,6 +615,7 @@ struct LinkIdentityRequest {
 fn is_bad_request(e: &anyhow::Error) -> bool {
     e.downcast_ref::<identity::InvalidProvider>().is_some()
         || e.downcast_ref::<identity::EmptyField>().is_some()
+        || e.downcast_ref::<identity::InvalidFingerprint>().is_some()
 }
 
 /// `POST /admin/identities` (spec M15). Thin wiring over
@@ -648,7 +659,15 @@ async fn link_identity_route(
         }
     }
 
-    match identity::link_identity(&state.pool, &req.provider, &req.subject, &req.username).await {
+    match identity::link_identity_pinned(
+        &state.pool,
+        &req.provider,
+        &req.subject,
+        &req.username,
+        req.fingerprint.as_deref(),
+    )
+    .await
+    {
         Ok(outcome) => {
             // Audit trail for every successful (or already-linked) call --
             // who did it, to what, and no token/password material, which
@@ -715,10 +734,12 @@ async fn unlink_identity_route(
     // guard, identity::unlink_identity's own `Ok(false)` -> 404 mapping
     // below is unchanged) and require the actor to dominate them before the
     // link is removed.
-    if let Some(target_id) =
-        kubeclaw_store::resolve_principal(&state.pool, &req.provider, &req.subject)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    // UNFILTERED lookup (`get_row`, not `resolve_principal`): a needs_relink row must still be guarded, or an
+    // actor who does not dominate that user could unlink them.
+    if let Some(target_id) = identity::get_row(&state.pool, &req.provider, &req.subject)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|r| PrincipalId(r.user_id))
     {
         let actor_grants = state
             .policy

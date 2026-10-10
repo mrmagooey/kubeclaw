@@ -7,6 +7,7 @@
 mod support;
 
 use anyhow::Result;
+use std::time::Duration;
 use support::device::*;
 use support::*;
 
@@ -124,5 +125,83 @@ fn a_linked_sender_is_capped_an_unlinked_one_is_anonymous_and_cancel_is_honoured
     assert_eq!(s, 202, "{b}");
     let r = env.vehicle.wait_reply(&conv, after, std::time::Duration::from_secs(30))?;
     assert_eq!(r.error_code.as_deref(), Some("nothing_to_cancel"), "{r:?}");
+    Ok(())
+}
+
+/// Task 5: a key-change event makes the next message anonymous (tool refused); the operator list shows it; a bulk clear recovers it.
+/// Positive control: before the event the same call dispatches.
+#[test]
+fn a_key_change_event_makes_the_next_message_anonymous_and_clear_relink_recovers_it() -> Result<()> {
+    let env = device_env();
+    let tool = grant_probe_tool(env, "kc")?;
+    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name)], &[])?;
+    let aci = fresh_aci();
+    env.link_aci(&aci, Some("fp-1"))?;
+    let call = format!("CALL_TOOL:{}:{{\"path\":\"/get\"}}", tool.name);
+    let before = env.say_full(&aci, &unique("conv-kc-1"), "direct", &call, "fp-1", &unique("m"))?;
+    assert!(before.text.contains("tool result received:"), "control: linked and pinned, the tool dispatches: {before:?}");
+    assert_eq!(env.vehicle.post_identity_event(&aci, "key_changed", "fp-2")?, 202);
+    wait_until("the identity to be flagged", Duration::from_secs(30), Duration::from_millis(500), || {
+        Ok(env.admin_cli(&["identity", "list", "--needs-relink", "--instance", DEVICE_INSTANCE])?.contains(&aci).then_some(()))
+    }, || "the identity is not in `identity list --needs-relink` yet".to_string())?;
+    let after = env.say_full(&aci, &unique("conv-kc-2"), "direct", &call, "fp-1", &unique("m"))?;
+    assert!(after.text.contains("unknown tool"), "a flagged identity is anonymous: {after:?}");
+    let cleared = env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
+    assert!(cleared.contains("cleared: 1"), "{cleared}");
+    let recovered = env.say_full(&aci, &unique("conv-kc-3"), "direct", &call, "fp-1", &unique("m"))?;
+    assert!(recovered.text.contains("tool result received:"), "the fingerprint was kept, so the original key works again: {recovered:?}");
+    env.unlink_aci(&aci);
+    Ok(())
+}
+
+/// Task 5: a message queued behind a long turn ends `identity_needs_relink` when its sender is flagged meanwhile; the running turn
+/// still completes.
+#[test]
+fn a_queued_message_behind_a_long_turn_ends_coded_when_its_sender_is_flagged() -> Result<()> {
+    let env = device_env();
+    let tool = grant_probe_tool(env, "q")?;
+    set_ceiling_role(env, "attested-ceiling", &[&format!("tool:{}", tool.name)], &[])?;
+    let aci = fresh_aci();
+    env.link_aci(&aci, Some("fp-q"))?;
+    let conv = unique("conv-q");
+    let after = env.vehicle.last_seq()?;
+    let long = format!("CALL_TOOL:{}:{{\"path\":\"/delay/10\"}}", tool.name);
+    for (text, key) in [(long.as_str(), unique("m1")), ("second", unique("m2"))] {
+        let (s, b) = env.vehicle.post_inbound(&serde_json::json!({"native_identity": aci, "conversation_ref": conv, "text": text, "kind": "direct", "fingerprint": "fp-q", "message_id": key}))?;
+        assert_eq!(s, 202, "{b}");
+    }
+    std::thread::sleep(Duration::from_secs(2));                     // m2 is queued behind the 10 s tool
+    assert_eq!(env.vehicle.post_identity_event(&aci, "key_changed", "")?, 202);
+    let replies = wait_until("both replies", Duration::from_secs(120), Duration::from_secs(1), || {
+        let (r, _) = env.vehicle.replies(after)?;
+        Ok((r.iter().filter(|x| x.conversation_ref == conv).count() >= 2).then_some(r))
+    }, || "fewer than two replies on the conversation".to_string())?;
+    let mine: Vec<_> = replies.iter().filter(|r| r.conversation_ref == conv).collect();
+    assert!(mine.iter().any(|r| r.text.contains("tool result received:")), "the RUNNING turn completed: {mine:?}");
+    assert!(mine.iter().any(|r| r.error_code.as_deref() == Some("identity_needs_relink")), "the queued one ended coded: {mine:?}");
+    env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
+    env.unlink_aci(&aci);
+    Ok(())
+}
+
+/// Task 5 (S1): an event flood is bounded: events past the per-minute budget are dropped and the first drop is audited ONCE.
+/// (The limiter is a fixed window shared with every earlier event of the run, so the test asserts on evidence of dropping, not on an
+/// exact count: 40 sends always exceed a 30 budget unless the window rolls twice.)
+#[test]
+fn an_event_flood_is_bounded_and_the_first_drop_is_audited() -> Result<()> {
+    let env = device_env();
+    let acis: Vec<String> = (0..40).map(|_| fresh_aci()).collect();
+    for a in &acis { env.link_aci(a, None)?; }
+    let dropped_before: i64 = psql_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'identity:key' AND reason = 'event_rate_limited'")?.trim().parse()?;
+    for a in &acis { assert_eq!(env.vehicle.post_identity_event(a, "key_changed", "")?, 202); }
+    std::thread::sleep(Duration::from_secs(5));
+    let listed = env.admin_cli(&["identity", "list", "--needs-relink", "--instance", DEVICE_INSTANCE])?;
+    let flagged = acis.iter().filter(|a| listed.contains(a.as_str())).count();
+    let dropped_after: i64 = psql_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'identity:key' AND reason = 'event_rate_limited'")?.trim().parse()?;
+    assert!(flagged > 0, "control: events inside the budget were applied: flagged {flagged}");
+    assert!(flagged < 40, "events past the budget were dropped: flagged {flagged}");
+    assert!(dropped_after > dropped_before, "the first drop of the window is audited as event_rate_limited");
+    env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE])?;
+    for a in &acis { env.unlink_aci(a); }
     Ok(())
 }

@@ -2211,3 +2211,103 @@ async fn registry_list_and_get_capability_print_the_health_object_as_json() {
     let one: serde_json::Value = serde_json::from_str(&get.stdout).unwrap();
     assert_eq!(one["health"]["status"], "degraded");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real_cli() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    for s in ["aci-1", "aci-2"] {
+        kubeclaw_store::identity::link_identity(&pool, "channel:dev", s, "alice")
+            .await
+            .unwrap();
+        kubeclaw_store::identity::mark_needs_relink(&pool, "channel:dev", s)
+            .await
+            .unwrap();
+    }
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "alice password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+    let list = run_cli(
+        &[
+            "--url",
+            &url,
+            "identity",
+            "list",
+            "--needs-relink",
+            "--instance",
+            "dev",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(list.status_ok, "{}", list.stderr);
+    assert!(
+        list.stdout.contains("aci-1") && list.stdout.contains("aci-2"),
+        "{}",
+        list.stdout
+    );
+    let no_flag = run_cli(
+        &["--url", &url, "identity", "list", "--token", &token],
+        None,
+    );
+    assert!(
+        !no_flag.status_ok,
+        "without --needs-relink the CLI refuses (control for the success above)"
+    );
+    let clear = run_cli(
+        &[
+            "--url",
+            &url,
+            "identity",
+            "clear-relink",
+            "--instance",
+            "dev",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(clear.status_ok, "{}", clear.stderr);
+    assert!(clear.stdout.contains("cleared: 2"), "{}", clear.stdout);
+    assert!(
+        clear
+            .stderr
+            .contains("re-trusts identities whose number may really have been recycled"),
+        "{}",
+        clear.stderr
+    );
+    let after = run_cli(
+        &[
+            "--url",
+            &url,
+            "identity",
+            "list",
+            "--needs-relink",
+            "--instance",
+            "dev",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        after.status_ok && !after.stdout.contains("aci-1"),
+        "{}",
+        after.stdout
+    );
+}

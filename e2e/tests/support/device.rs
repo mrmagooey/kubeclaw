@@ -374,3 +374,27 @@ impl Drop for ProbeTool {
         run(&["registry", "delete", "tool", "--name", &self.name]);
     }
 }
+
+impl DeviceEnv {
+    /// `kubeclaw-admin <args> --token ..`, stdout on success.
+    pub fn admin_cli(&self, args: &[&str]) -> Result<String> {
+        let mut full = args.to_vec();
+        full.extend(["--token", &self.admin.token]);
+        let (ok, out, err) = run_admin_cli(&self.admin.binary, &self.admin.addr, &full, None)?;
+        ensure!(ok, "kubeclaw-admin {args:?} failed: {err}");
+        Ok(out)
+    }
+    /// Links `aci` to `DEVICE_USER` on the device instance, optionally pinning a fingerprint (operator path).
+    pub fn link_aci(&self, aci: &str, fingerprint: Option<&str>) -> Result<()> {
+        let provider = format!("channel:{DEVICE_INSTANCE}");
+        let mut args = vec!["link-identity", "--provider", &provider, "--subject", aci, "--username", DEVICE_USER];
+        if let Some(fp) = fingerprint { args.extend(["--fingerprint", fp]); }
+        self.admin_cli(&args).map(|_| ())
+    }
+    pub fn unlink_aci(&self, aci: &str) {
+        let provider = format!("channel:{DEVICE_INSTANCE}");
+        let _ = self.admin_cli(&["unlink-identity", "--provider", &provider, "--subject", aci]);
+    }
+}
+pub fn fresh_aci() -> String { uuid_like(&unique("aci")) }
+fn uuid_like(seed: &str) -> String { format!("0b1c2d3e-{:04x}-4000-8000-{:012x}", std::process::id() & 0xffff, seed.bytes().fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)) & 0xffff_ffff_ffff) }
