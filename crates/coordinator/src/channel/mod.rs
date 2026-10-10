@@ -1,4 +1,6 @@
 pub mod auth;
+mod device;
+pub(crate) use device::valid_native;
 pub mod gate;
 pub mod registry;
 pub mod sink;
@@ -51,6 +53,18 @@ pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this 
 pub const SESSION_REVOKED_CODE: &str = "session_revoked";
 pub const SESSION_REVOKED_MESSAGE: &str =
     "the channel credential that sent this message was revoked";
+pub const LINK_CODE_REFUSED_CODE: &str = "link_code_refused";
+pub const LINK_CODE_REFUSED_MESSAGE: &str = crate::identity_link::LINK_CODE_REFUSED_MESSAGE;
+pub const LINK_CODE_BURNED_CODE: &str = "link_code_burned";
+pub const LINK_CODE_BURNED_MESSAGE: &str = crate::identity_link::LINK_CODE_BURNED_MESSAGE;
+/// A non-DIRECT message on an `adapter_attested` instance ends with this (spec section 10, `dm_only`).
+pub const GROUP_TOOLS_DISABLED_CODE: &str = "group_tools_disabled";
+pub const GROUP_TOOLS_DISABLED_MESSAGE: &str =
+    "this bot does not run in group conversations; send it a direct message";
+/// A queued message ends with this when its sender's device identity was flagged `needs_relink` while it waited (G7).
+pub const IDENTITY_NEEDS_RELINK_CODE: &str = "identity_needs_relink";
+pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
+    "this account's device identity changed and must be re-linked";
 /// The success ack of a CANCEL (R4): a plain End, no error.
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
 
@@ -350,7 +364,8 @@ async fn handle_connection_body(
             msg = inbound.next() => {
                 match msg {
                     Some(Ok(msg)) => {
-                        if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
+                        match msg.payload {
+                            Some(ChannelPayload::Inbound(inbound_msg)) => {
                             // Each Inbound still runs in its own task (verification runs in
                             // parallel, and this loop never blocks on a turn), but its ordering
                             // slot is reserved HERE, in arrival order, so everything with a wire
@@ -366,9 +381,19 @@ async fn handle_connection_body(
                                 inbound_msg,
                                 slot,
                             ));
+                            }
+                            // G7: applied INLINE (not spawned) so an event is in force before any later Inbound's task is spawned.
+                            Some(ChannelPayload::IdentityEvent(ev)) => {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    device::handle_identity_event(&deps.pool, &instance_id, ev),
+                                )
+                                .await;
+                            }
+                            // Ack/Error: read and discarded, matching Task 1's
+                            // original scope.
+                            _ => {}
                         }
-                        // Ack/Error: read and discarded, matching Task 1's
-                        // original scope.
                     }
                     _ => break, // stream error or clean EOF from the peer
                 }
@@ -390,6 +415,10 @@ struct Origin {
 struct Verified {
     principal: kubeclaw_store::PrincipalId,
     signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook>,
+    /// `Some(native)` only when the scheme is weak and the principal resolved to a linked, non-flagged user.
+    weak_sender: Option<String>,
+    /// The scheme is `none` or `adapter_attested`: link-code interception applies (spec section 8).
+    weak: bool,
 }
 
 /// Architecture §7 steps 2-3, unchanged: resolves the principal for `verification`'s
@@ -402,8 +431,14 @@ async fn verify_inbound(
     inbound: &Inbound,
 ) -> Result<Verified, &'static str> {
     let mut signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
+    let mut weak_sender: Option<String> = None;
+    let weak = matches!(
+        verification,
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested
+    );
     let principal = match verification {
-        kubeclaw_store::Verification::None => {
+        // G7: adapter_attested resolves identity exactly like none (an exact identity row, else anonymous); the cap differs, not the lookup.
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => {
             if !inbound.signed_payload.is_empty() {
                 // Never guess a scheme (M2d spec §4): a payload presented on
                 // a `none` channel is rejected outright rather than run
@@ -415,11 +450,35 @@ async fn verify_inbound(
                 );
                 return Err("this channel does not accept signed payloads");
             }
+            // G7: the fingerprint is adapter-asserted free text. Refuse (never truncate) before it can reach SQL.
+            if !kubeclaw_store::identity::fingerprint_is_valid(&inbound.attested_fingerprint) {
+                return Err("the attested fingerprint is invalid");
+            }
             let provider = format!("channel:{instance_id}");
             match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
                 .await
             {
-                Ok(Some(p)) => p,
+                Ok(Some(p)) => match device::check_fingerprint(
+                    &deps.pool,
+                    instance_id,
+                    &provider,
+                    &inbound.native_identity,
+                    &inbound.attested_fingerprint,
+                    p,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        weak_sender = Some(inbound.native_identity.clone());
+                        p
+                    }
+                    // The identity is (or just became) needs_relink: this message is anonymous.
+                    Ok(false) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+                    Err(e) => {
+                        tracing::error!(error = %e, instance_id = %instance_id, "fingerprint check failed");
+                        return Err("looking up identity failed");
+                    }
+                },
                 // Architecture §4.2 and §7 step 3: an unresolved identity is
                 // not a rejection, it is the built-in anonymous principal --
                 // "a conversation and zero tools". `ANONYMOUS_PRINCIPAL` is
@@ -567,14 +626,24 @@ async fn verify_inbound(
     Ok(Verified {
         principal,
         signed_webhook,
+        weak_sender,
+        weak,
     })
 }
 
 /// The outcome of the parallel PREPARE phase (spec §4.2 steps 1-6): data only, no
 /// registry or wire effect yet.
 enum Admit {
-    Refuse { code: &'static str, message: String },
-    Cancel { owner: Owner, idem: Option<String> },
+    Refuse {
+        code: &'static str,
+        message: String,
+    },
+    Cancel {
+        owner: Owner,
+        idem: Option<String>,
+    },
+    /// A link-code attempt (code or YES): handled sequenced, never a turn, never in the transcript.
+    LinkCode(crate::identity_link::LinkAttempt),
     Message(Accepted),
 }
 
@@ -585,6 +654,8 @@ struct Accepted {
     idem: Option<String>,
     text: String,
     attachments: Vec<AttachmentRef>,
+    /// See `Verified::weak_sender`; re-checked at dequeue.
+    weak_sender: Option<String>,
 }
 
 impl Admit {
@@ -596,6 +667,18 @@ impl Admit {
     }
 }
 
+/// Spec section 10: `dm_only` is a constant of the `adapter_attested` scheme. Anything that is not DIRECT (UNSPECIFIED, GROUP,
+/// an unknown number) is refused: fail closed. Exhaustive on the scheme on purpose (a new scheme is a compile error here).
+fn refuse_for_dm_only(verification: kubeclaw_store::Verification, raw_kind: i32) -> bool {
+    match verification {
+        kubeclaw_store::Verification::AdapterAttested => !device::conversation_is_direct(raw_kind),
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::OidcJwt
+        | kubeclaw_store::Verification::MatrixEvent
+        | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
 /// May a CANCEL be honoured on a channel with this verification scheme? Only where `control`
 /// is bound to what the scheme authenticates (spec D8, §7). Exhaustive on purpose: a new
 /// scheme is a compile error here, never a silent default.
@@ -603,7 +686,8 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     match verification {
         // No signed message exists to capture and replay; the adapter is already the authority
         // for identity and text on a `none` channel.
-        kubeclaw_store::Verification::None => true,
+        // adapter_attested: no signed artefact exists to capture and replay (same reasoning as none).
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => true,
         // oidc_jwt: the ID token authenticates identity only; matrix_event: the event id
         // authenticates room, sender and body; signed_webhook: the HMAC covers the signed
         // request body. `control` is part of none of them, so a captured signed message could
@@ -662,6 +746,41 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
         }
     };
+    // Spec section 8: on a weak channel a whole-message `LINK-XXXX-XXXX-XXXX` (or a YES while a consent prompt is pending for this sender
+    // in this conversation) is intercepted BEFORE any gate or the model. After verify/idem so a signed_payload is still refused and the
+    // dedupe key exists. The text is never copied into an `Accepted`.
+    if verified.weak && control == Control::None {
+        let direct = device::conversation_is_direct(inbound.conversation_kind);
+        if let Some(code) = crate::identity_link::shape_matches(&inbound.text) {
+            return Admit::LinkCode(crate::identity_link::LinkAttempt::code(
+                code,
+                inbound,
+                direct,
+                idem.clone(),
+            ));
+        }
+        if crate::identity_link::is_affirmation(&inbound.text)
+            && kubeclaw_store::link_code::pending_requester(
+                &deps.pool,
+                instance_id,
+                &inbound.native_identity,
+                &inbound.conversation_ref,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Admit::LinkCode(crate::identity_link::LinkAttempt::yes(
+                inbound,
+                direct,
+                idem.clone(),
+            ));
+        }
+    }
+    if refuse_for_dm_only(verification, inbound.conversation_kind) {
+        return Admit::refuse(GROUP_TOOLS_DISABLED_CODE, GROUP_TOOLS_DISABLED_MESSAGE);
+    }
     if control == Control::Cancel {
         // `text` and `attachments` are ignored on a CANCEL. A NON-EMPTY idempotency key is
         // deduplicated like any Inbound (an adapter's at-least-once replay of a delivered cancel
@@ -681,6 +800,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         idem,
         text,
         attachments: inbound.attachments.clone(),
+        weak_sender: verified.weak_sender,
     })
 }
 
@@ -921,6 +1041,54 @@ async fn handle_inbound_body(
             .await;
             return;
         }
+        Admit::LinkCode(attempt) => {
+            // Sequenced, after record_seen on the message's own idempotency key (a duplicate delivery gets the usual silence).
+            match record_seen(&deps, &instance_id, &attempt.idem).await {
+                Seen::Duplicate => return,
+                Seen::Failed => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: SETUP_FAILED_CODE,
+                            message: DEDUPE_FAILED_MESSAGE,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Seen::Proceed => {}
+            }
+            match crate::identity_link::handle_attempt(&deps, &instance_id, &attempt).await {
+                crate::identity_link::LinkReply::Silent => {}
+                crate::identity_link::LinkReply::Ack(text) => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Ack(&text),
+                    )
+                    .await
+                }
+                crate::identity_link::LinkReply::Error { code, message } => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error { code, message },
+                    )
+                    .await
+                }
+            }
+            return;
+        }
         Admit::Message(m) => m,
     };
     let key = SlotKey::new(&instance_id, &conversation_ref);
@@ -1033,6 +1201,25 @@ async fn handle_inbound_body(
                         &turn_id,
                         SESSION_REVOKED_CODE,
                         SESSION_REVOKED_MESSAGE,
+                    )
+                    .await;
+                }
+                Ok(guard)
+                    if device::owner_needs_relink(
+                        &deps.pool,
+                        &instance_id,
+                        m.weak_sender.as_deref(),
+                    )
+                    .await =>
+                {
+                    tracing::warn!(instance_id = %instance_id, turn_id = %turn_id,
+                        "ending a queued message: its sender's device identity needs a re-link; slot released");
+                    drop(guard);
+                    end_coded(
+                        &sink,
+                        &turn_id,
+                        IDENTITY_NEEDS_RELINK_CODE,
+                        IDENTITY_NEEDS_RELINK_MESSAGE,
                     )
                     .await;
                 }
@@ -1254,7 +1441,9 @@ fn dedupe_key(
         kubeclaw_store::Verification::MatrixEvent => std::str::from_utf8(&inbound.signed_payload)
             .map(|s| Some(s.to_string()))
             .map_err(|e| anyhow::anyhow!("verified matrix event_id is not valid UTF-8: {e}")),
-        kubeclaw_store::Verification::None | kubeclaw_store::Verification::OidcJwt => {
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::OidcJwt
+        | kubeclaw_store::Verification::AdapterAttested => {
             if inbound.idempotency_key.is_empty() {
                 Ok(None)
             } else {
@@ -1345,6 +1534,32 @@ pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
     }
 }
 
+const LINK_CODE_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Hourly `link_code::prune` for the life of the process; same never-die loop shape as `run_inbound_pruner`.
+pub async fn run_link_code_pruner(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(LINK_CODE_PRUNE_INTERVAL);
+    loop {
+        interval.tick().await;
+        let tick = AssertUnwindSafe(async {
+            if let Err(e) = crate::identity_link::sweep_lapsed(&pool).await {
+                tracing::error!(error = %e, "link_code lapse sweep failed");
+            }
+            kubeclaw_store::link_code::prune(&pool).await
+        })
+        .catch_unwind()
+        .await;
+        match tick {
+            Ok(Ok(pruned)) => tracing::debug!(pruned, "link_code prune tick"),
+            Ok(Err(e)) => tracing::error!(error = %e, "link_code prune failed"),
+            Err(panic) => tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in link_code prune tick -- recovered, pruner continuing to the next tick"
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod post_attach_decision_tests {
     use super::{post_attach_decision, PostAttachDecision};
@@ -1403,7 +1618,22 @@ mod dedupe_key_tests {
             signed_payload: signed_payload.to_vec(),
             signed_request: None,
             control: 0,
+            conversation_kind: 0,
+            attested_fingerprint: String::new(),
         }
+    }
+
+    #[test]
+    fn adapter_attested_dedupes_on_the_adapters_idempotency_key() {
+        assert_eq!(
+            dedupe_key(Verification::AdapterAttested, &inbound("k3", &[]), None).unwrap(),
+            Some("k3".to_string())
+        );
+        assert_eq!(
+            dedupe_key(Verification::AdapterAttested, &inbound("", &[]), None).unwrap(),
+            None,
+            "an empty key is not a key"
+        );
     }
 
     #[test]
@@ -1567,8 +1797,50 @@ mod session_guard_tests {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{cancel_covered, Control};
+    use super::{cancel_covered, refuse_for_dm_only, Control};
     use kubeclaw_store::Verification;
+
+    #[test]
+    fn the_dm_only_gate_applies_to_adapter_attested_only_and_only_non_direct_kinds_are_refused() {
+        use kubeclaw_proto::channel::ConversationKind as K;
+        for raw in [K::Unspecified as i32, K::Group as i32, 3, -1, i32::MAX] {
+            assert!(
+                refuse_for_dm_only(Verification::AdapterAttested, raw),
+                "{raw}"
+            );
+        }
+        assert!(
+            !refuse_for_dm_only(Verification::AdapterAttested, K::Direct as i32),
+            "DIRECT proceeds"
+        );
+        for v in [
+            Verification::None,
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+        ] {
+            assert!(
+                !refuse_for_dm_only(v, K::Group as i32),
+                "{v:?}: the gate is skipped on every other scheme"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_is_covered_on_adapter_attested_and_on_none_but_on_no_verified_scheme() {
+        assert!(
+            cancel_covered(Verification::AdapterAttested),
+            "no signed artefact exists to capture and replay"
+        );
+        assert!(cancel_covered(Verification::None), "control");
+        for v in [
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+        ] {
+            assert!(!cancel_covered(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn only_a_none_channel_covers_cancel() {

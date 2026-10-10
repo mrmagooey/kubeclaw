@@ -251,6 +251,9 @@ fn claims_json(claims: &IdentityClaims) -> Value {
     if let Some(v) = claims.channel_verified {
         m.insert("channel_verified".into(), json!(v));
     }
+    if let Some(t) = &claims.channel_trust {
+        m.insert("channel_trust".into(), json!(t));
+    }
     if let Some(u) = &claims.username {
         m.insert("username".into(), json!(u));
     }
@@ -770,6 +773,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let declared_empty = PrincipalClaims {
             channel_verified: Some(true),
+            channel_trust: None,
             username: None,
             email: Some(None),
             groups: Some(vec![]),
@@ -800,6 +804,7 @@ mod tests {
         // positive control: a token with every claim shows every claim
         let full = PrincipalClaims {
             channel_verified: Some(false),
+            channel_trust: Some("attested".into()),
             username: Some("alice".into()),
             email: Some(Some("a@example.com".into())),
             groups: Some(vec![GroupClaim::new("authors", "local")]),
@@ -811,7 +816,8 @@ mod tests {
         assert_eq!(
             v,
             json!({
-                "channel_verified": false, "username": "alice", "email": "a@example.com",
+                "channel_verified": false, "channel_trust": "attested", "username": "alice",
+                "email": "a@example.com",
                 "groups": [{"name": "authors", "source": "local"}]
             })
         );

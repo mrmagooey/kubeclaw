@@ -23,6 +23,7 @@ members = [
     "reference/channel-local",
     "reference/channel-irc",
     "reference/channel-webhook",
+    "reference/channel-device",
 ]
 
 [workspace.package]

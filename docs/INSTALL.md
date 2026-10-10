@@ -307,7 +307,7 @@ server-asserted — PROJECT-STATE risk 68) should be allowed to do at all,
 then widen the role the same way as any other role — logged in first via
 step 12's `kubeclaw-admin login` (you can run this step either before or
 after step 12's manifest registration; only the login/token export needs
-to happen first):
+to happen first). `adapter_attested` channels use `attested-ceiling` instead (section 11a):
 
 ```bash
 cat > /tmp/unverified-ceiling.json <<'EOF'
@@ -323,6 +323,44 @@ permission you want to keep in the new file, or you will silently narrow
 everything else back out. `unverified-ceiling` cannot itself be deleted
 or bound to a user/group/channel instance — it only ever acts as this
 one structural cap.
+
+## 11a. Device-bound channels: size `attested-ceiling` (G7)
+
+A channel type whose manifest declares `"verification": "adapter_attested"`
+(`docs/specs/2026-10-09-v2-device-bound-identity.md`, for Signal-style transports whose adapter holds
+the cryptographic session and is the verifier of sender identity) is capped by the protected role
+`attested-ceiling`; migration `0033` seeds it **empty**, so such a channel starts exactly as restricted
+as `none`; like `unverified-ceiling` it cannot be deleted or bound, only PUT. The two caps are
+independent: widening one never widens the other.
+
+- **Moving a type to `adapter_attested`** is a manifest PUT
+  (`kubeclaw-admin registry put channel --file ...` with `"verification": "adapter_attested"`). It is
+  audited, and the response lists warnings naming what the empty cap narrows. It can NARROW instances that
+  relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
+  `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
+- **Rolling back:** an older coordinator binary on the `0033` schema does not know `needs_relink` (it re-trusts
+  flagged identities in `resolve_principal`) or `adapter_attested` (it fails closed, but caps such a channel as
+  unverified). Do not roll back without first moving every `adapter_attested` channel type to `none` and clearing
+  or unlinking the flagged identities (`identity list --needs-relink`).
+- **Widening the cap:** `kubeclaw-admin role put attested-ceiling --file /tmp/attested-ceiling.json`.
+  Desired-state replace: `role get attested-ceiling` first and include every permission you want to keep.
+- **Letting users link devices:** grant `identity:link` and `tool:kubeclaw/link_device` to the roles whose
+  users may request link codes (nobody holds them by default, not even `admin` — an admin can grant them; the tool only works for a
+  human user on a channel where they are verified). The flow is in the adapter guide, section 13.
+- **Pinning a key at link time:** `kubeclaw-admin link-identity --provider channel:<instance> --subject <id>
+  --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
+  (trust on first use, risk 234).
+- **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
+  fingerprint changed; the user re-links with a fresh code, or
+  `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
+  (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
+  device may really have been recycled; clear only after you have confirmed with the user out of band.
+  Omitting `--native-identity` clears the whole instance (one audit row, with the count).
+- **Audit:** link, refusal, key-change and clear events are audit rows. A lapsed consent (a link code the
+  user matched but never confirmed with `YES`) is audited by an hourly sweep, so that row may lag the actual
+  lapse by up to the pruner interval (one hour).
+- **Instance ids must be stable.** A rename or redeploy under a new instance id orphans every link
+  (`relink-instance` is not built). Two live instances on one transport account are unsupported.
 
 ## 12. Register manifests and mint credentials
 

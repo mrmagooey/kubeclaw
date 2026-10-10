@@ -43,6 +43,8 @@ pub struct Finding {
 pub struct ConformanceReport {
     pub passed: Vec<String>,
     pub failed: Vec<Finding>,
+    /// OPTIONAL advisories (G7): they never make an adapter non-conformant.
+    pub warnings: Vec<Finding>,
 }
 
 impl ConformanceReport {
@@ -54,6 +56,13 @@ impl ConformanceReport {
         {
             self.passed.push(check.to_string());
         }
+    }
+
+    fn warn(&mut self, check: &str, detail: impl Into<String>) {
+        self.warnings.push(Finding {
+            check: check.to_string(),
+            detail: detail.into(),
+        });
     }
 
     fn fail(&mut self, check: &str, detail: impl Into<String>) {
@@ -129,6 +138,82 @@ pub fn rich_extras_for(f: &Features) -> (Vec<AttachmentRef>, Vec<Link>) {
     (attachments, links)
 }
 
+/// OPTIONAL G7 advisories (not in `ALL_CHECKS`): they warn, never fail.
+pub const NATIVE_IDENTITY_STABLE: &str = "native_identity_is_stable_account_id";
+pub const ATTESTED_FINGERPRINT: &str = "attested_fingerprint_present";
+pub const CONVERSATION_KIND_SET: &str = "conversation_kind_set";
+
+/// What the session observed on non-control Inbounds, for the G7 advisories.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct G7Evidence {
+    pub inbounds: u32,
+    pub phone_like: u32,
+    pub with_fingerprint: u32,
+    pub kind_unspecified: u32,
+}
+
+/// E.164-ish: an optional `+`, then 7 to 15 digits with at most spaces, dashes and parentheses between them, and nothing else. A BARE
+/// digit string (no `+`, no separator) is NOT flagged: numeric account ids of that length (Telegram-style) are legitimate and stable.
+pub fn looks_like_phone_number(id: &str) -> bool {
+    let t = id.trim();
+    if !t.starts_with('+') && t.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let body = t.strip_prefix('+').unwrap_or(t);
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '(' | ')'))
+    {
+        return false;
+    }
+    (7..=15).contains(&body.chars().filter(char::is_ascii_digit).count())
+}
+
+/// Pure verdicts: (passed checks, warnings), each in the order identity, fingerprint, kind. No evidence decides nothing.
+pub fn g7_verdicts(e: &G7Evidence) -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+    let mut passed = Vec::new();
+    let mut warns = Vec::new();
+    if e.inbounds == 0 {
+        return (passed, warns);
+    }
+    if e.phone_like == 0 {
+        passed.push(NATIVE_IDENTITY_STABLE);
+    } else {
+        warns.push((
+            NATIVE_IDENTITY_STABLE,
+            format!(
+                "{} of {} Inbound(s) carried a phone-number-shaped native_identity; send a stable account id, never a phone number \
+                 (docs/channel-adapter-guide.md section 13, item 1)",
+                e.phone_like, e.inbounds
+            ),
+        ));
+    }
+    if e.with_fingerprint > 0 {
+        passed.push(ATTESTED_FINGERPRINT);
+    } else {
+        warns.push((
+            ATTESTED_FINGERPRINT,
+            "no Inbound carried attested_fingerprint; without it there is no key-change protection \
+             (docs/channel-adapter-guide.md section 13, item 3)"
+                .to_string(),
+        ));
+    }
+    if e.kind_unspecified == 0 {
+        passed.push(CONVERSATION_KIND_SET);
+    } else {
+        warns.push((
+            CONVERSATION_KIND_SET,
+            format!(
+                "{} of {} Inbound(s) left conversation_kind UNSPECIFIED; such messages are treated as group, cannot redeem link codes \
+                 and are refused under dm_only (docs/channel-adapter-guide.md section 13, item 5)",
+                e.kind_unspecified, e.inbounds
+            ),
+        ));
+    }
+    (passed, warns)
+}
+
 const ALL_CHECKS: [&str; 9] = [
     REGISTER_FIRST,
     NATIVE_IDENTITY,
@@ -153,6 +238,7 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct SessionState {
     report: ConformanceReport,
+    g7: G7Evidence,
     connections_seen: u32,
     registered_instance_id: Option<String>,
     /// Set once, on the very first Inbound of the whole session: the fake
@@ -458,6 +544,19 @@ async fn handle_inbound(
     }
 
     check_native_identity(state, &inb);
+    {
+        let mut st = state.lock().unwrap();
+        st.g7.inbounds += 1;
+        if looks_like_phone_number(&inb.native_identity) {
+            st.g7.phone_like += 1;
+        }
+        if !inb.attested_fingerprint.is_empty() {
+            st.g7.with_fingerprint += 1;
+        }
+        if inb.conversation_kind == 0 {
+            st.g7.kind_unspecified += 1;
+        }
+    }
 
     // Check 6.
     if max_bytes > 0 && inb.text.len() as u32 > max_bytes {
@@ -693,6 +792,13 @@ pub async fn run_channel_suite_on(listener: tokio::net::TcpListener) -> Result<C
     server.abort();
 
     let mut report = state.lock().unwrap().report.clone();
+    let (g7_passed, g7_warns) = g7_verdicts(&state.lock().unwrap().g7);
+    for p in g7_passed {
+        report.pass(p);
+    }
+    for (c, d) in g7_warns {
+        report.warn(c, d);
+    }
     for check in ALL_CHECKS {
         let decided = report.passed.iter().any(|p| p == check)
             || report.failed.iter().any(|f| f.check == check);
@@ -730,6 +836,81 @@ mod tests {
             attachments: vec![AttachmentRef::default()],
             ..base
         }));
+    }
+
+    #[test]
+    fn phone_number_shaped_identities_are_recognised_and_account_ids_are_not() {
+        for phone in [
+            "+15551234567",
+            "+44 20 7946 0958",
+            "(555) 123-4567",
+            "555-123-4567",
+            "+491701234567",
+        ] {
+            assert!(looks_like_phone_number(phone), "{phone}");
+        }
+        for ok in [
+            "15551234567",
+            "0b1c2d3e-0000-4000-8000-00000000000a",
+            "U123ABC",
+            "@alice:example.org",
+            "e2e-user",
+            "1234",
+            "123456789012345678901234567890",
+            "",
+        ] {
+            assert!(!looks_like_phone_number(ok), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn g7_verdicts_pass_a_compliant_adapter_and_warn_on_each_sloppy_habit_without_failing_anything()
+    {
+        let good = G7Evidence {
+            inbounds: 3,
+            phone_like: 0,
+            with_fingerprint: 3,
+            kind_unspecified: 0,
+        };
+        let (passed, warns) = g7_verdicts(&good);
+        assert_eq!(
+            passed,
+            [
+                NATIVE_IDENTITY_STABLE,
+                ATTESTED_FINGERPRINT,
+                CONVERSATION_KIND_SET
+            ]
+        );
+        assert!(warns.is_empty());
+        let sloppy = G7Evidence {
+            inbounds: 3,
+            phone_like: 2,
+            with_fingerprint: 0,
+            kind_unspecified: 3,
+        };
+        let (passed, warns) = g7_verdicts(&sloppy);
+        assert!(passed.is_empty());
+        assert_eq!(
+            warns.iter().map(|w| w.0).collect::<Vec<_>>(),
+            [
+                NATIVE_IDENTITY_STABLE,
+                ATTESTED_FINGERPRINT,
+                CONVERSATION_KIND_SET
+            ]
+        );
+        // No evidence at all decides nothing.
+        assert_eq!(g7_verdicts(&G7Evidence::default()), (vec![], vec![]));
+        let mixed = G7Evidence {
+            inbounds: 4,
+            phone_like: 0,
+            with_fingerprint: 1,
+            kind_unspecified: 1,
+        };
+        let (passed, warns) = g7_verdicts(&mixed);
+        assert!(
+            passed.contains(&ATTESTED_FINGERPRINT)
+                && warns.iter().any(|w| w.0 == CONVERSATION_KIND_SET)
+        );
     }
 
     #[test]

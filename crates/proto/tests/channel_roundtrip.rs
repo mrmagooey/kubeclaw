@@ -1,6 +1,7 @@
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, CoordinatorMsg, Features,
-    Inbound, Link, OutboundEnd, SignedRequest,
+    channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, ConversationKind,
+    CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound, Link, OutboundEnd,
+    SignedRequest,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -19,6 +20,8 @@ fn inbound_survives_a_roundtrip() {
             signed_payload: vec![],
             signed_request: None,
             control: 0,
+            conversation_kind: 0,
+            attested_fingerprint: String::new(),
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -55,6 +58,8 @@ fn inbound_with_a_signed_request_survives_a_roundtrip() {
                 headers,
             }),
             control: 0,
+            conversation_kind: 0,
+            attested_fingerprint: String::new(),
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -80,6 +85,8 @@ fn inbound_without_a_signed_request_still_roundtrips_to_none() {
         signed_payload: vec![],
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     };
     let bytes = msg.encode_to_vec();
     let back = Inbound::decode(&bytes[..]).expect("decode");
@@ -194,4 +201,165 @@ fn inbound_control_roundtrips_defaults_to_none_and_an_unknown_value_survives_as_
     let back = Inbound::decode(&unknown.encode_to_vec()[..]).expect("decode");
     assert_eq!(back.control, 7);
     assert!(Control::try_from(back.control).is_err());
+}
+
+#[test]
+fn the_g7_fields_roundtrip_and_default_to_unspecified_and_empty() {
+    let msg = Inbound {
+        conversation_ref: "C1".into(),
+        native_identity: "0b1c2d3e-0000-4000-8000-000000000001".into(),
+        conversation_kind: ConversationKind::Direct as i32,
+        attested_fingerprint: "ab:cd".into(),
+        ..Default::default()
+    };
+    let back = Inbound::decode(&msg.encode_to_vec()[..]).unwrap();
+    assert_eq!(back, msg);
+    assert_eq!(
+        ConversationKind::try_from(back.conversation_kind),
+        Ok(ConversationKind::Direct)
+    );
+    // Defaults: an adapter that never sets them sends UNSPECIFIED (0) and "" (the coordinator maps 0 to GROUP).
+    assert_eq!(
+        Inbound::default().conversation_kind,
+        ConversationKind::Unspecified as i32
+    );
+    assert_eq!(Inbound::default().attested_fingerprint, "");
+}
+
+#[test]
+fn an_unknown_conversation_kind_number_decodes_and_is_not_direct() {
+    for raw in [3, -1, i32::MAX] {
+        let m = Inbound {
+            conversation_kind: raw,
+            ..Default::default()
+        };
+        let back = Inbound::decode(&m.encode_to_vec()[..]).unwrap();
+        assert_eq!(
+            back.conversation_kind, raw,
+            "kept as the raw integer so the coordinator can fail closed"
+        );
+        assert!(ConversationKind::try_from(raw).is_err());
+    }
+}
+
+#[test]
+fn an_unknown_identity_event_kind_number_is_surfaced_as_unknown() {
+    let ev = IdentityEvent {
+        native_identity: "n".into(),
+        kind: 9,
+        fingerprint: String::new(),
+    };
+    let back = IdentityEvent::decode(&ev.encode_to_vec()[..]).unwrap();
+    assert_eq!(back.kind, 9);
+    assert!(IdentityEventKind::try_from(back.kind).is_err());
+    assert_eq!(
+        IdentityEventKind::try_from(1),
+        Ok(IdentityEventKind::KeyChanged)
+    );
+    assert_eq!(
+        IdentityEventKind::try_from(0),
+        Ok(IdentityEventKind::Unspecified)
+    );
+}
+
+/// Wire compatibility, both directions, against a hand-written "old" definition of the messages.
+mod old {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Inbound {
+        #[prost(string, tag = "1")]
+        pub conversation_ref: String,
+        #[prost(string, tag = "2")]
+        pub native_identity: String,
+        #[prost(int32, tag = "10")]
+        pub control: i32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Ack {
+        #[prost(string, tag = "1")]
+        pub turn_id: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ChannelMsg {
+        #[prost(oneof = "channel_msg::Payload", tags = "2, 3")]
+        pub payload: Option<channel_msg::Payload>,
+    }
+    pub mod channel_msg {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum Payload {
+            #[prost(message, tag = "2")]
+            Inbound(super::Inbound),
+            #[prost(message, tag = "3")]
+            Ack(super::Ack),
+        }
+    }
+}
+
+#[test]
+fn an_old_shape_inbound_decodes_with_unspecified_kind_and_an_old_decoder_ignores_the_new_fields() {
+    use prost::Message as _;
+    // old adapter -> new coordinator
+    let old_bytes = old::Inbound {
+        conversation_ref: "C1".into(),
+        native_identity: "n".into(),
+        control: 0,
+    }
+    .encode_to_vec();
+    let new = Inbound::decode(&old_bytes[..]).unwrap();
+    assert_eq!(
+        (new.conversation_kind, new.attested_fingerprint.as_str()),
+        (0, "")
+    );
+    // new adapter -> old coordinator: unknown fields 11/12 are skipped
+    let new_bytes = Inbound {
+        conversation_ref: "C1".into(),
+        native_identity: "n".into(),
+        conversation_kind: 1,
+        attested_fingerprint: "fp".into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let seen = old::Inbound::decode(&new_bytes[..]).unwrap();
+    assert_eq!(
+        (
+            seen.conversation_ref.as_str(),
+            seen.native_identity.as_str()
+        ),
+        ("C1", "n")
+    );
+}
+
+#[test]
+fn a_channel_msg_with_identity_event_is_delivered_to_a_new_decoder_and_is_payloadless_to_an_old_one(
+) {
+    use prost::Message as _;
+    let msg = ChannelMsg {
+        payload: Some(channel_msg::Payload::IdentityEvent(IdentityEvent {
+            native_identity: "aci".into(),
+            kind: IdentityEventKind::KeyChanged as i32,
+            fingerprint: "new-fp".into(),
+        })),
+    };
+    let bytes = msg.encode_to_vec();
+    match ChannelMsg::decode(&bytes[..]).unwrap().payload {
+        Some(channel_msg::Payload::IdentityEvent(e)) => assert_eq!(e.native_identity, "aci"),
+        other => panic!("new decoder must deliver the event, got {other:?}"),
+    }
+    // Positive control: a normal Inbound frame still decodes on the OLD definition.
+    let inbound_frame = ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "C".into(),
+            ..Default::default()
+        })),
+    };
+    assert!(matches!(
+        old::ChannelMsg::decode(&inbound_frame.encode_to_vec()[..])
+            .unwrap()
+            .payload,
+        Some(old::channel_msg::Payload::Inbound(_))
+    ));
+    // The old decoder sees tag 5 as an unknown field: payload None, no error.
+    assert!(old::ChannelMsg::decode(&bytes[..])
+        .unwrap()
+        .payload
+        .is_none());
 }

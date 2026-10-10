@@ -197,7 +197,7 @@ fn rejects_a_channel_manifest_with_an_unknown_verification_scheme() {
 
 #[test]
 fn accepts_each_of_the_three_verification_schemes() {
-    for verification in ["none", "oidc_jwt", "matrix_event"] {
+    for verification in ["none", "oidc_jwt", "matrix_event", "adapter_attested"] {
         let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                        "credential_mode":"brokered","verification":verification,
                        "allowed_entries":[],
@@ -887,4 +887,32 @@ fn a_capability_may_declare_at_most_sixteen_credentials() {
     let mut tool = tool_with(json!({}));
     tool["credentials"] = json!(credential_ids(17));
     assert!(validate(SchemaKind::ManifestTool, &tool).is_ok());
+}
+
+#[test]
+fn adapter_attested_carries_no_verification_config() {
+    let base = |extra: serde_json::Value| {
+        let mut v = json!({"type":"device","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                           "credential_mode":"brokered","verification":"adapter_attested","allowed_entries":[],
+                           "features":{"streaming":false,"attachments":false,"threads":false,"reactions":false,"max_message_bytes":65536}});
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        v
+    };
+    assert!(validate(SchemaKind::ManifestChannel, &base(json!({}))).is_ok());
+    assert!(
+        validate(
+            SchemaKind::ManifestChannel,
+            &base(json!({"verification_config": {}}))
+        )
+        .is_err(),
+        "the `else` branch forbids verification_config for every scheme but signed_webhook"
+    );
+    let mut bad = base(json!({}));
+    bad["verification"] = json!("ADAPTER_ATTESTED");
+    assert!(
+        validate(SchemaKind::ManifestChannel, &bad).is_err(),
+        "the enum is closed and case-sensitive"
+    );
 }

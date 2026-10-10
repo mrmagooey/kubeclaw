@@ -1,10 +1,12 @@
 # KubeClaw v2 — device-bound channel identity (interface gap G7)
 
-STATUS: Design study — not implemented; implementation gated on the user decision in section 1 and on a third-party device-bound adapter needing it (roadmap). Approved decision log: auto-develop round 2 (round 1 rejected, round 2 approved, 2026-10-09). Base: `v2` @ `7259b2a7` (G6c merged). Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G7 row line 42: "design study"; line 52: "G7 is a design study, not code, until a third party needs it"). No product code, no migration and no proto change ships with this document.
+STATUS: Approved for implementation. User decision (2026-10-09, verbatim): "Yes their own trust levels" — option A (`adapter_attested` + protected `attested-ceiling`). Implementation proceeds on `feat/device-bound-identity`; the reference device vehicle stands in for the third-party adapter. Approved decision log: auto-develop round 2 (round 1 rejected, round 2 approved, 2026-10-09). Base: `v2` @ `7259b2a7` (G6c merged). Roadmap: `docs/plans/2026-10-04-v2-interface-gaps-roadmap.md` (G7 row line 42: "design study"; line 52: "G7 is a design study, not code, until a third party needs it"). No product code, no migration and no proto change ships with this document.
 
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` (trust tiers), `docs/specs/2026-09-29-v2-unverified-ceiling.md` (U1-U9, which this study generalises), `docs/channel-adapter-guide.md` (the adapter contract), the channel verification schemes (migration 0014, M2d, signed-webhook spec `docs/specs/2026-10-01-v2-signed-webhook.md`), G5a turn control (`docs/specs/2026-10-05-v2-turn-control.md`).
 
 ## 1. The decision for the user
+
+**Decided 2026-10-09: option A.** The user answered "Yes their own trust levels".
 
 **One question; everything else in this study is mechanical once it is answered.**
 
@@ -223,7 +225,7 @@ The link-code table is swept by a small pruner modelled on `run_inbound_pruner` 
 **Request surface.** A built-in tool `kubeclaw/link_device`, implemented as a `BuiltinTool` (`crates/coordinator/src/turn/tools.rs:59`) and registered in the builtin list (`crates/coordinator/src/bin/kubeclaw-coordinator.rs:505`) next to the schedule and task tools. Arguments: `channel_instance` (the target weak-scheme instance) and `native_identity` (the DECLARED target identity: the user's own account id on that transport). `principal`, the calling channel and conversation come only from the pinned `TurnContext` (`crates/coordinator/src/turn/mod.rs:46`), never from arguments, exactly like the G2/G5b builtins. The tool:
 
 1. refuses unless the calling channel's verification is `oidc_jwt`, `matrix_event` or `signed_webhook` (checked in the tool body via `channel_verification`; on a weak channel it is also invisible because `tool:kubeclaw/link_device` is capped by the empty ceilings);
-2. is itself gated by the ordinary `tool:kubeclaw/link_device` grant through `authorize_tool` (`turn/tools.rs:111`) and by `invoke identity:link` through `authorize()` with the calling channel, so the requesting channel's ceiling applies (the authority to link is bounded by the channel it is requested from). **Nobody holds `identity:link` by default**: only `admin` (which holds everything) until an operator grants it to a role;
+2. is itself gated by the ordinary `tool:kubeclaw/link_device` grant through `authorize_tool` (`turn/tools.rs:111`) and by `invoke identity:link` through `authorize()` with the calling channel, so the requesting channel's ceiling applies (the authority to link is bounded by the channel it is requested from). **Nobody holds `identity:link` by default**, not even `admin` (its `admin:*` grants authority to grant, not to invoke) — an operator grants it to a role;
 3. requires the target instance to exist and to be weak-scheme, and the target native identity to be non-empty, at most 256 characters, free of control characters;
 4. refuses with one generic message if the identity is already linked, except the refresh case below, so the tool is not an oracle for who is linked.
 
@@ -231,7 +233,7 @@ The link-code table is swept by a small pruner modelled on `run_inbound_pruner` 
 
 **The code.** 12 characters of Crockford base32 (60 bits) from the OS CSPRNG, shown as `LINK-XXXX-XXXX-XXXX`. The coordinator stores only `sha256(instance_id ‖ 0x00 ‖ target ‖ 0x00 ‖ code)` in `link_code.code_hash`, never the code. TTL 10 minutes. Single use. At most 5 attempts per code. At most **3 live codes** per requester and at most 5 issuances per requester per hour (counted over the retained rows, one transaction with a row lock on the requester). The code is shown only in the tool result; it appears in no log, no audit row and no error message.
 
-**Redemption (two steps, consent on the device).** A message on the target instance whose trimmed text matches the code shape (case-insensitive, separators optional) is a possible redemption. The text is intercepted by SHAPE so it never reaches the model; but a reply is sent **only when the code's hash matches a live code declared for this sender** (no oracle: a shape-matching message that matches nothing gets no reply at all and consumes nothing).
+**Redemption (two steps, consent on the device).** A message on the target instance whose trimmed text matches the code shape (exactly `LINK-XXXX-XXXX-XXXX`, case-insensitive; the prefix and both hyphens are mandatory and nothing else may be in the message) is a possible redemption. The text is intercepted by SHAPE so it never reaches the model; but a reply is sent **only when the code's hash matches a live code declared for this sender** (no oracle: a shape-matching message that matches nothing gets no reply at all and consumes nothing).
 
 - Interception point: `prepare` (`crates/coordinator/src/channel/mod.rs:627`), after `verify_inbound` (so a `signed_payload` on a weak channel is still rejected) and **before** the `dm_only` group gate and before an `Accepted` is built. It returns a new `Admit::LinkCode { .. }` variant (a sibling of `Admit::Cancel`, `:575-579`) carrying only the extracted code, the sender's `native_identity`, the `attested_fingerprint`, the conversation ref and kind. The text is never copied into an `Accepted`, never reaches the transcript, history, hooks or the LLM. A message whose text is exactly an affirmation (`YES`) is intercepted only while a pending confirmation exists for that `(instance, native_identity, conversation_ref)`; otherwise it is ordinary text.
 - Side effects run in the **sequenced** section of `handle_inbound` (after `slot.wait_turn()`, `:865`), after `record_seen` on the message's idempotency key (a duplicate gets the usual `duplicate_delivery` End). Adapters with no idempotency key (`dedupe_key = None`, typical for `none`/IRC) rely on the idempotency below.
@@ -340,7 +342,7 @@ No new audit table. Reuse `authz_audit` (`principal` nullable and not a foreign 
 | Redemption refused | `identity:link` | deny | `redemption_refused;instance=<i>` | requester if matched, else NULL |
 | Code burned | `identity:link` | deny | `burned;reason=group\|already_linked` | requester |
 | `KEY_CHANGED` received | `identity:key` | allow | `key_changed;instance=<i>;linked=0\|1` | linked user or NULL |
-| `needs_relink` set / cleared | `identity:key` | allow | `needs_relink_set;via=event\|fingerprint` / `needs_relink_cleared;via=code\|bulk` (operator unlink + link creates a new row and is logged by `tracing`, not as a clear) | user |
+| `needs_relink` set / cleared | `identity:key` | allow | `needs_relink_set;via=event\|fingerprint` / `needs_relink_cleared;via=code\|admin_one\|admin_bulk` (operator unlink + link creates a new row and is logged by `tracing`, not as a clear) | user |
 | TOFU pin | `identity:key` | allow | `tofu_pinned;instance=<i>` | user |
 | Unknown event kind | `identity:key` | deny | `unknown_kind;instance=<i>` | NULL |
 | Scheme change | `channel-manifest:<type>` | allow | `verification:<old>-><new>` | admin |

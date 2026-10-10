@@ -8,7 +8,7 @@
     "type": { "type": "string", "pattern": "^[a-z0-9-]+$" },
     "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
     "credential_mode": { "enum": ["brokered", "local"] },
-    "verification": { "enum": ["none", "oidc_jwt", "matrix_event", "signed_webhook"] },
+    "verification": { "enum": ["none", "oidc_jwt", "matrix_event", "signed_webhook", "adapter_attested"] },
     "allowed_entries": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },

@@ -46,6 +46,7 @@ IMAGES=(
   "kubeclaw-channel-web:e2e=channel-web"
   "kubeclaw-channel-matrix:e2e=channel-matrix"
   "kubeclaw-channel-irc:e2e=channel-irc"
+  "kubeclaw-channel-device:e2e=channel-device"
   "kubeclaw-tcp-echo:e2e=tcp-echo"
 )
 

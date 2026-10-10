@@ -32,7 +32,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use kubeclaw_policy::{first_uncovered, is_unverified, Grant, PermissionSet, ResourceRef};
+use kubeclaw_policy::{channel_trust, first_uncovered, Grant, PermissionSet, ResourceRef};
 use kubeclaw_store::rbac::{
     self, AdminLockout, AnonymousBindingRefused, Binding, CreateBindingOutcome,
     GroupSuperuserRefused, InvalidSubjectKind, Permission, ProtectedRole, UnknownRole,
@@ -65,8 +65,6 @@ fn dominance_check(
     }
 }
 
-const UNVERIFIED_CEILING_ROLE: &str = "unverified-ceiling";
-
 /// U5: the response body `POST /admin/bindings` returns on success.
 /// `warnings` is omitted entirely when empty, so an existing caller that
 /// only checked the status code sees no change at all for the common case.
@@ -74,19 +72,22 @@ const UNVERIFIED_CEILING_ROLE: &str = "unverified-ceiling";
 pub(crate) struct CreateBindingResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// The trust-cap role the warnings were computed against (`unverified-ceiling` / `attested-ceiling`); omitted with no warnings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ceiling: Option<&'static str>,
 }
 
 /// U5: informational only -- U2's authorize()-time cap is the actual
 /// guarantee, this exists so an operator sees the narrowing at the
 /// moment they bind, not only later via `kubeclaw-admin audit authz`.
 /// Non-empty only when `subject_kind == "channel_instance"`, the target
-/// instance's channel type is unverified (same fail-closed rule as
+/// instance's channel type is capped (unverified or attested; same fail-closed rule as
 /// `sql.rs`'s `authorize()`, and literally the SAME classification --
-/// `kubeclaw_policy::is_unverified` -- so the two can never drift apart),
-/// and the just-bound role grants at least one permission `unverified-
-/// ceiling` does not FULLY cover. "Fully cover" is `first_uncovered`'s
+/// `kubeclaw_policy::channel_trust` -- so the two can never drift apart),
+/// and the just-bound role grants at least one permission its cap role (`unverified-ceiling`
+/// or `attested-ceiling`) does not FULLY cover. "Fully cover" is `first_uncovered`'s
 /// existing subsumption check (`resource::matches_pattern`), not mere
-/// non-empty overlap: a role granting `tool:*` against a ceiling that
+/// non-empty overlap: a role granting `tool:*` against a cap that
 /// only grants `tool:a` must warn (the ceiling still narrows it down to
 /// exactly `tool:a` at bind time) even though the two sets DO intersect --
 /// `PermissionSet::effective(...).is_empty()` would miss this case
@@ -97,14 +98,14 @@ pub(crate) struct CreateBindingResponse {
 /// informational read, never allowed to fail the write it rides along
 /// with) but is traced via `tracing::warn!` first, so a failed read is
 /// never wire-indistinguishable from "nothing to warn about."
-async fn unverified_cap_warnings(
+pub(crate) async fn ceiling_cap_warnings(
     pool: &sqlx::PgPool,
     role_name: &str,
     subject_kind: &str,
     subject: &str,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, Option<&'static str>)> {
     if subject_kind != "channel_instance" {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let verification: Option<String> = sqlx::query_scalar(
         "SELECT cm.verification FROM channel_instance ci \
@@ -113,17 +114,17 @@ async fn unverified_cap_warnings(
     .bind(subject)
     .fetch_optional(pool)
     .await?;
-    if !is_unverified(verification.as_deref()) {
-        return Ok(Vec::new());
-    }
-    let Some(role) = rbac::get_role(pool, role_name).await? else {
-        return Ok(Vec::new());
+    let Some(cap_role) = channel_trust(verification.as_deref()).ceiling_role() else {
+        return Ok((Vec::new(), None)); // Verified: no cap, no warnings
     };
-    let restricted_set = match rbac::get_role(pool, UNVERIFIED_CEILING_ROLE).await? {
+    let Some(role) = rbac::get_role(pool, role_name).await? else {
+        return Ok((Vec::new(), None));
+    };
+    let restricted_set = match rbac::get_role(pool, cap_role).await? {
         Some(restricted) => escalation::to_permission_set(&restricted.permissions),
         None => PermissionSet(Vec::new()),
     };
-    Ok(role
+    let warnings: Vec<String> = role
         .permissions
         .iter()
         .filter(|p| {
@@ -134,7 +135,13 @@ async fn unverified_cap_warnings(
             first_uncovered(&restricted_set, &single).is_some()
         })
         .map(|p| format!("{} {}", p.verb, p.resource))
-        .collect())
+        .collect();
+    let ceiling = if warnings.is_empty() {
+        None
+    } else {
+        Some(cap_role)
+    };
+    Ok((warnings, ceiling))
 }
 
 #[derive(Deserialize)]
@@ -188,7 +195,7 @@ pub async fn create_binding_route(
                 subject_kind = %body.subject_kind, subject = ?body.subject, action = "create",
                 "admin rbac binding create"
             );
-            let warnings = unverified_cap_warnings(
+            let (warnings, ceiling) = ceiling_cap_warnings(
                 &state.pool,
                 &body.role,
                 &body.subject_kind,
@@ -207,13 +214,13 @@ pub async fn create_binding_route(
                 tracing::warn!(
                     role = ?body.role, subject_kind = ?body.subject_kind,
                     subject = ?body.subject, error = ?e,
-                    "admin rbac binding create: unverified-ceiling warning check failed, proceeding with no warnings"
+                    "admin rbac binding create: ceiling warning check failed, proceeding with no warnings"
                 );
-                Vec::new()
+                (Vec::new(), None)
             });
             Ok((
                 StatusCode::CREATED,
-                Json(CreateBindingResponse { warnings }),
+                Json(CreateBindingResponse { warnings, ceiling }),
             ))
         }
         Ok(CreateBindingOutcome::AlreadyExists) => {

@@ -8,6 +8,7 @@ resources:
   - capability-echo.yaml
   - capability-summarise.yaml
   - channel-web.yaml
+  - channel-device.yaml
   - fake-public-dns.yaml
 patches:
   - target:

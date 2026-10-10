@@ -196,6 +196,31 @@ async fn a_disabled_or_unknown_principal_gets_no_token_and_an_active_one_does() 
 }
 
 #[tokio::test]
+async fn a_service_context_mint_carries_no_channel_trust() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let ring = KeyRing::generate("k1");
+    let sp = kubeclaw_store::identity::create_service_principal(&pool, "echo")
+        .await
+        .unwrap();
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, sp.id, "", None, 4096).await.unwrap(),
+    );
+    assert_eq!((c.channel_verified, c.channel_trust), (None, None));
+    // positive control: a channel-context mint for the same principal carries both
+    let u = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "c-ctl", "oidc_jwt").await;
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, u, "c-ctl", None, 4096).await.unwrap(),
+    );
+    assert_eq!(
+        (c.channel_verified, c.channel_trust.as_deref()),
+        (Some(true), Some("verified"))
+    );
+}
+
+#[tokio::test]
 async fn a_service_principal_gets_the_exact_fixture_and_no_channel_verified() {
     let (pool, _c) = kubeclaw_test_support::fresh_db().await;
     let ring = KeyRing::generate("k1");
@@ -210,6 +235,7 @@ async fn a_service_principal_gets_the_exact_fixture_and_no_channel_verified() {
             .unwrap(),
     );
     assert_eq!(c.channel_verified, None, "service mode has no channel");
+    assert_eq!(c.channel_trust, None, "service mode has no channel trust");
     assert_eq!(c.username.as_deref(), Some("svc:echo"));
     assert_eq!(c.email, Some(None), "declared, no email on record");
     assert_eq!(c.groups, Some(vec![]), "declared, none");
@@ -291,7 +317,7 @@ async fn an_undeclared_workload_gets_only_channel_verified_and_reads_no_attribut
     let m = mint(&pool, &ring, off, "chan", None, 4096)
         .await
         .expect("no declaration, no attribute read");
-    assert_eq!(m.claim_names, vec!["channel_verified"]);
+    assert_eq!(m.claim_names, vec!["channel_verified", "channel_trust"]);
     let empty = decl(serde_json::json!({"username": false, "groups": false}));
     assert!(
         mint(&pool, &ring, off, "chan", Some(&empty), 4096)
@@ -539,7 +565,13 @@ async fn a_typical_token_with_ten_groups_is_far_below_the_default_budget() {
     );
     assert_eq!(
         m.claim_names,
-        vec!["channel_verified", "username", "email", "groups"]
+        vec![
+            "channel_verified",
+            "channel_trust",
+            "username",
+            "email",
+            "groups"
+        ]
     );
 }
 
@@ -562,7 +594,13 @@ async fn channel_verified_agrees_with_authorize_for_every_verification_method() 
     let u = insert_user(&pool, "alice", None, "active").await;
     let resource = "tool:drift-guard";
     grant_role(&pool, "user", &u.to_string(), resource).await;
-    for method in ["none", "oidc_jwt", "matrix_event", "signed_webhook"] {
+    for method in [
+        "none",
+        "oidc_jwt",
+        "matrix_event",
+        "signed_webhook",
+        "adapter_attested",
+    ] {
         let id = format!("c-{method}");
         insert_channel(&pool, &id, method).await;
         grant_role(&pool, "channel_instance", &id, resource).await;
@@ -577,15 +615,22 @@ async fn channel_verified_agrees_with_authorize_for_every_verification_method() 
             .await
             .unwrap();
         let allowed = decision == Decision::Allow;
+        let capped = matches!(method, "none" | "adapter_attested");
         assert_eq!(
-            allowed,
-            method != "none",
+            allowed, !capped,
             "{method}: authorize decision {decision:?}"
         );
         let m = mint(&pool, &ring, u, &id, None, 4096).await.unwrap();
+        let claims = verify(&ring, &m);
+        assert_eq!(claims.channel_verified, Some(allowed), "{method}");
+        let want_trust = match method {
+            "none" => "unverified",
+            "adapter_attested" => "attested",
+            _ => "verified",
+        };
         assert_eq!(
-            verify(&ring, &m).channel_verified,
-            Some(allowed),
+            claims.channel_trust.as_deref(),
+            Some(want_trust),
             "{method}"
         );
     }

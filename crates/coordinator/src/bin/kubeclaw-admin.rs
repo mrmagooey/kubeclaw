@@ -118,6 +118,9 @@ enum Command {
     /// the only way to cancel on a channel whose verification scheme does not cover CANCEL
     /// (oidc_jwt, matrix_event, signed_webhook), and the recovery for a stuck conversation.
     Turn(TurnArgs),
+    /// Inspect and recover channel identities whose device identity changed (G7). Requires
+    /// admin:users.
+    Identity(IdentityArgs),
     /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
@@ -138,6 +141,9 @@ struct LinkIdentityArgs {
     /// The existing local account's username.
     #[arg(long)]
     username: String,
+    /// The sender's current key fingerprint; pins it so a later change is caught.
+    #[arg(long)]
+    fingerprint: Option<String>,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -656,6 +662,57 @@ enum ScheduleAction {
         token: TokenArg,
     },
 }
+
+#[derive(Args)]
+struct IdentityArgs {
+    #[command(subcommand)]
+    action: IdentityAction,
+}
+
+#[derive(Subcommand)]
+enum IdentityAction {
+    /// List channel identities that need a re-link (requires admin:users).
+    List {
+        #[arg(long)]
+        needs_relink: bool,
+        #[arg(long)]
+        instance: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Clear needs_relink for a whole instance, or one identity with --native-identity (requires admin:users). Fingerprints are kept.
+    ClearRelink {
+        #[arg(long)]
+        instance: String,
+        #[arg(long)]
+        native_identity: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+/// `GET /admin/identities?needs_relink=true[&instance=..]`. Refuses without `--needs-relink`: the listing exists only for that workflow.
+fn identity_list_url(
+    base: &str,
+    needs_relink: bool,
+    instance: Option<&str>,
+) -> anyhow::Result<reqwest::Url> {
+    anyhow::ensure!(
+        needs_relink,
+        "identity list currently requires --needs-relink"
+    );
+    let mut url = admin_url(base, &["identities"])?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("needs_relink", "true");
+        if let Some(i) = instance {
+            q.append_pair("instance", i);
+        }
+    }
+    Ok(url)
+}
+
+const CLEAR_RELINK_WARNING: &str = "warning: clearing re-trusts identities whose number may really have been recycled; re-link by code where you can";
 
 #[derive(Args)]
 struct TurnArgs {
@@ -1230,16 +1287,21 @@ async fn run() -> anyhow::Result<()> {
             provider,
             subject,
             username,
+            fingerprint,
             token: TokenArg { token },
         }) => {
+            let mut body = serde_json::json!({
+                "provider": provider,
+                "subject": subject,
+                "username": username,
+            });
+            if let Some(fp) = fingerprint {
+                body["fingerprint"] = fp.into();
+            }
             let resp = client
                 .post(join_url(&cli.url, "/admin/identities"))
                 .bearer_auth(&token)
-                .json(&serde_json::json!({
-                    "provider": provider,
-                    "subject": subject,
-                    "username": username,
-                }))
+                .json(&body)
                 .send()
                 .await?;
             let status = resp.status();
@@ -1517,12 +1579,11 @@ async fn run() -> anyhow::Result<()> {
                 // narrow silently -- print any warnings so the operator
                 // sees it at the moment they act.
                 let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::json!({}));
+                let ceiling = body.get("ceiling").and_then(|c| c.as_str());
                 if let Some(warnings) = body.get("warnings").and_then(|w| w.as_array()) {
                     for w in warnings {
                         if let Some(w) = w.as_str() {
-                            println!(
-                                "warning: channel is unverified; unverified-ceiling does not permit {w}"
-                            );
+                            println!("{}", cap_warning_line(ceiling, w));
                         }
                     }
                 }
@@ -2005,6 +2066,46 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::Identity(IdentityArgs { action }) => match action {
+            IdentityAction::List {
+                needs_relink,
+                instance,
+                token: TokenArg { token },
+            } => {
+                let url = identity_list_url(&cli.url, needs_relink, instance.as_deref())?;
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            IdentityAction::ClearRelink {
+                instance,
+                native_identity,
+                token: TokenArg { token },
+            } => {
+                let mut req = serde_json::json!({ "instance": instance });
+                if let Some(n) = native_identity {
+                    req["native_identity"] = n.into();
+                }
+                let resp = client
+                    .post(admin_url(&cli.url, &["identities", "clear-relink"])?)
+                    .bearer_auth(&token)
+                    .json(&req)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&body)?;
+                eprintln!("{CLEAR_RELINK_WARNING}");
+                println!("cleared: {}", parsed["cleared"]);
+            }
+        },
         Command::Turn(TurnArgs { action }) => match action {
             TurnAction::List {
                 token: TokenArg { token },
@@ -2134,9 +2235,111 @@ async fn login(
     Ok(())
 }
 
+/// U5/spec section 4 consumer 8: the warning names the cap the response says applied; an older coordinator sends no `ceiling`.
+fn cap_warning_line(ceiling: Option<&str>, permission: &str) -> String {
+    match ceiling {
+        Some("attested-ceiling") => format!(
+            "warning: channel is adapter-attested; attested-ceiling does not permit {permission}"
+        ),
+        _ => format!(
+            "warning: channel is unverified; unverified-ceiling does not permit {permission}"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cli_warning_names_the_ceiling_the_response_names() {
+        assert_eq!(
+            cap_warning_line(Some("attested-ceiling"), "invoke tool:x"),
+            "warning: channel is adapter-attested; attested-ceiling does not permit invoke tool:x"
+        );
+        assert_eq!(
+            cap_warning_line(Some("unverified-ceiling"), "invoke tool:x"),
+            "warning: channel is unverified; unverified-ceiling does not permit invoke tool:x"
+        );
+        assert_eq!(
+            cap_warning_line(None, "invoke tool:x"),
+            "warning: channel is unverified; unverified-ceiling does not permit invoke tool:x",
+            "an older coordinator"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn identity_list_parses_and_refuses_without_needs_relink_and_link_identity_takes_a_fingerprint()
+    {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "identity",
+            "list",
+            "--needs-relink",
+            "--instance",
+            "dev",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "identity",
+            "clear-relink",
+            "--instance",
+            "dev",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "identity",
+                "clear-relink",
+                "--token",
+                "t"
+            ])
+            .is_err(),
+            "--instance is required"
+        );
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "link-identity",
+            "--provider",
+            "channel:d",
+            "--subject",
+            "s",
+            "--username",
+            "u",
+            "--fingerprint",
+            "fp",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        let url = identity_list_url("http://h", true, Some("dev")).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://h/admin/identities?needs_relink=true&instance=dev"
+        );
+        assert_eq!(
+            identity_list_url("http://h", true, None).unwrap().query(),
+            Some("needs_relink=true")
+        );
+        assert!(
+            identity_list_url("http://h", false, Some("dev")).is_err(),
+            "without --needs-relink the dispatch refuses"
+        );
+    }
 
     #[test]
     fn quota_set_accepts_the_embedding_call_kind() {

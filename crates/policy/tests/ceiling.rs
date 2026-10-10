@@ -1,5 +1,6 @@
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, SqlPolicyEngine, Verb};
 use kubeclaw_store::{ChannelInstanceId, PrincipalId};
+use kubeclaw_test_support::fixtures::{widen_attested_ceiling, widen_unverified_ceiling};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -780,4 +781,183 @@ async fn a_schedule_wildcard_grant_stays_capped_by_the_unverified_ceiling() {
         .await
         .expect("authorize");
     assert_eq!(allowed, Decision::Allow);
+}
+
+async fn authorize_invoke(
+    engine: &SqlPolicyEngine,
+    who: PrincipalId,
+    resource: &str,
+    chan: &str,
+) -> Decision {
+    engine
+        .authorize(&AuthzRequest {
+            principal: who,
+            verb: Verb::Invoke,
+            resource: ResourceRef(resource.to_string()),
+            channel: Some(ChannelInstanceId(chan.to_string())),
+            via: None,
+        })
+        .await
+        .expect("authorize")
+}
+
+/// T-A: the freshly migrated (EMPTY) attested-ceiling denies everything on an attested instance, even a grant the channel's own
+/// ceiling allows. Positive control: the identical bindings on a VERIFIED instance allow.
+#[tokio::test]
+async fn an_unwidened_attested_ceiling_denies_everything_on_an_attested_instance() {
+    let (pool, _c) = test_pool().await;
+    let u = insert_user(&pool, "aria").await;
+    grant_role(&pool, "user", &u.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "dev-fresh", "adapter_attested").await;
+    grant_role(&pool, "channel_instance", "dev-fresh", "invoke", "tool:*").await;
+    insert_channel(&pool, "web-fresh", "oidc_jwt").await;
+    grant_role(&pool, "channel_instance", "web-fresh", "invoke", "tool:*").await;
+    let engine = SqlPolicyEngine::new(pool.clone());
+    match authorize_invoke(&engine, u, "tool:anything", "dev-fresh").await {
+        Decision::Deny { reason } => assert!(reason.contains("attested-ceiling"), "{reason}"),
+        Decision::Allow => panic!("an empty attested-ceiling must deny everything"),
+    }
+    assert_eq!(
+        authorize_invoke(&engine, u, "tool:anything", "web-fresh").await,
+        Decision::Allow
+    );
+}
+
+/// T-B: a widened attested-ceiling caps a wide instance binding with the DISTINCT reason (and writes it to the audit row).
+#[tokio::test]
+async fn attested_ceiling_caps_a_wide_channel_binding_with_the_distinct_deny_reason() {
+    let (pool, _c) = test_pool().await;
+    let u = insert_user(&pool, "bram").await;
+    grant_role(&pool, "user", &u.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "dev-wide", "adapter_attested").await;
+    grant_role(&pool, "channel_instance", "dev-wide", "invoke", "tool:*").await;
+    widen_attested_ceiling(&pool, "tool:a").await;
+    let engine = SqlPolicyEngine::new(pool.clone());
+    assert_eq!(
+        authorize_invoke(&engine, u, "tool:a", "dev-wide").await,
+        Decision::Allow
+    );
+    match authorize_invoke(&engine, u, "tool:b", "dev-wide").await {
+        Decision::Deny { reason } => {
+            assert_eq!(
+                reason,
+                "channel is adapter-attested; attested-ceiling does not permit Invoke on tool:b"
+            );
+        }
+        Decision::Allow => panic!("tool:b must be capped by attested-ceiling"),
+    }
+    let audited: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id DESC LIMIT 1",
+    ).bind(u.0).fetch_one(&pool).await.unwrap();
+    assert!(audited.contains("attested-ceiling"), "{audited}");
+}
+
+/// T-C: the two caps are independent. Widening unverified-ceiling does not lift an attested channel; widening attested-ceiling
+/// does not lift a `none` channel. Each negative has its positive control in the same test.
+#[tokio::test]
+async fn the_two_trust_caps_are_independent() {
+    let (pool, _c) = test_pool().await;
+    let u = insert_user(&pool, "cara").await;
+    grant_role(&pool, "user", &u.0.to_string(), "invoke", "tool:*").await;
+    for (id, scheme) in [("dev-ind", "adapter_attested"), ("irc-ind", "none")] {
+        insert_channel(&pool, id, scheme).await;
+        grant_role(&pool, "channel_instance", id, "invoke", "tool:*").await;
+    }
+    let engine = SqlPolicyEngine::new(pool.clone());
+    widen_unverified_ceiling(&pool, "tool:only-unverified").await;
+    assert!(
+        matches!(
+            authorize_invoke(&engine, u, "tool:only-unverified", "dev-ind").await,
+            Decision::Deny { .. }
+        ),
+        "widening unverified-ceiling must NOT lift an attested channel"
+    );
+    assert_eq!(
+        authorize_invoke(&engine, u, "tool:only-unverified", "irc-ind").await,
+        Decision::Allow,
+        "control: it does lift the none channel"
+    );
+    widen_attested_ceiling(&pool, "tool:only-attested").await;
+    assert!(
+        matches!(
+            authorize_invoke(&engine, u, "tool:only-attested", "irc-ind").await,
+            Decision::Deny { .. }
+        ),
+        "widening attested-ceiling must NOT lift a none channel"
+    );
+    assert_eq!(
+        authorize_invoke(&engine, u, "tool:only-attested", "dev-ind").await,
+        Decision::Allow,
+        "control: it does lift the attested channel"
+    );
+}
+
+/// U9 on attested: a literal `schedule:<uuid>` with an exact raw-ceiling grant is exempt from the attested cap; a `schedule:*`
+/// wildcard stays capped with the attested reason.
+#[tokio::test]
+async fn the_schedule_self_exemption_applies_identically_to_the_attested_cap() {
+    let (pool, _c) = test_pool().await;
+    let u = insert_user(&pool, "dina").await;
+    insert_channel(&pool, "dev-sched", "adapter_attested").await;
+    let own = format!("schedule:{}", Uuid::new_v4());
+    grant_role(&pool, "user", &u.0.to_string(), "invoke", &own).await;
+    grant_role(&pool, "channel_instance", "dev-sched", "invoke", &own).await;
+    let engine = SqlPolicyEngine::new(pool.clone());
+    assert_eq!(
+        authorize_invoke(&engine, u, &own, "dev-sched").await,
+        Decision::Allow,
+        "exact self-grant is exempt with attested-ceiling empty"
+    );
+
+    let other = format!("schedule:{}", Uuid::new_v4());
+    grant_role(&pool, "user", &u.0.to_string(), "invoke", &other).await;
+    insert_channel(&pool, "dev-sched-wild", "adapter_attested").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "dev-sched-wild",
+        "invoke",
+        "schedule:*",
+    )
+    .await;
+    match authorize_invoke(&engine, u, &other, "dev-sched-wild").await {
+        Decision::Deny { reason } => assert!(reason.contains("attested-ceiling"), "{reason}"),
+        Decision::Allow => panic!("a schedule:* grant must stay capped by attested-ceiling"),
+    }
+    insert_channel(&pool, "web-sched-wild", "oidc_jwt").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "web-sched-wild",
+        "invoke",
+        "schedule:*",
+    )
+    .await;
+    assert_eq!(
+        authorize_invoke(&engine, u, &other, "web-sched-wild").await,
+        Decision::Allow,
+        "control: verified channel, same binding"
+    );
+}
+
+/// An unknown scheme string in the column (possible only if the CHECK were bypassed) is Unverified, never Attested: it is capped by
+/// UNVERIFIED-ceiling, not by attested-ceiling.
+#[tokio::test]
+async fn a_corrupt_verification_value_is_capped_by_unverified_ceiling_not_attested() {
+    let (pool, _c) = test_pool().await;
+    let u = insert_user(&pool, "ezra").await;
+    grant_role(&pool, "user", &u.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "dev-corrupt", "adapter_attested").await;
+    grant_role(&pool, "channel_instance", "dev-corrupt", "invoke", "tool:*").await;
+    sqlx::query("ALTER TABLE channel_manifest DROP CONSTRAINT channel_manifest_verification_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE channel_manifest SET verification = 'ADAPTER_ATTESTED' WHERE type = 'dev-corrupt-type'").execute(&pool).await.unwrap();
+    widen_attested_ceiling(&pool, "tool:x").await; // would allow if it were read as Attested
+    let engine = SqlPolicyEngine::new(pool.clone());
+    match authorize_invoke(&engine, u, "tool:x", "dev-corrupt").await {
+        Decision::Deny { reason } => assert!(reason.contains("unverified-ceiling"), "{reason}"),
+        Decision::Allow => panic!("an unknown scheme must never be read as Attested (or Verified)"),
+    }
 }

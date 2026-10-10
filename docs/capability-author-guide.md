@@ -443,21 +443,22 @@ unknown key under it is rejected at `put`.
 
 | Claim | Type | Meaning |
 |---|---|---|
-| `channel_verified` | boolean | Present on every capability, hook and gateway-callee call token that has a channel, and on the tool-Job file when the Job has one (absent in service mode and on tool-listing tokens, which carry no claims). `true` iff the channel's manifest verification is not `none`. Present even if you declared nothing. Absent means there is no channel (service mode), never "verified": do not treat an absent `channel_verified` as `true`. |
+| `channel_verified` | boolean | Present on every capability, hook and gateway-callee call token that has a channel, and on the tool-Job file when the Job has one (absent in service mode and on tool-listing tokens, which carry no claims). `true` iff the channel's manifest verification is a scheme KubeClaw itself checks (`oidc_jwt`, `matrix_event`, `signed_webhook`); `false` for `none` AND for `adapter_attested`. Present even if you declared nothing. Absent means there is no channel (service mode), never "verified": do not treat an absent `channel_verified` as `true`. |
+| `channel_trust` | string | Present exactly when `channel_verified` is: `"verified"`, `"attested"` (a device-bound adapter, e.g. Signal-style, vouches for the sender; KubeClaw cannot check it) or `"unverified"`. Treat any other value as `"unverified"`. |
 | `username` | string | The user's username (`svc:<capability>` for a service principal). |
 | `email` | string or `null` | `null` means you declared it and the user has no email on record. |
 | `groups` | array of `{name, source}` | Sorted by `(name, source)`; `[]` means you declared it and nothing matched. |
 
 Three states are distinct and a verifier must keep them so: **absent** (not declared, or not
 disclosed), **`[]`** (a group list that is declared and empty) and **`null`** (an email that is
-declared and not on record). In Rust, `kubeclaw-broker` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`,
+declared and not on record). In Rust, `kubeclaw-broker` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`, `channel_trust: Option<String>`,
 `username: Option<String>`, `email: Option<Option<String>>` and
 `groups: Option<Vec<GroupClaim>>`, where `GroupClaim { name, source }`.
 
 ### Unverified channels disclose nothing
 
-When `channel_verified` is `false` you receive ONLY `channel_verified: false`: no username, no
-email, no groups, whatever you declared. Never authorize on a missing claim as if it were an
+When `channel_verified` is `false` you receive ONLY `channel_verified: false` and `channel_trust`
+(`"unverified"` or `"attested"`): no username, no email, no groups, whatever you declared. Never authorize on a missing claim as if it were an
 empty one: a missing `groups` on an unverified channel does NOT mean "the user is in no
 groups". Check `channel_verified` first and refuse or degrade.
 

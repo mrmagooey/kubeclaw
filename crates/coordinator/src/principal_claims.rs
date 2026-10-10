@@ -163,25 +163,35 @@ pub struct WorkloadIdentityRequest<'a> {
     pub workload: &'a str,
 }
 
+/// The two channel-trust claims for a trust level. `channel_verified` is true ONLY for
+/// Verified: Attested is "assertion only".
+pub fn channel_claims_for(trust: kubeclaw_policy::ChannelTrust) -> (bool, &'static str) {
+    (
+        trust == kubeclaw_policy::ChannelTrust::Verified,
+        trust.as_claim(),
+    )
+}
+
 /// The one claim-carrying mint (spec §4.2). Reads the database on EVERY call (D9, never
 /// cached): the channel's verification in `ClaimsContext::Channel`, and the
 /// principal's attributes only when the declaration is non-empty.
 pub async fn mint_workload_identity(
     req: WorkloadIdentityRequest<'_>,
 ) -> Result<MintedIdentity, ClaimsMintError> {
-    let (channel_instance, channel_verified) = match req.context {
-        ClaimsContext::Service => ("", None),
+    let (channel_instance, channel_verified, channel_trust) = match req.context {
+        ClaimsContext::Service => ("", None, None),
         ClaimsContext::Channel("") => {
             return Err(ClaimsMintError::Internal(anyhow::anyhow!(
                 "empty channel instance for a channel-context mint (refusing: not service mode)"
             )))
         }
         ClaimsContext::Channel(id) => {
-            let verified = match kubeclaw_store::channel_verification(req.pool, id).await {
-                Ok(v) => !kubeclaw_policy::is_unverified(Some(v.as_db_str())),
+            let trust = match kubeclaw_store::channel_verification(req.pool, id).await {
+                Ok(v) => kubeclaw_policy::channel_trust(Some(v.as_db_str())),
                 Err(e) => return Err(ClaimsMintError::lookup(e)),
             };
-            (id, Some(verified))
+            let (verified, label) = channel_claims_for(trust);
+            (id, Some(verified), Some(label))
         }
     };
     let declared = req.decl.filter(|d| !d.is_empty());
@@ -194,11 +204,12 @@ pub async fn mint_workload_identity(
             Err(e) => return Err(ClaimsMintError::Internal(e)),
         },
     };
-    let claims = principal_claims(
+    let mut claims = principal_claims(
         declared.unwrap_or(&IdentityClaimsDecl::default()),
         &attrs,
         channel_verified,
     );
+    claims.channel_trust = channel_trust.map(str::to_string);
     let token = req
         .keyring
         .mint_identity_with(
@@ -315,6 +326,32 @@ mod tests {
             (None, None),
             "undeclared stays absent"
         );
+    }
+
+    #[test]
+    fn only_a_verified_channel_reports_channel_verified_true() {
+        use kubeclaw_policy::ChannelTrust::*;
+        assert_eq!(channel_claims_for(Verified), (true, "verified"));
+        assert_eq!(channel_claims_for(Attested), (false, "attested"));
+        assert_eq!(channel_claims_for(Unverified), (false, "unverified"));
+    }
+
+    #[test]
+    fn an_attested_channel_suppresses_username_email_and_groups_like_an_unverified_one() {
+        let decl = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
+        let attrs = PrincipalAttributes {
+            username: "alice".into(),
+            email: Some("a@example.com".into()),
+            ..Default::default()
+        };
+        let (verified, _) = channel_claims_for(kubeclaw_policy::ChannelTrust::Attested);
+        let c = principal_claims(&decl, &attrs, Some(verified));
+        assert_eq!(
+            (c.username, c.email, c.groups),
+            (None, None, None),
+            "D4: nothing disclosed to an attested channel"
+        );
+        assert_eq!(c.channel_verified, Some(false));
     }
 
     /// D4 (mutation 1): an unverified channel discloses ONLY the flag, whatever is declared.

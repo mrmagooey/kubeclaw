@@ -24,6 +24,10 @@ async fn main() -> anyhow::Result<()> {
         println!("FAIL {} — {}", finding.check, finding.detail);
     }
 
+    for w in &report.warnings {
+        println!("WARN {} — {}", w.check, w.detail);
+    }
+
     if report.failed.is_empty() {
         Ok(())
     } else {

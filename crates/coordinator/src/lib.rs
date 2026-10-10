@@ -10,6 +10,7 @@ pub mod capability;
 pub mod channel;
 pub mod config;
 pub mod gateway;
+pub mod identity_link;
 pub mod ids;
 pub mod jobs;
 pub mod llm;

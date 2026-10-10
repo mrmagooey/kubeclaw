@@ -89,6 +89,8 @@ impl GroupClaim {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrincipalClaims {
     pub channel_verified: Option<bool>,
+    /// `verified` / `attested` / `unverified`; `None` outside a channel context.
+    pub channel_trust: Option<String>,
     pub username: Option<String>,
     /// `None` = not disclosed; `Some(None)` = declared, no email on record.
     pub email: Option<Option<String>>,
@@ -102,6 +104,9 @@ impl PrincipalClaims {
         let mut names = Vec::new();
         if self.channel_verified.is_some() {
             names.push("channel_verified");
+        }
+        if self.channel_trust.is_some() {
+            names.push("channel_trust");
         }
         if self.username.is_some() {
             names.push("username");
@@ -143,6 +148,8 @@ struct IdentityTokenClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_trust: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     username: Option<String>,
     #[serde(
         default,
@@ -169,6 +176,7 @@ pub struct IdentityClaims {
     pub channel_instance: String,
     pub conversation_ref: String,
     pub channel_verified: Option<bool>,
+    pub channel_trust: Option<String>,
     pub username: Option<String>,
     /// `None` = not disclosed; `Some(None)` = declared, no email on record.
     pub email: Option<Option<String>>,
@@ -428,6 +436,7 @@ impl VerifyingKeyRing {
             channel_instance: claims.channel_instance,
             conversation_ref: claims.conversation_ref,
             channel_verified: claims.channel_verified,
+            channel_trust: claims.channel_trust,
             username: claims.username,
             email: claims.email,
             groups: claims.groups,
@@ -672,6 +681,7 @@ impl KeyRing {
             conversation_ref: conversation_ref.to_string(),
             exp,
             channel_verified: claims.channel_verified,
+            channel_trust: claims.channel_trust.clone(),
             username: claims.username.clone(),
             email: claims.email.clone(),
             groups: claims.groups.clone(),
@@ -1218,6 +1228,7 @@ mod tests {
                 conversation_ref: "conv-1".to_string(),
                 exp,
                 channel_verified: None,
+                channel_trust: None,
                 username: None,
                 email: None,
                 groups: None,
@@ -1833,6 +1844,7 @@ mod tests {
                 conversation_ref: "r".into(),
                 exp: far_future(),
                 channel_verified: None,
+                channel_trust: None,
                 username: None,
                 email: None,
                 groups: None,
@@ -2016,9 +2028,74 @@ mod tests {
             .expect("JSON payload")
     }
 
+    #[test]
+    fn channel_trust_round_trips_and_is_absent_from_the_payload_when_none() {
+        let ring = KeyRing::generate("k1");
+        let with = PrincipalClaims {
+            channel_verified: Some(false),
+            channel_trust: Some("attested".into()),
+            ..Default::default()
+        };
+        let tok = ring
+            .mint_identity_with("p", "chan", "conv", "echo", &with, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(payload_json(&tok)["channel_trust"], "attested");
+        let c = ring.verifying_only().verify_identity(&tok, "echo").unwrap();
+        assert_eq!(
+            (c.channel_verified, c.channel_trust.as_deref()),
+            (Some(false), Some("attested"))
+        );
+        // Positive control: when None the key is not serialised at all.
+        let without = PrincipalClaims {
+            channel_verified: Some(true),
+            ..Default::default()
+        };
+        let tok = ring
+            .mint_identity_with(
+                "p",
+                "chan",
+                "conv",
+                "echo",
+                &without,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(payload_json(&tok).get("channel_trust").is_none());
+        assert_eq!(
+            ring.verifying_only()
+                .verify_identity(&tok, "echo")
+                .unwrap()
+                .channel_trust,
+            None
+        );
+    }
+
+    #[test]
+    fn names_lists_channel_trust_right_after_channel_verified() {
+        let c = PrincipalClaims {
+            channel_verified: Some(false),
+            channel_trust: Some("unverified".into()),
+            username: Some("u".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.names(),
+            vec!["channel_verified", "channel_trust", "username"]
+        );
+        assert_eq!(
+            PrincipalClaims {
+                channel_trust: Some("x".into()),
+                ..Default::default()
+            }
+            .names(),
+            vec!["channel_trust"]
+        );
+    }
+
     fn all_claims() -> PrincipalClaims {
         PrincipalClaims {
             channel_verified: Some(true),
+            channel_trust: Some("verified".to_string()),
             username: Some("alice".to_string()),
             email: Some(Some("alice@example.com".to_string())),
             groups: Some(vec![
@@ -2064,6 +2141,7 @@ mod tests {
         // declared, nothing to disclose: email null, groups []
         let declared_empty = PrincipalClaims {
             channel_verified: Some(true),
+            channel_trust: None,
             username: None,
             email: Some(None),
             groups: Some(vec![]),
@@ -2104,7 +2182,13 @@ mod tests {
             )
             .unwrap();
         let wire = payload_json(&tok);
-        for k in ["channel_verified", "username", "email", "groups"] {
+        for k in [
+            "channel_verified",
+            "channel_trust",
+            "username",
+            "email",
+            "groups",
+        ] {
             assert!(
                 wire.get(k).is_none(),
                 "{k} must be omitted when absent: {wire}"
@@ -2124,7 +2208,13 @@ mod tests {
             .mint_identity("p", "c", "r", "rag", Duration::from_secs(60))
             .unwrap();
         let wire = payload_json(&tok);
-        for k in ["channel_verified", "username", "email", "groups"] {
+        for k in [
+            "channel_verified",
+            "channel_trust",
+            "username",
+            "email",
+            "groups",
+        ] {
             assert!(
                 wire.get(k).is_none(),
                 "listing-style token must carry no {k}: {wire}"
@@ -2228,7 +2318,13 @@ mod tests {
     fn the_claim_names_list_follows_the_documented_order_and_only_what_is_present() {
         assert_eq!(
             all_claims().names(),
-            vec!["channel_verified", "username", "email", "groups"]
+            vec![
+                "channel_verified",
+                "channel_trust",
+                "username",
+                "email",
+                "groups"
+            ]
         );
         assert_eq!(PrincipalClaims::default().names(), Vec::<&str>::new());
         let only_flag = PrincipalClaims {

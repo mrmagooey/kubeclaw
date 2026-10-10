@@ -2267,3 +2267,187 @@ async fn a_background_tool_is_registered_with_its_warnings_and_a_malformed_decla
         "the failed puts changed nothing"
     );
 }
+
+#[tokio::test]
+async fn a_none_to_attested_put_narrows_audits_and_warns() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-flip", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-flip", "root password 123").await;
+    let put = |body: serde_json::Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/channels/dev-flip"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        put(channel_json("dev-flip")).await.status(),
+        reqwest::StatusCode::CREATED
+    );
+    // An instance of the type with a role wider than the (empty) attested-ceiling bound to it.
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ('dev-flip-1', 'dev-flip', '{}'::jsonb, NULL)").execute(&pool).await.unwrap();
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('flip-role') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:x')",
+    )
+    .bind(role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'dev-flip-1')").bind(role).execute(&pool).await.unwrap();
+
+    let audit = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT reason FROM authz_audit WHERE resource = 'channel-manifest:dev-flip' ORDER BY id").fetch_all(&pool).await.unwrap()
+    };
+    // A covered role (attested-ceiling is widened for tool:y): bound too, and must NOT be listed.
+    kubeclaw_test_support::fixtures::widen_attested_ceiling(&pool, "tool:y").await;
+    let covered: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('flip-covered') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:y')",
+    )
+    .bind(covered)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'dev-flip-1')")
+        .bind(covered)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Positive control for the NO-audit case: an identical re-PUT changes nothing and writes nothing.
+    assert_eq!(
+        put(channel_json("dev-flip")).await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert!(audit(pool.clone()).await.is_empty());
+
+    let mut attested = channel_json("dev-flip");
+    attested["verification"] = serde_json::json!("adapter_attested");
+    let resp = put(attested.clone()).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "dev-flip-1: invoke tool:x"),
+        "{body}"
+    );
+    assert_eq!(
+        audit(pool.clone()).await,
+        vec!["verification:none->adapter_attested".to_string()]
+    );
+    let who: Option<Uuid> = sqlx::query_scalar(
+        "SELECT principal FROM authz_audit WHERE resource = 'channel-manifest:dev-flip'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(who, Some(root.0), "the admin is the principal");
+
+    assert!(
+        !body["warnings"].to_string().contains("tool:y"),
+        "a covered grant is not warned: {body}"
+    );
+    // Identical attested re-PUT: not a flip (no second audit row), warnings still returned.
+    let again: serde_json::Value = put(attested.clone()).await.json().await.unwrap();
+    assert!(
+        again["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "dev-flip-1: invoke tool:x"),
+        "{again}"
+    );
+    assert_eq!(audit(pool.clone()).await.len(), 1, "no second audit row");
+
+    // Back to none: audited, and one warning that the unverified ceiling may be wider than the attested one.
+    let back: serde_json::Value = put(channel_json("dev-flip")).await.json().await.unwrap();
+    let back_warnings = back["warnings"].as_array().expect("a warning is returned");
+    assert_eq!(back_warnings.len(), 1, "{back}");
+    assert!(
+        back_warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("unverified ceiling may be wider"),
+        "{back}"
+    );
+    assert_eq!(
+        audit(pool.clone()).await.last().map(String::as_str),
+        Some("verification:adapter_attested->none")
+    );
+    // A change between two OTHER schemes is not an attested-posture change: no row.
+    let mut oidc = channel_json("dev-flip");
+    oidc["verification"] = serde_json::json!("oidc_jwt");
+    assert_eq!(put(oidc).await.status(), reqwest::StatusCode::OK);
+    assert_eq!(audit(pool.clone()).await.len(), 2);
+}
+
+/// A manifest created directly as `adapter_attested` is audited too (reason `verification:(new)->adapter_attested`);
+/// a brand-new `none` manifest is not.
+#[tokio::test]
+async fn creating_a_manifest_directly_as_attested_is_audited() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-new", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-new", "root password 123").await;
+    let put = |body: serde_json::Value, name: &'static str| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/channels/{name}"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let audit = |pool: PgPool, name: &'static str| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT reason FROM authz_audit WHERE resource = $1 ORDER BY id",
+        )
+        .bind(format!("channel-manifest:{name}"))
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Control: a new `none` manifest writes nothing.
+    assert_eq!(
+        put(channel_json("dev-newnone"), "dev-newnone")
+            .await
+            .status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert!(audit(pool.clone(), "dev-newnone").await.is_empty());
+    let mut attested = channel_json("dev-newatt");
+    attested["verification"] = serde_json::json!("adapter_attested");
+    assert_eq!(
+        put(attested, "dev-newatt").await.status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert_eq!(
+        audit(pool.clone(), "dev-newatt").await,
+        vec!["verification:(new)->adapter_attested".to_string()]
+    );
+}

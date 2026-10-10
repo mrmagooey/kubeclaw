@@ -71,6 +71,8 @@ async fn main() -> anyhow::Result<()> {
         signed_payload: Vec::new(),
         signed_request: None,
         control: 0,
+        conversation_kind: 0,
+        attested_fingerprint: String::new(),
     };
 
     let inbounds = if std::env::args().nth(2).as_deref() == Some("malformed-cancel") {

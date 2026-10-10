@@ -1811,3 +1811,97 @@ async fn binding_create_response_warns_on_a_wildcard_permission_only_partially_c
         "a wildcard grant only partially covered by unverified-ceiling must still warn, naming the role's own permission: {body:?}"
     );
 }
+
+async fn seed_attested_channel_instance(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', 'adapter_attested', '{}'::jsonb)")
+        .bind(&ty).bind(format!("ghcr.io/x/{id}@sha256:{}", "1".repeat(64))).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
+        .bind(id).bind(&ty).execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn binding_create_refuses_attested_ceiling_for_every_subject_kind() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-bind-att", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_attested_channel_instance(&pool, "inst-att-refuse").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-bind-att", "root password 123").await;
+    for (kind, subject) in [
+        ("user", "root-bind-att"),
+        ("channel_instance", "inst-att-refuse"),
+        ("group", "g1"),
+    ] {
+        let resp = client
+            .post(format!("http://{addr}/admin/bindings"))
+            .bearer_auth(&token)
+            .json(&json!({"role": "attested-ceiling", "subject_kind": kind, "subject": subject}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "binding attested-ceiling to a {kind} must be refused"
+        );
+    }
+    put_role(
+        &client,
+        addr,
+        &token,
+        "ordinary-att-role",
+        json!([{"verb": "invoke", "resource": "tool:x"}]),
+    )
+    .await;
+    let ok = client.post(format!("http://{addr}/admin/bindings")).bearer_auth(&token)
+        .json(&json!({"role": "ordinary-att-role", "subject_kind": "channel_instance", "subject": "inst-att-refuse"})).send().await.unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED, "control");
+}
+
+/// U5 on attested: the response names the attested cap; the identical role on a verified target carries no warning.
+#[tokio::test]
+async fn binding_create_response_warns_against_attested_ceiling_only_for_an_attested_target() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-warn-att", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_attested_channel_instance(&pool, "inst-att-warn").await;
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ('http-verified-2', $1, 'brokered', 'oidc_jwt', '{}'::jsonb) ON CONFLICT (type) DO NOTHING")
+        .bind(format!("ghcr.io/x/v@sha256:{}", "1".repeat(64))).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ('inst-ver-warn', 'http-verified-2', '{}'::jsonb, NULL)").execute(&pool).await.unwrap();
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-warn-att", "root password 123").await;
+    put_role(
+        &client,
+        addr,
+        &token,
+        "wide-att-role",
+        json!([{"verb": "invoke", "resource": "tool:wide"}]),
+    )
+    .await;
+    let bind = |instance: &'static str| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client.post(format!("http://{addr}/admin/bindings")).bearer_auth(&token)
+                .json(&json!({"role": "wide-att-role", "subject_kind": "channel_instance", "subject": instance}))
+                .send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let att = bind("inst-att-warn").await;
+    assert_eq!(att["ceiling"], "attested-ceiling", "{att}");
+    assert!(
+        att["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "invoke tool:wide"),
+        "{att}"
+    );
+    let ver = bind("inst-ver-warn").await;
+    assert!(
+        ver.get("warnings").is_none() && ver.get("ceiling").is_none(),
+        "verified target: no warnings: {ver}"
+    );
+}
