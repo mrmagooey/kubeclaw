@@ -441,8 +441,7 @@ What you must do:
 An `adapter_attested` sender starts as the anonymous principal. To link a device to a KubeClaw user:
 
 1. The user asks, on a channel where they are verified, for a code. The model calls the
-   `kubeclaw/link_device` tool (the user needs `identity:link` and `tool:kubeclaw/link_device`; nobody but
-   `admin` holds them by default), declaring the account id of the device identity to link. The reply
+   `kubeclaw/link_device` tool (the user needs `identity:link` and `tool:kubeclaw/link_device`; nobody holds them by default, not even `admin`; an operator grants them), declaring the account id of the device identity to link. The reply
    carries a code `LINK-XXXX-XXXX-XXXX` (single use, valid 10 minutes, bound to that declared id).
 2. The user sends that code as an ordinary direct message from the device. The coordinator intercepts a
    whole message of that shape before any gate or the model, names the account, and asks the user to

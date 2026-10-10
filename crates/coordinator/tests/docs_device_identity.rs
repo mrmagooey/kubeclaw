@@ -94,3 +94,25 @@ fn project_state_lists_risks_233_to_246() {
         );
     }
 }
+
+#[test]
+fn no_doc_claims_admin_holds_the_link_grants_by_default() {
+    // `admin:*` grants the authority to grant, not to invoke: nobody holds `identity:link` by default.
+    for rel in [
+        "docs/channel-adapter-guide.md",
+        "docs/INSTALL.md",
+        "docs/specs/2026-10-09-v2-device-bound-identity.md",
+    ] {
+        let d = read(rel).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            d.contains("not even `admin`"),
+            "{rel} must say nobody, not even admin, holds the link grants"
+        );
+        assert!(
+            !d.contains("except `admin`")
+                && !d.contains("but `admin` holds")
+                && !d.contains("which holds everything"),
+            "{rel} must not claim admin holds the link grants"
+        );
+    }
+}

@@ -341,7 +341,7 @@ independent: widening one never widens the other.
 - **Widening the cap:** `kubeclaw-admin role put attested-ceiling --file /tmp/attested-ceiling.json`.
   Desired-state replace: `role get attested-ceiling` first and include every permission you want to keep.
 - **Letting users link devices:** grant `identity:link` and `tool:kubeclaw/link_device` to the roles whose
-  users may request link codes (nobody holds them by default except `admin`; the tool only works for a
+  users may request link codes (nobody holds them by default, not even `admin` — an admin can grant them; the tool only works for a
   human user on a channel where they are verified). The flow is in the adapter guide, section 13.
 - **Pinning a key at link time:** `kubeclaw-admin link-identity --provider channel:<instance> --subject <id>
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
