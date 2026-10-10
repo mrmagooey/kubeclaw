@@ -398,3 +398,30 @@ impl DeviceEnv {
 }
 pub fn fresh_aci() -> String { uuid_like(&unique("aci")) }
 fn uuid_like(seed: &str) -> String { format!("0b1c2d3e-{:04x}-4000-8000-{:012x}", std::process::id() & 0xffff, seed.bytes().fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)) & 0xffff_ffff_ffff) }
+
+/// Deletes this run's link codes on creation and on drop: `MAX_ISSUED_PER_HOUR` counts RETAINED rows and the OIDC principal and its rows
+/// survive between runs, so a second run within the hour would otherwise get RateLimited (or hit the live-code cap).
+pub struct LinkCodeCleanup;
+impl LinkCodeCleanup {
+    pub fn new() -> Result<Self> {
+        psql_scalar("DELETE FROM link_code")?;
+        Ok(LinkCodeCleanup)
+    }
+}
+impl Drop for LinkCodeCleanup {
+    fn drop(&mut self) {
+        let _ = psql_scalar("DELETE FROM link_code");
+    }
+}
+
+/// A logged-in OIDC web session whose JIT-provisioned principal holds `grants` (on the user AND the web channel's ceiling).
+pub fn oidc_web_requester(grants: &[&str]) -> Result<(OidcWebSession, String, LinkCodeCleanup)> {
+    let cleanup = LinkCodeCleanup::new()?;
+    let web_cred = seed_e2e_fixture_with_capability_and_type("web-e2e", "web", "web-native-unused", &[], &[], &[])?;
+    psql_scalar("INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']")?;
+    let session = start_oidc_web_session(&web_cred, &unique("conv-lc-web"))?;
+    session.say("hello", &unique("lc-jit"))?; // JIT-provisions the OIDC principal
+    let (principal_id, _username) = find_oidc_provisioned_user()?;
+    grant_resources_to_oidc_principal(&principal_id, grants)?;
+    Ok((session, principal_id, cleanup))
+}

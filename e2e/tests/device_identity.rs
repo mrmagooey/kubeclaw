@@ -6,7 +6,7 @@
 // (the tests share the global attested-ceiling role).
 mod support;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::time::Duration;
 use support::device::*;
 use support::*;
@@ -203,5 +203,76 @@ fn an_event_flood_is_bounded_and_the_first_drop_is_audited() -> Result<()> {
     assert!(dropped_after > dropped_before, "the first drop of the window is audited as event_rate_limited");
     env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE])?;
     for a in &acis { env.unlink_aci(a); }
+    Ok(())
+}
+
+/// Task 6: request a code on the verified web channel (a user with identity:link), send it from the vehicle's declared DM identity,
+/// confirm, and the device is linked to that principal: before linking the vehicle identity is anonymous (the echo capability is not
+/// even visible); after, the capability answers and reports the attested trust level.
+#[test]
+fn a_link_code_requested_on_a_verified_channel_links_the_vehicle_identity_after_consent() -> Result<()> {
+    let env = device_env();
+    set_ceiling_role(env, "attested-ceiling", &["capability:echo"], &[])?; // the operator step (idempotent)
+    // The strong side: an OIDC web session whose principal may request codes and holds capability:echo (the observable that proves WHO
+    // the device resolves to). The guard deletes this run's link codes (the hourly issuance cap counts retained rows).
+    let (session, principal_id, _codes) = oidc_web_requester(&["tool:kubeclaw/link_device", "identity:link", "capability:echo"])?;
+    let aci = fresh_aci();
+    let reply = session.say(&format!("CALL_TOOL:kubeclaw/link_device:{{\"channel_instance\":\"{DEVICE_INSTANCE}\",\"native_identity\":\"{aci}\"}}"), &unique("lc-req"))?;
+    let code = code_in(&reply)?;
+    let probe = "CALL_TOOL:echo__whoami:{}";
+    // --- before redemption: anonymous => the capability is not visible ---
+    let anon = env.say_full(&aci, &unique("conv-lc-0"), "direct", probe, "fp-lc", &unique("m"))?;
+    assert!(anon.text.contains("unknown tool"), "unlinked: anonymous: {anon:?}");
+    // --- a shape-matching message that matches nothing: SILENT and consumes nothing (the real code works right after) ---
+    let conv = unique("conv-lc-1");
+    let after = env.vehicle.last_seq()?;
+    env.vehicle.post_inbound(&serde_json::json!({"native_identity": aci, "conversation_ref": conv, "text": "LINK-0000-0000-0000", "kind": "direct", "message_id": unique("junk")}))?;
+    env.vehicle.assert_no_reply(&conv, after, Duration::from_secs(3))?;
+    // --- DM redemption: the prompt names the account, nothing is linked yet, then YES links ---
+    let prompt = env.say_full(&aci, &conv, "direct", &code, "fp-lc", &unique("m"))?;
+    assert!(prompt.text.starts_with("This will link this device to account ") && prompt.text.ends_with("Reply YES within 2 minutes to confirm."), "{prompt:?}");
+    assert!(!prompt.text.contains(&code[5..]), "the prompt does not echo the code");
+    let still = env.say_full(&aci, &unique("conv-lc-2"), "direct", probe, "fp-lc", &unique("m"))?;
+    assert!(still.text.contains("unknown tool"), "nothing links before YES: {still:?}");
+    let linked = env.say_full(&aci, &conv, "direct", "YES", "fp-lc", &unique("m"))?;
+    assert_eq!(linked.text, "This account is now linked.");
+    let owner = psql_scalar(&format!("SELECT user_id::text FROM identity WHERE provider = 'channel:{DEVICE_INSTANCE}' AND subject = '{aci}'"))?;
+    assert_eq!(owner.trim(), principal_id, "the device is linked to the principal that requested the code");
+    let capped = env.say_full(&aci, &unique("conv-lc-3"), "direct", probe, "fp-lc", &unique("m"))?;
+    assert_eq!(first_json_object(&capped.text)?, serde_json::json!({"channel_verified": false, "channel_trust": "attested"}),
+        "linked: the OIDC principal's capability:echo grant now applies, capped by attested-ceiling: {capped:?}");
+    env.unlink_aci(&aci);
+    Ok(())
+}
+
+/// The tool result reaches the reply as compact JSON after "tool result received: " (fake-llm), so parse it; do not split on whitespace.
+fn code_in(reply: &str) -> Result<String> {
+    let v = first_json_object(reply)?;
+    v["code"].as_str().map(str::to_string).with_context(|| format!("the tool result carried no code: {reply}"))
+}
+
+/// Task 6: the group variant burns the code; an UNSPECIFIED-kind send cannot redeem either.
+#[test]
+fn a_link_code_sent_in_a_group_or_with_an_unspecified_kind_is_burned() -> Result<()> {
+    let env = device_env();
+    let (session, _principal_id, _codes) = oidc_web_requester(&["tool:kubeclaw/link_device", "identity:link"])?;
+    let request = |aci: &str| -> Result<String> {
+        let r = session.say(&format!("CALL_TOOL:kubeclaw/link_device:{{\"channel_instance\":\"{DEVICE_INSTANCE}\",\"native_identity\":\"{aci}\"}}"), &unique("lcg-req"))?;
+        code_in(&r)
+    };
+    for kind in ["group", "unspecified"] {
+        let aci = fresh_aci();
+        let code = request(&aci)?;
+        let burned = env.say_full(&aci, &unique("conv-lcg"), kind, &code, "fp", &unique("m"))?;
+        assert_eq!(burned.error_code.as_deref(), Some("link_code_burned"), "{kind}: {burned:?}");
+        // Burned for good: the same code from a DM now matches nothing (silent). The positive control is the fresh code below.
+        let conv = unique("conv-lcg-dm");
+        let after = env.vehicle.last_seq()?;
+        env.vehicle.post_inbound(&serde_json::json!({"native_identity": aci, "conversation_ref": conv, "text": code, "kind": "direct", "message_id": unique("m")}))?;
+        env.vehicle.assert_no_reply(&conv, after, Duration::from_secs(3))?;
+        let fresh = request(&aci)?;
+        let prompt = env.say_full(&aci, &unique("conv-lcg-ok"), "direct", &fresh, "fp", &unique("m"))?;
+        assert!(prompt.text.starts_with("This will link"), "control: a fresh code in a DM is accepted: {prompt:?}");
+    }
     Ok(())
 }

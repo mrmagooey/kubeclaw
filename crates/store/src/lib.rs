@@ -9,6 +9,7 @@ pub mod capability_health;
 pub mod conversation;
 pub mod identity;
 pub mod inbound;
+pub mod link_code;
 pub mod rbac;
 pub mod registry;
 pub mod schedule;

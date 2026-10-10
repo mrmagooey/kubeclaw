@@ -1,5 +1,6 @@
 pub mod auth;
 mod device;
+pub(crate) use device::valid_native;
 pub mod gate;
 pub mod registry;
 pub mod sink;
@@ -51,6 +52,10 @@ pub const CANCEL_NOT_SUPPORTED_MESSAGE: &str = "cancel is not available on this 
 /// turn (G5a final review): it is ended, never run.
 pub const SESSION_REVOKED_CODE: &str = "session_revoked";
 /// A queued message ends with this when its sender's device identity was flagged `needs_relink` while it waited (G7).
+pub const LINK_CODE_REFUSED_CODE: &str = "link_code_refused";
+pub const LINK_CODE_REFUSED_MESSAGE: &str = crate::identity_link::LINK_CODE_REFUSED_MESSAGE;
+pub const LINK_CODE_BURNED_CODE: &str = "link_code_burned";
+pub const LINK_CODE_BURNED_MESSAGE: &str = crate::identity_link::LINK_CODE_BURNED_MESSAGE;
 pub const IDENTITY_NEEDS_RELINK_CODE: &str = "identity_needs_relink";
 pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
     "this account's device identity changed and must be re-linked";
@@ -408,6 +413,8 @@ struct Verified {
     signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook>,
     /// `Some(native)` only when the scheme is weak and the principal resolved to a linked, non-flagged user.
     weak_sender: Option<String>,
+    /// The scheme is `none` or `adapter_attested`: link-code interception applies (spec section 8).
+    weak: bool,
 }
 
 /// Architecture §7 steps 2-3, unchanged: resolves the principal for `verification`'s
@@ -421,6 +428,10 @@ async fn verify_inbound(
 ) -> Result<Verified, &'static str> {
     let mut signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
     let mut weak_sender: Option<String> = None;
+    let weak = matches!(
+        verification,
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested
+    );
     let principal = match verification {
         // G7: adapter_attested resolves identity exactly like none (an exact identity row, else anonymous); the cap differs, not the lookup.
         kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => {
@@ -612,14 +623,23 @@ async fn verify_inbound(
         principal,
         signed_webhook,
         weak_sender,
+        weak,
     })
 }
 
 /// The outcome of the parallel PREPARE phase (spec §4.2 steps 1-6): data only, no
 /// registry or wire effect yet.
 enum Admit {
-    Refuse { code: &'static str, message: String },
-    Cancel { owner: Owner, idem: Option<String> },
+    Refuse {
+        code: &'static str,
+        message: String,
+    },
+    Cancel {
+        owner: Owner,
+        idem: Option<String>,
+    },
+    /// A link-code attempt (code or YES): handled sequenced, never a turn, never in the transcript.
+    LinkCode(crate::identity_link::LinkAttempt),
     Message(Accepted),
 }
 
@@ -710,6 +730,38 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
         }
     };
+    // Spec section 8: on a weak channel a whole-message `LINK-XXXX-XXXX-XXXX` (or a YES while a consent prompt is pending for this sender
+    // in this conversation) is intercepted BEFORE any gate or the model. After verify/idem so a signed_payload is still refused and the
+    // dedupe key exists. The text is never copied into an `Accepted`.
+    if verified.weak && control == Control::None {
+        let direct = device::conversation_is_direct(inbound.conversation_kind);
+        if let Some(code) = crate::identity_link::shape_matches(&inbound.text) {
+            return Admit::LinkCode(crate::identity_link::LinkAttempt::code(
+                code,
+                inbound,
+                direct,
+                idem.clone(),
+            ));
+        }
+        if crate::identity_link::is_affirmation(&inbound.text)
+            && kubeclaw_store::link_code::pending_requester(
+                &deps.pool,
+                instance_id,
+                &inbound.native_identity,
+                &inbound.conversation_ref,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Admit::LinkCode(crate::identity_link::LinkAttempt::yes(
+                inbound,
+                direct,
+                idem.clone(),
+            ));
+        }
+    }
     if control == Control::Cancel {
         // `text` and `attachments` are ignored on a CANCEL. A NON-EMPTY idempotency key is
         // deduplicated like any Inbound (an adapter's at-least-once replay of a delivered cancel
@@ -968,6 +1020,54 @@ async fn handle_inbound_body(
                 reply,
             )
             .await;
+            return;
+        }
+        Admit::LinkCode(attempt) => {
+            // Sequenced, after record_seen on the message's own idempotency key (a duplicate delivery gets the usual silence).
+            match record_seen(&deps, &instance_id, &attempt.idem).await {
+                Seen::Duplicate => return,
+                Seen::Failed => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: SETUP_FAILED_CODE,
+                            message: DEDUPE_FAILED_MESSAGE,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Seen::Proceed => {}
+            }
+            match crate::identity_link::handle_attempt(&deps, &instance_id, &attempt).await {
+                crate::identity_link::LinkReply::Silent => {}
+                crate::identity_link::LinkReply::Ack(text) => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Ack(&text),
+                    )
+                    .await
+                }
+                crate::identity_link::LinkReply::Error { code, message } => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error { code, message },
+                    )
+                    .await
+                }
+            }
             return;
         }
         Admit::Message(m) => m,
@@ -1410,6 +1510,27 @@ pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
             Err(panic) => tracing::error!(
                 panic = %crate::panic_message(&*panic),
                 "PANIC in inbound_seen prune tick -- recovered, pruner continuing to the next tick"
+            ),
+        }
+    }
+}
+
+const LINK_CODE_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Hourly `link_code::prune` for the life of the process; same never-die loop shape as `run_inbound_pruner`.
+pub async fn run_link_code_pruner(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(LINK_CODE_PRUNE_INTERVAL);
+    loop {
+        interval.tick().await;
+        let tick = AssertUnwindSafe(kubeclaw_store::link_code::prune(&pool))
+            .catch_unwind()
+            .await;
+        match tick {
+            Ok(Ok(pruned)) => tracing::debug!(pruned, "link_code prune tick"),
+            Ok(Err(e)) => tracing::error!(error = %e, "link_code prune failed"),
+            Err(panic) => tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in link_code prune tick -- recovered, pruner continuing to the next tick"
             ),
         }
     }

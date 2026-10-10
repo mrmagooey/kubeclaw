@@ -5,7 +5,7 @@ use anyhow::Context;
 use clap::Parser;
 use kubeclaw_broker::shutdown::{drain_deadline, Shutdown};
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
-use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
+use kubeclaw_coordinator::channel::{run_inbound_pruner, run_link_code_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
     CancelTaskBuiltin, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
@@ -513,6 +513,10 @@ async fn run_server_inner(
             policy.clone(),
             context_window_tokens,
         )),
+        Arc::new(kubeclaw_coordinator::identity_link::LinkDeviceBuiltin::new(
+            pool.clone(),
+            policy.clone(),
+        )),
     ];
 
     let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::with_extra_roots(
@@ -694,6 +698,7 @@ async fn run_server_inner(
     // and has no other dependency on `TurnDeps`, so there is no reason to
     // couple it to that struct.
     tokio::spawn(run_inbound_pruner(pool.clone()));
+    tokio::spawn(run_link_code_pruner(pool.clone()));
 
     // The admin REST API (architecture §8) -- a second listener alongside
     // the gRPC ChannelService below, its own `SqlPolicyEngine` handle (a

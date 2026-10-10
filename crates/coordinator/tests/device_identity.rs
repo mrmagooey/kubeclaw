@@ -856,3 +856,578 @@ async fn a_row_flagged_before_the_fingerprint_check_is_anonymous_not_unprotected
     assert!(h.end().await.error.is_none());
     assert!(!h.tools_in_request(0).iter().any(|t| t == "probe_tool"));
 }
+
+use kubeclaw_coordinator::channel::{LINK_CODE_BURNED_CODE, LINK_CODE_REFUSED_CODE};
+use kubeclaw_store::link_code;
+
+async fn requester(h: &H, name: &str) -> Uuid {
+    sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ($1, 'active') RETURNING id"#,
+    )
+    .bind(name)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap()
+}
+/// Issue a code for `target` exactly as the tool does (DB level), returning the DISPLAY form the user would type.
+async fn code_for(h: &H, req: Uuid, target: &str) -> String {
+    link_code::display_code(
+        &link_code::issue(&h.pool, &h.instance, target, req, "web-e2e")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+}
+/// Grants `identity:link` to the requester through a role (no channel ceiling: step 1/2 re-check with channel None).
+async fn may_link(h: &H, req: Uuid) {
+    kubeclaw_test_support::fixtures::grant_role(&h.pool, "user", &req.to_string(), "identity:link")
+        .await;
+}
+fn dm(native: &str, conv: &str, key: &str, text: &str) -> Inbound {
+    H::inb(native, conv, key, text)
+}
+
+#[tokio::test]
+async fn the_full_two_step_redemption_links_the_device_and_the_text_never_reaches_the_transcript_or_the_model(
+) {
+    for scheme in ["adapter_attested", "none"] {
+        // every weak scheme
+        let mut h = H::start(scheme).await;
+        let req = requester(&h, "alice").await;
+        may_link(&h, req).await;
+        let code = code_for(&h, req, ACI_A).await;
+        h.send(with_fp(
+            dm(ACI_A, "dm-1", "m1", &format!("  {code}  ")),
+            "fp-dev",
+        ))
+        .await;
+        let prompt = h.end().await;
+        assert!(prompt.error.is_none(), "{scheme}: {prompt:?}");
+        assert_eq!(
+            prompt.text,
+            "This will link this device to account alice. Reply YES within 2 minutes to confirm."
+        );
+        assert!(
+            !prompt.text.contains(&code[5..]),
+            "the reply never echoes the code"
+        );
+        assert!(
+            h.identity_state(ACI_A).await.is_none(),
+            "nothing is linked before YES"
+        );
+        h.send(with_fp(dm(ACI_A, "dm-1", "m2", "yes"), "fp-dev"))
+            .await;
+        assert_eq!(h.end().await.text, "This account is now linked.");
+        assert_eq!(
+            h.identity_state(ACI_A).await,
+            Some((Some("fp-dev".into()), false)),
+            "linked, fingerprint pinned from the confirming Inbound"
+        );
+        // Neither message reached the transcript, the model or any audit row.
+        assert_eq!(
+            h.user_messages("dm-1").await,
+            0,
+            "{scheme}: the redemption text is absent from the history"
+        );
+        assert!(
+            h.llm.as_ref().unwrap().requests().is_empty(),
+            "{scheme}: the model never saw it"
+        );
+        let all: Vec<String> =
+            sqlx::query_scalar("SELECT resource || ' ' || reason FROM authz_audit")
+                .fetch_all(&h.pool)
+                .await
+                .unwrap();
+        assert!(
+            all.iter().all(|r| !r.contains(&code[5..])),
+            "no audit row carries the code: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|r| r.contains("redeemed;") && r.contains("fingerprint=pinned;refresh=0")),
+            "{all:?}"
+        );
+        // The next ordinary message is a normal turn from the now-linked principal (positive control that YES stopped being special).
+        h.send(dm(ACI_A, "dm-1", "m3", "yes")).await;
+        assert_eq!(h.end().await.text, "ok");
+    }
+}
+
+#[tokio::test]
+async fn a_shape_matching_junk_message_gets_no_reply_and_consumes_no_attempt() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    // Right shape, wrong code; right code, WRONG SENDER: both silent, both consume nothing.
+    h.send(dm(ACI_A, "dm-1", "j1", "LINK-0000-0000-0000")).await;
+    h.send(dm(ACI_B, "dm-2", "j2", &code)).await;
+    h.expect_silence(Duration::from_millis(800)).await;
+    let attempts: i16 = sqlx::query_scalar("SELECT attempts FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    // Positive control: the right sender with the right code still gets the prompt (the junk burned nothing).
+    h.send(dm(ACI_A, "dm-1", "j3", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+}
+
+#[tokio::test]
+async fn a_matched_code_in_a_group_is_burned_before_any_prompt() {
+    for kind in [
+        ConversationKind::Group as i32,
+        ConversationKind::Unspecified as i32,
+        42,
+    ] {
+        let mut h = H::start("adapter_attested").await;
+        let req = requester(&h, "alice").await;
+        may_link(&h, req).await;
+        let code = code_for(&h, req, ACI_A).await;
+        let mut m = dm(ACI_A, "grp", "g1", &code);
+        m.conversation_kind = kind;
+        h.send(m).await;
+        let e = h.end().await;
+        assert_eq!(
+            e.error.map(|x| x.code),
+            Some(LINK_CODE_BURNED_CODE.to_string()),
+            "kind {kind}"
+        );
+        h.send(dm(ACI_A, "dm-1", "g2", &code)).await;
+        h.expect_silence(Duration::from_millis(500)).await; // burned: a later DM matches nothing => silent
+    }
+}
+
+#[tokio::test]
+async fn yes_without_a_pending_confirmation_is_ordinary_text_and_the_wrong_conversation_cannot_confirm(
+) {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    h.send(dm(ACI_A, "dm-1", "y0", "YES")).await;
+    assert_eq!(
+        h.end().await.text,
+        "ok",
+        "YES with nothing pending reaches the model like any text"
+    );
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "y1", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    h.send(dm(ACI_A, "dm-OTHER", "y2", "yes")).await; // another conversation: ordinary text, links nothing
+    assert_eq!(h.end().await.text, "ok");
+    assert!(h.identity_state(ACI_A).await.is_none());
+    h.send(dm(ACI_A, "dm-1", "y3", "yes")).await; // control: the right conversation links
+    assert_eq!(h.end().await.text, "This account is now linked.");
+}
+
+#[tokio::test]
+async fn redelivery_of_the_code_and_of_yes_produces_no_second_reply() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-1", "same-code", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    h.send(dm(ACI_A, "dm-1", "same-code", &code)).await; // at-least-once redelivery, same idempotency key
+    h.expect_silence(Duration::from_millis(600)).await;
+    h.send(dm(ACI_A, "dm-1", "same-yes", "YES")).await;
+    assert_eq!(h.end().await.text, "This account is now linked.");
+    h.send(dm(ACI_A, "dm-1", "same-yes", "YES")).await;
+    h.expect_silence(Duration::from_millis(600)).await; // no spurious link_code_refused after a success
+    assert_eq!(link_count(&h).await, 1);
+}
+
+async fn link_count(h: &H) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM identity WHERE provider = $1")
+        .bind(h.provider())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_already_linked_target_a_disabled_requester_and_a_missing_grant_are_refused_generically()
+{
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    h.link(ACI_B, "bob").await; // ACI_B is already linked to someone
+    let code = code_for(&h, req, ACI_B).await;
+    h.send(dm(ACI_B, "dm-b", "r1", &code)).await;
+    let e = h.end().await;
+    assert_eq!(
+        e.error.map(|x| x.code),
+        Some(LINK_CODE_REFUSED_CODE.to_string()),
+        "refused and burned BEFORE any prompt"
+    );
+    // A requester who lost identity:link between request and redemption.
+    let carol = requester(&h, "carol").await; // never granted identity:link
+    let code = code_for(&h, carol, ACI_A).await;
+    h.send(dm(ACI_A, "dm-a", "r2", &code)).await;
+    assert_eq!(
+        h.end().await.error.map(|x| x.code),
+        Some(LINK_CODE_REFUSED_CODE.to_string()),
+        "step 1 re-checks identity:link with channel None"
+    );
+    assert!(h.identity_state(ACI_A).await.is_none());
+    // Control: an eligible requester links the same identity.
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(dm(ACI_A, "dm-a", "r3", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(req)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(dm(ACI_A, "dm-a", "r4", "yes")).await;
+    assert_eq!(
+        h.end().await.error.map(|x| x.code),
+        Some(LINK_CODE_REFUSED_CODE.to_string()),
+        "step 2 re-checks the requester"
+    );
+    assert!(
+        h.identity_state(ACI_A).await.is_none(),
+        "a disabled requester cannot have a code redeemed"
+    );
+}
+
+#[tokio::test]
+async fn a_flagged_identity_owned_by_the_requester_is_refreshed_by_redemption() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id, fingerprint, needs_relink) VALUES ($1, $2, $3, 'old', true)")
+        .bind(h.provider()).bind(ACI_A).bind(req).execute(&h.pool).await.unwrap();
+    let code = code_for(&h, req, ACI_A).await;
+    h.send(with_fp(dm(ACI_A, "dm-1", "f1", &code), "new")).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+    h.send(with_fp(dm(ACI_A, "dm-1", "f2", "YES"), "new")).await;
+    assert_eq!(h.end().await.text, "This account is now linked.");
+    assert_eq!(
+        h.identity_state(ACI_A).await,
+        Some((Some("new".into()), false))
+    );
+    assert_eq!(
+        link_count(&h).await,
+        1,
+        "refreshed in place, not duplicated"
+    );
+}
+
+#[tokio::test]
+async fn an_adapter_that_never_sends_conversation_kind_cannot_redeem_on_none_either() {
+    let mut h = H::start("none").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    let mut m = dm(ACI_A, "dm-1", "u1", &code);
+    m.conversation_kind = 0; // an un-upgraded adapter
+    h.send(m).await;
+    assert_eq!(
+        h.end().await.error.map(|x| x.code),
+        Some(LINK_CODE_BURNED_CODE.to_string())
+    );
+}
+
+use kubeclaw_coordinator::identity_link::{LinkDeviceBuiltin, LINK_DEVICE_TOOL};
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
+
+async fn call_tool(
+    h: &H,
+    channel_instance: &str,
+    principal: Uuid,
+    args: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let ctx = common::turn_ctx(
+        &h.pool,
+        kubeclaw_store::PrincipalId(principal),
+        channel_instance,
+        "web-conv",
+    )
+    .await;
+    LinkDeviceBuiltin::new(h.pool.clone(), h.deps.policy.clone())
+        .call(&ctx, args, CallMeta { group_size: 1 })
+        .await
+}
+const REFUSAL: &str = "this device identity cannot be linked";
+
+async fn strong_channel(h: &H, id: &str) {
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', 'oidc_jwt', '{}'::jsonb)")
+        .bind(format!("{id}-type")).bind(format!("registry.example/web@sha256:{}", "0".repeat(64))).execute(&h.pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
+        .bind(id).bind(format!("{id}-type")).execute(&h.pool).await.unwrap();
+}
+
+/// A user holding `identity:link` on the user AND on the strong channel's ceiling (the request tool applies the CALLING channel's ceiling).
+async fn eligible_requester(h: &H, name: &str, strong: &str) -> Uuid {
+    let u = requester(h, name).await;
+    kubeclaw_test_support::fixtures::grant_role(&h.pool, "user", &u.to_string(), "identity:link")
+        .await;
+    kubeclaw_test_support::fixtures::grant_role(
+        &h.pool,
+        "channel_instance",
+        strong,
+        "identity:link",
+    )
+    .await;
+    u
+}
+
+fn args(weak: &str, native: &str) -> serde_json::Value {
+    serde_json::json!({"channel_instance": weak, "native_identity": native})
+}
+
+#[tokio::test]
+async fn link_device_refuses_a_malformed_declared_identity() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    let weak = h.instance.clone();
+    for (label, a) in [
+        ("empty", args(&weak, "")),
+        ("257 chars", args(&weak, &"a".repeat(257))),
+        ("control character", args(&weak, "a\nb")),
+        ("pre-namespaced", args(&weak, "channel:x/y")),
+        ("unknown instance", args("no-such-instance", ACI_A)),
+        ("strong target instance", args("web-1", ACI_A)),
+    ] {
+        let e = call_tool(&h, "web-1", req, a).await.expect_err(label);
+        assert_eq!(
+            e.to_string(),
+            REFUSAL,
+            "{label}: one generic message for every refusal"
+        );
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "no refusal issued a code");
+    // Positive control: a well-formed declaration is issued a code shaped LINK-XXXX-XXXX-XXXX, the identity is echoed, one row exists.
+    let ok = call_tool(&h, "web-1", req, args(&weak, ACI_A))
+        .await
+        .expect("a valid request is accepted");
+    let code = ok["code"].as_str().unwrap();
+    assert!(
+        kubeclaw_store::link_code::normalise_code(code).is_some(),
+        "{code}"
+    );
+    assert_eq!(ok["native_identity"], ACI_A);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    // The audit row names the instance and a truncated hash, never the code.
+    let audit = h.audit_reasons("identity:link").await;
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.starts_with(&format!("code_issued;instance={weak};target_hash="))),
+        "{audit:?}"
+    );
+    assert!(audit.iter().all(|r| !r.contains(&code[5..])), "{audit:?}");
+}
+
+#[tokio::test]
+async fn link_device_refuses_an_already_linked_identity_with_the_same_message_as_a_malformed_one() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    h.link(ACI_B, "bob").await; // ACI_B is already linked to someone else
+    let linked = call_tool(&h, "web-1", req, args(&h.instance, ACI_B))
+        .await
+        .expect_err("already linked");
+    let malformed = call_tool(&h, "web-1", req, args(&h.instance, ""))
+        .await
+        .expect_err("malformed");
+    assert_eq!(
+        linked.to_string(),
+        malformed.to_string(),
+        "byte-identical: no link-state oracle"
+    );
+    assert_eq!(linked.to_string(), REFUSAL);
+    // Positive control: a free identity is issued a code.
+    assert!(call_tool(&h, "web-1", req, args(&h.instance, ACI_A))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn link_device_refuses_the_fourth_live_code_and_the_sixth_in_an_hour() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    for i in 0..3 {
+        call_tool(
+            &h,
+            "web-1",
+            req,
+            args(&h.instance, &format!("aci-live-{i}")),
+        )
+        .await
+        .expect("under the live cap");
+    }
+    let fourth = call_tool(&h, "web-1", req, args(&h.instance, "aci-live-3"))
+        .await
+        .expect_err("fourth live code");
+    assert_eq!(
+        fourth.to_string(),
+        "too many link codes; wait and try again"
+    );
+    // Free the live cap (control: it clears), spend the hourly budget (5 retained rows), and the sixth is refused with the same text.
+    sqlx::query("UPDATE link_code SET used_at = now()")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    for i in 0..2 {
+        call_tool(
+            &h,
+            "web-1",
+            req,
+            args(&h.instance, &format!("aci-hour-{i}")),
+        )
+        .await
+        .expect("still within 5 per hour");
+    }
+    sqlx::query("UPDATE link_code SET used_at = now()")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let sixth = call_tool(&h, "web-1", req, args(&h.instance, "aci-hour-9"))
+        .await
+        .expect_err("sixth in the hour");
+    assert_eq!(sixth.to_string(), "too many link codes; wait and try again");
+}
+
+async fn audit_count(h: &H, reason_prefix: &str) -> usize {
+    h.audit_reasons("identity:link")
+        .await
+        .iter()
+        .filter(|r| r.starts_with(reason_prefix))
+        .count()
+}
+
+#[tokio::test]
+async fn link_device_is_refused_on_a_weak_channel() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    kubeclaw_test_support::fixtures::grant_role(
+        &h.pool,
+        "channel_instance",
+        &h.instance,
+        "identity:link",
+    )
+    .await;
+    let weak = h.instance.clone();
+    call_tool(&h, &weak, req, args(&weak, ACI_A))
+        .await
+        .expect_err("the calling channel is itself weak");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "no code issued from a weak channel");
+    assert_eq!(audit_count(&h, "request_refused;weak_channel").await, 1);
+    call_tool(&h, "web-1", req, args(&weak, ACI_A))
+        .await
+        .expect("control: the same request from the strong channel succeeds");
+}
+
+#[tokio::test]
+async fn link_device_requires_the_identity_link_grant() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = requester(&h, "rita").await; // no identity:link
+    call_tool(&h, "web-1", req, args(&h.instance, ACI_A))
+        .await
+        .expect_err("no grant");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_code")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(audit_count(&h, "request_refused;not_permitted").await, 1);
+    // Held by the user but NOT by the calling channel's ceiling: still refused.
+    kubeclaw_test_support::fixtures::grant_role(&h.pool, "user", &req.to_string(), "identity:link")
+        .await;
+    call_tool(&h, "web-1", req, args(&h.instance, ACI_A))
+        .await
+        .expect_err("the calling channel's ceiling applies");
+    kubeclaw_test_support::fixtures::grant_role(
+        &h.pool,
+        "channel_instance",
+        "web-1",
+        "identity:link",
+    )
+    .await;
+    call_tool(&h, "web-1", req, args(&h.instance, ACI_A))
+        .await
+        .expect("control: both halves granted");
+}
+
+#[tokio::test]
+async fn link_device_may_refresh_the_requesters_own_flagged_identity_but_not_anothers() {
+    let h = H::start("adapter_attested").await;
+    strong_channel(&h, "web-1").await;
+    let req = eligible_requester(&h, "rita", "web-1").await;
+    let other = h.link(ACI_B, "bob").await;
+    sqlx::query("UPDATE identity SET needs_relink = true WHERE subject = $1")
+        .bind(ACI_B)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    call_tool(&h, "web-1", req, args(&h.instance, ACI_B))
+        .await
+        .expect_err("someone else's flagged row is not refreshable");
+    sqlx::query("UPDATE identity SET user_id = $1 WHERE subject = $2")
+        .bind(req)
+        .bind(ACI_B)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    call_tool(&h, "web-1", req, args(&h.instance, ACI_B))
+        .await
+        .expect("the requester's own flagged row is refreshable");
+    let _ = other;
+}
+
+#[test]
+fn the_tool_is_registered_in_the_coordinator_binary() {
+    let src = include_str!("../src/bin/kubeclaw-coordinator.rs");
+    assert!(
+        src.contains("LinkDeviceBuiltin::new("),
+        "the request tool must be wired into the builtins"
+    );
+    assert!(
+        src.contains("run_link_code_pruner"),
+        "the pruner must be spawned"
+    );
+    assert_eq!(LINK_DEVICE_TOOL, "kubeclaw/link_device");
+}
+
+/// The hash itself binds the declared target (not only the `target_native_identity` column): a row that names ACI_B but holds the hash
+/// computed for ACI_A does not redeem for ACI_B, even with the right code text.
+#[tokio::test]
+async fn the_stored_hash_binds_the_declared_target_independently_of_the_row_column() {
+    let mut h = H::start("adapter_attested").await;
+    let req = requester(&h, "alice").await;
+    may_link(&h, req).await;
+    let code = code_for(&h, req, ACI_A).await;
+    sqlx::query("UPDATE link_code SET target_native_identity = $1")
+        .bind(ACI_B)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(dm(ACI_B, "dm-b", "hb1", &code)).await;
+    h.expect_silence(Duration::from_millis(800)).await;
+    // Control: restore the column and the true target redeems.
+    sqlx::query("UPDATE link_code SET target_native_identity = $1")
+        .bind(ACI_A)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(dm(ACI_A, "dm-a", "hb2", &code)).await;
+    assert!(h.end().await.text.starts_with("This will link"));
+}

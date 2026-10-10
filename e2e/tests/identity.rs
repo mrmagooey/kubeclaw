@@ -293,30 +293,6 @@ fn grant_capability_to_oidc_principal(user_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Finds the `user` row JIT-provisioned (`identity::resolve_or_provision_oidc`)
-/// for a subject verified against `DEX_ISSUER` -- its username is always
-/// `oidc:<issuer>:<subject>` (never the raw subject alone, and never linked
-/// to any pre-existing account by email). Not hardcoded to Dex's own known
-/// mock-connector subject encoding: reading it back from whatever this run
-/// actually provisioned is what makes this a real assertion about JIT
-/// provisioning having happened, rather than an assumption about Dex
-/// internals this test doesn't own.
-fn find_oidc_provisioned_user() -> Result<(String, String)> {
-    let username = psql_scalar(&format!(
-        "SELECT username FROM \"user\" WHERE username LIKE 'oidc:{DEX_ISSUER}:%' ORDER BY username LIMIT 1"
-    ))?;
-    if username.is_empty() {
-        bail!("no JIT-provisioned user found for issuer {DEX_ISSUER} -- did the first login actually verify?");
-    }
-    let id = psql_scalar(&format!(
-        "SELECT id FROM \"user\" WHERE username = '{username}'"
-    ))?;
-    if id.is_empty() {
-        bail!("HARNESS_BROKEN: found username {username} but no matching id");
-    }
-    Ok((id, username))
-}
-
 // ---------- test 2: an OIDC login through the web adapter into a completed turn ----------
 
 #[test]
@@ -1031,28 +1007,6 @@ fn an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role() -> Result<(
     );
 
     drop(cleanup);
-    Ok(())
-}
-
-/// Grants `invoke <resource>` for each resource to the OIDC principal AND to the web channel's
-/// ceiling (both halves of the intersection `authorize()` requires), under `e2e-claims-grant-*` roles.
-fn grant_resources_to_oidc_principal(user_id: &str, resources: &[&str]) -> Result<()> {
-    psql_scalar("DELETE FROM role WHERE name LIKE 'e2e-claims-grant-%'")?;
-    for resource in resources {
-        psql_scalar(&format!(
-            "WITH r AS ( \
-                 INSERT INTO role (name) VALUES ('e2e-claims-grant-' || gen_random_uuid()) RETURNING id \
-             ), rp AS ( \
-                 INSERT INTO role_permission (role_id, verb, resource) \
-                 SELECT id, 'invoke', '{resource}' FROM r RETURNING role_id \
-             ), rb1 AS ( \
-                 INSERT INTO role_binding (role_id, subject_kind, subject_id) \
-                 SELECT id, 'user', '{user_id}' FROM r RETURNING role_id \
-             ) \
-             INSERT INTO role_binding (role_id, subject_kind, subject_id) \
-             SELECT id, 'channel_instance', 'web-e2e' FROM r"
-        ))?;
-    }
     Ok(())
 }
 

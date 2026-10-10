@@ -170,6 +170,11 @@ pub(super) async fn owner_needs_relink(
     }
 }
 
+/// Only an adapter that explicitly says `Direct` is in a DM; `Unspecified`, `Group` and unknown values are not (fail closed).
+pub(crate) fn conversation_is_direct(raw: i32) -> bool {
+    raw == kubeclaw_proto::channel::ConversationKind::Direct as i32
+}
+
 /// ONE rule for a native identity string (non-empty, <= 256 chars, no control character); `identity_link::declared_identity_ok` adds only the
 /// `channel:` prefix refusal on top of it.
 pub(crate) fn valid_native(s: &str) -> bool {
@@ -323,5 +328,18 @@ mod tests {
         assert!(valid_native("0b1c2d3e-0000-4000-8000-00000000000a"));
         assert!(!valid_native("") && !valid_native(&"a".repeat(257)) && !valid_native("a\nb"));
         assert!(valid_native(&"a".repeat(256)));
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::conversation_is_direct;
+
+    #[test]
+    fn only_the_direct_kind_is_direct() {
+        assert!(conversation_is_direct(1));
+        for raw in [0, 2, 3, -1, i32::MAX] {
+            assert!(!conversation_is_direct(raw), "{raw}");
+        }
     }
 }
