@@ -250,6 +250,14 @@ pub async fn register_secret_route(
     ))
 }
 
+fn referenced_conflict(ids: &[Uuid]) -> (StatusCode, String) {
+    let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    (
+        StatusCode::CONFLICT,
+        format!("referenced by service(s): {}", ids.join(", ")),
+    )
+}
+
 /// `DELETE /admin/secrets/:name`. 404 when unknown; 409 while any service references the secret; a managed secret is deleted from the
 /// backend FIRST (a backend failure leaves the metadata row so the call can be retried), an external one only drops the pointer.
 pub async fn delete_secret_route(
@@ -269,15 +277,13 @@ pub async fn delete_secret_route(
     else {
         return Err(no_body(StatusCode::NOT_FOUND));
     };
-    let referencing = secret_meta::services_referencing_shared_secret(&state.pool, &name)
+    // Lock the secret's row (FOR UPDATE) so a concurrent `service add --secret` either lands first (and is seen here) or fails
+    // with "unknown shared secret"; one short single-connection transaction, nothing held across the backend call below.
+    let referencing = secret_meta::lock_shared_secret_refs(&state.pool, &name, false)
         .await
         .map_err(|e| db_err("looking up referencing services", &name, e))?;
     if !referencing.is_empty() {
-        let ids: Vec<String> = referencing.iter().map(|id| id.to_string()).collect();
-        return Err((
-            StatusCode::CONFLICT,
-            format!("referenced by service(s): {}", ids.join(", ")),
-        ));
+        return Err(referenced_conflict(&referencing));
     }
     if matches!(meta.mode, SecretMode::Managed) {
         state
@@ -286,10 +292,16 @@ pub async fn delete_secret_route(
             .await
             .map_err(|e| write_error(&e))?;
     }
-    // The backend value is gone; if this fails the row remains and repeating the delete converges (the delete is idempotent).
-    secret_meta::delete_secret_meta(&state.pool, None, &name)
+    // The backend value is gone. Re-check under the lock and drop the row in the same transaction: a service created during the
+    // backend call (it holds FOR SHARE until commit) is seen here and keeps the row. If this fails the row remains and repeating
+    // the delete converges (the delete is idempotent).
+    let referencing = secret_meta::lock_shared_secret_refs(&state.pool, &name, true)
         .await
         .map_err(|e| db_err("deleting secret metadata", &name, e))?;
+    if !referencing.is_empty() {
+        tracing::warn!(name = %name, "admin secret delete: a service started referencing the secret while its backend value was being deleted; metadata kept, re-put the value");
+        return Err(referenced_conflict(&referencing));
+    }
     tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "delete", "admin secret delete");
     audit(&state, principal, &name, "delete").await;
     Ok(StatusCode::NO_CONTENT)

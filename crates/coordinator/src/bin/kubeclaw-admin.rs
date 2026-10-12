@@ -125,6 +125,9 @@ enum Command {
     /// external value somebody else owns, `rm` removes either, `ls` lists metadata. Requires admin:secrets. The value is read from
     /// stdin or a file, NEVER from argv, and no command ever prints it.
     Secret(SecretArgs),
+    /// Manage services: operator services (`add`) and every user's (`ls`, `approve`, `reject`, `disable`, `rm`). Requires
+    /// admin:services. A service's host, port, path and auth position are immutable: to change one, `rm` and `add` again.
+    Service(ServiceArgs),
     /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
@@ -631,6 +634,81 @@ enum SecretAction {
 }
 
 #[derive(Args)]
+struct ServiceArgs {
+    #[command(subcommand)]
+    action: ServiceAction,
+}
+
+/// Exactly one: a shared secret (`--secret NAME`, the operator's own key) or a per-user template (`--per-user`: the operator fixes the
+/// host, each user supplies a key with `/secret <name>`).
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct ServiceCredentialArg {
+    /// The name of an existing shared secret (`secret set` / `secret register`).
+    #[arg(long)]
+    secret: Option<String>,
+    #[arg(long)]
+    per_user: bool,
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Create an operator service, active at once.
+    Add {
+        /// ^[a-z0-9][a-z0-9-]{0,62}$; may not equal a catalog credential id or an existing service name.
+        name: String,
+        /// https://host[:port][/path] -- a DNS name, never an IP address.
+        #[arg(long)]
+        url: String,
+        /// bearer | header:<Name> | basic:<username> | body:<field>
+        #[arg(long)]
+        auth: String,
+        #[command(flatten)]
+        credential: ServiceCredentialArg,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List services (all owners by default).
+    Ls {
+        /// Only this user's services (by username).
+        #[arg(long, conflicts_with = "operator")]
+        owner: Option<String>,
+        /// Only operator services.
+        #[arg(long)]
+        operator: bool,
+        /// pending | active | rejected | disabled | deleting
+        #[arg(long)]
+        status: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Delete a service and every key bound to it (backend first). Prints `deleting` when the backend is unavailable and the reaper will finish.
+    Rm {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// pending | disabled -> active
+    Approve {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// pending -> rejected
+    Reject {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// pending | active -> disabled
+    Disable {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct GroupArgs {
     #[command(subcommand)]
     action: GroupAction,
@@ -1123,6 +1201,22 @@ fn secret_error_message(status: reqwest::StatusCode, body: &str) -> String {
     } else {
         rbac_error_message(status, body)
     }
+}
+
+/// The `POST /admin/services` body. `secret` is present only for a shared service; a template carries `per_user: true` and no key.
+fn service_add_request(
+    name: &str,
+    url: &str,
+    auth: &str,
+    secret: Option<&str>,
+    per_user: bool,
+) -> serde_json::Value {
+    let mut body =
+        serde_json::json!({ "name": name, "url": url, "auth": auth, "per_user": per_user });
+    if let Some(secret) = secret {
+        body["secret"] = serde_json::json!(secret);
+    }
+    body
 }
 
 #[derive(serde::Deserialize)]
@@ -2073,6 +2167,98 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::Service(ServiceArgs { action }) => match action {
+            ServiceAction::Add {
+                name,
+                url,
+                auth,
+                credential,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["services"])?)
+                    .bearer_auth(&token)
+                    .json(&service_add_request(
+                        &name,
+                        &url,
+                        &auth,
+                        credential.secret.as_deref(),
+                        credential.per_user,
+                    ))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ServiceAction::Ls {
+                owner,
+                operator,
+                status,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["services"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(o) = &owner {
+                        q.append_pair("owner", o);
+                    }
+                    if operator {
+                        q.append_pair("operator", "true");
+                    }
+                    if let Some(s) = &status {
+                        q.append_pair("status", s);
+                    }
+                }
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ServiceAction::Rm {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["services", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::ACCEPTED {
+                    println!("deleting (the secret backend is unavailable; the coordinator keeps retrying)");
+                } else if status.is_success() {
+                    println!("deleted");
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            ServiceAction::Approve {
+                id,
+                token: TokenArg { token },
+            } => {
+                service_transition(&client, &cli.url, &token, id, "approve").await?;
+            }
+            ServiceAction::Reject {
+                id,
+                token: TokenArg { token },
+            } => {
+                service_transition(&client, &cli.url, &token, id, "reject").await?;
+            }
+            ServiceAction::Disable {
+                id,
+                token: TokenArg { token },
+            } => {
+                service_transition(&client, &cli.url, &token, id, "disable").await?;
+            }
+        },
         Command::Group(GroupArgs { action }) => match action {
             GroupAction::Create {
                 name,
@@ -2429,6 +2615,33 @@ async fn login(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("no 'token' field in /authenticate response"))?;
     println!("{token}");
+    Ok(())
+}
+
+/// `POST /admin/services/<id>/<verb>`: prints `<name> <status>` on success.
+async fn service_transition(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    id: uuid::Uuid,
+    verb: &str,
+) -> anyhow::Result<()> {
+    let resp = client
+        .post(admin_url(base, &["services", &id.to_string(), verb])?)
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(rbac_error_message(status, &body));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    println!(
+        "{} {}",
+        v["name"].as_str().unwrap_or("?"),
+        v["status"].as_str().unwrap_or("?")
+    );
     Ok(())
 }
 
@@ -3648,6 +3861,106 @@ mod tests {
         assert_eq!(
             secret_error_message(reqwest::StatusCode::NOT_FOUND, ""),
             rbac_error_message(reqwest::StatusCode::NOT_FOUND, "")
+        );
+    }
+
+    #[test]
+    fn service_add_needs_exactly_one_of_secret_or_per_user() {
+        let base = [
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "service",
+            "add",
+            "acme",
+            "--url",
+            "https://a.acme.test",
+            "--auth",
+            "bearer",
+            "--token",
+            "t",
+        ];
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--secret", "k"])).is_ok());
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--per-user"])).is_ok());
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(
+            Cli::try_parse_from(base.iter().copied().chain(["--secret", "k", "--per-user"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_ls_rm_and_transitions_parse() {
+        let id = "6f1c0e52-0000-4000-8000-000000000001";
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "service",
+            "ls",
+            "--owner",
+            "alice",
+            "--status",
+            "pending",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "service",
+            "ls",
+            "--operator",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        for verb in ["rm", "approve", "reject", "disable"] {
+            assert!(
+                Cli::try_parse_from([
+                    "kubeclaw-admin",
+                    "--url",
+                    "http://x",
+                    "service",
+                    verb,
+                    id,
+                    "--token",
+                    "t"
+                ])
+                .is_ok(),
+                "{verb}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "kubeclaw-admin",
+                    "--url",
+                    "http://x",
+                    "service",
+                    verb,
+                    "not-a-uuid",
+                    "--token",
+                    "t"
+                ])
+                .is_err(),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_add_request_omits_the_secret_key_for_a_template() {
+        let shared = service_add_request("acme", "https://a.acme.test", "bearer", Some("k"), false);
+        assert_eq!(
+            shared,
+            serde_json::json!({ "name": "acme", "url": "https://a.acme.test", "auth": "bearer", "secret": "k", "per_user": false })
+        );
+        let tmpl =
+            service_add_request("crm", "https://c.acme.test", "header:X-Api-Key", None, true);
+        assert_eq!(
+            tmpl,
+            serde_json::json!({ "name": "crm", "url": "https://c.acme.test", "auth": "header:X-Api-Key", "per_user": true })
         );
     }
 }

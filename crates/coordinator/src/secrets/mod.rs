@@ -2,6 +2,9 @@
 //! stored secret value: it forwards writes to the broker (`writer`), owns the lifecycle of services and their keys, and
 //! resolves a turn's service references into signed descriptors.
 
+pub mod lifecycle;
+pub mod names;
+pub mod service_spec;
 pub mod writer;
 
 use std::path::PathBuf;

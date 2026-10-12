@@ -43,6 +43,7 @@ mod secret_routes;
 #[doc(hidden)]
 pub use secret_routes::STRANDED_BODY;
 mod service_principal;
+mod service_routes;
 mod service_token_routes;
 mod task_routes;
 mod turn_routes;
@@ -421,6 +422,26 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route(
             "/admin/secrets/:name",
             put(secret_routes::put_secret_route).delete(secret_routes::delete_secret_route),
+        )
+        .route(
+            "/admin/services",
+            get(service_routes::list_services_route).post(service_routes::create_service_route),
+        )
+        .route(
+            "/admin/services/:id",
+            delete(service_routes::delete_service_route),
+        )
+        .route(
+            "/admin/services/:id/approve",
+            post(service_routes::approve_service_route),
+        )
+        .route(
+            "/admin/services/:id/reject",
+            post(service_routes::reject_service_route),
+        )
+        .route(
+            "/admin/services/:id/disable",
+            post(service_routes::disable_service_route),
         )
         .route(
             "/admin/schedules",

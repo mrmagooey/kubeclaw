@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub enum StoreError {
     Conflict,
     UnknownOwner,
+    /// `insert_service_locking_secret`: the referenced shared secret has no `secret_meta` row (any more).
+    UnknownSecret,
     Db(sqlx::Error),
 }
 
@@ -22,6 +24,7 @@ impl std::fmt::Display for StoreError {
                 f.write_str("a service with that owner and name already exists")
             }
             StoreError::UnknownOwner => f.write_str("the owning user does not exist"),
+            StoreError::UnknownSecret => f.write_str("the shared secret does not exist"),
             StoreError::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -164,6 +167,42 @@ fn from_row(r: &PgRow) -> Result<ServiceRow, sqlx::Error> {
 /// Inserts one service. The `WHERE` clause makes the insert a no-op (and the call `UnknownOwner`) when `owner_user_id`
 /// names no user; there is no foreign key (see the migration header), so this is the only existence check.
 pub async fn insert_service(pool: &PgPool, n: &NewService) -> Result<ServiceRow, StoreError> {
+    let mut conn = pool.acquire().await?;
+    insert_service_on(&mut conn, n).await
+}
+
+/// Inserts a service whose `shared_secret` is verified, in the SAME transaction, to have a shared `secret_meta` row, and
+/// holds a `FOR SHARE` lock on that row until the insert commits. `DELETE /admin/secrets/:name` takes `FOR UPDATE` on the
+/// same row before it checks for referencing services, so a concurrent secret delete either sees this service (and refuses)
+/// or runs first (and this call answers `UnknownSecret`): a service can never be left pointing at a deleted secret.
+/// One pooled connection, one short transaction, no network await inside it. A service without `shared_secret` is a plain
+/// `insert_service`.
+pub async fn insert_service_locking_secret(
+    pool: &PgPool,
+    n: &NewService,
+) -> Result<ServiceRow, StoreError> {
+    let Some(secret) = &n.shared_secret else {
+        return insert_service(pool, n).await;
+    };
+    let mut tx = pool.begin().await?;
+    let present: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM secret_meta WHERE owner_user_id IS NULL AND key = $1 FOR SHARE",
+    )
+    .bind(secret)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if present.is_none() {
+        return Err(StoreError::UnknownSecret);
+    }
+    let row = insert_service_on(&mut tx, n).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+async fn insert_service_on(
+    conn: &mut sqlx::PgConnection,
+    n: &NewService,
+) -> Result<ServiceRow, StoreError> {
     let sql = format!(
         "INSERT INTO service (name, owner_user_id, scope, host, port, path_prefix, position, shared_secret, status, \
                               origin_instance, origin_conversation, created_by) \
@@ -185,7 +224,7 @@ pub async fn insert_service(pool: &PgPool, n: &NewService) -> Result<ServiceRow,
         .bind(&n.origin_instance)
         .bind(&n.origin_conversation)
         .bind(&n.created_by)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| {
             if e.as_database_error()

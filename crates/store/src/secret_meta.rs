@@ -191,3 +191,33 @@ pub async fn services_referencing_shared_secret(
     .fetch_all(pool)
     .await?)
 }
+
+/// Serialises against `service::insert_service_locking_secret`: in ONE short transaction takes `FOR UPDATE` on the shared
+/// secret's row (waiting for any in-flight service insert that holds `FOR SHARE`), then lists the services referencing it
+/// with a fresh snapshot. With `delete_if_free` the row is also deleted when nothing references it. Returns the referencing
+/// ids (empty = free). No network await happens while the connection is held.
+pub async fn lock_shared_secret_refs(
+    pool: &PgPool,
+    key: &str,
+    delete_if_free: bool,
+) -> anyhow::Result<Vec<Uuid>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM secret_meta WHERE owner_user_id IS NULL AND key = $1 FOR UPDATE")
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let refs: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM service WHERE shared_secret = $1 ORDER BY created_at, id",
+    )
+    .bind(key)
+    .fetch_all(&mut *tx)
+    .await?;
+    if refs.is_empty() && delete_if_free {
+        sqlx::query("DELETE FROM secret_meta WHERE owner_user_id IS NULL AND key = $1")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(refs)
+}
