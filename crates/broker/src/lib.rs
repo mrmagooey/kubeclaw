@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod connect;
 pub mod dns_filter;
 pub mod proxy;
+pub mod service_policy;
 pub mod shutdown;
 pub mod token;
 pub mod websocket;
@@ -28,6 +29,7 @@ pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
 };
 pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
+pub use service_policy::ServicePolicy;
 pub use token::{
     within_token_budget, Claims, DelegationClaims, DelegationMode, GroupClaim, IdentityClaims,
     IdentityClaimsTooLarge, KeyRing, PrincipalClaims, VerifyingKeyRing, GATEWAY_AUDIENCE,
