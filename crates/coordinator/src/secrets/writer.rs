@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 pub use kubeclaw_broker::INTERNAL_TOKEN_HEADER;
 const INTERNAL_SECRETS_PATH: &str = "/internal/secrets";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most of a broker answer that is read (its real answers are a few bytes).
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretWriteError {
@@ -158,13 +160,23 @@ impl BrokerSecretWriter {
                 ))
             })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| {
+        // The broker's answers are tiny; cap what is read so a hostile or broken peer cannot make this buffer without bound.
+        let mut resp = resp;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             SecretWriteError::Unavailable(format!(
                 "reading the broker answer failed: {}",
                 e.without_url()
             ))
-        })?;
-        Ok((status, bytes.to_vec()))
+        })? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(SecretWriteError::Unavailable(
+                    "the broker answer is too large".to_string(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((status, bytes))
     }
 }
 
@@ -634,6 +646,59 @@ mod tests {
             };
             assert!(ok, "{status} {body}: {got:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_and_is_a_refusal() {
+        let target = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "version": 1 })),
+            )
+            .expect(0)
+            .mount(&target)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/internal/secrets", target.uri())),
+            )
+            .mount(&server)
+            .await;
+        let writer = BrokerSecretWriter::new(&server.uri(), KeyRing::generate("k1")).unwrap();
+        assert!(matches!(
+            writer
+                .put(None, "k", Zeroizing::new("v".to_string()), None)
+                .await,
+            Err(SecretWriteError::Refused(_))
+        ));
+        assert!(matches!(
+            writer.delete(None, "k").await,
+            Err(SecretWriteError::Refused(_))
+        ));
+        assert!(
+            target.received_requests().await.unwrap().is_empty(),
+            "the redirect target (and the token/value sent to it) was never contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_broker_answer_is_unavailable_not_buffered() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b'a'; MAX_RESPONSE_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        let writer = BrokerSecretWriter::new(&server.uri(), KeyRing::generate("k1")).unwrap();
+        assert!(matches!(
+            writer
+                .put(None, "k", Zeroizing::new("v".to_string()), None)
+                .await,
+            Err(SecretWriteError::Unavailable(_))
+        ));
     }
 
     #[tokio::test]

@@ -474,3 +474,71 @@ async fn p9_no_route_response_or_log_line_carries_the_value() {
     );
     assert!(!log.contains(SENTINEL), "a log line carried the value");
 }
+
+/// A metadata write that fails AFTER the backend accepted the value must not be a bare 500: the response says the value is stored
+/// and the request is retryable, the failure is logged (name and version, never the value), and the retry converges.
+#[tokio::test]
+async fn a_metadata_failure_after_a_successful_put_is_distinct_logged_and_retryable() {
+    let w = world().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION secret_meta_boom() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected metadata failure'; END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER secret_meta_boom BEFORE INSERT OR UPDATE ON secret_meta FOR EACH ROW EXECUTE FUNCTION secret_meta_boom();",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let r = w.put("stranded-key", SENTINEL).await;
+    assert_eq!(r.status(), 500);
+    let body = r.text().await.unwrap();
+    assert_eq!(body, kubeclaw_coordinator::admin::STRANDED_BODY);
+    assert!(!body.contains(SENTINEL));
+    assert!(
+        w.writer.contains(None, "stranded-key"),
+        "positive control: the backend really did accept the value"
+    );
+    assert_eq!(w.meta_rows().await, 0);
+    let log = String::from_utf8_lossy(&shared_log_buf().lock().unwrap()).to_string();
+    assert!(
+        log.contains("recording its metadata failed") && log.contains("stranded-key"),
+        "the stranded write is logged with its name"
+    );
+    assert!(!log.contains(SENTINEL));
+
+    sqlx::raw_sql("DROP TRIGGER secret_meta_boom ON secret_meta")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let retry = w.put("stranded-key", SENTINEL).await;
+    assert_eq!(retry.status(), 200, "the same request converges");
+    assert_eq!(w.meta_rows().await, 1);
+    assert_eq!(w.list().await["shared"][0]["name"], "stranded-key");
+}
+
+/// Concurrent register + put of one name must end consistent: whichever order they serialize in, the stored mode agrees with
+/// what the backend holds (a managed row iff the backend has the value).
+#[tokio::test]
+async fn concurrent_register_and_put_of_one_name_end_consistent() {
+    let w = world().await;
+    for round in 0..6 {
+        let name = format!("race-{round}");
+        let (a, b) = tokio::join!(w.put(&name, "v"), w.register(&name, "k8s:a#b"));
+        let (sa, sb) = (a.status().as_u16(), b.status().as_u16());
+        assert!(
+            (sa == 200 && sb == 409) || (sb == 201 && sa == 409),
+            "exactly one wins: put={sa} register={sb}"
+        );
+        let listed = w.list().await;
+        let row = listed["shared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name.as_str())
+            .expect("the name has a row");
+        let mode = row["mode"].as_str().unwrap().to_string();
+        assert_eq!(
+            w.writer.contains(None, &name),
+            mode == "managed",
+            "metadata mode {mode} must match the backend"
+        );
+    }
+}

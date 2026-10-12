@@ -1053,6 +1053,12 @@ fn quota_subject_request(
 /// to fail before sending.
 const MAX_SECRET_VALUE_BYTES: usize = 8192;
 
+/// The `PUT /admin/secrets/:name` body, serialized straight from the borrowed value (no intermediate JSON tree holding a copy).
+#[derive(serde::Serialize)]
+struct SecretValueBody<'a> {
+    value: &'a str,
+}
+
 /// Trims exactly one trailing newline (`\n` or `\r\n`) and nothing else, so a multi-line PEM keeps its inner newlines. Refuses an
 /// empty value and one over 8192 bytes. The result is `Zeroizing` so the CLI does not leave the value in freed memory.
 fn secret_value_from(raw: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
@@ -1068,22 +1074,43 @@ fn secret_value_from(raw: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
     Ok(zeroize::Zeroizing::new(trimmed.to_string()))
 }
 
+/// Reads at most `MAX_SECRET_VALUE_BYTES` plus an optional `\r\n` from `r` into a fixed, pre-sized zeroizing buffer (so nothing
+/// is reallocated and left behind), refusing anything longer WITHOUT reading the rest of an unbounded source.
+fn read_bounded(r: impl Read) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let cap = MAX_SECRET_VALUE_BYTES + 3;
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    r.take(cap as u64).read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        buf.len() <= MAX_SECRET_VALUE_BYTES + 2,
+        "the secret value is longer than {MAX_SECRET_VALUE_BYTES} bytes"
+    );
+    Ok(buf)
+}
+
 fn read_secret_value(source: &SecretValueSource) -> anyhow::Result<zeroize::Zeroizing<String>> {
     let raw = if source.from_stdin {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        zeroize::Zeroizing::new(buf)
+        read_bounded(std::io::stdin().lock())?
     } else {
         let path = source
             .from_file
             .as_ref()
             .expect("clap's required ArgGroup guarantees exactly one value source");
-        zeroize::Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("reading the secret value from {}", path.display()))?,
-        )
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("reading the secret value from {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("reading the secret value from {}", path.display()))?;
+        // /dev/zero, a FIFO or a directory is never a secret file; refuse before reading anything.
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        anyhow::ensure!(
+            meta.len() <= (MAX_SECRET_VALUE_BYTES + 2) as u64,
+            "the secret value is longer than {MAX_SECRET_VALUE_BYTES} bytes"
+        );
+        read_bounded(file)?
     };
-    secret_value_from(&raw)
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| anyhow::anyhow!("the secret value is not valid UTF-8"))?;
+    secret_value_from(text)
 }
 
 /// Explains the two answers specific to the secret routes; everything else is `rbac_error_message`. A body is never echoed
@@ -1986,7 +2013,9 @@ async fn run() -> anyhow::Result<()> {
                 let resp = client
                     .put(admin_url(&cli.url, &["secrets", &name])?)
                     .bearer_auth(&token)
-                    .json(&serde_json::json!({ "value": value.as_str() }))
+                    .json(&SecretValueBody {
+                        value: value.as_str(),
+                    })
                     .send()
                     .await?;
                 let status = resp.status();
@@ -3522,6 +3551,20 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn read_bounded_stops_at_the_cap_on_an_endless_source() {
+        // `repeat` never ends: reading it unbounded would hang or exhaust memory.
+        let err = read_bounded(std::io::repeat(b'a')).unwrap_err();
+        assert!(err.to_string().contains("longer than 8192 bytes"), "{err}");
+        // Exactly the limit, with and without the trailing CRLF, is accepted.
+        let mut at_limit = vec![b'a'; MAX_SECRET_VALUE_BYTES];
+        assert!(read_bounded(&at_limit[..]).is_ok());
+        at_limit.extend_from_slice(b"\r\n");
+        assert!(read_bounded(&at_limit[..]).is_ok());
+        at_limit.push(b'x');
+        assert!(read_bounded(&at_limit[..]).is_err());
     }
 
     #[test]

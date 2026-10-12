@@ -180,3 +180,96 @@ async fn an_empty_stdin_is_refused_before_any_request() {
     assert!(!out.status_ok);
     assert!(writer.calls().is_empty());
 }
+
+/// No server is listening: a refusal here that is the SIZE message (not a connection error) proves nothing was sent.
+const NO_SERVER: &str = "http://127.0.0.1:9";
+
+#[test]
+fn over_limit_stdin_is_refused_with_the_size_message_without_hanging() {
+    // 60 KB fits the pipe buffer, so the harness can write it all while the CLI stops reading at the cap.
+    let input = "a".repeat(60_000);
+    let out = run_cli(
+        &[
+            "--url",
+            NO_SERVER,
+            "secret",
+            "set",
+            "k",
+            "--from-stdin",
+            "--token",
+            "t",
+        ],
+        Some(&input),
+    );
+    assert!(!out.status_ok);
+    assert!(
+        out.stderr.contains("longer than 8192 bytes"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn over_limit_and_non_regular_files_are_refused_before_reading_or_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big");
+    std::fs::write(&big, "a".repeat(20_000)).unwrap();
+    let out = run_cli(
+        &[
+            "--url",
+            NO_SERVER,
+            "secret",
+            "set",
+            "k",
+            "--from-file",
+            big.to_str().unwrap(),
+            "--token",
+            "t",
+        ],
+        None,
+    );
+    assert!(!out.status_ok);
+    assert!(
+        out.stderr.contains("longer than 8192 bytes"),
+        "{}",
+        out.stderr
+    );
+
+    // An endless device must not be read at all.
+    let out = run_cli(
+        &[
+            "--url",
+            NO_SERVER,
+            "secret",
+            "set",
+            "k",
+            "--from-file",
+            "/dev/zero",
+            "--token",
+            "t",
+        ],
+        None,
+    );
+    assert!(!out.status_ok);
+    assert!(out.stderr.contains("not a regular file"), "{}", out.stderr);
+
+    // Positive control: a file exactly at the limit passes the size gate (and then fails only on the dead server).
+    let ok = dir.path().join("ok");
+    std::fs::write(&ok, "a".repeat(8192)).unwrap();
+    let out = run_cli(
+        &[
+            "--url",
+            NO_SERVER,
+            "secret",
+            "set",
+            "k",
+            "--from-file",
+            ok.to_str().unwrap(),
+            "--token",
+            "t",
+        ],
+        None,
+    );
+    assert!(!out.status_ok);
+    assert!(!out.stderr.contains("longer than"), "{}", out.stderr);
+}

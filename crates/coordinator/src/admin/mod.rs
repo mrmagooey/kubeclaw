@@ -39,6 +39,9 @@ pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 mod schedule_routes;
 mod secret_routes;
+/// Re-exported so the route test pins the distinct "stored, but metadata not recorded" body.
+#[doc(hidden)]
+pub use secret_routes::STRANDED_BODY;
 mod service_principal;
 mod service_token_routes;
 mod task_routes;
