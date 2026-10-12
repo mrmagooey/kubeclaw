@@ -77,9 +77,11 @@ async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceVie
     .map_err(fail)?
     .into_iter()
     .collect();
+    let service_ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
     let keys: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
-        "SELECT key, count(*) FROM secret_meta WHERE owner_user_id IS NOT NULL GROUP BY key",
+        "SELECT key, count(*) FROM secret_meta WHERE owner_user_id IS NOT NULL AND key = ANY($1) GROUP BY key",
     )
+    .bind(&service_ids)
     .fetch_all(pool)
     .await
     .map_err(fail)?

@@ -29,12 +29,39 @@ pub struct ServiceTarget {
 const MAX_URL_BYTES: usize = 2048;
 const MAX_PATH_PREFIX_BYTES: usize = 512;
 
+/// Checks that URL parsing would otherwise hide: an `@` anywhere in the authority (even an EMPTY userinfo, `https://@host`), and a
+/// `.` / `..` path segment in any spelling (`%2e`, `%2E`, `.%2e`, a backslash used as a separator), because `Url::parse` collapses
+/// those and the stored prefix would then differ from what the operator typed. Only looks at `https://` input; anything else is
+/// refused by the scheme check that follows.
+fn reject_raw_authority_and_dot_segments(raw: &str) -> Result<(), &'static str> {
+    let Some(rest) = raw
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &raw[8..])
+    else {
+        return Ok(());
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    if rest[..end].contains('@') {
+        return Err("the url must not contain credentials");
+    }
+    let path_end = rest[end..].find(['?', '#']).map_or(rest.len(), |i| end + i);
+    for seg in rest[end..path_end].split(['/', '\\']) {
+        let decoded = seg.replace("%2e", ".").replace("%2E", ".");
+        if decoded == "." || decoded == ".." {
+            return Err("the url path must not contain . or .. segments");
+        }
+    }
+    Ok(())
+}
+
 /// `https://host[:port][/path]`: https only, no userinfo, query or fragment, a DNS name by the broker's own rule `is_dns_name` (never an IP literal in any spelling the URL
 /// parser normalises: `127.1`, `0x7f.1`, `2130706433`, `[::1]`), a non-zero port, and a conservative path.
 pub fn parse_service_url(raw: &str) -> Result<ServiceTarget, &'static str> {
     if raw.len() > MAX_URL_BYTES {
         return Err("the url is too long");
     }
+    reject_raw_authority_and_dot_segments(raw)?;
     let url = reqwest::Url::parse(raw).map_err(|_| "the url is not valid")?;
     if url.scheme() != "https" {
         return Err("the url must use https");
@@ -205,6 +232,11 @@ mod tests {
         );
         let t = parse_service_url("https://api.acme.test/").unwrap();
         assert_eq!(t.path_prefix, "", "a bare slash is no prefix");
+        let t = parse_service_url("https://api.acme.test/v1/.hidden/a...b").unwrap();
+        assert_eq!(
+            t.path_prefix, "/v1/.hidden/a...b",
+            "dots inside a segment are fine"
+        );
         let t = parse_service_url("https://xn--bcher-kva.example/a").unwrap();
         assert_eq!(t.host, "xn--bcher-kva.example");
         let t = parse_service_url("https://bücher.example").unwrap();
@@ -242,6 +274,17 @@ mod tests {
             "https://api.acme.test//x",
             "https://api.acme.test/a b",
             "https://1.2.3.4.5",
+            "https://@api.acme.test",
+            "https://:@api.acme.test",
+            "https://api.acme.test/a/../b",
+            "https://api.acme.test/a/./b",
+            "https://api.acme.test/%2e%2e/b",
+            "https://api.acme.test/%2E%2E/b",
+            "https://api.acme.test/.%2e/b",
+            "https://api.acme.test/a/%2e",
+            "https://api.acme.test/a/..",
+            "https://api.acme.test\\..\\b",
+            "HTTPS://@api.acme.test",
         ] {
             assert!(parse_service_url(bad).is_err(), "{bad} must be refused");
         }

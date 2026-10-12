@@ -227,7 +227,7 @@ async fn hosts_must_be_dns_names_with_two_labels_and_a_shared_secret_must_be_a_l
 }
 
 #[tokio::test]
-async fn a_service_cannot_reference_an_external_secret_that_was_deleted_meanwhile() {
+async fn service_create_waits_for_the_secrets_row_lock_and_fails_if_the_secret_vanishes() {
     let w = world().await;
     w.secret("k").await;
     // The secret exists at the pre-check but is gone by the time the insert runs: simulate by deleting the row in a lock-holding tx.

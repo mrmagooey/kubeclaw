@@ -8,10 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{insert_user, seed_service, seed_shared_secret, seed_user_secret, SeedService};
+use common::{
+    insert_user, seed_fresh_user_secret, seed_service, seed_shared_secret, seed_user_secret,
+    SeedService,
+};
 use kubeclaw_broker::secrets::HostBinding;
 use kubeclaw_coordinator::secrets::lifecycle::{
     delete_service, reap_once, spawn_service_reaper_with_interval, LifecycleDeps, LifecycleError,
+    ReapReport, BATCH,
 };
 use kubeclaw_coordinator::secrets::writer::{FakeSecretWriter, SecretWriteError, SecretWriter};
 use sqlx::PgPool;
@@ -231,7 +235,11 @@ async fn the_reaper_retries_deleting_rows_until_the_backend_recovers() {
     w.writer
         .set_failure(Some(SecretWriteError::Unavailable("down".into())));
     let first = reap_once(&w.deps).await.unwrap();
-    assert_eq!(first.services_deleted, 0);
+    assert_eq!(
+        first,
+        ReapReport::default(),
+        "nothing to do: an active row is not the reaper's business"
+    );
     assert_eq!(
         w.service_status(id).await.as_deref(),
         Some("active"),
@@ -314,7 +322,13 @@ async fn the_reaper_removes_a_deleted_users_services_and_keys_backend_first() {
     w.writer
         .set_failure(Some(SecretWriteError::Unavailable("down".into())));
     let tick = reap_once(&w.deps).await.unwrap();
-    assert!(tick.failures >= 1, "{tick:?}");
+    // Phase (b) (the vanished user's two services) stops after its first Unavailable answer; phase (c) (their old keys) is a
+    // separate phase and stops after its own first one.
+    assert_eq!(tick.failures, 2, "one per phase, not one per row: {tick:?}");
+    assert_eq!(
+        w.writer.calls().iter().filter(|c| c.op == "delete").count(),
+        2
+    );
     assert!(w.writer.contains(Some(alice), &a.to_string()));
     assert!(w.service_status(a).await.is_some() && w.service_status(b).await.is_some());
 
@@ -462,4 +476,168 @@ async fn a_panicking_tick_does_not_kill_the_reaper_loop() {
         "the loop must survive the first panicking tick and finish the delete on the next"
     );
     assert!(writer.calls.load(Ordering::SeqCst) >= 2);
+}
+
+/// Fails (`Refused`, not `Unavailable`) for one poisoned owner, succeeds for everyone else; counts calls.
+struct PoisonOwner {
+    inner: FakeSecretWriter,
+    poison: Uuid,
+}
+
+#[async_trait]
+impl SecretWriter for PoisonOwner {
+    async fn put(
+        &self,
+        owner: Option<Uuid>,
+        key: &str,
+        value: Zeroizing<String>,
+        binding: Option<HostBinding>,
+    ) -> Result<u64, SecretWriteError> {
+        self.inner.put(owner, key, value, binding).await
+    }
+    async fn delete(&self, owner: Option<Uuid>, key: &str) -> Result<(), SecretWriteError> {
+        if owner == Some(self.poison) {
+            return Err(SecretWriteError::Refused("poisoned".into()));
+        }
+        self.inner.delete(owner, key).await
+    }
+}
+
+#[tokio::test]
+async fn more_than_a_batch_of_failing_rows_do_not_starve_a_healthy_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let poison = insert_user(&pool, "poison").await.0;
+    let healthy_owner = insert_user(&pool, "healthy").await.0;
+    let writer = Arc::new(PoisonOwner {
+        inner: FakeSecretWriter::new(),
+        poison,
+    });
+    let deps = LifecycleDeps {
+        pool: pool.clone(),
+        writer: writer.clone(),
+    };
+    for i in 0..(BATCH + 5) {
+        let id = Uuid::new_v4();
+        seed_service(
+            &pool,
+            &SeedService {
+                id,
+                name: &format!("p{i}"),
+                owner: Some(poison),
+                scope: "per_user",
+                status: "deleting",
+                shared_secret: None,
+            },
+        )
+        .await;
+        seed_user_secret(&pool, poison, &id.to_string()).await;
+    }
+    let healthy = Uuid::new_v4();
+    seed_service(
+        &pool,
+        &SeedService {
+            id: healthy,
+            name: "ok",
+            owner: Some(healthy_owner),
+            scope: "per_user",
+            status: "deleting",
+            shared_secret: None,
+        },
+    )
+    .await;
+    seed_user_secret(&pool, healthy_owner, &healthy.to_string()).await;
+    writer
+        .inner
+        .seed(Some(healthy_owner), &healthy.to_string(), "v", None);
+
+    let first = reap_once(&deps).await.unwrap();
+    assert_eq!(
+        (first.services_deleted, first.failures),
+        (0, BATCH as usize),
+        "{first:?}"
+    );
+    let second = reap_once(&deps).await.unwrap();
+    assert_eq!(
+        second.services_deleted, 1,
+        "the healthy row got its turn on the second tick: {second:?}"
+    );
+    assert_eq!(
+        second.failures,
+        BATCH as usize - 1,
+        "the batch is the 5 never-tried poison rows, the healthy row, then the least recently tried: {second:?}"
+    );
+    let left: Option<String> = sqlx::query_scalar("SELECT status FROM service WHERE id = $1")
+        .bind(healthy)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, None);
+    assert!(!writer
+        .inner
+        .contains(Some(healthy_owner), &healthy.to_string()));
+}
+
+#[tokio::test]
+async fn a_backend_down_tick_makes_one_delete_call_per_phase() {
+    let w = world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let gone = insert_user(&w.pool, "gone").await.0;
+    // Phase (a): three `deleting` services of a live user, each with a key.
+    for i in 0..3 {
+        let id = Uuid::new_v4();
+        seed_service(
+            &w.pool,
+            &SeedService {
+                id,
+                name: &format!("d{i}"),
+                owner: Some(alice),
+                scope: "per_user",
+                status: "deleting",
+                shared_secret: None,
+            },
+        )
+        .await;
+        w.key(alice, id).await;
+    }
+    // Phase (b): three active services of a user that is about to vanish.
+    for i in 0..3 {
+        w.own_service(gone, &format!("o{i}")).await;
+    }
+    sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+        .bind(gone)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // Phase (c): three old keys whose service never existed.
+    for _ in 0..3 {
+        w.key(alice, Uuid::new_v4()).await;
+    }
+    w.writer
+        .set_failure(Some(SecretWriteError::Unavailable("down".into())));
+    let tick = reap_once(&w.deps).await.unwrap();
+    let deletes = w.writer.calls().iter().filter(|c| c.op == "delete").count();
+    assert_eq!(deletes, 3, "one call per phase, not one per row: {tick:?}");
+    assert_eq!(tick.failures, 3, "{tick:?}");
+}
+
+#[tokio::test]
+async fn a_fresh_stray_key_is_not_swept_but_an_old_one_is() {
+    let w = world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let old_svc = Uuid::new_v4();
+    let fresh_svc = Uuid::new_v4();
+    // Neither service row exists. The fresh key models "key written, service row not yet committed".
+    seed_user_secret(&w.pool, alice, &old_svc.to_string()).await;
+    w.writer.seed(Some(alice), &old_svc.to_string(), "v", None);
+    seed_fresh_user_secret(&w.pool, alice, &fresh_svc.to_string()).await;
+    w.writer
+        .seed(Some(alice), &fresh_svc.to_string(), "v", None);
+    let tick = reap_once(&w.deps).await.unwrap();
+    assert_eq!(tick.orphan_secrets, 1, "{tick:?}");
+    assert!(!w.writer.contains(Some(alice), &old_svc.to_string()));
+    assert!(
+        w.writer.contains(Some(alice), &fresh_svc.to_string()),
+        "inside the grace window"
+    );
+    assert_eq!(w.meta_count().await, 1);
 }

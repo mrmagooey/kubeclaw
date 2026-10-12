@@ -17,7 +17,9 @@ use super::writer::{SecretWriteError, SecretWriter};
 /// How often `spawn_service_reaper` ticks (spec section 5.6).
 pub const REAPER_INTERVAL: Duration = Duration::from_secs(60);
 /// At most this many rows of each kind are handled per tick, so one tick stays short under a large backlog.
-const BATCH: i64 = 100;
+pub const BATCH: i64 = 100;
+/// A user key younger than this is never swept as a stray (see the contract in `reap_once`).
+const STRAY_GRACE: Duration = Duration::from_secs(10 * 60);
 
 const ALL_STATUSES: &[ServiceStatus] = &[
     ServiceStatus::Pending,
@@ -138,29 +140,48 @@ impl ReapReport {
     }
 }
 
+/// True when the whole backend is unreachable: no point in making more calls this phase.
+fn backend_down(e: &LifecycleError) -> bool {
+    matches!(e, LifecycleError::Backend(SecretWriteError::Unavailable(_)))
+}
+
 /// One reaper pass: (a) retry every `deleting` service, (b) delete the services of users that no longer exist, (c) delete user keys
-/// whose service or owner is gone. Each item is independent: one failure is counted and the pass continues.
+/// whose service or owner is gone. Each item is independent: one failure is counted and the phase continues, EXCEPT that a phase
+/// stops at the first `Unavailable` backend answer (the backend is down; 100 more calls would only fail slowly).
+///
+/// Poison rows: every selection is ordered least-recently-attempted first, and every failed attempt moves the row to the back
+/// (`delete_service` touches `service.updated_at` before it calls the backend; a failed stray key gets its `secret_meta.updated_at`
+/// touched), so rows that keep failing rotate behind healthy ones instead of filling every batch forever.
 pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleError> {
     let mut report = ReapReport::default();
 
-    let deleting = service::list_services(&deps.pool, None, Some(ServiceStatus::Deleting))
-        .await
-        .map_err(store)?;
-    for row in deleting.into_iter().take(BATCH as usize) {
-        match delete_service(deps, row.id).await {
+    let deleting: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM service WHERE status = 'deleting' ORDER BY updated_at, id LIMIT $1",
+    )
+    .bind(BATCH)
+    .fetch_all(&deps.pool)
+    .await
+    .map_err(store)?;
+    for id in deleting {
+        match delete_service(deps, id).await {
             Ok(()) => report.services_deleted += 1,
             Err(LifecycleError::NotFound) => {}
             Err(e) => {
                 report.failures += 1;
-                tracing::warn!(service = %row.id, error = %e, "service reaper: delete not finished; will retry");
+                tracing::warn!(service = %id, error = %e, "service reaper: delete not finished; will retry");
+                if backend_down(&e) {
+                    break;
+                }
             }
         }
     }
 
+    // A failed attempt marks the row `deleting` (and touches it), so it moves to phase (a) of the next tick, behind older rows.
     let orphaned: Vec<Uuid> = sqlx::query_scalar(
         r#"SELECT s.id FROM service s
            WHERE s.owner_user_id IS NOT NULL AND s.status <> 'deleting'
              AND NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id = s.owner_user_id)
+           ORDER BY s.updated_at, s.id
            LIMIT $1"#,
     )
     .bind(BATCH)
@@ -174,18 +195,28 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
             Err(e) => {
                 report.failures += 1;
                 tracing::warn!(service = %id, error = %e, "service reaper: deleting an orphaned service failed; will retry");
+                if backend_down(&e) {
+                    break;
+                }
             }
         }
     }
 
+    // CONTRACT: a key's service row must be COMMITTED before the key is written (Task 9's store flow creates the service first).
+    // This sweep deletes any user key with no service row or no owner, so a key written before its service row would be reaped
+    // while the service is still being created. The grace window is only a backstop for that ordering (and for clock skew), not a
+    // substitute for it.
     let stray: Vec<(Uuid, String)> = sqlx::query_as(
         r#"SELECT m.owner_user_id, m.key FROM secret_meta m
            WHERE m.owner_user_id IS NOT NULL
+             AND m.updated_at < now() - make_interval(secs => $2)
              AND (NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id = m.owner_user_id)
                   OR NOT EXISTS (SELECT 1 FROM service s WHERE s.id::text = m.key))
+           ORDER BY m.updated_at, m.owner_user_id, m.key
            LIMIT $1"#,
     )
     .bind(BATCH)
+    .bind(STRAY_GRACE.as_secs_f64())
     .fetch_all(&deps.pool)
     .await
     .map_err(store)?;
@@ -205,6 +236,17 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
             Err(e) => {
                 report.failures += 1;
                 tracing::warn!(owner = %owner, key = %key, error = %e, "service reaper: deleting an orphaned user key failed; will retry");
+                if backend_down(&e) {
+                    break;
+                }
+                // The key itself is the problem: send it to the back (it re-enters after the grace window).
+                let _ = sqlx::query(
+                    "UPDATE secret_meta SET updated_at = now() WHERE owner_user_id = $1 AND key = $2",
+                )
+                .bind(owner)
+                .bind(&key)
+                .execute(&deps.pool)
+                .await;
             }
         }
     }

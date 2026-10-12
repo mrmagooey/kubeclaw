@@ -470,12 +470,22 @@ pub async fn seed_service(pool: &PgPool, s: &SeedService<'_>) {
 
 /// A `secret_meta` row for a user-owned key (`key` = the service uuid text).
 pub async fn seed_user_secret(pool: &PgPool, owner: Uuid, key: &str) {
+    seed_user_secret_aged(pool, owner, key, 3600).await
+}
+
+/// A user key written just now: inside the reaper's stray-key grace window.
+pub async fn seed_fresh_user_secret(pool: &PgPool, owner: Uuid, key: &str) {
+    seed_user_secret_aged(pool, owner, key, 0).await
+}
+
+async fn seed_user_secret_aged(pool: &PgPool, owner: Uuid, key: &str, age_secs: i32) {
     sqlx::query(
         "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
-         VALUES ($1, $2, 'managed', NULL, 1, now(), 'test')",
+         VALUES ($1, $2, 'managed', NULL, 1, now() - make_interval(secs => $3), 'test')",
     )
     .bind(owner)
     .bind(key)
+    .bind(f64::from(age_secs))
     .execute(pool)
     .await
     .expect("insert secret_meta");
