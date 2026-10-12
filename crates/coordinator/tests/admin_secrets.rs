@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{grant_role, http_login, shared_log_buf, spawn_admin_server_with_secrets};
-use kubeclaw_coordinator::secrets::writer::{FakeSecretWriter, SecretWriteError};
+use kubeclaw_coordinator::secrets::writer::{FakeSecretWriter, SecretWriteError, SecretWriter};
 use kubeclaw_coordinator::secrets::{BackendKind, SecretsConfig, VaultManagedArea};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -514,31 +514,115 @@ async fn a_metadata_failure_after_a_successful_put_is_distinct_logged_and_retrya
     assert_eq!(w.list().await["shared"][0]["name"], "stranded-key");
 }
 
-/// Concurrent register + put of one name must end consistent: whichever order they serialize in, the stored mode agrees with
-/// what the backend holds (a managed row iff the backend has the value).
-#[tokio::test]
-async fn concurrent_register_and_put_of_one_name_end_consistent() {
-    let w = world().await;
-    for round in 0..6 {
-        let name = format!("race-{round}");
-        let (a, b) = tokio::join!(w.put(&name, "v"), w.register(&name, "k8s:a#b"));
-        let (sa, sb) = (a.status().as_u16(), b.status().as_u16());
-        assert!(
-            (sa == 200 && sb == 409) || (sb == 201 && sa == 409),
-            "exactly one wins: put={sa} register={sb}"
-        );
-        let listed = w.list().await;
-        let row = listed["shared"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["name"] == name.as_str())
-            .expect("the name has a row");
-        let mode = row["mode"].as_str().unwrap().to_string();
-        assert_eq!(
-            w.writer.contains(None, &name),
-            mode == "managed",
-            "metadata mode {mode} must match the backend"
-        );
+/// A writer that, while the backend write is "in flight", lets an external register for the same name commit: exactly the
+/// interleaving the pre-check cannot see. Delegates the actual put to the fake.
+struct RacingWriter {
+    inner: FakeSecretWriter,
+    pool: PgPool,
+}
+
+#[async_trait::async_trait]
+impl SecretWriter for RacingWriter {
+    async fn put(
+        &self,
+        owner: Option<Uuid>,
+        key: &str,
+        value: zeroize::Zeroizing<String>,
+        binding: Option<kubeclaw_broker::secrets::HostBinding>,
+    ) -> Result<u64, SecretWriteError> {
+        let v = self.inner.put(owner, key, value, binding).await?;
+        kubeclaw_store::secret_meta::upsert_external_secret_meta(
+            &self.pool,
+            key,
+            "k8s:raced#k",
+            "admin:racer",
+        )
+        .await
+        .unwrap()
+        .expect("the racer registers first");
+        Ok(v)
     }
+    async fn delete(&self, owner: Option<Uuid>, key: &str) -> Result<(), SecretWriteError> {
+        self.inner.delete(owner, key).await
+    }
+}
+
+#[tokio::test]
+async fn a_put_losing_the_race_to_an_external_register_is_a_409_and_logged_and_leaves_the_pointer()
+{
+    shared_log_buf();
+    let (pool, _guard) = kubeclaw_test_support::fresh_db().await;
+    let admin = insert_local_user(&pool, "root", PW).await;
+    grant_role(&pool, "user", &admin.to_string(), "admin", "admin:secrets").await;
+    let writer = Arc::new(RacingWriter {
+        inner: FakeSecretWriter::new(),
+        pool: pool.clone(),
+    });
+    let addr =
+        spawn_admin_server_with_secrets(pool.clone(), writer.clone(), cfg(BackendKind::Kubernetes))
+            .await;
+    let token = http_login(addr, "root", PW).await;
+    let r = reqwest::Client::new()
+        .put(format!("http://{addr}/admin/secrets/raced-name"))
+        .bearer_auth(&token)
+        .json(&json!({ "value": SENTINEL }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("external reference"));
+    assert!(
+        writer.inner.contains(None, "raced-name"),
+        "positive control: the backend write already happened before the conflict was detected"
+    );
+    let meta = kubeclaw_store::secret_meta::get_secret_meta(&pool, None, "raced-name")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.mode, kubeclaw_store::secret_meta::SecretMode::External);
+    assert_eq!(meta.external_ref.as_deref(), Some("k8s:raced#k"));
+    let log = String::from_utf8_lossy(&shared_log_buf().lock().unwrap()).to_string();
+    assert!(
+        log.contains("may now be orphaned") && log.contains("raced-name"),
+        "the orphan risk is logged"
+    );
+    assert!(!log.contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn registering_over_a_managed_secret_is_a_409_and_changes_nothing() {
+    let w = world().await;
+    assert_eq!(w.put("m", "v").await.status(), 200);
+    assert_eq!(w.register("m", "k8s:a#b").await.status(), 409);
+    let row = &w.list().await["shared"][0];
+    assert_eq!(row["mode"], "managed");
+    assert_eq!(row["version"], 1);
+}
+
+/// Mutations never pin a connection beyond their own work: a burst well above the pool size on one name and on many names
+/// all complete (no lock waits, no pool starvation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_concurrent_puts_completes_on_one_name_and_on_many() {
+    let w = world().await;
+    let w = &w;
+    let same: Vec<_> = (0..16)
+        .map(|i| async move { w.put("burst", &format!("v{i}")).await })
+        .collect();
+    let many: Vec<_> = (0..16)
+        .map(|i| async move { w.put(&format!("burst-{i}"), "v").await })
+        .collect();
+    let all = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        let (a, b) = tokio::join!(
+            futures::future::join_all(same),
+            futures::future::join_all(many)
+        );
+        a.into_iter()
+            .chain(b)
+            .map(|r| r.status().as_u16())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .expect("the burst must not stall");
+    assert!(all.iter().all(|s| *s == 200), "{all:?}");
+    assert_eq!(w.list().await["shared"].as_array().unwrap().len(), 17);
 }

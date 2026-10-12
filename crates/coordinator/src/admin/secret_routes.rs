@@ -42,54 +42,13 @@ fn db_err<E: std::fmt::Display>(what: &'static str, name: &str, e: E) -> (Status
 
 /// The backend accepted a write but the metadata row could not be recorded. The writer is idempotent, so repeating the same
 /// request converges; the body says so instead of leaving the operator with an unexplained 500.
+const EXTERNAL_NAME_MSG: &str = "this name is registered as an external reference; delete it first";
+
 pub const STRANDED_BODY: &str = "stored, but metadata was not recorded; retry the same request";
 
 fn stranded<E: std::fmt::Display>(name: &str, version: u64, e: E) -> (StatusCode, String) {
     tracing::error!(error = %e, name = %name, version, "admin secret put: the backend accepted the value but recording its metadata failed");
     (StatusCode::INTERNAL_SERVER_ERROR, STRANDED_BODY.to_string())
-}
-
-/// Releases the Postgres session lock on every path. If the request future is dropped mid-flight (client disconnect) the
-/// connection still holds the lock, so it is detached and closed rather than returned to the pool.
-struct NameLock(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
-
-impl Drop for NameLock {
-    fn drop(&mut self) {
-        if let Some(conn) = self.0.take() {
-            drop(conn.detach());
-        }
-    }
-}
-
-/// Serializes every mutation of one secret name (`pg_advisory_lock(hashtext('secret:<name>'))`), so a concurrent register and
-/// put cannot leave an external pointer over a managed value. Held on a dedicated pooled connection for the whole operation.
-async fn with_name_lock<T>(
-    pool: &sqlx::PgPool,
-    name: &str,
-    work: impl std::future::Future<Output = Result<T, (StatusCode, String)>>,
-) -> Result<T, (StatusCode, String)> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|e| db_err("acquiring the name lock connection", name, e))?;
-    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
-        .bind(format!("secret:{name}"))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| db_err("taking the name lock", name, e))?;
-    let mut guard = NameLock(Some(conn));
-    let out = work.await;
-    let mut conn = guard.0.take().expect("set above");
-    let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
-        .bind(format!("secret:{name}"))
-        .execute(&mut *conn)
-        .await;
-    if unlocked.is_ok() {
-        drop(conn); // back to the pool, lock released
-    } else {
-        drop(conn.detach()); // closing the session releases the lock
-    }
-    out
 }
 
 /// `^[a-z0-9][a-z0-9_-]{0,62}$`: safe as a Kubernetes object-name component, a Vault path segment and a metadata key.
@@ -183,45 +142,50 @@ pub async fn put_secret_route(
             format!("a secret value must be 1..={MAX_SECRET_VALUE_BYTES} bytes"),
         ));
     }
-    with_name_lock(&state.pool, &name, async {
-        let existing = secret_meta::get_secret_meta(&state.pool, None, &name)
-            .await
-            .map_err(|e| db_err("reading secret metadata", &name, e))?;
-        if matches!(&existing, Some(m) if matches!(m.mode, SecretMode::External)) {
-            return Err((
-                StatusCode::CONFLICT,
-                "this name is an external reference; delete it first".to_string(),
-            ));
-        }
-        let version = state
-            .secret_writer
-            .put(None, &name, body.value.clone(), None)
-            .await
-            .map_err(|e| write_error(&e))?;
-        // From here the backend holds the new value: any failure must say so (and be retryable), not be a bare 500.
-        let version_i = i64::try_from(version).map_err(|e| stranded(&name, version, e))?;
-        secret_meta::upsert_secret_meta(
-            &state.pool,
-            &SecretMetaRow {
-                owner_user_id: None,
-                key: name.clone(),
-                mode: SecretMode::Managed,
-                external_ref: None,
-                version: version_i,
-                updated_at: chrono::Utc::now(),
-                updated_by: format!("admin:{}", principal.0),
-            },
-        )
+    let existing = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
-        .map_err(|e| stranded(&name, version, e))?;
-        tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "put", version = version_i, "admin secret put");
-        audit(&state, principal, &name, &format!("put version={version_i}")).await;
-        Ok(Json(SecretWritten {
-            name: name.clone(),
+        .map_err(|e| db_err("reading secret metadata", &name, e))?;
+    if matches!(&existing, Some(m) if matches!(m.mode, SecretMode::External)) {
+        return Err((StatusCode::CONFLICT, EXTERNAL_NAME_MSG.to_string()));
+    }
+    let version = state
+        .secret_writer
+        .put(None, &name, body.value.clone(), None)
+        .await
+        .map_err(|e| write_error(&e))?;
+    // From here the backend holds the new value: any failure must say so (and be retryable), not be a bare 500.
+    let version_i = i64::try_from(version).map_err(|e| stranded(&name, version, e))?;
+    // The conditional upsert is the race backstop for the pre-check above: it writes only over a managed row or a new name.
+    let recorded = secret_meta::upsert_managed_secret_meta(
+        &state.pool,
+        &SecretMetaRow {
+            owner_user_id: None,
+            key: name.clone(),
+            mode: SecretMode::Managed,
+            external_ref: None,
             version: version_i,
-        }))
-    })
+            updated_at: chrono::Utc::now(),
+            updated_by: format!("admin:{}", principal.0),
+        },
+    )
     .await
+    .map_err(|e| stranded(&name, version, e))?;
+    if !recorded {
+        tracing::warn!(name = %name, "admin secret put: the name was registered as an external reference while the write was in flight; the managed backend value may now be orphaned");
+        return Err((StatusCode::CONFLICT, EXTERNAL_NAME_MSG.to_string()));
+    }
+    tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "put", version = version_i, "admin secret put");
+    audit(
+        &state,
+        principal,
+        &name,
+        &format!("put version={version_i}"),
+    )
+    .await;
+    Ok(Json(SecretWritten {
+        name,
+        version: version_i,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -249,48 +213,41 @@ pub async fn register_secret_route(
     }
     check_external_ref(&state.secrets, &body.external_ref)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
-    let name = body.name.clone();
-    with_name_lock(&state.pool, &name, async {
-        let existing = secret_meta::get_secret_meta(&state.pool, None, &name)
-            .await
-            .map_err(|e| db_err("reading secret metadata", &name, e))?;
-        if matches!(&existing, Some(m) if matches!(m.mode, SecretMode::Managed)) {
-            return Err((
-                StatusCode::CONFLICT,
-                "this name is a managed secret; delete it first".to_string(),
-            ));
-        }
-        let version = existing.as_ref().map(|m| m.version + 1).unwrap_or(1);
-        secret_meta::upsert_secret_meta(
-            &state.pool,
-            &SecretMetaRow {
-                owner_user_id: None,
-                key: name.clone(),
-                mode: SecretMode::External,
-                external_ref: Some(body.external_ref.clone()),
-                version,
-                updated_at: chrono::Utc::now(),
-                updated_by: format!("admin:{}", principal.0),
-            },
-        )
-        .await
-        .map_err(|e| db_err("recording the external pointer", &name, e))?;
-        tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "register", version, "admin secret register");
-        audit(&state, principal, &name, &format!("register version={version}")).await;
-        let status = if existing.is_some() {
-            StatusCode::OK
-        } else {
-            StatusCode::CREATED
-        };
-        Ok((
-            status,
-            Json(SecretWritten {
-                name: name.clone(),
-                version,
-            }),
-        ))
-    })
+    // One atomic statement: a new name or an existing external pointer is written; a managed secret owns the name -> 409.
+    let Some((created, version)) = secret_meta::upsert_external_secret_meta(
+        &state.pool,
+        &body.name,
+        &body.external_ref,
+        &format!("admin:{}", principal.0),
+    )
     .await
+    .map_err(|e| db_err("recording the external pointer", &body.name, e))?
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            "this name is a managed secret; delete it first".to_string(),
+        ));
+    };
+    tracing::info!(admin = %principal.0, kind = "secret", name = %body.name, action = "register", version, "admin secret register");
+    audit(
+        &state,
+        principal,
+        &body.name,
+        &format!("register version={version}"),
+    )
+    .await;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(SecretWritten {
+            name: body.name,
+            version,
+        }),
+    ))
 }
 
 /// `DELETE /admin/secrets/:name`. 404 when unknown; 409 while any service references the secret; a managed secret is deleted from the
@@ -306,39 +263,36 @@ pub async fn delete_secret_route(
     require_admin_grant(state.policy.as_ref(), principal, GRANT)
         .await
         .map_err(no_body)?;
-    with_name_lock(&state.pool, &name, async {
-        let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
+    let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
+        .await
+        .map_err(|e| db_err("reading secret metadata", &name, e))?
+    else {
+        return Err(no_body(StatusCode::NOT_FOUND));
+    };
+    let referencing = secret_meta::services_referencing_shared_secret(&state.pool, &name)
+        .await
+        .map_err(|e| db_err("looking up referencing services", &name, e))?;
+    if !referencing.is_empty() {
+        let ids: Vec<String> = referencing.iter().map(|id| id.to_string()).collect();
+        return Err((
+            StatusCode::CONFLICT,
+            format!("referenced by service(s): {}", ids.join(", ")),
+        ));
+    }
+    if matches!(meta.mode, SecretMode::Managed) {
+        state
+            .secret_writer
+            .delete(None, &name)
             .await
-            .map_err(|e| db_err("reading secret metadata", &name, e))?
-        else {
-            return Err(no_body(StatusCode::NOT_FOUND));
-        };
-        let referencing = secret_meta::services_referencing_shared_secret(&state.pool, &name)
-            .await
-            .map_err(|e| db_err("looking up referencing services", &name, e))?;
-        if !referencing.is_empty() {
-            let ids: Vec<String> = referencing.iter().map(|id| id.to_string()).collect();
-            return Err((
-                StatusCode::CONFLICT,
-                format!("referenced by service(s): {}", ids.join(", ")),
-            ));
-        }
-        if matches!(meta.mode, SecretMode::Managed) {
-            state
-                .secret_writer
-                .delete(None, &name)
-                .await
-                .map_err(|e| write_error(&e))?;
-        }
-        // The backend value is gone; if this fails the row remains and repeating the delete converges (the delete is idempotent).
-        secret_meta::delete_secret_meta(&state.pool, None, &name)
-            .await
-            .map_err(|e| db_err("deleting secret metadata", &name, e))?;
-        tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "delete", "admin secret delete");
-        audit(&state, principal, &name, "delete").await;
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
+            .map_err(|e| write_error(&e))?;
+    }
+    // The backend value is gone; if this fails the row remains and repeating the delete converges (the delete is idempotent).
+    secret_meta::delete_secret_meta(&state.pool, None, &name)
+        .await
+        .map_err(|e| db_err("deleting secret metadata", &name, e))?;
+    tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "delete", "admin secret delete");
+    audit(&state, principal, &name, "delete").await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]

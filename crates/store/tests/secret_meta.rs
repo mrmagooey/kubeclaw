@@ -232,3 +232,76 @@ async fn services_referencing_shared_secret_lists_every_service_using_the_key() 
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn managed_upsert_never_overwrites_an_external_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    assert!(upsert_managed_secret_meta(&pool, &managed(None, "k", 1))
+        .await
+        .unwrap());
+    assert!(
+        upsert_managed_secret_meta(&pool, &managed(None, "k", 2))
+            .await
+            .unwrap(),
+        "a managed row updates in place"
+    );
+    assert_eq!(
+        get_secret_meta(&pool, None, "k")
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        2
+    );
+
+    upsert_external_secret_meta(&pool, "e", "k8s:a#b", "admin:root")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !upsert_managed_secret_meta(&pool, &managed(None, "e", 5))
+            .await
+            .unwrap(),
+        "an external pointer owns the name"
+    );
+    let e = get_secret_meta(&pool, None, "e").await.unwrap().unwrap();
+    assert_eq!(e.mode, SecretMode::External);
+    assert_eq!(e.external_ref.as_deref(), Some("k8s:a#b"));
+}
+
+#[tokio::test]
+async fn external_upsert_creates_bumps_and_never_overwrites_a_managed_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    assert_eq!(
+        upsert_external_secret_meta(&pool, "e", "k8s:a#b", "admin:root")
+            .await
+            .unwrap(),
+        Some((true, 1))
+    );
+    assert_eq!(
+        upsert_external_secret_meta(&pool, "e", "k8s:c#d", "admin:root")
+            .await
+            .unwrap(),
+        Some((false, 2))
+    );
+    assert_eq!(
+        get_secret_meta(&pool, None, "e")
+            .await
+            .unwrap()
+            .unwrap()
+            .external_ref
+            .as_deref(),
+        Some("k8s:c#d")
+    );
+    upsert_managed_secret_meta(&pool, &managed(None, "m", 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        upsert_external_secret_meta(&pool, "m", "k8s:a#b", "admin:root")
+            .await
+            .unwrap(),
+        None
+    );
+    let m = get_secret_meta(&pool, None, "m").await.unwrap().unwrap();
+    assert_eq!((m.mode, m.version), (SecretMode::Managed, 3));
+}

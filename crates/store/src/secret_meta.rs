@@ -77,6 +77,55 @@ pub async fn upsert_secret_meta(pool: &PgPool, row: &SecretMetaRow) -> anyhow::R
     Ok(())
 }
 
+/// Writes a MANAGED row only if the (owner, key) is new or already managed. `false` = an external pointer owns the name and
+/// nothing was written: the database-atomic backstop for a managed put racing an external register.
+pub async fn upsert_managed_secret_meta(
+    pool: &PgPool,
+    row: &SecretMetaRow,
+) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES ($1, $2, 'managed', NULL, $3, now(), $4) \
+         ON CONFLICT ON CONSTRAINT secret_meta_owner_key_uq DO UPDATE SET \
+             version = EXCLUDED.version, updated_at = now(), updated_by = EXCLUDED.updated_by \
+         WHERE secret_meta.mode = 'managed'",
+    )
+    .bind(row.owner_user_id)
+    .bind(&row.key)
+    .bind(row.version)
+    .bind(&row.updated_by)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n > 0)
+}
+
+/// Registers (or re-points) a SHARED external row. Only a new name or an existing external row is written; `None` means a
+/// managed secret owns the name and nothing changed. `Some((created, version))`: the version is `1` for a new row, otherwise
+/// the previous version plus one, computed in SQL so concurrent re-registers cannot reuse one.
+pub async fn upsert_external_secret_meta(
+    pool: &PgPool,
+    key: &str,
+    external_ref: &str,
+    updated_by: &str,
+) -> anyhow::Result<Option<(bool, i64)>> {
+    let row: Option<(bool, i64)> = sqlx::query_as(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES (NULL, $1, 'external', $2, 1, now(), $3) \
+         ON CONFLICT ON CONSTRAINT secret_meta_owner_key_uq DO UPDATE SET \
+             external_ref = EXCLUDED.external_ref, version = secret_meta.version + 1, \
+             updated_at = now(), updated_by = EXCLUDED.updated_by \
+         WHERE secret_meta.mode = 'external' \
+         RETURNING (xmax = 0) AS created, version",
+    )
+    .bind(key)
+    .bind(external_ref)
+    .bind(updated_by)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 pub async fn get_secret_meta(
     pool: &PgPool,
     owner: Option<Uuid>,
