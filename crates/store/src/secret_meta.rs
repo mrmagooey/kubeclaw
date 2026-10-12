@@ -35,7 +35,7 @@ pub struct SecretMetaRow {
     pub mode: SecretMode,
     pub external_ref: Option<String>,
     pub version: i64,
-    /// Read-only: `upsert_secret_meta` stamps `now()` itself and ignores this field.
+    /// Read-only: the upsert functions stamp `now()` themselves and ignore this field.
     pub updated_at: DateTime<Utc>,
     pub updated_by: String,
 }
@@ -54,27 +54,6 @@ fn from_row(r: &PgRow) -> Result<SecretMetaRow, sqlx::Error> {
         updated_at: r.try_get("updated_at")?,
         updated_by: r.try_get("updated_by")?,
     })
-}
-
-/// Inserts the row or replaces the existing (owner, key) row wholesale. The arbiter is the named constraint because
-/// the unique key is `NULLS NOT DISTINCT` (one shared row per key).
-pub async fn upsert_secret_meta(pool: &PgPool, row: &SecretMetaRow) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
-         VALUES ($1, $2, $3, $4, $5, now(), $6) \
-         ON CONFLICT ON CONSTRAINT secret_meta_owner_key_uq DO UPDATE SET \
-             mode = EXCLUDED.mode, external_ref = EXCLUDED.external_ref, version = EXCLUDED.version, \
-             updated_at = now(), updated_by = EXCLUDED.updated_by",
-    )
-    .bind(row.owner_user_id)
-    .bind(&row.key)
-    .bind(row.mode.as_str())
-    .bind(&row.external_ref)
-    .bind(row.version)
-    .bind(&row.updated_by)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Writes a MANAGED row only if the (owner, key) is new or already managed. `false` = an external pointer owns the name and

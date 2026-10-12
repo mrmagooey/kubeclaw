@@ -5,6 +5,27 @@ use kubeclaw_test_support::fixtures::insert_user;
 use serde_json::json;
 use uuid::Uuid;
 
+/// Test-only: inserts the row or replaces the existing (owner, key) row wholesale. The arbiter is the named constraint because
+/// the unique key is `NULLS NOT DISTINCT` (one shared row per key).
+async fn upsert_secret_meta(pool: &sqlx::PgPool, row: &SecretMetaRow) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES ($1, $2, $3, $4, $5, now(), $6) \
+         ON CONFLICT ON CONSTRAINT secret_meta_owner_key_uq DO UPDATE SET \
+             mode = EXCLUDED.mode, external_ref = EXCLUDED.external_ref, version = EXCLUDED.version, \
+             updated_at = now(), updated_by = EXCLUDED.updated_by",
+    )
+    .bind(row.owner_user_id)
+    .bind(&row.key)
+    .bind(row.mode.as_str())
+    .bind(&row.external_ref)
+    .bind(row.version)
+    .bind(&row.updated_by)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 fn managed(owner: Option<Uuid>, key: &str, version: i64) -> SecretMetaRow {
     SecretMetaRow {
         owner_user_id: owner,

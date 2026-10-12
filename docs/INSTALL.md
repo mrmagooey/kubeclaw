@@ -1408,7 +1408,7 @@ use managed secrets.
 |---|---|---|---|
 | `KUBECLAW_SECRET_BACKEND` | broker **and** coordinator | `file` | `file`, `kubernetes` or `vault`. An unknown value is a startup error, never `file`. Set it identically on both: the coordinator uses it to refuse external references the broker could not read |
 | `KUBECLAW_SECRET_CACHE_SECONDS` | broker | `60` (max `3600`, `0` = off) | TTL cache for shared managed and external values only; per-user values are read from the backend on every request; the broker's own writes invalidate |
-| `KUBECLAW_VAULT_ADDR` | broker | none (required for `vault`) | Vault address; plain `http` is accepted only for loopback and in-cluster names |
+| `KUBECLAW_VAULT_ADDR` | broker | none (required for `vault`) | Vault address; use `https` in production (plain `http` is accepted only for loopback and in-cluster names) |
 | `KUBECLAW_VAULT_ROLE` | broker | none | Vault Kubernetes-auth role for the broker ServiceAccount; set exactly one of this and `KUBECLAW_VAULT_TOKEN_FILE` |
 | `KUBECLAW_VAULT_TOKEN_FILE` | broker | none | token auth instead of Kubernetes auth (for example a Vault Agent sink); re-read on a 403 |
 | `KUBECLAW_VAULT_KV_MOUNT` | broker, coordinator | broker `secret`; **coordinator: required for `vault`** | KV v2 mount name |
@@ -1517,9 +1517,11 @@ backend is unreachable (check the Vault address, role, and the component's API e
 ```bash
 kubectl -n kubeclaw logs deploy/broker      | grep 'dynamic services:'      # ... user-owned services ENABLED host_patterns=[...]
 kubectl -n kubeclaw logs deploy/coordinator | grep 'boundary policy'        # ... boundary policy present: user services follow the grants
-kubeclaw-admin service add smoke-svc --url https://api.example.com --auth bearer --secret github-shared
+printf %s "smoke-test-value" | kubeclaw-admin secret set smoke --from-stdin
+kubeclaw-admin service add smoke-svc --url https://api.example.com --auth bearer --secret smoke
 kubeclaw-admin service ls --operator
 kubeclaw-admin service rm <id>
+kubeclaw-admin secret rm smoke
 ```
 
 "DISABLED" / "file absent" / "unset" in those lines means the ConfigMap or the `service-policy` component is missing, or a process
@@ -1570,7 +1572,7 @@ auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and
 
 * **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
   dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.
-* `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys."
+* `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys." On `file` the services that need a managed key are refused up front with "this deployment cannot store keys": the `service_add` tool, `service add --per-user` and `service add --secret`. Deleting a service there needs no backend call.
 
 ### Letting users add their own services: the boundary policy and modes A, B, C
 
@@ -1710,13 +1712,19 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
    egress to 8444, and the optional policy mount and new env on the coordinator. The broker pod keeps
    `automountServiceAccountToken: false` unless you add the `secret-backend-kubernetes` component.
 3. `credential_ref.kind` in the catalog schema is now `"Secret" | "file" | "k8s" | "vault"` (`vault` takes `path` and `field`);
-   `"Secret"` is unchanged and equals `"file"`. Existing catalogs need no edit. The catalog id `s` is now reserved.
+   `"Secret"` is unchanged and equals `"file"`. Existing catalogs need no edit unless an entry is named `s`, which is now reserved
+   (both processes refuse to start with it).
 4. Choose a backend (`KUBECLAW_SECRET_BACKEND`, on broker and coordinator), check `KUBECLAW_INTERNAL_RANGES` is set, restart.
    For `kubernetes`: `kubectl apply -k deploy/secret-namespaces` and the `secret-backend-kubernetes` component. For `vault`:
    the component as well, the Vault role, and `KUBECLAW_VAULT_KV_MOUNT` / `KUBECLAW_VAULT_PREFIX` on both processes.
 5. Optional: the policy ConfigMap and the `service-policy` component (modes B/C), then the `dynamic-egress` component.
 6. Grant `admin:secrets` / `admin:services` to the operators who need them (`admin:*` already covers them).
-7. Rollback: an older binary on schema `0037` ignores the new tables; managed secrets stay in the backend and are simply unused.
+7. Rollback: a **config** rollback to `file` needs no database change (see "Switching backends: order, smoke test and rollback"
+   above). A **binary** rollback does not work against the migrated schema: the store runs its migrations without ignoring
+   unknown ones, so an older coordinator refuses to start (`VersionMissing`) once `0034`-`0037` are applied. Restore the database
+   from a backup taken before the upgrade, or drop the four migrations' objects by hand and delete their rows from
+   `_sqlx_migrations`. Managed secrets stay in the backend and are simply unused.
+8. Postgres 15 or newer is required (`0034` uses `UNIQUE NULLS NOT DISTINCT`).
 
 ## Open items carried from the design
 

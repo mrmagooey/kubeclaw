@@ -2,8 +2,8 @@
 //!
 //! The existing task-result delivery (`task::delivery`) is LLM-turn delivery for task rows and cannot carry a fixed text, so this is its
 //! own small worker with the same defer rules: nothing is sent while the origin adapter has no live session (a coordinator restart whose
-//! adapters have not re-attached), the notice is claimed (deleted) just before sending so it is sent at most once, and anything older than
-//! 24 h is dropped. No LLM call, no quota.
+//! adapters have not re-attached), the notice row is deleted only AFTER a successful send, so delivery is at least once (a crash between send and delete
+//! can repeat a notice), and anything older than 24 h is dropped. No LLM call, no quota.
 
 use std::sync::Arc;
 use std::time::Duration;
