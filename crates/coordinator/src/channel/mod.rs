@@ -745,7 +745,14 @@ fn scrub_secret_inbound(inbound: &mut Inbound) {
     }
 }
 
-/// Runs between PREPARE and the sequenced section: a consumed `/secret` command leaves no plain copy on the live Inbound.
+/// The ONLY production entry to `prepare`: runs PREPARE, then wipes the live Inbound if it was a consumed `/secret` command.
+async fn prepare_admit(deps: &TurnDeps, instance_id: &str, inbound: &mut Inbound) -> Admit {
+    let admit = prepare(deps, instance_id, inbound).await;
+    scrub_if_secret(&admit, inbound);
+    admit
+}
+
+/// A consumed `/secret` command leaves no plain copy on the live Inbound.
 fn scrub_if_secret(admit: &Admit, inbound: &mut Inbound) {
     if matches!(admit, Admit::Secret(_)) {
         scrub_secret_inbound(inbound);
@@ -1041,7 +1048,7 @@ async fn handle_inbound_body(
     // verifier or database call must not block every later message of the session forever.
     let admit = match tokio::time::timeout(
         deps.turn_control.prepare_timeout(),
-        prepare(&deps, &instance_id, &inbound),
+        prepare_admit(&deps, &instance_id, &mut inbound),
     )
     .await
     {
@@ -1056,7 +1063,6 @@ async fn handle_inbound_body(
             Admit::refuse(SETUP_FAILED_CODE, SETUP_TIMED_OUT_MESSAGE)
         }
     };
-    scrub_if_secret(&admit, &mut inbound);
     let conversation_ref = inbound.conversation_ref;
 
     // SEQUENCED: every effect below happens in arrival order (spec R1).
@@ -1935,6 +1941,128 @@ mod session_guard_tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(registry.live_session_count("chan-1"), 0);
+    }
+}
+
+#[cfg(test)]
+mod prepare_admit_tests {
+    use super::{prepare_admit, Admit};
+    use crate::turn::{OutboundRich, OutboundSink, TurnDeps};
+    use kubeclaw_proto::channel::{ConversationKind, Inbound};
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(
+            &self,
+            _t: &str,
+            _text: &str,
+            _error: Option<String>,
+            _rich: OutboundRich,
+        ) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn deps(pool: &sqlx::PgPool) -> TurnDeps {
+        TurnDeps {
+            services: Default::default(),
+            background: Arc::new(crate::task::background::BackgroundJobs::new(
+                crate::config::BackgroundConfig::default(),
+            )),
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(
+                vec![],
+                HashMap::new(),
+            )),
+            keyring: None,
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            live_turns: Default::default(),
+            turn_control: Default::default(),
+            oidc: None,
+            matrix: None,
+            signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
+        }
+    }
+
+    fn inbound(text: &str) -> Inbound {
+        Inbound {
+            conversation_ref: "c1".into(),
+            native_identity: "alice-native".into(),
+            text: text.into(),
+            idempotency_key: "k1".into(),
+            conversation_kind: ConversationKind::Direct as i32,
+            ..Default::default()
+        }
+    }
+
+    /// Structural guard for the call site itself: production code reaches `prepare` only through `prepare_admit` (its definition
+    /// and the wrapper's single call), and `handle_inbound_body` calls the wrapper. Bypassing it in `handle_inbound_body` fails this.
+    #[test]
+    fn handle_inbound_body_prepares_only_through_the_scrubbing_wrapper() {
+        let src = include_str!("mod.rs");
+        let production = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(
+            production.matches("prepare(").count(),
+            2,
+            "only `fn prepare` and the wrapper's call"
+        );
+        let body_start = production.find("async fn handle_inbound_body").unwrap();
+        let body = &production[body_start..];
+        let body = &body[..body.find("\nasync fn ").unwrap_or(body.len())];
+        assert!(
+            body.contains("prepare_admit(&deps"),
+            "handle_inbound_body must call the wrapper"
+        );
+    }
+
+    /// The call site `handle_inbound_body` uses: removing the scrub from `prepare_admit` fails this test.
+    #[tokio::test]
+    async fn prepare_admit_wipes_the_live_inbound_for_a_secret_and_leaves_a_message_alone() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        insert_channel(&pool, "chan", "none").await;
+        let alice = insert_user(&pool, "alice", None, "active").await;
+        sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:chan', 'alice-native', $1)")
+            .bind(alice)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let d = deps(&pool);
+
+        let mut secret = inbound("/secret acme sk-live-9");
+        let admit = prepare_admit(&d, "chan", &mut secret).await;
+        assert!(
+            matches!(admit, Admit::Secret(_)),
+            "control: it was intercepted"
+        );
+        assert!(secret.text.is_empty(), "the live text was wiped");
+
+        let mut ordinary = inbound("hello there");
+        let admit = prepare_admit(&d, "chan", &mut ordinary).await;
+        assert!(!matches!(admit, Admit::Secret(_)));
+        assert_eq!(
+            ordinary.text, "hello there",
+            "an ordinary message is untouched"
+        );
     }
 }
 

@@ -307,7 +307,7 @@ pub(crate) fn preview_text(v: &PreviewView<'_>) -> String {
         port = v.port,
         prefix = render_field(v.path_prefix, |p| {
             p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/._~%-".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || b"/.~%-!$&'()+,;=:@".contains(&b))
         }),
         position = describe_position(v.position),
         domain = render_field(&registrable_domain(v.host), |h| {
@@ -879,6 +879,30 @@ mod tests {
             "/secret.x y",
         ] {
             assert!(parse_secret_command(t).is_none(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn path_prefix_renders_the_creation_charset_minus_markup() {
+        let render = |prefix: &str| {
+            preview_text(&PreviewView {
+                name: "acme",
+                host: "api.acme.io",
+                port: 443,
+                path_prefix: prefix,
+                position: &ServicePosition::Bearer,
+                age: Duration::from_secs(1),
+                own: true,
+            })
+        };
+        let t = render("/v1/a:b@c+d,e;f=g/h~i-j.k");
+        assert!(
+            t.contains("https://api.acme.io:443/v1/a:b@c+d,e;f=g/h~i-j.k**"),
+            "{t}"
+        );
+        for bad in ["/a*b", "/a_b", "/a`b", "/a[b]", "/a<b>", "/a|b"] {
+            let t = render(bad);
+            assert!(t.contains(UNRENDERABLE), "{bad}: {t}");
         }
     }
 
