@@ -76,6 +76,10 @@ pub struct Claims {
 /// The most descriptors one broker token may carry (`mint_with_services` refuses more; `verify` rejects more).
 pub const MAX_SVC_DESCRIPTORS: usize = 16;
 
+/// A broker token carrying service descriptors lives at most this long (spec section 8, accepted risk 4: a disabled /
+/// deleted / rejected service or user stops working within 15 minutes).
+pub const SERVICE_TOKEN_MAX_TTL: Duration = Duration::from_secs(15 * 60);
+
 /// How the secret is placed on the outbound request (mirrors the `service.position` JSON in the registry).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -755,12 +759,47 @@ impl KeyRing {
         svc: &[SvcDescriptor],
         ttl: Duration,
     ) -> anyhow::Result<String> {
+        let ttl = if svc.is_empty() {
+            ttl
+        } else {
+            ttl.min(SERVICE_TOKEN_MAX_TTL)
+        };
+        self.mint_with_services_until(
+            workload,
+            principal,
+            creds,
+            pri,
+            svc,
+            Self::expiry_secs(ttl)?,
+        )
+    }
+
+    /// `mint_with_services` with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
+    /// descriptors an `exp` more than `SERVICE_TOKEN_MAX_TTL` (+1 s) ahead is refused rather than clamped: the caller
+    /// owns the sanity of a value it also reports to the client.
+    pub fn mint_with_services_until(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        pri: &str,
+        svc: &[SvcDescriptor],
+        exp: i64,
+    ) -> anyhow::Result<String> {
         check_service_descriptors(pri, svc)?;
+        if !svc.is_empty() {
+            let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            anyhow::ensure!(
+                exp <= now + SERVICE_TOKEN_MAX_TTL.as_secs() as i64 + 1,
+                "a token with service descriptors may not live longer than {} seconds",
+                SERVICE_TOKEN_MAX_TTL.as_secs()
+            );
+        }
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
             creds: creds.iter().map(|c| c.0.clone()).collect(),
-            exp: Self::expiry_secs(ttl)?,
+            exp,
             typ: TYP_BROKER.to_string(),
             pri: pri.to_string(),
             svc: svc.to_vec(),
@@ -3203,6 +3242,72 @@ mod tests {
             .mint_with_services("w", "p", &[], "", &seventeen, Duration::from_secs(60))
             .unwrap_err();
         assert!(err.to_string().contains("at most 16"), "{err}");
+    }
+
+    fn unix_now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn a_token_with_descriptors_lives_at_most_fifteen_minutes() {
+        let ring = KeyRing::generate("k1");
+        let svc = vec![svc_desc(1)];
+        let long = ring
+            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(3600))
+            .unwrap();
+        let exp = ring.verify(&long).unwrap().exp;
+        assert!(
+            exp <= unix_now() + 901,
+            "capped at 15 min, got {} s",
+            exp - unix_now()
+        );
+        assert!(exp >= unix_now() + 890, "and not shortened below the cap");
+        let short = ring
+            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            ring.verify(&short).unwrap().exp <= unix_now() + 61,
+            "a shorter ttl is kept"
+        );
+        // Without descriptors the ttl is NOT capped (a plain tool token keeps its timeout + slack).
+        let plain = ring
+            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(3600))
+            .unwrap();
+        assert!(ring.verify(&plain).unwrap().exp > unix_now() + 3000);
+    }
+
+    #[test]
+    fn the_until_variant_refuses_an_exp_beyond_fifteen_minutes_when_it_carries_descriptors() {
+        let ring = KeyRing::generate("k1");
+        let svc = vec![svc_desc(1)];
+        assert!(ring
+            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 3600)
+            .is_err());
+        let ok = ring
+            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 900)
+            .unwrap();
+        assert_eq!(ring.verify(&ok).unwrap().svc, svc);
+        assert!(
+            ring.mint_with_services_until("w", "u", &[], "", &[], unix_now() + 3600)
+                .is_ok(),
+            "no descriptors, no cap"
+        );
+        // The checks of mint_with_services apply to the _until form too (owner must be the principal).
+        let mut owned = svc_desc(2);
+        owned.owner = Some(uuid::Uuid::from_u128(7));
+        assert!(ring
+            .mint_with_services_until(
+                "w",
+                "u",
+                &[],
+                &uuid::Uuid::from_u128(8).to_string(),
+                &[owned],
+                unix_now() + 60
+            )
+            .is_err());
     }
 
     #[test]

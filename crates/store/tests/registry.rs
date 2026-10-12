@@ -25,6 +25,7 @@ const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 
 fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
     ToolManifest {
+        user_services: false,
         uses: Default::default(),
         name: name.to_string(),
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
@@ -330,6 +331,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
     for creds in &credential_sets {
         let pool = pool.clone();
         let m = ToolManifest {
+            user_services: false,
             uses: Default::default(),
             name: name.to_string(),
             image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
@@ -845,6 +847,7 @@ async fn malformed_uses_jsonb_reads_as_empty_while_a_sibling_keeps_its_uses() {
 async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
     let (pool, _c) = kubeclaw_test_support::fresh_db().await;
     let mut m = kubeclaw_store::registry::ToolManifest {
+        user_services: false,
         name: "claims_tool".into(),
         image: format!("ex.com/claims_tool@sha256:{}", "0".repeat(64)),
         description: "d".into(),

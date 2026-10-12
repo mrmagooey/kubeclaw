@@ -187,6 +187,10 @@ pub struct ToolManifest {
     pub identity_claims: Option<IdentityClaimsDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<BackgroundDecl>,
+    /// `user_services: true` (spec 5.1): the tool's own schema has a string param `service`, resolved at dispatch among the
+    /// caller's own services (and templates the tool does not already name). See `0036_tool_user_services.sql`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_services: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -375,15 +379,16 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
             resources = EXCLUDED.resources, timeout_seconds = EXCLUDED.timeout_seconds,
             needs_workspace = EXCLUDED.needs_workspace, uses = EXCLUDED.uses,
             identity_claims = EXCLUDED.identity_claims,
-            background_deadline_seconds = EXCLUDED.background_deadline_seconds",
+            background_deadline_seconds = EXCLUDED.background_deadline_seconds,
+            user_services = EXCLUDED.user_services",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -396,6 +401,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(serde_json::to_value(&m.uses)?)
     .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
     .bind(m.background.map(|b| i32::try_from(b.deadline_seconds)).transpose()?)
+    .bind(m.user_services)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -421,6 +427,7 @@ type ToolRow = (
     serde_json::Value,
     Option<serde_json::Value>,
     Option<i32>,
+    bool,
 );
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -436,6 +443,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         uses,
         identity_claims,
         background_deadline_seconds,
+        user_services,
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
@@ -459,11 +467,12 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         uses,
         identity_claims,
         background,
+        user_services,
     }
 }
 
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds";
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(

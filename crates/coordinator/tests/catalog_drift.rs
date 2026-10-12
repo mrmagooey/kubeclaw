@@ -157,6 +157,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
     put_tool(
         &pool,
         &ToolManifest {
+        user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
             image: format!("ghcr.io/kubeclaw/http-get@sha256:{REAL_DIGEST}"),

@@ -47,8 +47,8 @@ pub use token::{
     GroupClaim, IdentityClaims, IdentityClaimsTooLarge, KeyRing, PrincipalClaims,
     SecretAdminClaims, ServicePosition, SvcDescriptor, SvcSecret, VerifyingKeyRing,
     BROKER_INTERNAL_AUDIENCE, GATEWAY_AUDIENCE, IDENTITY_CLAIMS_TOO_LARGE, MAX_SVC_DESCRIPTORS,
-    PROBE_PURPOSE, PROBE_SUBJECT, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY, TYP_SECRET_ADMIN,
-    TYP_TUNNEL,
+    PROBE_PURPOSE, PROBE_SUBJECT, SERVICE_TOKEN_MAX_TTL, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY,
+    TYP_SECRET_ADMIN, TYP_TUNNEL,
 };
 pub use websocket::production_client_config;
 

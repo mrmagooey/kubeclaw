@@ -731,6 +731,7 @@ mod loader_tests {
 
     fn manifest(name: &str, uses: Uses) -> ToolManifest {
         ToolManifest {
+        user_services: false,
             name: name.to_string(),
             image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
             description: "d".to_string(),
