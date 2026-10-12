@@ -55,6 +55,10 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # dependency (used by kubeclaw-coordinator/-store/-policy), just not
 # previously needed by this crate.
 async-trait = { workspace = true }
+# Task 1 (secret backends): secret values are held as Zeroizing<String>; SecretError derives thiserror::Error.
+# Both versions are already resolved in Cargo.lock (zeroize 1.9.0, thiserror 2.0.20).
+zeroize = "1"
+thiserror = "2"
 # D3 W16: production's WS-dialer TLS root store, identical to the set
 # reqwest's own `rustls-tls` feature already uses (confirmed: broker's
 # reqwest dependency below requests `rustls-tls` with

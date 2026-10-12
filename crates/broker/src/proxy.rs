@@ -25,7 +25,6 @@
 //! percent-decoded path so neither a bare `..`, a percent-encoded form
 //! (`%2e%2e`, any case), nor a `%2f`-smuggled extra segment slips past.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -42,63 +41,67 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
+use crate::secrets::{SecretError, SecretLocator, StoredSecret, CODE_SECRET_STORE_UNAVAILABLE};
 use crate::token::{Claims, KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
 
-/// The plaintext value of a secret, once read from the store. Never
-/// serialized, never logged — it exists only long enough to be stamped onto
-/// an outbound request and then dropped.
-pub struct SecretValue(pub String);
+pub use crate::secrets::{FileSecretStore, SecretStore};
 
-/// Reads real secret material. M1 ships `FileSecretStore`, backed by a
-/// mounted Kubernetes Secret volume; Vault/ESO slot in behind this trait
-/// later without touching the proxy handler at all (spec §5.3).
-pub trait SecretStore: Send + Sync {
-    fn get(&self, r: &SecretRef) -> anyhow::Result<SecretValue>;
+/// Reads the secret a STATIC catalog entry's `credential_ref` names (spec 4.5): the ref becomes a locator, the locator
+/// goes to the configured backend. The value is a `Zeroizing<String>` and is never logged.
+async fn read_static_secret(
+    secrets: &dyn SecretStore,
+    secret_ref: &SecretRef,
+) -> Result<StoredSecret, SecretError> {
+    let locator = SecretLocator::from_catalog_ref(secret_ref)?;
+    secrets.get(&locator).await
 }
 
-/// Reads secrets from files under `base_dir`, one subdirectory per Secret
-/// name and one file per key — the layout a Kubernetes Secret volume mount
-/// gives you for free, so there is no operator-facing format to invent.
-pub struct FileSecretStore {
-    pub base_dir: PathBuf,
-}
-
-/// True if `component` is safe to use as a single path segment joined onto
-/// a base directory: no separator of either flavor, and not a `.`/`..`
-/// segment. The catalog is operator-authored, not workload-controlled, so
-/// this isn't reachable from a request today — but rejecting (not
-/// sanitizing) here keeps the defense symmetric with the URL-path guard
-/// above, rather than leaving this side open for whenever catalog entries
-/// stop being static.
-fn is_safe_path_component(component: &str) -> bool {
-    !component.is_empty()
-        && !component.contains('/')
-        && !component.contains('\\')
-        && component != "."
-        && component != ".."
-}
-
-impl SecretStore for FileSecretStore {
-    fn get(&self, r: &SecretRef) -> anyhow::Result<SecretValue> {
-        if !is_safe_path_component(&r.name) || !is_safe_path_component(&r.key) {
-            anyhow::bail!(
-                "secret ref name/key must be a single safe path segment, got name={:?} key={:?}",
-                r.name,
-                r.key
-            );
-        }
-        let path = self.base_dir.join(&r.name).join(&r.key);
-        let raw = std::fs::read_to_string(&path).map_err(|e| {
-            anyhow::anyhow!(
-                "reading secret {}/{} from {}: {e}",
-                r.name,
-                r.key,
-                path.display()
+/// The one mapping from a `SecretError` on a static entry to a response. `Unavailable` (the backend is down) answers
+/// `503` with the body `secret_store_unavailable`; `NotFound`/`Denied` keep the long-standing generic
+/// `502 "secret unavailable"`. The ref, the backend and the error detail go to the broker's log only (`opaque_error`).
+pub(crate) fn secret_error_response(entry_id: &str, e: &SecretError) -> Response {
+    match e {
+        SecretError::Unavailable(detail) => {
+            log_line(format!(
+                "kubeclaw-broker: secret store unavailable for entry '{entry_id}': {detail}"
+            ));
+            coded_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                CODE_SECRET_STORE_UNAVAILABLE,
+                "secret store unavailable",
             )
-        })?;
-        Ok(SecretValue(raw.trim_end_matches('\n').to_string()))
+        }
+        SecretError::NotFound | SecretError::Denied => opaque_error(
+            StatusCode::BAD_GATEWAY,
+            format!("secret store lookup failed for entry '{entry_id}': {e}"),
+            "secret unavailable",
+        ),
     }
+}
+
+/// A coded refusal (spec section 6, R-D): `{"error": "<fixed text>", "code": "<code>"}` as `application/json`. `text`
+/// is fixed text, never request- or backend-derived; operator detail goes to the log. Reused by the internal write
+/// endpoint and the dynamic-service routes.
+pub(crate) fn coded_refusal(
+    status: StatusCode,
+    code: &'static str,
+    text: &'static str,
+) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({"error": text, "code": code}).to_string(),
+    )
+        .into_response()
+}
+
+/// Writes one operator log line (stderr, and the test sink when installed); the same sink `opaque_error` uses.
+fn log_line(line: String) {
+    if let Some(sink) = LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
 }
 
 /// The one place `.redirect(Policy::none())` and `.no_proxy()` (spec E14)
@@ -307,15 +310,11 @@ async fn verify_handler(
         .credential_ref
         .as_ref()
         .expect("schema requires credential_ref on every Verify entry");
-    let secret = match state.secrets.get(secret_ref) {
+    let secret = match read_static_secret(&*state.secrets, secret_ref).await {
         Ok(s) => s,
         Err(e) => {
             audit_line(&claims.sub, &entry_id, "verify", "denied");
-            return opaque_error(
-                StatusCode::BAD_GATEWAY,
-                format!("secret store lookup failed for entry '{entry_id}': {e}"),
-                "secret unavailable",
-            );
+            return secret_error_response(&entry_id, &e);
         }
     };
     let message = match base64::engine::general_purpose::STANDARD.decode(&body.message) {
@@ -348,7 +347,7 @@ async fn verify_handler(
     // here. The outcome is folded into a bare bool before this function
     // returns anything; the computed digest itself is never retained,
     // logged, or placed in the response.
-    let valid = Hmac::<Sha256>::new_from_slice(secret.0.as_bytes())
+    let valid = Hmac::<Sha256>::new_from_slice(secret.value.as_bytes())
         .expect("HMAC accepts a key of any length")
         .chain_update(&message)
         .verify_slice(&signature)
@@ -633,7 +632,7 @@ pub(crate) fn verify_capability_token(
 // own doc comment for why the `Body`/`Basic` branches here are harmless
 // even though a WS handshake has no meaningful body to stamp into.
 #[allow(clippy::result_large_err)]
-pub(crate) fn stamp_credential(
+pub(crate) async fn stamp_credential(
     entry: &CatalogEntry,
     secret_ref: &SecretRef,
     secrets: &dyn SecretStore,
@@ -645,13 +644,9 @@ pub(crate) fn stamp_credential(
     // for a request that was never going to use the result.
     match &entry.position {
         CredentialPosition::Body { field } => {
-            let secret = secrets.get(secret_ref).map_err(|e| {
-                opaque_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                    "secret unavailable",
-                )
-            })?;
+            let secret = read_static_secret(secrets, secret_ref)
+                .await
+                .map_err(|e| secret_error_response(&entry.id, &e))?;
             // Parse as a form body, DISCARD any caller-supplied value for
             // the field we're about to stamp — otherwise a compromised
             // adapter picks its own client_secret and the stamping is
@@ -663,7 +658,7 @@ pub(crate) fn stamp_credential(
                 .into_owned()
                 .filter(|(k, _)| k != field)
                 .collect();
-            pairs.push((field.clone(), secret.0));
+            pairs.push((field.clone(), secret.value.to_string()));
             let encoded = form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(&pairs)
                 .finish();
@@ -692,15 +687,11 @@ pub(crate) fn stamp_credential(
                     "request malformed",
                 ));
             };
-            let secret = secrets.get(secret_ref).map_err(|e| {
-                opaque_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                    "secret unavailable",
-                )
-            })?;
+            let secret = read_static_secret(secrets, secret_ref)
+                .await
+                .map_err(|e| secret_error_response(&entry.id, &e))?;
             let encoded = base64::engine::general_purpose::STANDARD
-                .encode(format!("{username}:{}", secret.0));
+                .encode(format!("{username}:{}", secret.value.as_str()));
             let value = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| {
                 opaque_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -714,28 +705,24 @@ pub(crate) fn stamp_credential(
             out_headers.insert(header::AUTHORIZATION, value);
         }
         CredentialPosition::Header => {
-            // `e` may name the catalog's secret ref (e.g. an
-            // `is_safe_path_component` rejection embeds `secret_ref.name`/
-            // `.key`) — operator detail only, never the client's business.
-            // No secret *value* is in play here regardless: this branch
-            // only runs when the read itself failed.
-            let secret = secrets.get(secret_ref).map_err(|e| {
-                opaque_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                    "secret unavailable",
-                )
-            })?;
-            let value = HeaderValue::from_str(&format!("Bearer {}", secret.0)).map_err(|_| {
-                opaque_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!(
-                        "secret for entry '{}' is not a valid header value",
-                        entry.id
-                    ),
-                    "secret unavailable",
-                )
-            })?;
+            // The failure detail names the catalog's secret ref (operator
+            // detail only, never the client's business); no secret *value*
+            // is in play here regardless: this branch only runs when the
+            // read itself failed.
+            let secret = read_static_secret(secrets, secret_ref)
+                .await
+                .map_err(|e| secret_error_response(&entry.id, &e))?;
+            let value = HeaderValue::from_str(&format!("Bearer {}", secret.value.as_str()))
+                .map_err(|_| {
+                    opaque_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "secret for entry '{}' is not a valid header value",
+                            entry.id
+                        ),
+                        "secret unavailable",
+                    )
+                })?;
             out_headers.insert(header::AUTHORIZATION, value);
         }
     }
@@ -1029,7 +1016,9 @@ async fn proxy_handler(
             &*state.secrets,
             &mut body,
             &mut out_headers,
-        ) {
+        )
+        .await
+        {
             if is_range_entry {
                 audit_line(
                     principal.as_deref().unwrap_or("anonymous"),
@@ -1234,47 +1223,6 @@ mod tests {
     }
 
     #[test]
-    fn file_secret_store_rejects_a_traversal_name_or_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FileSecretStore {
-            base_dir: dir.path().to_path_buf(),
-        };
-
-        let bad_name = SecretRef {
-            kind: "Secret".into(),
-            name: "..".into(),
-            key: "token".into(),
-        };
-        assert!(store.get(&bad_name).is_err());
-
-        let bad_key = SecretRef {
-            kind: "Secret".into(),
-            name: "creds".into(),
-            key: "../../etc/passwd".into(),
-        };
-        assert!(store.get(&bad_key).is_err());
-
-        let embedded_slash = SecretRef {
-            kind: "Secret".into(),
-            name: "creds/../../etc".into(),
-            key: "passwd".into(),
-        };
-        assert!(store.get(&embedded_slash).is_err());
-
-        // A bare leading '/' (an absolute path as the name) is functionally
-        // covered by the `contains('/')` check above, but is worth pinning
-        // down explicitly: `PathBuf::join` treats an absolute-looking
-        // component specially on some platforms, so this is the case where
-        // "no separator" most directly prevents escaping `base_dir`.
-        let absolute_name = SecretRef {
-            kind: "Secret".into(),
-            name: "/etc/passwd".into(),
-            key: "token".into(),
-        };
-        assert!(store.get(&absolute_name).is_err());
-    }
-
-    #[test]
     fn hop_by_hop_and_ws_header_names_covers_the_fixed_list_and_connection_named_extras() {
         let mut headers = HeaderMap::new();
         // Fix round 2 (quality review finding 2): "X-Custom" is
@@ -1313,22 +1261,6 @@ mod tests {
             !strip.contains(&header::CONTENT_TYPE),
             "an ordinary header not named by Connection and not hop-by-hop must survive"
         );
-    }
-
-    #[test]
-    fn file_secret_store_reads_a_legitimate_secret() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
-        std::fs::write(dir.path().join("creds").join("token"), "s3cr3t").unwrap();
-        let store = FileSecretStore {
-            base_dir: dir.path().to_path_buf(),
-        };
-        let good = SecretRef {
-            kind: "Secret".into(),
-            name: "creds".into(),
-            key: "token".into(),
-        };
-        assert_eq!(store.get(&good).unwrap().0, "s3cr3t");
     }
 
     fn token_header_map(token: &str) -> HeaderMap {

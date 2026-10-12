@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
-use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_broker::secrets::{parse_cache_ttl, validate_catalog_secret_refs};
+use kubeclaw_broker::{CachedSecretStore, Catalog, KeyRing, SecretBackendKind, SecretStore};
 
 /// Where the broker's signing/verification keys live. Hardcoded, not an env
 /// var, for the same reason the bind address below is hardcoded: this file
@@ -63,6 +65,44 @@ fn resolve_api_server(
     }
 }
 
+/// Reads an optional env var. Unset is `Ok(None)`; a value that is not valid UTF-8 is an error, never "unset" (which
+/// would silently select the default backend).
+fn env_opt(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is set but is not valid UTF-8")
+        }
+    }
+}
+
+/// Builds the process's secret store for `kind`, wrapped in the TTL cache (which caches nothing for the file backend:
+/// file values are never cacheable). Each backend task replaces its own arm below; until it lands the arm refuses to
+/// start rather than falling back to another backend.
+fn build_secret_store(
+    kind: SecretBackendKind,
+    secrets_dir: &str,
+    cache_ttl: Duration,
+) -> anyhow::Result<Arc<dyn SecretStore>> {
+    match kind {
+        SecretBackendKind::File => Ok(Arc::new(CachedSecretStore::new(
+            FileSecretStore {
+                base_dir: PathBuf::from(secrets_dir),
+            },
+            cache_ttl,
+        ))),
+        // --- Task 2 wiring: replace this arm with the KubernetesSecretStore construction ---
+        SecretBackendKind::Kubernetes => {
+            anyhow::bail!("KUBECLAW_SECRET_BACKEND=kubernetes is not available in this build")
+        }
+        // --- Task 3 wiring: replace this arm with the VaultSecretStore construction ---
+        SecretBackendKind::Vault => {
+            anyhow::bail!("KUBECLAW_SECRET_BACKEND=vault is not available in this build")
+        }
+    }
+}
+
 /// The broker's one and only outbound `reqwest::Client`, built the same way
 /// in `main()` and in the mutation tests below so those tests exercise the
 /// real construction rather than a copy of it that could drift out of
@@ -105,6 +145,9 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("reading catalog at {catalog_path}: {e}"))?;
     let json: serde_json::Value = serde_json::from_str(&raw)?;
     let catalog = Catalog::from_json(&json)?;
+    // Fails closed before anything else happens: a malformed k8s/vault ref in the catalog is an operator error that
+    // should stop the broker, not surface as a per-request 502 later.
+    validate_catalog_secret_refs(&catalog)?;
 
     let internal_ranges =
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
@@ -156,12 +199,17 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let backend = SecretBackendKind::parse(env_opt("KUBECLAW_SECRET_BACKEND")?.as_deref())?;
+    let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
+    let secrets = build_secret_store(backend, &secrets_dir, cache_ttl)?;
+    println!(
+        "kubeclaw-broker: secret backend={backend} cache_seconds={}",
+        cache_ttl.as_secs()
+    );
     let state = Arc::new(AppState {
         catalog,
         keyring,
-        secrets: Arc::new(FileSecretStore {
-            base_dir: PathBuf::from(secrets_dir),
-        }),
+        secrets,
         http: build_http_client(&internal_ranges, api_server)?,
         internal_ranges,
         api_server,
@@ -241,6 +289,7 @@ fn init_keyring(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_broker::{ExternalRef, SecretError, SecretLocator};
 
     #[test]
     fn empty_string_parses_to_no_ranges() {
@@ -431,5 +480,45 @@ mod tests {
             ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
             ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
         };
+    }
+
+    #[tokio::test]
+    async fn the_file_backend_store_serves_file_locators_and_refuses_external_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
+        std::fs::write(dir.path().join("creds").join("token"), "s3\n").unwrap();
+        let store = build_secret_store(
+            SecretBackendKind::File,
+            dir.path().to_str().unwrap(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let got = store
+            .get(&SecretLocator::File {
+                name: "creds".into(),
+                key: "token".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(got.value.as_str(), "s3");
+        let err = store
+            .get(&SecretLocator::External(ExternalRef::K8s {
+                name: "n".into(),
+                key: "k".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SecretError::Denied), "{err}");
+    }
+
+    #[test]
+    fn backends_that_have_not_landed_refuse_to_build_a_store() {
+        for kind in [SecretBackendKind::Kubernetes, SecretBackendKind::Vault] {
+            let err = build_secret_store(kind, "/nonexistent", Duration::from_secs(60))
+                .err()
+                .expect("must refuse")
+                .to_string();
+            assert!(err.contains("not available in this build"), "{err}");
+        }
     }
 }

@@ -440,7 +440,9 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
             &*state.secrets,
             &mut empty_body,
             &mut out_headers,
-        ) {
+        )
+        .await
+        {
             audit_tunnel(
                 "ws",
                 &principal,

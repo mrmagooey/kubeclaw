@@ -29,8 +29,11 @@ pub use catalog::{
 pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
 };
-pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
-pub use secrets::HostBinding;
+pub use proxy::{build_router, AppState};
+pub use secrets::{
+    CachedSecretStore, ExternalRef, FileSecretStore, HostBinding, SecretBackendKind, SecretError,
+    SecretLocator, SecretOwner, SecretStore, StoredSecret,
+};
 pub use service_policy::ServicePolicy;
 pub use token::{
     secret_admin_op_hash, within_token_budget, Claims, DelegationClaims, DelegationMode,
