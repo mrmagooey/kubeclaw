@@ -1370,7 +1370,7 @@ coordinator restarts; the broker is the final authority (risk 224). `mint-worklo
 
 Spec: `docs/specs/2026-10-10-v2-secret-backends.md`. Plan: `docs/plans/2026-10-10-v2-secret-backends.md`. Migrations:
 `0034_secret_backends`, `0035_service_name_exclusion`, `0036_tool_user_services`, `0037_service_notice`. Accepted risks:
-PROJECT-STATE 247-262.
+PROJECT-STATE 247-263.
 
 ### What this is, and the plain statements
 

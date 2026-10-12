@@ -1394,7 +1394,7 @@ fn docs_channel_guide_covers_redaction_and_secret_interception() {
 }
 
 #[test]
-fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_262() {
+fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_263() {
     let doc = read_doc("docs/PROJECT-STATE.md");
     assert_mentions(
         "docs/PROJECT-STATE.md",
@@ -1404,16 +1404,17 @@ fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_262() {
             "feat/secret-backends",
         ],
     );
-    for n in 247..=262 {
+    for n in 247..=263 {
         assert!(
             doc.lines().any(|l| l.starts_with(&format!("{n}. **"))),
             "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}"
         );
     }
-    // Spec section 8 lists ten, section 10 A1 an eleventh (257); 258-262 are the residuals found during implementation.
+    // Spec section 8 lists ten, section 10 A1 an eleventh (257); 258-262 are the residuals found during implementation and 263 came
+    // from the final review (hostile upstream can trigger the `/secret` hint).
     assert!(
-        !doc.lines().any(|l| l.starts_with("263. **")),
-        "unexpected risk 263: update this test when a risk is added deliberately"
+        !doc.lines().any(|l| l.starts_with("264. **")),
+        "unexpected risk 264: update this test when a risk is added deliberately"
     );
 }
 
