@@ -1,6 +1,8 @@
 //! Wire contracts for KubeClaw v2: the channel gRPC protocol and every JSON Schema.
 
-#[allow(clippy::result_large_err)]
+// `ChannelMsg::Payload::Inbound` crossed clippy's 200-byte variant-size threshold when `native_message_id` was added;
+// boxing it would change every construction site of the wire type for no runtime gain (one message per stream item).
+#[allow(clippy::result_large_err, clippy::large_enum_variant)]
 pub mod channel {
     tonic::include_proto!("kubeclaw.channel.v1");
 }
