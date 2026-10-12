@@ -725,6 +725,39 @@ fn broker_codes_become_a_hint_naming_the_users_service() {
     ] {
         assert_eq!(map_broker_codes(raw(&text), &grant), raw(&text), "{text}");
     }
+    // The reference tools prefix the upstream body: `upstream returned <status> <phrase>: <body>`.
+    let real = |status: &str, code: &str| {
+        format!(r#"upstream returned {status}: {{"error":"x","code":"{code}"}}"#)
+    };
+    let m = map_broker_codes(
+        raw(&real("424 Failed Dependency", "secret_missing")),
+        &grant,
+    );
+    assert!(m["content"]
+        .to_string()
+        .contains("Your key for crm is missing"));
+    let m = map_broker_codes(raw(&real("403 Forbidden", "binding_mismatch")), &grant);
+    assert!(m["content"].to_string().contains("no longer matches"));
+    let m = map_broker_codes(raw(&real("424", "secret_missing")), &grant);
+    assert!(m["content"]
+        .to_string()
+        .contains("Your key for crm is missing"));
+    for text in [
+        real("403 Forbidden", "destination_denied"),
+        format!(
+            "{} trailing",
+            real("424 Failed Dependency", "secret_missing")
+        ),
+        format!("see: {}", real("424", "secret_missing")),
+        r#"note upstream returned 424: {"code":"secret_missing"} ok"#.to_string(),
+        r#"upstream returned 42: {"code":"secret_missing"}"#.to_string(),
+        r#"upstream returned 4xx: {"code":"secret_missing"}"#.to_string(),
+        r#"upstream returned 424 Bad:Phrase: {"code":"secret_missing"}"#.to_string(),
+    ] {
+        assert_eq!(map_broker_codes(raw(&text), &grant), raw(&text), "{text}");
+    }
+    let prefixed_ok = json!({"content": [{"type": "text", "text": real("424", "secret_missing")}], "isError": false});
+    assert_eq!(map_broker_codes(prefixed_ok.clone(), &grant), prefixed_ok);
     let not_error =
         json!({"content": [{"type": "text", "text": body("secret_missing")}], "isError": false});
     assert_eq!(map_broker_codes(not_error.clone(), &grant), not_error);
@@ -909,7 +942,7 @@ async fn a_broker_binding_mismatch_in_the_result_reaches_the_model_as_the_hint()
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let (alice, _tmpl) = template_world(&pool).await;
     let failing = JobResult::Ok(
-        json!({"content": [{"type": "text", "text": "{\"error\":\"x\",\"code\":\"binding_mismatch\"}"}], "isError": true}),
+        json!({"content": [{"type": "text", "text": "upstream returned 403 Forbidden: {\"error\":\"x\",\"code\":\"binding_mismatch\"}"}], "isError": true}),
     );
     let t = turn_deps(
         &pool,

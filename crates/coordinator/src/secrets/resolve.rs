@@ -427,6 +427,36 @@ pub async fn resolve_tool_grant(
     Ok(grant)
 }
 
+/// The JSON part of a tool-result text block: the whole (trimmed) text when it is one JSON object, or the remainder after exactly
+/// the reference tools' prefix `upstream returned <3-digit status>[ <reason phrase>]: `. Anything else is `None`; no searching.
+fn json_body(text: &str) -> Option<&str> {
+    let t = text.trim();
+    if t.starts_with('{') {
+        return Some(t);
+    }
+    let rest = t.strip_prefix("upstream returned ")?;
+    let digits = rest.get(..3)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let rest = &rest[3..];
+    let body = match rest.strip_prefix(": ") {
+        Some(b) => b,
+        None => {
+            let (phrase, b) = rest.strip_prefix(' ')?.split_once(": ")?;
+            if phrase.is_empty()
+                || !phrase
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '\'')
+            {
+                return None;
+            }
+            b
+        }
+    };
+    body.starts_with('{').then_some(body)
+}
+
 /// Spec 5.1: the broker codes `secret_missing` / `binding_mismatch` reach the model as "your key for <name> is missing / no longer
 /// matches -- send it again with `/secret <name>`". The broker answers these as JSON `{"error","code"}` (R-D); the code is matched in
 /// the result text. Applied to a FOREGROUND tool result only when the dispatch carried per-user services; the original blocks are
@@ -446,7 +476,7 @@ pub fn map_broker_codes(mut content: serde_json::Value, grant: &ServiceGrant) ->
         .into_iter()
         .flatten()
         .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-        .filter_map(|t| serde_json::from_str::<serde_json::Value>(t.trim()).ok())
+        .filter_map(|t| serde_json::from_str::<serde_json::Value>(json_body(t)?).ok())
         .filter_map(|v| {
             v.as_object()
                 .and_then(|o| o.get("code"))
