@@ -94,6 +94,19 @@ async fn bound_keys(
     }
 }
 
+/// Deletes one backend key. `ReadOnlyBackend` (the broker's `file` backend, 409 `backend_read_only`) means the backend can hold no
+/// managed key at all, so there is nothing to delete: that is success, not a failure to retry. Any other error is returned.
+async fn delete_backend_key(
+    writer: &dyn SecretWriter,
+    owner: Uuid,
+    key: &str,
+) -> Result<(), LifecycleError> {
+    match writer.delete(Some(owner), key).await {
+        Ok(()) | Err(SecretWriteError::ReadOnlyBackend) => Ok(()),
+        Err(e) => Err(LifecycleError::Backend(e)),
+    }
+}
+
 /// Deletes the service: marks it `deleting` (so it is never minted again, whatever happens next), deletes every bound key from the
 /// backend, then each key's metadata row, then the service row. Idempotent and safe to retry: the first backend failure returns
 /// `Backend(..)` and leaves the row `deleting` for the reaper.
@@ -108,10 +121,7 @@ pub async fn delete_service(deps: &LifecycleDeps, id: Uuid) -> Result<(), Lifecy
         LifecycleError::Store(m) => LifecycleError::Incomplete(m),
         other => other,
     })? {
-        deps.writer
-            .delete(Some(owner), &key)
-            .await
-            .map_err(LifecycleError::Backend)?;
+        delete_backend_key(deps.writer.as_ref(), owner, &key).await?;
         secret_meta::delete_secret_meta(&deps.pool, Some(owner), &key)
             .await
             .map_err(incomplete)?;
@@ -222,10 +232,7 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
     .map_err(store)?;
     for (owner, key) in stray {
         let result = async {
-            deps.writer
-                .delete(Some(owner), &key)
-                .await
-                .map_err(LifecycleError::Backend)?;
+            delete_backend_key(deps.writer.as_ref(), owner, &key).await?;
             secret_meta::delete_secret_meta(&deps.pool, Some(owner), &key)
                 .await
                 .map_err(store)

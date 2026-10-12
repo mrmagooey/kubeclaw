@@ -9,12 +9,14 @@ use common::{
 use kubeclaw_broker::secrets::HostBinding;
 use kubeclaw_broker::service_policy::ServicePolicy;
 use kubeclaw_coordinator::llm::FakeLlm;
+use kubeclaw_coordinator::secrets::lifecycle::LifecycleDeps;
 use kubeclaw_coordinator::secrets::resolve::TurnOrigin;
 use kubeclaw_coordinator::secrets::user_services::{
-    DeleteOutcome, ServiceAddBuiltin, ServiceDeleter, ServiceRemoveBuiltin, ServicesListBuiltin,
-    UserServicesCtx,
+    DeleteOutcome, LifecycleDeleter, ServiceAddBuiltin, ServiceDeleter, ServiceRemoveBuiltin,
+    ServicesListBuiltin, UserServicesCtx,
 };
-use kubeclaw_coordinator::secrets::writer::{SecretWriteError, SecretWriter};
+use kubeclaw_coordinator::secrets::writer::{FakeSecretWriter, SecretWriteError, SecretWriter};
+use kubeclaw_coordinator::secrets::BackendKind;
 use kubeclaw_coordinator::turn::tools::BuiltinTool;
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
 use kubeclaw_store::PrincipalId;
@@ -28,6 +30,8 @@ const CHAN: &str = "chan-a";
 struct W {
     deletes: Mutex<Vec<(Option<Uuid>, String)>>,
     fail: Mutex<bool>,
+    /// Answers every delete like the broker's `file` backend (409 `backend_read_only`).
+    read_only: Mutex<bool>,
 }
 #[async_trait::async_trait]
 impl SecretWriter for W {
@@ -41,6 +45,9 @@ impl SecretWriter for W {
         Ok(1)
     }
     async fn delete(&self, o: Option<Uuid>, k: &str) -> Result<(), SecretWriteError> {
+        if *self.read_only.lock().unwrap() {
+            return Err(SecretWriteError::ReadOnlyBackend);
+        }
         if *self.fail.lock().unwrap() {
             return Err(SecretWriteError::Unavailable("down".into()));
         }
@@ -97,6 +104,14 @@ async fn world() -> World {
 
 impl World {
     fn ctx(&self, policy: Option<Arc<ServicePolicy>>, catalog: &[&str]) -> Arc<UserServicesCtx> {
+        self.ctx_on(policy, catalog, BackendKind::Kubernetes)
+    }
+    fn ctx_on(
+        &self,
+        policy: Option<Arc<ServicePolicy>>,
+        catalog: &[&str],
+        backend: BackendKind,
+    ) -> Arc<UserServicesCtx> {
         Arc::new(UserServicesCtx::new(
             self.pool.clone(),
             Arc::new(kubeclaw_policy::SqlPolicyEngine::new(self.pool.clone())),
@@ -108,6 +123,7 @@ impl World {
             })).unwrap()),
             self.writer.clone(),
             self.deleter.clone(),
+            backend,
         ))
     }
     async fn grant(&self, who: &PrincipalId, resource: &str) {
@@ -634,6 +650,7 @@ async fn i2_a_row_over_the_cap_after_the_insert_removes_only_the_losers_own_row(
             ),
             w.writer.clone(),
             w.deleter.clone(),
+            BackendKind::Kubernetes,
         )
         .with_before_insert_hook(hook),
     );
@@ -676,4 +693,89 @@ async fn i3_the_channel_ceiling_bounds_the_mode_grants() {
         "pending",
         "{out}"
     );
+}
+
+/// F1: on the `file` backend a key can never be stored, so `service_add` refuses up front in every mode and creates nothing.
+#[tokio::test]
+async fn f1_service_add_is_refused_on_the_file_backend() {
+    let w = world().await;
+    w.grant_tools().await;
+    w.grant(&w.alice, "services:create_own").await;
+    let out = add(
+        &w,
+        w.ctx_on(Some(policy(5)), &[], BackendKind::File),
+        true,
+        add_args("acme"),
+    )
+    .await;
+    assert!(out.contains("this deployment cannot store keys"), "{out}");
+    assert_eq!(w.count(w.alice.0).await, 0);
+}
+
+/// F1: removing a template key through the tool on a read-only backend (nothing stored) still succeeds.
+#[tokio::test]
+async fn f1_removing_a_template_key_on_a_read_only_backend_completes() {
+    let w = world().await;
+    w.grant_tools().await;
+    let t = w.seed(None, "crm", "per_user", "active").await;
+    sqlx::query("INSERT INTO secret_meta (owner_user_id, key, mode, version, updated_at, updated_by) VALUES ($1, $2, 'managed', 1, now(), 'test')")
+        .bind(w.alice.0).bind(t.to_string()).execute(&w.pool).await.unwrap();
+    *w.writer.read_only.lock().unwrap() = true;
+    let out = remove(&w, "crm").await;
+    assert!(out.contains("\"removed\":true"), "{out}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM secret_meta WHERE owner_user_id = $1")
+        .bind(w.alice.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// F1 end to end through the real `LifecycleDeleter` + a writer that answers like the file backend: the tool reports `removed`
+/// (never `deleting`) and the row is gone.
+#[tokio::test]
+async fn f1_removing_an_own_service_via_the_real_lifecycle_on_a_read_only_backend_is_removed() {
+    let w = world().await;
+    w.grant_tools().await;
+    let id = w.seed(Some(w.alice.0), "mine", "per_user", "active").await;
+    let deleter: Arc<dyn ServiceDeleter> = Arc::new(LifecycleDeleter::new(LifecycleDeps {
+        pool: w.pool.clone(),
+        writer: Arc::new(FakeSecretWriter::read_only()),
+    }));
+    let out = {
+        let call = call_id();
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            tool_call(
+                &call,
+                "kubeclaw/service_remove",
+                serde_json::json!({"name": "mine"}),
+            ),
+            done(),
+        ]));
+        let ctx = Arc::new(UserServicesCtx::new(
+            w.pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone())),
+            Some(policy(5)),
+            Arc::new(
+                kubeclaw_broker::Catalog::from_json(&serde_json::json!({"entries": []})).unwrap(),
+            ),
+            w.writer.clone(),
+            deleter,
+            BackendKind::Kubernetes,
+        ));
+        let d = deps(
+            &w.pool,
+            llm.clone(),
+            vec![Arc::new(ServiceRemoveBuiltin::new(ctx))],
+        );
+        run(&d, w.tc(true).await).await;
+        result_text(&llm.requests()[1], &call)
+    };
+    assert!(out.contains("\"removed\":true"), "{out}");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM service WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
 }

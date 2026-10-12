@@ -26,7 +26,8 @@ use super::chat::user_is_enabled_human;
 use super::lifecycle::{self, LifecycleDeps, LifecycleError};
 use super::names::{self, NameRefusal};
 use super::service_spec::{self, valid_service_name, ServiceTarget};
-use super::writer::SecretWriter;
+use super::writer::{SecretWriteError, SecretWriter};
+use super::BackendKind;
 use crate::turn::tools::{BuiltinTool, CallMeta};
 use crate::turn::TurnContext;
 
@@ -34,6 +35,8 @@ pub const SERVICES_LIST_TOOL: &str = "kubeclaw/services_list";
 pub const SERVICE_ADD_TOOL: &str = "kubeclaw/service_add";
 pub const SERVICE_REMOVE_TOOL: &str = "kubeclaw/service_remove";
 
+/// The `file` backend is read-only: a managed key can never be stored, so a service that needs one is refused up front.
+pub const CANNOT_STORE_KEYS: &str = "this deployment cannot store keys";
 const NEEDS_DIRECT: &str = "This is only available in a direct conversation with the user.";
 const NOT_PERMITTED: &str = "not permitted";
 const POLICY_ABSENT: &str = "Adding services is not enabled on this installation.";
@@ -178,6 +181,7 @@ pub struct UserServicesCtx {
     catalog: Arc<Catalog>,
     writer: Arc<dyn SecretWriter>,
     deleter: Arc<dyn ServiceDeleter>,
+    backend: BackendKind,
     before_insert: Option<BeforeInsertHook>,
 }
 
@@ -189,6 +193,7 @@ impl UserServicesCtx {
         catalog: Arc<Catalog>,
         writer: Arc<dyn SecretWriter>,
         deleter: Arc<dyn ServiceDeleter>,
+        backend: BackendKind,
     ) -> Self {
         UserServicesCtx {
             pool,
@@ -197,6 +202,7 @@ impl UserServicesCtx {
             catalog,
             writer,
             deleter,
+            backend,
             before_insert: None,
         }
     }
@@ -408,6 +414,17 @@ this direct chat to see where the key would go, then send it; never ask them to 
                 .await;
             anyhow::bail!(POLICY_ABSENT);
         };
+        // The key for a user service can only live in a writable backend; on `file` it could never be stored.
+        if c.backend == BackendKind::File {
+            c.audit(
+                ctx,
+                "deny",
+                "service:add",
+                "refused;reason=backend_read_only",
+            )
+            .await;
+            anyhow::bail!(CANNOT_STORE_KEYS);
+        }
         let create = c.holds(ctx, "services:create_own").await?;
         let propose = if create {
             false
@@ -589,10 +606,11 @@ user's stored key for it. Argument: name."
                     }));
                 }
                 // Backend first; the metadata row goes only after the backend delete succeeded (spec 5.6).
-                c.writer
-                    .delete(Some(user), &key)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("removing the key failed; try again later"))?;
+                // `ReadOnlyBackend` (file backend) means nothing can be stored there: nothing to delete, carry on.
+                match c.writer.delete(Some(user), &key).await {
+                    Ok(()) | Err(SecretWriteError::ReadOnlyBackend) => {}
+                    Err(_) => anyhow::bail!("removing the key failed; try again later"),
+                }
                 secret_meta::delete_secret_meta(&c.pool, Some(user), &key)
                     .await
                     .fixed("removing key metadata")?;

@@ -160,6 +160,13 @@ pub async fn create_service_route(
             "exactly one of secret or per_user is required".to_string(),
         ));
     }
+    // Both shapes need a managed key (a template's per-user keys, a shared service's named secret); the file backend stores none.
+    if state.secrets.backend == crate::secrets::BackendKind::File {
+        return Err((
+            StatusCode::CONFLICT,
+            crate::secrets::user_services::CANNOT_STORE_KEYS.to_string(),
+        ));
+    }
     if let Some(refusal) = names::operator_name_refusal(&state.pool, &state.catalog, &body.name)
         .await
         .map_err(|_| internal())?

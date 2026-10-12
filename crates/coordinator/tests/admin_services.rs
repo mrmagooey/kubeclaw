@@ -46,6 +46,10 @@ fn catalog_with(id: &str) -> Catalog {
 }
 
 async fn world() -> World {
+    world_on(BackendKind::Kubernetes).await
+}
+
+async fn world_on(backend: BackendKind) -> World {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let admin = insert_local_user(&pool, "root", PW).await;
     for grant in ["admin:services", "admin:secrets"] {
@@ -56,7 +60,7 @@ async fn world() -> World {
         pool.clone(),
         writer.clone(),
         SecretsConfig {
-            backend: BackendKind::Kubernetes,
+            backend,
             ..SecretsConfig::default()
         },
         catalog_with("brave"),
@@ -896,4 +900,23 @@ async fn a_service_appearing_during_the_secret_delete_gets_a_distinct_409_saying
         .await
         .unwrap();
     assert_eq!(rows, 1, "the metadata row is kept");
+}
+
+/// F1: the `file` backend cannot store a managed key, so both operator shapes are refused up front, creating nothing.
+#[tokio::test]
+async fn f1_file_backend_refuses_shared_and_template_services_up_front() {
+    let w = world_on(BackendKind::File).await;
+    for body in [
+        shared_body("acme", "acme-key"),
+        json!({ "name": "crm", "url": "https://crm.acme.test", "auth": "bearer", "per_user": true }),
+    ] {
+        let r = w.add(body).await;
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.text().await.unwrap(), "this deployment cannot store keys");
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM service")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
 }

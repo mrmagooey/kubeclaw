@@ -641,3 +641,128 @@ async fn a_fresh_stray_key_is_not_swept_but_an_old_one_is() {
     );
     assert_eq!(w.meta_count().await, 1);
 }
+
+/// F1: on the `file` backend the broker answers every delete with 409 `backend_read_only`. Nothing is stored there, so the delete
+/// must complete (metadata and row removed) instead of sticking in `deleting` forever.
+async fn read_only_world() -> World {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let writer = Arc::new(FakeSecretWriter::read_only());
+    let deps = LifecycleDeps {
+        pool: pool.clone(),
+        writer: writer.clone(),
+    };
+    World {
+        pool,
+        writer,
+        deps,
+        _g: g,
+    }
+}
+
+async fn service_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM service")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn f1_file_backend_delete_of_an_own_service_completes_and_frees_the_name() {
+    let w = read_only_world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let id = w.own_service(alice, "crm").await;
+
+    delete_service(&w.deps, id)
+        .await
+        .expect("a read-only backend holds nothing, so the delete must complete");
+    assert_eq!(w.service_status(id).await, None, "the row is gone");
+    assert_eq!(w.meta_count().await, 0, "the metadata row is gone");
+    // The name is reusable and the per-user count is back to zero.
+    w.own_service(alice, "crm").await;
+    assert_eq!(service_count(&w.pool).await, 1);
+}
+
+#[tokio::test]
+async fn f1_file_backend_delete_of_a_template_clears_every_users_metadata() {
+    let w = read_only_world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let bob = insert_user(&w.pool, "bob").await.0;
+    let t = w.template("crm-template").await;
+    w.key(alice, t).await;
+    w.key(bob, t).await;
+
+    delete_service(&w.deps, t).await.unwrap();
+    assert_eq!(w.service_status(t).await, None);
+    assert_eq!(w.meta_count().await, 0);
+}
+
+#[tokio::test]
+async fn f1_file_backend_reaper_finishes_deleting_rows_and_stops_retrying() {
+    let w = read_only_world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let id = w.own_service(alice, "crm").await;
+    sqlx::query("UPDATE service SET status = 'deleting' WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    let first = reap_once(&w.deps).await.unwrap();
+    assert_eq!(first.services_deleted, 1, "{first:?}");
+    assert_eq!(first.failures, 0, "{first:?}");
+    assert_eq!(w.service_status(id).await, None);
+    let second = reap_once(&w.deps).await.unwrap();
+    assert_eq!(
+        second,
+        ReapReport::default(),
+        "nothing left to retry: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn f1_file_backend_user_delete_cascade_completes() {
+    let w = read_only_world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let id = w.own_service(alice, "crm").await;
+    sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+        .bind(alice)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    let report = reap_once(&w.deps).await.unwrap();
+    assert_eq!(report.failures, 0, "{report:?}");
+    assert_eq!(w.service_status(id).await, None);
+    assert_eq!(w.meta_count().await, 0);
+}
+
+#[tokio::test]
+async fn f1_file_backend_stray_key_sweep_removes_metadata() {
+    let w = read_only_world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    // A user key whose service row never existed, older than the grace window.
+    let key = Uuid::new_v4().to_string();
+    seed_fresh_user_secret(&w.pool, alice, &key).await;
+    sqlx::query("UPDATE secret_meta SET updated_at = now() - interval '1 hour' WHERE key = $1")
+        .bind(&key)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    let report = reap_once(&w.deps).await.unwrap();
+    assert_eq!(report.failures, 0, "{report:?}");
+    assert_eq!(report.orphan_secrets, 1, "{report:?}");
+    assert_eq!(w.meta_count().await, 0);
+}
+
+#[tokio::test]
+async fn f1_other_backend_errors_still_leave_the_row_deleting() {
+    // The ruling covers ONLY `ReadOnlyBackend`; a refusal is still a failure to retry.
+    let w = world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let id = w.own_service(alice, "crm").await;
+    w.writer
+        .set_failure(Some(SecretWriteError::Refused("nope".into())));
+    assert!(delete_service(&w.deps, id).await.is_err());
+    assert_eq!(w.service_status(id).await.as_deref(), Some("deleting"));
+}

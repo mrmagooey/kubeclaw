@@ -300,7 +300,8 @@ mod fake {
             Self::default()
         }
 
-        /// A writer whose every `put` answers `ReadOnlyBackend` (the `file` backend). Deletes of absent keys still succeed.
+        /// A writer whose every `put` AND `delete` answers `ReadOnlyBackend`, exactly as the broker's `file` backend does (409
+        /// `backend_read_only`, even for a key that was never stored).
         pub fn read_only() -> Self {
             let w = Self::default();
             w.set_failure(Some(SecretWriteError::ReadOnlyBackend));
@@ -414,12 +415,8 @@ mod fake {
 
         async fn delete(&self, owner: Option<Uuid>, key: &str) -> Result<(), SecretWriteError> {
             let mut s = self.state.lock().unwrap();
-            // A read-only backend still deletes nothing but is not an error for an absent key; any OTHER injected failure
-            // fails every delete.
-            let failure = match s.failure.clone() {
-                Some(SecretWriteError::ReadOnlyBackend) => None,
-                other => other,
-            };
+            // Every injected failure (including `ReadOnlyBackend`, as the broker's file backend answers) fails every delete.
+            let failure = s.failure.clone();
             s.calls.push(RecordedWrite {
                 op: "delete",
                 owner,
@@ -879,8 +876,10 @@ mod tests {
                 .unwrap_err(),
             SecretWriteError::ReadOnlyBackend
         );
-        ro.delete(None, "absent")
-            .await
-            .expect("deleting from a read-only backend is not an error");
+        assert_eq!(
+            ro.delete(None, "absent").await.unwrap_err(),
+            SecretWriteError::ReadOnlyBackend,
+            "a read-only backend refuses deletes too, like the broker's file backend"
+        );
     }
 }

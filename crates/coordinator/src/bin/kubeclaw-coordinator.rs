@@ -675,6 +675,7 @@ async fn run_server_inner(
                     },
                 ),
             ),
+            secrets_cfg.backend,
         ),
     );
     builtins.push(Arc::new(
