@@ -62,6 +62,7 @@ impl Config {
                 streaming: false,
                 attachments: false,
                 consulted_links: false,
+                redaction: false,
                 threads: false,
                 reactions: false,
                 max_message_bytes: MAX_MESSAGE_BYTES,
@@ -154,6 +155,7 @@ fn build_inbound(req: &InboundRequest, now_ms: i64) -> Result<Inbound, String> {
         control: parse_control(&req.control)?,
         conversation_kind: parse_conversation_kind(&req.kind)?,
         attested_fingerprint: req.fingerprint.clone(),
+        native_message_id: String::new(),
     })
 }
 

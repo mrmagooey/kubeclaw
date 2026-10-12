@@ -208,6 +208,7 @@ pub fn to_inbound(m: &MatrixMessage) -> Inbound {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 

@@ -116,6 +116,7 @@ impl Config {
                 streaming: self.declare_streaming,
                 attachments: self.declare_attachments,
                 consulted_links: self.declare_consulted_links,
+                redaction: false,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
@@ -161,6 +162,7 @@ fn build_inbound(
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 
@@ -198,6 +200,7 @@ fn build_cancel(conversation: &str, user: &str) -> Inbound {
         control: kubeclaw_proto::channel::Control::Cancel as i32,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 
@@ -873,7 +876,10 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
         }
         // Presence has no HTTP representation (no typing indicator on this
         // surface).
-        Some(coordinator_msg::Payload::Presence(_)) | None => {}
+        // Redact is only sent to adapters that declared Features.redaction; this one does not.
+        Some(coordinator_msg::Payload::Presence(_))
+        | Some(coordinator_msg::Payload::Redact(_))
+        | None => {}
     }
 }
 

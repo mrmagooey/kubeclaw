@@ -614,6 +614,7 @@ fn signed_slack_event(
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         },
     }
 }
@@ -923,6 +924,7 @@ async fn a_missing_required_pointer_is_refused() {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     };
     assert_turn_refused(addr, chan, inbound).await;
     let _ = registry;
@@ -1111,6 +1113,7 @@ async fn a_sibling_none_verification_channel_is_still_capped() {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     };
     let end = run_inbound_and_capture_turn(addr, chan, inbound).await;
     assert!(end.error.is_none(), "expected success: {:?}", end.error);

@@ -666,7 +666,9 @@ async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &r
         // that "never" is a coordinator-side contract, not something this
         // match should silently assume.
         Some(coordinator_msg::Payload::OutboundChunk(_))
+        // Redact is only sent to adapters that declared Features.redaction; this one does not.
         | Some(coordinator_msg::Payload::Presence(_))
+        | Some(coordinator_msg::Payload::Redact(_))
         | None => {}
     }
 }

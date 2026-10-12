@@ -189,6 +189,7 @@ fn build_inbound(
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 
@@ -732,7 +733,10 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
                     .await;
             }
         }
-        Some(coordinator_msg::Payload::Presence(_)) | None => {}
+        // Redact is only sent to adapters that declared Features.redaction; this one does not.
+        Some(coordinator_msg::Payload::Presence(_))
+        | Some(coordinator_msg::Payload::Redact(_))
+        | None => {}
     }
 }
 

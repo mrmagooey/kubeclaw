@@ -249,6 +249,7 @@ fn matrix_inbound(event_id: &str, idempotency_key: &str) -> Inbound {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 

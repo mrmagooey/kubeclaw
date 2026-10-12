@@ -1,6 +1,6 @@
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, ConversationKind,
-    CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound, Link, OutboundEnd,
+    CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound, Link, OutboundEnd, Redact,
     SignedRequest,
 };
 use prost::Message;
@@ -22,6 +22,7 @@ fn inbound_survives_a_roundtrip() {
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -60,6 +61,7 @@ fn inbound_with_a_signed_request_survives_a_roundtrip() {
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     };
     let bytes = msg.encode_to_vec();
@@ -87,6 +89,7 @@ fn inbound_without_a_signed_request_still_roundtrips_to_none() {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     };
     let bytes = msg.encode_to_vec();
     let back = Inbound::decode(&bytes[..]).expect("decode");
@@ -210,6 +213,7 @@ fn the_g7_fields_roundtrip_and_default_to_unspecified_and_empty() {
         native_identity: "0b1c2d3e-0000-4000-8000-000000000001".into(),
         conversation_kind: ConversationKind::Direct as i32,
         attested_fingerprint: "ab:cd".into(),
+        native_message_id: String::new(),
         ..Default::default()
     };
     let back = Inbound::decode(&msg.encode_to_vec()[..]).unwrap();
@@ -315,6 +319,7 @@ fn an_old_shape_inbound_decodes_with_unspecified_kind_and_an_old_decoder_ignores
         native_identity: "n".into(),
         conversation_kind: 1,
         attested_fingerprint: "fp".into(),
+        native_message_id: String::new(),
         ..Default::default()
     }
     .encode_to_vec();
@@ -362,4 +367,76 @@ fn a_channel_msg_with_identity_event_is_delivered_to_a_new_decoder_and_is_payloa
         .unwrap()
         .payload
         .is_none());
+}
+
+#[test]
+fn inbound_native_message_id_survives_a_roundtrip() {
+    let msg = ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "!room:example.org".into(),
+            native_identity: "@alice:example.org".into(),
+            text: "/secret acme sk-live".into(),
+            idempotency_key: "idem-red".into(),
+            native_message_id: "$evt-123".into(),
+            ..Default::default()
+        })),
+    };
+    let back = ChannelMsg::decode(&msg.encode_to_vec()[..]).expect("decode");
+    assert_eq!(msg, back);
+    let Some(channel_msg::Payload::Inbound(i)) = back.payload else {
+        panic!("expected an Inbound");
+    };
+    assert_eq!(i.native_message_id, "$evt-123");
+}
+
+#[test]
+fn features_redaction_defaults_to_false_and_survives_a_roundtrip() {
+    assert!(!Features::default().redaction);
+    let f = Features {
+        redaction: true,
+        ..Default::default()
+    };
+    let back = Features::decode(&f.encode_to_vec()[..]).expect("decode");
+    assert!(back.redaction);
+}
+
+#[test]
+fn redact_survives_a_roundtrip_inside_a_coordinator_msg() {
+    let msg = CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::Redact(Redact {
+            conversation_ref: "!room:example.org".into(),
+            native_message_id: "$evt-123".into(),
+        })),
+    };
+    let back = CoordinatorMsg::decode(&msg.encode_to_vec()[..]).expect("decode");
+    assert_eq!(msg, back);
+}
+
+/// Wire compatibility in both directions: an adapter built before `native_message_id` existed still decodes, and a new
+/// message still decodes in an old adapter (unknown field 13 is skipped).
+#[test]
+fn native_message_id_is_wire_compatible_with_an_older_inbound() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct InboundV1 {
+        #[prost(string, tag = "1")]
+        conversation_ref: String,
+        #[prost(string, tag = "3")]
+        text: String,
+    }
+    let old = InboundV1 {
+        conversation_ref: "c".into(),
+        text: "hi".into(),
+    };
+    let decoded_new = Inbound::decode(&old.encode_to_vec()[..]).expect("old bytes decode as new");
+    assert_eq!(decoded_new.native_message_id, "");
+    assert_eq!(decoded_new.text, "hi");
+
+    let new = Inbound {
+        conversation_ref: "c".into(),
+        text: "hi".into(),
+        native_message_id: "$x".into(),
+        ..Default::default()
+    };
+    let decoded_old = InboundV1::decode(&new.encode_to_vec()[..]).expect("new bytes decode as old");
+    assert_eq!(decoded_old.text, "hi");
 }

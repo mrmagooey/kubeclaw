@@ -424,7 +424,9 @@ async fn dispatch(
             }
         }
         Some(coordinator_msg::Payload::OutboundChunk(_))
+        // Redact is only sent to adapters that declared Features.redaction; this one does not.
         | Some(coordinator_msg::Payload::Presence(_))
+        | Some(coordinator_msg::Payload::Redact(_))
         | None => {}
     }
 }
