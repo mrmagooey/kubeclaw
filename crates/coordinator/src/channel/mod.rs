@@ -732,13 +732,23 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     }
 }
 
-/// P1 hygiene: once a `/secret` command has been parsed into its `Zeroizing` value, wipe the plain copies the Inbound still owns
-/// (the text, and a signed_webhook body that carries the same text). Best effort: transport buffers below this layer are out of reach.
+/// P1 hygiene: once a `/secret` command has been parsed into its `Zeroizing` value, wipe the plain copies the Inbound still owns:
+/// `text`, the signed_webhook `signed_request.body` (it carries the same text) and `signed_payload`. This is best effort and says
+/// nothing more than that: the prost-decoded wire buffer and the gRPC/HTTP2 transport buffers below this layer, and any allocator
+/// copies from `String` growth, are out of reach. The VERIFIED signed_webhook text clone is wiped in `prepare` right after parsing.
 fn scrub_secret_inbound(inbound: &mut Inbound) {
     use zeroize::Zeroize;
     inbound.text.zeroize();
+    inbound.signed_payload.zeroize();
     if let Some(r) = inbound.signed_request.as_mut() {
         r.body.zeroize();
+    }
+}
+
+/// Runs between PREPARE and the sequenced section: a consumed `/secret` command leaves no plain copy on the live Inbound.
+fn scrub_if_secret(admit: &Admit, inbound: &mut Inbound) {
+    if matches!(admit, Admit::Secret(_)) {
+        scrub_secret_inbound(inbound);
     }
 }
 
@@ -778,7 +788,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     if control == Control::Cancel && !cancel_covered(verification) {
         return Admit::refuse(CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE);
     }
-    let verified = match verify_inbound(deps, instance_id, verification, inbound).await {
+    let mut verified = match verify_inbound(deps, instance_id, verification, inbound).await {
         Ok(v) => v,
         Err(message) => return Admit::refuse(SETUP_FAILED_CODE, message),
     };
@@ -830,6 +840,10 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             .as_ref()
             .map_or(inbound.text.as_str(), |c| c.text.as_str());
         if let Some(command) = crate::secrets::chat::parse_secret_command(effective) {
+            // The value now lives only in the command's `Zeroizing`; wipe the verified text clone that carried it.
+            if let Some(ctx) = verified.signed_webhook.as_mut() {
+                zeroize::Zeroize::zeroize(&mut ctx.text);
+            }
             return Admit::Secret(crate::secrets::chat::SecretAttempt::new(
                 command,
                 verified.principal,
@@ -1042,9 +1056,7 @@ async fn handle_inbound_body(
             Admit::refuse(SETUP_FAILED_CODE, SETUP_TIMED_OUT_MESSAGE)
         }
     };
-    if matches!(admit, Admit::Secret(_)) {
-        scrub_secret_inbound(&mut inbound);
-    }
+    scrub_if_secret(&admit, &mut inbound);
     let conversation_ref = inbound.conversation_ref;
 
     // SEQUENCED: every effect below happens in arrival order (spec R1).
@@ -1929,8 +1941,8 @@ mod session_guard_tests {
 #[cfg(test)]
 mod control_tests {
     use super::{
-        cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, scrub_secret_inbound,
-        Control,
+        cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, scrub_if_secret,
+        scrub_secret_inbound, Admit, Control,
     };
     use kubeclaw_store::Verification;
 
@@ -1947,6 +1959,35 @@ mod control_tests {
         scrub_secret_inbound(&mut i);
         assert!(i.text.is_empty());
         assert!(i.signed_request.unwrap().body.is_empty());
+    }
+
+    /// The live Inbound is wiped after a consumed `/secret` (and only then): removing the scrub from `scrub_if_secret` fails this.
+    #[test]
+    fn the_live_inbound_is_scrubbed_after_a_secret_is_consumed_and_only_then() {
+        let inbound = || kubeclaw_proto::channel::Inbound {
+            text: "/secret acme sk-live-1".to_string(),
+            signed_payload: b"/secret acme sk-live-1".to_vec(),
+            signed_request: Some(kubeclaw_proto::channel::SignedRequest {
+                body: b"{\"text\":\"/secret acme sk-live-1\"}".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let attempt = crate::secrets::chat::SecretAttempt::new(
+            crate::secrets::chat::parse_secret_command("/secret acme sk-live-1").unwrap(),
+            kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(1)),
+            true,
+            &inbound(),
+            None,
+        );
+        let mut i = inbound();
+        scrub_if_secret(&Admit::Secret(attempt), &mut i);
+        assert!(i.text.is_empty() && i.signed_payload.is_empty());
+        assert!(i.signed_request.unwrap().body.is_empty());
+        // Control: an ordinary message is not touched (the model needs its text).
+        let mut m = inbound();
+        scrub_if_secret(&Admit::refuse("c", "m"), &mut m);
+        assert_eq!(m.text, "/secret acme sk-live-1");
     }
 
     #[test]

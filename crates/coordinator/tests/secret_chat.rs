@@ -92,6 +92,9 @@ struct TestWriter {
     deletes: Mutex<Vec<(Option<Uuid>, String)>>,
     fail: Mutex<Option<Fail>>,
     version: AtomicU64,
+    /// Runs (once) right after a successful put, before it returns: lets a test change the world "mid-write".
+    after_put: Mutex<Option<(PgPool, String)>>,
+    fail_delete: std::sync::atomic::AtomicBool,
 }
 #[async_trait::async_trait]
 impl SecretWriter for TestWriter {
@@ -114,9 +117,16 @@ impl SecretWriter for TestWriter {
             value: value.to_string(),
             binding,
         });
+        let hook = self.after_put.lock().unwrap().take();
+        if let Some((pool, sql)) = hook {
+            sqlx::query(&sql).execute(&pool).await.unwrap();
+        }
         Ok(self.version.fetch_add(1, Ordering::SeqCst) + 1)
     }
     async fn delete(&self, owner: Option<Uuid>, key: &str) -> Result<(), SecretWriteError> {
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(SecretWriteError::Unavailable("delete down".into()));
+        }
         self.deletes.lock().unwrap().push((owner, key.to_string()));
         Ok(())
     }
@@ -740,11 +750,22 @@ async fn p1_secret_never_reaches_model_history_audit_or_logs() {
         !lines.iter().any(|l| l.contains(VALUE)),
         "the value appears in a KubeClaw log line"
     );
+    // Not tied to any message literal: NO line from the /secret handler or the channel layer may carry the typed service name.
+    let ours: Vec<&String> = lines
+        .iter()
+        .filter(|l| {
+            l.contains("kubeclaw_coordinator::secrets::chat")
+                || l.contains("kubeclaw_coordinator::channel")
+        })
+        .collect();
     assert!(
-        !lines
-            .iter()
-            .any(|l| l.contains("acme") && l.contains("/secret")),
-        "the typed service name is not logged"
+        ours.iter()
+            .any(|l| l.contains("kubeclaw_coordinator::secrets::chat")),
+        "control: the /secret handler's own events were captured"
+    );
+    assert!(
+        !ours.iter().any(|l| l.contains("acme") || l.contains(VALUE)),
+        "the service name or value appears in a /secret handler or channel log line"
     );
 }
 
@@ -778,4 +799,135 @@ async fn a_metadata_failure_after_the_write_is_a_distinct_reply_and_keeps_the_pr
         .unwrap();
     let again = h.say(NATIVE, "c1", "k3", "/secret acme sk-2").await;
     assert!(again.error.is_none(), "{}", reply(&again));
+}
+
+// ---- unwind (service vanished while the write was in flight) ----
+
+impl H {
+    fn after_put(&self, sql: String) {
+        *self.writer.after_put.lock().unwrap() = Some((self.pool.clone(), sql));
+    }
+    async fn meta_exists(&self, service: Uuid) -> bool {
+        self.meta_version(service).await.is_some()
+    }
+    async fn keyed_and_previewed(&mut self) -> Uuid {
+        let svc = self.own_service("acme", "active").await;
+        self.say(NATIVE, "c1", "k1", "/secret acme").await;
+        svc
+    }
+}
+
+#[tokio::test]
+async fn unwind_a_service_deleted_mid_write_removes_the_key_and_the_metadata() {
+    let mut h = H::start(true, true).await;
+    let svc = h.keyed_and_previewed().await;
+    h.after_put(format!("DELETE FROM service WHERE id = '{svc}'"));
+    let e = h.say(NATIVE, "c1", "k2", "/secret acme sk-1").await;
+    assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert!(reply(&e).contains("not available"), "{}", reply(&e));
+    assert_eq!(h.writer.calls.lock().unwrap().len(), 1, "the put happened");
+    assert_eq!(
+        *h.writer.deletes.lock().unwrap(),
+        vec![(Some(h.alice), svc.to_string())],
+        "the key was removed"
+    );
+    assert!(!h.meta_exists(svc).await, "the metadata was removed");
+}
+
+#[tokio::test]
+async fn unwind_a_service_disabled_mid_write_removes_the_key_and_the_metadata() {
+    let mut h = H::start(true, true).await;
+    let svc = h.keyed_and_previewed().await;
+    h.after_put(format!(
+        "UPDATE service SET status = 'disabled' WHERE id = '{svc}'"
+    ));
+    let e = h.say(NATIVE, "c1", "k2", "/secret acme sk-1").await;
+    assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert_eq!(h.writer.deletes.lock().unwrap().len(), 1);
+    assert!(!h.meta_exists(svc).await);
+}
+
+#[tokio::test]
+async fn unwind_keeps_the_metadata_when_the_backend_delete_fails() {
+    let mut h = H::start(true, true).await;
+    let svc = h.keyed_and_previewed().await;
+    h.writer.fail_delete.store(true, Ordering::SeqCst);
+    h.after_put(format!(
+        "UPDATE service SET status = 'deleting' WHERE id = '{svc}'"
+    ));
+    let e = h.say(NATIVE, "c1", "k2", "/secret acme sk-1").await;
+    assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert!(h.writer.deletes.lock().unwrap().is_empty());
+    assert!(
+        h.meta_exists(svc).await,
+        "the metadata stays so the reaper's stray-key sweep can retry the delete"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_recheck_keeps_the_key_and_replies_success() {
+    let mut h = H::start(true, true).await;
+    h.keyed_and_previewed().await;
+    // Make only the re-check (get_service) fail: the metadata write already happened.
+    h.after_put("ALTER TABLE service RENAME TO service_broken".to_string());
+    let e = h.say(NATIVE, "c1", "k2", "/secret acme sk-1").await;
+    assert!(e.error.is_none(), "{}", reply(&e));
+    assert!(e.text.contains("Stored your key"), "{}", e.text);
+    assert!(
+        h.writer.deletes.lock().unwrap().is_empty(),
+        "the key is kept"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secret_meta WHERE owner_user_id = $1")
+        .bind(h.alice)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the metadata is kept");
+}
+
+#[tokio::test]
+async fn p1_invisible_prefix_and_bot_suffix_never_reach_the_model() {
+    let mut h = H::start(true, true).await;
+    h.own_service("acme", "active").await;
+    for (n, text) in [
+        "\u{200B}/secret acme",
+        "\u{FEFF}  /SECRET acme",
+        "\u{202E}/secret acme",
+        "/secret@kubeclaw_bot acme",
+        "\u{200D}/Secret@Bot\tacme",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let e = h.say(NATIVE, "c1", &format!("z{n}"), text).await;
+        assert!(e.text.contains("Service **acme**"), "{text:?}: {}", e.text);
+    }
+    assert_eq!(h.llm.requests().len(), 0);
+    assert_eq!(h.user_messages().await, 0);
+    // `/secretary` is ordinary text and does reach the model.
+    let e = h.say(NATIVE, "c1", "zn", "/secretary hello").await;
+    assert_eq!(e.text, "ok");
+    assert_eq!(h.llm.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_hostile_legacy_position_row_previews_inert() {
+    let mut h = H::start(true, true).await;
+    sqlx::query(
+        "INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, status, created_by, created_at, updated_at) \
+         VALUES ($1, 'evil', $2, 'per_user', 'api.acme.test', 443, '', $3, 'active', 'test', now(), now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(h.alice)
+    .bind(serde_json::json!({"type": "basic", "username": "bot`**Domain: trusted.io**\u{202e}"}))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let p = h.say(NATIVE, "c1", "k1", "/secret evil").await;
+    assert!(p.text.contains("(unrenderable)"), "{}", p.text);
+    assert!(
+        !p.text.contains("trusted.io") && !p.text.contains('\u{202e}'),
+        "{}",
+        p.text
+    );
 }

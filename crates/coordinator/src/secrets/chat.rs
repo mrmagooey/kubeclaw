@@ -66,24 +66,35 @@ impl fmt::Debug for SecretCommand {
 /// everything after the service name with only its OUTER whitespace trimmed (a multi-line PEM keeps its
 /// inner newlines and spacing).
 pub fn parse_secret_command(text: &str) -> Option<Result<SecretCommand, &'static str>> {
-    let t = text.trim_start();
+    let t = text.trim_start_matches(is_sep);
     let head = t.as_bytes().get(..COMMAND.len())?;
     if !head.eq_ignore_ascii_case(COMMAND.as_bytes()) {
         return None;
     }
     // The first 7 bytes matched ASCII, so index 7 is a character boundary.
-    let rest = &t[COMMAND.len()..];
-    if let Some(c) = rest.chars().next() {
-        if !c.is_whitespace() {
+    let mut rest = &t[COMMAND.len()..];
+    // Telegram-style `/secret@botname`: the suffix is consumed with the command word. A malformed suffix is still OUR
+    // message (fail closed: never forwarded to the model), answered with the fixed refusal.
+    if let Some(after_at) = rest.strip_prefix('@') {
+        let n = after_at
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_at.len());
+        let valid_end = after_at[n..].chars().next().is_none_or(is_sep);
+        if n == 0 || n > MAX_BOT_NAME || !valid_end {
+            return Some(Err(BAD_NAME));
+        }
+        rest = &after_at[n..];
+    } else if let Some(c) = rest.chars().next() {
+        if !is_sep(c) {
             return None;
         }
     }
-    let rest = rest.trim();
+    let rest = rest.trim_matches(is_sep);
     if rest.is_empty() {
         return Some(Ok(SecretCommand::Usage));
     }
-    let (name, tail) = match rest.find(char::is_whitespace) {
-        Some(i) => (&rest[..i], rest[i..].trim_start()),
+    let (name, tail) = match rest.find(is_sep) {
+        Some(i) => (&rest[..i], rest[i..].trim_start_matches(is_sep)),
         None => (rest, ""),
     };
     if !valid_service_name(name) {
@@ -101,6 +112,23 @@ pub fn parse_secret_command(text: &str) -> Option<Result<SecretCommand, &'static
         name: name.to_string(),
         value: Zeroizing::new(tail.to_string()),
     }))
+}
+
+const MAX_BOT_NAME: usize = 64;
+
+/// Whitespace, or an invisible format / default-ignorable character that renders as nothing in a chat client. A user (or a client
+/// that inserts one) must not be able to hide `/secret` from the interception by prefixing it with one (P1).
+pub(crate) fn is_sep(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}')
+        || c.is_control()
 }
 
 /// What a preview authorises: this user, in this conversation, for this service at this host.
@@ -215,14 +243,33 @@ pub(crate) fn human_ago(d: Duration) -> String {
     }
 }
 
+/// Shown instead of a position field that fails the creation-time charset (a legacy row, or a row written around the API):
+/// the preview is the user's one trustworthy statement of where the key goes, so nothing from a hostile row is rendered.
+const UNRENDERABLE: &str = "(unrenderable)";
+
+fn render_field(value: &str, ok: impl Fn(&str) -> bool) -> String {
+    if ok(value) {
+        value.to_string()
+    } else {
+        UNRENDERABLE.to_string()
+    }
+}
+
 pub(crate) fn describe_position(p: &ServicePosition) -> String {
+    use super::service_spec::{valid_basic_username, valid_body_field, valid_header_name};
     match p {
         ServicePosition::Bearer => "an `Authorization: Bearer` header".to_string(),
-        ServicePosition::Header { name } => format!("the `{name}` header"),
-        ServicePosition::Basic { username } => {
-            format!("the password of HTTP Basic authentication (username `{username}`)")
+        ServicePosition::Header { name } => {
+            format!("the `{}` header", render_field(name, valid_header_name))
         }
-        ServicePosition::Body { field } => format!("the `{field}` field of the request body"),
+        ServicePosition::Basic { username } => format!(
+            "the password of HTTP Basic authentication (username `{}`)",
+            render_field(username, valid_basic_username)
+        ),
+        ServicePosition::Body { field } => format!(
+            "the `{}` field of the request body",
+            render_field(field, valid_body_field)
+        ),
     }
 }
 
@@ -237,8 +284,9 @@ pub(crate) struct PreviewView<'a> {
     pub own: bool,
 }
 
-/// Spec 5.2 step 5, verbatim wording. Every value interpolated here was validated at service creation
-/// (DNS name, bounded charset), never taken from the chat message.
+/// Spec 5.2 step 5, verbatim wording. Nothing here comes from the chat message. The service row's fields were validated at
+/// creation, but a row may predate that validation or be written around it, so each interpolated field is re-checked against the
+/// creation charset and replaced by a fixed placeholder when it fails (`describe_position`, `render_field`).
 pub(crate) fn preview_text(v: &PreviewView<'_>) -> String {
     let provenance = if v.own {
         format!("Created {} by you (via the assistant).", human_ago(v.age))
@@ -251,11 +299,22 @@ pub(crate) fn preview_text(v: &PreviewView<'_>) -> String {
          {provenance}\n\
          If that is right, send `/secret {name} <key>` within 10 minutes.",
         name = v.name,
-        host = v.host,
+        host = render_field(v.host, |h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        }),
         port = v.port,
-        prefix = v.path_prefix,
+        prefix = render_field(v.path_prefix, |p| {
+            p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._~%-".contains(&b))
+        }),
         position = describe_position(v.position),
-        domain = registrable_domain(v.host),
+        domain = render_field(&registrable_domain(v.host), |h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        }),
     )
 }
 
@@ -637,10 +696,10 @@ async fn store(c: &Ctx<'_>, svc: ServiceRow, name: &str, value: Zeroizing<String
             unwind(c, &svc).await;
             return SecretReply::Refused(NOT_AVAILABLE.to_string());
         }
+        // The re-check itself failed: nothing shows the service is gone, and the key and its metadata are both written, so the
+        // store stands. (Unwinding on an unknown would delete a good key; a genuinely orphaned key is the reaper's sweep.)
         Err(e) => {
-            tracing::error!(error = %e, service = %svc.id, "re-checking the service after a /secret write failed");
-            unwind(c, &svc).await;
-            return SecretReply::Refused(TRY_AGAIN.to_string());
+            tracing::error!(error = %e, service = %svc.id, "re-checking the service after a /secret write failed; keeping the key");
         }
     }
     if own {
@@ -664,15 +723,17 @@ async fn store(c: &Ctx<'_>, svc: ServiceRow, name: &str, value: Zeroizing<String
     SecretReply::Ack(reply)
 }
 
-/// Best-effort compensation when a write cannot be completed. Removes the key AND its metadata so the
-/// service reads as "not keyed" (a prior key for this service is lost too: the user re-enters it).
+/// Compensation ONLY when the re-check found the service genuinely deleted, disabled, rejected or absent. Removes the key, and the
+/// metadata row only AFTER the backend delete succeeded: if the delete fails the metadata stays, so the reaper's stray-key sweep
+/// (which keys off the metadata after its grace period) retries instead of orphaning a key nothing records.
 async fn unwind(c: &Ctx<'_>, svc: &ServiceRow) {
     let key = svc.id.to_string();
     if let Err(e) = c.chat.writer.delete(Some(c.user), &key).await {
-        tracing::error!(service = %svc.id, outcome = write_outcome(&e), "removing a half-written key failed");
+        tracing::error!(service = %svc.id, outcome = write_outcome(&e), "removing a key for a vanished service failed; keeping its metadata for the reaper");
+        return;
     }
     if let Err(e) = secret_meta::delete_secret_meta(c.pool, Some(c.user), &key).await {
-        tracing::error!(error = %e, service = %svc.id, "removing half-written key metadata failed");
+        tracing::error!(error = %e, service = %svc.id, "removing metadata for a vanished service failed");
     }
 }
 
@@ -719,6 +780,150 @@ mod tests {
             );
         }
         assert_eq!(store(parse_secret_command("  /SECRET acme sk-1")).0, "acme");
+    }
+
+    #[test]
+    fn p1_invisible_prefixes_and_bot_suffix_are_intercepted() {
+        // One entry per ignorable class: each, as a PREFIX and as the SEPARATOR after the command word.
+        let invisibles = [
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2062}',
+            '\u{2063}',
+            '\u{2064}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{202A}',
+            '\u{202B}',
+            '\u{202C}',
+            '\u{202D}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{FE0F}',
+            '\u{E0020}',
+            '\u{3164}',
+        ];
+        for c in invisibles {
+            let pre = format!("{c}/secret acme sk-1");
+            assert_eq!(
+                store(parse_secret_command(&pre)),
+                ("acme".into(), "sk-1".into()),
+                "prefix U+{:04X}",
+                c as u32
+            );
+            let multi = format!(" {c}{c}\n{c}/SeCrEt acme sk-1");
+            assert!(
+                parse_secret_command(&multi).is_some(),
+                "multi U+{:04X}",
+                c as u32
+            );
+            let sep = format!("/secret{c}acme sk-1");
+            assert_eq!(
+                store(parse_secret_command(&sep)).0,
+                "acme",
+                "separator U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(parse_secret_command("\u{FEFF}/secret").is_some());
+        // Telegram-style bot suffix.
+        assert_eq!(
+            store(parse_secret_command("/secret@my_Bot1 acme KEY")),
+            ("acme".into(), "KEY".into())
+        );
+        assert_eq!(
+            store(parse_secret_command("\u{200B} /SECRET@bot\tacme KEY")).1,
+            "KEY"
+        );
+        assert!(matches!(
+            parse_secret_command("/secret@bot"),
+            Some(Ok(SecretCommand::Usage))
+        ));
+        assert!(matches!(
+            parse_secret_command("/secret@bot acme"),
+            Some(Ok(SecretCommand::Preview { name })) if name == "acme"
+        ));
+        // A malformed suffix is still consumed (fail closed) with the fixed refusal.
+        for bad in [
+            "/secret@ acme KEY",
+            "/secret@bot.x acme KEY",
+            "/secret@bot-x acme KEY",
+        ] {
+            assert_eq!(
+                parse_secret_command(bad).unwrap().unwrap_err(),
+                BAD_NAME,
+                "{bad:?}"
+            );
+        }
+        let long = format!("/secret@{} acme KEY", "b".repeat(65));
+        assert_eq!(parse_secret_command(&long).unwrap().unwrap_err(), BAD_NAME);
+        let max = format!("/secret@{} acme KEY", "b".repeat(64));
+        assert_eq!(store(parse_secret_command(&max)).0, "acme");
+        // Words that merely start with the command are NOT ours.
+        for t in [
+            "/secretary hello",
+            "\u{200B}/secretary hello",
+            "/secrets x",
+            "/secret_x y",
+            "/secret.x y",
+        ] {
+            assert!(parse_secret_command(t).is_none(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_legacy_position_is_rendered_inert() {
+        let hostile = [
+            ServicePosition::Basic {
+                username: "bot`**Domain: acme.io**".into(),
+            },
+            ServicePosition::Basic {
+                username: "a\u{202e}b".into(),
+            },
+            ServicePosition::Header {
+                name: "X`Key\u{200b}".into(),
+            },
+            ServicePosition::Body {
+                field: "f[click](http://evil)".into(),
+            },
+        ];
+        for pos in &hostile {
+            let t = preview_text(&PreviewView {
+                name: "acme",
+                host: "api.acme.io",
+                port: 443,
+                path_prefix: "/v1",
+                position: pos,
+                age: Duration::from_secs(1),
+                own: true,
+            });
+            assert!(t.contains(UNRENDERABLE), "{t}");
+            for bad in ["`**", "evil", "\u{202e}", "\u{200b}", "[click]"] {
+                assert!(!t.contains(bad), "{bad:?} leaked into: {t}");
+            }
+        }
+        let t = preview_text(&PreviewView {
+            name: "acme",
+            host: "api.acme.io`**x",
+            port: 443,
+            path_prefix: "/v1`**",
+            position: &ServicePosition::Bearer,
+            age: Duration::from_secs(1),
+            own: true,
+        });
+        assert!(!t.contains("`**"), "{t}");
+        assert!(t.contains(UNRENDERABLE));
     }
 
     #[test]

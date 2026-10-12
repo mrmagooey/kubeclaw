@@ -114,12 +114,26 @@ const FORBIDDEN_HEADER_NAMES: &[&str] = &[
     "cookie",
 ];
 
-fn valid_header_name(name: &str) -> bool {
+pub(crate) fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub(crate) fn valid_basic_username(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.len() <= 64
+        && arg
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b))
+}
+
+pub(crate) fn valid_body_field(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.len() <= 64
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// `bearer` | `header:<Name>` | `basic:<username>` | `body:<field>`.
@@ -133,7 +147,7 @@ pub fn parse_auth(raw: &str) -> Result<ServicePosition, &'static str> {
         "header" => {
             let lower = arg.to_ascii_lowercase();
             if !valid_header_name(arg) {
-                return Err("the header name is not a valid HTTP token");
+                return Err("the header name must be 1..=64 characters of [A-Za-z0-9-]");
             }
             if FORBIDDEN_HEADER_NAMES.contains(&lower.as_str())
                 || lower.starts_with("proxy-")
@@ -145,26 +159,19 @@ pub fn parse_auth(raw: &str) -> Result<ServicePosition, &'static str> {
                 name: arg.to_string(),
             })
         }
+        // Restricted charsets: these values are shown to the user in the `/secret` preview, so they must not carry markup,
+        // control or look-alike characters.
         "basic" => {
-            if arg.is_empty()
-                || arg.len() > 128
-                || arg.contains(':')
-                || arg.chars().any(char::is_control)
-            {
-                return Err("the basic username must be 1..=128 characters with no colon or control characters");
+            if !valid_basic_username(arg) {
+                return Err("the basic username must be 1..=64 characters of [A-Za-z0-9._@+-]");
             }
             Ok(ServicePosition::Basic {
                 username: arg.to_string(),
             })
         }
         "body" => {
-            if arg.is_empty()
-                || arg.len() > 64
-                || !arg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return Err("the body field must be 1..=64 characters of [A-Za-z0-9_-]");
+            if !valid_body_field(arg) {
+                return Err("the body field must be 1..=64 characters of [A-Za-z0-9._-]");
             }
             Ok(ServicePosition::Body {
                 field: arg.to_string(),
@@ -339,7 +346,6 @@ mod tests {
             "basic:a\nb",
             "body:",
             "body:a b",
-            "body:a.b",
             "cookie:x",
         ] {
             assert!(parse_auth(bad).is_err(), "{bad:?} must be refused");
@@ -365,8 +371,32 @@ mod tests {
                 "header:{name} must be refused"
             );
         }
+        assert!(
+            parse_auth("body:a.b").is_ok(),
+            "dots are allowed in a body field"
+        );
+        // Hostile position text (preview spoofing) is refused at creation.
+        for bad in [
+            "basic:bot`**Domain: acme.io**",
+            "basic:a\u{202e}b",
+            "basic:a\u{200b}b",
+            "basic:a b",
+            "basic:a*b",
+            "basic:a[b](x)",
+            "basic:a_b_c`",
+            "header:X-Api\u{200b}Key",
+            "header:X`Key",
+            "header:X_Key",
+            "header:X*Key",
+            "body:f`x",
+            "body:f\u{200b}x",
+            "body:f*x",
+        ] {
+            assert!(parse_auth(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(parse_auth("basic:bot.user+tag@x-1").is_ok());
         assert!(parse_auth(&format!("header:{}", "a".repeat(65))).is_err());
-        assert!(parse_auth(&format!("basic:{}", "a".repeat(129))).is_err());
+        assert!(parse_auth(&format!("basic:{}", "a".repeat(65))).is_err());
         assert!(parse_auth(&format!("body:{}", "a".repeat(65))).is_err());
     }
 
