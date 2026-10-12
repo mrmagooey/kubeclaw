@@ -1304,3 +1304,81 @@ async fn dedupe_row_count_helper_is_keyed_by_channel_and_key_together() {
     assert_eq!(total, 1);
     let _ = registry;
 }
+
+/// P1: for signed_webhook the interception decision is made on the VERIFIED body's text. The adapter's `Inbound.text` is
+/// ignored, so a `/secret` that arrives in the signed body is consumed and never reaches the model.
+#[tokio::test]
+async fn p1_signed_webhook_effective_text_intercepted() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-secret";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let llm = Arc::new(scripted_reply("should never run"));
+    let (registry, addr) = spawn_server(pool.clone(), llm.clone(), Some(verifier)).await;
+
+    let fixture = signed_slack_event(
+        "U1",
+        NAMESPACE,
+        "C1",
+        "/secret acme sk-hook-1234",
+        SECRET,
+        now_secs(),
+        None,
+        None,
+    );
+    // The adapter claims harmless text; the verified body says `/secret`.
+    assert_eq!(fixture.inbound.text, "adapter-claimed-text-must-be-ignored");
+    let end = run_inbound_and_capture_turn(addr, chan, fixture.inbound).await;
+
+    assert_eq!(
+        end.error.as_ref().map(|e| e.code.as_str()),
+        Some("secret_refused")
+    );
+    assert!(end.text.is_empty(), "the model produced nothing");
+    assert!(!end.error.unwrap().message.contains("sk-hook-1234"));
+    assert_eq!(llm.requests().len(), 0, "the model never saw it");
+    let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(messages, 0, "nothing reached history");
+    let _ = registry;
+}
+
+/// Negative control: an adapter that CLAIMS `/secret` in `Inbound.text` while the verified body says something else is not
+/// intercepted (the claim is ignored); the turn runs on the verified text.
+#[tokio::test]
+async fn an_adapter_claimed_secret_command_in_a_signed_webhook_is_ignored() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-secret-claim";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(scripted_reply("hello from the model")),
+        Some(verifier),
+    )
+    .await;
+    let mut fixture = signed_slack_event(
+        "U1",
+        NAMESPACE,
+        "C1",
+        "hello",
+        SECRET,
+        now_secs(),
+        None,
+        None,
+    );
+    fixture.inbound.text = "/secret acme sk-claimed".to_string();
+    let end = run_inbound_and_capture_turn(addr, chan, fixture.inbound).await;
+    assert!(end.error.is_none(), "{:?}", end.error);
+    assert_eq!(end.text, "hello from the model");
+    assert_eq!(last_user_message_text(&pool, chan, "C1").await, "hello");
+    let _ = registry;
+}

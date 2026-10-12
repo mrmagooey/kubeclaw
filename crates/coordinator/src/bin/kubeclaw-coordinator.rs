@@ -740,7 +740,10 @@ async fn run_server_inner(
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
     let registry_for_admin = registry.clone();
-    let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
+    // Spec 5.2: users store keys by chatting. The command is consumed regardless (P1); this enables storing.
+    let service = ChannelServiceImpl::new(registry, deps.clone(), sink).with_secret_chat(Arc::new(
+        kubeclaw_coordinator::secrets::chat::SecretChat::new(secret_writer.clone()),
+    ));
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
 

@@ -67,11 +67,15 @@ pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
     "this account's device identity changed and must be re-linked";
 /// The success ack of a CANCEL (R4): a plain End, no error.
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
+/// Every refused `/secret` command ends with this code (spec 5.2); the text is coordinator-authored and never contains the value.
+pub const SECRET_REFUSED_CODE: &str = "secret_refused";
 
 pub struct ChannelServiceImpl {
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
+    /// `None` = `/secret` is still intercepted (P1) but answers "not configured".
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 }
 
 impl ChannelServiceImpl {
@@ -90,7 +94,14 @@ impl ChannelServiceImpl {
             registry,
             deps,
             sink,
+            secret_chat: None,
         }
+    }
+
+    /// Enables `/secret` storage (spec 5.2). Without it the command is consumed and refused.
+    pub fn with_secret_chat(mut self, chat: Arc<crate::secrets::chat::SecretChat>) -> Self {
+        self.secret_chat = Some(chat);
+        self
     }
 }
 
@@ -116,6 +127,7 @@ impl ChannelService for ChannelServiceImpl {
             credential,
             inbound,
             tx,
+            self.secret_chat.clone(),
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -142,9 +154,16 @@ async fn handle_connection(
     credential: String,
     inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 ) {
     if let Err(panic) = AssertUnwindSafe(handle_connection_body(
-        registry, deps, sink, credential, inbound, tx,
+        registry,
+        deps,
+        sink,
+        credential,
+        inbound,
+        tx,
+        secret_chat,
     ))
     .catch_unwind()
     .await
@@ -208,6 +227,7 @@ async fn handle_connection_body(
     credential: String,
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 ) {
     let (instance_id, cancel, verified_hash) = match inbound.next().await {
         Some(Ok(ChannelMsg {
@@ -377,6 +397,7 @@ async fn handle_connection_body(
                                 Origin {
                                     instance_id: instance_id.clone(),
                                     verified_hash: verified_hash.clone(),
+                                    secret_chat: secret_chat.clone(),
                                 },
                                 inbound_msg,
                                 slot,
@@ -409,6 +430,7 @@ async fn handle_connection_body(
 struct Origin {
     instance_id: String,
     verified_hash: String,
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 }
 
 /// What `verify_inbound` proved about an `Inbound`.
@@ -644,6 +666,8 @@ enum Admit {
     },
     /// A link-code attempt (code or YES): handled sequenced, never a turn, never in the transcript.
     LinkCode(crate::identity_link::LinkAttempt),
+    /// A `/secret` command (spec 5.2): consumed here, never a turn, never in the transcript, never logged.
+    Secret(crate::secrets::chat::SecretAttempt),
     Message(Accepted),
 }
 
@@ -705,6 +729,16 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
         kubeclaw_store::Verification::OidcJwt
         | kubeclaw_store::Verification::MatrixEvent
         | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
+/// P1 hygiene: once a `/secret` command has been parsed into its `Zeroizing` value, wipe the plain copies the Inbound still owns
+/// (the text, and a signed_webhook body that carries the same text). Best effort: transport buffers below this layer are out of reach.
+fn scrub_secret_inbound(inbound: &mut Inbound) {
+    use zeroize::Zeroize;
+    inbound.text.zeroize();
+    if let Some(r) = inbound.signed_request.as_mut() {
+        r.body.zeroize();
     }
 }
 
@@ -784,6 +818,23 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::LinkCode(crate::identity_link::LinkAttempt::yes(
                 inbound,
                 direct,
+                idem.clone(),
+            ));
+        }
+    }
+    // Spec 5.2 (P1): a message whose first word is `/secret` is consumed alongside the LINK path, BEFORE dm_only, the gates, the queue and
+    // the model. Decided on the EFFECTIVE text: for signed_webhook that is the verified body's text, never the adapter's `Inbound.text`.
+    if control == Control::None {
+        let effective: &str = verified
+            .signed_webhook
+            .as_ref()
+            .map_or(inbound.text.as_str(), |c| c.text.as_str());
+        if let Some(command) = crate::secrets::chat::parse_secret_command(effective) {
+            return Admit::Secret(crate::secrets::chat::SecretAttempt::new(
+                command,
+                verified.principal,
+                device::conversation_is_direct(inbound.conversation_kind),
+                inbound,
                 idem.clone(),
             ));
         }
@@ -961,7 +1012,7 @@ async fn handle_inbound_body(
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
     origin: Origin,
-    inbound: Inbound,
+    mut inbound: Inbound,
     turn_id: String,
     bound: Arc<AtomicBool>,
     slot: gate::SeqSlot,
@@ -969,6 +1020,7 @@ async fn handle_inbound_body(
     let Origin {
         instance_id,
         verified_hash,
+        secret_chat,
     } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
@@ -990,6 +1042,9 @@ async fn handle_inbound_body(
             Admit::refuse(SETUP_FAILED_CODE, SETUP_TIMED_OUT_MESSAGE)
         }
     };
+    if matches!(admit, Admit::Secret(_)) {
+        scrub_secret_inbound(&mut inbound);
+    }
     let conversation_ref = inbound.conversation_ref;
 
     // SEQUENCED: every effect below happens in arrival order (spec R1).
@@ -1094,6 +1149,69 @@ async fn handle_inbound_body(
                         &conversation_ref,
                         &bound,
                         Reply::Error { code, message },
+                    )
+                    .await
+                }
+            }
+            return;
+        }
+        Admit::Secret(attempt) => {
+            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets the usual silence).
+            match record_seen(&deps, &instance_id, &attempt.idem).await {
+                Seen::Duplicate => return,
+                Seen::Failed => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: SETUP_FAILED_CODE,
+                            message: DEDUPE_FAILED_MESSAGE,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Seen::Proceed => {}
+            }
+            // Spec 5.3: best-effort, declared-only, and it never gates storage.
+            let declared = sink.redaction_declared(&instance_id);
+            if let Some(native_id) = attempt.native_message_id() {
+                let _ = sink.send_redact(&instance_id, &conversation_ref, native_id);
+            }
+            let reply = crate::secrets::chat::handle_attempt(
+                secret_chat.as_deref(),
+                &deps.pool,
+                &instance_id,
+                declared,
+                attempt,
+            )
+            .await;
+            match reply {
+                crate::secrets::chat::SecretReply::Ack(text) => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Ack(&text),
+                    )
+                    .await
+                }
+                crate::secrets::chat::SecretReply::Refused(message) => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: SECRET_REFUSED_CODE,
+                            message: &message,
+                        },
                     )
                     .await
                 }
@@ -1810,8 +1928,26 @@ mod session_guard_tests {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, Control};
+    use super::{
+        cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, scrub_secret_inbound,
+        Control,
+    };
     use kubeclaw_store::Verification;
+
+    #[test]
+    fn scrubbing_wipes_the_text_and_the_signed_body() {
+        let mut i = kubeclaw_proto::channel::Inbound {
+            text: "/secret acme sk-1".to_string(),
+            signed_request: Some(kubeclaw_proto::channel::SignedRequest {
+                body: b"{\"text\":\"/secret acme sk-1\"}".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        scrub_secret_inbound(&mut i);
+        assert!(i.text.is_empty());
+        assert!(i.signed_request.unwrap().body.is_empty());
+    }
 
     #[test]
     fn the_dm_only_gate_applies_to_adapter_attested_only_and_only_non_direct_kinds_are_refused() {

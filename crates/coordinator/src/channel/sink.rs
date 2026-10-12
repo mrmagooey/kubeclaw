@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use kubeclaw_proto::channel::{Error as WireError, OutboundChunk, OutboundEnd, OutboundStart};
+use kubeclaw_proto::channel::{
+    Error as WireError, OutboundChunk, OutboundEnd, OutboundStart, Redact,
+};
 
 use super::registry::{ConnectionRegistry, RouteOutcome};
 use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
@@ -32,6 +34,34 @@ impl RegistryOutboundSink {
 
     fn instance_for(&self, turn_id: &str) -> Option<String> {
         self.turn_instances.lock().unwrap().get(turn_id).cloned()
+    }
+
+    /// Did this instance's adapter declare `Features.redaction`? No recorded features means not declared.
+    pub fn redaction_declared(&self, instance_id: &str) -> bool {
+        self.registry
+            .features(instance_id)
+            .map(|f| f.redaction)
+            .unwrap_or(false)
+    }
+
+    /// Best-effort `Redact` of the message a `/secret` command arrived in. Declared-only (an adapter that did not declare the
+    /// feature never receives the frame). The caller ignores the outcome: redaction never gates storage.
+    pub fn send_redact(
+        &self,
+        instance_id: &str,
+        conversation_ref: &str,
+        native_message_id: &str,
+    ) -> RouteOutcome {
+        if !self.redaction_declared(instance_id) {
+            return RouteOutcome::Dropped;
+        }
+        self.registry.route_redact(
+            instance_id,
+            Redact {
+                conversation_ref: conversation_ref.to_string(),
+                native_message_id: native_message_id.to_string(),
+            },
+        )
     }
 }
 
@@ -485,5 +515,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next_end(&mut rx).error.unwrap().code, "turn_error");
+    }
+
+    #[tokio::test]
+    async fn redaction_is_sent_only_where_it_was_declared() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_yes, mut rx_yes) = mpsc::channel(8);
+        let (tx_no, mut rx_no) = mpsc::channel(8);
+        registry.attach(
+            "yes".to_string(),
+            Features {
+                redaction: true,
+                ..features()
+            },
+            tx_yes,
+            "h1".to_string(),
+        );
+        registry.attach("no".to_string(), features(), tx_no, "h2".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+        assert!(sink.redaction_declared("yes"));
+        assert!(!sink.redaction_declared("no"));
+        assert!(!sink.redaction_declared("never-registered"));
+        assert_eq!(
+            sink.send_redact("yes", "conv", "evt-1"),
+            RouteOutcome::Delivered
+        );
+        assert!(matches!(
+            rx_yes.try_recv().unwrap().unwrap().payload,
+            Some(CoordinatorPayload::Redact(r)) if r.native_message_id == "evt-1" && r.conversation_ref == "conv"
+        ));
+        assert_eq!(
+            sink.send_redact("no", "conv", "evt-2"),
+            RouteOutcome::Dropped
+        );
+        assert!(rx_no.try_recv().is_err());
     }
 }
