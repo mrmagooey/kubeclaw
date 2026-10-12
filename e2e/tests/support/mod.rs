@@ -1355,8 +1355,8 @@ impl PortForward {
 
     pub fn start_in(namespace: &str, service: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
-        let child = kubectl_cmd()
-            .args([
+        let mut cmd = kubectl_cmd();
+        cmd.args([
                 "port-forward",
                 "-n",
                 namespace,
@@ -1364,9 +1364,9 @@ impl PortForward {
                 &format!("{local_port}:{remote_port}"),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to spawn kubectl port-forward")?;
+            .stderr(Stdio::null());
+        close_inherited_fds_on_exec(&mut cmd);
+        let child = cmd.spawn().context("failed to spawn kubectl port-forward")?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if std::net::TcpStream::connect(("127.0.0.1", local_port)).is_ok() {
@@ -1380,6 +1380,22 @@ impl PortForward {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+/// Marks every inherited fd >= 3 close-on-exec in the child. A long-lived child (a port-forward) otherwise inherits the
+/// `flock(1)` fd that `scripts/test.sh` / `flock /tmp/kubeclaw-test.lock cargo test` holds, and an orphaned one (the test
+/// binary killed or panicking past its Drop) keeps `/tmp/kubeclaw-test.lock` locked for every later run.
+fn close_inherited_fds_on_exec(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+    // SAFETY: the closure only makes one async-signal-safe syscall between fork and exec. An unsupported kernel
+    // (ENOSYS) is ignored: the child then simply inherits the fds, as before.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC);
+            Ok(())
+        });
     }
 }
 

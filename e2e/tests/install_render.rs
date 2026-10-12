@@ -1253,3 +1253,33 @@ fn secret_backends_production_overlay_carries_no_secret_backend_fixture() {
         assert!(!rendered.contains(needle), "found e2e/opt-in marker {needle:?} in the production render");
     }
 }
+
+#[test]
+fn secret_backends_e2e_default_backend_is_file_on_broker_and_coordinator() {
+    // Every suite except secret_backends.rs runs against the default; it must stay the long-standing `file` backend on BOTH.
+    let rendered = kustomize("e2e/manifests");
+    for deployment in ["broker", "coordinator"] {
+        let doc = rendered
+            .split("\n---")
+            .find(|d| d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n")))
+            .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
+        let at = doc
+            .find("name: KUBECLAW_SECRET_BACKEND")
+            .unwrap_or_else(|| panic!("{deployment}: no KUBECLAW_SECRET_BACKEND"));
+        let value_line = doc[at..].lines().nth(1).unwrap_or_default().trim();
+        assert_eq!(value_line, "value: file", "{deployment}: the e2e default backend must be file");
+        assert_eq!(doc.matches("name: KUBECLAW_SECRET_BACKEND").count(), 1, "{deployment}: duplicate backend env");
+    }
+}
+
+#[test]
+fn secret_backends_kube_api_egress_is_port_restricted() {
+    // The kube-apiserver entity alone is the whole node address (it exposed the kubelet); the rule must carry toPorts.
+    let rendered = kustomize("e2e/manifests");
+    let doc = rendered
+        .split("\n---")
+        .find(|d| d.contains("name: broker-egress-apiserver\n"))
+        .expect("broker-egress-apiserver CiliumNetworkPolicy");
+    assert!(doc.contains("toPorts"), "broker-egress-apiserver must restrict ports");
+    assert!(doc.contains("\"8443\"") && doc.contains("\"443\""), "the apiserver ports must be allowed");
+}

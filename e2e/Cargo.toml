@@ -11,6 +11,8 @@ publish = false
 [workspace]
 
 [dependencies]
+# PortForward children must not inherit the test runner's flock fd (see support/mod.rs `spawn_detached_from_runner_fds`).
+libc = "0.2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

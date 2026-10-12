@@ -26,6 +26,25 @@ const ACME_PORT: u16 = 8443;
 const SECRETS_NS: &str = "kubeclaw-secrets";
 const EXTERNAL_NS: &str = "kubeclaw-secrets-external";
 /// The 8444 listener reads its token from this header (a missing header is a 401 too, so every status below is asserted exactly).
+/// Failure messages must not echo a key value (the tests' throwaway keys are `sk-...`, the shared/external ones fixed words): every
+/// text that may carry one goes through here before it reaches an assertion message.
+fn scrub(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("sk-") {
+        out.push_str(&rest[..i]);
+        out.push_str("<redacted>");
+        let tail = &rest[i..];
+        let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    for fixed in ["shared-v1", "shared-v2", "ext-v1", "ext-v2", "ext-seed"] {
+        out = out.replace(fixed, "<redacted>");
+    }
+    out
+}
+
 const INTERNAL_HEADER: &str = "x-kubeclaw-internal-token";
 const POLICY_CM: &str = "kubeclaw-service-policy";
 const POLICY_JSON: &str = r#"{"host_patterns":["*.acme.test"],"ports":[8443],"max_services_per_user":3,"allow_private_cidrs":["192.168.58.13/32"]}"#;
@@ -118,10 +137,10 @@ impl Ssb {
         ensure!(
             preview.text.contains(&format!("https://{host}:{ACME_PORT}")),
             "the preview for {name} must name the destination: {}",
-            preview.text
+            scrub(&preview.text)
         );
         let stored = self.say(who, conv, &format!("/secret {name} {value}"))?;
-        ensure!(stored.text.contains("Stored your key"), "storing the key for {name} failed: {}", stored.text);
+        ensure!(stored.text.contains("Stored your key"), "storing the key for {name} failed: {}", scrub(&stored.text));
         Ok(())
     }
     fn service_id(&self, owner: Option<&str>, name: &str) -> Result<String> {
@@ -315,21 +334,26 @@ fn sweep(s: &Ssb) {
     }
 }
 
-struct Sweeper(&'static Ssb);
-impl Drop for Sweeper {
+/// Created by `prep`: on drop (also on panic) sweeps the suite's leftovers, then puts the cluster back to what every other suite
+/// expects: backend `file` on BOTH deployments and the policy ConfigMap present.
+struct RestoreCluster(&'static Ssb);
+impl Drop for RestoreCluster {
     fn drop(&mut self) {
         sweep(self.0);
+        if let Err(e) = ensure_backend("file").and_then(|()| ensure_policy(self.0, true)) {
+            eprintln!("RESTORE FAILED (the cluster may be left on a non-default backend or without the policy): {e:#}");
+        }
     }
 }
 
 // ---------- backend and policy switches ----------
 
-fn current_backend() -> Result<String> {
+fn backend_of(deployment: &str) -> Result<String> {
     Ok(kubectl(&[
         "-n",
         NAMESPACE,
         "get",
-        "deployment/broker",
+        &format!("deployment/{deployment}"),
         "-o",
         r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="KUBECLAW_SECRET_BACKEND")].value}"#,
     ])?
@@ -337,8 +361,14 @@ fn current_backend() -> Result<String> {
     .to_string())
 }
 
+/// The backend BOTH deployments run, or `None` when they disagree (a half-finished flip): the caller then re-applies.
+fn current_backend() -> Result<Option<String>> {
+    let (broker, coordinator) = (backend_of("broker")?, backend_of("coordinator")?);
+    Ok((broker == coordinator).then_some(broker))
+}
+
 fn ensure_backend(name: &str) -> Result<()> {
-    if current_backend()? == name {
+    if current_backend()?.as_deref() == Some(name) {
         return Ok(());
     }
     // BOTH sides: the coordinator reads the backend only to refuse external references the broker could not read.
@@ -394,12 +424,12 @@ fn await_vehicle(s: &Ssb) -> Result<()> {
 }
 
 /// Every test starts here: policy present, the named backend selected, the suite's leftovers swept.
-fn prep(backend: &str) -> Result<(&'static Ssb, Sweeper)> {
+fn prep(backend: &str) -> Result<(&'static Ssb, RestoreCluster)> {
     let s = ssb();
     ensure_policy(s, true)?;
     ensure_backend(backend)?;
     sweep(s);
-    Ok((s, Sweeper(s)))
+    Ok((s, RestoreCluster(s)))
 }
 
 // ---------- backend-specific access (out-of-band, as an operator or an attacker with backend access would) ----------
@@ -652,7 +682,7 @@ fn mode_b_is_pending_until_approved_then_notified_and_usable() -> Result<()> {
     let key = unique("sk-pending");
     s.key_service(WHO_A, &conv, "pendingsvc", ACME, &key)?;
     let before = s.call(WHO_A, &conv, "pendingsvc", json!({"path": "/headers"}))?;
-    ensure!(before.contains("approval") && !before.contains(&key), "a pending service must not dispatch: {before}");
+    ensure!(before.contains("approval") && !before.contains(&key), "a pending service must not dispatch: {}", scrub(&before));
 
     let seq = s.dev.vehicle.last_seq()?;
     admin_ok(&["service", "approve", &id])?;
@@ -661,10 +691,10 @@ fn mode_b_is_pending_until_approved_then_notified_and_usable() -> Result<()> {
     ensure!(
         notice.text.contains("pendingsvc") && notice.text.to_lowercase().contains("approved"),
         "the origin conversation gets the approval notice: {}",
-        notice.text
+        scrub(&notice.text)
     );
     let after = s.call(WHO_A, &conv, "pendingsvc", json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&after)?, "Authorization") == bearer(&key), "usable once approved: {after}");
+    ensure!(echoed_header(&echoed(&after)?, "Authorization") == bearer(&key), "usable once approved: {}", scrub(&after));
 
     s.add_service(WHO_A, &conv, "rejectedsvc", &acme_url(), "bearer")?;
     let rid = s.service_id(s.a(), "rejectedsvc")?;
@@ -690,7 +720,7 @@ fn core_flow(backend: Backend) -> Result<()> {
     // 1. P2: a paste with no preview is refused and stores nothing.
     let v1 = unique("sk-core-v1");
     let refused = s.say(WHO_A, &conv, &format!("/secret {name} {v1}"))?;
-    ensure!(refused.text.contains("Not stored"), "a paste without a preview must be refused: {}", refused.text);
+    ensure!(refused.text.contains("Not stored"), "a paste without a preview must be refused: {}", scrub(&refused.text));
     ensure!(s.meta_version(s.a(), &id)?.is_none() && !backend.user_object_exists(&s.uid_a, &id)?, "nothing may be stored");
 
     // 2. The preview names the destination and the registrable domain, and stores nothing.
@@ -698,13 +728,13 @@ fn core_flow(backend: Backend) -> Result<()> {
     ensure!(
         preview.text.contains(&format!("https://{ACME}:{ACME_PORT}")) && preview.text.contains("Domain: **acme.test**"),
         "preview: {}",
-        preview.text
+        scrub(&preview.text)
     );
     ensure!(s.meta_version(s.a(), &id)?.is_none(), "a preview stores nothing");
 
     // 3. Store.
     let stored = s.say(WHO_A, &conv, &format!("/secret {name} {v1}"))?;
-    ensure!(stored.text.contains("Stored your key") && !stored.text.contains(&v1), "store reply: {}", stored.text);
+    ensure!(stored.text.contains("Stored your key") && !stored.text.contains(&v1), "store reply: {}", scrub(&stored.text));
     let ver1 = s.meta_version(s.a(), &id)?.context("secret_meta row after the store")?;
     ensure!(backend.user_object_exists(&s.uid_a, &id)?, "the {} backend must hold the key", backend.name());
 
@@ -715,42 +745,42 @@ fn core_flow(backend: Backend) -> Result<()> {
 
     // 5. The tool call is stamped with the key; client Authorization/Host are replaced; a redirect is not followed.
     let text = s.call(WHO_A, &conv, name, json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&v1), "stamped key: {text}");
+    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&v1), "stamped key: {}", scrub(&text));
     let text = s.call(WHO_A, &conv, name, json!({"path": "/headers", "headers": {"Authorization": "Bearer attacker", "Host": "evil.example"}}))?;
     let v = echoed(&text)?;
-    ensure!(echoed_header(&v, "Authorization") == bearer(&v1) && !text.contains("attacker"), "client Authorization must be replaced: {text}");
-    ensure!(echoed_header(&v, "Host") == Some(format!("{ACME}:{ACME_PORT}")), "client Host must be replaced: {text}");
+    ensure!(echoed_header(&v, "Authorization") == bearer(&v1) && !text.contains("attacker"), "client Authorization must be replaced: {}", scrub(&text));
+    ensure!(echoed_header(&v, "Host") == Some(format!("{ACME}:{ACME_PORT}")), "client Host must be replaced: {}", scrub(&text));
     let text = s.call(
         WHO_A,
         &conv,
         name,
         json!({"path": "/redirect-to?url=https%3A%2F%2Fapi.acme.test%3A8443%2Fheaders&status_code=302"}),
     )?;
-    ensure!(text.contains("302") && !text.contains(&v1), "a redirect must be returned unchanged, never followed with the key: {text}");
+    ensure!(text.contains("302") && !text.contains(&v1), "a redirect must be returned unchanged, never followed with the key: {}", scrub(&text));
 
     // 6. Rotation: another preview + store; the version rises; the new value is used and the old one is not.
     let v2 = unique("sk-core-v2");
     s.say(WHO_A, &conv, &format!("/secret {name}"))?;
     let rotated = s.say(WHO_A, &conv, &format!("/secret {name} {v2}"))?;
-    ensure!(rotated.text.contains("Stored your key"), "rotation: {}", rotated.text);
+    ensure!(rotated.text.contains("Stored your key"), "rotation: {}", scrub(&rotated.text));
     let ver2 = s.meta_version(s.a(), &id)?.context("secret_meta row after rotation")?;
     ensure!(ver2 > ver1, "the version must rise on rotation ({ver1} -> {ver2})");
     let text = s.call(WHO_A, &conv, name, json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&v2) && !text.contains(&v1), "rotated key: {text}");
+    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&v2) && !text.contains(&v1), "rotated key: {}", scrub(&text));
 
     // 7. P3: an out-of-band edit of the stored binding is refused (per-user values are never cached); re-sending recovers.
     backend.tamper_host(&s.uid_a, &id, "other.acme.test")?;
     let text = s.call(WHO_A, &conv, name, json!({"path": "/headers"}))?;
-    ensure!(text.contains("no longer matches") && !text.contains(&v2), "binding mismatch must be refused: {text}");
+    ensure!(text.contains("no longer matches") && !text.contains(&v2), "binding mismatch must be refused: {}", scrub(&text));
     let v3 = unique("sk-core-v3");
     s.key_service(WHO_A, &conv, name, ACME, &v3)?;
     let text = s.call(WHO_A, &conv, name, json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&v3), "recovered after re-sending: {text}");
+    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&v3), "recovered after re-sending: {}", scrub(&text));
 
     // 8. A key deleted out of band is reported as missing; re-sending recovers.
     backend.delete_user_object(&s.uid_a, &id)?;
     let text = s.call(WHO_A, &conv, name, json!({"path": "/headers"}))?;
-    ensure!(text.contains("missing") && !text.contains(&v3), "a deleted key must read as missing: {text}");
+    ensure!(text.contains("missing") && !text.contains(&v3), "a deleted key must read as missing: {}", scrub(&text));
     let v4 = unique("sk-core-v4");
     s.key_service(WHO_A, &conv, name, ACME, &v4)?;
 
@@ -800,14 +830,14 @@ fn shared_and_external(s: &'static Ssb, backend: Backend) -> Result<()> {
     let sid = s.service_id(None, "ssb-acme-shared")?;
     let token = forge_token(s, &s.uid_a, vec![operator_descriptor(&sid, SvcSecret::Managed { key: "ssb-shared".into() })])?;
     let (st, body) = forged_get(pf.local_port, &token, &sid, "/headers", &[])?;
-    ensure!(st == 200 && body.contains("Bearer shared-v1"), "shared v1: {st} {body}");
+    ensure!(st == 200 && body.contains("Bearer shared-v1"), "shared v1: {st} {}", scrub(&body));
 
     let (ok, _, err) = admin_run(&["secret", "set", "ssb-shared", "--from-stdin"], Some("shared-v2"))?;
     ensure!(ok, "secret set (rotate) failed: {err}");
     let ver2 = s.meta_version(None, "ssb-shared")?.context("secret_meta row after rotation")?;
     ensure!(ver2 > ver1, "rotation bumps the version ({ver1} -> {ver2})");
     let (st, body) = forged_get(pf.local_port, &token, &sid, "/headers", &[])?;
-    ensure!(st == 200 && body.contains("Bearer shared-v2") && !body.contains("shared-v1"), "the broker's own write invalidates its cache: {st} {body}");
+    ensure!(st == 200 && body.contains("Bearer shared-v2") && !body.contains("shared-v1"), "the broker's own write invalidates its cache: {st} {}", scrub(&body));
 
     // External reference: read-only.
     backend.create_external("ext-v1")?;
@@ -816,7 +846,7 @@ fn shared_and_external(s: &'static Ssb, backend: Backend) -> Result<()> {
     let eid = s.service_id(None, "ssb-acme-ext")?;
     let token = forge_token(s, &s.uid_a, vec![operator_descriptor(&eid, SvcSecret::External { r#ref: backend.external_ref().to_string() })])?;
     let (st, body) = forged_get(pf.local_port, &token, &eid, "/headers", &[])?;
-    ensure!(st == 200 && body.contains("Bearer ext-v1"), "external value: {st} {body}");
+    ensure!(st == 200 && body.contains("Bearer ext-v1"), "external value: {st} {}", scrub(&body));
     let (ok, _, _) = admin_run(&["secret", "set", "ssb-ext", "--from-stdin"], Some("overwrite"))?;
     ensure!(!ok, "a value must not be written to an external secret");
     ensure!(backend.read_external()? == "ext-v1", "the external value must be untouched");
@@ -858,7 +888,7 @@ fn p1_secret_in_a_group_is_refused_and_never_reaches_the_model() -> Result<()> {
     for kind in ["group", "unspecified"] {
         for text in [format!("/secret grp {canary}"), format!("  \n/SeCrEt grp {canary}")] {
             let reply = s.say_kind(WHO_A, &unique("conv-p1"), kind, &text)?;
-            ensure!(reply.text.contains("Not stored"), "{kind}: {}", reply.text);
+            ensure!(reply.text.contains("Not stored"), "{kind}: {}", scrub(&reply.text));
             ensure!(!reply.text.contains(&canary), "{kind}: the reply must not echo the value");
             ensure!(s.meta_version(s.a(), &id)?.is_none(), "{kind}: nothing may be stored");
         }
@@ -884,17 +914,17 @@ fn template_needs_your_key_then_works_and_cascades() -> Result<()> {
     let conv = unique("conv-tmpl");
 
     let unkeyed = s.call(WHO_A, &conv, "ssb-tmpl", json!({"path": "/headers"}))?;
-    ensure!(unkeyed.contains("/secret ssb-tmpl"), "an unkeyed template says how to key it: {unkeyed}");
+    ensure!(unkeyed.contains("/secret ssb-tmpl"), "an unkeyed template says how to key it: {}", scrub(&unkeyed));
 
     let key = unique("sk-tmpl");
     // templates need no preview: the operator fixed the host
     let stored = s.say(WHO_A, &conv, &format!("/secret ssb-tmpl {key}"))?;
-    ensure!(stored.text.contains("Stored your key"), "template store: {}", stored.text);
+    ensure!(stored.text.contains("Stored your key"), "template store: {}", scrub(&stored.text));
     let text = s.call(WHO_A, &conv, "ssb-tmpl", json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "keyed template: {text}");
+    ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "keyed template: {}", scrub(&text));
 
     let other = s.call(WHO_B, &unique("conv-tmpl-b"), "ssb-tmpl", json!({"path": "/headers"}))?;
-    ensure!(other.contains("/secret ssb-tmpl") && !other.contains(&key), "another user's key is not used: {other}");
+    ensure!(other.contains("/secret ssb-tmpl") && !other.contains(&key), "another user's key is not used: {}", scrub(&other));
 
     ensure!(s.meta_version(s.a(), &id)?.is_some(), "the user's key row exists before the template is deleted");
     admin_ok(&["service", "rm", &id])?;
@@ -915,9 +945,9 @@ fn p6_cluster_and_private_addresses_are_denied() -> Result<()> {
         s.key_service(WHO_A, &conv, name, host, &key)?;
         let text = s.call(WHO_A, &conv, name, json!({"path": "/headers"}))?;
         if denied {
-            ensure!(text.contains("destination_denied") && !text.contains(&key), "{name} ({host}) must be denied: {text}");
+            ensure!(text.contains("destination_denied") && !text.contains(&key), "{name} ({host}) must be denied: {}", scrub(&text));
         } else {
-            ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "control {name}: {text}");
+            ensure!(echoed_header(&echoed(&text)?, "Authorization") == bearer(&key), "control {name}: {}", scrub(&text));
         }
     }
     Ok(())
@@ -940,11 +970,11 @@ fn p4_p3_forged_descriptors_are_refused_and_client_headers_are_stripped() -> Res
 
     let good = forge_token(s, &s.uid_a, vec![user_descriptor(&s.uid_a, &id, ACME)])?;
     let (st, body) = get(&good, &[])?;
-    ensure!(st == 200 && body.contains(&format!("Bearer {key}")), "control: {st} {body}");
+    ensure!(st == 200 && body.contains(&format!("Bearer {key}")), "control: {st} {}", scrub(&body));
 
     let refused = |label: &str, tok: String| -> Result<()> {
         let (st, body) = get(&tok, &[])?;
-        ensure!((400..500).contains(&st) && !body.contains(&key), "{label} must be refused and leak nothing: {st} {body}");
+        ensure!((400..500).contains(&st) && !body.contains(&key), "{label} must be refused and leak nothing: {st} {}", scrub(&body));
         Ok(())
     };
     refused("P4: a token acting for user B naming A's service", forge_token(s, &s.uid_b, vec![user_descriptor(&s.uid_a, &id, ACME)])?)?;
@@ -969,11 +999,11 @@ fn p4_p3_forged_descriptors_are_refused_and_client_headers_are_stripped() -> Res
     header.position = ServicePosition::Header { name: "X-Api-Key".to_string() };
     let tok = forge_token(s, &s.uid_a, vec![header])?;
     let (st, body) = get(&tok, &[("Authorization", "Bearer attacker"), ("X-Api-Key", "attacker"), ("Host", "evil.example")])?;
-    ensure!(st == 200, "header-position stamping: {st} {body}");
+    ensure!(st == 200, "header-position stamping: {st} {}", scrub(&body));
     let v: Value = serde_json::from_str(&body).with_context(|| format!("echo body: {body}"))?;
-    ensure!(echoed_header(&v, "X-Api-Key") == Some(key.clone()), "the position header carries the stored key: {body}");
-    ensure!(echoed_header(&v, "Authorization").is_none(), "a client Authorization must be dropped: {body}");
-    ensure!(echoed_header(&v, "Host") == Some(format!("{ACME}:{ACME_PORT}")) && !body.contains("attacker"), "client Host/X-Api-Key replaced: {body}");
+    ensure!(echoed_header(&v, "X-Api-Key") == Some(key.clone()), "the position header carries the stored key: {}", scrub(&body));
+    ensure!(echoed_header(&v, "Authorization").is_none(), "a client Authorization must be dropped: {}", scrub(&body));
+    ensure!(echoed_header(&v, "Host") == Some(format!("{ACME}:{ACME_PORT}")) && !body.contains("attacker"), "client Host/X-Api-Key replaced: {}", scrub(&body));
     Ok(())
 }
 
@@ -1098,7 +1128,7 @@ fn p8_scheduled_turns_get_no_per_user_credential() -> Result<()> {
     let key = unique("sk-sched");
     s.key_service(WHO_A, &conv, "sched", ACME, &key)?;
     let live = s.call(WHO_A, &conv, "sched", json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control (interactive): {live}");
+    ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control (interactive): {}", scrub(&live));
 
     let payload = format!("CALL_TOOL:{TOOL}:{}", json!({"service": "sched", "path": "/headers"}));
     let at = (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339();
@@ -1106,13 +1136,13 @@ fn p8_scheduled_turns_get_no_per_user_credential() -> Result<()> {
     let schedule_id = first_json_object(&created.text)?["schedule_id"]
         .as_str()
         .map(str::to_string)
-        .with_context(|| format!("no schedule_id in: {}", created.text))?;
+        .with_context(|| format!("no schedule_id in: {}", scrub(&created.text)))?;
     let after = s.dev.vehicle.last_seq()?;
     let fired = s.dev.vehicle.wait_reply(&conv, after, Duration::from_secs(180));
     let _ = psql_scalar(&format!("DELETE FROM schedule WHERE id = '{schedule_id}'"));
     let fired = fired?;
-    ensure!(fired.text.contains("direct conversation"), "a scheduled turn must be refused a per-user credential: {}", fired.text);
-    ensure!(!fired.text.contains(&key), "the key must not appear: {}", fired.text);
+    ensure!(fired.text.contains("direct conversation"), "a scheduled turn must be refused a per-user credential: {}", scrub(&fired.text));
+    ensure!(!fired.text.contains(&key), "the key must not appear: {}", scrub(&fired.text));
     Ok(())
 }
 
@@ -1133,16 +1163,16 @@ fn disabled_user_is_refused() -> Result<()> {
     let key = unique("sk-dis");
     s.key_service(WHO_B, &conv, "bsvc", ACME, &key)?;
     let live = s.call(WHO_B, &conv, "bsvc", json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control before disable: {live}");
+    ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control before disable: {}", scrub(&live));
     let version = s.meta_version(s.b(), &id)?;
 
     let _re = Reenable;
     admin_ok(&["user", "disable", USER_B])?;
     let denied = s.say(WHO_B, &conv, &format!("CALL_TOOL:{TOOL}:{}", json!({"service": "bsvc", "path": "/headers"})))?;
     let blob = format!("{} {:?} {:?}", denied.text, denied.error_code, denied.error_message);
-    ensure!(blob.contains("not permitted") && blob.contains("no access") && !blob.contains(&key), "a disabled user's turn is refused: {blob}");
+    ensure!(blob.contains("not permitted") && blob.contains("no access") && !blob.contains(&key), "a disabled user's turn is refused: {}", scrub(&blob));
     let paste = s.say(WHO_B, &conv, &format!("/secret bsvc {}", unique("sk-dis-2")))?;
-    ensure!(!paste.text.contains("Stored your key"), "a disabled user cannot store a key: {}", paste.text);
+    ensure!(!paste.text.contains("Stored your key"), "a disabled user cannot store a key: {}", scrub(&paste.text));
     ensure!(s.meta_version(s.b(), &id)? == version, "the stored key must be unchanged");
 
     admin_ok(&["user", "enable", USER_B])?;
@@ -1162,7 +1192,7 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
     let key = unique("sk-p10");
     s.key_service(WHO_A, &conv, "p10ctl", ACME, &key)?;
     let live = s.call(WHO_A, &conv, "p10ctl", json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control (policy present): {live}");
+    ensure!(echoed_header(&echoed(&live)?, "Authorization") == bearer(&key), "control (policy present): {}", scrub(&live));
     ensure!(s.service_count(&s.uid_a)? == 1, "one service before the policy goes away");
 
     ensure_policy(s, false)?;
@@ -1172,11 +1202,15 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
         ensure!(s.service_count(&s.uid_a)? == 1, "with no policy, neither B nor C may create a service");
     }
     let dead = s.call(WHO_A, &conv, "p10ctl", json!({"path": "/headers"}))?;
-    ensure!(!dead.contains(&key) && !dead.contains("Bearer"), "with no policy a user service must not dispatch: {dead}");
+    ensure!(
+        dead.contains("p10ctl is not available") && !dead.contains(&key) && !dead.contains("Bearer"),
+        "with no policy a user service must be refused as not available (the specific pre-dispatch refusal): {}",
+        scrub(&dead)
+    );
 
     ensure_policy(s, true)?;
     let back = s.call(WHO_A, &conv, "p10ctl", json!({"path": "/headers"}))?;
-    ensure!(echoed_header(&echoed(&back)?, "Authorization") == bearer(&key), "control (policy restored): {back}");
+    ensure!(echoed_header(&echoed(&back)?, "Authorization") == bearer(&key), "control (policy restored): {}", scrub(&back));
     s.add_service(WHO_A, &conv, "p10new", &acme_url(), "bearer")?;
     ensure!(s.service_count(&s.uid_a)? == 2, "creation works again once the policy is back");
     Ok(())
@@ -1187,8 +1221,7 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
 /// and store nothing. (Leaves the broker on `kubernetes` again.)
 #[test]
 fn file_backend_answers_backend_read_only() -> Result<()> {
-    let result = (|| -> Result<()> {
-        let (s, _g) = prep("file")?;
+    let (s, _g) = prep("file")?;
         let (ok, out, err) = admin_run(&["secret", "set", "ssb-ro", "--from-stdin"], Some("value"))?;
         ensure!(!ok && format!("{out}{err}").contains("read-only"), "admin set on the file backend: ok={ok} {out} {err}");
         ensure!(s.meta_version(None, "ssb-ro")?.is_none(), "nothing may be recorded");
@@ -1203,12 +1236,9 @@ fn file_backend_answers_backend_read_only() -> Result<()> {
         ensure!(
             r.text.contains("cannot store keys") && !r.text.contains(&key),
             "a paste on the file backend must be refused as unstorable: {}",
-            r.text
+            scrub(&r.text)
         );
         ensure!(s.meta_version(s.a(), &id)?.is_none(), "no secret_meta row");
-        assert_absent_from_postgres(&key)?;
-        Ok(())
-    })();
-    let _ = ensure_backend("kubernetes");
-    result
+    assert_absent_from_postgres(&key)?;
+    Ok(())
 }

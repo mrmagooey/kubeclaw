@@ -30,5 +30,16 @@ spec:
     matchLabels:
       app: broker
   egress:
+    # Ports are the API server's POST-DNAT listener ports: 443 (the kubernetes Service port), 6443 (kubeadm default) and 8443
+    # (minikube; verified live: `kubectl get endpoints kubernetes`). Without toPorts the `kube-apiserver` entity is the whole node
+    # address, which also exposes the kubelet (10250) to the broker pod. Add your distribution's port here if it differs.
     - toEntities:
         - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP

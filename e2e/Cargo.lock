@@ -1287,6 +1287,7 @@ dependencies = [
  "hmac",
  "kubeclaw-broker",
  "kubeclaw-channel-irc",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

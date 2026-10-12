@@ -110,9 +110,11 @@ patches:
       - op: replace
         path: /metadata/name
         value: kubeclaw-coordinator-auth-delegator-e2e
-  # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 9.3). The backend env is set on BOTH deployments: the
-  # coordinator reads it to refuse external references the broker could not read. e2e/tests/secret_backends.rs flips it
-  # between kubernetes and vault (and file) with `kubectl set env` on both.
+  # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 9.3). The DEFAULT is `file` on BOTH deployments so every
+  # other suite runs as before; e2e/tests/secret_backends.rs flips both to kubernetes or vault per test with `kubectl set env`
+  # and a drop guard puts them back. The backend env is on both because the coordinator reads it to refuse external references
+  # the broker could not read. The broker ServiceAccount component above stays unconditional even under `file`: Vault's
+  # Kubernetes auth needs the broker SA, and the kubernetes backend its token.
   - target:
       kind: Deployment
       name: broker
@@ -128,7 +130,7 @@ patches:
               - name: broker
                 env:
                   - name: KUBECLAW_SECRET_BACKEND
-                    value: kubernetes
+                    value: file
                   - name: KUBECLAW_VAULT_ADDR
                     value: http://vault.kubeclaw-e2e.svc.cluster.local:8200
                   - name: KUBECLAW_VAULT_ROLE
@@ -164,7 +166,7 @@ patches:
               - name: coordinator
                 env:
                   - name: KUBECLAW_SECRET_BACKEND
-                    value: kubernetes
+                    value: file
                   - name: KUBECLAW_VAULT_KV_MOUNT
                     value: secret
                   - name: KUBECLAW_VAULT_PREFIX
