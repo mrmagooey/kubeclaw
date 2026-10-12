@@ -47,12 +47,16 @@ mod tests {
 
     /// A backend that records the locators it was asked about and denies `File` the way the real ones do.
     #[derive(Default)]
-    struct Recording(Mutex<Vec<SecretLocator>>);
+    struct Recording {
+        gets: Mutex<Vec<SecretLocator>>,
+        puts: Mutex<Vec<SecretLocator>>,
+        deletes: Mutex<Vec<SecretLocator>>,
+    }
 
     #[async_trait::async_trait]
     impl SecretStore for Recording {
         async fn get(&self, r: &SecretLocator) -> Result<StoredSecret, SecretError> {
-            self.0.lock().unwrap().push(r.clone());
+            self.gets.lock().unwrap().push(r.clone());
             match r {
                 SecretLocator::File { .. } => Err(SecretError::Denied),
                 _ => Ok(StoredSecret {
@@ -61,11 +65,19 @@ mod tests {
                 }),
             }
         }
-        async fn put(&self, _: &SecretLocator, _: &StoredSecret) -> Result<u64, SecretError> {
-            Ok(7)
+        async fn put(&self, r: &SecretLocator, _: &StoredSecret) -> Result<u64, SecretError> {
+            self.puts.lock().unwrap().push(r.clone());
+            match r {
+                SecretLocator::File { .. } => Err(SecretError::Denied),
+                _ => Ok(7),
+            }
         }
-        async fn delete(&self, _: &SecretLocator) -> Result<(), SecretError> {
-            Ok(())
+        async fn delete(&self, r: &SecretLocator) -> Result<(), SecretError> {
+            self.deletes.lock().unwrap().push(r.clone());
+            match r {
+                SecretLocator::File { .. } => Err(SecretError::Denied),
+                _ => Ok(()),
+            }
         }
     }
 
@@ -97,7 +109,7 @@ mod tests {
             .unwrap();
         assert_eq!(got.value.as_str(), "from-file");
         assert!(
-            s.backend.0.lock().unwrap().is_empty(),
+            s.backend.gets.lock().unwrap().is_empty(),
             "the backend must not see a File locator"
         );
     }
@@ -113,7 +125,7 @@ mod tests {
             })
             .await;
         assert!(matches!(r, Err(SecretError::NotFound)));
-        assert!(s.backend.0.lock().unwrap().is_empty());
+        assert!(s.backend.gets.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -135,7 +147,14 @@ mod tests {
         ] {
             assert_eq!(s.get(&loc).await.unwrap().value.as_str(), "from-backend");
         }
-        assert_eq!(s.backend.0.lock().unwrap().len(), 2);
+        assert_eq!(s.backend.gets.lock().unwrap().len(), 2);
+    }
+
+    fn value() -> StoredSecret {
+        StoredSecret {
+            value: Zeroizing::new("x".to_string()),
+            binding: None,
+        }
     }
 
     #[tokio::test]
@@ -146,11 +165,68 @@ mod tests {
             owner: SecretOwner::Shared,
             key: "k".into(),
         };
-        let v = StoredSecret {
-            value: Zeroizing::new("x".to_string()),
-            binding: None,
-        };
-        assert_eq!(s.put(&loc, &v).await.unwrap(), 7);
+        assert_eq!(s.put(&loc, &value()).await.unwrap(), 7);
         s.delete(&loc).await.unwrap();
+        assert_eq!(s.backend.puts.lock().unwrap().as_slice(), &[loc.clone()]);
+        assert_eq!(s.backend.deletes.lock().unwrap().as_slice(), &[loc]);
+    }
+
+    /// A File put/delete is the BACKEND's to refuse (it answers Denied, as the real stores do); the router never lets it touch
+    /// the secrets directory, so a write cannot clobber or remove a mounted catalog credential.
+    #[tokio::test]
+    async fn a_file_put_and_delete_reach_the_backend_and_are_denied_never_the_file_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
+        let path = dir.path().join("creds").join("k");
+        std::fs::write(&path, "original").unwrap();
+        let s = routed(&dir);
+        let loc = SecretLocator::File {
+            name: "creds".into(),
+            key: "k".into(),
+        };
+        assert!(matches!(
+            s.put(&loc, &value()).await,
+            Err(SecretError::Denied)
+        ));
+        assert!(matches!(s.delete(&loc).await, Err(SecretError::Denied)));
+        assert_eq!(s.backend.puts.lock().unwrap().len(), 1);
+        assert_eq!(s.backend.deletes.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    /// The production composition: CachedSecretStore(RoutedSecretStore(file, backend)).
+    #[tokio::test]
+    async fn composed_with_the_cache_a_file_get_is_never_cached_and_a_file_put_reaches_the_backend()
+    {
+        use crate::secrets::CachedSecretStore;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
+        let path = dir.path().join("creds").join("k");
+        std::fs::write(&path, "v1").unwrap();
+        let store = CachedSecretStore::new(
+            RoutedSecretStore::new(
+                FileSecretStore {
+                    base_dir: dir.path().to_path_buf(),
+                },
+                Recording::default(),
+            ),
+            Duration::from_secs(60),
+        );
+        let loc = SecretLocator::File {
+            name: "creds".into(),
+            key: "k".into(),
+        };
+        assert_eq!(store.get(&loc).await.unwrap().value.as_str(), "v1");
+        std::fs::write(&path, "v2").unwrap();
+        assert_eq!(
+            store.get(&loc).await.unwrap().value.as_str(),
+            "v2",
+            "a file value must be re-read, never served from the cache"
+        );
+        assert!(matches!(
+            store.put(&loc, &value()).await,
+            Err(SecretError::Denied)
+        ));
     }
 }

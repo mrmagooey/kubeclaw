@@ -95,9 +95,7 @@ async fn build_secret_store(
 ) -> anyhow::Result<Arc<dyn SecretStore>> {
     match kind {
         SecretBackendKind::File => Ok(Arc::new(CachedSecretStore::new(
-            FileSecretStore {
-                base_dir: PathBuf::from(secrets_dir),
-            },
+            file_store(secrets_dir),
             cache_ttl,
         ))),
         // --- Task 2: kubernetes backend ---

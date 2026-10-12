@@ -64,11 +64,12 @@ use kubeclaw_proto::channel::{
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 
+/// The `End` error code the coordinator uses for a refused `/secret` command (secret-backends spec §5.2).
+const SECRET_REFUSED_CODE: &str = "secret_refused";
+
 /// Fixed, short reply sent in place of the real turn text when an
 /// `OutboundEnd` carries an error (spec §5) -- never the error detail
 /// itself, which may not be fit for a room full of humans.
-/// The `End` error code the coordinator uses for a refused `/secret` command (secret-backends spec §5.2).
-const SECRET_REFUSED_CODE: &str = "secret_refused";
 const MATRIX_ERROR_TEXT: &str = "Sorry, something went wrong processing that message.";
 
 // ---------- configuration ----------
@@ -204,8 +205,10 @@ fn leave_url(base: &str, room_id: &str) -> Option<String> {
 /// `MATRIX_ERROR_TEXT` instead of its (possibly-empty, possibly internal)
 /// `text` field -- never the error detail itself.
 ///
-/// One exception: a refused `/secret` command (code `secret_refused`) carries a coordinator-authored message that never contains
-/// the value and that the user NEEDS (a pasted key in a group says "revoke this key at the provider"); the fixed text would hide it.
+/// One exception: a refused `/secret` command (code `secret_refused`). Its message is coordinator-authored (a fixed string
+/// picked by the `/secret` handler, at most a validated service name interpolated, never any part of the user's message, so it
+/// cannot contain the pasted value) and short and bounded; the user needs it (a key pasted in a group is told to revoke it at the
+/// provider) and the fixed text would hide it.
 fn reply_text_for(text: &str, error: Option<&ProtoError>) -> String {
     match error {
         Some(e) if e.code == SECRET_REFUSED_CODE && !e.message.is_empty() => e.message.clone(),
