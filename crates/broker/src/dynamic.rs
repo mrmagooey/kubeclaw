@@ -594,6 +594,347 @@ pub fn describe_policy(policy: Option<&ServicePolicy>) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dynamic egress client (P6)
+// ---------------------------------------------------------------------------
+
+/// Installed as the dynamic client's DNS resolver. Resolves through the
+/// configured [`Resolver`] (production: `TokioResolver`, i.e. the pod's DNS =
+/// broker-dns), discards every non-IPv4 and every denied IPv4 answer, logs the
+/// host and the count of discarded answers, and fails with [`ResolverDenied`]
+/// when nothing is left. reqwest connects only to what this returns, so there
+/// is no separate check-then-connect step to race.
+pub struct DynamicResolver {
+    lookup: Arc<dyn Resolver>,
+    internal_ranges: Vec<ipnet::Ipv4Net>,
+    api_server: Option<Ipv4Addr>,
+    allow_private: Vec<ipnet::Ipv4Net>,
+}
+
+impl Resolve for DynamicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let lookup = self.lookup.clone();
+        let internal_ranges = self.internal_ranges.clone();
+        let api_server = self.api_server;
+        let allow_private = self.allow_private.clone();
+        Box::pin(async move {
+            // Port 0: reqwest fills in the request's real port itself.
+            let addrs = lookup
+                .lookup(&host, 0)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let (survivors, discarded) =
+                filter_dynamic_addrs(addrs, &internal_ranges, api_server, &allow_private);
+            if discarded > 0 {
+                log_line(format!(
+                    "kubeclaw-broker: WARN dynamic dns host={} discarded_denied_addresses={discarded}",
+                    escape_for_audit_line(&host)
+                ));
+            }
+            if survivors.is_empty() {
+                return Err(Box::new(ResolverDenied { host: host.clone() })
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(survivors.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// A [`Resolver`] answering from a fixed host -> addresses map; an unknown host
+/// is an `io::ErrorKind::NotFound` (an ordinary DNS failure, NOT a denial).
+/// Test double, like `connect::FixedResolver`.
+#[doc(hidden)]
+pub struct HostMapResolver(pub HashMap<String, Vec<IpAddr>>);
+
+#[async_trait::async_trait]
+impl Resolver for HostMapResolver {
+    async fn lookup(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        self.0
+            .get(host)
+            .map(|ips| ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unknown host"))
+    }
+}
+
+/// Everything the dynamic route needs besides the secret store: the dedicated
+/// client and the (optional) boundary policy.
+pub struct DynamicEgress {
+    pub(crate) client: reqwest::Client,
+    policy: Option<ServicePolicy>,
+}
+
+impl DynamicEgress {
+    /// Builds the dynamic client. Starts from `hardened_client_builder`
+    /// (`.redirect(none)`, `.no_proxy()`: E14, one definition for both
+    /// clients), replaces its DNS resolver with [`DynamicResolver`], and adds
+    /// `https_only(true)`, a 10 s connect timeout and (tests / private CAs)
+    /// the roots in `extra_roots_pem` on top of reqwest's webpki roots.
+    /// Validates the policy's `allow_private_cidrs` first.
+    pub fn new(
+        policy: Option<ServicePolicy>,
+        internal_ranges: &[ipnet::Ipv4Net],
+        api_server: Option<Ipv4Addr>,
+        extra_roots_pem: Option<&[u8]>,
+        lookup: Arc<dyn Resolver>,
+    ) -> anyhow::Result<Self> {
+        let allow_private: Vec<ipnet::Ipv4Net> = match &policy {
+            Some(p) => p.allow_private_cidrs.clone(),
+            None => Vec::new(),
+        };
+        validate_allow_private_cidrs(&allow_private, internal_ranges, api_server)?;
+        let resolver = DynamicResolver {
+            lookup,
+            internal_ranges: internal_ranges.to_vec(),
+            api_server,
+            allow_private,
+        };
+        let mut builder = crate::proxy::hardened_client_builder(internal_ranges, api_server)
+            .dns_resolver(Arc::new(resolver))
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(10));
+        if let Some(pem) = extra_roots_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
+                anyhow::anyhow!("KUBECLAW_DYNAMIC_CA_BUNDLE is not a valid PEM bundle: {e}")
+            })?;
+            if certs.is_empty() {
+                anyhow::bail!("KUBECLAW_DYNAMIC_CA_BUNDLE contains no certificates");
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        Ok(DynamicEgress {
+            client: builder.build()?,
+            policy,
+        })
+    }
+
+    pub fn policy(&self) -> Option<&ServicePolicy> {
+        self.policy.as_ref()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The `/s/<uuid>[/<rest>]` handler
+// ---------------------------------------------------------------------------
+
+fn audit(
+    claims: &crate::token::Claims,
+    svc: Uuid,
+    owner: Option<Uuid>,
+    dest: &str,
+    decision: &str,
+) {
+    log_line(dynamic_audit_text(
+        &claims.sub,
+        &claims.pri,
+        svc,
+        owner,
+        dest,
+        decision,
+    ));
+}
+
+/// Handles one dynamic-service request. Called from `proxy_handler` for any
+/// path under `/s/`. Order (spec §4.3): token -> descriptor lookup ->
+/// descriptor checks -> path checks -> secret fetch -> binding -> strip ->
+/// stamp -> dial (no redirects) -> audit.
+pub(crate) async fn handle(
+    state: Arc<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    mut body: Bytes,
+) -> Response {
+    let not_found = || (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
+    let Some(dynamic) = state.dynamic.as_ref() else {
+        return not_found();
+    };
+    let Some((svc_id, rest)) = split_dynamic_path(uri.path()) else {
+        return not_found();
+    };
+
+    let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+        return (StatusCode::UNAUTHORIZED, "missing capability token").into_response();
+    };
+    let claims = match state.keyring.verify(token) {
+        Ok(c) => c,
+        Err(e) => {
+            return opaque_error(
+                StatusCode::UNAUTHORIZED,
+                format!("dynamic service {svc_id}: token verification failed: {e}"),
+                "invalid token",
+            );
+        }
+    };
+
+    if claims.svc.len() > MAX_SVC_ON_VERIFY {
+        audit(&claims, svc_id, None, "-", "denied");
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "dynamic service {svc_id}: token carries {} descriptors (maximum {MAX_SVC_ON_VERIFY})",
+                claims.svc.len()
+            ),
+            "service not authorized",
+        );
+    }
+    let Some(desc) = claims.svc.iter().find(|d| d.id == svc_id) else {
+        audit(&claims, svc_id, None, "-", "denied");
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!("token does not carry a descriptor for service {svc_id}"),
+            "service not authorized",
+        );
+    };
+    let dest = format!("{}:{}", desc.host, desc.port);
+
+    let authorized = match check_descriptor(desc, &claims.pri, dynamic.policy()) {
+        Ok(a) => a,
+        Err(refusal) => {
+            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            let detail = format!("dynamic service {svc_id}: descriptor refused: {refusal:?}");
+            return match refusal.code() {
+                Some(code) => coded(StatusCode::FORBIDDEN, code, detail),
+                None => opaque_error(StatusCode::FORBIDDEN, detail, "service not authorized"),
+            };
+        }
+    };
+
+    // The forwarded path is never percent-decoded; reject traversal on the
+    // decoded form, and a raw backslash (the `url` crate treats it as `/`).
+    if has_dotdot_segment(rest) || rest.contains('\\') {
+        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        return (StatusCode::BAD_REQUEST, "path traversal is not allowed").into_response();
+    }
+    let mut url = format!(
+        "https://{}:{}{}",
+        desc.host,
+        desc.port,
+        join_upstream_path(&desc.path_prefix, rest)
+    );
+    if let Some(query) = uri.query() {
+        url.push('?');
+        url.push_str(query);
+    }
+    let parsed = match reqwest::Url::parse(&url) {
+        Ok(u) => u,
+        Err(e) => {
+            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            return opaque_error(
+                StatusCode::BAD_REQUEST,
+                format!("dynamic service {svc_id}: upstream URL does not parse: {e}"),
+                "request malformed",
+            );
+        }
+    };
+    // Belt and braces: the parsed URL must still name exactly the descriptor's
+    // scheme, host and port (nothing in `rest` or the query moved the authority).
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some(desc.host.as_str())
+        || parsed.port_or_known_default() != Some(desc.port)
+    {
+        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        return coded(
+            StatusCode::FORBIDDEN,
+            CODE_DESTINATION_DENIED,
+            format!("dynamic service {svc_id}: parsed upstream URL does not match the descriptor"),
+        );
+    }
+
+    let stored = match state.secrets.get(&authorized.locator).await {
+        Ok(s) => s,
+        Err(SecretError::NotFound) => {
+            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            return coded(
+                StatusCode::FAILED_DEPENDENCY,
+                CODE_SECRET_MISSING,
+                format!("dynamic service {svc_id}: secret not found"),
+            );
+        }
+        Err(SecretError::Denied) => {
+            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            return opaque_error(
+                StatusCode::FORBIDDEN,
+                format!("dynamic service {svc_id}: secret store refused the locator"),
+                "service not authorized",
+            );
+        }
+        Err(SecretError::Unavailable(detail)) => {
+            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            return coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                CODE_SECRET_STORE_UNAVAILABLE,
+                format!("dynamic service {svc_id}: secret store unavailable: {detail}"),
+            );
+        }
+    };
+    if !binding_ok(
+        authorized.required_binding.as_ref(),
+        stored.binding.as_ref(),
+    ) {
+        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        return coded(
+            StatusCode::FORBIDDEN,
+            CODE_BINDING_MISMATCH,
+            format!("dynamic service {svc_id}: stored binding does not match the descriptor"),
+        );
+    }
+
+    let mut out_headers = strip_inbound_auth_headers(&headers);
+    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
+        out_headers.remove(&name);
+    }
+    if let Err(why) = stamp_dynamic(&desc.position, &stored.value, &mut body, &mut out_headers) {
+        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        return opaque_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("dynamic service {svc_id}: {why}"),
+            "secret unavailable",
+        );
+    }
+    drop(stored);
+
+    let upstream_req = dynamic
+        .client
+        .request(method, parsed)
+        .headers(out_headers)
+        .body(body);
+    match upstream_req.send().await {
+        Ok(resp) => {
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                audit(&claims, svc_id, desc.owner, &dest, "denied");
+                return opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "dynamic service {svc_id}: upstream replied 101 on the non-upgrade path"
+                    ),
+                    "upstream request failed",
+                );
+            }
+            audit(&claims, svc_id, desc.owner, &dest, "allowed");
+            relay_upstream_response(resp)
+        }
+        Err(e) if is_resolver_denied(&e) => {
+            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            coded(
+                StatusCode::FORBIDDEN,
+                CODE_DESTINATION_DENIED,
+                format!(
+                    "dynamic service {svc_id}: every address for {} was denied",
+                    desc.host
+                ),
+            )
+        }
+        Err(e) => opaque_error(
+            StatusCode::BAD_GATEWAY,
+            format!("dynamic service {svc_id}: upstream request failed: {e}"),
+            "upstream request failed",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1507,5 +1848,129 @@ mod tests {
                 assert!(!String::from_utf8_lossy(&bytes).contains("sk-leak"));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+
+    fn egress(answers: &[(&str, Vec<IpAddr>)], allow: Vec<ipnet::Ipv4Net>) -> DynamicEgress {
+        let policy = ServicePolicy {
+            host_patterns: vec!["*.acme.test".to_string()],
+            ports: vec![443],
+            max_services_per_user: 20,
+            allow_private_cidrs: allow,
+        };
+        let map: HashMap<String, Vec<IpAddr>> = answers
+            .iter()
+            .map(|(h, ips)| (h.to_string(), ips.clone()))
+            .collect();
+        DynamicEgress::new(
+            Some(policy),
+            &[
+                "10.244.0.0/16".parse().unwrap(),
+                "10.96.0.0/12".parse().unwrap(),
+            ],
+            None,
+            None,
+            Arc::new(HostMapResolver(map)),
+        )
+        .unwrap()
+    }
+
+    fn v4(s: &str) -> IpAddr {
+        IpAddr::V4(s.parse().unwrap())
+    }
+    fn v6(s: &str) -> IpAddr {
+        IpAddr::V6(s.parse().unwrap())
+    }
+
+    async fn denied(e: &DynamicEgress, host: &str) -> bool {
+        let err = e
+            .client
+            .get(format!("https://{host}:1/"))
+            .send()
+            .await
+            .expect_err("nothing may be reachable in this test");
+        is_resolver_denied(&err)
+    }
+
+    #[tokio::test]
+    async fn p6_resolver_denies_when_every_answer_is_denied() {
+        let e = egress(
+            &[
+                ("cluster.acme.test", vec![v4("10.96.5.5")]),
+                ("loop.acme.test", vec![v4("127.0.0.1")]),
+                ("meta.acme.test", vec![v4("169.254.169.254")]),
+                ("priv.acme.test", vec![v4("192.168.1.1")]),
+                ("shared.acme.test", vec![v4("100.64.0.1")]),
+                ("six.acme.test", vec![v6("2001:db8::1")]),
+                ("mapped.acme.test", vec![v6("::ffff:10.96.5.5")]),
+                (
+                    "mixed-bad.acme.test",
+                    vec![v4("10.96.5.5"), v6("2001:db8::1")],
+                ),
+            ],
+            vec![],
+        );
+        for host in [
+            "cluster.acme.test",
+            "loop.acme.test",
+            "meta.acme.test",
+            "priv.acme.test",
+            "shared.acme.test",
+            "six.acme.test",
+            "mapped.acme.test",
+            "mixed-bad.acme.test",
+        ] {
+            assert!(denied(&e, host).await, "{host} must be a resolver denial");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_dns_failure_is_not_a_resolver_denial() {
+        let e = egress(&[], vec![]);
+        assert!(!denied(&e, "unknown.acme.test").await);
+    }
+
+    #[test]
+    fn dynamic_egress_new_refuses_a_bad_allow_private_list_and_a_bad_ca_bundle() {
+        let policy = |allow: &str| ServicePolicy {
+            host_patterns: vec!["*".to_string()],
+            ports: vec![443],
+            max_services_per_user: 1,
+            allow_private_cidrs: vec![allow.parse().unwrap()],
+        };
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+        let lookup = || -> Arc<dyn Resolver> { Arc::new(HostMapResolver(HashMap::new())) };
+        assert!(DynamicEgress::new(
+            Some(policy("10.96.0.0/16")),
+            &internal,
+            None,
+            None,
+            lookup()
+        )
+        .is_err());
+        assert!(
+            DynamicEgress::new(Some(policy("8.8.8.0/24")), &internal, None, None, lookup())
+                .is_err()
+        );
+        assert!(DynamicEgress::new(
+            Some(policy("192.168.58.7/32")),
+            &internal,
+            None,
+            Some(b"this is not a pem bundle"),
+            lookup()
+        )
+        .is_err());
+        DynamicEgress::new(
+            Some(policy("192.168.58.7/32")),
+            &internal,
+            None,
+            None,
+            lookup(),
+        )
+        .unwrap();
     }
 }

@@ -768,6 +768,14 @@ impl KeyRing {
         self.sign(&claims)
     }
 
+    /// Signs ARBITRARY broker claims with no mint-side checks. Test-only: lets the broker's own verify-side defences
+    /// (owner != principal, empty principal, ...) be exercised with a token the real mint would refuse to produce.
+    /// Not a privilege escalation: whoever holds the keyring can sign anything anyway.
+    #[doc(hidden)]
+    pub fn sign_claims_unchecked_for_tests(&self, claims: &Claims) -> anyhow::Result<String> {
+        self.sign(claims)
+    }
+
     /// Mints an identity token asserting who a turn is for, scoped to the one
     /// capability (`audience`) it's valid against. `principal`,
     /// `channel_instance` and `conversation_ref` must come from pinned turn

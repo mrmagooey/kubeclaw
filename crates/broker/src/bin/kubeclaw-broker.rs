@@ -229,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
+        dynamic: None,
     });
 
     let router = build_router(state.clone());
@@ -515,6 +516,7 @@ mod tests {
             tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
             ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
             ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
+            dynamic: None,
         };
     }
 

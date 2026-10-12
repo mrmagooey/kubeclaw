@@ -99,6 +99,7 @@ fn app(catalog_json: serde_json::Value, store: Arc<dyn SecretStore>) -> (axum::R
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
             rustls::RootCertStore::empty(),
         ),
+        dynamic: None,
     });
     (build_router(state), keyring)
 }

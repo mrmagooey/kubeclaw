@@ -31,6 +31,7 @@ pub use catalog::{
 pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
 };
+pub use dynamic::DynamicEgress;
 pub use internal::{
     build_internal_router, InternalSecretWrite, InternalSecretWriteResponse, InternalState,
     INTERNAL_TOKEN_HEADER,

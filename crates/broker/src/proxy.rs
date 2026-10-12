@@ -181,6 +181,10 @@ pub struct AppState {
     /// no rustls `ClientConfig` of its own to share; this is new,
     /// WS-only TLS-client state.
     pub ws_tls_config: Arc<rustls::ClientConfig>,
+    /// Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 4.3/4.4): the dedicated client, deny-list
+    /// inputs and boundary policy for `/s/<uuid>` dynamic services. `None` (test harnesses that never exercise the
+    /// route) answers 404 for that path; the shipped binary always builds `Some`.
+    pub dynamic: Option<Arc<crate::dynamic::DynamicEgress>>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -862,6 +866,12 @@ async fn proxy_handler(
     headers: HeaderMap,
     mut body: Bytes,
 ) -> Response {
+    // `/s/<uuid>[/...]` is the dynamic-service route, authorised only by a coordinator-signed descriptor in the token.
+    // Handled here (the router fallback) rather than as an axum route so the raw, undecoded path reaches
+    // `dynamic::handle`. The static catalog id `s` is reserved (startup refuses it), so nothing is shadowed.
+    if crate::dynamic::is_dynamic_path(uri.path()) {
+        return crate::dynamic::handle(state, method, uri, headers, body).await;
+    }
     let Some((entry, upstream_path)) = state.catalog.route(uri.path()) else {
         return (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
     };
@@ -1454,6 +1464,7 @@ mod verify_handler_tests {
             ws_tls_config: crate::websocket::client_config_with_roots(
                 rustls::RootCertStore::empty(),
             ),
+            dynamic: None,
         });
         (build_router(state), keyring, dir)
     }
