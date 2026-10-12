@@ -15,6 +15,7 @@ pub mod registry;
 pub mod schedule;
 pub mod secret_meta;
 pub mod service;
+pub mod service_notice;
 pub mod task;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
