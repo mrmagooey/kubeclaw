@@ -61,6 +61,11 @@ pub fn parse_service_url(raw: &str) -> Result<ServiceTarget, &'static str> {
     if raw.len() > MAX_URL_BYTES {
         return Err("the url is too long");
     }
+    // `Url::parse` silently strips tab / CR / LF and leading or trailing C0-and-space characters, which would let a hostile spelling
+    // slip past the raw pre-check below. Nothing legitimate contains any of them, so refuse the whole input first.
+    if raw.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) {
+        return Err("the url must not contain control characters or whitespace");
+    }
     reject_raw_authority_and_dot_segments(raw)?;
     let url = reqwest::Url::parse(raw).map_err(|_| "the url is not valid")?;
     if url.scheme() != "https" {
@@ -298,6 +303,26 @@ mod tests {
         assert!(parse_service_url(&format!("https://api.acme.test/{}", "a".repeat(600))).is_err());
         assert!(parse_service_url(&format!("https://{}.test", "a".repeat(64))).is_err());
         assert!(parse_service_url(&format!("https://api.acme.test/{}", "a".repeat(2100))).is_err());
+    }
+
+    #[test]
+    fn control_characters_and_whitespace_anywhere_are_refused() {
+        for bad in [
+            " https://api.acme.test",
+            "https://api.acme.test ",
+            "\thttps://api.acme.test",
+            "https://api.acme.test\n",
+            "https://api.ac\tme.test",
+            "https://api.acme.test/a\nb",
+            "https://api.acme.test/a\r/b",
+            "ht\ntps://api.acme.test",
+            "https://api.acme.test/\t..\t/b",
+            "https://api.acme.test/a\u{0}b",
+            "https://api.acme.test/a\u{7f}b",
+            "https://api.acme.test/a\u{a0}b",
+        ] {
+            assert!(parse_service_url(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]
