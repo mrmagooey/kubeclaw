@@ -36,9 +36,12 @@ fn parse_internal_ranges(raw: &str) -> anyhow::Result<Vec<ipnet::Ipv4Net>> {
 /// - set and a valid IPv4 literal -> `Ok(Some(addr))`;
 /// - **set but not a valid IPv4 literal** (a hostname, an IPv6 literal on a
 ///   dual-stack or IPv6 cluster, garbage) -> refuses to start, but *only*
-///   when the catalog has at least one `Range` entry to protect -- a
-///   host-only catalog has nothing this value would gate, so it must still
-///   start, mirroring `Catalog::validate_ranges`'s own early return.
+///   when something needs the address (`must_resolve`): the catalog has at
+///   least one `Range` entry to protect, OR dynamic services are active
+///   (a non-file secret backend or a boundary policy; user-chosen hosts
+///   must never reach the API server). A host-only catalog on the file
+///   backend with no policy has nothing this value would gate, so it must
+///   still start, mirroring `Catalog::validate_ranges`'s own early return.
 ///
 /// Fails closed rather than collapsing the third case into the first via
 /// `.ok()`: a present-but-unparseable value is not "nothing declared", and
@@ -48,16 +51,22 @@ fn parse_internal_ranges(raw: &str) -> anyhow::Result<Vec<ipnet::Ipv4Net>> {
 /// away in `Catalog::validate_ranges`. The error names both the offending
 /// value and the remedy, since this is likely an operator's first
 /// encounter with this feature's IPv4-only scope (spec E7).
+/// Dynamic (user-chosen) destinations exist when the secret backend is not `file` or a boundary policy is present (the same
+/// condition `require_internal_ranges` uses).
+fn dynamic_services_active(backend: &str, policy_present: bool) -> bool {
+    backend != "file" || policy_present
+}
+
 fn resolve_api_server(
     raw: Option<String>,
-    has_range_entries: bool,
+    must_resolve: bool,
 ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
     match raw.parse::<std::net::Ipv4Addr>() {
         Ok(addr) => Ok(Some(addr)),
-        Err(_) if !has_range_entries => Ok(None),
+        Err(_) if !must_resolve => Ok(None),
         Err(_) => anyhow::bail!(
             "KUBERNETES_SERVICE_HOST is set to '{raw}', which is not an IPv4 address (this \
              feature is IPv4-only). Add the API server's address range to \
@@ -174,6 +183,11 @@ async fn main() -> anyhow::Result<()> {
     // --- Task 5 (secret backends): the dynamic route owns the `/s/` prefix ---
     kubeclaw_broker::dynamic::reject_reserved_catalog_ids(&catalog)?;
 
+    // Read before the API server is resolved: whether dynamic services are active decides how strictly
+    // KUBERNETES_SERVICE_HOST must parse (M8).
+    let backend = SecretBackendKind::parse(env_opt("KUBECLAW_SECRET_BACKEND")?.as_deref())?;
+    let policy_path = env_opt("KUBECLAW_SERVICE_POLICY_PATH")?.map(PathBuf::from);
+    let policy = kubeclaw_broker::dynamic::load_policy_if_present(policy_path.as_deref())?;
     let internal_ranges =
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
@@ -185,7 +199,8 @@ async fn main() -> anyhow::Result<()> {
     // predicate `validate_ranges` uses, not an independently typed copy.
     let api_server = resolve_api_server(
         std::env::var("KUBERNETES_SERVICE_HOST").ok(),
-        catalog.has_range_entries(),
+        catalog.has_range_entries()
+            || dynamic_services_active(&backend.to_string(), policy.is_some()),
     )?;
     // Validated once here (fails closed before anything else happens if a
     // Range entry overlaps the deny-list or KUBECLAW_INTERNAL_RANGES is
@@ -224,7 +239,6 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
-    let backend = SecretBackendKind::parse(env_opt("KUBECLAW_SECRET_BACKEND")?.as_deref())?;
     let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
     let secrets = build_secret_store(backend, &secrets_dir, cache_ttl).await?;
     println!(
@@ -232,8 +246,6 @@ async fn main() -> anyhow::Result<()> {
         cache_ttl.as_secs()
     );
     // --- Task 5 (secret backends): dynamic services, spec section 4.4 ---
-    let policy_path = env_opt("KUBECLAW_SERVICE_POLICY_PATH")?.map(PathBuf::from);
-    let policy = kubeclaw_broker::dynamic::load_policy_if_present(policy_path.as_deref())?;
     kubeclaw_broker::dynamic::require_internal_ranges(
         &backend.to_string(),
         policy.is_some(),
@@ -417,6 +429,28 @@ mod tests {
         let err = resolve_api_server(Some("::1".to_string()), true)
             .expect_err("an IPv6 literal must fail closed too -- this feature is IPv4-only");
         assert!(err.to_string().contains("::1"));
+    }
+
+    #[test]
+    fn dynamic_services_make_an_unparseable_api_server_fatal_even_without_range_entries() {
+        assert!(dynamic_services_active("vault", false));
+        assert!(dynamic_services_active("kubernetes", false));
+        assert!(dynamic_services_active("file", true));
+        assert!(!dynamic_services_active("file", false));
+        // Host-only catalog (no Range entries) but dynamic services active: must_resolve is true.
+        let must = false || dynamic_services_active("kubernetes", false);
+        let err = resolve_api_server(Some("kubernetes.default.svc".to_string()), must).expect_err(
+            "a non-IPv4 KUBERNETES_SERVICE_HOST must fail closed when dynamic services are active",
+        );
+        assert!(err.to_string().contains("kubernetes.default.svc"));
+        assert_eq!(
+            resolve_api_server(
+                Some("kubernetes.default.svc".to_string()),
+                dynamic_services_active("file", false)
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

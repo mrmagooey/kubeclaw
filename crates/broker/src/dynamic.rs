@@ -70,6 +70,9 @@ const MAX_SVC_ON_VERIFY: usize = 16;
 // Deny-list (P6)
 // ---------------------------------------------------------------------------
 
+/// Maximum silence between reads from a dynamic upstream (M6).
+pub const DYNAMIC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 const PRIVATE_SHARED_SPACE: [&str; 7] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -104,6 +107,11 @@ pub fn dynamic_ipv4_denied(
     allow_private: &[ipnet::Ipv4Net],
 ) -> bool {
     if ipv4_is_denied(addr, internal_ranges, api_server) {
+        return true;
+    }
+    // "This network" 0.0.0.0/8 (0.0.0.0 itself is in the static list; the rest can reach the local host on some stacks). Checked
+    // here, before the private/shared list, so `allow_private_cidrs` can never re-open it.
+    if addr.octets()[0] == 0 {
         return true;
     }
     if !private_shared_space().iter().any(|n| n.contains(&addr)) {
@@ -682,7 +690,10 @@ impl DynamicEgress {
         let mut builder = crate::proxy::hardened_client_builder(internal_ranges, api_server)
             .dns_resolver(Arc::new(resolver))
             .https_only(true)
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(Duration::from_secs(10))
+            // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
+            // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
+            .read_timeout(DYNAMIC_READ_TIMEOUT);
         if let Some(pem) = extra_roots_pem {
             let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
                 anyhow::anyhow!("KUBECLAW_DYNAMIC_CA_BUNDLE is not a valid PEM bundle: {e}")
@@ -1025,6 +1036,24 @@ mod tests {
             None,
             &[]
         ));
+    }
+
+    #[test]
+    fn this_network_0_0_0_0_slash_8_is_denied_and_cannot_be_reopened() {
+        for a in ["0.0.0.0", "0.0.0.1", "0.1.2.3", "0.255.255.255"] {
+            assert!(
+                dynamic_ipv4_denied(ip(a), &internal(), None, &[]),
+                "{a} must be denied"
+            );
+        }
+        // Not reopenable: even an allow list naming the block (which `validate_allow_private_cidrs` refuses at startup) loses.
+        assert!(dynamic_ipv4_denied(
+            ip("0.1.2.3"),
+            &internal(),
+            None,
+            &[net("0.0.0.0/8")]
+        ));
+        assert!(!dynamic_ipv4_denied(ip("1.0.0.1"), &internal(), None, &[]));
     }
 
     #[test]
