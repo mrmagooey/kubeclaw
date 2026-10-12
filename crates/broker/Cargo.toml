@@ -138,3 +138,5 @@ kubeclaw-broker = { path = ".", features = ["test-support"] }
 # `myroot`, KV v2 at `secret/`). Needs a local Docker daemon.
 testcontainers = "0.23"
 testcontainers-modules = { version = "0.11", features = ["hashicorp_vault"] }
+# Task 3 fix round: join_all / stream::iter in tests/vault_mock.rs (already in Cargo.lock).
+futures-util = "0.3"

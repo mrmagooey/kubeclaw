@@ -67,6 +67,8 @@ pub struct VaultConfig {
     pub auth: VaultAuth,
     pub kv_mount: String,
     pub prefix: String,
+    /// `KUBECLAW_VAULT_CA_BUNDLE`. When set it PINS trust: only these CAs are accepted for
+    /// Vault, the built-in roots are disabled.
     pub ca_bundle_pem: Option<Vec<u8>>,
     pub timeout: Duration,
 }
@@ -268,9 +270,15 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     {
         return Err(unavailable("vault response too large"));
     }
-    let bytes = resp.bytes().await.map_err(map_transport)?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(unavailable("vault response too large"));
+    // The cap is enforced while streaming, so a chunked body without a Content-Length cannot
+    // make the broker buffer more than the cap (plus one chunk).
+    let mut resp = resp;
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(map_transport)? {
+        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(unavailable("vault response too large"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| unavailable("vault response was not the expected JSON"))
@@ -341,6 +349,8 @@ pub struct VaultSecretStore {
     cfg: VaultConfig,
     base: String,
     http: reqwest::Client,
+    /// True when a CA bundle was given and the built-in roots were switched off for this client.
+    ca_pinned: bool,
     token: Mutex<Option<CachedToken>>,
 }
 
@@ -352,6 +362,7 @@ impl VaultSecretStore {
             .no_proxy()
             .connect_timeout(Duration::from_secs(3))
             .timeout(cfg.timeout);
+        let mut ca_pinned = false;
         if let Some(pem) = &cfg.ca_bundle_pem {
             let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
                 anyhow::anyhow!("KUBECLAW_VAULT_CA_BUNDLE is not a valid PEM bundle: {e}")
@@ -359,6 +370,10 @@ impl VaultSecretStore {
             if certs.is_empty() {
                 anyhow::bail!("KUBECLAW_VAULT_CA_BUNDLE contains no certificate");
             }
+            // PIN: when an operator supplies a bundle, ONLY its CAs are trusted for Vault; the
+            // built-in (webpki) roots are switched off so a public CA cannot vouch for Vault.
+            builder = builder.tls_built_in_root_certs(false);
+            ca_pinned = true;
             for cert in certs {
                 builder = builder.add_root_certificate(cert);
             }
@@ -370,6 +385,7 @@ impl VaultSecretStore {
             cfg,
             base,
             http,
+            ca_pinned,
             token: Mutex::new(None),
         })
     }
@@ -380,6 +396,11 @@ impl VaultSecretStore {
             "vault at {} (kv mount '{}', prefix '{}')",
             self.base, self.cfg.kv_mount, self.cfg.prefix
         )
+    }
+
+    /// Whether Vault's TLS trust is pinned to `KUBECLAW_VAULT_CA_BUNDLE` (built-in roots off).
+    pub fn ca_pinned(&self) -> bool {
+        self.ca_pinned
     }
 
     pub fn is_in_managed_area(&self, path: &str) -> bool {

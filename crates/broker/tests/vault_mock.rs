@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,8 @@ enum Mode {
     Redirect,
     /// KV calls answer 500 with the request body echoed back (a hostile or buggy proxy).
     EchoBody,
+    /// KV calls answer 200 with a chunked body (no Content-Length) larger than the size cap.
+    HugeChunked,
 }
 
 type KvEntry = (u64, serde_json::Map<String, Value>);
@@ -58,6 +60,7 @@ struct Mock {
     tokens: Mutex<HashSet<String>>,
     mode: Mutex<Mode>,
     logins: AtomicUsize,
+    lease: AtomicU64,
 }
 
 impl Mock {
@@ -68,10 +71,14 @@ impl Mock {
             tokens: Mutex::new(HashSet::new()),
             mode: Mutex::new(Mode::Up),
             logins: AtomicUsize::new(0),
+            lease: AtomicU64::new(3600),
         })
     }
     fn set_mode(&self, m: Mode) {
         *self.mode.lock().unwrap() = m;
+    }
+    fn set_lease(&self, secs: u64) {
+        self.lease.store(secs, Ordering::SeqCst);
     }
     fn revoke_tokens(&self) {
         self.tokens.lock().unwrap().clear();
@@ -153,7 +160,7 @@ async fn mock_handler(
             m.tokens.lock().unwrap().insert(t.clone());
             return reply(
                 StatusCode::OK,
-                json!({"auth": {"client_token": t, "lease_duration": 3600}}),
+                json!({"auth": {"client_token": t, "lease_duration": m.lease.load(Ordering::SeqCst)}}),
             );
         }
         return reply(
@@ -169,6 +176,16 @@ async fn mock_handler(
             StatusCode::FORBIDDEN,
             json!({"errors": ["permission denied"]}),
         );
+    }
+    if mode == Mode::HugeChunked {
+        let chunks = (0..40).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; 64 * 1024])));
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from_stream(futures_util::stream::iter(
+                chunks,
+            )))
+            .unwrap();
     }
     if mode == Mode::EchoBody {
         return (
@@ -839,4 +856,145 @@ async fn a_500_that_echoes_the_request_never_leaks_the_value_into_the_error() {
         "{err:?}"
     );
     assert!(!err.to_string().contains("super-secret-value-123"));
+}
+
+/// Single-flight re-login: the token dies server-side, 20 calls race, exactly one new login.
+#[tokio::test]
+async fn single_flight_relogin_under_concurrency() {
+    let env = setup().await;
+    let loc = shared("acme");
+    env.store.put(&loc, &secret("sk-1")).await.unwrap();
+    assert_eq!(env.mock.logins(), 1);
+    env.mock.revoke_tokens();
+    let results = futures_util::future::join_all((0..20).map(|_| env.store.get(&loc))).await;
+    for r in results {
+        assert_eq!(r.unwrap().value.as_str(), "sk-1");
+    }
+    assert_eq!(
+        env.mock.logins(),
+        2,
+        "exactly one additional login for 20 concurrent gets"
+    );
+}
+
+/// The login's lease drives a proactive refresh at 80% of the lease.
+#[tokio::test]
+async fn a_short_lease_is_refreshed_at_eighty_percent() {
+    let env = setup().await;
+    env.mock.set_lease(2); // renew after 1.6 s
+    let loc = shared("acme");
+    env.store.put(&loc, &secret("sk-1")).await.unwrap();
+    env.store.get(&loc).await.unwrap();
+    assert_eq!(env.mock.logins(), 1, "still fresh");
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    env.store.get(&loc).await.unwrap();
+    assert_eq!(
+        env.mock.logins(),
+        2,
+        "the lease passed 80%: re-login before the call"
+    );
+}
+
+/// lease_duration 0 means "does not expire": no refresh-driven login, however long we wait.
+#[tokio::test]
+async fn a_zero_lease_is_never_refreshed_proactively() {
+    let env = setup().await;
+    env.mock.set_lease(0);
+    let loc = shared("acme");
+    env.store.put(&loc, &secret("sk-1")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        env.store.get(&loc).await.unwrap();
+    }
+    assert_eq!(env.mock.logins(), 1);
+}
+
+/// lease_duration 1: 80% of 1 s truncates to 0 s in integer arithmetic, so the token is stale
+/// the moment it is cached and EVERY call logs in again. Bounded (one login per call, never a
+/// loop within a call), no panic, no overflow; a pathological lease is also safe.
+#[tokio::test]
+async fn a_one_second_lease_relogs_in_per_call_without_looping() {
+    let env = setup().await;
+    env.mock.set_lease(1);
+    let loc = shared("acme");
+    env.store.put(&loc, &secret("sk-1")).await.unwrap();
+    env.store.get(&loc).await.unwrap();
+    env.store.get(&loc).await.unwrap();
+    assert_eq!(env.mock.logins(), 3, "one login per call (put, get, get)");
+    env.mock.set_lease(u64::MAX);
+    env.store.get(&loc).await.unwrap();
+    env.store.get(&loc).await.unwrap();
+    assert_eq!(
+        env.mock.logins(),
+        4,
+        "a huge lease saturates, logs in once and is then reused"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_chunked_response_is_refused_while_streaming() {
+    let env = setup().await;
+    let loc = shared("acme");
+    env.store.put(&loc, &secret("seed")).await.unwrap();
+    env.mock.set_mode(Mode::HugeChunked);
+    let err = env
+        .store
+        .get(&loc)
+        .await
+        .expect_err("2.5 MiB body, no Content-Length");
+    assert!(
+        matches!(&err, SecretError::Unavailable(m) if m.contains("too large")),
+        "{err:?}"
+    );
+}
+
+fn store_with_bundle(pem: &[u8]) -> anyhow::Result<VaultSecretStore> {
+    ensure_crypto_provider();
+    VaultSecretStore::new(VaultConfig {
+        addr: "https://vault.example.com:8200".to_string(),
+        auth: VaultAuth::TokenFile {
+            path: "/tmp/token".into(),
+        },
+        kv_mount: "secret".to_string(),
+        prefix: "kubeclaw".to_string(),
+        ca_bundle_pem: Some(pem.to_vec()),
+        timeout: Duration::from_secs(5),
+    })
+}
+
+#[test]
+fn a_garbage_or_empty_ca_bundle_is_refused_at_construction() {
+    for bad in [
+        &b"this is not pem"[..],
+        b"",
+        b"-----BEGIN CERTIFICATE-----\nzzzz\n-----END CERTIFICATE-----\n",
+    ] {
+        assert!(
+            store_with_bundle(bad).is_err(),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+/// With a valid bundle the client is built with the built-in roots OFF (`ca_pinned`). What is
+/// observable without a TLS server: the store reports pinning, and a store without a bundle does not.
+#[test]
+fn a_ca_bundle_pins_trust_to_itself() {
+    let cert = rcgen::generate_simple_self_signed(vec!["vault.example.com".to_string()]).unwrap();
+    let store = store_with_bundle(cert.cert.pem().as_bytes()).unwrap();
+    assert!(store.ca_pinned());
+    ensure_crypto_provider();
+    let plain = VaultSecretStore::new(VaultConfig {
+        addr: "https://vault.example.com:8200".to_string(),
+        auth: VaultAuth::TokenFile {
+            path: "/tmp/token".into(),
+        },
+        kv_mount: "secret".to_string(),
+        prefix: "kubeclaw".to_string(),
+        ca_bundle_pem: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert!(!plain.ca_pinned());
 }

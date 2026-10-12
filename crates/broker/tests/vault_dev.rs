@@ -25,14 +25,58 @@ fn ensure_crypto_provider() {
     });
 }
 
-async fn start_vault() -> (ContainerAsync<HashicorpVault>, String) {
+/// ONE Vault container for the whole test binary (five parallel container starts were flaky on
+/// a loaded host). It is started on a dedicated thread with its own runtime that never ends, so
+/// it outlives every per-test runtime; the testcontainers reaper removes it when the process
+/// exits. Start is retried (3 attempts). Every test uses its own keys / owner uuids.
+static CONTAINER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Statics are never dropped at process exit, so the shared container is removed by an `atexit`
+/// hook (the container handle lives forever on the keep-alive thread).
+extern "C" fn remove_container_at_exit() {
+    if let Some(id) = CONTAINER_ID.get() {
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", id])
+            .output();
+    }
+}
+
+async fn start_vault() -> String {
     ensure_crypto_provider();
-    let container = HashicorpVault::default()
-        .start()
-        .await
-        .expect("starting the Vault dev container (needs a local Docker daemon)");
-    let port = container.get_host_port_ipv4(8200).await.unwrap();
-    (container, format!("http://127.0.0.1:{port}"))
+    static ADDR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ADDR.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut last = String::new();
+                for attempt in 1..=3 {
+                    match HashicorpVault::default().start().await {
+                        Ok(c) => match c.get_host_port_ipv4(8200).await {
+                            Ok(port) => {
+                                let _ = CONTAINER_ID.set(c.id().to_string());
+                                unsafe { libc::atexit(remove_container_at_exit) };
+                                let _ = tx.send(Ok(format!("http://127.0.0.1:{port}")));
+                                let _keep_alive: ContainerAsync<HashicorpVault> = c;
+                                std::future::pending::<()>().await;
+                            }
+                            Err(e) => last = format!("attempt {attempt}: port lookup: {e}"),
+                        },
+                        Err(e) => last = format!("attempt {attempt}: {e}"),
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                let _ = tx.send(Err(last));
+            });
+        });
+        rx.recv()
+            .unwrap()
+            .expect("starting the Vault dev container (needs a local Docker daemon)")
+    })
+    .clone()
 }
 
 fn token_config(addr: &str, token_file: &Path) -> VaultConfig {
@@ -105,10 +149,10 @@ fn ext(path: &str, field: &str) -> SecretLocator {
 
 #[tokio::test]
 async fn managed_round_trip_bumps_the_version_and_delete_removes_every_version() {
-    let (_c, addr) = start_vault().await;
+    let addr = start_vault().await;
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
-    let loc = shared("acme");
+    let loc = shared("acme-roundtrip");
 
     assert_eq!(store.put(&loc, &secret("sk-1")).await.unwrap(), 1);
     assert_eq!(store.put(&loc, &secret("sk-2")).await.unwrap(), 2);
@@ -116,7 +160,7 @@ async fn managed_round_trip_bumps_the_version_and_delete_removes_every_version()
     let (status, meta) = raw(
         &addr,
         reqwest::Method::GET,
-        "secret/metadata/kubeclaw/shared/acme",
+        "secret/metadata/kubeclaw/shared/acme-roundtrip",
         None,
     )
     .await;
@@ -128,7 +172,7 @@ async fn managed_round_trip_bumps_the_version_and_delete_removes_every_version()
     let (status, _) = raw(
         &addr,
         reqwest::Method::GET,
-        "secret/metadata/kubeclaw/shared/acme",
+        "secret/metadata/kubeclaw/shared/acme-roundtrip",
         None,
     )
     .await;
@@ -141,7 +185,7 @@ async fn managed_round_trip_bumps_the_version_and_delete_removes_every_version()
 
 #[tokio::test]
 async fn user_secret_round_trips_its_binding_and_is_isolated_per_owner() {
-    let (_c, addr) = start_vault().await;
+    let addr = start_vault().await;
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
@@ -191,7 +235,7 @@ async fn user_secret_round_trips_its_binding_and_is_isolated_per_owner() {
 
 #[tokio::test]
 async fn an_out_of_band_binding_edit_is_visible_on_the_very_next_read() {
-    let (_c, addr) = start_vault().await;
+    let addr = start_vault().await;
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
     let owner = Uuid::new_v4();
@@ -224,7 +268,7 @@ async fn an_out_of_band_binding_edit_is_visible_on_the_very_next_read() {
 
 #[tokio::test]
 async fn external_refs_read_foreign_paths_and_the_managed_area_is_refused() {
-    let (_c, addr) = start_vault().await;
+    let addr = start_vault().await;
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
 
@@ -265,13 +309,13 @@ async fn external_refs_read_foreign_paths_and_the_managed_area_is_refused() {
 
     // A managed secret exists, so a successful read through an external ref would be visible.
     store
-        .put(&shared("acme"), &secret("managed-value"))
+        .put(&shared("acme-extref"), &secret("managed-value"))
         .await
         .unwrap();
     for path in [
-        "secret/kubeclaw/shared/acme",
-        "secret/data/kubeclaw/shared/acme",
-        "SECRET/KUBECLAW/shared/acme",
+        "secret/kubeclaw/shared/acme-extref",
+        "secret/data/kubeclaw/shared/acme-extref",
+        "SECRET/KUBECLAW/shared/acme-extref",
     ] {
         let r = store.get(&ext(path, "value")).await;
         assert!(matches!(r, Err(SecretError::Denied)), "{path}");
@@ -280,7 +324,7 @@ async fn external_refs_read_foreign_paths_and_the_managed_area_is_refused() {
 
 #[tokio::test]
 async fn token_file_is_reread_after_the_token_in_use_is_revoked() {
-    let (_c, addr) = start_vault().await;
+    let addr = start_vault().await;
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("vault-token");
 
@@ -299,7 +343,7 @@ async fn token_file_is_reread_after_the_token_in_use_is_revoked() {
     }
     std::fs::write(&token_file, &tokens[0]).unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &token_file)).unwrap();
-    let loc = shared("acme");
+    let loc = shared("acme-tokens");
     store.put(&loc, &secret("sk-1")).await.unwrap();
 
     // The first token is revoked and the file now holds the second: the very next call must
