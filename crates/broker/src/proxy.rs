@@ -385,7 +385,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
 /// with what the upstream will actually see; decode-until-stable would
 /// reject doubly-encoded paths that are perfectly safe once the upstream
 /// applies its own single decode.
-fn has_dotdot_segment(path: &str) -> bool {
+pub(crate) fn has_dotdot_segment(path: &str) -> bool {
     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
     decoded.split('/').any(|segment| segment == "..")
 }
@@ -830,6 +830,31 @@ pub(crate) fn strip_inbound_auth_headers(headers: &HeaderMap) -> HeaderMap {
     out_headers
 }
 
+/// Builds the client-facing response for a non-101 upstream reply: copies every end-to-end header (dropping
+/// hop-by-hop / `Sec-WebSocket-*` names and the framing headers) and STREAMS the body. Shared by the static-catalog
+/// path (`proxy_handler`) and the dynamic-service path (`dynamic::handle`) so the two can never diverge on what an
+/// upstream reply may carry back.
+pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in resp_headers.iter() {
+        if strip.contains(name) {
+            continue;
+        }
+        // Skip framing headers: the streamed body below gets its own framing from axum/hyper.
+        if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
+            continue;
+        }
+        builder = builder.header(name.clone(), value.clone());
+    }
+    // Stream, don't buffer: this is what makes an SSE/streaming LLM response usable through the broker.
+    builder
+        .body(Body::from_stream(resp.bytes_stream()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -1112,31 +1137,7 @@ async fn proxy_handler(
                 &format!("{dial_host}:{dial_port}"),
                 "allowed",
             );
-            let resp_headers = resp.headers().clone();
-            let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
-            let mut builder = Response::builder().status(status);
-            for (name, value) in resp_headers.iter() {
-                if strip.contains(name) {
-                    continue;
-                }
-                // Skip framing headers: the streamed body below gets its own
-                // framing from axum/hyper, and forwarding the upstream's
-                // Content-Length/Transfer-Encoding verbatim can produce a
-                // response with two conflicting framing headers.
-                // TRANSFER_ENCODING is now always already in `strip` (it's
-                // part of W15's fixed hop-by-hop set) -- this check is dead
-                // for it and kept only for CONTENT_LENGTH, which isn't.
-                if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
-                    continue;
-                }
-                builder = builder.header(name.clone(), value.clone());
-            }
-            // Stream, don't buffer: this is what makes an SSE/streaming LLM
-            // response usable through the broker instead of arriving as one
-            // multi-second blob (spec §5.1, "streams the response back").
-            builder
-                .body(Body::from_stream(resp.bytes_stream()))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            relay_upstream_response(resp)
         }
         Err(e) => {
             if crate::dns_filter::is_resolver_denied(&e) {

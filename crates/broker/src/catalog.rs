@@ -522,7 +522,7 @@ fn non_overridable_deny_list() -> Vec<ipnet::Ipv4Net> {
 /// this list is assembled -- both `ipv4_is_denied` (a single resolved
 /// address, checked one way) and `validate_ranges` (a whole declared CIDR,
 /// checked both ways) call this rather than each building their own copy.
-fn deny_list(
+pub(crate) fn deny_list(
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<std::net::Ipv4Addr>,
 ) -> Vec<ipnet::Ipv4Net> {
