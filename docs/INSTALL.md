@@ -1417,7 +1417,7 @@ use managed secrets.
 | `KUBECLAW_SERVICE_POLICY_PATH` | broker, coordinator | none | the boundary policy file (below); absent file means user services are disabled |
 | `KUBECLAW_DYNAMIC_CA_BUNDLE` | broker | webpki roots | extra CA for dynamic services (tests, private PKI) |
 | `KUBECLAW_INTERNAL_LISTEN` | broker | `0.0.0.0:8444` | the coordinator-only write listener |
-| `KUBECLAW_BROKER_INTERNAL_URL` | coordinator | `http://broker:8444` | where the coordinator writes secrets (an `http(s)` origin, no path) |
+| `KUBECLAW_BROKER_INTERNAL_URL` | coordinator | `http://broker:8444` | where the coordinator writes secrets (an `http(s)` origin, no path). **`deploy/base` overrides it (and the existing `KUBECLAW_BROKER_VERIFY_BASE_URL`) with the e2e namespace FQDN `broker.kubeclaw-e2e.svc.cluster.local`: for any other namespace set both to your own `broker.<ns>.svc.cluster.local`** |
 | `KUBECLAW_INTERNAL_RANGES` | broker | set in `deploy/base` | **required** at start when the backend is not `file` or the policy is present (your pod and service CIDRs, section 3); the broker refuses to start without it |
 
 Backend selection (`KUBECLAW_SECRET_BACKEND`, `KUBECLAW_VAULT_KV_MOUNT`, `KUBECLAW_VAULT_PREFIX`) must match on the broker AND the
@@ -1433,7 +1433,9 @@ kubectl apply -k deploy/secret-namespaces      # kubeclaw-secrets, kubeclaw-secr
 # in your overlay's kustomization.yaml:
 #   components:
 #     - ../../deploy/components/secret-backend-kubernetes   # ServiceAccount `broker`, mounted API token, API-server egress
-kubectl -n kubeclaw set env deployment/broker deployment/coordinator KUBECLAW_SECRET_BACKEND=kubernetes
+# then change the backend on BOTH deployments (see "Switching backends: order, smoke test and rollback" below)
+kubectl -n kubeclaw set env deployment/broker KUBECLAW_SECRET_BACKEND=kubernetes
+kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=kubernetes
 ```
 
 `deploy/secret-namespaces` binds the Roles to the ServiceAccount `broker` in namespace `kubeclaw`; edit the RoleBinding subject if
@@ -1449,7 +1451,7 @@ address `10.96.0.1`.
   The broker's Role there is `get` only. Create one yourself and register a pointer:
 
 ```bash
-kubectl -n kubeclaw-secrets-external create secret generic github-token --from-literal=token="$GITHUB_TOKEN"
+kubectl -n kubeclaw-secrets-external create secret generic github-token --from-file=token=./github-token.txt   # no value on the command line
 kubeclaw-admin secret register github --ref 'k8s:github-token#token'          # k8s:<name>#<key>
 ```
 
@@ -1471,7 +1473,8 @@ EOP
 vault write auth/kubernetes/role/kubeclaw-broker bound_service_account_names=broker \
   bound_service_account_namespaces=kubeclaw policies=kubeclaw-broker ttl=15m
 kubectl -n kubeclaw set env deployment/broker KUBECLAW_SECRET_BACKEND=vault KUBECLAW_VAULT_ADDR=https://vault.example.internal:8200 \
-  KUBECLAW_VAULT_ROLE=kubeclaw-broker KUBECLAW_VAULT_KV_MOUNT=secret KUBECLAW_VAULT_PREFIX=kubeclaw
+  KUBECLAW_VAULT_ROLE=kubeclaw-broker KUBECLAW_VAULT_KV_MOUNT=secret KUBECLAW_VAULT_PREFIX=kubeclaw \
+  KUBECLAW_VAULT_CA_BUNDLE=/etc/kubeclaw/vault-ca/ca.pem     # only for a private CA, see the pinning bullet; mount the file yourself
 kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=vault KUBECLAW_VAULT_KV_MOUNT=secret KUBECLAW_VAULT_PREFIX=kubeclaw
 ```
 
@@ -1480,9 +1483,58 @@ kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=vault
   address the managed area. Registration is also refused when the reference kind does not match the backend (`k8s:` needs
   `kubernetes`, `vault:` needs `vault`); with `file` there is nothing to register.
 * `put` writes a new KV version; a managed `delete` removes the metadata (all versions); an external value is never touched.
+* **`KUBECLAW_VAULT_CA_BUNDLE` pins trust.** With it set the built-in roots are disabled and only that bundle is accepted, so set it
+  only when Vault uses a private CA; if Vault presents a publicly-trusted certificate, leave it unset or the broker will refuse Vault.
 * The broker re-logs in on a 403 or expiry. With `KUBECLAW_VAULT_TOKEN_FILE` it re-reads the file instead.
 * **When Vault is unreachable** requests answer 503 `secret_store_unavailable`, admin `secret set` answers an error, and nothing
   falls back to a cached per-user value. Service resumes when Vault returns; no restart is needed.
+
+### Switching backends: order, smoke test and rollback
+
+**Order.** (1) Prepare the target first: for `kubernetes` apply `deploy/secret-namespaces` and the `secret-backend-kubernetes`
+component; for `vault` configure the auth role and policy and make Vault reachable from the broker. (2) Change
+`KUBECLAW_SECRET_BACKEND` (and for `vault` the `KUBECLAW_VAULT_*` variables) on the broker AND the coordinator together, in one
+overlay patch or one `kubectl set env` per deployment as shown above. (3) Restart both and wait for them to be ready.
+Until both have restarted the two processes disagree: admin and chat writes go to the broker's backend, while external-reference
+validation uses the coordinator's, so a `register` may be refused or accepted against the wrong backend. Do not create secrets in
+between. **Switching backends orphans managed values: nothing is migrated, so re-enter every managed secret (`secret set`) and
+ask users to re-send their keys with `/secret`.** External pointers are metadata only and must still be valid for the new backend.
+
+**Smoke test after switching.**
+
+```bash
+kubectl -n kubeclaw logs deploy/broker | grep 'kubeclaw-broker: secret backend'      # names the effective backend (kubernetes/vault)
+printf %s "smoke-test-value" | kubeclaw-admin secret set smoke --from-stdin           # prints: stored smoke version 1
+kubeclaw-admin secret ls                                                               # lists smoke with its version
+kubeclaw-admin secret rm smoke
+```
+
+A `backend_read_only` answer means the backend is still `file` on the coordinator or broker; `secret_store_unavailable` means the
+backend is unreachable (check the Vault address, role, and the component's API egress).
+
+**Smoke test after enabling modes B/C.** Check both startup lines, then exercise the path as an admin:
+
+```bash
+kubectl -n kubeclaw logs deploy/broker      | grep 'dynamic services:'      # ... user-owned services ENABLED host_patterns=[...]
+kubectl -n kubeclaw logs deploy/coordinator | grep 'boundary policy'        # ... boundary policy present: user services follow the grants
+kubeclaw-admin service add smoke-svc --url https://api.example.com --auth bearer --secret github-shared
+kubeclaw-admin service ls --operator
+kubeclaw-admin service rm <id>
+```
+
+"DISABLED" / "file absent" / "unset" in those lines means the ConfigMap or the `service-policy` component is missing, or a process
+was not restarted after it appeared.
+
+**Rollback to `file`.** Set `KUBECLAW_SECRET_BACKEND=file` on both deployments and restart. What breaks: managed secrets (shared
+secrets set with `secret set`, every user's keys) become unreadable, so services that use them answer `secret_missing`, and
+`secret set` and `/secret` answer `backend_read_only`. What keeps working: static catalog credentials from `broker-credentials`
+(they never left the file store) and operator services that point at nothing managed. Managed values stay in the old backend
+and are simply unused; switching forward again finds them. External pointers kind `k8s:`/`vault:` stop validating.
+
+**Disabling user services.** Delete the `kubeclaw-service-policy` ConfigMap (or remove the `service-policy` component from the
+overlay) and restart BOTH `coordinator` and `broker`. Existing user services stay in the database but nothing dispatches or is
+created: the broker refuses user-owned descriptors and the coordinator refuses creation. Operator services and per-user templates
+are unaffected. To remove the grants too, drop `services:propose` / `services:create_own` from the roles.
 
 ### Operator CLI
 
@@ -1518,7 +1570,7 @@ auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and
 
 * **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
   dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.
-* `file` cannot hold managed secrets: `secret set` and a user's `/secret` answer `backend_read_only`.
+* `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys."
 
 ### Letting users add their own services: the boundary policy and modes A, B, C
 
@@ -1650,7 +1702,7 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
   section 9 for the shapes it recognises).
 * **Audit.** Every mutation is audited without values; no API or CLI path returns a value.
 
-### Existing-install checklist
+### Existing-install checklist (secret backends)
 
 1. Apply the new coordinator and broker images; the coordinator's migration run applies `0034_secret_backends.sql` through
    `0037_service_notice.sql`. Nothing else changes for an install that stays on `file` and never creates a service.

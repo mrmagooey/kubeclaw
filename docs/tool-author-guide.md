@@ -254,7 +254,7 @@ refuses the flag without it):
 1. It resolves `service` among the caller's own services and the operator per-user templates (excluding any service the manifest
    already names), requires it to be usable (see the refusals below), and mints exactly ONE broker descriptor for it into the
    Job's broker token. Another user's service is never resolvable.
-2. It sets the environment variable `KUBECLAW_SERVICE_URL=http://broker:8443/s/<uuid>` and the usual broker token file
+2. It sets the environment variable `KUBECLAW_SERVICE_URL=<broker origin>/s/<uuid>` (the origin is the coordinator's configured broker URL, for example `http://broker.<ns>.svc.cluster.local:8443`, not always `http://broker:8443`) and the usual broker token file
    (`/var/run/kubeclaw/token`, sent as the `x-kubeclaw-token` header).
 3. **Per-user credentials are minted only when the turn came from a direct (1:1) conversation.** A scheduled turn or a task
    follow-up is not direct, so a scheduled call to such a tool is refused with "needs a direct conversation".
@@ -285,7 +285,7 @@ the 3xx) and answers with the upstream's response. You cannot choose the destina
 
 **Refusals from the broker.** The broker answers `secret_missing` (424), `binding_mismatch` (403) and `destination_denied` (403) as a
 JSON body `{"error": "...", "code": "..."}`. For `secret_missing` and `binding_mismatch` the coordinator appends one text block to
-the tool result: "Your key for <name> is missing / no longer matches - send it again with `/secret <name>`". It does this for
+the tool result, but only when the dispatch carried per-user services (a call that used only shared services gets no hint): "Your key for <name> is missing / no longer matches - send it again with `/secret <name>`". It does this for
 **foreground tools only**, and **only for an error result (`isError: true`) whose text is either a whole JSON object or exactly
 `upstream returned <status>: <json>`** (optionally `upstream returned <status> <reason>: <json>`). That is the shape
 `reference/tool-http-request` emits; a tool that wraps the broker's refusal in other prose gets no hint (the model still sees your

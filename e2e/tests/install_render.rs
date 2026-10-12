@@ -1416,3 +1416,23 @@ fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_262() {
         "unexpected risk 263: update this test when a risk is added deliberately"
     );
 }
+
+#[test]
+fn docs_install_states_the_key_security_warnings_and_rollback() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "`\"*\"` alone means any public host",
+            "open HTTPS egress",
+            "`KUBECLAW_VAULT_CA_BUNDLE` pins trust",
+            "compromised broker exposes every secret",
+            "orphans managed values",
+            "### Switching backends: order, smoke test and rollback",
+            "**Rollback to `file`.**",
+            "**Disabling user services.**",
+            "Not stored. This deployment cannot store keys.",
+        ],
+    );
+}

@@ -432,7 +432,7 @@ per-user credential; disabled user refused; a tool pod cannot reach broker:8444.
 
 - A1 `SvcDescriptor` carries `template: bool`. For a user-key descriptor (`owner: Some(u)`) the broker applies the boundary policy only when `template == false`; owner == `pri`, `key == id`, host binding, deny-list, https and DNS-name host apply always. Templates therefore work without a boundary policy (mode A). Accepted risk 11: a compromised coordinator can mark a user service as a template to skip `host_patterns`; the binding still pins every stored key to its host.
 - A2 `service.owner_user_id` and `secret_meta.owner_user_id` carry no foreign key (rows must outlive a deleted user until the reaper has deleted the backend secrets first); the owner's existence is checked on insert.
-- A3 Further migrations: `0035_tool_user_services.sql` (manifest flag column), `0036_service_notice.sql` (durable approve/reject notices for offline adapters).
+- A3 Further migrations: `0035_service_name_exclusion.sql` (operator/user name exclusion trigger), `0036_tool_user_services.sql` (manifest flag column), `0037_service_notice.sql` (durable approve/reject notices for offline adapters).
 - A4 Coded broker refusals are JSON `{error, code}`; uncoded ones keep the existing plain-text body. `backend_read_only` is 409.
 - A5 Every dynamic-service host must be a DNS name (≥ 2 LDH labels, letter-initial last label); IP literals in any notation are refused for operator services too. Static catalog id `s` is reserved.
 - A6 Named operator services reach a tool as `KUBECLAW_SERVICE_<NAME>_URL`; tokens carrying descriptors live ≤ 15 minutes.
