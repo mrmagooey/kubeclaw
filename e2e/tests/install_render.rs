@@ -1143,3 +1143,60 @@ fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_ve
     let base = std::fs::read_to_string(repo_root().join("deploy/base/kustomization.yaml")).unwrap();
     assert!(!base.contains("reference"), "deploy/base must not include the reference policy");
 }
+
+// ---- secret backends, Task 5: the opt-in dynamic-egress component ----------
+//
+// `kubectl kustomize` can render a Component directory directly, so no cluster and no wrapping overlay are needed.
+
+#[test]
+fn dynamic_egress_component_opens_only_tcp_443_and_excepts_every_private_and_reserved_range() {
+    let rendered = kustomize("deploy/components/dynamic-egress");
+    assert!(rendered.contains("kind: NetworkPolicy"), "{rendered}");
+    assert!(rendered.contains("name: broker-dynamic-egress"), "{rendered}");
+    assert!(rendered.contains("app: broker"), "selects the broker only: {rendered}");
+    assert!(rendered.contains("cidr: 0.0.0.0/0"), "{rendered}");
+    assert!(rendered.contains("port: 443"), "{rendered}");
+    assert_eq!(
+        rendered.matches("port:").count(),
+        1,
+        "exactly one port is opened: {rendered}"
+    );
+    assert!(rendered.contains("protocol: TCP"), "{rendered}");
+    assert!(!rendered.contains("protocol: UDP"), "{rendered}");
+    // Egress-only: the component must not touch the broker's ingress.
+    assert!(rendered.contains("- Egress"), "{rendered}");
+    assert!(!rendered.contains("- Ingress"), "{rendered}");
+    // Every private/shared block of the broker's dynamic deny-list
+    // (crates/broker/src/dynamic.rs PRIVATE_SHARED_SPACE) plus the E6 ranges.
+    for cidr in [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "192.0.0.0/24",
+        "240.0.0.0/4",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "0.0.0.0/8",
+    ] {
+        assert!(
+            rendered.contains(&format!("- {cidr}")),
+            "{cidr} must be in the except list: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_egress_is_opt_in_the_production_overlay_does_not_render_it() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        !rendered.contains("broker-dynamic-egress"),
+        "the base/overlay must not open broker egress to the internet by default"
+    );
+    assert!(
+        !rendered.contains("cidr: 0.0.0.0/0"),
+        "no 0.0.0.0/0 egress in the default install"
+    );
+}

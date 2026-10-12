@@ -1,0 +1,14 @@
+# Opt-in: lets the broker dial public HTTPS (TCP 443) for dynamic services
+# (docs/specs/2026-10-10-v2-secret-backends.md §4.4). NOT part of the base.
+# Enable from an overlay:
+#
+#   components:
+#     - ../../components/dynamic-egress
+#
+# The broker's own dynamic deny-list (crates/broker/src/dynamic.rs) is the
+# authoritative control (DNS answers in private/shared space are discarded
+# before connect); this NetworkPolicy is the second, independent layer.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - broker-dynamic-egress.yaml

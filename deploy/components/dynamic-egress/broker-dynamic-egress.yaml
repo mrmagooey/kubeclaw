@@ -1,0 +1,41 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-dynamic-egress
+spec:
+  # NetworkPolicies are additive: this ADDS one egress rule to the broker; the
+  # existing `broker-egress` policy (broker-dns, coordinator gateway, any
+  # secret-backend rules) is untouched.
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            # Everything the broker's dynamic deny-list refuses, so cluster
+            # pod/service/node ranges, the metadata address and private
+            # networks are unreachable even if the broker's DNS filter were
+            # bypassed. If this cluster's pod, service or node ranges lie
+            # OUTSIDE the private blocks below, add them here with a
+            # kustomize patch. To let a specific private address through
+            # (the boundary policy's allow_private_cidrs), add a second
+            # `to: - ipBlock: {cidr: <that /32>}` rule with a patch; the e2e
+            # overlay does exactly that for its HTTPS fixture.
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: TCP
+          port: 443
