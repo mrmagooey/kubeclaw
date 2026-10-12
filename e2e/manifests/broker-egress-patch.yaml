@@ -68,3 +68,18 @@ spec:
       ports:
         - protocol: TCP
           port: 6697
+    # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md §9.3): Vault, and the host-side HTTPS fixture
+    # acme-https-ext (a single /32 on the profile's docker bridge, port 8443 only).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vault
+      ports:
+        - protocol: TCP
+          port: 8200
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.13/32
+      ports:
+        - protocol: TCP
+          port: 8443

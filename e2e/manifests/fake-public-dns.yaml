@@ -3,6 +3,10 @@
 # exercise the real forwarding chain (broker -> broker-dns -> here) with
 # no internet dependency, and a passing test proves the forwarder is
 # what made it work (these names resolve ONLY through broker-dns).
+#
+# acme.test (secret-backends e2e): api.acme.test/other.acme.test -> the HTTPS fixture (an address the policy's allow_private_cidrs
+# admits), private.acme.test -> a private address NOT admitted, cluster.acme.test -> echo-upstream's ClusterIP (inside
+# KUBECLAW_INTERNAL_RANGES).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -20,6 +24,15 @@ data:
         hosts {
             192.168.58.10 upstream.example.test
             10.96.0.60 rebind.example.test
+        }
+    }
+
+    acme.test:53 {
+        errors
+        hosts {
+            192.168.58.13 api.acme.test other.acme.test
+            192.168.58.14 private.acme.test
+            10.96.0.60 cluster.acme.test
         }
     }
 ---

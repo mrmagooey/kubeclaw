@@ -435,8 +435,9 @@ fn every_workload_is_selected_by_an_egress_networkpolicy() {
     // (`containers:`) panics rather than being silently skipped, so a
     // future controller kind can't slip past this guard unnoticed.
     //
-    // Fixture exemption: these three e2e-only Deployments
-    // (e2e/manifests/{echo-upstream,fake-llm,fake-public-dns}.yaml)
+    // Fixture exemption: these e2e-only Deployments
+    // (e2e/manifests/{echo-upstream,fake-llm,fake-public-dns,vault}.yaml; vault is
+    // the secret-backends dev Vault, an external secret store in production)
     // stand in for systems that are off-cluster in production (an HTTP
     // upstream, the LLM vendor, the public DNS resolver) -- they were
     // never part of this repo's in-cluster pod trust-tier model
@@ -446,7 +447,7 @@ fn every_workload_is_selected_by_an_egress_networkpolicy() {
     // particular `app` value, not that they lack labels altogether.
     // Reported, not silently exempted-and-forgotten: see the gap-closure
     // report.
-    const E2E_EXTERNAL_FIXTURES: &[&str] = &["echo-upstream", "fake-llm", "fake-public-dns"];
+    const E2E_EXTERNAL_FIXTURES: &[&str] = &["echo-upstream", "fake-llm", "fake-public-dns", "vault"];
 
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
@@ -1199,4 +1200,56 @@ fn dynamic_egress_is_opt_in_the_production_overlay_does_not_render_it() {
         !rendered.contains("cidr: 0.0.0.0/0"),
         "no 0.0.0.0/0 egress in the default install"
     );
+}
+
+#[test]
+fn secret_backends_e2e_overlay_renders_vault_policy_and_broker_env() {
+    let rendered = kustomize("e2e/manifests");
+    for needle in [
+        "name: vault",
+        "name: kubeclaw-service-policy",
+        "optional: true",
+        "KUBECLAW_SERVICE_POLICY_PATH",
+        "/etc/kubeclaw/service-policy",
+        "KUBECLAW_VAULT_ADDR",
+        "KUBECLAW_VAULT_ROLE",
+        "KUBECLAW_VAULT_KV_MOUNT",
+        "KUBECLAW_VAULT_PREFIX",
+        "KUBECLAW_DYNAMIC_CA_BUNDLE",
+        "secretName: dynamic-ca",
+        "KUBECLAW_BROKER_INTERNAL_URL",
+        "192.168.58.13/32",
+        "acme.test",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "the e2e render lacks {needle:?}; the secret-backends fixtures are not wired"
+        );
+    }
+}
+
+#[test]
+fn secret_backends_policy_mount_is_optional_so_an_absent_policy_disables_user_services() {
+    // The policy ConfigMap volume must be `optional: true` on BOTH the broker and the coordinator and mounted as a DIRECTORY (a
+    // missing optional ConfigMap + a subPath mount would create a directory where the file should be).
+    let rendered = kustomize("e2e/manifests");
+    for deployment in ["broker", "coordinator"] {
+        let doc = rendered
+            .split("\n---")
+            .find(|d| d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n")))
+            .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
+        assert_eq!(doc.matches("name: service-policy").count(), 2, "{deployment}: exactly one policy volume and one mount");
+        assert!(doc.contains("name: kubeclaw-service-policy"), "{deployment}: policy ConfigMap missing");
+        assert!(doc.contains("optional: true"), "{deployment}: the policy volume must be optional");
+        assert!(doc.contains("mountPath: /etc/kubeclaw/service-policy"), "{deployment}: policy mount missing");
+        assert!(!doc.contains("subPath: policy.json"), "{deployment}: never subPath-mount an optional ConfigMap");
+    }
+}
+
+#[test]
+fn secret_backends_production_overlay_carries_no_secret_backend_fixture() {
+    let rendered = kustomize("deploy/overlays/production");
+    for needle in ["name: vault", "acme.test", "dynamic-ca", "e2e-root", "192.168.58.13"] {
+        assert!(!rendered.contains(needle), "found e2e/opt-in marker {needle:?} in the production render");
+    }
 }

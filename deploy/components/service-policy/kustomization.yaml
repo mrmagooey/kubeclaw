@@ -1,0 +1,39 @@
+# Opt-in: turns the boundary policy ON for the broker (secret-backends spec §4.4). The coordinator already mounts the same
+# optional ConfigMap in deploy/base/coordinator.yaml (and sets KUBECLAW_SERVICE_POLICY_PATH there); the broker does not, so
+# this component gives it the identical mount and env. Without this component the broker has no policy file and refuses
+# user-owned descriptors, so user services cannot dispatch even when the coordinator would create them.
+#
+# The policy is a ConfigMap `kubeclaw-service-policy` with the key `policy.json` that the operator creates. It is mounted as a
+# DIRECTORY with `optional: true`: while the ConfigMap does not exist the file is absent, which means "user services are disabled".
+# Never mount it with `subPath`: with a missing optional ConfigMap kubelet would create a directory where the file should be
+# and the policy would fail to parse instead of reading as absent.
+#
+# Both processes read the file once at start: restart them after creating, changing or deleting the ConfigMap.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: broker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: broker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: broker
+                env:
+                  - name: KUBECLAW_SERVICE_POLICY_PATH
+                    value: /etc/kubeclaw/service-policy/policy.json
+                volumeMounts:
+                  - name: service-policy
+                    mountPath: /etc/kubeclaw/service-policy
+                    readOnly: true
+            volumes:
+              - name: service-policy
+                configMap:
+                  name: kubeclaw-service-policy
+                  optional: true
