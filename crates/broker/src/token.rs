@@ -768,9 +768,10 @@ impl KeyRing {
         self.sign(&claims)
     }
 
-    /// Signs ARBITRARY broker claims with no mint-side checks. Test-only: lets the broker's own verify-side defences
+    /// Signs ARBITRARY broker claims with no mint-side checks. Test-only (compiled only with the `test-support` feature, which no shipped binary enables): lets the broker's own verify-side defences
     /// (owner != principal, empty principal, ...) be exercised with a token the real mint would refuse to produce.
     /// Not a privilege escalation: whoever holds the keyring can sign anything anyway.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn sign_claims_unchecked_for_tests(&self, claims: &Claims) -> anyhow::Result<String> {
         self.sign(claims)
