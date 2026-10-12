@@ -116,12 +116,11 @@ fn a_bad_cache_ttl_is_refused() {
 }
 
 #[test]
-fn backends_whose_implementation_has_not_landed_refuse_to_start_rather_than_fall_back_to_files() {
-    // The kubernetes backend landed in Task 2 (tests/k8s_backend_boot.rs); vault is still pending.
+fn the_vault_backend_without_an_address_refuses_to_start_rather_than_fall_back_to_files() {
     assert_refuses(
         &[("KUBECLAW_SECRET_BACKEND", "vault")],
         EMPTY_CATALOG,
-        "not available in this build",
+        "KUBECLAW_VAULT_ADDR",
     );
 }
 

@@ -104,10 +104,13 @@ async fn build_secret_store(
             Ok(Arc::new(CachedSecretStore::new(store, cache_ttl)))
         }
         // --- end Task 2 ---
-        // --- Task 3 wiring: replace this arm with the VaultSecretStore construction ---
+        // --- Task 3: vault backend ---
         SecretBackendKind::Vault => {
-            anyhow::bail!("KUBECLAW_SECRET_BACKEND=vault is not available in this build")
-        }
+            let cfg = kubeclaw_broker::secrets::vault::VaultConfig::from_env()?;
+            let store = kubeclaw_broker::secrets::vault::VaultSecretStore::new(cfg)?;
+            println!("kubeclaw-broker: secret backend {}", store.describe());
+            Ok(Arc::new(CachedSecretStore::new(store, cache_ttl)))
+        } // --- end Task 3 ---
     }
 }
 
@@ -518,19 +521,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SecretError::Denied), "{err}");
-    }
-
-    #[tokio::test]
-    async fn the_vault_backend_has_not_landed_and_refuses_to_build_a_store() {
-        let err = build_secret_store(
-            SecretBackendKind::Vault,
-            "/nonexistent",
-            Duration::from_secs(60),
-        )
-        .await
-        .err()
-        .expect("must refuse")
-        .to_string();
-        assert!(err.contains("not available in this build"), "{err}");
     }
 }

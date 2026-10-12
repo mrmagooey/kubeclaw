@@ -133,3 +133,8 @@ axum = { version = "0.7", features = ["ws"] }
 # build of the same package in the same cargo invocation -- confirmed by
 # the round-3 coherence review against this exact resolver version.
 kubeclaw-broker = { path = ".", features = ["test-support"] }
+# Task 3: real-Vault integration tests (tests/vault_dev.rs). Same versions test-support pins for
+# its Postgres fixture; `hashicorp_vault` starts `hashicorp/vault` in dev mode (root token
+# `myroot`, KV v2 at `secret/`). Needs a local Docker daemon.
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["hashicorp_vault"] }
