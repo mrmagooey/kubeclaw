@@ -685,6 +685,7 @@ async fn insert_channel(pool: &PgPool, id: &str) {
 
 fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -746,6 +747,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     let sink = Arc::new(RecordingSink::default());
     let deps = turn_deps(pool.clone(), FakeLlm::scripted(vec![]), sink.clone());
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: alice,
         channel_instance: "chan-disable".to_string(),
@@ -791,6 +793,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     ]]);
     let deps2 = turn_deps(pool.clone(), llm, sink2.clone());
     let ctx2 = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: alice,
         channel_instance: "chan-disable".to_string(),

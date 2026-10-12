@@ -154,6 +154,7 @@ fn test_ctx(
     turn_id: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation,
         principal,
         channel_instance: channel_instance.to_string(),
@@ -215,6 +216,7 @@ fn test_deps_with_window(
     context_window_tokens: u32,
 ) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -810,6 +812,7 @@ fn workspace_test_deps(
     sink: Arc<RecordingSink>,
 ) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

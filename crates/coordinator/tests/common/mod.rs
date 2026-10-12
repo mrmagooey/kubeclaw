@@ -180,6 +180,7 @@ pub async fn grant_role(
 ///   are arbitrary but valid.
 pub fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -284,6 +285,7 @@ pub async fn turn_ctx(
     conversation_ref: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation: load_or_create_conversation(pool, channel, conversation_ref)
             .await
             .unwrap(),
@@ -501,6 +503,19 @@ pub async fn seed_shared_secret(pool: &PgPool, key: &str) {
     .execute(pool)
     .await
     .expect("insert shared secret_meta");
+}
+
+/// A shared EXTERNAL `secret_meta` row (`external_ref` such as `k8s:acme-creds#token`).
+pub async fn seed_external_secret(pool: &PgPool, key: &str, external_ref: &str) {
+    sqlx::query(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES (NULL, $1, 'external', $2, 1, now(), 'test')",
+    )
+    .bind(key)
+    .bind(external_ref)
+    .execute(pool)
+    .await
+    .expect("insert external secret_meta");
 }
 
 async fn admin_server(
@@ -787,6 +802,7 @@ pub fn rich_deps(
     outbound: Arc<dyn OutboundSink>,
 ) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         llm,
         capabilities,
         outbound,

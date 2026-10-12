@@ -383,6 +383,7 @@ mod tests {
 
     fn tool_with(credentials: Vec<String>) -> ToolManifestRow {
         ToolManifestRow {
+            user_services: false,
             name: "t".into(),
             image: format!("r.example/t@sha256:{}", "0".repeat(64)),
             description: "d".into(),

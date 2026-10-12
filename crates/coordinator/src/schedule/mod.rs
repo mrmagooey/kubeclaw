@@ -560,6 +560,7 @@ async fn prepare_fire(
     // onward, built directly from the schedule row -- no `Inbound` is
     // synthesized anywhere in this path.
     let ctx = TurnContext {
+        origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a scheduled turn is never DIRECT (spec 5.1)
         conversation,
         principal: row.principal,
         channel_instance: row.channel_instance.clone(),

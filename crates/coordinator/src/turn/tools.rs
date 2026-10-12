@@ -174,6 +174,7 @@ type ToolManifestSqlRow = (
     String,
     Option<String>,
     Option<i32>,
+    bool,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -183,7 +184,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text, background_deadline_seconds
+                  identity_claims::text, background_deadline_seconds, user_services
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -203,6 +204,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 uses_text,
                 identity_claims_text,
                 background_deadline_seconds,
+                user_services,
             )| {
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
@@ -217,6 +219,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                         .transpose()?,
                 );
                 Ok(ToolManifestRow {
+                    user_services,
                     name,
                     image,
                     description,
@@ -555,6 +558,7 @@ mod description_tests {
 
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: "t".to_string(),
             image: "example.com/t@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
@@ -695,6 +699,7 @@ mod d0_tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
             channel_instance: "chan-1".into(),
@@ -731,7 +736,7 @@ mod loader_tests {
 
     fn manifest(name: &str, uses: Uses) -> ToolManifest {
         ToolManifest {
-        user_services: false,
+            user_services: false,
             name: name.to_string(),
             image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
             description: "d".to_string(),

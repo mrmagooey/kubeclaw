@@ -146,6 +146,7 @@ fn test_ctx(
     channel_instance: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation,
         principal,
         channel_instance: channel_instance.to_string(),

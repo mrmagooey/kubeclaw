@@ -229,6 +229,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
     let ring = KeyRing::generate("k1");
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -258,6 +259,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         .await
         .unwrap();
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: user,
         channel_instance: "chan-dd".into(),
@@ -524,6 +526,7 @@ async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
     .await
     .expect("valid ctx -> ok");
     let bad_ctx = TurnContext {
+        origin: Default::default(),
         conversation: r.ctx.conversation,
         principal: r.ctx.principal,
         channel_instance: r.ctx.channel_instance.clone(),
@@ -798,6 +801,7 @@ async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
     let pre: &[&str] = &["kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"];
     let r = rig(&[("rag", pre, serde_json::json!({"llm": true}))]).await;
     let again = TurnContext {
+        origin: Default::default(),
         conversation: r.ctx.conversation,
         principal: r.ctx.principal,
         channel_instance: r.ctx.channel_instance.clone(),

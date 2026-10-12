@@ -656,6 +656,8 @@ struct Accepted {
     attachments: Vec<AttachmentRef>,
     /// See `Verified::weak_sender`; re-checked at dequeue.
     weak_sender: Option<String>,
+    /// Spec 5.1: the admitting Inbound's conversation was DIRECT as the adapter declared it. Becomes `TurnContext::origin`.
+    direct: bool,
 }
 
 impl Admit {
@@ -664,6 +666,14 @@ impl Admit {
             code,
             message: message.to_string(),
         }
+    }
+}
+
+/// The turn origin an admitted Inbound produces: DIRECT only when the adapter declared the conversation DIRECT (spec 5.1; the same
+/// fail-closed rule `device::conversation_is_direct` applies for `dm_only`).
+pub(crate) fn origin_for_conversation_kind(raw_kind: i32) -> crate::secrets::resolve::TurnOrigin {
+    crate::secrets::resolve::TurnOrigin {
+        direct: device::conversation_is_direct(raw_kind),
     }
 }
 
@@ -801,6 +811,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         text,
         attachments: inbound.attachments.clone(),
         weak_sender: verified.weak_sender,
+        direct: origin_for_conversation_kind(inbound.conversation_kind).direct,
     })
 }
 
@@ -1328,6 +1339,7 @@ async fn run_accepted(
         }
     };
     let ctx = TurnContext {
+        origin: crate::secrets::resolve::TurnOrigin { direct: m.direct },
         conversation,
         principal: m.principal,
         channel_instance: instance_id.to_string(),
@@ -1798,7 +1810,7 @@ mod session_guard_tests {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{cancel_covered, refuse_for_dm_only, Control};
+    use super::{cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, Control};
     use kubeclaw_store::Verification;
 
     #[test]
@@ -1862,5 +1874,17 @@ mod control_tests {
         assert!(Control::try_from(2).is_err());
         assert!(Control::try_from(7).is_err());
         assert!(Control::try_from(-1).is_err());
+    }
+
+    #[test]
+    fn only_a_declared_direct_conversation_makes_a_direct_turn() {
+        use kubeclaw_proto::channel::ConversationKind as K;
+        assert!(origin_for_conversation_kind(K::Direct as i32).direct);
+        for raw in [K::Group as i32, 0, 99, -1] {
+            assert!(
+                !origin_for_conversation_kind(raw).direct,
+                "kind {raw} must not be DIRECT (fail closed)"
+            );
+        }
     }
 }

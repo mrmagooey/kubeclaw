@@ -134,6 +134,7 @@ fn test_ctx(
     channel_instance: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation,
         principal,
         channel_instance: channel_instance.to_string(),
@@ -168,6 +169,7 @@ impl OutboundSink for NoopSink {
 /// only present because `TurnDeps` bundles them for the whole turn loop.
 fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

@@ -141,6 +141,7 @@ async fn world(verification: &str) -> World {
 
 fn deps(w: &World, script: Vec<Vec<StreamEvent>>, max_bytes: usize) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -195,6 +196,7 @@ fn call_script(caps: &[&str]) -> Vec<Vec<StreamEvent>> {
 
 async fn ctx(w: &World, user: PrincipalId, thread: &str, turn: &str) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation: load_or_create_conversation(&w.pool, "chan-ic", thread)
             .await
             .unwrap(),

@@ -49,6 +49,9 @@ pub struct TurnContext {
     pub channel_instance: String,
     pub conversation_ref: String,
     pub turn_id: TurnId,
+    /// Spec 5.1: where this turn came from. `origin.direct` is true only for a turn built from an Inbound the adapter declared DIRECT;
+    /// scheduled turns and task follow-ups use the default (not direct). Per-user service credentials are minted only when it is true.
+    pub origin: crate::secrets::resolve::TurnOrigin,
 }
 
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
@@ -270,6 +273,9 @@ pub struct TurnDeps {
     /// G6c: the capability health handle (circuit breaker + opportunistic signals). `CapabilityHealth::disabled()` in
     /// tests and wherever no prober runs; the coordinator binary wires the live one (loaded from the table at startup).
     pub health: crate::capability::health::CapabilityHealth,
+    /// Spec 5.1: the static catalog, the boundary policy and the broker origin that service resolution needs. `Default` (empty
+    /// catalog, no policy, no origin) in tests that use no services: every service-bearing dispatch then fails closed.
+    pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
 /// A9: one MCP content block per attachment, wrapped under an
@@ -526,6 +532,29 @@ async fn run_one_tool_call(
                     "isError": true,
                 }));
             }
+            // Spec 5.1: named operator services, per-user templates and `user_services`. Every refusal is a model-visible tool error and
+            // NO Job is created (the same shape as the D0 refusal above). Per-user credentials resolve only for a DIRECT turn (P8).
+            let grant = {
+                let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
+                match crate::secrets::resolve::resolve_tool_grant(
+                    &rdeps,
+                    ctx.principal.0,
+                    &ctx.origin,
+                    &manifest.credentials,
+                    manifest.user_services,
+                    &arguments,
+                )
+                .await
+                {
+                    Ok(grant) => grant,
+                    Err(refusal) => {
+                        return Ok(serde_json::json!({
+                            "content": [{"type": "text", "text": refusal.user_message()}],
+                            "isError": true,
+                        }));
+                    }
+                }
+            };
             // A7: caps enforced BEFORE any Job is created -- a breach
             // fails only this tool call with an opaque, model-visible
             // message, never a raw `?`-propagated turn error. A
@@ -561,6 +590,7 @@ async fn run_one_tool_call(
                     manifest,
                     invocation,
                     attachments,
+                    grant,
                 )
                 .await);
             }
@@ -619,19 +649,23 @@ async fn run_one_tool_call(
             // here (Task 10) take multiple rebuild cycles to diagnose.
             let result = deps
                 .jobs
-                .run(
+                .run_with_services(
                     manifest,
                     &invocation,
                     &ctx.principal,
                     &attachments,
                     delegation.as_deref(),
                     identity.as_deref(),
+                    &grant,
                 )
                 .await
                 .inspect_err(|e| {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
                 })?;
-            Ok(job_result_to_content(result))
+            Ok(crate::secrets::resolve::map_broker_codes(
+                job_result_to_content(result),
+                &grant,
+            ))
         }
         ToolSource::Capability {
             capability,
@@ -2302,6 +2336,7 @@ mod claims_site_tests {
 
     fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
+            services: Default::default(),
             background: Arc::new(crate::task::background::BackgroundJobs::new(
                 crate::config::BackgroundConfig::default(),
             )),
@@ -2331,6 +2366,7 @@ mod claims_site_tests {
 
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
+            origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(principal),
             channel_instance: "chan".into(),
@@ -2420,6 +2456,7 @@ mod claims_site_tests {
         timeout: i32,
     ) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
+            user_services: false,
             name: "probe".into(),
             image: format!("ex.com/probe@sha256:{}", "0".repeat(64)),
             description: "d".into(),

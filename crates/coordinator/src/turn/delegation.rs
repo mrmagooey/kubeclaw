@@ -76,6 +76,7 @@ mod tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
             channel_instance: "chan-1".into(),

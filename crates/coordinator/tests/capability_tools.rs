@@ -92,6 +92,7 @@ fn test_ctx(
     channel_instance: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation,
         principal,
         channel_instance: channel_instance.to_string(),
@@ -405,6 +406,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
     ]);
 
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

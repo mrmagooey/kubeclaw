@@ -4,6 +4,7 @@
 
 pub mod lifecycle;
 pub mod names;
+pub mod resolve;
 pub mod service_spec;
 pub mod writer;
 
