@@ -1082,3 +1082,48 @@ async fn a_pending_result_waits_for_the_adapter_after_a_restart_and_is_delivered
         .is_empty());
     assert_eq!(d.llm.requests().len(), 1);
 }
+
+/// Spec 5.1 / P8: a task follow-up is an originated turn, never DIRECT, so a tool that needs the user's own key is refused with no
+/// Job even for a keyed, enabled, fully granted user.
+#[tokio::test]
+async fn the_follow_up_turn_is_never_direct() {
+    let call = vec![
+        StreamEvent::ToolCall {
+            id: "c1".into(),
+            name: "crm_lookup".into(),
+            arguments: json!({}),
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ];
+    let mut script = vec![call];
+    script.extend(replies(1));
+    let d = world_scripted(script).await;
+    let tmpl = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, shared_secret, status, created_by, created_at, updated_at) VALUES ($1, 'crm', NULL, 'per_user', 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, NULL, 'active', 'test', now(), now())")
+        .bind(tmpl).execute(&d.pool).await.unwrap();
+    sqlx::query("INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) VALUES ($1, $2, 'managed', NULL, 1, now(), 'test')")
+        .bind(d.principal.0).bind(tmpl.to_string()).execute(&d.pool).await.unwrap();
+    sqlx::query("INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) VALUES ('crm_lookup', $1, 'd', '{}'::jsonb, '{crm}', '{}'::jsonb, 30, false)")
+        .bind(format!("registry.example/crm_lookup@sha256:{}", "0".repeat(64)))
+        .execute(&d.pool).await.unwrap();
+    grant_both(&d.pool, &d.principal, "chan-1", "tool:crm_lookup").await;
+    grant_both(&d.pool, &d.principal, "chan-1", "credential:crm").await;
+    completed(&d, "scan-1", text("done"), false).await;
+    tick(&d).await;
+    let seen = d
+        .llm
+        .requests()
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .any(|b| {
+            b["type"] == "tool_result"
+                && b["tool_use_id"] == "c1"
+                && b["content"]
+                    .to_string()
+                    .contains("crm needs a direct conversation")
+        });
+    assert!(seen, "the follow-up turn must be refused as not DIRECT");
+}

@@ -5227,6 +5227,77 @@ mod background_tests {
         assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
     }
 
+    /// The background start mints through `mint_with_services`: descriptors and `pri` are signed in, the lifetime is capped at
+    /// `SERVICE_TOKEN_MAX_TTL` (not deadline + 60 s) and service names never reach `creds`.
+    #[tokio::test]
+    async fn start_bg_token_carries_the_descriptors_pri_and_the_fifteen_minute_cap() {
+        let (client, seen) = route_client(|method, path, body| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => {
+                let mut j: Value = serde_json::from_slice(body).unwrap();
+                j["metadata"]["uid"] = json!("job-uid-1");
+                (201, j.to_string())
+            }
+            ("POST", p) if p.ends_with("/secrets") => {
+                (201, String::from_utf8_lossy(body).to_string())
+            }
+            ("GET", p) if p.ends_with("/pods") => {
+                (200, pod_list(vec![pod_json("Running", running())]))
+            }
+            _ => (500, status_json(500)),
+        });
+        let ring = KeyRing::generate("k1");
+        let mut req = start_req();
+        req.tool.credentials = vec!["crm".to_string()];
+        let d = kubeclaw_broker::token::SvcDescriptor {
+            id: uuid::Uuid::new_v4(),
+            owner: Some(req.principal.0),
+            host: "crm.acme.test".to_string(),
+            port: 443,
+            path_prefix: String::new(),
+            position: kubeclaw_broker::token::ServicePosition::Bearer,
+            secret: kubeclaw_broker::token::SvcSecret::Managed {
+                key: "k".to_string(),
+            },
+            template: true,
+        };
+        req.services.descriptors.push(d.clone());
+        req.services.service_ids.push("crm".to_string());
+        req.services.envs.insert(
+            "KUBECLAW_SERVICE_CRM_URL".to_string(),
+            format!("http://broker.test:8443/s/{}", d.id),
+        );
+        let _ = runner_with(client, ring.clone())
+            .start_background(&req)
+            .await;
+        let s = seen.lock().unwrap().clone();
+        let secret: Value = serde_json::from_slice(
+            &s.iter()
+                .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets"))
+                .expect("the token Secret was created")
+                .2,
+        )
+        .unwrap();
+        let claims = ring
+            .verify(
+                secret["stringData"]["token"]
+                    .as_str()
+                    .expect("a staged token"),
+            )
+            .unwrap();
+        assert_eq!(claims.svc, vec![d]);
+        assert_eq!(claims.pri, req.principal.0.to_string());
+        assert!(
+            claims.creds.is_empty(),
+            "service names are not credentials: {:?}",
+            claims.creds
+        );
+        let remaining = claims.exp - chrono::Utc::now().timestamp();
+        assert!(
+            (remaining - 900).abs() <= 5,
+            "capped at 15 minutes, not deadline + 60 s: {remaining}"
+        );
+    }
+
     #[tokio::test]
     async fn mark_fed_patches_the_fed_annotation_and_a_failed_patch_is_an_error() {
         let job_body = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": bg_job_name(tid())}}).to_string();

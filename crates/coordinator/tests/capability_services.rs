@@ -52,6 +52,10 @@ struct W {
 }
 
 async fn world(credentials: &[&str]) -> W {
+    world_with(credentials, BROKER).await
+}
+
+async fn world_with(credentials: &[&str], broker_origin: &str) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let ring = KeyRing::generate("k1");
     let config = GatewayConfig::from_lookup(|_| None)
@@ -70,7 +74,7 @@ async fn world(credentials: &[&str]) -> W {
     .with_token_reviewer(FakeTokenReviewer::trusting())
     .with_catalog(Arc::new(static_catalog()))
     .with_services(Arc::new(ServiceContext {
-        broker_base_url: BROKER.to_string(),
+        broker_base_url: broker_origin.to_string(),
         ..Default::default()
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -302,4 +306,17 @@ async fn a_service_alone_still_gets_a_broker_token_and_no_grant_means_none() {
     w.grant("acme").await;
     let (_, some) = w.exchange().await;
     assert!(some["broker_token"].is_string());
+}
+
+/// Token and `broker_services` must agree: with no broker origin to render the URL against, the exchange fails closed instead of
+/// signing a descriptor the capability is never told about.
+#[tokio::test]
+async fn a_granted_service_with_no_broker_origin_fails_the_exchange_with_no_token() {
+    let w = world_with(&["acme"], "").await;
+    seed_shared_secret(&w.pool, "k").await;
+    w.service("acme", "shared", "active", Some("k")).await;
+    w.grant("acme").await;
+    let (s, body) = w.exchange().await;
+    assert_eq!(s, 500, "{body}");
+    assert!(body.get("broker_token").is_none() && body.get("token").is_none());
 }

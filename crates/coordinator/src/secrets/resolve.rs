@@ -32,12 +32,6 @@ impl TurnOrigin {
     pub const fn not_direct() -> Self {
         Self { direct: false }
     }
-    /// A turn built from several Inbounds is DIRECT only if all were.
-    pub const fn merge(self, other: Self) -> Self {
-        Self {
-            direct: self.direct && other.direct,
-        }
-    }
 }
 
 /// What dispatch needs besides the pool: the static catalog (an id found there is never a service), the boundary policy (`None` =
@@ -97,7 +91,11 @@ impl ResolveError {
             Self::Unknown { name } if name.is_empty() => {
                 "this tool needs a `service` argument naming one of your services".to_string()
             }
-            Self::Unknown { name } => format!("Unknown service {name}"),
+            // The name is model-supplied: bounded and escaped before it is echoed back.
+            Self::Unknown { name } => {
+                let shown: String = name.chars().take(64).collect();
+                format!("Unknown service {shown:?}")
+            }
         }
     }
 }
@@ -437,22 +435,28 @@ pub fn map_broker_codes(mut content: serde_json::Value, grant: &ServiceGrant) ->
     if grant.per_user_names.is_empty() {
         return content;
     }
-    let text: String = content
-        .get("content")
-        .and_then(|c| c.as_array())
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let missing = text.contains("secret_missing");
-    let mismatch = text.contains("binding_mismatch");
-    if !missing && !mismatch {
+    // Only a tool ERROR whose text block is the broker's JSON refusal body `{"error","code"}` (R-D) counts: incidental mentions of
+    // the words in tool or upstream output must never be promoted to a coordinator-voice instruction.
+    if content.get("isError").and_then(|v| v.as_bool()) != Some(true) {
         return content;
     }
+    let code = content
+        .get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+        .filter_map(|t| serde_json::from_str::<serde_json::Value>(t.trim()).ok())
+        .filter_map(|v| {
+            v.as_object()
+                .and_then(|o| o.get("code"))
+                .and_then(|c| c.as_str().map(str::to_string))
+        })
+        .find(|c| c == "secret_missing" || c == "binding_mismatch");
+    let Some(code) = code else {
+        return content;
+    };
+    let missing = code == "secret_missing";
     let who = grant.per_user_names.join(", ");
     let command = match grant.per_user_names.as_slice() {
         [only] => format!("/secret {only}"),

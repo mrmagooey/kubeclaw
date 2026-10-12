@@ -111,15 +111,10 @@ fn direct() -> TurnOrigin {
 }
 
 #[test]
-fn turn_origin_defaults_to_not_direct_and_merge_is_all_of() {
+fn turn_origin_defaults_to_not_direct() {
     assert_eq!(TurnOrigin::default(), TurnOrigin::not_direct());
     assert!(!TurnOrigin::default().direct);
-    assert!(direct().merge(direct()).direct);
-    assert!(
-        !direct().merge(TurnOrigin::not_direct()).direct,
-        "a turn built from several inbounds is DIRECT only if all were"
-    );
-    assert!(!TurnOrigin::not_direct().merge(direct()).direct);
+    assert!(direct().direct);
 }
 
 #[test]
@@ -143,7 +138,15 @@ fn error_texts_are_the_documented_user_messages() {
     );
     assert_eq!(
         ResolveError::Unknown { name: n("crm") }.user_message(),
-        "Unknown service crm"
+        "Unknown service \"crm\""
+    );
+    let long = ResolveError::Unknown {
+        name: "x\ny".repeat(100),
+    }
+    .user_message();
+    assert!(
+        long.len() < 200 && !long.contains('\n'),
+        "bounded and escaped: {long}"
     );
     assert!(ResolveError::Unknown { name: n("") }
         .user_message()
@@ -683,7 +686,8 @@ fn broker_codes_become_a_hint_naming_the_users_service() {
     let mut grant = kubeclaw_coordinator::jobs::ServiceGrant::default();
     grant.per_user_names.push("crm".to_string());
     let raw = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
-    let missing = map_broker_codes(raw(r#"{"code":"secret_missing"}"#), &grant);
+    let body = |code: &str| format!(r#"{{"error":"x","code":"{code}"}}"#);
+    let missing = map_broker_codes(raw(&body("secret_missing")), &grant);
     let text = missing["content"]
         .as_array()
         .unwrap()
@@ -699,26 +703,36 @@ fn broker_codes_become_a_hint_naming_the_users_service() {
         text.contains("Your key for crm is missing") && text.contains("`/secret crm`"),
         "{text}"
     );
-    let mismatch = map_broker_codes(raw("upstream said binding_mismatch"), &grant);
+    let mismatch = map_broker_codes(raw(&body("binding_mismatch")), &grant);
     assert!(mismatch["content"]
         .to_string()
         .contains("no longer matches"));
     // Two per-user services: the hint names them and points at the generic command.
     grant.per_user_names.push("erp".to_string());
-    let both = map_broker_codes(raw("secret_missing"), &grant);
+    let both = map_broker_codes(raw(&body("secret_missing")), &grant);
     assert!(
         both["content"].to_string().contains("crm, erp")
             && both["content"].to_string().contains("/secret <name>")
     );
-    // Untouched: no per-user service in the grant, or no broker code in the result.
+    // Negatives: incidental mentions, a non-JSON body, a different code, a nested/other field, and isError:false.
+    grant.per_user_names.truncate(1);
+    for text in [
+        "upstream said binding_mismatch".to_string(),
+        "secret_missing".to_string(),
+        r#"{"message":"secret_missing"}"#.to_string(),
+        body("destination_denied"),
+        r#"["secret_missing"]"#.to_string(),
+    ] {
+        assert_eq!(map_broker_codes(raw(&text), &grant), raw(&text), "{text}");
+    }
+    let not_error =
+        json!({"content": [{"type": "text", "text": body("secret_missing")}], "isError": false});
+    assert_eq!(map_broker_codes(not_error.clone(), &grant), not_error);
     let none = kubeclaw_coordinator::jobs::ServiceGrant::default();
     assert_eq!(
-        map_broker_codes(raw("secret_missing"), &none),
-        raw("secret_missing")
+        map_broker_codes(raw(&body("secret_missing")), &none),
+        raw(&body("secret_missing"))
     );
-    grant.per_user_names.truncate(1);
-    let ok = json!({"content": [{"type": "text", "text": "all fine"}], "isError": false});
-    assert_eq!(map_broker_codes(ok.clone(), &grant), ok);
 }
 
 // ---------- turn-loop dispatch ----------
@@ -895,7 +909,7 @@ async fn a_broker_binding_mismatch_in_the_result_reaches_the_model_as_the_hint()
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let (alice, _tmpl) = template_world(&pool).await;
     let failing = JobResult::Ok(
-        json!({"content": [{"type": "text", "text": "{\"code\":\"binding_mismatch\"}"}], "isError": true}),
+        json!({"content": [{"type": "text", "text": "{\"error\":\"x\",\"code\":\"binding_mismatch\"}"}], "isError": true}),
     );
     let t = turn_deps(
         &pool,
@@ -964,7 +978,7 @@ async fn a_user_services_tool_gets_exactly_the_one_service_its_argument_names() 
         "a picked service is not a manifest credential"
     );
     let reqs = t.fake_llm.requests();
-    assert!(result_text(&reqs[2], "c2").contains("Unknown service somebody-elses"));
+    assert!(result_text(&reqs[2], "c2").contains("Unknown service \"somebody-elses\""));
 }
 
 #[tokio::test]

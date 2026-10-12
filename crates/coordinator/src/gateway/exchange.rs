@@ -1068,18 +1068,20 @@ async fn run(
             Reason::Internal
         })?;
     // The broker token's `exp` is the SAME integer the response states (SD7): no second clock read.
+    // Token and `broker_services` must agree: a granted service that cannot be pointed at (no broker origin configured) fails the
+    // exchange closed rather than signing a descriptor the capability is never told about.
+    let mut service_urls: Vec<(String, String)> = Vec::new();
+    for s in &effective.services {
+        match state.services.service_url(s.descriptor.id) {
+            Some(url) => service_urls.push((s.name.clone(), url)),
+            None => {
+                tracing::error!(capability = ?capability, "a granted service has no broker origin to point at; refusing the exchange");
+                return Err(Reason::Internal);
+            }
+        }
+    }
     let broker_token =
         mint_broker_token(state, &effective, &capability, principal, window.expires_at)?;
-    let service_urls: Vec<(String, String)> = effective
-        .services
-        .iter()
-        .filter_map(|s| {
-            state
-                .services
-                .service_url(s.descriptor.id)
-                .map(|url| (s.name.clone(), url))
-        })
-        .collect();
     // The credential-issuing path is never unaudited: no audit row, no token. ONE row per exchange (SD9); it is
     // written after both tokens exist and before the allowance is charged and the response is built.
     let resource = format!("service-token:{capability}");
