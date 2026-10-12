@@ -40,7 +40,8 @@ const BAD_NAME: &str =
     "Invalid service name: use lower-case letters, digits and hyphens (at most 63).";
 const NAME_TAKEN: &str = "That service name is not available.";
 const TOO_MANY: &str = "You have reached the maximum number of services.";
-const URL_HOST_NOT_ADMITTED: &str = "That host is not allowed by this installation's service policy.";
+const URL_HOST_NOT_ADMITTED: &str =
+    "That host is not allowed by this installation's service policy.";
 const URL_PORT: &str = "That port is not allowed by this installation's service policy.";
 const NO_SUCH: &str = "no such service";
 
@@ -263,8 +264,8 @@ To store or replace a key the USER sends `/secret <name>` themselves in this dir
         let mut out = Vec::new();
         for (kind, rows) in [("own", own), ("template", templates)] {
             for r in rows {
-                let meta = secret_meta::get_secret_meta(&c.pool, Some(user), &r.id.to_string())
-                    .await?;
+                let meta =
+                    secret_meta::get_secret_meta(&c.pool, Some(user), &r.id.to_string()).await?;
                 out.push(serde_json::json!({
                     "name": r.name,
                     "kind": kind,
@@ -430,7 +431,7 @@ this direct chat to see where the key would go, then send it; never ask them to 
             "status": mode.status_text(),
             "next_step": format!(
                 "Tell the user to send `/secret {0}` themselves in this direct chat: the first send shows where the key would go, and \
-sending it again with the key stores it. Never ask them to paste the key to you.{1}",
+        sending it again with the key stores it. Never ask them to paste the key to you.{1}",
                 args.name,
                 if matches!(mode, AddMode::Propose) {
                     " The service is pending administrator approval; they will be told the outcome."
@@ -497,8 +498,13 @@ user's stored key for it. Argument: name."
                 anyhow::bail!(NO_SUCH);
             }
             let outcome = c.deleter.delete_service(own.id).await?;
-            c.audit(ctx, "allow", &format!("service:{}", own.id), "removed;kind=own")
-                .await;
+            c.audit(
+                ctx,
+                "allow",
+                &format!("service:{}", own.id),
+                "removed;kind=own",
+            )
+            .await;
             return Ok(match outcome {
                 DeleteOutcome::Removed => serde_json::json!({"removed": true, "name": args.name}),
                 DeleteOutcome::Deferred => serde_json::json!({
@@ -587,7 +593,11 @@ mod tests {
 
     #[test]
     fn p10_mode_requires_the_policy_and_a_grant() {
-        assert_eq!(mode_for(true, true, true), Some(AddMode::Create), "create_own wins over propose");
+        assert_eq!(
+            mode_for(true, true, true),
+            Some(AddMode::Create),
+            "create_own wins over propose"
+        );
         assert_eq!(mode_for(true, false, true), Some(AddMode::Create));
         assert_eq!(mode_for(false, true, true), Some(AddMode::Propose));
         assert_eq!(mode_for(false, false, true), None, "mode A: no grant");

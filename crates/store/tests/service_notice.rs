@@ -38,9 +38,16 @@ async fn enqueue_is_an_upsert_and_claim_is_exactly_once() {
     let rows = due(&pool, 10).await.unwrap();
     assert_eq!(rows.len(), 1, "one pending notice per service");
     assert_eq!(rows[0].service_id, id);
-    assert_eq!(rows[0].outcome, NoticeOutcome::Rejected, "the latest decision wins");
+    assert_eq!(
+        rows[0].outcome,
+        NoticeOutcome::Rejected,
+        "the latest decision wins"
+    );
     assert!(claim(&pool, id).await.unwrap());
-    assert!(!claim(&pool, id).await.unwrap(), "a second claim finds nothing");
+    assert!(
+        !claim(&pool, id).await.unwrap(),
+        "a second claim finds nothing"
+    );
     assert!(due(&pool, 10).await.unwrap().is_empty());
 }
 
@@ -49,7 +56,11 @@ async fn deleting_the_service_removes_its_notice() {
     let (pool, _g) = pool().await;
     let id = service(&pool).await;
     enqueue(&pool, id, NoticeOutcome::Approved).await.unwrap();
-    sqlx::query("DELETE FROM service WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM service WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(due(&pool, 10).await.unwrap().is_empty());
 }
 

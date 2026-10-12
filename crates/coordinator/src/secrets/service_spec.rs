@@ -63,7 +63,10 @@ pub fn parse_service_url(raw: &str) -> Result<ServiceTarget, &'static str> {
     }
     // `Url::parse` silently strips tab / CR / LF and leading or trailing C0-and-space characters, which would let a hostile spelling
     // slip past the raw pre-check below. Nothing legitimate contains any of them, so refuse the whole input first.
-    if raw.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) {
+    if raw
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
         return Err("the url must not contain control characters or whitespace");
     }
     reject_raw_authority_and_dot_segments(raw)?;

@@ -519,7 +519,7 @@ async fn run_server_inner(
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
 
-    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
+    let mut builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
         Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
         Arc::new(ListSchedulesBuiltin::new(pool.clone())),
         Arc::new(CancelScheduleBuiltin::new(pool.clone())),
@@ -658,6 +658,45 @@ async fn run_server_inner(
         policy: service_policy.clone(),
         broker_base_url: broker_bare_base_url.clone(),
     });
+    // Spec 5.4: the user service tools. Offered only in DIRECT turns; without the boundary policy (`service_policy` None) `service_add`
+    // refuses in every mode, grants or not (P10).
+    let user_services_ctx = Arc::new(
+        kubeclaw_coordinator::secrets::user_services::UserServicesCtx::new(
+            pool.clone(),
+            policy.clone(),
+            service_policy.clone(),
+            Arc::new(catalog.entries.iter().map(|e| e.id.clone()).collect()),
+            secret_writer.clone(),
+            Arc::new(
+                kubeclaw_coordinator::secrets::user_services::LifecycleDeleter::new(
+                    kubeclaw_coordinator::secrets::lifecycle::LifecycleDeps {
+                        pool: pool.clone(),
+                        writer: secret_writer.clone(),
+                    },
+                ),
+            ),
+        ),
+    );
+    builtins.push(Arc::new(
+        kubeclaw_coordinator::secrets::user_services::ServicesListBuiltin::new(
+            user_services_ctx.clone(),
+        ),
+    ));
+    builtins.push(Arc::new(
+        kubeclaw_coordinator::secrets::user_services::ServiceAddBuiltin::new(
+            user_services_ctx.clone(),
+        ),
+    ));
+    builtins.push(Arc::new(
+        kubeclaw_coordinator::secrets::user_services::ServiceRemoveBuiltin::new(
+            user_services_ctx.clone(),
+        ),
+    ));
+    // Spec 5.6: approve / reject notices to the service's origin conversation (deferred while the adapter is offline, dropped after 24 h).
+    let _service_notice_worker = kubeclaw_coordinator::secrets::notice::spawn_service_notice_worker(
+        pool.clone(),
+        sink.clone(),
+    );
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone())),

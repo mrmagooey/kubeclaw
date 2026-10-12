@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::service::{self, NewService, ServiceRow, ServiceScope, ServiceStatus};
+use kubeclaw_store::service_notice::{self, NoticeOutcome};
 use kubeclaw_store::{PrincipalId, StoreError};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -343,9 +344,28 @@ async fn transition(
     else {
         return Err(no_body(StatusCode::NOT_FOUND));
     };
-    let changed = service::set_service_status(&state.pool, id, from, to)
-        .await
-        .map_err(|_| internal())?;
+    // Try `pending` on its own first, so "was this a decision on a pending request?" is answered by the conditional update itself and
+    // not by the earlier read (another admin could move the row in between).
+    let mut was_pending = false;
+    let mut changed = false;
+    if from.contains(&ServiceStatus::Pending) {
+        changed = service::set_service_status(&state.pool, id, &[ServiceStatus::Pending], to)
+            .await
+            .map_err(|_| internal())?;
+        was_pending = changed;
+    }
+    if !changed {
+        let rest: Vec<ServiceStatus> = from
+            .iter()
+            .copied()
+            .filter(|s| *s != ServiceStatus::Pending)
+            .collect();
+        if !rest.is_empty() {
+            changed = service::set_service_status(&state.pool, id, &rest, to)
+                .await
+                .map_err(|_| internal())?;
+        }
+    }
     if !changed {
         return Err((
             StatusCode::CONFLICT,
@@ -364,6 +384,19 @@ async fn transition(
         .map_err(no_body)?
         .pop()
         .ok_or_else(internal)?;
+    // Spec 5.6: a decision on a PENDING request (approve or reject) is told to the user, in the conversation they asked in. Re-enabling
+    // a disabled service is not a decision on a request. The decision is already committed and audited below, so a queueing failure is
+    // logged and never fails the admin call.
+    let outcome = match (was_pending, to) {
+        (true, ServiceStatus::Active) => Some(NoticeOutcome::Approved),
+        (true, ServiceStatus::Rejected) => Some(NoticeOutcome::Rejected),
+        _ => None,
+    };
+    if let Some(outcome) = outcome {
+        if let Err(e) = service_notice::enqueue(&state.pool, id, outcome).await {
+            tracing::error!(error = %e, service = %id, "queueing the service decision notice failed");
+        }
+    }
     tracing::info!(admin = %principal.0, kind = "service", service = %id, name = %before.name, action, "admin service transition");
     audit(
         state,

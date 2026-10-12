@@ -34,7 +34,11 @@ pub struct PendingNotice {
 }
 
 /// Queues (or replaces) the notice for a service: the latest decision wins and the age restarts.
-pub async fn enqueue(pool: &PgPool, service_id: Uuid, outcome: NoticeOutcome) -> anyhow::Result<()> {
+pub async fn enqueue(
+    pool: &PgPool,
+    service_id: Uuid,
+    outcome: NoticeOutcome,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO service_notice (service_id, outcome) VALUES ($1, $2) \
          ON CONFLICT (service_id) DO UPDATE SET outcome = EXCLUDED.outcome, created_at = now()",
