@@ -1216,29 +1216,170 @@ fn p10_policy_absent_refuses_modes_b_and_c_even_with_grants() -> Result<()> {
     Ok(())
 }
 
-/// The `file` backend is read-only for managed secrets: admin `secret set` (the CLI prints the `backend_read_only` condition as
-/// "read-only") and a user paste ("cannot store keys") are both refused
-/// and store nothing. (Leaves the broker on `kubernetes` again.)
+/// The `file` backend is read-only for managed secrets (it is the cluster default, so `RestoreCluster` leaves the broker on it):
+/// - admin `secret set` (the CLI prints the `backend_read_only` condition as "read-only") and a user paste are refused and store
+///   nothing;
+/// - every way to create a service that needs a managed key (the `service_add` tool, `service add --per-user`, `service add
+///   --secret`) is refused up front with "this deployment cannot store keys", while the same adds succeed on `kubernetes`;
+/// - a service created on `kubernetes` and then orphaned by a switch to `file` can still be removed: `service_remove` completes
+///   and the row is gone (the live F1 regression check: the file backend answers every delete with `backend_read_only`).
 #[test]
 fn file_backend_answers_backend_read_only() -> Result<()> {
-    let (s, _g) = prep("file")?;
-        let (ok, out, err) = admin_run(&["secret", "set", "ssb-ro", "--from-stdin"], Some("value"))?;
-        ensure!(!ok && format!("{out}{err}").contains("read-only"), "admin set on the file backend: ok={ok} {out} {err}");
-        ensure!(s.meta_version(None, "ssb-ro")?.is_none(), "nothing may be recorded");
+    const REFUSED: &str = "this deployment cannot store keys";
+    let (s, _g) = prep("kubernetes")?;
+    set_mode(&s.uid_a, "a", Mode::C)?;
+    let conv = unique("conv-file");
 
-        set_mode(&s.uid_a, "a", Mode::C)?;
-        let conv = unique("conv-file");
-        s.add_service(WHO_A, &conv, "romode", &acme_url(), "bearer")?;
-        let id = s.service_id(s.a(), "romode")?;
-        let key = unique("sk-ro");
-        s.say(WHO_A, &conv, "/secret romode")?;
-        let r = s.say(WHO_A, &conv, &format!("/secret romode {key}"))?;
-        ensure!(
-            r.text.contains("cannot store keys") && !r.text.contains(&key),
-            "a paste on the file backend must be refused as unstorable: {}",
-            scrub(&r.text)
-        );
-        ensure!(s.meta_version(s.a(), &id)?.is_none(), "no secret_meta row");
+    // Positive control on kubernetes: the tool, a template and a shared-secret service are all created.
+    s.add_service(WHO_A, &conv, "romode", &acme_url(), "bearer")?;
+    let id = s.service_id(s.a(), "romode")?;
+    let tpl = unique("ssb-tpl");
+    let shared_secret = unique("ssb-sec");
+    let (ok, out, err) = admin_run(
+        &[
+            "service",
+            "add",
+            &tpl,
+            "--url",
+            "https://tpl.acme.test",
+            "--auth",
+            "bearer",
+            "--per-user",
+        ],
+        None,
+    )?;
+    ensure!(
+        ok,
+        "control: a per-user template on kubernetes: {out} {err}"
+    );
+    let (ok, out, err) = admin_run(
+        &["secret", "set", &shared_secret, "--from-stdin"],
+        Some("value"),
+    )?;
+    ensure!(ok, "control: secret set on kubernetes: {out} {err}");
+    let shared_svc = unique("ssb-shr");
+    let (ok, out, err) = admin_run(
+        &[
+            "service",
+            "add",
+            &shared_svc,
+            "--url",
+            "https://shr.acme.test",
+            "--auth",
+            "bearer",
+            "--secret",
+            &shared_secret,
+        ],
+        None,
+    )?;
+    ensure!(
+        ok,
+        "control: a shared-secret service on kubernetes: {out} {err}"
+    );
+    // Clean the operator controls so the file-backend refusals below start from a known state.
+    for name in [&tpl, &shared_svc] {
+        let sid = s.service_id(None, name)?;
+        admin_ok(&["service", "rm", &sid])?;
+    }
+    admin_ok(&["secret", "rm", &shared_secret])?;
+
+    ensure_backend("file")?;
+
+    let (ok, out, err) = admin_run(&["secret", "set", "ssb-ro", "--from-stdin"], Some("value"))?;
+    ensure!(
+        !ok && format!("{out}{err}").contains("read-only"),
+        "admin set on the file backend: ok={ok} {out} {err}"
+    );
+    ensure!(
+        s.meta_version(None, "ssb-ro")?.is_none(),
+        "nothing may be recorded"
+    );
+
+    // Every creation that needs a managed key is refused up front, and creates nothing.
+    let before = s.service_count(&s.uid_a)?;
+    let refused = s.add_service(WHO_A, &conv, "rofresh", &acme_url(), "bearer")?;
+    ensure!(
+        refused.contains(REFUSED),
+        "the service_add tool on file: {}",
+        scrub(&refused)
+    );
+    ensure!(
+        s.service_count(&s.uid_a)? == before,
+        "the refused tool add must create nothing"
+    );
+    let (ok, out, err) = admin_run(
+        &[
+            "service",
+            "add",
+            "rotpl",
+            "--url",
+            "https://tpl.acme.test",
+            "--auth",
+            "bearer",
+            "--per-user",
+        ],
+        None,
+    )?;
+    ensure!(
+        !ok && format!("{out}{err}").contains(REFUSED),
+        "service add --per-user on file: ok={ok} {out} {err}"
+    );
+    let (ok, out, err) = admin_run(
+        &[
+            "service",
+            "add",
+            "roshr",
+            "--url",
+            "https://shr.acme.test",
+            "--auth",
+            "bearer",
+            "--secret",
+            "ssb-ro",
+        ],
+        None,
+    )?;
+    ensure!(
+        !ok && format!("{out}{err}").contains(REFUSED),
+        "service add --secret on file: ok={ok} {out} {err}"
+    );
+    ensure!(
+        psql_scalar("SELECT count(*) FROM service WHERE name IN ('rotpl','roshr','rofresh')")?
+            == "0",
+        "no refused add may leave a row"
+    );
+
+    // A paste for the existing (kubernetes-era) service is refused as unstorable.
+    let key = unique("sk-ro");
+    s.say(WHO_A, &conv, "/secret romode")?;
+    let r = s.say(WHO_A, &conv, &format!("/secret romode {key}"))?;
+    ensure!(
+        r.text
+            .contains("Not stored. This deployment cannot store keys.")
+            && !r.text.contains(&key),
+        "a paste on the file backend must be refused as unstorable: {}",
+        scrub(&r.text)
+    );
+    ensure!(s.meta_version(s.a(), &id)?.is_none(), "no secret_meta row");
+
+    // F1: removal must complete on the read-only backend (nothing stored there), not stick in `deleting`.
+    let rm = s.say(
+        WHO_A,
+        &conv,
+        &format!(
+            "CALL_TOOL:kubeclaw/service_remove:{}",
+            json!({"name": "romode"})
+        ),
+    )?;
+    ensure!(
+        rm.text.contains("\"removed\":true") || rm.text.contains("removed"),
+        "service_remove on file: {}",
+        scrub(&rm.text)
+    );
+    ensure!(
+        psql_scalar(&format!("SELECT count(*) FROM service WHERE id = '{id}'"))? == "0",
+        "the service row must be gone, not stuck in `deleting`: {}",
+        psql_scalar(&format!("SELECT status FROM service WHERE id = '{id}'"))?
+    );
     assert_absent_from_postgres(&key)?;
     Ok(())
 }
