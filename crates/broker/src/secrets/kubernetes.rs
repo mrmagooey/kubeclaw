@@ -50,9 +50,6 @@ const ANNOTATION_KEY: &str = "kubeclaw.io/secret-key";
 const DATA_VALUE: &str = "value";
 const DATA_HOST: &str = "host";
 const DATA_PORT: &str = "port";
-/// Upper bound on a managed key (the object name is a hash, so any key is a valid name; this
-/// only bounds the annotation).
-const MAX_KEY_LEN: usize = 256;
 
 pub struct KubernetesSecretStore {
     client: kube::Client,
@@ -93,10 +90,11 @@ fn owner_label(owner: &SecretOwner) -> String {
 }
 
 fn check_managed_key(key: &str) -> Result<(), SecretError> {
-    if key.is_empty() || key.len() > MAX_KEY_LEN || key.contains('\0') {
-        return Err(SecretError::Denied);
+    if super::is_valid_secret_key(key) {
+        Ok(())
+    } else {
+        Err(SecretError::Denied)
     }
-    Ok(())
 }
 
 /// A user secret must carry a usable binding; a shared secret must carry none. Defence in depth
@@ -267,8 +265,14 @@ impl SecretStore for KubernetesSecretStore {
                 let Some(mut data) = obj.data else {
                     return Err(SecretError::NotFound);
                 };
+                // A user secret without a usable binding is never served: fail closed.
                 let binding = match owner {
-                    SecretOwner::User(_) => binding_from_data(&data),
+                    SecretOwner::User(_) => Some(binding_from_data(&data).ok_or_else(|| {
+                        SecretError::Unavailable(
+                            "managed user secret has a missing or malformed host binding"
+                                .to_string(),
+                        )
+                    })?),
                     SecretOwner::Shared => None,
                 };
                 let value = take_field(&mut data, DATA_VALUE)?.ok_or(SecretError::NotFound)?;
@@ -314,6 +318,9 @@ impl SecretStore for KubernetesSecretStore {
         };
         check_managed_key(key)?;
         check_write_shape(owner, &v.binding)?;
+        if v.value.is_empty() {
+            return Err(SecretError::Denied); // would read back as NotFound
+        }
         let name = k8s_object_name(owner, key);
         let api = self.managed_api();
         let existing = api.get_opt(&name).await.map_err(map_kube_err)?;
@@ -855,6 +862,11 @@ mod tests {
                 .await
                 .expect_err("must fail");
             assert!(matches!(err, SecretError::Unavailable(_)), "{err:?}");
+            let text = err.to_string();
+            assert!(
+                !text.contains("fake apiserver") && !text.contains("refused"),
+                "apiserver/transport text leaked: {text}"
+            );
         }
         // Positive control: the very next call is served normally and says NotFound.
         let r = store.get(&managed(SecretOwner::Shared, "acme")).await;
@@ -885,34 +897,181 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_garbled_stored_binding_reads_back_as_no_binding() {
-        let (store, state) = store();
-        let user = Uuid::new_v4();
-        let svc = Uuid::new_v4().to_string();
-        let name = k8s_object_name(&SecretOwner::User(user), &svc);
-        state.put_raw(
-            MANAGED_NAMESPACE,
-            &name,
-            managed_object(
-                &name,
-                &user.to_string(),
-                &svc,
-                &[
+    async fn a_user_secret_with_a_missing_or_garbled_binding_is_never_served() {
+        let cases: [(&str, Vec<(&str, &str)>); 6] = [
+            ("missing host", vec![("value", "sk"), ("port", "443")]),
+            (
+                "missing port",
+                vec![("value", "sk"), ("host", "api.acme.test")],
+            ),
+            ("both missing", vec![("value", "sk")]),
+            (
+                "non-numeric port",
+                vec![
                     ("value", "sk"),
                     ("host", "api.acme.test"),
                     ("port", "not-a-port"),
                 ],
             ),
+            (
+                "port 0",
+                vec![("value", "sk"), ("host", "api.acme.test"), ("port", "0")],
+            ),
+            (
+                "port out of range",
+                vec![
+                    ("value", "sk"),
+                    ("host", "api.acme.test"),
+                    ("port", "70000"),
+                ],
+            ),
+        ];
+        for (label, data) in cases {
+            let (store, state) = store();
+            let user = Uuid::new_v4();
+            let svc = Uuid::new_v4().to_string();
+            let name = k8s_object_name(&SecretOwner::User(user), &svc);
+            state.put_raw(
+                MANAGED_NAMESPACE,
+                &name,
+                managed_object(&name, &user.to_string(), &svc, &data),
+            );
+            let err = store
+                .get(&managed(SecretOwner::User(user), &svc))
+                .await
+                .expect_err(label);
+            match err {
+                SecretError::Unavailable(d) => {
+                    assert!(!d.contains("sk") && !d.contains("acme"), "{label}: {d}")
+                }
+                other => panic!("{label}: expected Unavailable, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_secret_ignores_stray_binding_fields() {
+        let (store, state) = store();
+        let name = k8s_object_name(&SecretOwner::Shared, "acme");
+        state.put_raw(
+            MANAGED_NAMESPACE,
+            &name,
+            managed_object(&name, "shared", "acme", &[("value", "sk"), ("host", "x")]),
         );
         let got = store
-            .get(&managed(SecretOwner::User(user), &svc))
+            .get(&managed(SecretOwner::Shared, "acme"))
             .await
             .unwrap();
-        assert_eq!(got.value.as_str(), "sk");
+        assert_eq!(got.binding, None);
+    }
+
+    #[tokio::test]
+    async fn isolation_rechecks_deny_get_put_and_delete_without_writing() {
+        let user = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let key = "svc-key";
+        let name = k8s_object_name(&SecretOwner::User(user), key);
+        let tampers: [(&str, &str, String); 3] = [
+            (
+                "wrong managed-by",
+                "app.kubernetes.io/managed-by",
+                "someone-else".into(),
+            ),
+            (
+                "wrong key annotation",
+                "kubeclaw.io/secret-key",
+                "other-key".into(),
+            ),
+            (
+                "wrong owner label",
+                "kubeclaw.io/secret-owner",
+                other.to_string(),
+            ),
+        ];
+        for (label, field, bad) in tampers {
+            for op in ["get", "put", "delete"] {
+                let (store, state) = store();
+                let mut obj = managed_object(
+                    &name,
+                    &user.to_string(),
+                    key,
+                    &[("value", "theirs"), ("host", "h.test"), ("port", "443")],
+                );
+                if field == "kubeclaw.io/secret-key" {
+                    obj["metadata"]["annotations"][field] = json!(bad);
+                } else {
+                    obj["metadata"]["labels"][field] = json!(bad);
+                }
+                state.put_raw(MANAGED_NAMESPACE, &name, obj.clone());
+                let loc = managed(SecretOwner::User(user), key);
+                let r = match op {
+                    "get" => store.get(&loc).await.map(|_| ()),
+                    "put" => store
+                        .put(&loc, &bound("mine", "h.test", 443))
+                        .await
+                        .map(|_| ()),
+                    _ => store.delete(&loc).await,
+                };
+                assert!(matches!(r, Err(SecretError::Denied)), "{label}/{op}: {r:?}");
+                assert!(
+                    state.calls().iter().all(|(m, _)| m == "GET"),
+                    "{label}/{op}: a write reached the apiserver: {:?}",
+                    state.calls()
+                );
+                assert_eq!(
+                    state.stored(MANAGED_NAMESPACE, &name),
+                    Some(obj),
+                    "{label}/{op}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_keys_follow_the_shared_key_rule() {
+        let (store, state) = store();
+        let loc = |k: &str| managed(SecretOwner::Shared, k);
+        assert!(store
+            .put(&loc(&"a".repeat(128)), &secret("v"))
+            .await
+            .is_ok());
+        let before = state.calls().len();
+        for bad in [
+            "a".repeat(129),
+            ".lead".to_string(),
+            "a/b".to_string(),
+            "k\n".to_string(),
+            "k\nx".to_string(),
+            String::new(),
+        ] {
+            assert!(
+                matches!(store.get(&loc(&bad)).await, Err(SecretError::Denied)),
+                "{bad:?}"
+            );
+            assert!(matches!(
+                store.put(&loc(&bad), &secret("v")).await,
+                Err(SecretError::Denied)
+            ));
+            assert!(matches!(
+                store.delete(&loc(&bad)).await,
+                Err(SecretError::Denied)
+            ));
+        }
         assert_eq!(
-            got.binding, None,
-            "an unparsable port must never become a permissive binding; the broker refuses None as a mismatch"
+            state.calls().len(),
+            before,
+            "refused before any apiserver call"
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_value_is_refused_on_put() {
+        let (store, state) = store();
+        let r = store
+            .put(&managed(SecretOwner::Shared, "acme"), &secret(""))
+            .await;
+        assert!(matches!(r, Err(SecretError::Denied)));
+        assert!(state.calls().is_empty());
     }
 
     #[tokio::test]
