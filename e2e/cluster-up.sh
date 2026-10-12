@@ -65,6 +65,9 @@ fi
 docker tag tool-http-get:e2e "${REGISTRY_IP}:80/tool-http-get:e2e"
 docker push "${REGISTRY_IP}:80/tool-http-get:e2e"
 
+echo "== secret backends: acme.test HTTPS fixture, dynamic-ca Secret, Vault image, tool-http-request in the registry =="
+bash "${SCRIPT_DIR}/secret-backends-up.sh" pre
+
 echo "== creating namespace =="
 # namespace.yaml now lives in deploy/base (Task 2, I1-I4/I7) and is only
 # namespace-transformed to "${NAMESPACE}" when the full overlay below is
@@ -344,6 +347,9 @@ kubectl -n "${NAMESPACE}" rollout status deployment/conduit --timeout=120s
 # Secret existing - so it is caught by the identical ordering constraint
 # one hop downstream. See that module for why the key is seeded this way
 # instead of either process minting its own independently.
+
+echo "== secret backends: configuring Vault Kubernetes auth =="
+bash "${SCRIPT_DIR}/secret-backends-up.sh" post
 
 echo "== cluster is up (broker and coordinator Pods pending on the signing-key Secret)."
 echo "== Run 'cd e2e && cargo test -- --test-threads=1' next - the first test to touch the broker finishes bringing it up. =="
