@@ -269,7 +269,7 @@ async fn reaper_handles_user_deleted_mid_retry() {
         .bind(alice)
         .execute(&w.pool)
         .await
-        .expect("migration 0035 lets a user with services be deleted");
+        .expect("the schema has no owner foreign key (migration 0034), so a user with services can be deleted");
 
     w.writer.set_failure(None);
     let tick = reap_once(&w.deps)

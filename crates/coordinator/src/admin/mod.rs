@@ -41,7 +41,7 @@ mod schedule_routes;
 mod secret_routes;
 /// Re-exported so the route test pins the distinct "stored, but metadata not recorded" body.
 #[doc(hidden)]
-pub use secret_routes::STRANDED_BODY;
+pub use secret_routes::{RACED_BODY, STRANDED_BODY};
 mod service_principal;
 mod service_routes;
 mod service_token_routes;

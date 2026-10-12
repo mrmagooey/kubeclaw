@@ -302,16 +302,21 @@ pub async fn delete_service_route(
             Ok((StatusCode::NO_CONTENT, String::new()))
         }
         Err(LifecycleError::NotFound) => Err(no_body(StatusCode::NOT_FOUND)),
-        Err(e) => {
+        Err(e @ LifecycleError::Backend(_)) | Err(e @ LifecycleError::Incomplete(_)) => {
+            // The row is `deleting` (never minted); the reaper keeps retrying, and calling again retries too.
             tracing::warn!(admin = %principal.0, service = %id, error = %e, "admin service delete incomplete; the reaper will retry");
-            audit(
-                &state,
-                principal,
-                id,
-                "delete pending (backend unavailable)",
-            )
-            .await;
+            let reason = if matches!(e, LifecycleError::Backend(_)) {
+                "delete pending (backend unavailable)"
+            } else {
+                "delete pending (database error after marking deleting)"
+            };
+            audit(&state, principal, id, reason).await;
             Ok((StatusCode::ACCEPTED, "deleting".to_string()))
+        }
+        Err(e) => {
+            // The store failed before the row was marked: nothing changed and nothing will retry, so do not claim `deleting`.
+            tracing::error!(admin = %principal.0, service = %id, error = %e, "admin service delete failed; nothing was changed");
+            Err(internal())
         }
     }
 }

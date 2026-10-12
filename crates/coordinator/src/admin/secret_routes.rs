@@ -44,6 +44,9 @@ fn db_err<E: std::fmt::Display>(what: &'static str, name: &str, e: E) -> (Status
 /// request converges; the body says so instead of leaving the operator with an unexplained 500.
 const EXTERNAL_NAME_MSG: &str = "this name is registered as an external reference; delete it first";
 
+/// A service started referencing the secret while its backend value was being deleted: the value IS gone, the row is kept.
+pub const RACED_BODY: &str = "a service started using this secret while it was being deleted; the backend value was already deleted and must be set again";
+
 pub const STRANDED_BODY: &str = "stored, but metadata was not recorded; retry the same request";
 
 fn stranded<E: std::fmt::Display>(name: &str, version: u64, e: E) -> (StatusCode, String) {
@@ -300,7 +303,7 @@ pub async fn delete_secret_route(
         .map_err(|e| db_err("deleting secret metadata", &name, e))?;
     if !referencing.is_empty() {
         tracing::warn!(name = %name, "admin secret delete: a service started referencing the secret while its backend value was being deleted; metadata kept, re-put the value");
-        return Err(referenced_conflict(&referencing));
+        return Err((StatusCode::CONFLICT, RACED_BODY.to_string()));
     }
     tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "delete", "admin secret delete");
     audit(&state, principal, &name, "delete").await;

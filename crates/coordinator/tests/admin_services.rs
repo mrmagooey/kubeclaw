@@ -720,3 +720,180 @@ async fn the_startup_check_reports_a_service_named_like_a_catalog_id() {
         .unwrap()
         .is_empty());
 }
+
+async fn fail_trigger(pool: &PgPool, event: &str) {
+    sqlx::query("CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected store failure'; END $$")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER boom BEFORE {event} ON service FOR EACH ROW EXECUTE FUNCTION boom()"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_store_failure_before_the_row_is_marked_is_a_500_not_a_fake_deleting() {
+    let w = world().await;
+    let v: Value = w
+        .add(json!({ "name": "crm", "url": "https://crm.acme.test", "auth": "bearer", "per_user": true }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    fail_trigger(&w.pool, "UPDATE").await; // set_service_status(.., Deleting) fails
+    let r = w
+        .http
+        .delete(w.url(&format!("/admin/services/{id}")))
+        .bearer_auth(&w.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+    assert_eq!(r.text().await.unwrap(), "", "generic body");
+    assert_eq!(
+        w.status_of(&id).await.as_deref(),
+        Some("active"),
+        "the row was never marked, so it must not look deleting"
+    );
+    let reasons: Vec<String> =
+        sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1")
+            .bind(format!("service:{id}"))
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert!(
+        reasons.iter().all(|r| !r.starts_with("delete")),
+        "no delete audit row: {reasons:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_store_failure_after_the_row_is_marked_is_202_and_audited_as_a_database_error() {
+    let w = world().await;
+    let v: Value = w
+        .add(json!({ "name": "crm", "url": "https://crm.acme.test", "auth": "bearer", "per_user": true }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    fail_trigger(&w.pool, "DELETE").await; // the final delete_service_row fails after the mark
+    let r = w
+        .http
+        .delete(w.url(&format!("/admin/services/{id}")))
+        .bearer_auth(&w.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    assert_eq!(
+        w.status_of(&id).await.as_deref(),
+        Some("deleting"),
+        "the reaper retries a marked row"
+    );
+    let reasons: Vec<String> =
+        sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1 ORDER BY id")
+            .bind(format!("service:{id}"))
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r == "delete pending (database error after marking deleting)"),
+        "{reasons:?}"
+    );
+}
+
+/// A writer whose `delete` makes a service start referencing the secret mid-flight.
+struct RacingWriter {
+    inner: FakeSecretWriter,
+    pool: PgPool,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::secrets::writer::SecretWriter for RacingWriter {
+    async fn put(
+        &self,
+        owner: Option<Uuid>,
+        key: &str,
+        value: zeroize::Zeroizing<String>,
+        binding: Option<kubeclaw_broker::secrets::HostBinding>,
+    ) -> Result<u64, SecretWriteError> {
+        self.inner.put(owner, key, value, binding).await
+    }
+    async fn delete(&self, owner: Option<Uuid>, key: &str) -> Result<(), SecretWriteError> {
+        let r = self.inner.delete(owner, key).await;
+        seed_service(
+            &self.pool,
+            &SeedService {
+                id: Uuid::new_v4(),
+                name: "raced",
+                owner: None,
+                scope: "shared",
+                status: "active",
+                shared_secret: Some(key),
+            },
+        )
+        .await;
+        r
+    }
+}
+
+#[tokio::test]
+async fn a_service_appearing_during_the_secret_delete_gets_a_distinct_409_saying_the_value_is_gone()
+{
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let admin = insert_local_user(&pool, "root", PW).await;
+    grant_role_verb(&pool, "user", &admin.to_string(), "admin", "admin:secrets").await;
+    let writer = Arc::new(RacingWriter {
+        inner: FakeSecretWriter::new(),
+        pool: pool.clone(),
+    });
+    let addr = spawn_admin_server_full(
+        pool.clone(),
+        writer.clone(),
+        SecretsConfig {
+            backend: BackendKind::Kubernetes,
+            ..SecretsConfig::default()
+        },
+        Catalog::default(),
+    )
+    .await;
+    let token = http_login(addr, "root", PW).await;
+    let http = reqwest::Client::new();
+    let r = http
+        .put(format!("http://{addr}/admin/secrets/k"))
+        .bearer_auth(&token)
+        .json(&json!({ "value": "v" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = http
+        .delete(format!("http://{addr}/admin/secrets/k"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let body = r.text().await.unwrap();
+    assert_eq!(body, kubeclaw_coordinator::admin::RACED_BODY);
+    assert!(
+        !body.starts_with("referenced by"),
+        "distinct from the pre-check conflict"
+    );
+    assert!(
+        !writer.inner.contains(None, "k"),
+        "the backend value really is gone"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM secret_meta WHERE key = 'k'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "the metadata row is kept");
+}

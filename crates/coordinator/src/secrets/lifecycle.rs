@@ -37,7 +37,10 @@ pub struct LifecycleDeps {
 pub enum LifecycleError {
     NotFound,
     Backend(SecretWriteError),
+    /// A store failure BEFORE the row was marked `deleting`: nothing changed and nothing will retry.
     Store(String),
+    /// A store failure AFTER the row was marked `deleting`: the reaper retries.
+    Incomplete(String),
 }
 
 impl std::fmt::Display for LifecycleError {
@@ -46,6 +49,7 @@ impl std::fmt::Display for LifecycleError {
             Self::NotFound => f.write_str("service not found"),
             Self::Backend(e) => write!(f, "secret backend: {e}"),
             Self::Store(m) => write!(f, "store: {m}"),
+            Self::Incomplete(m) => write!(f, "store (delete in progress): {m}"),
         }
     }
 }
@@ -54,6 +58,10 @@ impl std::error::Error for LifecycleError {}
 
 fn store<E: std::fmt::Display>(e: E) -> LifecycleError {
     LifecycleError::Store(e.to_string())
+}
+
+fn incomplete<E: std::fmt::Display>(e: E) -> LifecycleError {
+    LifecycleError::Incomplete(e.to_string())
 }
 
 /// Every `(owner, key)` the backend may hold for this service: all users' keys on a template, the owner's key on an own service (even
@@ -94,18 +102,21 @@ pub async fn delete_service(deps: &LifecycleDeps, id: Uuid) -> Result<(), Lifecy
     service::set_service_status(&deps.pool, id, ALL_STATUSES, ServiceStatus::Deleting)
         .await
         .map_err(store)?;
-    for (owner, key) in bound_keys(&deps.pool, &row).await? {
+    for (owner, key) in bound_keys(&deps.pool, &row).await.map_err(|e| match e {
+        LifecycleError::Store(m) => LifecycleError::Incomplete(m),
+        other => other,
+    })? {
         deps.writer
             .delete(Some(owner), &key)
             .await
             .map_err(LifecycleError::Backend)?;
         secret_meta::delete_secret_meta(&deps.pool, Some(owner), &key)
             .await
-            .map_err(store)?;
+            .map_err(incomplete)?;
     }
     service::delete_service_row(&deps.pool, id)
         .await
-        .map_err(store)?;
+        .map_err(incomplete)?;
     Ok(())
 }
 
