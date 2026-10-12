@@ -11,10 +11,8 @@ use kubeclaw_broker::secrets::vault::{VaultAuth, VaultConfig, VaultSecretStore};
 use kubeclaw_broker::secrets::{
     ExternalRef, HostBinding, SecretError, SecretLocator, SecretOwner, SecretStore, StoredSecret,
 };
+use kubeclaw_test_support::vault::{vault_dev_addr, ROOT_TOKEN};
 use serde_json::{json, Value};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::ContainerAsync;
-use testcontainers_modules::hashicorp_vault::HashicorpVault;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -25,58 +23,10 @@ fn ensure_crypto_provider() {
     });
 }
 
-/// ONE Vault container for the whole test binary (five parallel container starts were flaky on
-/// a loaded host). It is started on a dedicated thread with its own runtime that never ends, so
-/// it outlives every per-test runtime; the testcontainers reaper removes it when the process
-/// exits. Start is retried (3 attempts). Every test uses its own keys / owner uuids.
-static CONTAINER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Statics are never dropped at process exit, so the shared container is removed by an `atexit`
-/// hook (the container handle lives forever on the keep-alive thread).
-extern "C" fn remove_container_at_exit() {
-    if let Some(id) = CONTAINER_ID.get() {
-        let _ = std::process::Command::new("docker")
-            .args(["rm", "-f", id])
-            .output();
-    }
-}
-
-async fn start_vault() -> String {
+/// The shared dev server from `kubeclaw-test-support` (one container per test binary).
+fn start_vault() -> String {
     ensure_crypto_provider();
-    static ADDR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ADDR.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let mut last = String::new();
-                for attempt in 1..=3 {
-                    match HashicorpVault::default().start().await {
-                        Ok(c) => match c.get_host_port_ipv4(8200).await {
-                            Ok(port) => {
-                                let _ = CONTAINER_ID.set(c.id().to_string());
-                                unsafe { libc::atexit(remove_container_at_exit) };
-                                let _ = tx.send(Ok(format!("http://127.0.0.1:{port}")));
-                                let _keep_alive: ContainerAsync<HashicorpVault> = c;
-                                std::future::pending::<()>().await;
-                            }
-                            Err(e) => last = format!("attempt {attempt}: port lookup: {e}"),
-                        },
-                        Err(e) => last = format!("attempt {attempt}: {e}"),
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                let _ = tx.send(Err(last));
-            });
-        });
-        rx.recv()
-            .unwrap()
-            .expect("starting the Vault dev container (needs a local Docker daemon)")
-    })
-    .clone()
+    vault_dev_addr()
 }
 
 fn token_config(addr: &str, token_file: &Path) -> VaultConfig {
@@ -97,7 +47,7 @@ async fn raw(addr: &str, method: reqwest::Method, path: &str, body: Option<Value
     let client = reqwest::Client::new();
     let mut req = client
         .request(method, format!("{addr}/v1/{path}"))
-        .header("X-Vault-Token", "myroot");
+        .header("X-Vault-Token", ROOT_TOKEN);
     if let Some(b) = body {
         req = req.json(&b);
     }
@@ -109,7 +59,7 @@ async fn raw(addr: &str, method: reqwest::Method, path: &str, body: Option<Value
 
 fn root_token_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
     let path = dir.path().join("vault-token");
-    std::fs::write(&path, "myroot\n").unwrap();
+    std::fs::write(&path, format!("{ROOT_TOKEN}\n")).unwrap();
     path
 }
 
@@ -149,7 +99,7 @@ fn ext(path: &str, field: &str) -> SecretLocator {
 
 #[tokio::test]
 async fn managed_round_trip_bumps_the_version_and_delete_removes_every_version() {
-    let addr = start_vault().await;
+    let addr = start_vault();
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
     let loc = shared("acme-roundtrip");
@@ -185,7 +135,7 @@ async fn managed_round_trip_bumps_the_version_and_delete_removes_every_version()
 
 #[tokio::test]
 async fn user_secret_round_trips_its_binding_and_is_isolated_per_owner() {
-    let addr = start_vault().await;
+    let addr = start_vault();
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
@@ -235,7 +185,7 @@ async fn user_secret_round_trips_its_binding_and_is_isolated_per_owner() {
 
 #[tokio::test]
 async fn an_out_of_band_binding_edit_is_visible_on_the_very_next_read() {
-    let addr = start_vault().await;
+    let addr = start_vault();
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
     let owner = Uuid::new_v4();
@@ -268,7 +218,7 @@ async fn an_out_of_band_binding_edit_is_visible_on_the_very_next_read() {
 
 #[tokio::test]
 async fn external_refs_read_foreign_paths_and_the_managed_area_is_refused() {
-    let addr = start_vault().await;
+    let addr = start_vault();
     let dir = tempfile::tempdir().unwrap();
     let store = VaultSecretStore::new(token_config(&addr, &root_token_file(&dir))).unwrap();
 
@@ -324,7 +274,7 @@ async fn external_refs_read_foreign_paths_and_the_managed_area_is_refused() {
 
 #[tokio::test]
 async fn token_file_is_reread_after_the_token_in_use_is_revoked() {
-    let addr = start_vault().await;
+    let addr = start_vault();
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("vault-token");
 

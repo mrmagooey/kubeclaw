@@ -57,6 +57,7 @@
 //!   their own pool/connection/subprocess is finished with the database.
 
 pub mod fixtures;
+pub mod vault;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};

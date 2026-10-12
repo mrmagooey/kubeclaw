@@ -133,10 +133,8 @@ axum = { version = "0.7", features = ["ws"] }
 # build of the same package in the same cargo invocation -- confirmed by
 # the round-3 coherence review against this exact resolver version.
 kubeclaw-broker = { path = ".", features = ["test-support"] }
-# Task 3: real-Vault integration tests (tests/vault_dev.rs). Same versions test-support pins for
-# its Postgres fixture; `hashicorp_vault` starts `hashicorp/vault` in dev mode (root token
-# `myroot`, KV v2 at `secret/`). Needs a local Docker daemon.
-testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["hashicorp_vault"] }
+# Task 3: real-Vault integration tests (tests/vault_dev.rs) use the shared Vault dev-server
+# fixture in test-support (the only crate allowed to start containers). Needs a local Docker daemon.
+kubeclaw-test-support = { path = "../test-support" }
 # Task 3 fix round: join_all / stream::iter in tests/vault_mock.rs (already in Cargo.lock).
 futures-util = "0.3"
