@@ -522,16 +522,6 @@ pub(crate) fn coded(
 // Startup helpers
 // ---------------------------------------------------------------------------
 
-/// `Ok(None)` when `name` is unset, `Ok(Some)` when set and valid UTF-8, an
-/// error when set to non-UTF-8 (never silently treated as unset).
-pub fn env_opt(name: &str) -> anyhow::Result<Option<String>> {
-    match std::env::var(name) {
-        Ok(v) => Ok(Some(v)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => anyhow::bail!("{name}: {e}"),
-    }
-}
-
 /// Loads the boundary policy if its file exists. An unset path or a file that
 /// does not exist (an optional ConfigMap that was not created) means user
 /// services are disabled; a file that exists but cannot be read or parsed is

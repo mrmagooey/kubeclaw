@@ -159,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
     // Fails closed before anything else happens: a malformed k8s/vault ref in the catalog is an operator error that
     // should stop the broker, not surface as a per-request 502 later.
     validate_catalog_secret_refs(&catalog)?;
+    // --- Task 5 (secret backends): the dynamic route owns the `/s/` prefix ---
+    kubeclaw_broker::dynamic::reject_reserved_catalog_ids(&catalog)?;
 
     let internal_ranges =
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
@@ -217,6 +219,33 @@ async fn main() -> anyhow::Result<()> {
         "kubeclaw-broker: secret backend={backend} cache_seconds={}",
         cache_ttl.as_secs()
     );
+    // --- Task 5 (secret backends): dynamic services, spec section 4.4 ---
+    let policy_path = env_opt("KUBECLAW_SERVICE_POLICY_PATH")?.map(PathBuf::from);
+    let policy = kubeclaw_broker::dynamic::load_policy_if_present(policy_path.as_deref())?;
+    kubeclaw_broker::dynamic::require_internal_ranges(
+        &backend.to_string(),
+        policy.is_some(),
+        internal_ranges.is_empty(),
+    )?;
+    let dynamic_ca =
+        match env_opt("KUBECLAW_DYNAMIC_CA_BUNDLE")? {
+            Some(path) => Some(std::fs::read(&path).map_err(|e| {
+                anyhow::anyhow!("reading KUBECLAW_DYNAMIC_CA_BUNDLE at {path}: {e}")
+            })?),
+            None => None,
+        };
+    println!(
+        "{}",
+        kubeclaw_broker::dynamic::describe_policy(policy.as_ref())
+    );
+    let dynamic = kubeclaw_broker::DynamicEgress::new(
+        policy,
+        &internal_ranges,
+        api_server,
+        dynamic_ca.as_deref(),
+        Arc::new(kubeclaw_broker::connect::TokioResolver),
+    )?;
+    // --- end Task 5 ---
     let state = Arc::new(AppState {
         catalog,
         keyring,
@@ -229,7 +258,7 @@ async fn main() -> anyhow::Result<()> {
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
-        dynamic: None,
+        dynamic: Some(Arc::new(dynamic)),
     });
 
     let router = build_router(state.clone());

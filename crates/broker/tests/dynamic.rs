@@ -771,7 +771,7 @@ async fn p10_policy_absent_refuses_user_owned_descriptors_but_not_operator_ones(
         "sk-shared",
         None,
     );
-    let token = f.token_for("", &[op.clone()]);
+    let token = f.token_for("", std::slice::from_ref(&op));
     let (status, v) =
         get_json(send(f.broker, Method::GET, Some(&token), svc, "/x", |b| b).await).await;
     // Without a policy there is no `allow_private_cidrs`, so a fixture that listens on a private address is
