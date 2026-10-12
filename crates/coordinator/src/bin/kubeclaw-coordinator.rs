@@ -708,6 +708,19 @@ async fn run_server_inner(
     // comment) doesn't unify with `AdminState::policy`'s bare
     // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
     // second `Arc::new(..)` is one line.
+    // Secret backends: the broker's internal write endpoint is the ONLY way this process stores a secret value; the coordinator
+    // never reads one. A malformed `KUBECLAW_SECRET_BACKEND` / `KUBECLAW_BROKER_INTERNAL_URL` aborts startup.
+    let secrets_cfg = Arc::new(
+        kubeclaw_coordinator::secrets::SecretsConfig::from_lookup(|k| std::env::var_os(k))
+            .context("reading the secret backend configuration")?,
+    );
+    let secret_writer: Arc<dyn kubeclaw_coordinator::secrets::writer::SecretWriter> = Arc::new(
+        kubeclaw_coordinator::secrets::writer::BrokerSecretWriter::new(
+            &secrets_cfg.broker_internal_url,
+            keyring.clone(),
+        )
+        .context("building the broker secret writer")?,
+    );
     let admin_state = Arc::new(
         AdminState::new(
             Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
@@ -723,7 +736,8 @@ async fn run_server_inner(
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_kubeclaw_namespace(config.namespace.clone())
-        .with_health(health.clone()),
+        .with_health(health.clone())
+        .with_secrets(secret_writer.clone(), secrets_cfg.clone()),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

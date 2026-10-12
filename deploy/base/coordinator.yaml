@@ -154,6 +154,15 @@ spec:
             # never wires a verifier and must still start.
             - name: KUBECLAW_BROKER_VERIFY_BASE_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 4.6): the broker's coordinator-only write
+            # listener. The broker-ingress / coordinator-egress NetworkPolicies are what restrict 8444 to this pod.
+            - name: KUBECLAW_BROKER_INTERNAL_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8444"
+            # Which backend the BROKER runs (file | kubernetes | vault). The coordinator reads it only to refuse external
+            # references the broker could not read; an overlay that switches the broker's backend must switch this too (and
+            # set KUBECLAW_VAULT_KV_MOUNT / KUBECLAW_VAULT_PREFIX here for vault).
+            - name: KUBECLAW_SECRET_BACKEND
+              value: "file"
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:

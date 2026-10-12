@@ -1,0 +1,476 @@
+//! `/admin/secrets` (spec 5.5): shared managed and external secrets, against real Postgres and a `FakeSecretWriter`.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{grant_role, http_login, shared_log_buf, spawn_admin_server_with_secrets};
+use kubeclaw_coordinator::secrets::writer::{FakeSecretWriter, SecretWriteError};
+use kubeclaw_coordinator::secrets::{BackendKind, SecretsConfig, VaultManagedArea};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const SENTINEL: &str = "sk-live-SENTINEL-9f3a";
+const PW: &str = "correct-horse-battery-1";
+
+struct World {
+    addr: std::net::SocketAddr,
+    token: String,
+    writer: Arc<FakeSecretWriter>,
+    pool: PgPool,
+    http: reqwest::Client,
+    _guard: kubeclaw_test_support::Guard,
+}
+
+async fn insert_local_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert local user")
+}
+
+fn cfg(backend: BackendKind) -> SecretsConfig {
+    SecretsConfig {
+        backend,
+        vault_area: (backend == BackendKind::Vault)
+            .then(|| VaultManagedArea::new("secret", "kubeclaw").unwrap()),
+        ..SecretsConfig::default()
+    }
+}
+
+async fn world_with(writer: FakeSecretWriter, config: SecretsConfig) -> World {
+    shared_log_buf();
+    let (pool, guard) = kubeclaw_test_support::fresh_db().await;
+    let admin = insert_local_user(&pool, "root", PW).await;
+    grant_role(&pool, "user", &admin.to_string(), "admin", "admin:secrets").await;
+    let writer = Arc::new(writer);
+    let addr = spawn_admin_server_with_secrets(pool.clone(), writer.clone(), config).await;
+    let token = http_login(addr, "root", PW).await;
+    World {
+        addr,
+        token,
+        writer,
+        pool,
+        http: reqwest::Client::new(),
+        _guard: guard,
+    }
+}
+
+async fn world() -> World {
+    world_with(FakeSecretWriter::new(), cfg(BackendKind::Kubernetes)).await
+}
+
+impl World {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+    async fn put(&self, name: &str, value: &str) -> reqwest::Response {
+        self.http
+            .put(self.url(&format!("/admin/secrets/{name}")))
+            .bearer_auth(&self.token)
+            .json(&json!({ "value": value }))
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn register(&self, name: &str, external_ref: &str) -> reqwest::Response {
+        self.http
+            .post(self.url("/admin/secrets"))
+            .bearer_auth(&self.token)
+            .json(&json!({ "name": name, "external_ref": external_ref }))
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn delete(&self, name: &str) -> reqwest::Response {
+        self.http
+            .delete(self.url(&format!("/admin/secrets/{name}")))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn list(&self) -> Value {
+        self.http
+            .get(self.url("/admin/secrets"))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn meta_rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM secret_meta")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn put_list_delete_round_trips_and_never_returns_the_value() {
+    let w = world().await;
+    let put = w.put("acme-key", SENTINEL).await;
+    assert_eq!(put.status(), 200);
+    let body: Value = put.json().await.unwrap();
+    assert_eq!(body, json!({ "name": "acme-key", "version": 1 }));
+    assert!(w.writer.contains(None, "acme-key"));
+    assert_eq!(
+        w.writer.held_sha256(None, "acme-key"),
+        Some(FakeSecretWriter::fingerprint(SENTINEL)),
+        "the writer received exactly the value that was sent"
+    );
+
+    let listed = w.list().await;
+    assert_eq!(listed["shared"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["shared"][0]["name"], "acme-key");
+    assert_eq!(listed["shared"][0]["mode"], "managed");
+    assert_eq!(listed["shared"][0]["version"], 1);
+    assert!(listed["shared"][0]["external_ref"].is_null());
+    assert!(!listed.to_string().contains(SENTINEL));
+
+    assert_eq!(w.delete("acme-key").await.status(), 204);
+    assert!(
+        !w.writer.contains(None, "acme-key"),
+        "the backend value is deleted"
+    );
+    assert_eq!(w.meta_rows().await, 0);
+    assert_eq!(w.delete("acme-key").await.status(), 404);
+}
+
+#[tokio::test]
+async fn put_twice_bumps_the_version_the_broker_chose() {
+    let w = world().await;
+    assert_eq!(
+        w.put("k1", "first").await.json::<Value>().await.unwrap()["version"],
+        1
+    );
+    assert_eq!(
+        w.put("k1", "second").await.json::<Value>().await.unwrap()["version"],
+        2
+    );
+    let listed = w.list().await;
+    assert_eq!(listed["shared"][0]["version"], 2);
+    assert_eq!(
+        w.writer.held_sha256(None, "k1"),
+        Some(FakeSecretWriter::fingerprint("second"))
+    );
+}
+
+#[tokio::test]
+async fn every_route_needs_a_session_and_the_admin_secrets_grant() {
+    let w = world().await;
+    // Each request carries a body its handler accepts, so the refusal below is the authorization one, not a body rejection.
+    let calls: Vec<(reqwest::Method, &str, Value)> = vec![
+        (reqwest::Method::GET, "/admin/secrets", json!({})),
+        (
+            reqwest::Method::POST,
+            "/admin/secrets",
+            json!({ "name": "x", "external_ref": "k8s:a#b" }),
+        ),
+        (
+            reqwest::Method::PUT,
+            "/admin/secrets/x",
+            json!({ "value": "v" }),
+        ),
+        (reqwest::Method::DELETE, "/admin/secrets/x", json!({})),
+    ];
+    // No token.
+    for (m, p, body) in &calls {
+        let r = w
+            .http
+            .request(m.clone(), w.url(p))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{m} {p} without a token");
+    }
+    // A logged-in user with no admin:secrets grant.
+    insert_local_user(&w.pool, "nobody", PW).await;
+    let t = http_login(w.addr, "nobody", PW).await;
+    for (m, p, body) in &calls {
+        let r = w
+            .http
+            .request(m.clone(), w.url(p))
+            .bearer_auth(&t)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{m} {p} without the grant");
+    }
+    assert!(
+        w.writer.calls().is_empty(),
+        "a refused call never reaches the writer"
+    );
+    // Positive control: the same requests succeed for the granted admin.
+    assert_eq!(w.put("x", "v").await.status(), 200);
+    assert_eq!(w.register("y", "k8s:a#b").await.status(), 201);
+}
+
+#[tokio::test]
+async fn the_file_backend_answers_backend_read_only_and_writes_no_metadata() {
+    let w = world_with(FakeSecretWriter::read_only(), cfg(BackendKind::File)).await;
+    let r = w.put("acme-key", SENTINEL).await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(r.text().await.unwrap(), "backend_read_only");
+    assert_eq!(w.meta_rows().await, 0);
+}
+
+#[tokio::test]
+async fn an_unavailable_store_is_503_and_changes_nothing() {
+    let w = world().await;
+    assert_eq!(w.put("keep", "v1").await.status(), 200);
+    w.writer
+        .set_failure(Some(SecretWriteError::Unavailable("vault down".into())));
+    let r = w.put("keep", "v2").await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.text().await.unwrap(), "secret_store_unavailable");
+    let listed = w.list().await;
+    assert_eq!(
+        listed["shared"][0]["version"], 1,
+        "the metadata still says v1"
+    );
+
+    let d = w.delete("keep").await;
+    assert_eq!(d.status(), 503);
+    assert_eq!(
+        w.meta_rows().await,
+        1,
+        "a failed backend delete leaves the metadata row for a retry"
+    );
+    w.writer.set_failure(None);
+    assert_eq!(w.delete("keep").await.status(), 204);
+}
+
+#[tokio::test]
+async fn a_refusing_broker_is_a_502_with_a_fixed_body() {
+    let w = world().await;
+    // A distinct marker: this detail is (correctly) logged, so it must not be the value sentinel the P9 log assertion greps for.
+    const DETAIL: &str = "broker-refusal-detail-marker";
+    w.writer
+        .set_failure(Some(SecretWriteError::Refused(DETAIL.to_string())));
+    let r = w.put("k", "v").await;
+    assert_eq!(r.status(), 502);
+    let body = r.text().await.unwrap();
+    assert!(
+        !body.contains(DETAIL),
+        "the broker's detail text stays in the log: {body}"
+    );
+}
+
+#[tokio::test]
+async fn external_refs_are_registered_listed_and_deleted_without_touching_the_writer() {
+    let w = world().await;
+    let r = w.register("db-pat", "k8s:acme-creds#token").await;
+    assert_eq!(r.status(), 201);
+    let listed = w.list().await;
+    assert_eq!(listed["shared"][0]["mode"], "external");
+    assert_eq!(listed["shared"][0]["external_ref"], "k8s:acme-creds#token");
+    // Re-registering an external pointer updates it.
+    assert_eq!(w.register("db-pat", "k8s:other#token").await.status(), 200);
+    assert_eq!(
+        w.list().await["shared"][0]["external_ref"],
+        "k8s:other#token"
+    );
+    assert_eq!(w.delete("db-pat").await.status(), 204);
+    assert!(
+        w.writer.calls().is_empty(),
+        "KubeClaw never writes or deletes a value it does not own: {:?}",
+        w.writer.calls()
+    );
+    assert_eq!(w.meta_rows().await, 0);
+}
+
+#[tokio::test]
+async fn p5_vault_ref_into_managed_area_refused_at_register() {
+    let w = world_with(FakeSecretWriter::new(), cfg(BackendKind::Vault)).await;
+    // Traversal never reaches the area check: the broker's parser refuses it as malformed (a 400 as well).
+    assert_eq!(
+        w.register("stolen", "vault:secret/team/../kubeclaw/shared/x#value")
+            .await
+            .status(),
+        400
+    );
+    for bad in [
+        "vault:secret/kubeclaw/shared/other#value",
+        "vault:secret/kubeclaw/users/00000000-0000-0000-0000-000000000001/k#value",
+        "vault:secret/KubeClaw/shared/other#value",
+        "vault:secret/data/kubeclaw/shared/other#value",
+    ] {
+        let r = w.register("stolen", bad).await;
+        assert_eq!(r.status(), 400, "{bad}");
+        assert_eq!(
+            r.text().await.unwrap(),
+            "external reference points into the managed secret area"
+        );
+    }
+    assert_eq!(w.meta_rows().await, 0);
+    assert_eq!(
+        w.register("fine", "vault:secret/team/acme#token")
+            .await
+            .status(),
+        201,
+        "positive control: a reference outside the area registers"
+    );
+}
+
+#[tokio::test]
+async fn a_reference_the_active_backend_cannot_read_is_refused() {
+    let w = world().await; // kubernetes backend
+    let r = w.register("x", "vault:secret/team/acme#token").await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.text().await.unwrap(),
+        "external reference kind does not match the configured secret backend"
+    );
+    assert_eq!(w.register("x", "garbage").await.status(), 400);
+}
+
+#[tokio::test]
+async fn managed_and_external_do_not_overwrite_each_other() {
+    let w = world().await;
+    assert_eq!(w.put("m", "v").await.status(), 200);
+    assert_eq!(w.register("m", "k8s:a#b").await.status(), 409);
+    assert_eq!(w.register("e", "k8s:a#b").await.status(), 201);
+    assert_eq!(w.put("e", "v").await.status(), 409);
+    assert!(!w.writer.contains(None, "e"));
+}
+
+#[tokio::test]
+async fn delete_is_refused_while_a_service_references_the_secret() {
+    let w = world().await;
+    assert_eq!(w.put("acme-key", "v").await.status(), 200);
+    sqlx::query(
+        "INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, shared_secret, status, created_by, created_at, updated_at) \
+         VALUES ($1, 'acme', NULL, 'shared', 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, 'acme-key', 'active', 'test', now(), now())",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let r = w.delete("acme-key").await;
+    assert_eq!(r.status(), 409);
+    assert!(w.writer.contains(None, "acme-key"), "nothing was deleted");
+    assert_eq!(w.meta_rows().await, 1);
+    sqlx::query("DELETE FROM service")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(w.delete("acme-key").await.status(), 204);
+}
+
+#[tokio::test]
+async fn value_size_bounds_and_names_are_validated_before_the_writer() {
+    let w = world().await;
+    assert_eq!(w.put("k", "").await.status(), 400);
+    assert_eq!(w.put("k", &"a".repeat(8193)).await.status(), 400);
+    assert_eq!(
+        w.put("k", &"a".repeat(8192)).await.status(),
+        200,
+        "8192 bytes is the maximum"
+    );
+    for bad in ["Upper", "has.dot", "-lead", "a b", &"a".repeat(64)] {
+        let r = w.put(bad, "v").await;
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+    let r = w
+        .http
+        .put(w.url("/admin/secrets/extra"))
+        .bearer_auth(&w.token)
+        .json(&json!({ "value": "v", "binding": { "host": "x", "port": 1 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        400,
+        "unknown fields (a shared write forbids a binding) are refused"
+    );
+    assert_eq!(
+        w.writer.calls().len(),
+        1,
+        "only the one valid write reached the writer"
+    );
+}
+
+#[tokio::test]
+async fn a_multi_line_value_is_stored_verbatim() {
+    let w = world().await;
+    let pem = "-----BEGIN KEY-----\nabc\ndef\n-----END KEY-----\n";
+    assert_eq!(w.put("pem", pem).await.status(), 200);
+    assert_eq!(
+        w.writer.held_sha256(None, "pem"),
+        Some(FakeSecretWriter::fingerprint(pem))
+    );
+}
+
+#[tokio::test]
+async fn mutations_write_audit_rows_without_the_value() {
+    let w = world().await;
+    assert_eq!(w.put("acme-key", SENTINEL).await.status(), 200);
+    assert_eq!(w.register("ext", "k8s:a#b").await.status(), 201);
+    assert_eq!(w.delete("acme-key").await.status(), 204);
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT verb, resource, verdict, reason FROM authz_audit WHERE verb = 'admin' AND resource LIKE 'secret:%' ORDER BY id",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0].1, "secret:shared:acme-key");
+    assert!(rows[0].3.starts_with("put"), "{rows:?}");
+    assert_eq!(rows[1].1, "secret:shared:ext");
+    assert!(rows[1].3.starts_with("register"), "{rows:?}");
+    assert_eq!(rows[2].1, "secret:shared:acme-key");
+    assert!(rows[2].3.starts_with("delete"), "{rows:?}");
+    assert!(!format!("{rows:?}").contains(SENTINEL));
+}
+
+/// P9: no route response, error body, audit row or log line carries a value.
+#[tokio::test]
+async fn p9_no_route_response_or_log_line_carries_the_value() {
+    let w = world().await;
+    let mut bodies = Vec::new();
+    for r in [
+        w.put("p9-key", SENTINEL).await,
+        w.put("p9-key", SENTINEL).await,
+        w.put("Bad Name", SENTINEL).await,
+        w.register("p9-ext", "k8s:a#b").await,
+    ] {
+        bodies.push(r.text().await.unwrap());
+    }
+    bodies.push(w.list().await.to_string());
+    w.writer
+        .set_failure(Some(SecretWriteError::Unavailable("down".into())));
+    bodies.push(w.put("p9-key", SENTINEL).await.text().await.unwrap());
+    bodies.push(w.delete("p9-key").await.text().await.unwrap());
+    for b in &bodies {
+        assert!(
+            !b.contains(SENTINEL),
+            "a response body carried the value: {b}"
+        );
+    }
+    let log = String::from_utf8_lossy(&shared_log_buf().lock().unwrap()).to_string();
+    assert!(
+        log.contains("admin secret put"),
+        "positive control: the put log line was captured"
+    );
+    assert!(!log.contains(SENTINEL), "a log line carried the value");
+}

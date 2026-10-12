@@ -18,6 +18,7 @@ pub mod net;
 pub mod principal_claims;
 pub mod quota;
 pub mod schedule;
+pub mod secrets;
 pub mod task;
 pub mod turn;
 pub mod workspace_frame;

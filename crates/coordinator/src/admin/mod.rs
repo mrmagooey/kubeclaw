@@ -38,6 +38,7 @@ mod registry_routes;
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 mod schedule_routes;
+mod secret_routes;
 mod service_principal;
 mod service_token_routes;
 mod task_routes;
@@ -219,6 +220,10 @@ pub struct AdminState {
     pub kubeclaw_namespace: String,
     /// G6c: reset on a changed PUT, forgotten on DELETE; the GET routes read the TABLE.
     pub health: crate::capability::health::CapabilityHealth,
+    /// How `/admin/secrets` reaches a stored secret value. `UnconfiguredSecretWriter` (fails closed) until `with_secrets`.
+    pub secret_writer: Arc<dyn crate::secrets::writer::SecretWriter>,
+    /// The coordinator's secret-backend view (backend kind, managed Vault area).
+    pub secrets: Arc<crate::secrets::SecretsConfig>,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -249,12 +254,25 @@ impl AdminState {
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             kubeclaw_namespace: "kubeclaw".to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
+            secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
+            secrets: Arc::new(crate::secrets::SecretsConfig::default()),
         }
     }
 
     /// G6c: the live capability health handle (`main` passes the one the turn loop and the prober share).
     pub fn with_health(mut self, health: crate::capability::health::CapabilityHealth) -> Self {
         self.health = health;
+        self
+    }
+
+    /// Installs the broker-backed writer and the backend view (`main`), or a fake writer (tests).
+    pub fn with_secrets(
+        mut self,
+        writer: Arc<dyn crate::secrets::writer::SecretWriter>,
+        config: Arc<crate::secrets::SecretsConfig>,
+    ) -> Self {
+        self.secret_writer = writer;
+        self.secrets = config;
         self
     }
 
@@ -392,6 +410,14 @@ fn router_routes() -> Router<Arc<AdminState>> {
             put(quota_routes::put_quota_route)
                 .get(quota_routes::list_quota_route)
                 .delete(quota_routes::delete_quota_route),
+        )
+        .route(
+            "/admin/secrets",
+            get(secret_routes::list_secrets_route).post(secret_routes::register_secret_route),
+        )
+        .route(
+            "/admin/secrets/:name",
+            put(secret_routes::put_secret_route).delete(secret_routes::delete_secret_route),
         )
         .route(
             "/admin/schedules",

@@ -121,6 +121,10 @@ enum Command {
     /// Inspect and recover channel identities whose device identity changed (G7). Requires
     /// admin:users.
     Identity(IdentityArgs),
+    /// Manage SHARED secrets (operator): `set` stores a managed value in the configured secret backend, `register` points at an
+    /// external value somebody else owns, `rm` removes either, `ls` lists metadata. Requires admin:secrets. The value is read from
+    /// stdin or a file, NEVER from argv, and no command ever prints it.
+    Secret(SecretArgs),
     /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
@@ -580,6 +584,53 @@ enum QuotaAction {
 }
 
 #[derive(Args)]
+struct SecretArgs {
+    #[command(subcommand)]
+    action: SecretAction,
+}
+
+/// Exactly one value source. Neither is argv: a value on the command line is readable via `ps` and `/proc/<pid>/cmdline`.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct SecretValueSource {
+    /// Read the value from stdin (one trailing newline is trimmed; inner whitespace and newlines are kept, e.g. a PEM).
+    #[arg(long)]
+    from_stdin: bool,
+    /// Read the value from a file (one trailing newline is trimmed).
+    #[arg(long, value_name = "PATH")]
+    from_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// Store (or rotate) a managed shared secret. Answers `backend_read_only` when KUBECLAW_SECRET_BACKEND=file.
+    Set {
+        /// Secret name: ^[a-z0-9][a-z0-9_-]{0,62}$
+        name: String,
+        #[command(flatten)]
+        source: SecretValueSource,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Register an external reference (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`); KubeClaw never writes or deletes it.
+    Register {
+        name: String,
+        #[arg(long = "ref", value_name = "REF")]
+        external_ref: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a secret (managed: also deleted from the backend; external: only the pointer). Refused while a service uses it.
+    Rm {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List secret metadata (never values).
+    Ls(TokenArg),
+}
+
+#[derive(Args)]
 struct GroupArgs {
     #[command(subcommand)]
     action: GroupAction,
@@ -996,6 +1047,55 @@ fn quota_subject_request(
         body["refill_per_second"] = serde_json::json!(refill_per_second);
     }
     body
+}
+
+/// The largest value `PUT /admin/secrets/:name` accepts (mirrors `admin::secret_routes::MAX_SECRET_VALUE_BYTES`); checked here only
+/// to fail before sending.
+const MAX_SECRET_VALUE_BYTES: usize = 8192;
+
+/// Trims exactly one trailing newline (`\n` or `\r\n`) and nothing else, so a multi-line PEM keeps its inner newlines. Refuses an
+/// empty value and one over 8192 bytes. The result is `Zeroizing` so the CLI does not leave the value in freed memory.
+fn secret_value_from(raw: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let trimmed = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw);
+    anyhow::ensure!(!trimmed.is_empty(), "the secret value is empty");
+    anyhow::ensure!(
+        trimmed.len() <= MAX_SECRET_VALUE_BYTES,
+        "the secret value is longer than {MAX_SECRET_VALUE_BYTES} bytes"
+    );
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+fn read_secret_value(source: &SecretValueSource) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let raw = if source.from_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        zeroize::Zeroizing::new(buf)
+    } else {
+        let path = source
+            .from_file
+            .as_ref()
+            .expect("clap's required ArgGroup guarantees exactly one value source");
+        zeroize::Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading the secret value from {}", path.display()))?,
+        )
+    };
+    secret_value_from(&raw)
+}
+
+/// Explains the two answers specific to the secret routes; everything else is `rbac_error_message`. A body is never echoed
+/// verbatim for these codes, so a hostile coordinator answer cannot smuggle text into the operator's terminal.
+fn secret_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::CONFLICT && body.trim() == "backend_read_only" {
+        "the configured secret backend is read-only (KUBECLAW_SECRET_BACKEND=file): use `secret register` for an external reference, or switch the backend".to_string()
+    } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        "the secret store is unavailable; nothing was changed".to_string()
+    } else {
+        rbac_error_message(status, body)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1874,6 +1974,74 @@ async fn run() -> anyhow::Result<()> {
                     let body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
+            }
+        },
+        Command::Secret(SecretArgs { action }) => match action {
+            SecretAction::Set {
+                name,
+                source,
+                token: TokenArg { token },
+            } => {
+                let value = read_secret_value(&source)?;
+                let resp = client
+                    .put(admin_url(&cli.url, &["secrets", &name])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "value": value.as_str() }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&body)?;
+                println!("stored {name} version {}", parsed["version"]);
+            }
+            SecretAction::Register {
+                name,
+                external_ref,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["secrets"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "name": name, "external_ref": external_ref }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+                println!("registered {name}");
+            }
+            SecretAction::Rm {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["secrets", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+            }
+            SecretAction::Ls(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["secrets"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
         Command::Group(GroupArgs { action }) => match action {
@@ -3280,5 +3448,163 @@ mod tests {
         ] {
             assert!(service_token_output("docs", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn secret_set_takes_the_value_only_from_stdin_or_a_file_never_argv() {
+        // Exactly one source.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--from-stdin",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--from-file",
+            "/tmp/v",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--token",
+            "t",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--from-stdin",
+            "--from-file",
+            "/tmp/v",
+            "--token",
+            "t",
+        ])
+        .is_err());
+        // There is no way to put the value in argv.
+        for flag in ["--value", "--secret", "--password"] {
+            assert!(
+                Cli::try_parse_from([
+                    "kubeclaw-admin",
+                    "--url",
+                    "http://x",
+                    "secret",
+                    "set",
+                    "acme-key",
+                    flag,
+                    "sk-1",
+                    "--token",
+                    "t",
+                ])
+                .is_err(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_register_rm_and_ls_parse() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "register",
+            "db",
+            "--ref",
+            "k8s:a#b",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "register",
+            "db",
+            "--token",
+            "t",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "rm",
+            "db",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "ls",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn secret_value_trims_exactly_one_trailing_newline_and_keeps_inner_whitespace() {
+        assert_eq!(secret_value_from("abc\n").unwrap().as_str(), "abc");
+        assert_eq!(secret_value_from("abc\r\n").unwrap().as_str(), "abc");
+        assert_eq!(secret_value_from("abc\n\n").unwrap().as_str(), "abc\n");
+        assert_eq!(
+            secret_value_from("-----BEGIN-----\nline\n-----END-----\n")
+                .unwrap()
+                .as_str(),
+            "-----BEGIN-----\nline\n-----END-----"
+        );
+        assert_eq!(secret_value_from(" a b ").unwrap().as_str(), " a b ");
+        assert!(secret_value_from("").is_err());
+        assert!(secret_value_from("\n").is_err());
+        assert!(secret_value_from(&"a".repeat(8193)).is_err());
+        assert!(secret_value_from(&"a".repeat(8192)).is_ok());
+    }
+
+    #[test]
+    fn secret_error_messages_name_the_cause_and_never_echo_a_body_verbatim() {
+        let ro = secret_error_message(reqwest::StatusCode::CONFLICT, "backend_read_only");
+        assert!(ro.contains("read-only"), "{ro}");
+        assert!(ro.contains("register"), "{ro}");
+        let down = secret_error_message(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "secret_store_unavailable",
+        );
+        assert!(down.contains("unavailable"), "{down}");
+        // Anything else falls through to the shared mapping.
+        assert_eq!(
+            secret_error_message(reqwest::StatusCode::NOT_FOUND, ""),
+            rbac_error_message(reqwest::StatusCode::NOT_FOUND, "")
+        );
     }
 }

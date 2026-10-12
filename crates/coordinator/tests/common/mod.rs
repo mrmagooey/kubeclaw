@@ -5,6 +5,8 @@ use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::secrets::writer::SecretWriter;
+use kubeclaw_coordinator::secrets::SecretsConfig;
 use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::{PolicyEngine, SqlPolicyEngine};
@@ -398,6 +400,37 @@ pub async fn spawn_admin_server_with_policy(
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     )
     .await
+}
+
+/// Like `spawn_admin_server`, but the secret routes write through `writer` and read `config` (Task 6).
+pub async fn spawn_admin_server_with_secrets(
+    pool: PgPool,
+    writer: Arc<dyn SecretWriter>,
+    config: SecretsConfig,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(Catalog::default()),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_secrets(writer, Arc::new(config)),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
 }
 
 async fn admin_server(
