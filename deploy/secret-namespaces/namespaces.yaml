@@ -1,0 +1,18 @@
+# Managed secrets: written by the broker (kubeclaw-secrets) -- one Secret per secret, named
+# kcs-<hex16>. External secrets: created and owned by someone else (kubeclaw-secrets-external),
+# the broker may only `get` them. No workload ever runs in either namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubeclaw-secrets
+  labels:
+    kubeclaw.io/secret-store: managed
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubeclaw-secrets-external
+  labels:
+    kubeclaw.io/secret-store: external
+    pod-security.kubernetes.io/enforce: restricted

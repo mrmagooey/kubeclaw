@@ -10,6 +10,8 @@ resources:
   - channel-web.yaml
   - channel-device.yaml
   - fake-public-dns.yaml
+components:
+  - ../../deploy/components/secret-backend-kubernetes
 patches:
   - target:
       kind: Namespace

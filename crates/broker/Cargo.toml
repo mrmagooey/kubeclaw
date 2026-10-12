@@ -91,6 +91,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 # promoted to a direct dependency for the same reason as the three above.
 http-body-util = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Task 2 (secret backends): the Kubernetes-Secrets backend talks to the apiserver with the
+# in-cluster ServiceAccount. Exactly the coordinator's feature set minus "ws": `rustls-tls`
+# pulls hyper-rustls with the `ring` provider only (kube-client's own `aws-lc-rs` feature stays
+# off), so the broker's normal dependency graph still links ONE crypto provider (see the
+# Gate-6 comment above `tokio-rustls`).
+kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls"] }
+k8s-openapi = { version = "0.23", features = ["latest"] }
 
 [features]
 # D3 W16: gates the ONE constructor
@@ -106,7 +113,9 @@ libc = "0.2"
 # shutdown.rs unit tests use tokio's paused clock (no real 20 s waits).
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+# no-provider: the default `tls-rustls` feature adds aws-lc-rs, which unions onto rustls in test builds
+# and makes the spawned broker binary panic when kube builds its TLS config (Task 2 boot test).
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 rcgen = "0.13"
 # D3: tests/websocket.rs's own WS-echo upstream (axum::extract::ws) needs
 # axum's `ws` feature -- test-only, like the dev-dependency edges below:

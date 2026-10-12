@@ -1,0 +1,1041 @@
+//! `KubernetesSecretStore`: the Kubernetes-Secrets backend of the broker's `SecretStore`
+//! (docs/specs/2026-10-10-v2-secret-backends.md §4.1).
+//!
+//! * **Managed** secrets live in the fixed namespace [`MANAGED_NAMESPACE`], one `Secret` per
+//!   secret, named `kcs-<hex16(sha256(owner ‖ 0x00 ‖ key))>` ([`k8s_object_name`]). The object
+//!   carries `kubeclaw.io/secret-owner` (`shared` | the user uuid) and
+//!   `app.kubernetes.io/managed-by=kubeclaw-broker` labels and `kubeclaw.io/secret-key` /
+//!   `kubeclaw.io/secret-version` annotations; data keys are `value` and, for user secrets,
+//!   `host` and `port` (the host binding). Every read and write re-checks those labels against
+//!   the owner and key the BROKER derived, so an object that was swapped or copied out of band
+//!   is `Denied`, not served (P4).
+//! * **External** secrets (`k8s:<name>#<key>`) are read from the fixed namespace
+//!   [`EXTERNAL_NAMESPACE`] only, read-only (`put`/`delete` are `Denied` without any apiserver
+//!   call). The namespace is a constant: no ref, token or environment variable can name
+//!   another one (P5).
+//! * `SecretLocator::File` and `ExternalRef::Vault` are `Denied`: Task 1's selector routes
+//!   legacy `file` locators to `FileSecretStore`, and a Vault ref is never meaningful here.
+//!
+//! The apiserver client is this store's own `kube::Client`. It deliberately does not share the
+//! broker's upstream client, whose resolver denies the API server address.
+//!
+//! Accepted residual (also in the plan): `k8s-openapi` stores `ByteString(Vec<u8>)` and
+//! hyper/kube buffer request and response bytes; those copies are not zeroed. Everything this
+//! module owns is `Zeroizing`, and values are moved (not cloned) out of the response object.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::ByteString;
+use kube::api::{Api, DeleteParams, PostParams};
+use zeroize::Zeroizing;
+
+use super::{
+    k8s_object_name, ExternalRef, HostBinding, SecretError, SecretLocator, SecretOwner,
+    SecretStore, StoredSecret,
+};
+
+/// Namespace of every managed (broker-written) secret. Fixed.
+pub const MANAGED_NAMESPACE: &str = "kubeclaw-secrets";
+/// Namespace external (`k8s:` ref) secrets are read from. Fixed, read-only.
+pub const EXTERNAL_NAMESPACE: &str = "kubeclaw-secrets-external";
+
+const LABEL_OWNER: &str = "kubeclaw.io/secret-owner";
+const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
+const MANAGED_BY: &str = "kubeclaw-broker";
+const ANNOTATION_VERSION: &str = "kubeclaw.io/secret-version";
+const ANNOTATION_KEY: &str = "kubeclaw.io/secret-key";
+const DATA_VALUE: &str = "value";
+const DATA_HOST: &str = "host";
+const DATA_PORT: &str = "port";
+/// Upper bound on a managed key (the object name is a hash, so any key is a valid name; this
+/// only bounds the annotation).
+const MAX_KEY_LEN: usize = 256;
+
+pub struct KubernetesSecretStore {
+    client: kube::Client,
+}
+
+impl KubernetesSecretStore {
+    pub fn new(client: kube::Client) -> Self {
+        Self { client }
+    }
+
+    /// Builds the client from the standard inference chain (`KUBECONFIG`, then the in-cluster
+    /// ServiceAccount). No apiserver call is made here: a down apiserver is reported per request
+    /// as `Unavailable`, and the broker still boots (it serves its static catalog meanwhile).
+    pub async fn connect() -> anyhow::Result<Self> {
+        let client = kube::Client::try_default().await.map_err(|e| {
+            anyhow::anyhow!(
+                "building the Kubernetes client for KUBECLAW_SECRET_BACKEND=kubernetes \
+                 (is the broker's ServiceAccount token mounted?): {e}"
+            )
+        })?;
+        Ok(Self::new(client))
+    }
+
+    fn managed_api(&self) -> Api<Secret> {
+        Api::namespaced(self.client.clone(), MANAGED_NAMESPACE)
+    }
+
+    fn external_api(&self) -> Api<Secret> {
+        Api::namespaced(self.client.clone(), EXTERNAL_NAMESPACE)
+    }
+}
+
+fn owner_label(owner: &SecretOwner) -> String {
+    match owner {
+        SecretOwner::Shared => "shared".to_string(),
+        SecretOwner::User(u) => u.to_string(),
+    }
+}
+
+fn check_managed_key(key: &str) -> Result<(), SecretError> {
+    if key.is_empty() || key.len() > MAX_KEY_LEN || key.contains('\0') {
+        return Err(SecretError::Denied);
+    }
+    Ok(())
+}
+
+/// A user secret must carry a usable binding; a shared secret must carry none. Defence in depth
+/// for P3: the internal endpoint (Task 4) enforces the same shape, this store enforces it again.
+fn check_write_shape(
+    owner: &SecretOwner,
+    binding: &Option<HostBinding>,
+) -> Result<(), SecretError> {
+    match (owner, binding) {
+        (SecretOwner::Shared, None) => Ok(()),
+        (SecretOwner::User(_), Some(b)) if !b.host.is_empty() && b.port != 0 => Ok(()),
+        _ => Err(SecretError::Denied),
+    }
+}
+
+/// RFC 1123 subdomain: the only shape a real Secret name can have.
+fn is_dns1123_subdomain(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// A valid key inside `Secret.data`: `[-._a-zA-Z0-9]+`, at most 253 bytes, not `.` or `..`.
+fn is_secret_data_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn map_kube_err(e: kube::Error) -> SecretError {
+    // Fixed strings only: nothing from the apiserver's message or the request is echoed.
+    match e {
+        kube::Error::Api(status) => {
+            SecretError::Unavailable(format!("kubernetes api answered status {}", status.code))
+        }
+        _ => SecretError::Unavailable("kubernetes api unreachable".to_string()),
+    }
+}
+
+/// The object must be one this store wrote for exactly this owner and key.
+fn ensure_ours(obj: &Secret, owner: &SecretOwner, key: &str) -> Result<(), SecretError> {
+    let labels = obj.metadata.labels.as_ref().ok_or(SecretError::Denied)?;
+    let annotations = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .ok_or(SecretError::Denied)?;
+    let managed_by_us = labels.get(LABEL_MANAGED_BY).map(String::as_str) == Some(MANAGED_BY);
+    let owner_matches =
+        labels.get(LABEL_OWNER).map(String::as_str) == Some(owner_label(owner).as_str());
+    let key_matches = annotations.get(ANNOTATION_KEY).map(String::as_str) == Some(key);
+    if managed_by_us && owner_matches && key_matches {
+        Ok(())
+    } else {
+        Err(SecretError::Denied)
+    }
+}
+
+fn stored_version(obj: &Secret) -> Result<u64, SecretError> {
+    let raw = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANNOTATION_VERSION))
+        .ok_or_else(|| {
+            SecretError::Unavailable("managed secret has no version annotation".to_string())
+        })?;
+    raw.parse::<u64>().map_err(|_| {
+        SecretError::Unavailable("managed secret has a malformed version annotation".to_string())
+    })
+}
+
+/// `Some` only when BOTH `host` and `port` are present and well formed. Anything else is
+/// `None`, which the broker's binding check (Task 5) treats as a mismatch: failing closed.
+fn binding_from_data(data: &BTreeMap<String, ByteString>) -> Option<HostBinding> {
+    let host = String::from_utf8(data.get(DATA_HOST)?.0.clone()).ok()?;
+    let port = String::from_utf8(data.get(DATA_PORT)?.0.clone())
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(HostBinding { host, port })
+}
+
+/// Moves one field out of the response (no clone) as a `Zeroizing<String>`.
+fn take_field(
+    data: &mut BTreeMap<String, ByteString>,
+    field: &str,
+) -> Result<Option<Zeroizing<String>>, SecretError> {
+    let Some(bytes) = data.remove(field) else {
+        return Ok(None);
+    };
+    let s = String::from_utf8(bytes.0)
+        .map_err(|_| SecretError::Unavailable("stored secret is not valid UTF-8".to_string()))?;
+    Ok(Some(Zeroizing::new(s)))
+}
+
+fn build_secret(
+    name: &str,
+    owner: &SecretOwner,
+    key: &str,
+    v: &StoredSecret,
+    version: u64,
+    resource_version: Option<String>,
+) -> Secret {
+    let mut data = BTreeMap::new();
+    data.insert(
+        DATA_VALUE.to_string(),
+        ByteString(v.value.as_bytes().to_vec()),
+    );
+    if let Some(b) = &v.binding {
+        data.insert(
+            DATA_HOST.to_string(),
+            ByteString(b.host.clone().into_bytes()),
+        );
+        data.insert(
+            DATA_PORT.to_string(),
+            ByteString(b.port.to_string().into_bytes()),
+        );
+    }
+    Secret {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            labels: Some(BTreeMap::from([
+                (LABEL_OWNER.to_string(), owner_label(owner)),
+                (LABEL_MANAGED_BY.to_string(), MANAGED_BY.to_string()),
+            ])),
+            annotations: Some(BTreeMap::from([
+                (ANNOTATION_VERSION.to_string(), version.to_string()),
+                (ANNOTATION_KEY.to_string(), key.to_string()),
+            ])),
+            resource_version,
+            ..Default::default()
+        },
+        type_: Some("Opaque".to_string()),
+        data: Some(data),
+        ..Default::default()
+    }
+}
+
+#[async_trait]
+impl SecretStore for KubernetesSecretStore {
+    async fn get(&self, r: &SecretLocator) -> Result<StoredSecret, SecretError> {
+        match r {
+            SecretLocator::Managed { owner, key } => {
+                check_managed_key(key)?;
+                let name = k8s_object_name(owner, key);
+                let obj = self
+                    .managed_api()
+                    .get_opt(&name)
+                    .await
+                    .map_err(map_kube_err)?
+                    .ok_or(SecretError::NotFound)?;
+                ensure_ours(&obj, owner, key)?;
+                let Some(mut data) = obj.data else {
+                    return Err(SecretError::NotFound);
+                };
+                let binding = match owner {
+                    SecretOwner::User(_) => binding_from_data(&data),
+                    SecretOwner::Shared => None,
+                };
+                let value = take_field(&mut data, DATA_VALUE)?.ok_or(SecretError::NotFound)?;
+                if value.is_empty() {
+                    return Err(SecretError::NotFound);
+                }
+                Ok(StoredSecret { value, binding })
+            }
+            SecretLocator::External(ExternalRef::K8s { name, key }) => {
+                if !is_dns1123_subdomain(name) || !is_secret_data_key(key) {
+                    return Err(SecretError::Denied);
+                }
+                let obj = self
+                    .external_api()
+                    .get_opt(name)
+                    .await
+                    .map_err(map_kube_err)?
+                    .ok_or(SecretError::NotFound)?;
+                let Some(mut data) = obj.data else {
+                    return Err(SecretError::NotFound);
+                };
+                let raw = take_field(&mut data, key)?.ok_or(SecretError::NotFound)?;
+                // Same convention as FileSecretStore: a Secret created with
+                // `kubectl create secret --from-file` usually ends in a newline.
+                let value = Zeroizing::new(raw.trim_end_matches('\n').to_string());
+                if value.is_empty() {
+                    return Err(SecretError::NotFound);
+                }
+                Ok(StoredSecret {
+                    value,
+                    binding: None,
+                })
+            }
+            SecretLocator::External(ExternalRef::Vault { .. }) | SecretLocator::File { .. } => {
+                Err(SecretError::Denied)
+            }
+        }
+    }
+
+    async fn put(&self, r: &SecretLocator, v: &StoredSecret) -> Result<u64, SecretError> {
+        let SecretLocator::Managed { owner, key } = r else {
+            return Err(SecretError::Denied);
+        };
+        check_managed_key(key)?;
+        check_write_shape(owner, &v.binding)?;
+        let name = k8s_object_name(owner, key);
+        let api = self.managed_api();
+        let existing = api.get_opt(&name).await.map_err(map_kube_err)?;
+        match existing {
+            None => {
+                let body = build_secret(&name, owner, key, v, 1, None);
+                api.create(&PostParams::default(), &body)
+                    .await
+                    .map_err(map_kube_err)?;
+                Ok(1)
+            }
+            Some(current) => {
+                ensure_ours(&current, owner, key)?;
+                let version = stored_version(&current)?.checked_add(1).ok_or_else(|| {
+                    SecretError::Unavailable("secret version counter overflow".to_string())
+                })?;
+                // Optimistic concurrency: the replace carries the resourceVersion we read, so a
+                // concurrent writer turns this into a 409 (Unavailable) rather than a lost update.
+                let body = build_secret(
+                    &name,
+                    owner,
+                    key,
+                    v,
+                    version,
+                    current.metadata.resource_version.clone(),
+                );
+                api.replace(&name, &PostParams::default(), &body)
+                    .await
+                    .map_err(map_kube_err)?;
+                Ok(version)
+            }
+        }
+    }
+
+    async fn delete(&self, r: &SecretLocator) -> Result<(), SecretError> {
+        let SecretLocator::Managed { owner, key } = r else {
+            return Err(SecretError::Denied);
+        };
+        check_managed_key(key)?;
+        let name = k8s_object_name(owner, key);
+        let api = self.managed_api();
+        // Never delete an object this store did not write for this owner and key.
+        let Some(current) = api.get_opt(&name).await.map_err(map_kube_err)? else {
+            return Ok(()); // already gone: delete is idempotent (the reaper retries)
+        };
+        ensure_ours(&current, owner, key)?;
+        match api.delete(&name, &DeleteParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+            Err(e) => Err(map_kube_err(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::http::{Method, Request, Response};
+    use base64::Engine;
+    use http_body_util::{BodyExt, Full};
+    use serde_json::{json, Value};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    // ---- a stateful fake apiserver behind `kube::Client::new(service, ns)` ----------------
+
+    /// What the next apiserver call does instead of being served normally. `Pass` lets one call
+    /// through unchanged so a failure can be aimed at the SECOND call of a get-then-write.
+    enum Failure {
+        Pass,
+        Status(u16, &'static str),
+        Transport,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        /// (namespace, name) -> the Secret as JSON, exactly as a real apiserver would hold it.
+        objects: Mutex<BTreeMap<(String, String), Value>>,
+        /// (method, path) of every call, in order, failures included.
+        calls: Mutex<Vec<(String, String)>>,
+        failures: Mutex<VecDeque<Failure>>,
+        resource_version: AtomicU64,
+    }
+
+    impl FakeState {
+        fn stored(&self, ns: &str, name: &str) -> Option<Value> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(&(ns.to_string(), name.to_string()))
+                .cloned()
+        }
+        fn put_raw(&self, ns: &str, name: &str, obj: Value) {
+            self.objects
+                .lock()
+                .unwrap()
+                .insert((ns.to_string(), name.to_string()), obj);
+        }
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn fail_next(&self, f: Failure) {
+            self.failures.lock().unwrap().push_back(f);
+        }
+    }
+
+    fn json_response(code: u16, body: &Value) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .expect("building the fake apiserver response")
+    }
+
+    /// A `metav1.Status` failure. `kube::Api::get_opt` maps ONLY `reason == "NotFound"` to
+    /// `Ok(None)`, so the reason string matters.
+    fn status_response(code: u16, reason: &str) -> Response<Full<Bytes>> {
+        json_response(
+            code,
+            &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                    "message": "fake apiserver", "reason": reason, "code": code}),
+        )
+    }
+
+    fn stamp(state: &FakeState, obj: &mut Value, ns: &str) {
+        let rv = state.resource_version.fetch_add(1, Ordering::SeqCst) + 1;
+        obj["apiVersion"] = json!("v1");
+        obj["kind"] = json!("Secret");
+        obj["metadata"]["namespace"] = json!(ns);
+        obj["metadata"]["resourceVersion"] = json!(rv.to_string());
+    }
+
+    /// Serves `/api/v1/namespaces/{ns}/secrets[/{name}]` for GET / POST / PUT / DELETE with
+    /// resourceVersion optimistic concurrency on PUT, like the real apiserver.
+    fn handle(
+        state: &FakeState,
+        method: &Method,
+        path: &str,
+        body: &[u8],
+    ) -> Response<Full<Bytes>> {
+        let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if segs.len() < 5
+            || segs[0] != "api"
+            || segs[1] != "v1"
+            || segs[2] != "namespaces"
+            || segs[4] != "secrets"
+        {
+            return status_response(404, "NotFound");
+        }
+        let ns = segs[3].to_string();
+        let name = segs.get(5).map(|s| s.to_string());
+        let mut objects = state.objects.lock().unwrap();
+        match (method.as_str(), name) {
+            ("GET", Some(n)) => match objects.get(&(ns, n)) {
+                Some(o) => json_response(200, o),
+                None => status_response(404, "NotFound"),
+            },
+            ("POST", None) => {
+                let mut obj: Value = serde_json::from_slice(body).expect("POST body is JSON");
+                let n = obj["metadata"]["name"]
+                    .as_str()
+                    .expect("POST body names the object")
+                    .to_string();
+                if objects.contains_key(&(ns.clone(), n.clone())) {
+                    return status_response(409, "AlreadyExists");
+                }
+                stamp(state, &mut obj, &ns);
+                objects.insert((ns, n), obj.clone());
+                json_response(201, &obj)
+            }
+            ("PUT", Some(n)) => {
+                let Some(current) = objects.get(&(ns.clone(), n.clone())) else {
+                    return status_response(404, "NotFound");
+                };
+                let mut obj: Value = serde_json::from_slice(body).expect("PUT body is JSON");
+                if obj["metadata"]["resourceVersion"] != current["metadata"]["resourceVersion"] {
+                    return status_response(409, "Conflict");
+                }
+                stamp(state, &mut obj, &ns);
+                objects.insert((ns, n), obj.clone());
+                json_response(200, &obj)
+            }
+            ("DELETE", Some(n)) => match objects.remove(&(ns, n)) {
+                Some(_) => json_response(
+                    200,
+                    &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success"}),
+                ),
+                None => status_response(404, "NotFound"),
+            },
+            _ => status_response(405, "MethodNotAllowed"),
+        }
+    }
+
+    fn fake_client(state: Arc<FakeState>) -> kube::Client {
+        let svc = tower::service_fn(move |req: Request<kube::client::Body>| {
+            let state = state.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = body.collect().await.expect("request body").to_bytes();
+                state
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .push((parts.method.to_string(), parts.uri.path().to_string()));
+                let failure = state.failures.lock().unwrap().pop_front();
+                let out: Result<Response<Full<Bytes>>, std::io::Error> = match failure {
+                    Some(Failure::Transport) => Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    )),
+                    Some(Failure::Status(code, reason)) => Ok(status_response(code, reason)),
+                    Some(Failure::Pass) | None => {
+                        Ok(handle(&state, &parts.method, parts.uri.path(), &bytes))
+                    }
+                };
+                out
+            }
+        });
+        kube::Client::new(svc, "default".to_string())
+    }
+
+    fn store() -> (KubernetesSecretStore, Arc<FakeState>) {
+        let state = Arc::new(FakeState::default());
+        (
+            KubernetesSecretStore::new(fake_client(state.clone())),
+            state,
+        )
+    }
+
+    // ---- helpers ---------------------------------------------------------------------------
+
+    fn b64(s: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(s)
+    }
+    fn decode(v: &Value) -> String {
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(v.as_str().expect("a base64 string"))
+                .expect("valid base64"),
+        )
+        .expect("utf-8 payload")
+    }
+    fn secret(v: &str) -> StoredSecret {
+        StoredSecret {
+            value: Zeroizing::new(v.to_string()),
+            binding: None,
+        }
+    }
+    fn bound(v: &str, host: &str, port: u16) -> StoredSecret {
+        StoredSecret {
+            value: Zeroizing::new(v.to_string()),
+            binding: Some(HostBinding {
+                host: host.to_string(),
+                port,
+            }),
+        }
+    }
+    fn managed(owner: SecretOwner, key: &str) -> SecretLocator {
+        SecretLocator::Managed {
+            owner,
+            key: key.to_string(),
+        }
+    }
+    fn external_secret(name: &str, data: &[(&str, &str)]) -> Value {
+        let data: serde_json::Map<String, Value> = data
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(b64(v))))
+            .collect();
+        json!({"apiVersion": "v1", "kind": "Secret",
+               "metadata": {"name": name, "namespace": EXTERNAL_NAMESPACE, "resourceVersion": "1"},
+               "data": data})
+    }
+    /// A managed object as this store would have written it, for out-of-band tampering tests.
+    fn managed_object(name: &str, owner_label: &str, key: &str, data: &[(&str, &str)]) -> Value {
+        let data: serde_json::Map<String, Value> = data
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(b64(v))))
+            .collect();
+        json!({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+               "metadata": {"name": name, "namespace": MANAGED_NAMESPACE, "resourceVersion": "1",
+                            "labels": {"kubeclaw.io/secret-owner": owner_label,
+                                       "app.kubernetes.io/managed-by": "kubeclaw-broker"},
+                            "annotations": {"kubeclaw.io/secret-version": "1",
+                                            "kubeclaw.io/secret-key": key}},
+               "data": data})
+    }
+
+    // ---- tests -----------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn shared_secret_round_trip_and_object_layout() {
+        let (store, state) = store();
+        let loc = managed(SecretOwner::Shared, "acme");
+        assert_eq!(store.put(&loc, &secret("sk-shared")).await.unwrap(), 1);
+
+        let name = k8s_object_name(&SecretOwner::Shared, "acme");
+        let obj = state
+            .stored(MANAGED_NAMESPACE, &name)
+            .expect("object created in the managed namespace");
+        assert_eq!(
+            obj["metadata"]["labels"]["kubeclaw.io/secret-owner"],
+            "shared"
+        );
+        assert_eq!(
+            obj["metadata"]["labels"]["app.kubernetes.io/managed-by"],
+            "kubeclaw-broker"
+        );
+        assert_eq!(
+            obj["metadata"]["annotations"]["kubeclaw.io/secret-version"],
+            "1"
+        );
+        assert_eq!(
+            obj["metadata"]["annotations"]["kubeclaw.io/secret-key"],
+            "acme"
+        );
+        assert_eq!(obj["type"], "Opaque");
+        let keys: Vec<String> = obj["data"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            vec!["value".to_string()],
+            "a shared secret carries no host/port"
+        );
+        assert_eq!(decode(&obj["data"]["value"]), "sk-shared");
+
+        let got = store.get(&loc).await.unwrap();
+        assert_eq!(got.value.as_str(), "sk-shared");
+        assert_eq!(got.binding, None);
+    }
+
+    #[tokio::test]
+    async fn user_secret_round_trips_its_host_binding() {
+        let (store, state) = store();
+        let user = Uuid::new_v4();
+        let svc = Uuid::new_v4().to_string();
+        let loc = managed(SecretOwner::User(user), &svc);
+        store
+            .put(&loc, &bound("sk-user", "api.acme.test", 443))
+            .await
+            .unwrap();
+
+        let name = k8s_object_name(&SecretOwner::User(user), &svc);
+        let obj = state.stored(MANAGED_NAMESPACE, &name).unwrap();
+        assert_eq!(
+            obj["metadata"]["labels"]["kubeclaw.io/secret-owner"],
+            user.to_string()
+        );
+        assert_eq!(decode(&obj["data"]["host"]), "api.acme.test");
+        assert_eq!(decode(&obj["data"]["port"]), "443");
+
+        let got = store.get(&loc).await.unwrap();
+        assert_eq!(got.value.as_str(), "sk-user");
+        assert_eq!(
+            got.binding,
+            Some(HostBinding {
+                host: "api.acme.test".to_string(),
+                port: 443
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn second_put_replaces_with_the_resource_version_and_bumps_the_version() {
+        let (store, state) = store();
+        let loc = managed(SecretOwner::Shared, "acme");
+        assert_eq!(store.put(&loc, &secret("sk-1")).await.unwrap(), 1);
+        assert_eq!(store.put(&loc, &secret("sk-2")).await.unwrap(), 2);
+        assert_eq!(store.get(&loc).await.unwrap().value.as_str(), "sk-2");
+        let name = k8s_object_name(&SecretOwner::Shared, "acme");
+        let obj = state.stored(MANAGED_NAMESPACE, &name).unwrap();
+        assert_eq!(
+            obj["metadata"]["annotations"]["kubeclaw.io/secret-version"],
+            "2"
+        );
+        let puts = state.calls().iter().filter(|(m, _)| m == "PUT").count();
+        assert_eq!(
+            puts, 1,
+            "the second write is a replace, not a delete+create"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_replace_is_unavailable_and_the_old_value_stays() {
+        let (store, state) = store();
+        let loc = managed(SecretOwner::Shared, "acme");
+        store.put(&loc, &secret("sk-1")).await.unwrap();
+        // put = GET (passes) then PUT (409 Conflict, as if someone else wrote in between).
+        state.fail_next(Failure::Pass);
+        state.fail_next(Failure::Status(409, "Conflict"));
+        let err = store
+            .put(&loc, &secret("sk-2"))
+            .await
+            .expect_err("must fail");
+        assert!(matches!(err, SecretError::Unavailable(_)), "{err:?}");
+        assert_eq!(store.get(&loc).await.unwrap().value.as_str(), "sk-1");
+    }
+
+    #[tokio::test]
+    async fn put_into_a_missing_namespace_is_unavailable_not_not_found() {
+        let (store, state) = store();
+        state.fail_next(Failure::Pass); // the existence GET: 404 NotFound -> create path
+        state.fail_next(Failure::Status(404, "NotFound")); // the create: namespace is gone
+        let err = store
+            .put(&managed(SecretOwner::Shared, "acme"), &secret("v"))
+            .await
+            .expect_err("must fail");
+        assert!(matches!(err, SecretError::Unavailable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn user_secrets_require_a_binding_and_shared_secrets_forbid_one() {
+        let (store, state) = store();
+        let user = managed(SecretOwner::User(Uuid::new_v4()), "svc");
+        assert!(matches!(
+            store.put(&user, &secret("v")).await,
+            Err(SecretError::Denied)
+        ));
+        assert!(matches!(
+            store.put(&user, &bound("v", "", 443)).await,
+            Err(SecretError::Denied)
+        ));
+        assert!(matches!(
+            store.put(&user, &bound("v", "h.test", 0)).await,
+            Err(SecretError::Denied)
+        ));
+        let shared = managed(SecretOwner::Shared, "acme");
+        assert!(matches!(
+            store.put(&shared, &bound("v", "h.test", 443)).await,
+            Err(SecretError::Denied)
+        ));
+        assert!(
+            state.calls().is_empty(),
+            "refused before any apiserver call"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_of_a_missing_secret_is_not_found() {
+        let (store, _) = store();
+        let r = store.get(&managed(SecretOwner::Shared, "absent")).await;
+        assert!(matches!(r, Err(SecretError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_object_and_is_idempotent() {
+        let (store, state) = store();
+        let loc = managed(SecretOwner::Shared, "acme");
+        store.put(&loc, &secret("v")).await.unwrap();
+        store.delete(&loc).await.unwrap();
+        let name = k8s_object_name(&SecretOwner::Shared, "acme");
+        assert!(state.stored(MANAGED_NAMESPACE, &name).is_none());
+        store.delete(&loc).await.unwrap();
+        assert!(matches!(store.get(&loc).await, Err(SecretError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn external_read_uses_the_external_namespace_and_trims_trailing_newlines() {
+        let (store, state) = store();
+        state.put_raw(
+            EXTERNAL_NAMESPACE,
+            "db-creds",
+            external_secret("db-creds", &[("password", "hunter2\n"), ("empty", "")]),
+        );
+        let ext = |name: &str, key: &str| {
+            SecretLocator::External(ExternalRef::K8s {
+                name: name.to_string(),
+                key: key.to_string(),
+            })
+        };
+        let got = store.get(&ext("db-creds", "password")).await.unwrap();
+        assert_eq!(got.value.as_str(), "hunter2");
+        assert_eq!(got.binding, None);
+        assert!(matches!(
+            store.get(&ext("db-creds", "empty")).await,
+            Err(SecretError::NotFound)
+        ));
+        assert!(matches!(
+            store.get(&ext("db-creds", "absent")).await,
+            Err(SecretError::NotFound)
+        ));
+        assert!(matches!(
+            store.get(&ext("nope", "password")).await,
+            Err(SecretError::NotFound)
+        ));
+        for (_, path) in state.calls() {
+            assert!(
+                path.starts_with("/api/v1/namespaces/kubeclaw-secrets-external/secrets/"),
+                "external reads only ever touch the external namespace: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn external_refs_are_read_only_and_never_touch_the_apiserver_on_write() {
+        let (store, state) = store();
+        let ext = SecretLocator::External(ExternalRef::K8s {
+            name: "db-creds".to_string(),
+            key: "password".to_string(),
+        });
+        assert!(matches!(
+            store.put(&ext, &secret("x")).await,
+            Err(SecretError::Denied)
+        ));
+        assert!(matches!(store.delete(&ext).await, Err(SecretError::Denied)));
+        assert!(state.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_and_vault_locators_are_denied_without_any_apiserver_call() {
+        let (store, state) = store();
+        let file = SecretLocator::File {
+            name: "broker-credentials".to_string(),
+            key: "k".to_string(),
+        };
+        let vault = SecretLocator::External(ExternalRef::Vault {
+            path: "secret/team/db".to_string(),
+            field: "password".to_string(),
+        });
+        assert!(matches!(store.get(&file).await, Err(SecretError::Denied)));
+        assert!(matches!(store.get(&vault).await, Err(SecretError::Denied)));
+        assert!(state.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn apiserver_failures_map_to_unavailable() {
+        let (store, state) = store();
+        for f in [
+            Failure::Status(403, "Forbidden"),
+            Failure::Status(500, "InternalError"),
+            Failure::Status(503, "ServiceUnavailable"),
+            Failure::Transport,
+        ] {
+            state.fail_next(f);
+            let err = store
+                .get(&managed(SecretOwner::Shared, "acme"))
+                .await
+                .expect_err("must fail");
+            assert!(matches!(err, SecretError::Unavailable(_)), "{err:?}");
+        }
+        // Positive control: the very next call is served normally and says NotFound.
+        let r = store.get(&managed(SecretOwner::Shared, "acme")).await;
+        assert!(matches!(r, Err(SecretError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn a_foreign_object_with_our_name_is_never_read_overwritten_or_deleted() {
+        let (store, state) = store();
+        let name = k8s_object_name(&SecretOwner::Shared, "acme");
+        // Same name, but no kubeclaw labels/annotations: someone else's object.
+        state.put_raw(
+            MANAGED_NAMESPACE,
+            &name,
+            json!({"apiVersion": "v1", "kind": "Secret",
+                   "metadata": {"name": name, "namespace": MANAGED_NAMESPACE, "resourceVersion": "9"},
+                   "data": {"value": b64("theirs")}}),
+        );
+        let loc = managed(SecretOwner::Shared, "acme");
+        assert!(matches!(store.get(&loc).await, Err(SecretError::Denied)));
+        assert!(matches!(
+            store.put(&loc, &secret("mine")).await,
+            Err(SecretError::Denied)
+        ));
+        assert!(matches!(store.delete(&loc).await, Err(SecretError::Denied)));
+        let obj = state.stored(MANAGED_NAMESPACE, &name).unwrap();
+        assert_eq!(decode(&obj["data"]["value"]), "theirs", "untouched");
+    }
+
+    #[tokio::test]
+    async fn a_garbled_stored_binding_reads_back_as_no_binding() {
+        let (store, state) = store();
+        let user = Uuid::new_v4();
+        let svc = Uuid::new_v4().to_string();
+        let name = k8s_object_name(&SecretOwner::User(user), &svc);
+        state.put_raw(
+            MANAGED_NAMESPACE,
+            &name,
+            managed_object(
+                &name,
+                &user.to_string(),
+                &svc,
+                &[
+                    ("value", "sk"),
+                    ("host", "api.acme.test"),
+                    ("port", "not-a-port"),
+                ],
+            ),
+        );
+        let got = store
+            .get(&managed(SecretOwner::User(user), &svc))
+            .await
+            .unwrap();
+        assert_eq!(got.value.as_str(), "sk");
+        assert_eq!(
+            got.binding, None,
+            "an unparsable port must never become a permissive binding; the broker refuses None as a mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn p4_users_with_the_same_key_never_share_or_read_each_others_object() {
+        let (store, state) = store();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let key = Uuid::new_v4().to_string();
+        store
+            .put(
+                &managed(SecretOwner::User(a), &key),
+                &bound("a-secret", "a.test", 443),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &managed(SecretOwner::User(b), &key),
+                &bound("b-secret", "b.test", 443),
+            )
+            .await
+            .unwrap();
+        let (name_a, name_b) = (
+            k8s_object_name(&SecretOwner::User(a), &key),
+            k8s_object_name(&SecretOwner::User(b), &key),
+        );
+        assert_ne!(name_a, name_b);
+        assert_eq!(
+            store
+                .get(&managed(SecretOwner::User(a), &key))
+                .await
+                .unwrap()
+                .value
+                .as_str(),
+            "a-secret"
+        );
+        assert_eq!(
+            store
+                .get(&managed(SecretOwner::User(b), &key))
+                .await
+                .unwrap()
+                .value
+                .as_str(),
+            "b-secret"
+        );
+        // Out of band, B's object is replaced by a copy of A's. Reading it as B must be refused:
+        // the owner label in the object is not B's.
+        let a_obj = state.stored(MANAGED_NAMESPACE, &name_a).unwrap();
+        state.put_raw(MANAGED_NAMESPACE, &name_b, a_obj);
+        let r = store.get(&managed(SecretOwner::User(b), &key)).await;
+        assert!(
+            matches!(r, Err(SecretError::Denied)),
+            "owner label mismatch must be Denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn p5_k8s_external_ref_never_addresses_the_managed_namespace() {
+        let (store, state) = store();
+        store
+            .put(
+                &managed(SecretOwner::Shared, "acme"),
+                &secret("managed-value"),
+            )
+            .await
+            .unwrap();
+        // The managed object's own name, asked for as an EXTERNAL ref: it must be looked up in the
+        // external namespace, where it does not exist.
+        let managed_name = k8s_object_name(&SecretOwner::Shared, "acme");
+        let before = state.calls().len();
+        let ext = SecretLocator::External(ExternalRef::K8s {
+            name: managed_name,
+            key: "value".to_string(),
+        });
+        let r = store.get(&ext).await;
+        assert!(
+            matches!(r, Err(SecretError::NotFound)),
+            "an external ref must not resolve a managed object"
+        );
+        let new_calls: Vec<(String, String)> = state.calls()[before..].to_vec();
+        assert!(
+            !new_calls.is_empty(),
+            "the lookup really went to the apiserver"
+        );
+        for (_, path) in &new_calls {
+            assert!(
+                path.starts_with("/api/v1/namespaces/kubeclaw-secrets-external/secrets/"),
+                "{path}"
+            );
+        }
+        // Refs that could smuggle another namespace/path or are not valid object names are
+        // Denied before any call is made.
+        let calls_before = state.calls().len();
+        for bad_name in [
+            "../kubeclaw-secrets/x",
+            "a/b",
+            "UPPER",
+            "",
+            "x_y",
+            "..",
+            "a..b",
+            "-a",
+        ] {
+            let r = store
+                .get(&SecretLocator::External(ExternalRef::K8s {
+                    name: bad_name.to_string(),
+                    key: "value".to_string(),
+                }))
+                .await;
+            assert!(matches!(r, Err(SecretError::Denied)), "name {bad_name:?}");
+        }
+        for bad_key in ["", "a/b", "..", "has space", "k\n"] {
+            let r = store
+                .get(&SecretLocator::External(ExternalRef::K8s {
+                    name: "db-creds".to_string(),
+                    key: bad_key.to_string(),
+                }))
+                .await;
+            assert!(matches!(r, Err(SecretError::Denied)), "key {bad_key:?}");
+        }
+        assert_eq!(
+            state.calls().len(),
+            calls_before,
+            "no apiserver call for refused refs"
+        );
+    }
+}

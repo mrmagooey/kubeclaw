@@ -80,7 +80,7 @@ fn env_opt(name: &str) -> anyhow::Result<Option<String>> {
 /// Builds the process's secret store for `kind`, wrapped in the TTL cache (which caches nothing for the file backend:
 /// file values are never cacheable). Each backend task replaces its own arm below; until it lands the arm refuses to
 /// start rather than falling back to another backend.
-fn build_secret_store(
+async fn build_secret_store(
     kind: SecretBackendKind,
     secrets_dir: &str,
     cache_ttl: Duration,
@@ -92,10 +92,18 @@ fn build_secret_store(
             },
             cache_ttl,
         ))),
-        // --- Task 2 wiring: replace this arm with the KubernetesSecretStore construction ---
+        // --- Task 2: kubernetes backend ---
         SecretBackendKind::Kubernetes => {
-            anyhow::bail!("KUBECLAW_SECRET_BACKEND=kubernetes is not available in this build")
+            let store =
+                kubeclaw_broker::secrets::kubernetes::KubernetesSecretStore::connect().await?;
+            println!(
+                "kubeclaw-broker: secret backend kubernetes (managed namespace {}, external namespace {})",
+                kubeclaw_broker::secrets::kubernetes::MANAGED_NAMESPACE,
+                kubeclaw_broker::secrets::kubernetes::EXTERNAL_NAMESPACE
+            );
+            Ok(Arc::new(CachedSecretStore::new(store, cache_ttl)))
         }
+        // --- end Task 2 ---
         // --- Task 3 wiring: replace this arm with the VaultSecretStore construction ---
         SecretBackendKind::Vault => {
             anyhow::bail!("KUBECLAW_SECRET_BACKEND=vault is not available in this build")
@@ -201,7 +209,7 @@ async fn main() -> anyhow::Result<()> {
 
     let backend = SecretBackendKind::parse(env_opt("KUBECLAW_SECRET_BACKEND")?.as_deref())?;
     let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
-    let secrets = build_secret_store(backend, &secrets_dir, cache_ttl)?;
+    let secrets = build_secret_store(backend, &secrets_dir, cache_ttl).await?;
     println!(
         "kubeclaw-broker: secret backend={backend} cache_seconds={}",
         cache_ttl.as_secs()
@@ -492,6 +500,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Duration::from_secs(60),
         )
+        .await
         .unwrap();
         let got = store
             .get(&SecretLocator::File {
@@ -511,14 +520,17 @@ mod tests {
         assert!(matches!(err, SecretError::Denied), "{err}");
     }
 
-    #[test]
-    fn backends_that_have_not_landed_refuse_to_build_a_store() {
-        for kind in [SecretBackendKind::Kubernetes, SecretBackendKind::Vault] {
-            let err = build_secret_store(kind, "/nonexistent", Duration::from_secs(60))
-                .err()
-                .expect("must refuse")
-                .to_string();
-            assert!(err.contains("not available in this build"), "{err}");
-        }
+    #[tokio::test]
+    async fn the_vault_backend_has_not_landed_and_refuses_to_build_a_store() {
+        let err = build_secret_store(
+            SecretBackendKind::Vault,
+            "/nonexistent",
+            Duration::from_secs(60),
+        )
+        .await
+        .err()
+        .expect("must refuse")
+        .to_string();
+        assert!(err.contains("not available in this build"), "{err}");
     }
 }

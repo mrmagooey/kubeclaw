@@ -321,6 +321,8 @@ docker run -d --name ergo-ext \
 
 echo "== applying the e2e overlay (deploy/base + fixtures) =="
 kubectl apply -k "${SCRIPT_DIR}/manifests"
+echo "== applying the secret namespaces + broker RBAC (secret backends) =="
+kubectl apply -k "${SCRIPT_DIR}/secret-namespaces"
 
 echo "== waiting for workloads to come up =="
 kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120s

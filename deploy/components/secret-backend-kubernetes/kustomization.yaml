@@ -1,0 +1,22 @@
+# Opt-in: include from an overlay with
+#   components:
+#     - ../../components/secret-backend-kubernetes
+# Gives the broker its own ServiceAccount, a mounted token, and egress to the API server. It does
+# NOT select the backend (set the backend env var to "kubernetes" on the broker yourself) and it
+# does NOT create the secret namespaces or Roles (deploy/secret-namespaces, applied separately).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - serviceaccount.yaml
+  - networkpolicy.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: broker
+    patch: |-
+      - op: add
+        path: /spec/template/spec/serviceAccountName
+        value: broker
+      - op: replace
+        path: /spec/template/spec/automountServiceAccountToken
+        value: true
