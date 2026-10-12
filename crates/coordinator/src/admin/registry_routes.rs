@@ -98,9 +98,23 @@ async fn refuse_unregistered_uses(
     }
 }
 
+/// Names of the OPERATOR services (owner NULL). A manifest's `credentials` may name one: it is resolved at dispatch (spec 5.1). A
+/// user's own service is never a valid manifest credential.
+async fn operator_service_names(
+    pool: &sqlx::PgPool,
+) -> Result<std::collections::HashSet<String>, (StatusCode, String)> {
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(names.into_iter().collect())
+}
+
 fn validate_tool_manifest(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
+    service_names: &std::collections::HashSet<String>,
 ) -> Result<ToolManifest, String> {
     validate(SchemaKind::ManifestTool, body).map_err(|e| e.to_string())?;
     let manifest: ToolManifest = serde_json::from_value(body.clone())
@@ -111,7 +125,11 @@ fn validate_tool_manifest(
             manifest.name
         ));
     }
-    let unknown = validation::unknown_credential_ids(&manifest.credentials, catalog);
+    let unknown = validation::unknown_credential_ids_excluding_services(
+        &manifest.credentials,
+        catalog,
+        service_names,
+    );
     if !unknown.is_empty() {
         return Err(format!(
             "credentials not present in the broker catalog: {unknown:?}"
@@ -127,6 +145,11 @@ fn validate_tool_manifest(
     let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
     if !name_errs.is_empty() {
         return Err(name_errs.join("; "));
+    }
+    if manifest.user_services {
+        if let Some(msg) = validation::user_services_schema_error(&manifest.args_json_schema) {
+            return Err(msg.to_string());
+        }
     }
     let claim_errs = validation::identity_claims_errors(manifest.identity_claims.as_ref());
     if !claim_errs.is_empty() {
@@ -203,7 +226,8 @@ pub async fn put_tool_route(
         .await
         .map_err(no_body)?;
 
-    let manifest = validate_tool_manifest(&body, &state.catalog)
+    let service_names = operator_service_names(&state.pool).await?;
+    let manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.name != name {
         return Err((
@@ -291,6 +315,7 @@ fn validate_capability_manifest(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
     kubeclaw_namespace: &str,
+    service_names: &std::collections::HashSet<String>,
 ) -> Result<CapabilityManifest, String> {
     validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
     let manifest: CapabilityManifest = serde_json::from_value(body.clone())
@@ -301,7 +326,11 @@ fn validate_capability_manifest(
             manifest.name
         ));
     }
-    let unknown_creds = validation::unknown_credential_ids(&manifest.credentials, catalog);
+    let unknown_creds = validation::unknown_credential_ids_excluding_services(
+        &manifest.credentials,
+        catalog,
+        service_names,
+    );
     if !unknown_creds.is_empty() {
         return Err(format!(
             "credentials not present in the broker catalog: {unknown_creds:?}"
@@ -441,8 +470,14 @@ pub async fn put_capability_route(
         .await
         .map_err(no_body)?;
 
-    let manifest = validate_capability_manifest(&body, &state.catalog, &state.kubeclaw_namespace)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let service_names = operator_service_names(&state.pool).await?;
+    let manifest = validate_capability_manifest(
+        &body,
+        &state.catalog,
+        &state.kubeclaw_namespace,
+        &service_names,
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.name != name {
         return Err((
             StatusCode::BAD_REQUEST,

@@ -5,8 +5,8 @@
 //! only reachable by actually waiting out a real deadline.
 
 use super::{
-    BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, StartOutcome,
-    ToolInvocation, ToolManifestRow, WorkspaceAttachment,
+    BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, ServiceGrant,
+    StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
 use async_trait::async_trait;
 use kubeclaw_store::task::TaskId;
@@ -55,6 +55,8 @@ pub struct StartRecord {
     pub identity: Option<String>,
     /// The effective deadline (declared value clamped to the operator ceiling).
     pub deadline_seconds: u64,
+    /// The service grant the request carried.
+    pub services: ServiceGrant,
 }
 
 /// A queue whose last element repeats for ever.
@@ -103,6 +105,8 @@ pub struct FakeJobRunner {
     delegations: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, identity) recorded on every call.
     identities: Mutex<Vec<(String, Option<String>)>>,
+    /// (tool name, grant) of every `run_with_services` call.
+    grants: Mutex<Vec<(String, ServiceGrant)>>,
 }
 
 impl FakeJobRunner {
@@ -113,7 +117,13 @@ impl FakeJobRunner {
             received: Mutex::new(Vec::new()),
             delegations: Mutex::new(Vec::new()),
             identities: Mutex::new(Vec::new()),
+            grants: Mutex::new(Vec::new()),
         }
+    }
+
+    /// `(tool name, grant)` of every `run_with_services` call (plain `run` calls are not recorded here).
+    pub fn service_grants(&self) -> Vec<(String, ServiceGrant)> {
+        self.grants.lock().unwrap().clone()
     }
 
     pub fn script_start(&self, task: TaskId, s: FakeStart) {
@@ -260,6 +270,24 @@ impl JobRunner for FakeJobRunner {
         })
     }
 
+    async fn run_with_services(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<JobResult> {
+        self.grants
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), services.clone()));
+        self.run(tool, inv, principal, attachments, delegation, identity)
+            .await
+    }
+
     async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
         let script = {
             let mut g = self.bg.lock().unwrap();
@@ -272,6 +300,7 @@ impl JobRunner for FakeJobRunner {
                 delegation: req.delegation.clone(),
                 identity: req.identity.clone(),
                 deadline_seconds: req.deadline_seconds,
+                services: req.services.clone(),
             });
             g.start.get(&req.task).cloned().unwrap_or(FakeStart::Fed)
         };
@@ -350,6 +379,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: name.to_string(),
             image: "example.com/x@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
@@ -576,6 +606,7 @@ mod tests {
 
     fn start_req(task: TaskId, name: &str) -> BackgroundStart {
         BackgroundStart {
+            services: Default::default(),
             task,
             tool: tool(name),
             inv: invocation(name),
@@ -751,5 +782,64 @@ mod tests {
             "Hang must stay pending (the start-bound tests rely on it)"
         );
         assert_eq!(f.started().len(), 1, "the call was still recorded");
+    }
+
+    #[tokio::test]
+    async fn the_default_run_with_services_delegates_an_empty_grant_and_refuses_a_non_empty_one() {
+        let b = Bare;
+        let p = PrincipalId(uuid::Uuid::nil());
+        assert_eq!(
+            b.run_with_services(
+                &tool("x"),
+                &invocation("x"),
+                &p,
+                &[],
+                None,
+                None,
+                &ServiceGrant::default()
+            )
+            .await
+            .unwrap(),
+            JobResult::Timeout,
+            "an empty grant is exactly `run`"
+        );
+        let mut grant = ServiceGrant::default();
+        grant.service_ids.push("crm".into());
+        grant
+            .envs
+            .insert("KUBECLAW_SERVICE_CRM_URL".into(), "http://b/s/x".into());
+        let err = b
+            .run_with_services(&tool("x"), &invocation("x"), &p, &[], None, None, &grant)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("service"),
+            "fail closed, never run without the credential: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fake_records_the_grant_per_call() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "t".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let mut grant = ServiceGrant::default();
+        grant.service_ids.push("crm".into());
+        runner
+            .run_with_services(&tool("t"), &invocation("t"), &p, &[], None, None, &grant)
+            .await
+            .unwrap();
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, None)
+            .await
+            .unwrap();
+        let grants = runner.service_grants();
+        assert_eq!(grants.len(), 1, "only run_with_services records a grant");
+        assert_eq!(grants[0].0, "t");
+        assert_eq!(grants[0].1, grant);
     }
 }

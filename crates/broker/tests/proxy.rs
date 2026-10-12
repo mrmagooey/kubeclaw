@@ -491,6 +491,7 @@ async fn spawn_broker(
         ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
             rustls::RootCertStore::empty(),
         ),
+        dynamic: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();

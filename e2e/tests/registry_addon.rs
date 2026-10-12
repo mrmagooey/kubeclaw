@@ -131,3 +131,21 @@ mod validate_registry_tag_tests {
         assert!(validate_registry_tag("e2e").is_ok());
     }
 }
+
+#[cfg(test)]
+mod validate_registry_repo_tests {
+    use crate::support::validate_registry_repo;
+
+    #[test]
+    fn rejects_a_repo_with_shell_metacharacters_or_slashes() {
+        for bad in ["", "tool-http-get'; id", "a/b", "A", "x y", "../x"] {
+            assert!(validate_registry_repo(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_the_two_reference_tool_repos() {
+        assert!(validate_registry_repo("tool-http-get").is_ok());
+        assert!(validate_registry_repo("tool-http-request").is_ok());
+    }
+}

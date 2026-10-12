@@ -435,8 +435,9 @@ fn every_workload_is_selected_by_an_egress_networkpolicy() {
     // (`containers:`) panics rather than being silently skipped, so a
     // future controller kind can't slip past this guard unnoticed.
     //
-    // Fixture exemption: these three e2e-only Deployments
-    // (e2e/manifests/{echo-upstream,fake-llm,fake-public-dns}.yaml)
+    // Fixture exemption: these e2e-only Deployments
+    // (e2e/manifests/{echo-upstream,fake-llm,fake-public-dns,vault}.yaml; vault is
+    // the secret-backends dev Vault, an external secret store in production)
     // stand in for systems that are off-cluster in production (an HTTP
     // upstream, the LLM vendor, the public DNS resolver) -- they were
     // never part of this repo's in-cluster pod trust-tier model
@@ -446,7 +447,7 @@ fn every_workload_is_selected_by_an_egress_networkpolicy() {
     // particular `app` value, not that they lack labels altogether.
     // Reported, not silently exempted-and-forgotten: see the gap-closure
     // report.
-    const E2E_EXTERNAL_FIXTURES: &[&str] = &["echo-upstream", "fake-llm", "fake-public-dns"];
+    const E2E_EXTERNAL_FIXTURES: &[&str] = &["echo-upstream", "fake-llm", "fake-public-dns", "vault"];
 
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
@@ -1142,4 +1143,297 @@ fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_ve
     }
     let base = std::fs::read_to_string(repo_root().join("deploy/base/kustomization.yaml")).unwrap();
     assert!(!base.contains("reference"), "deploy/base must not include the reference policy");
+}
+
+// ---- secret backends, Task 5: the opt-in dynamic-egress component ----------
+//
+// `kubectl kustomize` can render a Component directory directly, so no cluster and no wrapping overlay are needed.
+
+#[test]
+fn dynamic_egress_component_opens_only_tcp_443_and_excepts_every_private_and_reserved_range() {
+    let rendered = kustomize("deploy/components/dynamic-egress");
+    assert!(rendered.contains("kind: NetworkPolicy"), "{rendered}");
+    assert!(rendered.contains("name: broker-dynamic-egress"), "{rendered}");
+    assert!(rendered.contains("app: broker"), "selects the broker only: {rendered}");
+    assert!(rendered.contains("cidr: 0.0.0.0/0"), "{rendered}");
+    assert!(rendered.contains("port: 443"), "{rendered}");
+    assert_eq!(
+        rendered.matches("port:").count(),
+        1,
+        "exactly one port is opened: {rendered}"
+    );
+    assert!(rendered.contains("protocol: TCP"), "{rendered}");
+    assert!(!rendered.contains("protocol: UDP"), "{rendered}");
+    // Egress-only: the component must not touch the broker's ingress.
+    assert!(rendered.contains("- Egress"), "{rendered}");
+    assert!(!rendered.contains("- Ingress"), "{rendered}");
+    // Every private/shared block of the broker's dynamic deny-list
+    // (crates/broker/src/dynamic.rs PRIVATE_SHARED_SPACE) plus the E6 ranges.
+    for cidr in [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "192.0.0.0/24",
+        "240.0.0.0/4",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "0.0.0.0/8",
+    ] {
+        assert!(
+            rendered.contains(&format!("- {cidr}")),
+            "{cidr} must be in the except list: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_egress_is_opt_in_the_production_overlay_does_not_render_it() {
+    let rendered = kustomize("deploy/overlays/production");
+    assert!(
+        !rendered.contains("broker-dynamic-egress"),
+        "the base/overlay must not open broker egress to the internet by default"
+    );
+    assert!(
+        !rendered.contains("cidr: 0.0.0.0/0"),
+        "no 0.0.0.0/0 egress in the default install"
+    );
+}
+
+#[test]
+fn secret_backends_e2e_overlay_renders_vault_policy_and_broker_env() {
+    let rendered = kustomize("e2e/manifests");
+    for needle in [
+        "name: vault",
+        "name: kubeclaw-service-policy",
+        "optional: true",
+        "KUBECLAW_SERVICE_POLICY_PATH",
+        "/etc/kubeclaw/service-policy",
+        "KUBECLAW_VAULT_ADDR",
+        "KUBECLAW_VAULT_ROLE",
+        "KUBECLAW_VAULT_KV_MOUNT",
+        "KUBECLAW_VAULT_PREFIX",
+        "KUBECLAW_DYNAMIC_CA_BUNDLE",
+        "secretName: dynamic-ca",
+        "KUBECLAW_BROKER_INTERNAL_URL",
+        "192.168.58.13/32",
+        "acme.test",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "the e2e render lacks {needle:?}; the secret-backends fixtures are not wired"
+        );
+    }
+}
+
+#[test]
+fn secret_backends_policy_mount_is_optional_so_an_absent_policy_disables_user_services() {
+    // The policy ConfigMap volume must be `optional: true` on BOTH the broker and the coordinator and mounted as a DIRECTORY (a
+    // missing optional ConfigMap + a subPath mount would create a directory where the file should be).
+    let rendered = kustomize("e2e/manifests");
+    for deployment in ["broker", "coordinator"] {
+        let doc = rendered
+            .split("\n---")
+            .find(|d| d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n")))
+            .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
+        assert_eq!(doc.matches("name: service-policy").count(), 2, "{deployment}: exactly one policy volume and one mount");
+        assert!(doc.contains("name: kubeclaw-service-policy"), "{deployment}: policy ConfigMap missing");
+        assert!(doc.contains("optional: true"), "{deployment}: the policy volume must be optional");
+        assert!(doc.contains("mountPath: /etc/kubeclaw/service-policy"), "{deployment}: policy mount missing");
+        assert!(!doc.contains("subPath: policy.json"), "{deployment}: never subPath-mount an optional ConfigMap");
+    }
+}
+
+#[test]
+fn secret_backends_production_overlay_carries_no_secret_backend_fixture() {
+    let rendered = kustomize("deploy/overlays/production");
+    for needle in ["name: vault", "acme.test", "dynamic-ca", "e2e-root", "192.168.58.13"] {
+        assert!(!rendered.contains(needle), "found e2e/opt-in marker {needle:?} in the production render");
+    }
+}
+
+#[test]
+fn secret_backends_e2e_default_backend_is_file_on_broker_and_coordinator() {
+    // Every suite except secret_backends.rs runs against the default; it must stay the long-standing `file` backend on BOTH.
+    let rendered = kustomize("e2e/manifests");
+    for deployment in ["broker", "coordinator"] {
+        let doc = rendered
+            .split("\n---")
+            .find(|d| d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n")))
+            .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
+        let at = doc
+            .find("name: KUBECLAW_SECRET_BACKEND")
+            .unwrap_or_else(|| panic!("{deployment}: no KUBECLAW_SECRET_BACKEND"));
+        let value_line = doc[at..].lines().nth(1).unwrap_or_default().trim();
+        assert_eq!(value_line, "value: file", "{deployment}: the e2e default backend must be file");
+        assert_eq!(doc.matches("name: KUBECLAW_SECRET_BACKEND").count(), 1, "{deployment}: duplicate backend env");
+    }
+}
+
+#[test]
+fn secret_backends_kube_api_egress_is_port_restricted() {
+    // The kube-apiserver entity alone is the whole node address (it exposed the kubelet); the rule must carry toPorts.
+    let rendered = kustomize("e2e/manifests");
+    let doc = rendered
+        .split("\n---")
+        .find(|d| d.contains("name: broker-egress-apiserver\n"))
+        .expect("broker-egress-apiserver CiliumNetworkPolicy");
+    assert!(doc.contains("toPorts"), "broker-egress-apiserver must restrict ports");
+    assert!(doc.contains("\"8443\"") && doc.contains("\"443\""), "the apiserver ports must be allowed");
+}
+
+fn read_doc(rel: &str) -> String {
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"))
+}
+
+fn assert_mentions(doc_name: &str, doc: &str, needles: &[&str]) {
+    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
+    assert!(
+        missing.is_empty(),
+        "{doc_name} does not mention: {missing:?}"
+    );
+}
+
+#[test]
+fn docs_install_covers_backends_policy_dynamic_egress_and_upgrade() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "## Operating secret backends and dynamic services",
+            // the plain statements (spec U10 d)
+            "zero-dependency",
+            "recommended for production",
+            "compromised broker exposes every secret",
+            "etcd encryption at rest",
+            // every env name
+            "KUBECLAW_SECRET_BACKEND",
+            "KUBECLAW_SECRET_CACHE_SECONDS",
+            "KUBECLAW_VAULT_ADDR",
+            "KUBECLAW_VAULT_ROLE",
+            "KUBECLAW_VAULT_KV_MOUNT",
+            "KUBECLAW_VAULT_PREFIX",
+            "KUBECLAW_VAULT_CA_BUNDLE",
+            "KUBECLAW_VAULT_TOKEN_FILE",
+            "KUBECLAW_SERVICE_POLICY_PATH",
+            "KUBECLAW_DYNAMIC_CA_BUNDLE",
+            "KUBECLAW_BROKER_INTERNAL_URL",
+            "KUBECLAW_INTERNAL_LISTEN",
+            "KUBECLAW_INTERNAL_RANGES",
+            // backends
+            "kubeclaw-secrets-external",
+            "k8s:<name>#<key>",
+            "vault:<mount>/<path>#<field>",
+            "backend_read_only",
+            "secret_store_unavailable",
+            "RoutedSecretStore",
+            // policy, modes, grants
+            "host_patterns",
+            "allow_private_cidrs",
+            "max_services_per_user",
+            "services:propose",
+            "services:create_own",
+            "admin:secrets",
+            "admin:services",
+            "deploy/components/service-policy",
+            "deploy/components/secret-backend-kubernetes",
+            "deploy/secret-namespaces",
+            // dynamic egress
+            "deploy/components/dynamic-egress",
+            "toFQDNs",
+            "destination_denied",
+            // internal port, replicas, upgrade
+            "8444",
+            "single broker replica",
+            "0034_secret_backends",
+            "0037_service_notice",
+        ],
+    );
+}
+
+#[test]
+fn docs_tool_guide_covers_user_services() {
+    let doc = read_doc("docs/tool-author-guide.md");
+    assert_mentions(
+        "docs/tool-author-guide.md",
+        &doc,
+        &[
+            "user_services",
+            "KUBECLAW_SERVICE_URL",
+            "KUBECLAW_SERVICE_<NAME>_URL",
+            "reference/tool-http-request",
+            "/secret",
+            "needs a direct conversation",
+            "secret_missing",
+            "binding_mismatch",
+            "upstream returned",
+        ],
+    );
+}
+
+#[test]
+fn docs_channel_guide_covers_redaction_and_secret_interception() {
+    let doc = read_doc("docs/channel-adapter-guide.md");
+    assert_mentions(
+        "docs/channel-adapter-guide.md",
+        &doc,
+        &[
+            "redaction",
+            "native_message_id",
+            "Redact",
+            "/secret",
+            "conversation_kind",
+            "DIRECT",
+            "reference/channel-matrix",
+            "secret_refused",
+        ],
+    );
+}
+
+#[test]
+fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_263() {
+    let doc = read_doc("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &doc,
+        &[
+            "docs/specs/2026-10-10-v2-secret-backends.md",
+            "feat/secret-backends",
+        ],
+    );
+    for n in 247..=263 {
+        assert!(
+            doc.lines().any(|l| l.starts_with(&format!("{n}. **"))),
+            "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}"
+        );
+    }
+    // Spec section 8 lists ten, section 10 A1 an eleventh (257); 258-262 are the residuals found during implementation and 263 came
+    // from the final review (hostile upstream can trigger the `/secret` hint).
+    assert!(
+        !doc.lines().any(|l| l.starts_with("264. **")),
+        "unexpected risk 264: update this test when a risk is added deliberately"
+    );
+}
+
+#[test]
+fn docs_install_states_the_key_security_warnings_and_rollback() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "`\"*\"` alone means any public host",
+            "open HTTPS egress",
+            "`KUBECLAW_VAULT_CA_BUNDLE` pins trust",
+            "compromised broker exposes every secret",
+            "orphans managed values",
+            "### Switching backends: order, smoke test and rollback",
+            "**Rollback to `file`.**",
+            "**Disabling user services.**",
+            "Not stored. This deployment cannot store keys.",
+        ],
+    );
 }

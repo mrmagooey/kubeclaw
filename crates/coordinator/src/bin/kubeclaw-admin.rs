@@ -121,6 +121,13 @@ enum Command {
     /// Inspect and recover channel identities whose device identity changed (G7). Requires
     /// admin:users.
     Identity(IdentityArgs),
+    /// Manage SHARED secrets (operator): `set` stores a managed value in the configured secret backend, `register` points at an
+    /// external value somebody else owns, `rm` removes either, `ls` lists metadata. Requires admin:secrets. The value is read from
+    /// stdin or a file, NEVER from argv, and no command ever prints it.
+    Secret(SecretArgs),
+    /// Manage services: operator services (`add`) and every user's (`ls`, `approve`, `reject`, `disable`, `rm`). Requires
+    /// admin:services. A service's host, port, path and auth position are immutable: to change one, `rm` and `add` again.
+    Service(ServiceArgs),
     /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
@@ -580,6 +587,128 @@ enum QuotaAction {
 }
 
 #[derive(Args)]
+struct SecretArgs {
+    #[command(subcommand)]
+    action: SecretAction,
+}
+
+/// Exactly one value source. Neither is argv: a value on the command line is readable via `ps` and `/proc/<pid>/cmdline`.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct SecretValueSource {
+    /// Read the value from stdin (one trailing newline is trimmed; inner whitespace and newlines are kept, e.g. a PEM).
+    #[arg(long)]
+    from_stdin: bool,
+    /// Read the value from a file (one trailing newline is trimmed).
+    #[arg(long, value_name = "PATH")]
+    from_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// Store (or rotate) a managed shared secret. Answers `backend_read_only` when KUBECLAW_SECRET_BACKEND=file.
+    Set {
+        /// Secret name: ^[a-z0-9][a-z0-9_-]{0,62}$
+        name: String,
+        #[command(flatten)]
+        source: SecretValueSource,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Register an external reference (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`); KubeClaw never writes or deletes it.
+    Register {
+        name: String,
+        #[arg(long = "ref", value_name = "REF")]
+        external_ref: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a secret (managed: also deleted from the backend; external: only the pointer). Refused while a service uses it.
+    Rm {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List secret metadata (never values).
+    Ls(TokenArg),
+}
+
+#[derive(Args)]
+struct ServiceArgs {
+    #[command(subcommand)]
+    action: ServiceAction,
+}
+
+/// Exactly one: a shared secret (`--secret NAME`, the operator's own key) or a per-user template (`--per-user`: the operator fixes the
+/// host, each user supplies a key with `/secret <name>`).
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct ServiceCredentialArg {
+    /// The name of an existing shared secret (`secret set` / `secret register`).
+    #[arg(long)]
+    secret: Option<String>,
+    #[arg(long)]
+    per_user: bool,
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Create an operator service, active at once.
+    Add {
+        /// ^[a-z0-9][a-z0-9-]{0,62}$; may not equal a catalog credential id or an existing service name.
+        name: String,
+        /// https://host[:port][/path] -- a DNS name, never an IP address.
+        #[arg(long)]
+        url: String,
+        /// bearer | header:<Name> | basic:<username> | body:<field>
+        #[arg(long)]
+        auth: String,
+        #[command(flatten)]
+        credential: ServiceCredentialArg,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List services (all owners by default).
+    Ls {
+        /// Only this user's services (by username).
+        #[arg(long, conflicts_with = "operator")]
+        owner: Option<String>,
+        /// Only operator services.
+        #[arg(long)]
+        operator: bool,
+        /// pending | active | rejected | disabled | deleting
+        #[arg(long)]
+        status: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Delete a service and every key bound to it (backend first). Prints `deleting` when the backend is unavailable and the reaper will finish.
+    Rm {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// pending | disabled -> active
+    Approve {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// pending -> rejected
+    Reject {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// pending | active -> disabled
+    Disable {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct GroupArgs {
     #[command(subcommand)]
     action: GroupAction,
@@ -994,6 +1123,98 @@ fn quota_subject_request(
     }
     if let Some(refill_per_second) = refill_per_second {
         body["refill_per_second"] = serde_json::json!(refill_per_second);
+    }
+    body
+}
+
+/// The largest value `PUT /admin/secrets/:name` accepts (mirrors `admin::secret_routes::MAX_SECRET_VALUE_BYTES`); checked here only
+/// to fail before sending.
+const MAX_SECRET_VALUE_BYTES: usize = 8192;
+
+/// The `PUT /admin/secrets/:name` body, serialized straight from the borrowed value (no intermediate JSON tree holding a copy).
+#[derive(serde::Serialize)]
+struct SecretValueBody<'a> {
+    value: &'a str,
+}
+
+/// Trims exactly one trailing newline (`\n` or `\r\n`) and nothing else, so a multi-line PEM keeps its inner newlines. Refuses an
+/// empty value and one over 8192 bytes. The result is `Zeroizing` so the CLI does not leave the value in freed memory.
+fn secret_value_from(raw: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let trimmed = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw);
+    anyhow::ensure!(!trimmed.is_empty(), "the secret value is empty");
+    anyhow::ensure!(
+        trimmed.len() <= MAX_SECRET_VALUE_BYTES,
+        "the secret value is longer than {MAX_SECRET_VALUE_BYTES} bytes"
+    );
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+/// Reads at most `MAX_SECRET_VALUE_BYTES` plus an optional `\r\n` from `r` into a fixed, pre-sized zeroizing buffer (so nothing
+/// is reallocated and left behind), refusing anything longer WITHOUT reading the rest of an unbounded source.
+fn read_bounded(r: impl Read) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let cap = MAX_SECRET_VALUE_BYTES + 3;
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    r.take(cap as u64).read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        buf.len() <= MAX_SECRET_VALUE_BYTES + 2,
+        "the secret value is longer than {MAX_SECRET_VALUE_BYTES} bytes"
+    );
+    Ok(buf)
+}
+
+fn read_secret_value(source: &SecretValueSource) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let raw = if source.from_stdin {
+        read_bounded(std::io::stdin().lock())?
+    } else {
+        let path = source
+            .from_file
+            .as_ref()
+            .expect("clap's required ArgGroup guarantees exactly one value source");
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("reading the secret value from {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("reading the secret value from {}", path.display()))?;
+        // /dev/zero, a FIFO or a directory is never a secret file; refuse before reading anything.
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        anyhow::ensure!(
+            meta.len() <= (MAX_SECRET_VALUE_BYTES + 2) as u64,
+            "the secret value is longer than {MAX_SECRET_VALUE_BYTES} bytes"
+        );
+        read_bounded(file)?
+    };
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| anyhow::anyhow!("the secret value is not valid UTF-8"))?;
+    secret_value_from(text)
+}
+
+/// Explains the two answers specific to the secret routes; everything else is `rbac_error_message`. A body is never echoed
+/// verbatim for these codes, so a hostile coordinator answer cannot smuggle text into the operator's terminal.
+fn secret_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::CONFLICT && body.trim() == "backend_read_only" {
+        "the configured secret backend is read-only (KUBECLAW_SECRET_BACKEND=file): use `secret register` for an external reference, or switch the backend".to_string()
+    } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        "the secret store is unavailable; nothing was changed".to_string()
+    } else {
+        rbac_error_message(status, body)
+    }
+}
+
+/// The `POST /admin/services` body. `secret` is present only for a shared service; a template carries `per_user: true` and no key.
+fn service_add_request(
+    name: &str,
+    url: &str,
+    auth: &str,
+    secret: Option<&str>,
+    per_user: bool,
+) -> serde_json::Value {
+    let mut body =
+        serde_json::json!({ "name": name, "url": url, "auth": auth, "per_user": per_user });
+    if let Some(secret) = secret {
+        body["secret"] = serde_json::json!(secret);
     }
     body
 }
@@ -1876,6 +2097,168 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
         },
+        Command::Secret(SecretArgs { action }) => match action {
+            SecretAction::Set {
+                name,
+                source,
+                token: TokenArg { token },
+            } => {
+                let value = read_secret_value(&source)?;
+                let resp = client
+                    .put(admin_url(&cli.url, &["secrets", &name])?)
+                    .bearer_auth(&token)
+                    .json(&SecretValueBody {
+                        value: value.as_str(),
+                    })
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&body)?;
+                println!("stored {name} version {}", parsed["version"]);
+            }
+            SecretAction::Register {
+                name,
+                external_ref,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["secrets"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "name": name, "external_ref": external_ref }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+                println!("registered {name}");
+            }
+            SecretAction::Rm {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["secrets", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+            }
+            SecretAction::Ls(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["secrets"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(secret_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
+        Command::Service(ServiceArgs { action }) => match action {
+            ServiceAction::Add {
+                name,
+                url,
+                auth,
+                credential,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["services"])?)
+                    .bearer_auth(&token)
+                    .json(&service_add_request(
+                        &name,
+                        &url,
+                        &auth,
+                        credential.secret.as_deref(),
+                        credential.per_user,
+                    ))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ServiceAction::Ls {
+                owner,
+                operator,
+                status,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["services"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(o) = &owner {
+                        q.append_pair("owner", o);
+                    }
+                    if operator {
+                        q.append_pair("operator", "true");
+                    }
+                    if let Some(s) = &status {
+                        q.append_pair("status", s);
+                    }
+                }
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ServiceAction::Rm {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["services", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::ACCEPTED {
+                    println!("deleting (the secret backend is unavailable; the coordinator keeps retrying)");
+                } else if status.is_success() {
+                    println!("deleted");
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            ServiceAction::Approve {
+                id,
+                token: TokenArg { token },
+            } => {
+                service_transition(&client, &cli.url, &token, id, "approve").await?;
+            }
+            ServiceAction::Reject {
+                id,
+                token: TokenArg { token },
+            } => {
+                service_transition(&client, &cli.url, &token, id, "reject").await?;
+            }
+            ServiceAction::Disable {
+                id,
+                token: TokenArg { token },
+            } => {
+                service_transition(&client, &cli.url, &token, id, "disable").await?;
+            }
+        },
         Command::Group(GroupArgs { action }) => match action {
             GroupAction::Create {
                 name,
@@ -2232,6 +2615,33 @@ async fn login(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("no 'token' field in /authenticate response"))?;
     println!("{token}");
+    Ok(())
+}
+
+/// `POST /admin/services/<id>/<verb>`: prints `<name> <status>` on success.
+async fn service_transition(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    id: uuid::Uuid,
+    verb: &str,
+) -> anyhow::Result<()> {
+    let resp = client
+        .post(admin_url(base, &["services", &id.to_string(), verb])?)
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(rbac_error_message(status, &body));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    println!(
+        "{} {}",
+        v["name"].as_str().unwrap_or("?"),
+        v["status"].as_str().unwrap_or("?")
+    );
     Ok(())
 }
 
@@ -3280,5 +3690,277 @@ mod tests {
         ] {
             assert!(service_token_output("docs", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn secret_set_takes_the_value_only_from_stdin_or_a_file_never_argv() {
+        // Exactly one source.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--from-stdin",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--from-file",
+            "/tmp/v",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--token",
+            "t",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "set",
+            "acme-key",
+            "--from-stdin",
+            "--from-file",
+            "/tmp/v",
+            "--token",
+            "t",
+        ])
+        .is_err());
+        // There is no way to put the value in argv.
+        for flag in ["--value", "--secret", "--password"] {
+            assert!(
+                Cli::try_parse_from([
+                    "kubeclaw-admin",
+                    "--url",
+                    "http://x",
+                    "secret",
+                    "set",
+                    "acme-key",
+                    flag,
+                    "sk-1",
+                    "--token",
+                    "t",
+                ])
+                .is_err(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_bounded_stops_at_the_cap_on_an_endless_source() {
+        // `repeat` never ends: reading it unbounded would hang or exhaust memory.
+        let err = read_bounded(std::io::repeat(b'a')).unwrap_err();
+        assert!(err.to_string().contains("longer than 8192 bytes"), "{err}");
+        // Exactly the limit, with and without the trailing CRLF, is accepted.
+        let mut at_limit = vec![b'a'; MAX_SECRET_VALUE_BYTES];
+        assert!(read_bounded(&at_limit[..]).is_ok());
+        at_limit.extend_from_slice(b"\r\n");
+        assert!(read_bounded(&at_limit[..]).is_ok());
+        at_limit.push(b'x');
+        assert!(read_bounded(&at_limit[..]).is_err());
+    }
+
+    #[test]
+    fn secret_register_rm_and_ls_parse() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "register",
+            "db",
+            "--ref",
+            "k8s:a#b",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "register",
+            "db",
+            "--token",
+            "t",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "rm",
+            "db",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "secret",
+            "ls",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn secret_value_trims_exactly_one_trailing_newline_and_keeps_inner_whitespace() {
+        assert_eq!(secret_value_from("abc\n").unwrap().as_str(), "abc");
+        assert_eq!(secret_value_from("abc\r\n").unwrap().as_str(), "abc");
+        assert_eq!(secret_value_from("abc\n\n").unwrap().as_str(), "abc\n");
+        assert_eq!(
+            secret_value_from("-----BEGIN-----\nline\n-----END-----\n")
+                .unwrap()
+                .as_str(),
+            "-----BEGIN-----\nline\n-----END-----"
+        );
+        assert_eq!(secret_value_from(" a b ").unwrap().as_str(), " a b ");
+        assert!(secret_value_from("").is_err());
+        assert!(secret_value_from("\n").is_err());
+        assert!(secret_value_from(&"a".repeat(8193)).is_err());
+        assert!(secret_value_from(&"a".repeat(8192)).is_ok());
+    }
+
+    #[test]
+    fn secret_error_messages_name_the_cause_and_never_echo_a_body_verbatim() {
+        let ro = secret_error_message(reqwest::StatusCode::CONFLICT, "backend_read_only");
+        assert!(ro.contains("read-only"), "{ro}");
+        assert!(ro.contains("register"), "{ro}");
+        let down = secret_error_message(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "secret_store_unavailable",
+        );
+        assert!(down.contains("unavailable"), "{down}");
+        // Anything else falls through to the shared mapping.
+        assert_eq!(
+            secret_error_message(reqwest::StatusCode::NOT_FOUND, ""),
+            rbac_error_message(reqwest::StatusCode::NOT_FOUND, "")
+        );
+    }
+
+    #[test]
+    fn service_add_needs_exactly_one_of_secret_or_per_user() {
+        let base = [
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "service",
+            "add",
+            "acme",
+            "--url",
+            "https://a.acme.test",
+            "--auth",
+            "bearer",
+            "--token",
+            "t",
+        ];
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--secret", "k"])).is_ok());
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--per-user"])).is_ok());
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(
+            Cli::try_parse_from(base.iter().copied().chain(["--secret", "k", "--per-user"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_ls_rm_and_transitions_parse() {
+        let id = "6f1c0e52-0000-4000-8000-000000000001";
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "service",
+            "ls",
+            "--owner",
+            "alice",
+            "--status",
+            "pending",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "service",
+            "ls",
+            "--operator",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        for verb in ["rm", "approve", "reject", "disable"] {
+            assert!(
+                Cli::try_parse_from([
+                    "kubeclaw-admin",
+                    "--url",
+                    "http://x",
+                    "service",
+                    verb,
+                    id,
+                    "--token",
+                    "t"
+                ])
+                .is_ok(),
+                "{verb}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "kubeclaw-admin",
+                    "--url",
+                    "http://x",
+                    "service",
+                    verb,
+                    "not-a-uuid",
+                    "--token",
+                    "t"
+                ])
+                .is_err(),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_add_request_omits_the_secret_key_for_a_template() {
+        let shared = service_add_request("acme", "https://a.acme.test", "bearer", Some("k"), false);
+        assert_eq!(
+            shared,
+            serde_json::json!({ "name": "acme", "url": "https://a.acme.test", "auth": "bearer", "secret": "k", "per_user": false })
+        );
+        let tmpl =
+            service_add_request("crm", "https://c.acme.test", "header:X-Api-Key", None, true);
+        assert_eq!(
+            tmpl,
+            serde_json::json!({ "name": "crm", "url": "https://c.acme.test", "auth": "header:X-Api-Key", "per_user": true })
+        );
     }
 }

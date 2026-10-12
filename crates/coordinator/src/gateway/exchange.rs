@@ -7,7 +7,7 @@
 //! delegation token yet. The unverified JWT payload is used for exactly two things -- deciding that the apiserver is
 //! worth asking, and keying the limiter -- never for an authorization decision (invariant 1).
 
-use super::credentials::{grant_credentials, plan_credentials, success_reason, Effective};
+use super::credentials::{effective_with_services, plan_with_services, success_reason, Effective};
 use super::error::Reason;
 use super::tasks::ProbeLimiter;
 use super::token_review::{ReviewOutcome, TokenReviewer};
@@ -653,6 +653,25 @@ pub fn exchange_body(
     body
 }
 
+/// `exchange_body` plus, when any operator service was granted, `broker_services`: `{ "<name>": "<broker origin>/s/<uuid>" }`
+/// (only the GRANTED names; a withheld id is never named, so the response is no probe oracle).
+pub fn exchange_body_with_services(
+    delegation: &str,
+    window: &Window,
+    broker_token: Option<&str>,
+    services: &[(String, String)],
+) -> serde_json::Value {
+    let mut body = exchange_body(delegation, window, broker_token);
+    if !services.is_empty() {
+        let map: serde_json::Map<String, serde_json::Value> = services
+            .iter()
+            .map(|(name, url)| (name.clone(), serde_json::json!(url)))
+            .collect();
+        body["broker_services"] = serde_json::Value::Object(map);
+    }
+    body
+}
+
 /// The body must be a JSON object with EXACTLY the key `token` (a string, 1..=8192 bytes): a duplicate (also
 /// case-folded) key, an extra key, a non-object or a non-string `token` is a 400.
 pub fn parse_exchange_body(body: &[u8]) -> Result<String, Reason> {
@@ -769,15 +788,20 @@ async fn credential_set(
     if manifest_credentials.is_empty() {
         return Ok(Effective::default());
     }
-    let plan = plan_credentials(manifest_credentials, &state.exchange.catalog);
-    match grant_credentials(
-        state.policy.as_ref(),
-        PrincipalId(principal),
-        capability,
-        plan,
-    )
-    .await
-    {
+    let granted = async {
+        let (plan, services) =
+            plan_with_services(&state.pool, manifest_credentials, &state.exchange.catalog).await?;
+        effective_with_services(
+            state.policy.as_ref(),
+            PrincipalId(principal),
+            capability,
+            plan,
+            services,
+        )
+        .await
+    }
+    .await;
+    match granted {
         Ok(effective) => Ok(effective),
         Err(e) => {
             tracing::error!(error = ?e, capability = ?capability, "credential check failed; refusing the exchange");
@@ -810,16 +834,29 @@ fn mint_broker_token(
     principal: Uuid,
     exp: i64,
 ) -> Result<Option<String>, Reason> {
-    if effective.creds.is_empty() {
+    if effective.creds.is_empty() && effective.services.is_empty() {
         return Ok(None);
     }
     let creds: Vec<CredentialId> = effective.creds.iter().cloned().map(CredentialId).collect();
+    let svc: Vec<kubeclaw_broker::token::SvcDescriptor> = effective
+        .services
+        .iter()
+        .map(|s| s.descriptor.clone())
+        .collect();
+    // `pri` names the capability's service principal only when descriptors are signed in (the broker's owner check input).
+    let pri = if svc.is_empty() {
+        String::new()
+    } else {
+        principal.to_string()
+    };
     state
         .keyring
-        .mint_until(
+        .mint_with_services_until(
             &format!("capability:{capability}"),
             &principal.to_string(),
             &creds,
+            &pri,
+            &svc,
             exp,
         )
         .map(Some)
@@ -1003,7 +1040,7 @@ async fn run(
     // 10b. The credential set, recomputed on every exchange (see `credential_set`).
     let effective =
         credential_set(state, principal, &capability, &manifest_credentials, &via).await?;
-    let granted = effective.creds.len();
+    let granted = effective.creds.len() + effective.services.len();
     // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken
     // HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
     let Some(window) = exchange_window(SystemTime::now(), claim.exp) else {
@@ -1031,6 +1068,18 @@ async fn run(
             Reason::Internal
         })?;
     // The broker token's `exp` is the SAME integer the response states (SD7): no second clock read.
+    // Token and `broker_services` must agree: a granted service that cannot be pointed at (no broker origin configured) fails the
+    // exchange closed rather than signing a descriptor the capability is never told about.
+    let mut service_urls: Vec<(String, String)> = Vec::new();
+    for s in &effective.services {
+        match state.services.service_url(s.descriptor.id) {
+            Some(url) => service_urls.push((s.name.clone(), url)),
+            None => {
+                tracing::error!(capability = ?capability, "a granted service has no broker origin to point at; refusing the exchange");
+                return Err(Reason::Internal);
+            }
+        }
+    }
     let broker_token =
         mint_broker_token(state, &effective, &capability, principal, window.expires_at)?;
     // The credential-issuing path is never unaudited: no audit row, no token. ONE row per exchange (SD9); it is
@@ -1044,8 +1093,13 @@ async fn run(
     ex.success.charge(&pair, t);
     // (never log either token, the SA token or their hashes; only counts.)
     tracing::info!(ns = ?ns, sa = ?sa, capability = ?capability, outcome = "exchanged", granted, withheld = effective.withheld.len(), "workload token exchanged");
-    let mut resp =
-        Json(exchange_body(&delegation, &window, broker_token.as_deref())).into_response();
+    let mut resp = Json(exchange_body_with_services(
+        &delegation,
+        &window,
+        broker_token.as_deref(),
+        &service_urls,
+    ))
+    .into_response();
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
@@ -1864,6 +1918,7 @@ mod tests {
             "G6a's reason is untouched"
         );
         let e = Effective {
+            services: Vec::new(),
             creds: vec!["a".into()],
             withheld: vec![
                 ("b".into(), WithheldReason::NotGranted),

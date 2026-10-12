@@ -516,6 +516,7 @@ pub async fn start(
     manifest: &ToolManifestRow,
     invocation: ToolInvocation,
     attachments: Vec<WorkspaceAttachment>,
+    grant: crate::jobs::ServiceGrant,
 ) -> Value {
     use super::background_text::*;
     let name = manifest.name.as_str();
@@ -599,6 +600,7 @@ pub async fn start(
             let started = job_started_json(&row, name);
             let audited = row.clone();
             let req = BackgroundStart {
+                services: grant,
                 task: task_id,
                 tool: manifest.clone(),
                 inv: invocation,

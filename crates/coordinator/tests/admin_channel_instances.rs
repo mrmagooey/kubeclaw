@@ -226,6 +226,7 @@ async fn spawn_channel_grpc(
 ) -> std::net::SocketAddr {
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -417,6 +418,7 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     });
     tokio::time::sleep(Duration::from_millis(300)).await;

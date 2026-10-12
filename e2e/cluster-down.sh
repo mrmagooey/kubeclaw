@@ -28,6 +28,8 @@ echo "== removing the external range-egress, tunnel-echo and irc-ergo targets ==
 docker rm -f range-target-ext >/dev/null 2>&1 || true
 docker rm -f tcp-echo-ext >/dev/null 2>&1 || true
 docker rm -f ergo-ext >/dev/null 2>&1 || true
+# acme-https-ext (the secret-backends HTTPS fixture) lives on the same bridge.
+docker rm -f acme-https-ext >/dev/null 2>&1 || true
 
 echo "== deleting the whole minikube profile =="
 # The profile is single-purpose and disposable, so this also removes any

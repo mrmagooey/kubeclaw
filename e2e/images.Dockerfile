@@ -36,11 +36,11 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
  && cargo build --release \
       -p kubeclaw-broker -p kubeclaw-coordinator \
       -p capability-echo -p capability-summarise -p capability-external \
-      -p tool-http-get -p tool-workspace-read -p tool-slow -p fake-llm \
+      -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
  && cargo-fresh.sh commit \
  && mkdir /out \
  && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
-             tool-http-get tool-workspace-read tool-slow fake-llm; do \
+             tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm; do \
       cp "target/release/$b" /out/; \
     done
 
@@ -95,6 +95,11 @@ FROM gcr.io/distroless/static-debian12:nonroot AS tool-http-get
 COPY --from=builder-musl /out/tool-http-get /usr/local/bin/tool-http-get
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/tool-http-get"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS tool-http-request
+COPY --from=builder-musl /out/tool-http-request /usr/local/bin/tool-http-request
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/tool-http-request"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS tool-workspace-read
 COPY --from=builder-musl /out/tool-workspace-read /usr/local/bin/tool-workspace-read

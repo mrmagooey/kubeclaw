@@ -130,6 +130,7 @@ fn finished() -> BgObservation {
 
 fn tool_row() -> ToolManifestRow {
     ToolManifestRow {
+        user_services: false,
         uses: Default::default(),
         name: "slow".into(),
         image: "registry.example/slow@sha256:0".into(),
@@ -146,6 +147,7 @@ fn tool_row() -> ToolManifestRow {
 
 fn fresh_mode(row: &TaskRow) -> Mode {
     Mode::Fresh(Box::new(BackgroundStart {
+        services: Default::default(),
         task: row.id,
         tool: tool_row(),
         inv: ToolInvocation {

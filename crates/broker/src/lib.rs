@@ -15,7 +15,11 @@ use tower::{Service, ServiceExt};
 pub mod catalog;
 pub mod connect;
 pub mod dns_filter;
+pub mod dynamic;
+pub mod internal;
 pub mod proxy;
+pub mod secrets;
+pub mod service_policy;
 pub mod shutdown;
 pub mod token;
 pub mod websocket;
@@ -27,12 +31,24 @@ pub use catalog::{
 pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
 };
-pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
+pub use dynamic::DynamicEgress;
+pub use internal::{
+    build_internal_router, InternalSecretWrite, InternalSecretWriteResponse, InternalState,
+    INTERNAL_TOKEN_HEADER,
+};
+pub use proxy::{build_router, AppState};
+pub use secrets::{
+    CachedSecretStore, ExternalRef, FileSecretStore, HostBinding, SecretBackendKind, SecretError,
+    SecretLocator, SecretOwner, SecretStore, StoredSecret,
+};
+pub use service_policy::ServicePolicy;
 pub use token::{
-    within_token_budget, Claims, DelegationClaims, DelegationMode, GroupClaim, IdentityClaims,
-    IdentityClaimsTooLarge, KeyRing, PrincipalClaims, VerifyingKeyRing, GATEWAY_AUDIENCE,
-    IDENTITY_CLAIMS_TOO_LARGE, PROBE_PURPOSE, PROBE_SUBJECT, TYP_BROKER, TYP_DELEGATION,
-    TYP_IDENTITY, TYP_TUNNEL,
+    secret_admin_op_hash, within_token_budget, Claims, DelegationClaims, DelegationMode,
+    GroupClaim, IdentityClaims, IdentityClaimsTooLarge, KeyRing, PrincipalClaims,
+    SecretAdminClaims, ServicePosition, SvcDescriptor, SvcSecret, VerifyingKeyRing,
+    BROKER_INTERNAL_AUDIENCE, GATEWAY_AUDIENCE, IDENTITY_CLAIMS_TOO_LARGE, MAX_SVC_DESCRIPTORS,
+    PROBE_PURPOSE, PROBE_SUBJECT, SERVICE_TOKEN_MAX_TTL, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY,
+    TYP_SECRET_ADMIN, TYP_TUNNEL,
 };
 pub use websocket::production_client_config;
 

@@ -12,8 +12,11 @@ use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::catalog::CredentialId;
+use crate::secrets::{hex_lower, HostBinding};
 
 /// Existing broker credential tokens get `typ: "broker"`.
 /// Capability identity tokens get `typ: "identity"` plus `aud`.
@@ -41,7 +44,9 @@ pub const GATEWAY_AUDIENCE: &str = "kubeclaw-gateway";
 
 /// The claims embedded in a capability token. `creds` is a list of catalog
 /// entry ids the bearer may spend — never a secret. Exfiltrating a token
-/// exfiltrates a guest list, not a key (spec §5.1).
+/// exfiltrates a guest list, not a key (spec §5.1). `svc` (secret backends,
+/// spec 4.3) is a list of coordinator-signed service descriptors: still
+/// guest-list material, never a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
@@ -58,6 +63,148 @@ pub struct Claims {
     /// missing `typ` fails closed (a deserialize error) instead of being
     /// treated as whichever type is convenient.
     pub typ: String,
+    /// The principal (user uuid string) this token acts for; the broker derives per-user secret locators from THIS
+    /// value only (never from a request). Empty = none. Omitted from the wire when empty, so existing tokens are
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pri: String,
+    /// Dynamic-service descriptors, at most `MAX_SVC_DESCRIPTORS`. Omitted from the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub svc: Vec<SvcDescriptor>,
+}
+
+/// The most descriptors one broker token may carry (`mint_with_services` refuses more; `verify` rejects more).
+pub const MAX_SVC_DESCRIPTORS: usize = 16;
+
+/// A broker token carrying service descriptors lives at most this long (spec section 8, accepted risk 4: a disabled /
+/// deleted / rejected service or user stops working within 15 minutes).
+pub const SERVICE_TOKEN_MAX_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// How the secret is placed on the outbound request (mirrors the `service.position` JSON in the registry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServicePosition {
+    Bearer,
+    Header { name: String },
+    Basic { username: String },
+    Body { field: String },
+}
+
+/// Where the secret behind a descriptor lives. `Managed` secrets are addressed by the broker from the descriptor's
+/// owner and this key; `External` carries the operator-registered pointer (`k8s:<name>#<key>` / `vault:..`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SvcSecret {
+    Managed { key: String },
+    External { r#ref: String },
+}
+
+/// One dynamic service the bearer may spend, signed by the coordinator (spec 4.3). The broker keeps no registry copy:
+/// it re-checks owner, host binding, boundary and deny-list on every request against THIS descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvcDescriptor {
+    pub id: Uuid,
+    pub owner: Option<Uuid>,
+    pub host: String,
+    pub port: u16,
+    pub path_prefix: String,
+    pub position: ServicePosition,
+    pub secret: SvcSecret,
+    /// True for an operator `per_user` template instantiated for the principal (`owner` is still the principal and the
+    /// secret is still `Managed { key: <template service uuid> }`). Only the broker's boundary-policy check reads it.
+    #[serde(default)]
+    pub template: bool,
+}
+
+/// The mint-side checks: count, principal shape, duplicate ids, owner == principal. (`verify` re-checks only the count.)
+fn check_service_descriptors(pri: &str, svc: &[SvcDescriptor]) -> anyhow::Result<()> {
+    if svc.len() > MAX_SVC_DESCRIPTORS {
+        anyhow::bail!(
+            "a broker token carries at most {MAX_SVC_DESCRIPTORS} service descriptors, got {}",
+            svc.len()
+        );
+    }
+    if !pri.is_empty() && Uuid::parse_str(pri).is_err() {
+        anyhow::bail!("token principal '{pri}' is not a user uuid");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for d in svc {
+        if !seen.insert(d.id) {
+            anyhow::bail!("service descriptor {} appears twice", d.id);
+        }
+        if let Some(owner) = d.owner {
+            if pri != owner.to_string() {
+                anyhow::bail!(
+                    "service descriptor {} is owned by a user other than the token's principal",
+                    d.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `typ` of a coordinator-to-broker secret write token (spec 4.6), accepted only on the internal listener.
+pub const TYP_SECRET_ADMIN: &str = "secret-admin";
+/// The `aud` a `secret-admin` token is pinned to.
+pub const BROKER_INTERNAL_AUDIENCE: &str = "broker-internal";
+
+/// Claims of a `secret-admin` token. `op` is `secret_admin_op_hash(..)` of the one write it authorises; the broker
+/// recomputes it from the request, so a token cannot be replayed against a different secret or value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAdminClaims {
+    pub typ: String,
+    pub aud: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub op: String,
+}
+
+fn op_field(h: &mut Sha256, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(b) => {
+            h.update([1u8]);
+            h.update((b.len() as u64).to_be_bytes());
+            h.update(b);
+        }
+        None => h.update([0u8]),
+    }
+}
+
+/// `sha256` over `method, owner, key, host, port, sha256(value)` (spec 4.6), each field presence-tagged and length
+/// prefixed so no bytes can move between fields, returned as lower-case hex. `None` and an empty string hash
+/// differently. The value enters only as its own digest.
+pub fn secret_admin_op_hash(
+    method: &str,
+    owner: Option<Uuid>,
+    key: &str,
+    binding: Option<&HostBinding>,
+    value: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    op_field(&mut h, Some(method.as_bytes()));
+    op_field(
+        &mut h,
+        owner.map(|u| u.to_string()).as_deref().map(str::as_bytes),
+    );
+    op_field(&mut h, Some(key.as_bytes()));
+    op_field(&mut h, binding.map(|b| b.host.as_bytes()));
+    op_field(
+        &mut h,
+        binding
+            .map(|b| b.port.to_string())
+            .as_deref()
+            .map(str::as_bytes),
+    );
+    op_field(
+        &mut h,
+        value
+            .map(|v| Sha256::digest(v.as_bytes()))
+            .as_ref()
+            .map(|d| d.as_slice()),
+    );
+    hex_lower(&h.finalize())
 }
 
 /// Error code a workload sees when a call's identity token would exceed the
@@ -593,8 +740,80 @@ impl KeyRing {
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
             typ: TYP_BROKER.to_string(),
+            pri: String::new(),
+            svc: Vec::new(),
         };
         self.sign(&claims)
+    }
+
+    /// Like `mint`, but also names the principal this token acts for and the dynamic services it may spend (spec 4.3).
+    /// Refuses more than `MAX_SVC_DESCRIPTORS` descriptors, a `pri` that is neither empty nor a uuid, a duplicate
+    /// descriptor id, and any descriptor whose `owner` is not exactly `pri`: the coordinator can never sign a token
+    /// that acts for one user with another user's service (property P4, first half; the broker re-checks).
+    pub fn mint_with_services(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        pri: &str,
+        svc: &[SvcDescriptor],
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        let ttl = if svc.is_empty() {
+            ttl
+        } else {
+            ttl.min(SERVICE_TOKEN_MAX_TTL)
+        };
+        self.mint_with_services_until(
+            workload,
+            principal,
+            creds,
+            pri,
+            svc,
+            Self::expiry_secs(ttl)?,
+        )
+    }
+
+    /// `mint_with_services` with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
+    /// descriptors an `exp` more than `SERVICE_TOKEN_MAX_TTL` (+1 s) ahead is refused rather than clamped: the caller
+    /// owns the sanity of a value it also reports to the client.
+    pub fn mint_with_services_until(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        pri: &str,
+        svc: &[SvcDescriptor],
+        exp: i64,
+    ) -> anyhow::Result<String> {
+        check_service_descriptors(pri, svc)?;
+        if !svc.is_empty() {
+            let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            anyhow::ensure!(
+                exp <= now + SERVICE_TOKEN_MAX_TTL.as_secs() as i64 + 1,
+                "a token with service descriptors may not live longer than {} seconds",
+                SERVICE_TOKEN_MAX_TTL.as_secs()
+            );
+        }
+        let claims = Claims {
+            sub: principal.to_string(),
+            workload: workload.to_string(),
+            creds: creds.iter().map(|c| c.0.clone()).collect(),
+            exp,
+            typ: TYP_BROKER.to_string(),
+            pri: pri.to_string(),
+            svc: svc.to_vec(),
+        };
+        self.sign(&claims)
+    }
+
+    /// Signs ARBITRARY broker claims with no mint-side checks. Test-only (compiled only with the `test-support` feature, which no shipped binary enables): lets the broker's own verify-side defences
+    /// (owner != principal, empty principal, ...) be exercised with a token the real mint would refuse to produce.
+    /// Not a privilege escalation: whoever holds the keyring can sign anything anyway.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn sign_claims_unchecked_for_tests(&self, claims: &Claims) -> anyhow::Result<String> {
+        self.sign(claims)
     }
 
     /// Mints an identity token asserting who a turn is for, scoped to the one
@@ -712,6 +931,8 @@ impl KeyRing {
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
             typ: TYP_TUNNEL.to_string(),
+            pri: String::new(),
+            svc: Vec::new(),
         };
         self.sign(&claims)
     }
@@ -819,6 +1040,12 @@ impl KeyRing {
         if data.claims.typ != TYP_BROKER {
             anyhow::bail!("token typ '{}' is not a broker token", data.claims.typ);
         }
+        if data.claims.svc.len() > MAX_SVC_DESCRIPTORS {
+            anyhow::bail!(
+                "broker token carries {} service descriptors (maximum {MAX_SVC_DESCRIPTORS})",
+                data.claims.svc.len()
+            );
+        }
         Ok(data.claims)
     }
 
@@ -902,6 +1129,111 @@ impl KeyRing {
             .insert(new_kid.to_string(), verifying_key_bytes);
         self.active_signing_key = signing_key;
         self.active_kid = new_kid.to_string();
+    }
+}
+
+/// Longest `exp - iat` a secret-admin token may have and still verify (spec §4.6: "≤ 30 s").
+pub const SECRET_ADMIN_MAX_LIFETIME_SECS: i64 = 30;
+/// What `mint_secret_admin` actually uses: well inside the bound, so ordinary scheduling delay
+/// between mint and use never trips it, and a verifier's bound check is not the only thing
+/// keeping a token short.
+pub const SECRET_ADMIN_TOKEN_TTL_SECS: i64 = 20;
+/// How far in the future a token's `iat` may be (clock skew between coordinator and broker). A
+/// larger skew would stretch the effective validity past `SECRET_ADMIN_MAX_LIFETIME_SECS`.
+const SECRET_ADMIN_MAX_IAT_SKEW_SECS: i64 = 10;
+const SECRET_ADMIN_MAX_JTI_LEN: usize = 64;
+
+impl KeyRing {
+    /// Mints the single-use token the coordinator presents on the broker's internal listener
+    /// (8444). `op` is `secret_admin_op_hash(...)` over the exact request about to be sent: the
+    /// token authorises that one write and nothing else, the broker recomputes the hash from the
+    /// body it actually received. `typ` is `secret-admin` and `aud` is `broker-internal`, so
+    /// neither 8443's verifiers nor any other `verify_*` here will accept it.
+    pub fn mint_secret_admin(&self, op: &str) -> anyhow::Result<String> {
+        if op.len() != 64 || !op.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!(
+                "secret-admin op must be a 64-character hex digest (secret_admin_op_hash)"
+            );
+        }
+        let iat = Self::expiry_secs(Duration::ZERO)?;
+        let exp = iat
+            .checked_add(SECRET_ADMIN_TOKEN_TTL_SECS)
+            .ok_or_else(|| anyhow::anyhow!("secret-admin token expiry overflows i64"))?;
+        self.sign(&SecretAdminClaims {
+            typ: TYP_SECRET_ADMIN.to_string(),
+            aud: BROKER_INTERNAL_AUDIENCE.to_string(),
+            jti: uuid::Uuid::new_v4().to_string(),
+            iat,
+            exp,
+            op: op.to_string(),
+        })
+    }
+}
+
+impl VerifyingKeyRing {
+    /// Fully fail-closed verification of a secret-admin token: unknown `kid`, bad signature,
+    /// expiry (zero leeway), `aud != broker-internal`, `typ != secret-admin`, a lifetime outside
+    /// `1..=30` seconds, an `iat` more than 10 s in the future, or a missing/oversized `jti` are
+    /// all `Err`. Single-use of the `jti` and the `op` comparison are the listener's job
+    /// (`internal.rs`), because they need state and the request body.
+    pub fn verify_secret_admin(&self, token: &str) -> anyhow::Result<SecretAdminClaims> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
+            .as_secs();
+        let now = i64::try_from(now).map_err(|_| anyhow::anyhow!("system time overflows i64"))?;
+        self.verify_secret_admin_at(token, now)
+    }
+
+    /// `verify_secret_admin` against an explicit `now` (Unix seconds), so the listener's single-use set and the
+    /// verifier agree on one clock. Expiry is `exp < now` with zero leeway: a token is still valid AT `exp`.
+    pub fn verify_secret_admin_at(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> anyhow::Result<SecretAdminClaims> {
+        let header = jsonwebtoken::decode_header(token)?;
+        let kid = header
+            .kid
+            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
+        let x = self
+            .verifying_keys
+            .get(&kid)
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
+        let decoding_key = DecodingKey::from_ed_components(x)
+            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[BROKER_INTERNAL_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        // Expiry is checked below against the injected `now` (same rule as jsonwebtoken: expired iff exp < now).
+        validation.validate_exp = false;
+        let claims =
+            jsonwebtoken::decode::<SecretAdminClaims>(token, &decoding_key, &validation)?.claims;
+
+        if claims.exp < now {
+            anyhow::bail!("secret-admin token has expired");
+        }
+        if claims.typ != TYP_SECRET_ADMIN {
+            anyhow::bail!("token typ '{}' is not a secret-admin token", claims.typ);
+        }
+        let lifetime = claims
+            .exp
+            .checked_sub(claims.iat)
+            .ok_or_else(|| anyhow::anyhow!("secret-admin token timestamps overflow"))?;
+        if !(1..=SECRET_ADMIN_MAX_LIFETIME_SECS).contains(&lifetime) {
+            anyhow::bail!(
+                "secret-admin token lifetime {lifetime}s is outside 1..={SECRET_ADMIN_MAX_LIFETIME_SECS}s"
+            );
+        }
+        if claims.jti.is_empty() || claims.jti.len() > SECRET_ADMIN_MAX_JTI_LEN {
+            anyhow::bail!("secret-admin token has no usable jti");
+        }
+        if claims.iat > now.saturating_add(SECRET_ADMIN_MAX_IAT_SKEW_SECS) {
+            anyhow::bail!("secret-admin token iat is in the future");
+        }
+        Ok(claims)
     }
 }
 
@@ -1275,6 +1607,8 @@ mod tests {
         let forged = ring
             .sign(&Claims {
                 typ: TYP_IDENTITY.to_string(),
+                pri: String::new(),
+                svc: Vec::new(),
                 sub: "user:alice".to_string(),
                 workload: "job-1".to_string(),
                 creds: vec!["anthropic".to_string()],
@@ -1378,6 +1712,8 @@ mod tests {
                 creds: vec!["tunnel-echo".to_string()],
                 exp,
                 typ: TYP_BROKER.to_string(),
+                pri: String::new(),
+                svc: Vec::new(),
             })
             .unwrap();
         assert!(
@@ -1792,6 +2128,8 @@ mod tests {
             creds: vec!["anthropic".into()],
             exp: far_future(),
             typ: TYP_DELEGATION.to_string(),
+            pri: String::new(),
+            svc: Vec::new(),
         })
         .unwrap()
     }
@@ -2545,6 +2883,8 @@ mod tests {
                 creds: vec!["a".into(), "b".into()],
                 exp,
                 typ: TYP_BROKER.into(),
+                pri: String::new(),
+                svc: Vec::new(),
             }
         );
     }
@@ -2679,5 +3019,721 @@ mod tests {
             "exp is now + the ttl: {}",
             old.exp - now
         );
+    }
+
+    // ---- secret backends: descriptors in the broker token (spec 4.3) ----
+
+    fn svc_desc(n: u128) -> SvcDescriptor {
+        SvcDescriptor {
+            id: uuid::Uuid::from_u128(n),
+            owner: None,
+            host: "api.acme.test".into(),
+            port: 443,
+            path_prefix: String::new(),
+            position: ServicePosition::Bearer,
+            secret: SvcSecret::Managed {
+                key: "shared-key".into(),
+            },
+            template: false,
+        }
+    }
+
+    #[test]
+    fn a_legacy_token_without_pri_or_svc_still_verifies_with_empty_defaults() {
+        #[derive(Serialize)]
+        struct LegacyClaims {
+            sub: String,
+            workload: String,
+            creds: Vec<String>,
+            exp: i64,
+            typ: String,
+        }
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .sign(&LegacyClaims {
+                sub: "p".into(),
+                workload: "w".into(),
+                creds: vec!["anthropic".into()],
+                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+                typ: TYP_BROKER.into(),
+            })
+            .unwrap();
+        let c = ring.verify(&token).unwrap();
+        assert_eq!(c.pri, "");
+        assert!(c.svc.is_empty());
+    }
+
+    #[test]
+    fn empty_pri_and_svc_are_omitted_from_the_wire_so_existing_tokens_do_not_grow() {
+        let ring = KeyRing::generate("k1");
+        let token = ring.mint("w", "p", &[], Duration::from_secs(60)).unwrap();
+        let p = payload_json(&token);
+        assert!(p.get("pri").is_none(), "{p}");
+        assert!(p.get("svc").is_none(), "{p}");
+    }
+
+    #[test]
+    fn mint_with_services_round_trips_every_position_and_secret_kind() {
+        let ring = KeyRing::generate("k1");
+        let user = uuid::Uuid::from_u128(0xAA);
+        let svc = vec![
+            svc_desc(1),
+            SvcDescriptor {
+                id: uuid::Uuid::from_u128(2),
+                owner: Some(user),
+                position: ServicePosition::Header {
+                    name: "X-Api-Key".into(),
+                },
+                secret: SvcSecret::Managed {
+                    key: uuid::Uuid::from_u128(2).to_string(),
+                },
+                path_prefix: "/v1".into(),
+                port: 8443,
+                ..svc_desc(2)
+            },
+            SvcDescriptor {
+                position: ServicePosition::Basic {
+                    username: "bot".into(),
+                },
+                secret: SvcSecret::External {
+                    r#ref: "k8s:creds#token".into(),
+                },
+                ..svc_desc(3)
+            },
+            SvcDescriptor {
+                position: ServicePosition::Body {
+                    field: "client_secret".into(),
+                },
+                ..svc_desc(4)
+            },
+            // R-C: an operator per_user template instantiated for the principal.
+            SvcDescriptor {
+                owner: Some(user),
+                secret: SvcSecret::Managed {
+                    key: uuid::Uuid::from_u128(5).to_string(),
+                },
+                template: true,
+                ..svc_desc(5)
+            },
+        ];
+        let token = ring
+            .mint_with_services(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                &user.to_string(),
+                &svc,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let c = ring.verify(&token).unwrap();
+        assert_eq!(c.pri, user.to_string());
+        assert_eq!(c.svc, svc);
+        assert_eq!(c.creds, vec!["anthropic".to_string()]);
+        assert_eq!(c.typ, TYP_BROKER);
+    }
+
+    #[test]
+    fn template_defaults_to_false_on_the_wire_and_survives_when_true() {
+        let mut v = serde_json::to_value(svc_desc(1)).unwrap();
+        assert_eq!(v["template"], serde_json::json!(false));
+        v.as_object_mut().unwrap().remove("template");
+        let d: SvcDescriptor = serde_json::from_value(v).unwrap();
+        assert!(
+            !d.template,
+            "a descriptor without `template` decodes as a non-template"
+        );
+        let t = SvcDescriptor {
+            template: true,
+            ..svc_desc(1)
+        };
+        let back: SvcDescriptor =
+            serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+        assert!(back.template);
+    }
+
+    #[test]
+    fn the_owner_must_equal_the_principal_even_for_a_template_descriptor() {
+        let ring = KeyRing::generate("k1");
+        let alice = uuid::Uuid::from_u128(0xA1);
+        let bob = uuid::Uuid::from_u128(0xB0);
+        let tmpl = |owner| SvcDescriptor {
+            owner: Some(owner),
+            template: true,
+            ..svc_desc(1)
+        };
+        assert!(ring
+            .mint_with_services(
+                "w",
+                "p",
+                &[],
+                &alice.to_string(),
+                &[tmpl(alice)],
+                Duration::from_secs(60)
+            )
+            .is_ok());
+        assert!(ring
+            .mint_with_services(
+                "w",
+                "p",
+                &[],
+                &alice.to_string(),
+                &[tmpl(bob)],
+                Duration::from_secs(60)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn the_descriptor_wire_shapes_are_pinned() {
+        assert_eq!(
+            serde_json::to_value(ServicePosition::Bearer).unwrap(),
+            serde_json::json!({"type": "bearer"})
+        );
+        assert_eq!(
+            serde_json::to_value(ServicePosition::Header {
+                name: "X-Api-Key".into()
+            })
+            .unwrap(),
+            serde_json::json!({"type": "header", "name": "X-Api-Key"})
+        );
+        assert_eq!(
+            serde_json::to_value(ServicePosition::Basic {
+                username: "u".into()
+            })
+            .unwrap(),
+            serde_json::json!({"type": "basic", "username": "u"})
+        );
+        assert_eq!(
+            serde_json::to_value(ServicePosition::Body { field: "f".into() }).unwrap(),
+            serde_json::json!({"type": "body", "field": "f"})
+        );
+        assert_eq!(
+            serde_json::to_value(SvcSecret::Managed { key: "k".into() }).unwrap(),
+            serde_json::json!({"managed": {"key": "k"}})
+        );
+        assert_eq!(
+            serde_json::to_value(SvcSecret::External {
+                r#ref: "k8s:a#b".into()
+            })
+            .unwrap(),
+            serde_json::json!({"external": {"ref": "k8s:a#b"}})
+        );
+        // Unknown position types and secret kinds are a decode error, never a default.
+        assert!(
+            serde_json::from_value::<ServicePosition>(serde_json::json!({"type": "cookie"}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SvcSecret>(serde_json::json!({"vault": {"path": "x"}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mint_with_services_refuses_more_than_sixteen_descriptors() {
+        let ring = KeyRing::generate("k1");
+        let sixteen: Vec<_> = (1..=16).map(svc_desc).collect();
+        assert!(ring
+            .mint_with_services("w", "p", &[], "", &sixteen, Duration::from_secs(60))
+            .is_ok());
+        let seventeen: Vec<_> = (1..=17).map(svc_desc).collect();
+        let err = ring
+            .mint_with_services("w", "p", &[], "", &seventeen, Duration::from_secs(60))
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 16"), "{err}");
+    }
+
+    fn unix_now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn a_token_with_descriptors_lives_at_most_fifteen_minutes() {
+        let ring = KeyRing::generate("k1");
+        let svc = vec![svc_desc(1)];
+        let long = ring
+            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(3600))
+            .unwrap();
+        let exp = ring.verify(&long).unwrap().exp;
+        assert!(
+            exp <= unix_now() + 901,
+            "capped at 15 min, got {} s",
+            exp - unix_now()
+        );
+        assert!(exp >= unix_now() + 890, "and not shortened below the cap");
+        let short = ring
+            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            ring.verify(&short).unwrap().exp <= unix_now() + 61,
+            "a shorter ttl is kept"
+        );
+        // Without descriptors the ttl is NOT capped (a plain tool token keeps its timeout + slack).
+        let plain = ring
+            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(3600))
+            .unwrap();
+        assert!(ring.verify(&plain).unwrap().exp > unix_now() + 3000);
+    }
+
+    #[test]
+    fn the_until_variant_refuses_an_exp_beyond_fifteen_minutes_when_it_carries_descriptors() {
+        let ring = KeyRing::generate("k1");
+        let svc = vec![svc_desc(1)];
+        assert!(ring
+            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 3600)
+            .is_err());
+        let ok = ring
+            .mint_with_services_until("w", "u", &[], "", &svc, unix_now() + 900)
+            .unwrap();
+        assert_eq!(ring.verify(&ok).unwrap().svc, svc);
+        assert!(
+            ring.mint_with_services_until("w", "u", &[], "", &[], unix_now() + 3600)
+                .is_ok(),
+            "no descriptors, no cap"
+        );
+        // The checks of mint_with_services apply to the _until form too (owner must be the principal).
+        let mut owned = svc_desc(2);
+        owned.owner = Some(uuid::Uuid::from_u128(7));
+        assert!(ring
+            .mint_with_services_until(
+                "w",
+                "u",
+                &[],
+                &uuid::Uuid::from_u128(8).to_string(),
+                &[owned],
+                unix_now() + 60
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn mint_with_services_refuses_an_owner_that_is_not_the_principal_and_a_malformed_principal() {
+        let ring = KeyRing::generate("k1");
+        let alice = uuid::Uuid::from_u128(0xA1);
+        let bob = uuid::Uuid::from_u128(0xB0);
+        let owned_by_bob = SvcDescriptor {
+            owner: Some(bob),
+            ..svc_desc(1)
+        };
+        let err = ring
+            .mint_with_services(
+                "w",
+                "p",
+                &[],
+                &alice.to_string(),
+                std::slice::from_ref(&owned_by_bob),
+                Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("other than the token's principal"),
+            "{err}"
+        );
+        // No principal at all + an owned descriptor is the same refusal.
+        assert!(ring
+            .mint_with_services("w", "p", &[], "", &[owned_by_bob], Duration::from_secs(60))
+            .is_err());
+        // A principal that is not a uuid is refused even with no descriptors.
+        assert!(ring
+            .mint_with_services("w", "p", &[], "user:alice", &[], Duration::from_secs(60))
+            .is_err());
+        // Duplicate descriptor ids are ambiguous.
+        assert!(ring
+            .mint_with_services(
+                "w",
+                "p",
+                &[],
+                "",
+                &[svc_desc(1), svc_desc(1)],
+                Duration::from_secs(60)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn verify_refuses_a_correctly_signed_token_with_more_than_sixteen_descriptors() {
+        let ring = KeyRing::generate("k1");
+        let forged = ring
+            .sign(&Claims {
+                sub: "p".into(),
+                workload: "w".into(),
+                creds: vec![],
+                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+                typ: TYP_BROKER.into(),
+                pri: String::new(),
+                svc: (1..=17).map(svc_desc).collect(),
+            })
+            .unwrap();
+        assert!(ring.verify(&forged).is_err());
+    }
+
+    // ---- secret-admin claim types and the op hash (spec 4.6) ----
+
+    #[test]
+    fn secret_admin_constants_are_the_documented_strings() {
+        assert_eq!(TYP_SECRET_ADMIN, "secret-admin");
+        assert_eq!(BROKER_INTERNAL_AUDIENCE, "broker-internal");
+    }
+
+    #[test]
+    fn the_op_hash_is_deterministic_hex_and_binds_every_input() {
+        let owner = Some(uuid::Uuid::from_u128(7));
+        let b = HostBinding {
+            host: "api.acme.test".into(),
+            port: 443,
+        };
+        let base = secret_admin_op_hash("PUT", owner, "k", Some(&b), Some("v"));
+        assert_eq!(base.len(), 64);
+        assert!(base
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(
+            base,
+            secret_admin_op_hash("PUT", owner, "k", Some(&b), Some("v"))
+        );
+
+        let b2 = HostBinding {
+            host: "api.acme.test".into(),
+            port: 444,
+        };
+        let b3 = HostBinding {
+            host: "evil.test".into(),
+            port: 443,
+        };
+        let variants = [
+            secret_admin_op_hash("DELETE", owner, "k", Some(&b), Some("v")),
+            secret_admin_op_hash("PUT", None, "k", Some(&b), Some("v")),
+            secret_admin_op_hash(
+                "PUT",
+                Some(uuid::Uuid::from_u128(8)),
+                "k",
+                Some(&b),
+                Some("v"),
+            ),
+            secret_admin_op_hash("PUT", owner, "k2", Some(&b), Some("v")),
+            secret_admin_op_hash("PUT", owner, "k", None, Some("v")),
+            secret_admin_op_hash("PUT", owner, "k", Some(&b2), Some("v")),
+            secret_admin_op_hash("PUT", owner, "k", Some(&b3), Some("v")),
+            secret_admin_op_hash("PUT", owner, "k", Some(&b), Some("v2")),
+            secret_admin_op_hash("PUT", owner, "k", Some(&b), None),
+            secret_admin_op_hash("PUT", owner, "k", Some(&b), Some("")),
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(v, &base, "variant {i} must change the hash");
+        }
+        let unique: std::collections::HashSet<_> = variants.iter().collect();
+        assert_eq!(
+            unique.len(),
+            variants.len(),
+            "variants must differ from each other too"
+        );
+    }
+
+    #[test]
+    fn the_op_hash_is_not_confusable_by_moving_bytes_between_fields() {
+        let b = |host: &str| HostBinding {
+            host: host.into(),
+            port: 443,
+        };
+        let a1 = secret_admin_op_hash("PUT", None, "ab", Some(&b("c")), Some("v"));
+        let a2 = secret_admin_op_hash("PUT", None, "a", Some(&b("bc")), Some("v"));
+        assert_ne!(a1, a2);
+        let m1 = secret_admin_op_hash("PUT", None, "k", None, None);
+        let m2 = secret_admin_op_hash("PU", None, "Tk", None, None);
+        assert_ne!(m1, m2);
+    }
+
+    #[test]
+    fn secret_admin_claims_round_trip_through_json() {
+        let c = SecretAdminClaims {
+            typ: TYP_SECRET_ADMIN.into(),
+            aud: BROKER_INTERNAL_AUDIENCE.into(),
+            jti: "j-1".into(),
+            iat: 100,
+            exp: 125,
+            op: "ab".repeat(32),
+        };
+        let back: SecretAdminClaims =
+            serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    // ---- secret-admin tokens (Task 4, spec §4.6) --------------------------------------------
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    /// Signs a `SecretAdminClaims` with arbitrary typ / aud / timing, the way an attacker (or a
+    /// buggy coordinator) holding no signing key could NOT, but a compromised signer could.
+    fn forged_secret_admin(
+        ring: &KeyRing,
+        typ: &str,
+        aud: &str,
+        iat_offset: i64,
+        lifetime: i64,
+        jti: &str,
+    ) -> String {
+        let iat = now_secs() + iat_offset;
+        ring.sign(&SecretAdminClaims {
+            typ: typ.to_string(),
+            aud: aud.to_string(),
+            jti: jti.to_string(),
+            iat,
+            exp: iat + lifetime,
+            op: "b".repeat(64),
+        })
+        .unwrap()
+    }
+
+    fn good_forged(ring: &KeyRing, iat_offset: i64, lifetime: i64) -> String {
+        forged_secret_admin(
+            ring,
+            TYP_SECRET_ADMIN,
+            BROKER_INTERNAL_AUDIENCE,
+            iat_offset,
+            lifetime,
+            "jti-1",
+        )
+    }
+
+    #[test]
+    fn secret_admin_token_round_trips_and_is_short_lived() {
+        let ring = KeyRing::generate("k1");
+        let op = "a".repeat(64);
+        let token = ring.mint_secret_admin(&op).unwrap();
+        let claims = ring.verifying_only().verify_secret_admin(&token).unwrap();
+        assert_eq!(claims.typ, TYP_SECRET_ADMIN);
+        assert_eq!(claims.aud, BROKER_INTERNAL_AUDIENCE);
+        assert_eq!(claims.op, op);
+        assert_eq!(claims.exp - claims.iat, SECRET_ADMIN_TOKEN_TTL_SECS);
+        assert!(claims.exp - claims.iat <= SECRET_ADMIN_MAX_LIFETIME_SECS);
+        assert!(!claims.jti.is_empty());
+        let second = ring.mint_secret_admin(&op).unwrap();
+        let second = ring.verifying_only().verify_secret_admin(&second).unwrap();
+        assert_ne!(claims.jti, second.jti, "every mint has its own jti");
+    }
+
+    #[test]
+    fn mint_secret_admin_refuses_a_malformed_op() {
+        let ring = KeyRing::generate("k1");
+        let (g64, a63, a65) = ("g".repeat(64), "a".repeat(63), "a".repeat(65));
+        for bad in ["", "abc", g64.as_str(), a63.as_str(), a65.as_str()] {
+            assert!(ring.mint_secret_admin(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            ring.mint_secret_admin(&"A".repeat(64)).is_ok(),
+            "uppercase hex digits are hex"
+        );
+    }
+
+    #[test]
+    fn p7_every_other_token_kind_is_refused_by_verify_secret_admin() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let broker = ring
+            .mint(
+                "w",
+                "p",
+                &[CredentialId("a".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let tunnel = ring
+            .mint_tunnel(
+                "w",
+                "p",
+                &[CredentialId("a".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let identity = ring
+            .mint_identity("p", "chan", "conv", "aud", Duration::from_secs(60))
+            .unwrap();
+        let delegation = ring
+            .mint_delegation(
+                &DelegationClaims {
+                    sub: "p".into(),
+                    via: "capability:docs".into(),
+                    mode: DelegationMode::Service,
+                    turn_id: None,
+                    channel_instance: None,
+                    conversation_ref: None,
+                    depth: 1,
+                    epoch: Some(0),
+                    task_id: None,
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        for (name, token) in [
+            ("broker", &broker),
+            ("tunnel", &tunnel),
+            ("identity", &identity),
+            ("delegation", &delegation),
+        ] {
+            assert!(
+                vr.verify_secret_admin(token).is_err(),
+                "a {name} token must not be accepted on the internal listener"
+            );
+        }
+        let ok = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        assert!(vr.verify_secret_admin(&ok).is_ok(), "positive control");
+    }
+
+    #[test]
+    fn p7_a_secret_admin_token_is_refused_by_every_other_verifier() {
+        let ring = KeyRing::generate("k1");
+        let token = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        assert!(ring.verify(&token).is_err(), "8443 broker verifier");
+        assert!(ring.verify_tunnel(&token).is_err(), "CONNECT verifier");
+        assert!(ring.verify_delegation(&token).is_err(), "gateway verifier");
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&token, BROKER_INTERNAL_AUDIENCE)
+                .is_err(),
+            "identity verifier, even asked for the internal audience"
+        );
+    }
+
+    #[test]
+    fn p7_a_claims_shaped_token_with_typ_secret_admin_is_refused_by_the_broker_verifier() {
+        // Shaped exactly like a broker token (sub/workload/creds/exp) so deserialization alone
+        // cannot save us: only the `typ` check does.
+        #[derive(Serialize)]
+        struct Forged {
+            sub: &'static str,
+            workload: &'static str,
+            creds: Vec<String>,
+            exp: i64,
+            typ: &'static str,
+        }
+        let ring = KeyRing::generate("k1");
+        let forge = |typ: &'static str| {
+            ring.sign(&Forged {
+                sub: "p",
+                workload: "w",
+                creds: vec!["a".into()],
+                exp: now_secs() + 60,
+                typ,
+            })
+            .unwrap()
+        };
+        assert!(ring.verify(&forge(TYP_BROKER)).is_ok(), "positive control");
+        assert!(ring.verify(&forge(TYP_SECRET_ADMIN)).is_err());
+        assert!(ring.verify_tunnel(&forge(TYP_SECRET_ADMIN)).is_err());
+    }
+
+    #[test]
+    fn p7_wrong_typ_with_the_secret_admin_shape_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        assert!(
+            vr.verify_secret_admin(&good_forged(&ring, 0, 20)).is_ok(),
+            "positive control"
+        );
+        for typ in [TYP_BROKER, TYP_TUNNEL, "identity", ""] {
+            let t = forged_secret_admin(&ring, typ, BROKER_INTERNAL_AUDIENCE, 0, 20, "jti-1");
+            assert!(vr.verify_secret_admin(&t).is_err(), "typ {typ:?}");
+        }
+    }
+
+    #[test]
+    fn p7_wrong_or_missing_audience_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        for aud in [GATEWAY_AUDIENCE, "broker", "broker-internal ", ""] {
+            let t = forged_secret_admin(&ring, TYP_SECRET_ADMIN, aud, 0, 20, "jti-1");
+            assert!(vr.verify_secret_admin(&t).is_err(), "aud {aud:?}");
+        }
+    }
+
+    #[test]
+    fn p7_lifetime_beyond_thirty_seconds_or_not_positive_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        for lifetime in [1, 20, 30] {
+            assert!(
+                vr.verify_secret_admin(&good_forged(&ring, 0, lifetime))
+                    .is_ok(),
+                "lifetime {lifetime} is within the bound"
+            );
+        }
+        // exp is still in the future (or just now) for these, so only the lifetime bound can
+        // refuse them.
+        for lifetime in [31, 60, 3600, 0, -5] {
+            let t = good_forged(&ring, 0, lifetime);
+            assert!(
+                vr.verify_secret_admin(&t).is_err(),
+                "lifetime {lifetime} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn p7_expired_token_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        assert!(vr
+            .verify_secret_admin(&good_forged(&ring, -100, 20))
+            .is_err());
+        assert!(
+            vr.verify_secret_admin(&good_forged(&ring, -10, 20)).is_ok(),
+            "positive control"
+        );
+    }
+
+    #[test]
+    fn p7_iat_far_in_the_future_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        assert!(
+            vr.verify_secret_admin(&good_forged(&ring, 5, 20)).is_ok(),
+            "small skew is fine"
+        );
+        assert!(vr.verify_secret_admin(&good_forged(&ring, 60, 20)).is_err());
+        assert!(vr
+            .verify_secret_admin(&good_forged(&ring, 3600, 20))
+            .is_err());
+    }
+
+    #[test]
+    fn a_secret_admin_token_signed_by_another_key_ring_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let other = KeyRing::generate("k1"); // same kid, different key
+        let token = other.mint_secret_admin(&"a".repeat(64)).unwrap();
+        assert!(ring.verifying_only().verify_secret_admin(&token).is_err());
+        let unknown_kid = KeyRing::generate("zzz")
+            .mint_secret_admin(&"a".repeat(64))
+            .unwrap();
+        assert!(ring
+            .verifying_only()
+            .verify_secret_admin(&unknown_kid)
+            .is_err());
+    }
+
+    #[test]
+    fn a_secret_admin_token_needs_a_bounded_non_empty_jti() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let long = "j".repeat(65);
+        for jti in ["", long.as_str()] {
+            let t = forged_secret_admin(
+                &ring,
+                TYP_SECRET_ADMIN,
+                BROKER_INTERNAL_AUDIENCE,
+                0,
+                20,
+                jti,
+            );
+            assert!(vr.verify_secret_admin(&t).is_err(), "jti {jti:?}");
+        }
     }
 }

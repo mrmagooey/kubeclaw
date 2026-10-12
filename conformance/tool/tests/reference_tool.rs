@@ -292,3 +292,58 @@ async fn missing_token_file_fails_cleanly_not_via_env() {
         other => panic!("expected ToolError, got {other:?}"),
     }
 }
+
+/// `reference/tool-http-request` is the vehicle for `user_services` tools (secret-backends spec §5.1): the coordinator hands it
+/// `KUBECLAW_SERVICE_URL`, never a secret. The harness forwards `*_SERVICE_URL` like `*_BASE_URL` and nothing else.
+#[tokio::test]
+#[serial]
+async fn http_request_reference_tool_is_conformant_against_a_service_url() {
+    if !docker_available() {
+        eprintln!("skipping: docker daemon not reachable");
+        return;
+    }
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("created"))
+        .mount(&mock)
+        .await;
+    // SAFETY: guarded by #[serial].
+    unsafe { std::env::set_var("KUBECLAW_SERVICE_URL", format!("{}/s/abc", mock.uri())) };
+
+    build_image(
+        "../../reference/tool-http-request",
+        "kubeclaw/tool-http-request:conformance-test",
+    );
+
+    let req = ToolRunRequest {
+        image: "kubeclaw/tool-http-request:conformance-test".to_string(),
+        invocation: json!({
+            "tool": "http_request",
+            "arguments": {"service": "acme", "method": "POST", "path": "/v1/items", "body": {"n": 1}},
+            "turn_id": "conformance-test-turn",
+            "workspace": "/workspace"
+        }),
+        token: Some("test-token-value".to_string()),
+        timeout: Duration::from_secs(15),
+    };
+    let outcome = run_tool(&req).await.expect("run_tool failed");
+    unsafe { std::env::remove_var("KUBECLAW_SERVICE_URL") };
+
+    match outcome {
+        ToolOutcome::Conformant(v) => {
+            assert_eq!(v["isError"], false);
+            assert_eq!(v["content"][0]["text"], "created");
+        }
+        other => panic!("expected Conformant, got {other:?}"),
+    }
+    let seen = mock.received_requests().await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].url.path(), "/s/abc/v1/items");
+    assert_eq!(
+        seen[0]
+            .headers
+            .get("x-kubeclaw-token")
+            .map(|v| v.to_str().unwrap()),
+        Some("test-token-value")
+    );
+}

@@ -309,6 +309,7 @@ async fn spawn_server_configured(
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let mut deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -785,6 +786,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     })
     .await
@@ -881,6 +883,7 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     })
     .await
@@ -985,6 +988,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     })
     .await
@@ -1054,6 +1058,7 @@ fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 
@@ -1381,6 +1386,7 @@ async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     })
     .await
@@ -1510,6 +1516,7 @@ async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     })
     .await
@@ -1590,6 +1597,7 @@ async fn a_streaming_channel_still_receives_its_chunks() {
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         })),
     })
     .await
@@ -1643,6 +1651,7 @@ fn dedupe_test_inbound(
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 
@@ -2711,6 +2720,7 @@ fn cancel_inbound(conversation_ref: &str, native: &str, signed_payload: Vec<u8>)
         control: Control::Cancel as i32,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     }
 }
 

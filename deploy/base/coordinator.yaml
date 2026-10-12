@@ -154,6 +154,20 @@ spec:
             # never wires a verifier and must still start.
             - name: KUBECLAW_BROKER_VERIFY_BASE_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 4.6): the broker's coordinator-only write
+            # listener. The broker-ingress / coordinator-egress NetworkPolicies are what restrict 8444 to this pod.
+            - name: KUBECLAW_BROKER_INTERNAL_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8444"
+            # Which backend the BROKER runs (file | kubernetes | vault). The coordinator reads it only to refuse external
+            # references the broker could not read; an overlay that switches the broker's backend must switch this too (and
+            # set KUBECLAW_VAULT_KV_MOUNT / KUBECLAW_VAULT_PREFIX here for vault).
+            - name: KUBECLAW_SECRET_BACKEND
+              value: "file"
+            # The user-service boundary policy (docs/specs/2026-10-10-v2-secret-backends.md section 4.4). The ConfigMap below is
+            # OPTIONAL: no file means user-owned services are disabled (operator services and templates need none); the coordinator
+            # logs the effective state at startup. The broker reads the same ConfigMap key.
+            - name: KUBECLAW_SERVICE_POLICY_PATH
+              value: /etc/kubeclaw/service-policy/policy.json
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -167,6 +181,9 @@ spec:
             - name: signing-key
               mountPath: /etc/kubeclaw/keyring.json
               subPath: keyring.json
+              readOnly: true
+            - name: service-policy
+              mountPath: /etc/kubeclaw/service-policy
               readOnly: true
           readinessProbe:
             tcpSocket:
@@ -186,6 +203,10 @@ spec:
           secret:
             secretName: broker-signing-key
             defaultMode: 0440
+        - name: service-policy
+          configMap:
+            name: kubeclaw-service-policy
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -263,6 +284,9 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+        # Secret-backends spec section 4.6: the broker's internal write listener (secret-admin tokens).
+        - protocol: TCP
+          port: 8444
     # Capabilities (architecture §3: "T2 low | capability-<name> | ... | ingress ALLOW <- coordinator"). ONE rule, two
     # peers (peers under one `to` are an OR): capability pods in THIS namespace, and -- G6a -- capability pods in any
     # namespace the operator labelled `kubeclaw.io/capability-namespace: "true"` (a capability installed by its own chart

@@ -415,6 +415,23 @@ async fn run_server_inner(
     let catalog_json: serde_json::Value =
         serde_json::from_str(&catalog_raw).context("catalog file was not valid JSON")?;
     let catalog = Catalog::from_json(&catalog_json).context("validating catalog")?;
+    // A service named like a static catalog id would make a manifest's `credentials: [x]` ambiguous (spec section 3), and a catalog
+    // entry called `s` would be shadowed by the broker's `/s/<uuid>` route. Fail closed at startup, naming the offenders; the
+    // operator renames the catalog entry or runs `kubeclaw-admin service rm`.
+    let reserved = kubeclaw_coordinator::secrets::names::reserved_catalog_ids(&catalog);
+    if !reserved.is_empty() {
+        anyhow::bail!(
+            "the static catalog uses the reserved credential id {reserved:?} (the broker's dynamic-service route prefix); rename the entry"
+        );
+    }
+    let collisions = kubeclaw_coordinator::secrets::names::catalog_collisions(&pool, &catalog)
+        .await
+        .context("checking service names against the static catalog")?;
+    if !collisions.is_empty() {
+        anyhow::bail!(
+            "service names collide with static catalog credential ids: {collisions:?}; rename the catalog entry or remove the service"
+        );
+    }
     config
         .gateway
         .check_catalog(&catalog)
@@ -502,7 +519,7 @@ async fn run_server_inner(
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
 
-    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
+    let mut builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
         Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
         Arc::new(ListSchedulesBuiltin::new(pool.clone())),
         Arc::new(CancelScheduleBuiltin::new(pool.clone())),
@@ -596,7 +613,93 @@ async fn run_server_inner(
     let health = kubeclaw_coordinator::capability::health::CapabilityHealth::load(pool.clone())
         .await
         .context("loading capability health")?;
+    // Secret backends: the broker's internal write endpoint is the ONLY way this process stores a secret value; the coordinator
+    // never reads one. A malformed `KUBECLAW_SECRET_BACKEND` / `KUBECLAW_BROKER_INTERNAL_URL` aborts startup.
+    let secrets_cfg = Arc::new(
+        kubeclaw_coordinator::secrets::SecretsConfig::from_lookup(|k| std::env::var_os(k))
+            .context("reading the secret backend configuration")?,
+    );
+    let secret_writer: Arc<dyn kubeclaw_coordinator::secrets::writer::SecretWriter> = Arc::new(
+        kubeclaw_coordinator::secrets::writer::BrokerSecretWriter::new(
+            &secrets_cfg.broker_internal_url,
+            keyring.clone(),
+        )
+        .context("building the broker secret writer")?,
+    );
+    // The boundary policy (spec section 4.4). An absent file is a normal state (user-owned services disabled; operator templates and
+    // services need none); a PRESENT but malformed one aborts startup rather than silently disabling or widening anything.
+    let service_policy: Option<Arc<kubeclaw_broker::service_policy::ServicePolicy>> =
+        match &secrets_cfg.service_policy_path {
+            Some(path) if path.exists() => {
+                let policy = kubeclaw_broker::service_policy::ServicePolicy::load(path)
+                    .with_context(|| {
+                        format!("loading the service boundary policy at {}", path.display())
+                    })?;
+                tracing::info!(
+                    path = %path.display(),
+                    host_patterns = policy.host_patterns.len(),
+                    ports = ?policy.ports,
+                    max_services_per_user = policy.max_services_per_user,
+                    "service boundary policy present: user services follow the grants"
+                );
+                Some(Arc::new(policy))
+            }
+            Some(path) => {
+                tracing::info!(path = %path.display(), "service boundary policy file absent: user services are disabled");
+                None
+            }
+            None => {
+                tracing::info!("KUBECLAW_SERVICE_POLICY_PATH unset: user services are disabled");
+                None
+            }
+        };
+    let service_ctx = Arc::new(kubeclaw_coordinator::secrets::resolve::ServiceContext {
+        catalog: Arc::new(catalog.clone()),
+        policy: service_policy.clone(),
+        broker_base_url: broker_bare_base_url.clone(),
+    });
+    // Spec 5.4: the user service tools. Offered only in DIRECT turns; without the boundary policy (`service_policy` None) `service_add`
+    // refuses in every mode, grants or not (P10).
+    let user_services_ctx = Arc::new(
+        kubeclaw_coordinator::secrets::user_services::UserServicesCtx::new(
+            pool.clone(),
+            policy.clone(),
+            service_policy.clone(),
+            service_ctx.catalog.clone(),
+            secret_writer.clone(),
+            Arc::new(
+                kubeclaw_coordinator::secrets::user_services::LifecycleDeleter::new(
+                    kubeclaw_coordinator::secrets::lifecycle::LifecycleDeps {
+                        pool: pool.clone(),
+                        writer: secret_writer.clone(),
+                    },
+                ),
+            ),
+            secrets_cfg.backend,
+        ),
+    );
+    builtins.push(Arc::new(
+        kubeclaw_coordinator::secrets::user_services::ServicesListBuiltin::new(
+            user_services_ctx.clone(),
+        ),
+    ));
+    builtins.push(Arc::new(
+        kubeclaw_coordinator::secrets::user_services::ServiceAddBuiltin::new(
+            user_services_ctx.clone(),
+        ),
+    ));
+    builtins.push(Arc::new(
+        kubeclaw_coordinator::secrets::user_services::ServiceRemoveBuiltin::new(
+            user_services_ctx.clone(),
+        ),
+    ));
+    // Spec 5.6: approve / reject notices to the service's origin conversation (deferred while the adapter is offline, dropped after 24 h).
+    let _service_notice_worker = kubeclaw_coordinator::secrets::notice::spawn_service_notice_worker(
+        pool.clone(),
+        sink.clone(),
+    );
     let deps = Arc::new(TurnDeps {
+        services: service_ctx.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
@@ -632,6 +735,7 @@ async fn run_server_inner(
         .with_capabilities(capabilities.clone())
         .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
+        .with_services(service_ctx.clone())
         .with_token_reviewer(Arc::new(
             kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
         )),
@@ -676,7 +780,10 @@ async fn run_server_inner(
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
     let registry_for_admin = registry.clone();
-    let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
+    // Spec 5.2: users store keys by chatting. The command is consumed regardless (P1); this enables storing.
+    let service = ChannelServiceImpl::new(registry, deps.clone(), sink).with_secret_chat(Arc::new(
+        kubeclaw_coordinator::secrets::chat::SecretChat::new(secret_writer.clone()),
+    ));
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
 
@@ -708,6 +815,13 @@ async fn run_server_inner(
     // comment) doesn't unify with `AdminState::policy`'s bare
     // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
     // second `Arc::new(..)` is one line.
+    // Retries `deleting` services, and deletes the services / keys of users that no longer exist, backend first (spec 5.6).
+    let _service_reaper = kubeclaw_coordinator::secrets::lifecycle::spawn_service_reaper(
+        kubeclaw_coordinator::secrets::lifecycle::LifecycleDeps {
+            pool: pool.clone(),
+            writer: secret_writer.clone(),
+        },
+    );
     let admin_state = Arc::new(
         AdminState::new(
             Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
@@ -723,7 +837,8 @@ async fn run_server_inner(
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_kubeclaw_namespace(config.namespace.clone())
-        .with_health(health.clone()),
+        .with_health(health.clone())
+        .with_secrets(secret_writer.clone(), secrets_cfg.clone()),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

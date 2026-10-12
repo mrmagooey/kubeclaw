@@ -209,6 +209,7 @@ fn first_text(req: &CompletionRequest) -> String {
 /// cases most tests never need.
 fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -243,6 +244,7 @@ fn turn_ctx(
     turn_id: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal,
         channel_instance: chan.to_string(),

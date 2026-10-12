@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     };
 
     let inbounds = if std::env::args().nth(2).as_deref() == Some("malformed-cancel") {

@@ -250,7 +250,7 @@ pub async fn run_scheduler(deps: Arc<TurnDeps>) {
 /// What `prepare_fire` decided.
 enum Prepared {
     Done(FireOutcome),
-    Run(ScheduledRun),
+    Run(Box<ScheduledRun>),
 }
 
 /// Everything a started scheduled turn needs, owned so it can move into a spawned task.
@@ -314,7 +314,7 @@ async fn fire_due_inner(
                 results.push((id, outcome));
             }
             Ok(Prepared::Run(run)) => {
-                turns.push(tokio::spawn(run_scheduled_detached(deps.clone(), run)));
+                turns.push(tokio::spawn(run_scheduled_detached(deps.clone(), *run)));
                 results.push((id, FireOutcome::Ran));
             }
             Err(e) => {
@@ -342,7 +342,7 @@ pub async fn fire_one(
 ) -> anyhow::Result<FireOutcome> {
     match prepare_fire(deps, row, now).await? {
         Prepared::Done(outcome) => Ok(outcome),
-        Prepared::Run(run) => run_scheduled(deps, run).await,
+        Prepared::Run(run) => run_scheduled(deps, *run).await,
     }
 }
 
@@ -560,6 +560,7 @@ async fn prepare_fire(
     // onward, built directly from the schedule row -- no `Inbound` is
     // synthesized anywhere in this path.
     let ctx = TurnContext {
+        origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a scheduled turn is never DIRECT (spec 5.1)
         conversation,
         principal: row.principal,
         channel_instance: row.channel_instance.clone(),
@@ -619,12 +620,12 @@ async fn prepare_fire(
     // most one undelivered result", and the result becomes undelivered the
     // moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, true).await?;
-    Ok(Prepared::Run(ScheduledRun {
+    Ok(Prepared::Run(Box::new(ScheduledRun {
         ctx,
         payload: row.payload.clone(),
         schedule: row.id,
         _slot: slot,
-    }))
+    })))
 }
 
 /// Writes an audit row directly into `authz_audit`

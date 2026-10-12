@@ -193,7 +193,7 @@ pub fn is_unsafe_path_segment(s: &str) -> bool {
 /// Spec §5 mapping: `signed_payload` and `idempotency_key` are both the
 /// Matrix `event_id` -- the event_id is itself the thing M5's coordinator-side
 /// verification fetches and checks, so the adapter asserts nothing beyond
-/// naming it.
+/// naming it. The same `event_id` is `native_message_id`.
 pub fn to_inbound(m: &MatrixMessage) -> Inbound {
     Inbound {
         conversation_ref: m.room_id.clone(),
@@ -208,6 +208,8 @@ pub fn to_inbound(m: &MatrixMessage) -> Inbound {
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        // The coordinator hands this back in `Redact` after it consumed a `/secret` message (spec §5.3).
+        native_message_id: m.event_id.clone(),
     }
 }
 
@@ -229,6 +231,30 @@ pub fn send_path(room_id: &str, txn_id: &str) -> Option<String> {
         utf8_percent_encode(room_id, NON_ALPHANUMERIC),
         utf8_percent_encode(txn_id, NON_ALPHANUMERIC),
     ))
+}
+
+/// `PUT /_matrix/client/v3/rooms/{room}/redact/{event}/{txn}` (secret-backends spec §5.3), percent-encoding all three
+/// segments. `None` if any segment is [`is_unsafe_path_segment`] (room and event ids arrive from the homeserver and the
+/// coordinator; same dot-segment defence as [`send_path`]). The caller must never build a request from a `None`.
+pub fn redact_path(room_id: &str, event_id: &str, txn_id: &str) -> Option<String> {
+    if is_unsafe_path_segment(room_id)
+        || is_unsafe_path_segment(event_id)
+        || is_unsafe_path_segment(txn_id)
+    {
+        return None;
+    }
+    Some(format!(
+        "/_matrix/client/v3/rooms/{}/redact/{}/{}",
+        utf8_percent_encode(room_id, NON_ALPHANUMERIC),
+        utf8_percent_encode(event_id, NON_ALPHANUMERIC),
+        utf8_percent_encode(txn_id, NON_ALPHANUMERIC),
+    ))
+}
+
+/// The redaction's transaction id: one per event, so a redelivered `Redact` lands on the same homeserver-side idempotent
+/// transaction (as M9 does for replies with `txn = turn_id`).
+pub fn redaction_txn_id(event_id: &str) -> String {
+    format!("kc-redact-{event_id}")
 }
 
 #[cfg(test)]
@@ -509,5 +535,61 @@ mod tests {
         // room_id succeeds, proving the rejection above is specifically
         // about the dot-segment, not some other change to the inputs.
         assert!(send_path("!room:server", "turn-1").is_some());
+    }
+
+    // ---- native_message_id and redaction ----
+
+    #[test]
+    fn to_inbound_carries_the_event_id_as_the_native_message_id() {
+        let m = MatrixMessage {
+            room_id: "!r:s".to_string(),
+            event_id: "$abc".to_string(),
+            sender: "@alice:s".to_string(),
+            body: "hello".to_string(),
+            ts_ms: 1,
+        };
+        let inbound = to_inbound(&m);
+        assert_eq!(inbound.native_message_id, "$abc");
+        // positive control: the field really is the event id, not a constant that happens to be non-empty
+        let other = to_inbound(&MatrixMessage {
+            event_id: "$def".to_string(),
+            ..m
+        });
+        assert_eq!(other.native_message_id, "$def");
+    }
+
+    #[test]
+    fn redact_path_percent_encodes_all_three_segments() {
+        assert_eq!(
+            redact_path("!room:server", "$evt:server", "kc-redact-$evt:server"),
+            Some(
+                "/_matrix/client/v3/rooms/%21room%3Aserver/redact/%24evt%3Aserver/kc%2Dredact%2D%24evt%3Aserver"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn redact_path_rejects_empty_and_dot_segments_control_a_normal_call_succeeds() {
+        for (room, event, txn) in [
+            ("..", "$e", "t"),
+            ("!r:s", "", "t"),
+            ("!r:s", "$e", "."),
+            ("", "$e", "t"),
+        ] {
+            assert_eq!(
+                redact_path(room, event, txn),
+                None,
+                "{room:?} {event:?} {txn:?}"
+            );
+        }
+        assert!(redact_path("!r:s", "$e", "t").is_some());
+    }
+
+    #[test]
+    fn the_redaction_txn_id_is_deterministic_per_event_so_a_redelivery_is_one_redaction() {
+        assert_eq!(redaction_txn_id("$abc"), "kc-redact-$abc");
+        assert_eq!(redaction_txn_id("$abc"), redaction_txn_id("$abc"));
+        assert_ne!(redaction_txn_id("$abc"), redaction_txn_id("$def"));
     }
 }

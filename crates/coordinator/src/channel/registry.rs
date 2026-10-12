@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, CoordinatorMsg, Features, OutboundChunk,
-    OutboundEnd, OutboundStart,
+    OutboundEnd, OutboundStart, Redact,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -512,6 +512,28 @@ impl ConnectionRegistry {
             Some(sender) => {
                 let payload = CoordinatorMsg {
                     payload: Some(CoordinatorPayload::OutboundChunk(msg)),
+                };
+                if sender.try_send(Ok(payload)).is_ok() {
+                    RouteOutcome::Delivered
+                } else {
+                    RouteOutcome::Dropped
+                }
+            }
+            None => RouteOutcome::Dropped,
+        }
+    }
+
+    /// `Redact` (spec 5.3) is best-effort and live-only, like a chunk: replaying a redaction after a reconnect would delete a
+    /// message the user may have re-sent legitimately, and the storage it accompanies never depends on it. No pending queue.
+    pub fn route_redact(&self, instance_id: &str, msg: Redact) -> RouteOutcome {
+        let instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get(instance_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        match &state.sender {
+            Some(sender) => {
+                let payload = CoordinatorMsg {
+                    payload: Some(CoordinatorPayload::Redact(msg)),
                 };
                 if sender.try_send(Ok(payload)).is_ok() {
                     RouteOutcome::Delivered
@@ -1373,5 +1395,47 @@ mod tests {
         let instances = registry.instances.lock().unwrap();
         let st = instances.get("chan-1").unwrap();
         assert!(st.cancel.is_none() && st.sender.is_none());
+    }
+
+    #[tokio::test]
+    async fn route_redact_is_delivered_live_and_never_buffered() {
+        use kubeclaw_proto::channel::Redact;
+        let registry = ConnectionRegistry::new();
+        assert_eq!(
+            registry.route_redact(
+                "nobody",
+                Redact {
+                    conversation_ref: "c".into(),
+                    native_message_id: "m".into()
+                }
+            ),
+            RouteOutcome::UnknownInstance
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-r".to_string(), features(), tx, "h".to_string());
+        let out = registry.route_redact(
+            "chan-r",
+            Redact {
+                conversation_ref: "conv-1".into(),
+                native_message_id: "evt-9".into(),
+            },
+        );
+        assert_eq!(out, RouteOutcome::Delivered);
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::Redact(r)) => {
+                assert_eq!(r.conversation_ref, "conv-1");
+                assert_eq!(r.native_message_id, "evt-9");
+            }
+            other => panic!("expected a Redact, got {other:?}"),
+        }
+        drop(rx);
+        let out = registry.route_redact(
+            "chan-r",
+            Redact {
+                conversation_ref: "conv-1".into(),
+                native_message_id: "evt-10".into(),
+            },
+        );
+        assert_eq!(out, RouteOutcome::Dropped);
     }
 }

@@ -8,9 +8,9 @@
 //! measured, not guessed".
 
 use super::{
-    credential_ids, tail, BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner,
-    StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment, TOOL_DELEGATION_MOUNT_PATH,
-    TOOL_IDENTITY_MOUNT_PATH, TOOL_TOKEN_MOUNT_PATH,
+    credential_ids_skipping, tail, BackgroundStart, BgObservation, DeleteOutcome, JobResult,
+    JobRunner, ServiceGrant, StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
+    TOOL_DELEGATION_MOUNT_PATH, TOOL_IDENTITY_MOUNT_PATH, TOOL_TOKEN_MOUNT_PATH,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -269,12 +269,16 @@ fn classify_pod_wait(
 /// matching catalog entry is a registry/catalog mismatch — an operator
 /// error, not something to silently drop and let the tool discover at
 /// runtime via a missing env var it can't explain.
-fn resolve_base_url_envs(
+/// `resolve_base_url_envs` for a dispatch where `skip` names the manifest credentials that resolved to services: those have no
+/// catalog entry by design and get their env from the `ServiceGrant` instead. Every other id is resolved (and a dangling one still
+/// fails) exactly as before.
+fn resolve_base_url_envs_skipping(
     catalog: &Catalog,
     tool: &ToolManifestRow,
+    skip: &[String],
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let mut envs = BTreeMap::new();
-    for credential in &tool.credentials {
+    for credential in tool.credentials.iter().filter(|c| !skip.contains(c)) {
         let entry = catalog
             .entries
             .iter()
@@ -290,6 +294,16 @@ fn resolve_base_url_envs(
         }
     }
     Ok(envs)
+}
+
+/// The `pri` a tool token carries: the principal when descriptors are signed in (the broker derives per-user locators from it),
+/// empty otherwise so a plain tool token is byte-identical to today's.
+fn token_pri(principal: &PrincipalId, services: &ServiceGrant) -> String {
+    if services.descriptors.is_empty() {
+        String::new()
+    } else {
+        principal.0.to_string()
+    }
 }
 
 /// Spec §4.6: the `kubeclaw-gateway` entry's `base_url_envs` (e.g.
@@ -1063,8 +1077,13 @@ impl K8sJobRunner {
 
     /// The config-only half of starting a tool Job (catalog envs, gateway fold, reserved-env refusal, embeddings/chat
     /// URLs): every failure here is decided BEFORE anything is created. Shared by `attempt` and `start_bg`.
-    fn resolved_envs(&self, tool: &ToolManifestRow) -> anyhow::Result<BTreeMap<String, String>> {
-        let mut base_url_envs = resolve_base_url_envs(&self.catalog, tool)?;
+    fn resolved_envs(
+        &self,
+        tool: &ToolManifestRow,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut base_url_envs =
+            resolve_base_url_envs_skipping(&self.catalog, tool, &services.service_ids)?;
         // Spec §4.6: a `uses.llm` tool also gets the gateway's base URL
         // env. A missing gateway entry or a key collision fails only this
         // call, like a dangling credential.
@@ -1094,9 +1113,23 @@ impl K8sJobRunner {
                 );
             }
         }
+        // Spec 5.1: where each resolved service lives. A name set by BOTH a catalog credential and a service, or one of the
+        // coordinator's reserved names, is refused before anything is created.
+        for (name, url) in &services.envs {
+            if base_url_envs.contains_key(name) {
+                anyhow::bail!(
+                    "env var '{name}' is set by both a declared credential and a resolved service"
+                );
+            }
+            if crate::jobs::RESERVED_DELEGATION_ENVS.contains(&name.as_str()) {
+                anyhow::bail!("env var '{name}' is reserved and cannot name a service");
+            }
+            base_url_envs.insert(name.clone(), url.clone());
+        }
         Ok(base_url_envs)
     }
 
+    #[cfg(test)]
     async fn attempt(
         &self,
         tool: &ToolManifestRow,
@@ -1105,6 +1138,29 @@ impl K8sJobRunner {
         attachments: &[WorkspaceAttachment],
         delegation: Option<&str>,
         identity: Option<&str>,
+    ) -> anyhow::Result<JobResult> {
+        self.attempt_with(
+            tool,
+            inv,
+            principal,
+            attachments,
+            delegation,
+            identity,
+            &ServiceGrant::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_with(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
         let job_id = uuid::Uuid::new_v4().to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
@@ -1131,7 +1187,7 @@ impl K8sJobRunner {
         // fixture with an empty `credential_id` making dispatch fail with
         // "no catalog entry") -- before this fix, that killed the whole
         // turn instead of just this one tool call.
-        let base_url_envs = match self.resolved_envs(tool) {
+        let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
@@ -1139,12 +1195,15 @@ impl K8sJobRunner {
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
         // `build_job_spec` mounts read-only at the fixed token path.
-        let creds: Vec<CredentialId> = credential_ids(tool, &self.catalog)
-            .context("resolving tool credentials against the catalog")?;
-        let token = self.keyring.mint(
+        let creds: Vec<CredentialId> =
+            credential_ids_skipping(tool, &self.catalog, &services.service_ids)
+                .context("resolving tool credentials against the catalog")?;
+        let token = self.keyring.mint_with_services(
             &job_id,
             &principal.0.to_string(),
             &creds,
+            &token_pri(principal, services),
+            &services.descriptors,
             Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
         )?;
 
@@ -1604,6 +1663,36 @@ impl K8sJobRunner {
 }
 
 impl K8sJobRunner {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_inner(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<JobResult> {
+        let overall = timeout(
+            Duration::from_secs(tool.timeout_seconds as u64) + TIMEOUT_SLACK,
+            self.attempt_with(
+                tool,
+                inv,
+                principal,
+                attachments,
+                delegation,
+                identity,
+                services,
+            ),
+        )
+        .await;
+        match overall {
+            Ok(inner) => inner,
+            Err(_) => Ok(JobResult::Timeout),
+        }
+    }
+
     async fn start_bg(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
         let (tool, inv) = (&req.tool, &req.inv);
         let task_id = req.task.0.to_string();
@@ -1612,20 +1701,22 @@ impl K8sJobRunner {
         let fail = |e: anyhow::Error| -> anyhow::Result<StartOutcome> {
             Ok(StartOutcome::Failed(tool_job_failed(&name, tool, inv, e)))
         };
-        let base_url_envs = match self.resolved_envs(tool) {
+        let base_url_envs = match self.resolved_envs(tool, &req.services) {
             Ok(e) => e,
             Err(e) => return fail(e),
         };
-        let creds = match credential_ids(tool, &self.catalog) {
+        let creds = match credential_ids_skipping(tool, &self.catalog, &req.services.service_ids) {
             Ok(c) => c,
             Err(e) => return fail(e),
         };
         // deadline + 60 s, NO clamp (`KeyRing::mint` applies only an overflow guard): the pod's own
         // `activeDeadlineSeconds` is the kill switch if the coordinator is down.
-        let token = match self.keyring.mint(
+        let token = match self.keyring.mint_with_services(
             &task_id,
             &req.principal.0.to_string(),
             &creds,
+            &token_pri(&req.principal, &req.services),
+            &req.services.descriptors,
             background_token_ttl(req.deadline_seconds),
         ) {
             Ok(t) => t,
@@ -1767,15 +1858,38 @@ impl JobRunner for K8sJobRunner {
         delegation: Option<&str>,
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
-        let overall = timeout(
-            Duration::from_secs(tool.timeout_seconds as u64) + TIMEOUT_SLACK,
-            self.attempt(tool, inv, principal, attachments, delegation, identity),
+        self.run_inner(
+            tool,
+            inv,
+            principal,
+            attachments,
+            delegation,
+            identity,
+            &ServiceGrant::default(),
         )
-        .await;
-        match overall {
-            Ok(inner) => inner,
-            Err(_) => Ok(JobResult::Timeout),
-        }
+        .await
+    }
+
+    async fn run_with_services(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<JobResult> {
+        self.run_inner(
+            tool,
+            inv,
+            principal,
+            attachments,
+            delegation,
+            identity,
+            services,
+        )
+        .await
     }
 
     async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
@@ -1848,6 +1962,7 @@ mod spec_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
             image: "example.com/tool-http-get@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
@@ -3474,6 +3589,7 @@ mod workspace_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: "workspace_tool".to_string(),
             image: "example.com/tool@sha256:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
@@ -3535,6 +3651,7 @@ mod tool_job_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
             image: "example.com/tool@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
@@ -3621,6 +3738,7 @@ mod mock_apiserver_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
             image: "example.com/tool@sha256:5555555555555555555555555555555555555555555555555555555555555555".to_string(),
@@ -4315,6 +4433,101 @@ mod mock_apiserver_tests {
             }
         }
     }
+
+    fn a_grant(descriptor: kubeclaw_broker::token::SvcDescriptor) -> crate::jobs::ServiceGrant {
+        let mut g = crate::jobs::ServiceGrant::default();
+        g.service_ids.push("crm".to_string());
+        g.envs.insert(
+            "KUBECLAW_SERVICE_CRM_URL".to_string(),
+            format!("http://broker.test:8443/s/{}", descriptor.id),
+        );
+        g.descriptors.push(descriptor);
+        g
+    }
+
+    fn a_descriptor(owner: Option<uuid::Uuid>) -> kubeclaw_broker::token::SvcDescriptor {
+        kubeclaw_broker::token::SvcDescriptor {
+            id: uuid::Uuid::new_v4(),
+            owner,
+            host: "crm.acme.test".to_string(),
+            port: 443,
+            path_prefix: String::new(),
+            position: kubeclaw_broker::token::ServicePosition::Bearer,
+            secret: kubeclaw_broker::token::SvcSecret::Managed {
+                key: "k".to_string(),
+            },
+            template: false,
+        }
+    }
+
+    /// The token Secret the Job mounts carries the signed descriptors, the principal, and only the STATIC credentials in `creds`.
+    #[tokio::test]
+    async fn the_token_secret_carries_the_descriptors_and_leaves_service_names_out_of_creds() {
+        let (client, _calls, bodies) =
+            mock_client_recording(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+        let ring = KeyRing::generate("k1");
+        let runner = K8sJobRunner::new(
+            client,
+            "kubeclaw".to_string(),
+            ring.clone(),
+            Catalog::default(),
+            "10.96.0.53".to_string(),
+            "kubeclaw-coordinator:test".to_string(),
+        );
+        let p = principal();
+        let d = a_descriptor(Some(p.0));
+        let mut t = tool();
+        t.credentials = vec!["crm".to_string()];
+        let result = runner
+            .attempt_with(&t, &invocation(), &p, &[], None, None, &a_grant(d.clone()))
+            .await;
+        assert_opaque_tool_failure(result); // the Job create is scripted to fail; the Secret create was the first call
+        let secret: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[0]).unwrap();
+        let token = secret["stringData"]["token"]
+            .as_str()
+            .expect("the token Secret carries a token");
+        let claims = ring.verify(token).unwrap();
+        assert_eq!(claims.svc, vec![d]);
+        assert_eq!(claims.pri, p.0.to_string());
+        assert!(
+            claims.creds.is_empty(),
+            "a service name is a descriptor, never a catalog credential id: {:?}",
+            claims.creds
+        );
+    }
+
+    #[tokio::test]
+    async fn resolved_envs_folds_service_envs_skips_service_ids_and_refuses_collisions() {
+        let mut catalog = Catalog::default();
+        catalog.entries.push(catalog_entry(
+            "brave",
+            &[("BRAVE_BASE_URL", "http://broker/brave")],
+        ));
+        let (client, _) = mock_client(vec![]);
+        let runner = runner_with_catalog(client, catalog);
+        let mut t = tool();
+        t.credentials = vec!["brave".to_string(), "crm".to_string()];
+        let grant = a_grant(a_descriptor(None));
+        let envs = runner.resolved_envs(&t, &grant).unwrap();
+        assert_eq!(
+            envs.get("BRAVE_BASE_URL").map(String::as_str),
+            Some("http://broker/brave")
+        );
+        assert!(envs["KUBECLAW_SERVICE_CRM_URL"].starts_with("http://broker.test:8443/s/"));
+        // Without the grant the dangling name is still the old catalog error (the skip is by grant, not blanket).
+        assert!(runner.resolved_envs(&t, &Default::default()).is_err());
+        // A service env that collides with a catalog env, or names a reserved env, is refused.
+        let mut clash = grant.clone();
+        clash
+            .envs
+            .insert("BRAVE_BASE_URL".to_string(), "x".to_string());
+        assert!(runner.resolved_envs(&t, &clash).is_err());
+        let mut reserved = grant.clone();
+        reserved
+            .envs
+            .insert("KUBECLAW_DELEGATION_TOKEN".to_string(), "x".to_string());
+        assert!(runner.resolved_envs(&t, &reserved).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -4332,6 +4545,7 @@ mod background_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: "scan_site".to_string(),
             image: "example.com/scan@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
@@ -4904,6 +5118,7 @@ mod background_tests {
 
     fn start_req() -> BackgroundStart {
         BackgroundStart {
+            services: Default::default(),
             task: tid(),
             tool: tool(),
             inv: inv(),
@@ -5010,6 +5225,77 @@ mod background_tests {
         );
         // Nothing was deleted by the runner (only the reaper deletes, D7).
         assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
+    }
+
+    /// The background start mints through `mint_with_services`: descriptors and `pri` are signed in, the lifetime is capped at
+    /// `SERVICE_TOKEN_MAX_TTL` (not deadline + 60 s) and service names never reach `creds`.
+    #[tokio::test]
+    async fn start_bg_token_carries_the_descriptors_pri_and_the_fifteen_minute_cap() {
+        let (client, seen) = route_client(|method, path, body| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => {
+                let mut j: Value = serde_json::from_slice(body).unwrap();
+                j["metadata"]["uid"] = json!("job-uid-1");
+                (201, j.to_string())
+            }
+            ("POST", p) if p.ends_with("/secrets") => {
+                (201, String::from_utf8_lossy(body).to_string())
+            }
+            ("GET", p) if p.ends_with("/pods") => {
+                (200, pod_list(vec![pod_json("Running", running())]))
+            }
+            _ => (500, status_json(500)),
+        });
+        let ring = KeyRing::generate("k1");
+        let mut req = start_req();
+        req.tool.credentials = vec!["crm".to_string()];
+        let d = kubeclaw_broker::token::SvcDescriptor {
+            id: uuid::Uuid::new_v4(),
+            owner: Some(req.principal.0),
+            host: "crm.acme.test".to_string(),
+            port: 443,
+            path_prefix: String::new(),
+            position: kubeclaw_broker::token::ServicePosition::Bearer,
+            secret: kubeclaw_broker::token::SvcSecret::Managed {
+                key: "k".to_string(),
+            },
+            template: true,
+        };
+        req.services.descriptors.push(d.clone());
+        req.services.service_ids.push("crm".to_string());
+        req.services.envs.insert(
+            "KUBECLAW_SERVICE_CRM_URL".to_string(),
+            format!("http://broker.test:8443/s/{}", d.id),
+        );
+        let _ = runner_with(client, ring.clone())
+            .start_background(&req)
+            .await;
+        let s = seen.lock().unwrap().clone();
+        let secret: Value = serde_json::from_slice(
+            &s.iter()
+                .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets"))
+                .expect("the token Secret was created")
+                .2,
+        )
+        .unwrap();
+        let claims = ring
+            .verify(
+                secret["stringData"]["token"]
+                    .as_str()
+                    .expect("a staged token"),
+            )
+            .unwrap();
+        assert_eq!(claims.svc, vec![d]);
+        assert_eq!(claims.pri, req.principal.0.to_string());
+        assert!(
+            claims.creds.is_empty(),
+            "service names are not credentials: {:?}",
+            claims.creds
+        );
+        let remaining = claims.exp - chrono::Utc::now().timestamp();
+        assert!(
+            (remaining - 900).abs() <= 5,
+            "capped at 15 minutes, not deadline + 60 s: {remaining}"
+        );
     }
 
     #[tokio::test]

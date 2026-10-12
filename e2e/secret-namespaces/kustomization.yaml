@@ -1,0 +1,10 @@
+# e2e variant of deploy/secret-namespaces: the broker ServiceAccount lives in kubeclaw-e2e.
+resources:
+  - ../../deploy/secret-namespaces
+patches:
+  - target:
+      kind: RoleBinding
+    patch: |-
+      - op: replace
+        path: /subjects/0/namespace
+        value: kubeclaw-e2e

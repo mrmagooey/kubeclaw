@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
-use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_broker::secrets::RoutedSecretStore;
+use kubeclaw_broker::secrets::{parse_cache_ttl, validate_catalog_secret_refs};
+use kubeclaw_broker::{CachedSecretStore, Catalog, KeyRing, SecretBackendKind, SecretStore};
 
 /// Where the broker's signing/verification keys live. Hardcoded, not an env
 /// var, for the same reason the bind address below is hardcoded: this file
@@ -33,9 +36,12 @@ fn parse_internal_ranges(raw: &str) -> anyhow::Result<Vec<ipnet::Ipv4Net>> {
 /// - set and a valid IPv4 literal -> `Ok(Some(addr))`;
 /// - **set but not a valid IPv4 literal** (a hostname, an IPv6 literal on a
 ///   dual-stack or IPv6 cluster, garbage) -> refuses to start, but *only*
-///   when the catalog has at least one `Range` entry to protect -- a
-///   host-only catalog has nothing this value would gate, so it must still
-///   start, mirroring `Catalog::validate_ranges`'s own early return.
+///   when something needs the address (`must_resolve`): the catalog has at
+///   least one `Range` entry to protect, OR dynamic services are active
+///   (a non-file secret backend or a boundary policy; user-chosen hosts
+///   must never reach the API server). A host-only catalog on the file
+///   backend with no policy has nothing this value would gate, so it must
+///   still start, mirroring `Catalog::validate_ranges`'s own early return.
 ///
 /// Fails closed rather than collapsing the third case into the first via
 /// `.ok()`: a present-but-unparseable value is not "nothing declared", and
@@ -45,21 +51,87 @@ fn parse_internal_ranges(raw: &str) -> anyhow::Result<Vec<ipnet::Ipv4Net>> {
 /// away in `Catalog::validate_ranges`. The error names both the offending
 /// value and the remedy, since this is likely an operator's first
 /// encounter with this feature's IPv4-only scope (spec E7).
+/// Dynamic (user-chosen) destinations exist when the secret backend is not `file` or a boundary policy is present (the same
+/// condition `require_internal_ranges` uses).
+fn dynamic_services_active(backend: &str, policy_present: bool) -> bool {
+    backend != "file" || policy_present
+}
+
 fn resolve_api_server(
     raw: Option<String>,
-    has_range_entries: bool,
+    must_resolve: bool,
 ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
     match raw.parse::<std::net::Ipv4Addr>() {
         Ok(addr) => Ok(Some(addr)),
-        Err(_) if !has_range_entries => Ok(None),
+        Err(_) if !must_resolve => Ok(None),
         Err(_) => anyhow::bail!(
             "KUBERNETES_SERVICE_HOST is set to '{raw}', which is not an IPv4 address (this \
              feature is IPv4-only). Add the API server's address range to \
              KUBECLAW_INTERNAL_RANGES explicitly, or unset KUBERNETES_SERVICE_HOST."
         ),
+    }
+}
+
+/// Reads an optional env var. Unset is `Ok(None)`; a value that is not valid UTF-8 is an error, never "unset" (which
+/// would silently select the default backend).
+fn env_opt(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is set but is not valid UTF-8")
+        }
+    }
+}
+
+/// The legacy secrets directory store: static catalog `Secret`/`file` credentials are served from it on EVERY backend.
+fn file_store(secrets_dir: &str) -> FileSecretStore {
+    FileSecretStore {
+        base_dir: PathBuf::from(secrets_dir),
+    }
+}
+
+/// Builds the process's secret store for `kind`, wrapped in the TTL cache (which caches nothing for the file backend:
+/// file values are never cacheable). Each backend task replaces its own arm below; until it lands the arm refuses to
+/// start rather than falling back to another backend.
+async fn build_secret_store(
+    kind: SecretBackendKind,
+    secrets_dir: &str,
+    cache_ttl: Duration,
+) -> anyhow::Result<Arc<dyn SecretStore>> {
+    match kind {
+        SecretBackendKind::File => Ok(Arc::new(CachedSecretStore::new(
+            file_store(secrets_dir),
+            cache_ttl,
+        ))),
+        // --- Task 2: kubernetes backend ---
+        SecretBackendKind::Kubernetes => {
+            let store =
+                kubeclaw_broker::secrets::kubernetes::KubernetesSecretStore::connect().await?;
+            println!(
+                "kubeclaw-broker: secret backend kubernetes (managed namespace {}, external namespace {})",
+                kubeclaw_broker::secrets::kubernetes::MANAGED_NAMESPACE,
+                kubeclaw_broker::secrets::kubernetes::EXTERNAL_NAMESPACE
+            );
+            Ok(Arc::new(CachedSecretStore::new(
+                RoutedSecretStore::new(file_store(secrets_dir), store),
+                cache_ttl,
+            )))
+        }
+        // --- end Task 2 ---
+        // --- Task 3: vault backend ---
+        SecretBackendKind::Vault => {
+            let cfg = kubeclaw_broker::secrets::vault::VaultConfig::from_env()?;
+            let store = kubeclaw_broker::secrets::vault::VaultSecretStore::new(cfg)?;
+            println!("kubeclaw-broker: secret backend {}", store.describe());
+            Ok(Arc::new(CachedSecretStore::new(
+                RoutedSecretStore::new(file_store(secrets_dir), store),
+                cache_ttl,
+            )))
+        } // --- end Task 3 ---
     }
 }
 
@@ -105,7 +177,17 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("reading catalog at {catalog_path}: {e}"))?;
     let json: serde_json::Value = serde_json::from_str(&raw)?;
     let catalog = Catalog::from_json(&json)?;
+    // Fails closed before anything else happens: a malformed k8s/vault ref in the catalog is an operator error that
+    // should stop the broker, not surface as a per-request 502 later.
+    validate_catalog_secret_refs(&catalog)?;
+    // --- Task 5 (secret backends): the dynamic route owns the `/s/` prefix ---
+    kubeclaw_broker::dynamic::reject_reserved_catalog_ids(&catalog)?;
 
+    // Read before the API server is resolved: whether dynamic services are active decides how strictly
+    // KUBERNETES_SERVICE_HOST must parse (M8).
+    let backend = SecretBackendKind::parse(env_opt("KUBECLAW_SECRET_BACKEND")?.as_deref())?;
+    let policy_path = env_opt("KUBECLAW_SERVICE_POLICY_PATH")?.map(PathBuf::from);
+    let policy = kubeclaw_broker::dynamic::load_policy_if_present(policy_path.as_deref())?;
     let internal_ranges =
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
@@ -117,7 +199,8 @@ async fn main() -> anyhow::Result<()> {
     // predicate `validate_ranges` uses, not an independently typed copy.
     let api_server = resolve_api_server(
         std::env::var("KUBERNETES_SERVICE_HOST").ok(),
-        catalog.has_range_entries(),
+        catalog.has_range_entries()
+            || dynamic_services_active(&backend.to_string(), policy.is_some()),
     )?;
     // Validated once here (fails closed before anything else happens if a
     // Range entry overlaps the deny-list or KUBECLAW_INTERNAL_RANGES is
@@ -156,12 +239,41 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
+    let secrets = build_secret_store(backend, &secrets_dir, cache_ttl).await?;
+    println!(
+        "kubeclaw-broker: secret backend={backend} cache_seconds={}",
+        cache_ttl.as_secs()
+    );
+    // --- Task 5 (secret backends): dynamic services, spec section 4.4 ---
+    kubeclaw_broker::dynamic::require_internal_ranges(
+        &backend.to_string(),
+        policy.is_some(),
+        internal_ranges.is_empty(),
+    )?;
+    let dynamic_ca =
+        match env_opt("KUBECLAW_DYNAMIC_CA_BUNDLE")? {
+            Some(path) => Some(std::fs::read(&path).map_err(|e| {
+                anyhow::anyhow!("reading KUBECLAW_DYNAMIC_CA_BUNDLE at {path}: {e}")
+            })?),
+            None => None,
+        };
+    println!(
+        "{}",
+        kubeclaw_broker::dynamic::describe_policy(policy.as_ref())
+    );
+    let dynamic = kubeclaw_broker::DynamicEgress::new(
+        policy,
+        &internal_ranges,
+        api_server,
+        dynamic_ca.as_deref(),
+        Arc::new(kubeclaw_broker::connect::TokioResolver),
+    )?;
+    // --- end Task 5 ---
     let state = Arc::new(AppState {
         catalog,
         keyring,
-        secrets: Arc::new(FileSecretStore {
-            base_dir: PathBuf::from(secrets_dir),
-        }),
+        secrets,
         http: build_http_client(&internal_ranges, api_server)?,
         internal_ranges,
         api_server,
@@ -170,9 +282,28 @@ async fn main() -> anyhow::Result<()> {
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
+        dynamic: Some(Arc::new(dynamic)),
     });
 
     let router = build_router(state.clone());
+    // --- Task 4: internal write listener (8444) ---
+    // Bound BEFORE the main serve starts so a port clash is a startup error (exit 1), never a
+    // silently missing write path. `state.secrets` is the same (cache-wrapped) handle the 8443
+    // routes read through, so a write here invalidates what 8443 would serve from cache.
+    let internal_bind = std::env::var("KUBECLAW_INTERNAL_LISTEN")
+        .unwrap_or_else(|_| kubeclaw_broker::internal::DEFAULT_INTERNAL_LISTEN.to_string());
+    let internal_router = kubeclaw_broker::internal::build_internal_router(Arc::new(
+        kubeclaw_broker::internal::InternalState::new(
+            &state.keyring,
+            state.secrets.clone(),
+            backend,
+        ),
+    ));
+    let internal_listener = tokio::net::TcpListener::bind(&internal_bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding the internal listener on {internal_bind}: {e}"))?;
+    println!("kubeclaw-broker internal listener on {internal_bind}");
+    // --- end Task 4 ---
     // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
     // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
     let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
@@ -201,14 +332,21 @@ async fn main() -> anyhow::Result<()> {
         tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
     )
     .with_graceful_shutdown(shutdown.clone().wait());
+    // --- Task 4: serve the internal listener beside 8443, drained by the same shutdown ---
+    let serve_internal = axum::serve(internal_listener, internal_router.into_make_service())
+        .with_graceful_shutdown(shutdown.clone().wait());
+    let serve_both = async move {
+        // try_join!: if either listener stops with an error the other is dropped and the process exits non-zero,
+        // never limping on with half its surface. On shutdown both drain gracefully and finish Ok.
+        tokio::try_join!(
+            std::future::IntoFuture::into_future(serve),
+            std::future::IntoFuture::into_future(serve_internal),
+        )
+        .map(|_| ())
+    };
+    // --- end Task 4 ---
     let deadline = kubeclaw_broker::shutdown::drain_deadline();
-    match kubeclaw_broker::shutdown::with_deadline(
-        std::future::IntoFuture::into_future(serve),
-        shutdown,
-        deadline,
-    )
-    .await
-    {
+    match kubeclaw_broker::shutdown::with_deadline(serve_both, shutdown, deadline).await {
         Ok(served) => served?,
         Err(e) => {
             eprintln!("kubeclaw-broker: WARN {e} ({deadline:?}); severing remaining connections")
@@ -241,6 +379,7 @@ fn init_keyring(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_broker::{ExternalRef, SecretError, SecretLocator};
 
     #[test]
     fn empty_string_parses_to_no_ranges() {
@@ -290,6 +429,28 @@ mod tests {
         let err = resolve_api_server(Some("::1".to_string()), true)
             .expect_err("an IPv6 literal must fail closed too -- this feature is IPv4-only");
         assert!(err.to_string().contains("::1"));
+    }
+
+    #[test]
+    fn dynamic_services_make_an_unparseable_api_server_fatal_even_without_range_entries() {
+        assert!(dynamic_services_active("vault", false));
+        assert!(dynamic_services_active("kubernetes", false));
+        assert!(dynamic_services_active("file", true));
+        assert!(!dynamic_services_active("file", false));
+        // Host-only catalog (no Range entries) but dynamic services active: must_resolve is true.
+        let must = false || dynamic_services_active("kubernetes", false);
+        let err = resolve_api_server(Some("kubernetes.default.svc".to_string()), must).expect_err(
+            "a non-IPv4 KUBERNETES_SERVICE_HOST must fail closed when dynamic services are active",
+        );
+        assert!(err.to_string().contains("kubernetes.default.svc"));
+        assert_eq!(
+            resolve_api_server(
+                Some("kubernetes.default.svc".to_string()),
+                dynamic_services_active("file", false)
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -430,6 +591,37 @@ mod tests {
             tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
             ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
             ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
+            dynamic: None,
         };
+    }
+
+    #[tokio::test]
+    async fn the_file_backend_store_serves_file_locators_and_refuses_external_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
+        std::fs::write(dir.path().join("creds").join("token"), "s3\n").unwrap();
+        let store = build_secret_store(
+            SecretBackendKind::File,
+            dir.path().to_str().unwrap(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let got = store
+            .get(&SecretLocator::File {
+                name: "creds".into(),
+                key: "token".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(got.value.as_str(), "s3");
+        let err = store
+            .get(&SecretLocator::External(ExternalRef::K8s {
+                name: "n".into(),
+                key: "k".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SecretError::Denied), "{err}");
     }
 }

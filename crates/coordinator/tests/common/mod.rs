@@ -5,6 +5,8 @@ use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::secrets::writer::SecretWriter;
+use kubeclaw_coordinator::secrets::SecretsConfig;
 use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::{PolicyEngine, SqlPolicyEngine};
@@ -178,6 +180,7 @@ pub async fn grant_role(
 ///   are arbitrary but valid.
 pub fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -282,6 +285,7 @@ pub async fn turn_ctx(
     conversation_ref: &str,
 ) -> TurnContext {
     TurnContext {
+        origin: Default::default(),
         conversation: load_or_create_conversation(pool, channel, conversation_ref)
             .await
             .unwrap(),
@@ -398,6 +402,120 @@ pub async fn spawn_admin_server_with_policy(
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
     )
     .await
+}
+
+/// Like `spawn_admin_server_with_secrets`, with a caller-supplied static catalog (name-collision tests).
+pub async fn spawn_admin_server_full(
+    pool: PgPool,
+    writer: Arc<dyn SecretWriter>,
+    config: SecretsConfig,
+    catalog: Catalog,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(catalog),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_secrets(writer, Arc::new(config)),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+pub async fn spawn_admin_server_with_secrets(
+    pool: PgPool,
+    writer: Arc<dyn SecretWriter>,
+    config: SecretsConfig,
+) -> std::net::SocketAddr {
+    spawn_admin_server_full(pool, writer, config, Catalog::default()).await
+}
+
+/// Raw `service` row (the Task 0 schema, spec section 3) for lifecycle and route tests.
+pub struct SeedService<'a> {
+    pub id: Uuid,
+    pub name: &'a str,
+    pub owner: Option<Uuid>,
+    /// `shared` | `per_user`
+    pub scope: &'a str,
+    /// `pending` | `active` | `rejected` | `disabled` | `deleting`
+    pub status: &'a str,
+    pub shared_secret: Option<&'a str>,
+}
+
+pub async fn seed_service(pool: &PgPool, s: &SeedService<'_>) {
+    sqlx::query(
+        "INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, shared_secret, status, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, $5, $6, 'test', now(), now())",
+    )
+    .bind(s.id)
+    .bind(s.name)
+    .bind(s.owner)
+    .bind(s.scope)
+    .bind(s.shared_secret)
+    .bind(s.status)
+    .execute(pool)
+    .await
+    .expect("insert service");
+}
+
+/// A `secret_meta` row for a user-owned key (`key` = the service uuid text).
+pub async fn seed_user_secret(pool: &PgPool, owner: Uuid, key: &str) {
+    seed_user_secret_aged(pool, owner, key, 3600).await
+}
+
+/// A user key written just now: inside the reaper's stray-key grace window.
+pub async fn seed_fresh_user_secret(pool: &PgPool, owner: Uuid, key: &str) {
+    seed_user_secret_aged(pool, owner, key, 0).await
+}
+
+async fn seed_user_secret_aged(pool: &PgPool, owner: Uuid, key: &str, age_secs: i32) {
+    sqlx::query(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES ($1, $2, 'managed', NULL, 1, now() - make_interval(secs => $3), 'test')",
+    )
+    .bind(owner)
+    .bind(key)
+    .bind(f64::from(age_secs))
+    .execute(pool)
+    .await
+    .expect("insert secret_meta");
+}
+
+/// A shared managed `secret_meta` row.
+pub async fn seed_shared_secret(pool: &PgPool, key: &str) {
+    sqlx::query(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES (NULL, $1, 'managed', NULL, 1, now(), 'test')",
+    )
+    .bind(key)
+    .execute(pool)
+    .await
+    .expect("insert shared secret_meta");
+}
+
+/// A shared EXTERNAL `secret_meta` row (`external_ref` such as `k8s:acme-creds#token`).
+pub async fn seed_external_secret(pool: &PgPool, key: &str, external_ref: &str) {
+    sqlx::query(
+        "INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) \
+         VALUES (NULL, $1, 'external', $2, 1, now(), 'test')",
+    )
+    .bind(key)
+    .bind(external_ref)
+    .execute(pool)
+    .await
+    .expect("insert external secret_meta");
 }
 
 async fn admin_server(
@@ -684,6 +802,7 @@ pub fn rich_deps(
     outbound: Arc<dyn OutboundSink>,
 ) -> TurnDeps {
     TurnDeps {
+        services: Default::default(),
         llm,
         capabilities,
         outbound,

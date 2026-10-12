@@ -23,6 +23,9 @@ message Features {
   // The adapter can render `OutboundEnd.consulted_links`. A coordinator
   // never sends links to an adapter that did not declare this.
   bool consulted_links = 6;
+  // The adapter can delete a message it relayed, by native id, when the coordinator sends `Redact`. A coordinator
+  // never sends `Redact` to an adapter that did not declare this.
+  bool redaction = 7;
 }
 
 message Register {
@@ -101,6 +104,9 @@ message Inbound {
   // The sender's current transport key fingerprint (e.g. a Signal safety-number digest). Adapter-asserted. Empty = "not
   // asserting one for this message". Read only on weak schemes (none, adapter_attested); at most 256 bytes.
   string attested_fingerprint = 12;
+  // The platform's own id for THIS message (e.g. a Matrix event id). Empty = not provided. Used only so the coordinator
+  // can ask the adapter to redact a consumed `/secret` message; never used for dedupe or routing.
+  string native_message_id = 13;
 }
 
 message Ack {
@@ -154,11 +160,19 @@ message OutboundEnd {
 }
 message Presence { string conversation_ref = 1; bool typing = 2; }
 
+// Ask the adapter to delete one message it previously delivered as an Inbound. Best-effort; the coordinator never
+// waits for or depends on the outcome.
+message Redact {
+  string conversation_ref = 1;
+  string native_message_id = 2;
+}
+
 message CoordinatorMsg {
   oneof payload {
     OutboundStart outbound_start = 1;
     OutboundChunk outbound_chunk = 2;
     OutboundEnd outbound_end = 3;
     Presence presence = 4;
+    Redact redact = 5;
   }
 }

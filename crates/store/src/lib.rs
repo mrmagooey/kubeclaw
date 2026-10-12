@@ -13,10 +13,14 @@ pub mod link_code;
 pub mod rbac;
 pub mod registry;
 pub mod schedule;
+pub mod secret_meta;
+pub mod service;
+pub mod service_notice;
 pub mod task;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use seed::seed_admin;
+pub use service::StoreError;
 
 use sqlx::PgPool;
 

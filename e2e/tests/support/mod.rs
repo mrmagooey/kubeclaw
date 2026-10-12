@@ -592,6 +592,19 @@ pub(crate) fn validate_registry_tag(tag: &str) -> Result<()> {
     Ok(())
 }
 
+/// A registry repository name as pushed by `cluster-up.sh`/`secret-backends-up.sh` (`tool-http-get`, `tool-http-request`): lower-case
+/// alphanumerics and `-`. Same purpose as `validate_registry_tag`: it reaches a remote shell command unescaped.
+pub(crate) fn validate_registry_repo(repo: &str) -> Result<()> {
+    let valid = !repo.is_empty()
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        bail!("invalid registry repository {repo:?} - must match ^[a-z0-9-]+$");
+    }
+    Ok(())
+}
+
 /// Resolves the registry addon's pushed `tool-http-get:<tag>` image to a
 /// digest-pinned ref usable in a Job/Pod spec (spec A20). The addon's
 /// Service ClusterIP is assigned fresh by every `cluster-up.sh` run, so it
@@ -612,6 +625,12 @@ pub(crate) fn validate_registry_tag(tag: &str) -> Result<()> {
 /// module's helpers make (that existing gap is not this function's to fix,
 /// but this function does not repeat it).
 pub fn resolve_registry_digest_ref(tag: &str) -> Result<String> {
+    resolve_registry_digest_ref_for("tool-http-get", tag)
+}
+
+/// `resolve_registry_digest_ref` for any repository the e2e bring-up pushed (`tool-http-get`, `tool-http-request`).
+pub fn resolve_registry_digest_ref_for(repo: &str, tag: &str) -> Result<String> {
+    validate_registry_repo(repo)?;
     validate_registry_tag(tag)?;
     let ip = kubectl(&[
         "-n",
@@ -629,7 +648,7 @@ pub fn resolve_registry_digest_ref(tag: &str) -> Result<String> {
              applied and rolled out?"
         );
     }
-    let repo_ref = format!("{ip}:80/tool-http-get:{tag}");
+    let repo_ref = format!("{ip}:80/{repo}:{tag}");
     // `minikube ssh --` re-joins its trailing args and hands them to a
     // shell on the node, rather than exec'ing them as an argv array --
     // passing `--format` and the Go template as separate args gets the
@@ -1336,8 +1355,8 @@ impl PortForward {
 
     pub fn start_in(namespace: &str, service: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
-        let child = kubectl_cmd()
-            .args([
+        let mut cmd = kubectl_cmd();
+        cmd.args([
                 "port-forward",
                 "-n",
                 namespace,
@@ -1345,9 +1364,9 @@ impl PortForward {
                 &format!("{local_port}:{remote_port}"),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to spawn kubectl port-forward")?;
+            .stderr(Stdio::null());
+        close_inherited_fds_on_exec(&mut cmd);
+        let child = cmd.spawn().context("failed to spawn kubectl port-forward")?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if std::net::TcpStream::connect(("127.0.0.1", local_port)).is_ok() {
@@ -1361,6 +1380,22 @@ impl PortForward {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+/// Marks every inherited fd >= 3 close-on-exec in the child. A long-lived child (a port-forward) otherwise inherits the
+/// `flock(1)` fd that `scripts/test.sh` / `flock /tmp/kubeclaw-test.lock cargo test` holds, and an orphaned one (the test
+/// binary killed or panicking past its Drop) keeps `/tmp/kubeclaw-test.lock` locked for every later run.
+fn close_inherited_fds_on_exec(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+    // SAFETY: the closure only makes one async-signal-safe syscall between fork and exec. An unsupported kernel
+    // (ENOSYS) is ignored: the child then simply inherits the fds, as before.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC);
+            Ok(())
+        });
     }
 }
 
@@ -2794,6 +2829,43 @@ pub fn grant_resources_to_oidc_principal(user_id: &str, resources: &[&str]) -> R
              INSERT INTO role_binding (role_id, subject_kind, subject_id) \
              SELECT id, 'channel_instance', 'web-e2e' FROM r"
         ))?;
+    }
+    Ok(())
+}
+
+/// Fails if `needle` occurs in a full `pg_dump` of the e2e database. Non-vacuous: the dump must be large (a failed `pg_dump` would
+/// otherwise count zero matches and "prove" the value is absent).
+pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
+    ensure!(
+        !needle.is_empty() && !needle.contains('\''),
+        "the needle must be non-empty and free of single quotes"
+    );
+    let pod = kubectl(&["get", "pod", "-n", NAMESPACE, "-l", "app=postgres", "-o", "jsonpath={.items[0].metadata.name}"])?;
+    let pod = pod.trim().to_string();
+    ensure!(!pod.is_empty(), "no postgres pod found in {NAMESPACE}");
+    let script = format!(
+        "set -e; pg_dump -U kubeclaw -d kubeclaw > /tmp/ssb-dump; echo SIZE=$(wc -c < /tmp/ssb-dump); \
+         echo COUNT=$(grep -c -F -- '{needle}' /tmp/ssb-dump || true); rm -f /tmp/ssb-dump"
+    );
+    let out = kubectl(&["exec", "-n", NAMESPACE, &pod, "--", "sh", "-c", &script])?;
+    let field = |name: &str| -> Result<u64> {
+        out.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().parse().ok())
+            .with_context(|| format!("pg_dump probe produced no {name} line: {out:?}"))
+    };
+    let (size, count) = (field("SIZE=")?, field("COUNT=")?);
+    ensure!(size > 10_000, "the pg_dump is only {size} bytes; the absence check would be vacuous");
+    ensure!(count == 0, "the value occurs {count} time(s) in a pg_dump of the e2e database");
+    Ok(())
+}
+
+/// Fails if `needle` occurs in the current log of any named Deployment. Non-vacuous: each log must be non-empty.
+pub fn assert_absent_from_logs(needle: &str, deployments: &[&str]) -> Result<()> {
+    for d in deployments {
+        let logs = deployment_logs(d)?;
+        ensure!(!logs.trim().is_empty(), "deployment/{d} has an empty log; the absence check would be vacuous");
+        ensure!(!logs.contains(needle), "deployment/{d} logged the value");
     }
     Ok(())
 }

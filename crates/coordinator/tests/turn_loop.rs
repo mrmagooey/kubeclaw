@@ -281,6 +281,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -307,6 +308,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: alice,
         channel_instance: "chan-a".to_string(),
@@ -396,6 +398,7 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
     let llm = FakeLlm::scripted(vec![]);
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -422,6 +425,7 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         // Anonymous, with no quota_bucket row provisioned anywhere for it
         // (neither principal- nor channel-scoped) -- `check_and_consume`'s
@@ -568,6 +572,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
     let jobs = Arc::new(FakeJobRunner::new(canned));
 
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -598,6 +603,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: bob,
         channel_instance: "chan-b".to_string(),
@@ -722,6 +728,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -748,6 +755,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: dana,
         channel_instance: "chan-d".to_string(),
@@ -815,6 +823,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -841,6 +850,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: erin,
         channel_instance: "chan-e".to_string(),
@@ -905,6 +915,7 @@ async fn deps_and_ctx_with_anthropic_provider(
         AnthropicProvider::new(broker_uri.to_string()).with_keyring(KeyRing::generate("k1")),
     );
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -931,6 +942,7 @@ async fn deps_and_ctx_with_anthropic_provider(
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: user,
         channel_instance: channel_instance.to_string(),
@@ -1149,6 +1161,7 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1181,6 +1194,7 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
             run_turn(
                 &deps,
                 TurnContext {
+                    origin: Default::default(),
                     conversation: conv,
                     principal: alice,
                     channel_instance: "chan-meta".to_string(),
@@ -1278,6 +1292,7 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
 
     let sink = Arc::new(RecordingSink::default());
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1304,6 +1319,7 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: frank,
         channel_instance: "chan-f".to_string(),
@@ -1429,6 +1445,7 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
         ],
     ]);
     let deps = TurnDeps {
+        services: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1455,6 +1472,7 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        origin: Default::default(),
         conversation: conv,
         principal: user,
         channel_instance: "chan-d0".to_string(),

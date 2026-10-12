@@ -144,6 +144,7 @@ async fn post_webhook(
         control: 0,
         conversation_kind: 0,
         attested_fingerprint: String::new(),
+        native_message_id: String::new(),
     };
     match state.outbox_tx.send(inbound).await {
         Ok(()) => StatusCode::ACCEPTED,

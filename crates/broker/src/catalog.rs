@@ -156,14 +156,85 @@ impl std::fmt::Display for UpstreamScheme {
 }
 
 /// A pointer to where the real secret lives, never the secret itself.
-/// `kind` is always `"Secret"` in M1 (a Kubernetes Secret) — carried as a
-/// string rather than an enum so a future Vault/ESO backend is a new
-/// `SecretStore` impl, not a schema change (spec §5.3).
+///
+/// `kind` is one of `"Secret"` and `"file"` (a file under the broker's secrets directory; the two are equivalent),
+/// `"k8s"` (an external Kubernetes Secret, `kubeclaw-secrets-external/<name>#<key>`) or `"vault"` (an external Vault
+/// KV v2 value). Carried as a string so a future backend is a new `SecretStore` impl plus a `kind`, not a schema
+/// rewrite (spec section 5.3, 4.5).
+///
+/// In memory every kind uses `name` and `key`; for `"vault"` they hold `<mount>/<path>` and the field. The JSON wire
+/// form of a vault ref is `{kind, path, field}` (spec 4.5): `SecretRefWire` does the translation in both directions,
+/// so no struct literal elsewhere in the workspace changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SecretRefWire", into = "SecretRefWire")]
 pub struct SecretRef {
     pub kind: String,
     pub name: String,
     pub key: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRefWire {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+}
+
+impl TryFrom<SecretRefWire> for SecretRef {
+    type Error = String;
+
+    fn try_from(w: SecretRefWire) -> Result<Self, String> {
+        match w.kind.as_str() {
+            "Secret" | "file" | "k8s" => match (w.name, w.key, w.path, w.field) {
+                (Some(name), Some(key), None, None) if !name.is_empty() && !key.is_empty() => {
+                    Ok(SecretRef { kind: w.kind, name, key })
+                }
+                _ => Err(format!(
+                    "credential_ref of kind '{}' needs a non-empty name and key, and no path or field",
+                    w.kind
+                )),
+            },
+            "vault" => match (w.name, w.key, w.path, w.field) {
+                (None, None, Some(path), Some(field)) if !path.is_empty() && !field.is_empty() => {
+                    Ok(SecretRef { kind: w.kind, name: path, key: field })
+                }
+                _ => Err("credential_ref of kind 'vault' needs a non-empty path and field, and no name or key"
+                    .to_string()),
+            },
+            other => Err(format!(
+                "credential_ref kind '{other}' is not one of Secret, file, k8s, vault"
+            )),
+        }
+    }
+}
+
+impl From<SecretRef> for SecretRefWire {
+    fn from(r: SecretRef) -> Self {
+        if r.kind == "vault" {
+            SecretRefWire {
+                kind: r.kind,
+                name: None,
+                key: None,
+                path: Some(r.name),
+                field: Some(r.key),
+            }
+        } else {
+            SecretRefWire {
+                kind: r.kind,
+                name: Some(r.name),
+                key: Some(r.key),
+                path: None,
+                field: None,
+            }
+        }
+    }
 }
 
 /// The upstream a `CatalogEntry` may be dialed against. `Host` keeps
@@ -451,7 +522,7 @@ fn non_overridable_deny_list() -> Vec<ipnet::Ipv4Net> {
 /// this list is assembled -- both `ipv4_is_denied` (a single resolved
 /// address, checked one way) and `validate_ranges` (a whole declared CIDR,
 /// checked both ways) call this rather than each building their own copy.
-fn deny_list(
+pub(crate) fn deny_list(
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<std::net::Ipv4Addr>,
 ) -> Vec<ipnet::Ipv4Net> {
@@ -1425,5 +1496,62 @@ mod tests {
         // this field existed must keep parsing with websocket == false.
         let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
         assert!(!catalog.entries[0].websocket);
+    }
+
+    #[test]
+    fn a_k8s_credential_ref_parses_with_name_and_key() {
+        let v = json!({"entries":[{"id":"x","host":"h.example.com","port":443,"position":"header",
+            "base_url_envs":{}, "credential_ref":{"kind":"k8s","name":"ext","key":"tok"}}]});
+        let c = Catalog::from_json(&v).unwrap();
+        let r = c.entries[0].credential_ref.as_ref().unwrap();
+        assert_eq!(
+            (r.kind.as_str(), r.name.as_str(), r.key.as_str()),
+            ("k8s", "ext", "tok")
+        );
+    }
+
+    /// Spec 4.5: the JSON form of a vault ref is {kind, path, field}; in memory `name` carries the path and `key` the
+    /// field (SecretRef keeps its three fields).
+    #[test]
+    fn a_vault_credential_ref_maps_path_and_field_onto_name_and_key_and_back() {
+        let v = json!({"entries":[{"id":"x","host":"h.example.com","port":443,"position":"header",
+            "base_url_envs":{}, "credential_ref":{"kind":"vault","path":"kv/team/slack","field":"signing"}}]});
+        let c = Catalog::from_json(&v).unwrap();
+        let r = c.entries[0].credential_ref.clone().unwrap();
+        assert_eq!(
+            (r.kind.as_str(), r.name.as_str(), r.key.as_str()),
+            ("vault", "kv/team/slack", "signing")
+        );
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            wire,
+            json!({"kind":"vault","path":"kv/team/slack","field":"signing"})
+        );
+        // A non-vault ref serialises exactly as before (name/key, no path/field keys).
+        let plain = SecretRef {
+            kind: "Secret".into(),
+            name: "n".into(),
+            key: "k".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"kind":"Secret","name":"n","key":"k"})
+        );
+    }
+
+    #[test]
+    fn secret_ref_deserialisation_is_fail_closed_on_unknown_kinds_and_wrong_fields() {
+        for bad in [
+            json!({"kind":"aws","name":"n","key":"k"}),
+            json!({"kind":"vault","name":"n","key":"k"}),
+            json!({"kind":"k8s","path":"p","field":"f"}),
+            json!({"kind":"Secret","name":"","key":"k"}),
+            json!({"kind":"vault","path":"kv/a","field":"f","extra":1}),
+        ] {
+            assert!(
+                serde_json::from_value::<SecretRef>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

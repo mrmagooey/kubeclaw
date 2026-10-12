@@ -916,3 +916,65 @@ fn adapter_attested_carries_no_verification_config() {
         "the enum is closed and case-sensitive"
     );
 }
+
+// --- secret backends: credential_ref kinds (spec 4.5) ---------------------
+
+/// One catalog per entry arm that carries a credential_ref (Host, Range, Verify), with the given credential_ref.
+fn catalogs_with_ref(credential_ref: serde_json::Value) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "host",
+            json!({"entries":[{"id":"up","host":"api.example.com","port":443,"position":"header",
+                               "base_url_envs":{}, "credential_ref": credential_ref.clone()}]}),
+        ),
+        (
+            "range",
+            json!({"entries":[{"id":"up","cidr":"203.0.113.0/24","ports":[443],"position":"header",
+                               "base_url_envs":{}, "credential_ref": credential_ref.clone()}]}),
+        ),
+        (
+            "verify",
+            json!({"entries":[{"id":"up","algorithm":"hmac_sha256", "credential_ref": credential_ref}]}),
+        ),
+    ]
+}
+
+#[test]
+fn every_credential_ref_arm_accepts_secret_file_k8s_and_vault() {
+    for r in [
+        json!({"kind":"Secret","name":"n","key":"k"}),
+        json!({"kind":"file","name":"n","key":"k"}),
+        json!({"kind":"k8s","name":"external-creds","key":"token"}),
+        json!({"kind":"vault","path":"kv/team/slack","field":"signing"}),
+    ] {
+        for (arm, v) in catalogs_with_ref(r.clone()) {
+            assert!(validate(SchemaKind::Catalog, &v).is_ok(), "{arm} {r}");
+        }
+    }
+}
+
+#[test]
+fn every_credential_ref_arm_rejects_an_unknown_kind_and_cross_shaped_refs() {
+    for r in [
+        json!({"kind":"aws","name":"n","key":"k"}),
+        json!({"kind":"secret","name":"n","key":"k"}),
+        // vault needs path+field, not name+key
+        json!({"kind":"vault","name":"n","key":"k"}),
+        // k8s/file/Secret need name+key, not path+field
+        json!({"kind":"k8s","path":"kv/a","field":"f"}),
+        json!({"kind":"Secret","path":"kv/a","field":"f"}),
+        // no mixing
+        json!({"kind":"vault","path":"kv/a","field":"f","name":"n","key":"k"}),
+        json!({"kind":"k8s","name":"n","key":"k","field":"f"}),
+        // vault path must have a mount and a path, only safe characters
+        json!({"kind":"vault","path":"kv","field":"f"}),
+        json!({"kind":"vault","path":"/kv/a","field":"f"}),
+        json!({"kind":"vault","path":"kv//a","field":"f"}),
+        json!({"kind":"vault","path":"kv/a b","field":"f"}),
+        json!({"kind":"vault","path":"kv/a","field":""}),
+    ] {
+        for (arm, v) in catalogs_with_ref(r.clone()) {
+            assert!(validate(SchemaKind::Catalog, &v).is_err(), "{arm} {r}");
+        }
+    }
+}

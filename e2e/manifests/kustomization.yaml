@@ -10,6 +10,11 @@ resources:
   - channel-web.yaml
   - channel-device.yaml
   - fake-public-dns.yaml
+  - vault.yaml
+  - service-policy.yaml
+components:
+  - ../../deploy/components/secret-backend-kubernetes
+  - ../../deploy/components/service-policy
 patches:
   - target:
       kind: Namespace
@@ -105,6 +110,67 @@ patches:
       - op: replace
         path: /metadata/name
         value: kubeclaw-coordinator-auth-delegator-e2e
+  # Secret backends (docs/specs/2026-10-10-v2-secret-backends.md section 9.3). The DEFAULT is `file` on BOTH deployments so every
+  # other suite runs as before; e2e/tests/secret_backends.rs flips both to kubernetes or vault per test with `kubectl set env`
+  # and a drop guard puts them back. The backend env is on both because the coordinator reads it to refuse external references
+  # the broker could not read. The broker ServiceAccount component above stays unconditional even under `file`: Vault's
+  # Kubernetes auth needs the broker SA, and the kubernetes backend its token.
+  - target:
+      kind: Deployment
+      name: broker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: broker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: broker
+                env:
+                  - name: KUBECLAW_SECRET_BACKEND
+                    value: file
+                  - name: KUBECLAW_VAULT_ADDR
+                    value: http://vault.kubeclaw-e2e.svc.cluster.local:8200
+                  - name: KUBECLAW_VAULT_ROLE
+                    value: kubeclaw-broker
+                  - name: KUBECLAW_VAULT_KV_MOUNT
+                    value: secret
+                  - name: KUBECLAW_VAULT_PREFIX
+                    value: kubeclaw
+                  - name: KUBECLAW_DYNAMIC_CA_BUNDLE
+                    value: /etc/kubeclaw-dynamic-ca/ca.pem
+                volumeMounts:
+                  - name: dynamic-ca
+                    mountPath: /etc/kubeclaw-dynamic-ca
+                    readOnly: true
+            volumes:
+              - name: dynamic-ca
+                secret:
+                  # Created by e2e/secret-backends-up.sh pre; trusts only the fixture's throwaway CA.
+                  secretName: dynamic-ca
+                  defaultMode: 0444
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_SECRET_BACKEND
+                    value: file
+                  - name: KUBECLAW_VAULT_KV_MOUNT
+                    value: secret
+                  - name: KUBECLAW_VAULT_PREFIX
+                    value: kubeclaw
 replacements:
   - source:
       kind: Namespace

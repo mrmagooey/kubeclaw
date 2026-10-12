@@ -46,14 +46,32 @@
                 "additionalProperties": { "type": "string" }
               },
               "credential_ref": {
-                "type": "object",
-                "required": ["kind", "name", "key"],
-                "additionalProperties": false,
-                "properties": {
-                  "kind": { "const": "Secret" },
-                  "name": { "type": "string", "minLength": 1 },
-                  "key": { "type": "string", "minLength": 1 }
-                }
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["kind", "name", "key"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "enum": ["Secret", "file", "k8s"] },
+                      "name": { "type": "string", "minLength": 1 },
+                      "key": { "type": "string", "minLength": 1 }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["kind", "path", "field"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "const": "vault" },
+                      "path": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$",
+                        "description": "<mount>/<path>; ..-segments are refused by the broker at startup."
+                      },
+                      "field": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
+                    }
+                  }
+                ]
               },
               "websocket": { "type": "boolean", "default": false }
             }
@@ -103,14 +121,32 @@
                 "additionalProperties": { "type": "string" }
               },
               "credential_ref": {
-                "type": "object",
-                "required": ["kind", "name", "key"],
-                "additionalProperties": false,
-                "properties": {
-                  "kind": { "const": "Secret" },
-                  "name": { "type": "string", "minLength": 1 },
-                  "key": { "type": "string", "minLength": 1 }
-                }
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["kind", "name", "key"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "enum": ["Secret", "file", "k8s"] },
+                      "name": { "type": "string", "minLength": 1 },
+                      "key": { "type": "string", "minLength": 1 }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["kind", "path", "field"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "const": "vault" },
+                      "path": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$",
+                        "description": "<mount>/<path>; ..-segments are refused by the broker at startup."
+                      },
+                      "field": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
+                    }
+                  }
+                ]
               }
             }
           },
@@ -132,14 +168,32 @@
               "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
               "algorithm": { "const": "hmac_sha256" },
               "credential_ref": {
-                "type": "object",
-                "required": ["kind", "name", "key"],
-                "additionalProperties": false,
-                "properties": {
-                  "kind": { "const": "Secret" },
-                  "name": { "type": "string", "minLength": 1 },
-                  "key": { "type": "string", "minLength": 1 }
-                }
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["kind", "name", "key"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "enum": ["Secret", "file", "k8s"] },
+                      "name": { "type": "string", "minLength": 1 },
+                      "key": { "type": "string", "minLength": 1 }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["kind", "path", "field"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "const": "vault" },
+                      "path": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$",
+                        "description": "<mount>/<path>; ..-segments are refused by the broker at startup."
+                      },
+                      "field": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
+                    }
+                  }
+                ]
               }
             }
           }

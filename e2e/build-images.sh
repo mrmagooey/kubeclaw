@@ -36,6 +36,7 @@ IMAGES=(
   "kubeclaw-broker:e2e=broker"
   "kubeclaw-coordinator:e2e=coordinator"
   "tool-http-get:e2e=tool-http-get"
+  "tool-http-request:e2e=tool-http-request"
   "tool-workspace-read:e2e=tool-workspace-read"
   "tool-slow:e2e=tool-slow"
   "fake-llm:e2e=fake-llm"

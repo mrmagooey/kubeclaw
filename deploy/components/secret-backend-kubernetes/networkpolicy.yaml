@@ -1,0 +1,45 @@
+# Additive egress for the broker to the Kubernetes API server. Separate policies on purpose:
+# a patch on broker-egress `egress` would REPLACE its list. 10.96.0.1 is the first address of
+# the default service CIDR (the `kubernetes.default` Service), the same convention
+# deploy/base/coordinator.yaml uses; under Cilium the CiliumNetworkPolicy below is what
+# actually grants the access (see the comment on coordinator-egress there).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-kube-api
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: broker-egress-apiserver
+spec:
+  endpointSelector:
+    matchLabels:
+      app: broker
+  egress:
+    # Ports are the API server's POST-DNAT listener ports: 443 (the kubernetes Service port), 6443 (kubeadm default) and 8443
+    # (minikube; verified live: `kubectl get endpoints kubernetes`). Without toPorts the `kube-apiserver` entity is the whole node
+    # address, which also exposes the kubelet (10250) to the broker pod. Add your distribution's port here if it differs.
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP

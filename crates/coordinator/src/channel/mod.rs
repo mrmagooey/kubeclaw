@@ -67,11 +67,15 @@ pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
     "this account's device identity changed and must be re-linked";
 /// The success ack of a CANCEL (R4): a plain End, no error.
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
+/// Every refused `/secret` command ends with this code (spec 5.2); the text is coordinator-authored and never contains the value.
+pub const SECRET_REFUSED_CODE: &str = "secret_refused";
 
 pub struct ChannelServiceImpl {
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
+    /// `None` = `/secret` is still intercepted (P1) but answers "not configured".
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 }
 
 impl ChannelServiceImpl {
@@ -90,7 +94,14 @@ impl ChannelServiceImpl {
             registry,
             deps,
             sink,
+            secret_chat: None,
         }
+    }
+
+    /// Enables `/secret` storage (spec 5.2). Without it the command is consumed and refused.
+    pub fn with_secret_chat(mut self, chat: Arc<crate::secrets::chat::SecretChat>) -> Self {
+        self.secret_chat = Some(chat);
+        self
     }
 }
 
@@ -116,6 +127,7 @@ impl ChannelService for ChannelServiceImpl {
             credential,
             inbound,
             tx,
+            self.secret_chat.clone(),
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -142,9 +154,16 @@ async fn handle_connection(
     credential: String,
     inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 ) {
     if let Err(panic) = AssertUnwindSafe(handle_connection_body(
-        registry, deps, sink, credential, inbound, tx,
+        registry,
+        deps,
+        sink,
+        credential,
+        inbound,
+        tx,
+        secret_chat,
     ))
     .catch_unwind()
     .await
@@ -208,6 +227,7 @@ async fn handle_connection_body(
     credential: String,
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 ) {
     let (instance_id, cancel, verified_hash) = match inbound.next().await {
         Some(Ok(ChannelMsg {
@@ -377,6 +397,7 @@ async fn handle_connection_body(
                                 Origin {
                                     instance_id: instance_id.clone(),
                                     verified_hash: verified_hash.clone(),
+                                    secret_chat: secret_chat.clone(),
                                 },
                                 inbound_msg,
                                 slot,
@@ -409,6 +430,7 @@ async fn handle_connection_body(
 struct Origin {
     instance_id: String,
     verified_hash: String,
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 }
 
 /// What `verify_inbound` proved about an `Inbound`.
@@ -644,6 +666,8 @@ enum Admit {
     },
     /// A link-code attempt (code or YES): handled sequenced, never a turn, never in the transcript.
     LinkCode(crate::identity_link::LinkAttempt),
+    /// A `/secret` command (spec 5.2): consumed here, never a turn, never in the transcript, never logged.
+    Secret(crate::secrets::chat::SecretAttempt),
     Message(Accepted),
 }
 
@@ -656,6 +680,8 @@ struct Accepted {
     attachments: Vec<AttachmentRef>,
     /// See `Verified::weak_sender`; re-checked at dequeue.
     weak_sender: Option<String>,
+    /// Spec 5.1: the admitting Inbound's conversation was DIRECT as the adapter declared it. Becomes `TurnContext::origin`.
+    direct: bool,
 }
 
 impl Admit {
@@ -664,6 +690,14 @@ impl Admit {
             code,
             message: message.to_string(),
         }
+    }
+}
+
+/// The turn origin an admitted Inbound produces: DIRECT only when the adapter declared the conversation DIRECT (spec 5.1; the same
+/// fail-closed rule `device::conversation_is_direct` applies for `dm_only`).
+pub(crate) fn origin_for_conversation_kind(raw_kind: i32) -> crate::secrets::resolve::TurnOrigin {
+    crate::secrets::resolve::TurnOrigin {
+        direct: device::conversation_is_direct(raw_kind),
     }
 }
 
@@ -695,6 +729,33 @@ fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
         kubeclaw_store::Verification::OidcJwt
         | kubeclaw_store::Verification::MatrixEvent
         | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
+
+/// P1 hygiene: once a `/secret` command has been parsed into its `Zeroizing` value, wipe the plain copies the Inbound still owns:
+/// `text`, the signed_webhook `signed_request.body` (it carries the same text) and `signed_payload`. This is best effort and says
+/// nothing more than that: the prost-decoded wire buffer and the gRPC/HTTP2 transport buffers below this layer, and any allocator
+/// copies from `String` growth, are out of reach. The VERIFIED signed_webhook text clone is wiped in `prepare` right after parsing.
+fn scrub_secret_inbound(inbound: &mut Inbound) {
+    use zeroize::Zeroize;
+    inbound.text.zeroize();
+    inbound.signed_payload.zeroize();
+    if let Some(r) = inbound.signed_request.as_mut() {
+        r.body.zeroize();
+    }
+}
+
+/// The ONLY production entry to `prepare`: runs PREPARE, then wipes the live Inbound if it was a consumed `/secret` command.
+async fn prepare_admit(deps: &TurnDeps, instance_id: &str, inbound: &mut Inbound) -> Admit {
+    let admit = prepare(deps, instance_id, inbound).await;
+    scrub_if_secret(&admit, inbound);
+    admit
+}
+
+/// A consumed `/secret` command leaves no plain copy on the live Inbound.
+fn scrub_if_secret(admit: &Admit, inbound: &mut Inbound) {
+    if matches!(admit, Admit::Secret(_)) {
+        scrub_secret_inbound(inbound);
     }
 }
 
@@ -734,7 +795,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     if control == Control::Cancel && !cancel_covered(verification) {
         return Admit::refuse(CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE);
     }
-    let verified = match verify_inbound(deps, instance_id, verification, inbound).await {
+    let mut verified = match verify_inbound(deps, instance_id, verification, inbound).await {
         Ok(v) => v,
         Err(message) => return Admit::refuse(SETUP_FAILED_CODE, message),
     };
@@ -778,6 +839,27 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             ));
         }
     }
+    // Spec 5.2 (P1): a message whose first word is `/secret` is consumed alongside the LINK path, BEFORE dm_only, the gates, the queue and
+    // the model. Decided on the EFFECTIVE text: for signed_webhook that is the verified body's text, never the adapter's `Inbound.text`.
+    if control == Control::None {
+        let effective: &str = verified
+            .signed_webhook
+            .as_ref()
+            .map_or(inbound.text.as_str(), |c| c.text.as_str());
+        if let Some(command) = crate::secrets::chat::parse_secret_command(effective) {
+            // The value now lives only in the command's `Zeroizing`; wipe the verified text clone that carried it.
+            if let Some(ctx) = verified.signed_webhook.as_mut() {
+                zeroize::Zeroize::zeroize(&mut ctx.text);
+            }
+            return Admit::Secret(crate::secrets::chat::SecretAttempt::new(
+                command,
+                verified.principal,
+                device::conversation_is_direct(inbound.conversation_kind),
+                inbound,
+                idem.clone(),
+            ));
+        }
+    }
     if refuse_for_dm_only(verification, inbound.conversation_kind) {
         return Admit::refuse(GROUP_TOOLS_DISABLED_CODE, GROUP_TOOLS_DISABLED_MESSAGE);
     }
@@ -801,6 +883,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         text,
         attachments: inbound.attachments.clone(),
         weak_sender: verified.weak_sender,
+        direct: origin_for_conversation_kind(inbound.conversation_kind).direct,
     })
 }
 
@@ -950,7 +1033,7 @@ async fn handle_inbound_body(
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
     origin: Origin,
-    inbound: Inbound,
+    mut inbound: Inbound,
     turn_id: String,
     bound: Arc<AtomicBool>,
     slot: gate::SeqSlot,
@@ -958,13 +1041,14 @@ async fn handle_inbound_body(
     let Origin {
         instance_id,
         verified_hash,
+        secret_chat,
     } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
     // verifier or database call must not block every later message of the session forever.
     let admit = match tokio::time::timeout(
         deps.turn_control.prepare_timeout(),
-        prepare(&deps, &instance_id, &inbound),
+        prepare_admit(&deps, &instance_id, &mut inbound),
     )
     .await
     {
@@ -1083,6 +1167,69 @@ async fn handle_inbound_body(
                         &conversation_ref,
                         &bound,
                         Reply::Error { code, message },
+                    )
+                    .await
+                }
+            }
+            return;
+        }
+        Admit::Secret(attempt) => {
+            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets the usual silence).
+            match record_seen(&deps, &instance_id, &attempt.idem).await {
+                Seen::Duplicate => return,
+                Seen::Failed => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: SETUP_FAILED_CODE,
+                            message: DEDUPE_FAILED_MESSAGE,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Seen::Proceed => {}
+            }
+            // Spec 5.3: best-effort, declared-only, and it never gates storage.
+            let declared = sink.redaction_declared(&instance_id);
+            if let Some(native_id) = attempt.native_message_id() {
+                let _ = sink.send_redact(&instance_id, &conversation_ref, native_id);
+            }
+            let reply = crate::secrets::chat::handle_attempt(
+                secret_chat.as_deref(),
+                &deps.pool,
+                &instance_id,
+                declared,
+                attempt,
+            )
+            .await;
+            match reply {
+                crate::secrets::chat::SecretReply::Ack(text) => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Ack(&text),
+                    )
+                    .await
+                }
+                crate::secrets::chat::SecretReply::Refused(message) => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: SECRET_REFUSED_CODE,
+                            message: &message,
+                        },
                     )
                     .await
                 }
@@ -1328,6 +1475,7 @@ async fn run_accepted(
         }
     };
     let ctx = TurnContext {
+        origin: crate::secrets::resolve::TurnOrigin { direct: m.direct },
         conversation,
         principal: m.principal,
         channel_instance: instance_id.to_string(),
@@ -1620,6 +1768,7 @@ mod dedupe_key_tests {
             control: 0,
             conversation_kind: 0,
             attested_fingerprint: String::new(),
+            native_message_id: String::new(),
         }
     }
 
@@ -1796,9 +1945,178 @@ mod session_guard_tests {
 }
 
 #[cfg(test)]
+mod prepare_admit_tests {
+    use super::{prepare_admit, Admit};
+    use crate::turn::{OutboundRich, OutboundSink, TurnDeps};
+    use kubeclaw_proto::channel::{ConversationKind, Inbound};
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(
+            &self,
+            _t: &str,
+            _text: &str,
+            _error: Option<String>,
+            _rich: OutboundRich,
+        ) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn deps(pool: &sqlx::PgPool) -> TurnDeps {
+        TurnDeps {
+            services: Default::default(),
+            background: Arc::new(crate::task::background::BackgroundJobs::new(
+                crate::config::BackgroundConfig::default(),
+            )),
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(
+                vec![],
+                HashMap::new(),
+            )),
+            keyring: None,
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            live_turns: Default::default(),
+            turn_control: Default::default(),
+            oidc: None,
+            matrix: None,
+            signed_webhook: None,
+            health: crate::capability::health::CapabilityHealth::disabled(),
+        }
+    }
+
+    fn inbound(text: &str) -> Inbound {
+        Inbound {
+            conversation_ref: "c1".into(),
+            native_identity: "alice-native".into(),
+            text: text.into(),
+            idempotency_key: "k1".into(),
+            conversation_kind: ConversationKind::Direct as i32,
+            ..Default::default()
+        }
+    }
+
+    /// Structural guard for the call site itself: production code reaches `prepare` only through `prepare_admit` (its definition
+    /// and the wrapper's single call), and `handle_inbound_body` calls the wrapper. Bypassing it in `handle_inbound_body` fails this.
+    #[test]
+    fn handle_inbound_body_prepares_only_through_the_scrubbing_wrapper() {
+        let src = include_str!("mod.rs");
+        let production = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(
+            production.matches("prepare(").count(),
+            2,
+            "only `fn prepare` and the wrapper's call"
+        );
+        let body_start = production.find("async fn handle_inbound_body").unwrap();
+        let body = &production[body_start..];
+        let body = &body[..body.find("\nasync fn ").unwrap_or(body.len())];
+        assert!(
+            body.contains("prepare_admit(&deps"),
+            "handle_inbound_body must call the wrapper"
+        );
+    }
+
+    /// The call site `handle_inbound_body` uses: removing the scrub from `prepare_admit` fails this test.
+    #[tokio::test]
+    async fn prepare_admit_wipes_the_live_inbound_for_a_secret_and_leaves_a_message_alone() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        insert_channel(&pool, "chan", "none").await;
+        let alice = insert_user(&pool, "alice", None, "active").await;
+        sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:chan', 'alice-native', $1)")
+            .bind(alice)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let d = deps(&pool);
+
+        let mut secret = inbound("/secret acme sk-live-9");
+        let admit = prepare_admit(&d, "chan", &mut secret).await;
+        assert!(
+            matches!(admit, Admit::Secret(_)),
+            "control: it was intercepted"
+        );
+        assert!(secret.text.is_empty(), "the live text was wiped");
+
+        let mut ordinary = inbound("hello there");
+        let admit = prepare_admit(&d, "chan", &mut ordinary).await;
+        assert!(!matches!(admit, Admit::Secret(_)));
+        assert_eq!(
+            ordinary.text, "hello there",
+            "an ordinary message is untouched"
+        );
+    }
+}
+
+#[cfg(test)]
 mod control_tests {
-    use super::{cancel_covered, refuse_for_dm_only, Control};
+    use super::{
+        cancel_covered, origin_for_conversation_kind, refuse_for_dm_only, scrub_if_secret,
+        scrub_secret_inbound, Admit, Control,
+    };
     use kubeclaw_store::Verification;
+
+    #[test]
+    fn scrubbing_wipes_the_text_and_the_signed_body() {
+        let mut i = kubeclaw_proto::channel::Inbound {
+            text: "/secret acme sk-1".to_string(),
+            signed_request: Some(kubeclaw_proto::channel::SignedRequest {
+                body: b"{\"text\":\"/secret acme sk-1\"}".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        scrub_secret_inbound(&mut i);
+        assert!(i.text.is_empty());
+        assert!(i.signed_request.unwrap().body.is_empty());
+    }
+
+    /// The live Inbound is wiped after a consumed `/secret` (and only then): removing the scrub from `scrub_if_secret` fails this.
+    #[test]
+    fn the_live_inbound_is_scrubbed_after_a_secret_is_consumed_and_only_then() {
+        let inbound = || kubeclaw_proto::channel::Inbound {
+            text: "/secret acme sk-live-1".to_string(),
+            signed_payload: b"/secret acme sk-live-1".to_vec(),
+            signed_request: Some(kubeclaw_proto::channel::SignedRequest {
+                body: b"{\"text\":\"/secret acme sk-live-1\"}".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let attempt = crate::secrets::chat::SecretAttempt::new(
+            crate::secrets::chat::parse_secret_command("/secret acme sk-live-1").unwrap(),
+            kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(1)),
+            true,
+            &inbound(),
+            None,
+        );
+        let mut i = inbound();
+        scrub_if_secret(&Admit::Secret(attempt), &mut i);
+        assert!(i.text.is_empty() && i.signed_payload.is_empty());
+        assert!(i.signed_request.unwrap().body.is_empty());
+        // Control: an ordinary message is not touched (the model needs its text).
+        let mut m = inbound();
+        scrub_if_secret(&Admit::refuse("c", "m"), &mut m);
+        assert_eq!(m.text, "/secret acme sk-live-1");
+    }
 
     #[test]
     fn the_dm_only_gate_applies_to_adapter_attested_only_and_only_non_direct_kinds_are_refused() {
@@ -1861,5 +2179,17 @@ mod control_tests {
         assert!(Control::try_from(2).is_err());
         assert!(Control::try_from(7).is_err());
         assert!(Control::try_from(-1).is_err());
+    }
+
+    #[test]
+    fn only_a_declared_direct_conversation_makes_a_direct_turn() {
+        use kubeclaw_proto::channel::ConversationKind as K;
+        assert!(origin_for_conversation_kind(K::Direct as i32).direct);
+        for raw in [K::Group as i32, 0, 99, -1] {
+            assert!(
+                !origin_for_conversation_kind(raw).direct,
+                "kind {raw} must not be DIRECT (fail closed)"
+            );
+        }
     }
 }

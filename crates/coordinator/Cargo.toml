@@ -102,6 +102,9 @@ base64 = "0.22"
 # kubeclaw-broker's own direct use), as `auth::matrix`'s identical encoding
 # of a homeserver-controlled room_id.
 percent-encoding = "2"
+# Secret values are held only as `Zeroizing<String>` (spec section 5.2 / plan Global Constraints). `serde` lets
+# `/admin/secrets/:name`'s request body deserialize straight into a `Zeroizing<String>`.
+zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 # Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).

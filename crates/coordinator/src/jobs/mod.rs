@@ -4,8 +4,11 @@
 //! model. `k8s.rs` is the real implementation; `fake.rs` is what
 //! integration tests use instead of a live cluster.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use kubeclaw_broker::token::SvcDescriptor;
 use kubeclaw_broker::{Catalog, CredentialId, Destination};
 use kubeclaw_store::task::TaskId;
 use kubeclaw_store::PrincipalId;
@@ -50,6 +53,10 @@ pub struct ToolManifestRow {
     /// Job; the value is the manifest's requested lifetime (the operator ceiling is applied at start).
     #[serde(default)]
     pub background_deadline_seconds: Option<i32>,
+    /// `tool_manifest.user_services` (spec 5.1): the tool picks one of the caller's own services (or a template it does not
+    /// already name) through its `service` argument.
+    #[serde(default)]
+    pub user_services: bool,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -131,6 +138,26 @@ pub struct BackgroundStart {
     pub identity: Option<String>,
     pub deadline_seconds: u64,
     pub created_at: DateTime<Utc>,
+    /// What dispatch resolved for the services this tool uses (spec 5.1).
+    pub services: ServiceGrant,
+}
+
+/// What one dispatch resolved for the services a tool uses (spec 5.1). `descriptors` are signed into the Job's broker token;
+/// `service_ids` are the manifest `credentials` entries those descriptors replace (they are NOT catalog ids and must not be
+/// resolved or minted as such); `envs` tell the tool where each service is (`<broker origin>/s/<uuid>`); `per_user_names` names the
+/// per-user (user-keyed) ones for the `secret_missing` / `binding_mismatch` hint. Holds no secret value.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServiceGrant {
+    pub descriptors: Vec<SvcDescriptor>,
+    pub service_ids: Vec<String>,
+    pub envs: BTreeMap<String, String>,
+    pub per_user_names: Vec<String>,
+}
+
+impl ServiceGrant {
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty() && self.service_ids.is_empty() && self.envs.is_empty()
+    }
 }
 
 /// How `start_background` ended without an infrastructure error: the invocation was fed, or the start failed with
@@ -192,6 +219,27 @@ pub trait JobRunner: Send + Sync {
         // `None` otherwise. Delivered as a file only.
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult>;
+
+    /// `run` for a tool whose dispatch resolved services (spec 5.1). The default delegates an EMPTY grant to `run` and refuses a
+    /// non-empty one: a runner that cannot mint descriptors must never run the tool without the credential it was granted.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_services(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
+        identity: Option<&str>,
+        services: &ServiceGrant,
+    ) -> anyhow::Result<JobResult> {
+        if services.is_empty() {
+            return self
+                .run(tool, inv, principal, attachments, delegation, identity)
+                .await;
+        }
+        anyhow::bail!("this job runner cannot run a tool with service credentials")
+    }
 
     /// G5c: create the detached Job, wait for its pod, feed the invocation, mark it fed. `Failed` carries the opaque
     /// `tool_job_failed` / `workspace_failed` result; an `Err` is an unexpected infrastructure error (the caller treats
@@ -257,12 +305,29 @@ pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
 /// at once, which is exactly the common-mode failure defense-in-depth
 /// exists to avoid. The duplicated logic is three lines; that's cheaper
 /// than the coupling.
+#[cfg(test)]
 pub(crate) fn credential_ids(
     tool: &ToolManifestRow,
     catalog: &Catalog,
 ) -> anyhow::Result<Vec<CredentialId>> {
-    for id in &tool.credentials {
-        if let Some(entry) = catalog.entries.iter().find(|e| &e.id == id) {
+    credential_ids_skipping(tool, catalog, &[])
+}
+
+/// `credential_ids` for a dispatch that resolved some of the manifest's `credentials` to service descriptors: those NAMES are left
+/// out of the token's `creds` (a service is a descriptor, never a catalog credential), and every other id still goes through the
+/// second tunnel / verify gate above.
+pub(crate) fn credential_ids_skipping(
+    tool: &ToolManifestRow,
+    catalog: &Catalog,
+    skip: &[String],
+) -> anyhow::Result<Vec<CredentialId>> {
+    let wanted: Vec<&String> = tool
+        .credentials
+        .iter()
+        .filter(|id| !skip.contains(id))
+        .collect();
+    for id in &wanted {
+        if let Some(entry) = catalog.entries.iter().find(|e| &e.id == *id) {
             if matches!(
                 entry.destination,
                 Destination::Tunnel { .. } | Destination::Verify { .. }
@@ -278,7 +343,7 @@ pub(crate) fn credential_ids(
         // concern (catalog drift, an existing operator-error path) --
         // deliberately not duplicated here.
     }
-    Ok(tool.credentials.iter().cloned().map(CredentialId).collect())
+    Ok(wanted.into_iter().cloned().map(CredentialId).collect())
 }
 
 /// Keep only the last `max_lines` lines. A misbehaving tool can log
@@ -315,6 +380,7 @@ mod tests {
 
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
+        user_services: false,
             uses: Default::default(),
             name: name.to_string(),
             image: "example.com/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
@@ -468,5 +534,30 @@ mod tests {
             old.background_deadline_seconds, None,
             "a row serialized before this field existed still parses"
         );
+    }
+
+    #[test]
+    fn credential_ids_skipping_leaves_service_names_out_of_the_token_but_keeps_the_gate_for_the_rest(
+    ) {
+        let tool = manifest("crm_lookup", vec!["crm", "brave_search"]);
+        let ids =
+            credential_ids_skipping(&tool, &Catalog::default(), &["crm".to_string()]).unwrap();
+        assert_eq!(ids, vec![CredentialId("brave_search".to_string())]);
+        // The tunnel / verify refusal still applies to every id that is NOT skipped.
+        let tunnel_tool = manifest("t", vec!["tunnel-echo", "crm"]);
+        assert!(
+            credential_ids_skipping(&tunnel_tool, &tunnel_catalog(), &["crm".to_string()]).is_err()
+        );
+        assert!(credential_ids_skipping(&tunnel_tool, &tunnel_catalog(), &[]).is_err());
+        assert_eq!(credential_ids(&tool, &Catalog::default()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_grant_is_empty_and_any_content_makes_it_not() {
+        assert!(ServiceGrant::default().is_empty());
+        let mut g = ServiceGrant::default();
+        g.envs
+            .insert("KUBECLAW_SERVICE_URL".into(), "http://b/s/x".into());
+        assert!(!g.is_empty());
     }
 }

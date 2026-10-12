@@ -401,6 +401,8 @@ pub struct GatewayState {
     pub(crate) mcp_deadline: std::time::Duration,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
+    /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
+    pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
 impl GatewayState {
@@ -440,6 +442,7 @@ impl GatewayState {
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
+            services: Arc::new(Default::default()),
         })
     }
 
@@ -452,6 +455,12 @@ impl GatewayState {
     /// G6b SD3: the catalog the exchange filters a manifest's credentials against (production: the one `main` loaded).
     pub fn with_catalog(mut self, catalog: Arc<kubeclaw_broker::Catalog>) -> Self {
         self.exchange.catalog = catalog;
+        self
+    }
+
+    /// The service context (production: the one `main` builds for the turn loop).
+    pub fn with_services(mut self, services: Arc<crate::secrets::resolve::ServiceContext>) -> Self {
+        self.services = services;
         self
     }
 
