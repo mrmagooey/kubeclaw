@@ -5,8 +5,10 @@
 pub mod chat;
 pub mod lifecycle;
 pub mod names;
+pub mod notice;
 pub mod resolve;
 pub mod service_spec;
+pub mod user_services;
 pub mod writer;
 
 use std::path::PathBuf;

@@ -60,6 +60,11 @@ pub trait BuiltinTool: Send + Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn input_schema(&self) -> serde_json::Value;
+    /// Whether this turn may even be OFFERED the tool (checked in `visible_tool_list`, before grants). Default: always. A tool that is
+    /// only meaningful in some turns (the user service tools: DIRECT only) overrides it and ALSO re-checks inside `call`.
+    fn offered_in(&self, _ctx: &TurnContext) -> bool {
+        true
+    }
     /// Return plain JSON: the turn loop wraps it as one MCP text block (the
     /// compact JSON string) before the model sees it. A value with a
     /// top-level array-valued `content` key is treated as already
@@ -314,7 +319,7 @@ pub async fn visible_tool_list(
     }
 
     for b in builtins {
-        if authorize_tool(policy, ctx, b.name()).await? {
+        if b.offered_in(ctx) && authorize_tool(policy, ctx, b.name()).await? {
             visible.push(VisibleTool {
                 name: b.name().to_string(),
                 description: b.description().to_string(),
