@@ -54,7 +54,8 @@ use tonic::Request;
 
 use kubeclaw_channel_matrix::{
     encrypted_invites, encrypted_rooms, invites_to_accept, is_unsafe_path_segment,
-    messages_from_sync, send_path, to_inbound, BACKLOG_EVENTS_PER_ROOM,
+    messages_from_sync, redact_path, redaction_txn_id, send_path, to_inbound,
+    BACKLOG_EVENTS_PER_ROOM,
 };
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, ChannelMsg,
@@ -128,6 +129,8 @@ impl Config {
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
+                // m.room.redaction on a coordinator Redact (secret-backends spec §5.3)
+                redaction: true,
                 ..Default::default()
             }),
         }
@@ -625,6 +628,38 @@ async fn send_reply(
 
 // ---------- coordinator link ----------
 
+/// `PUT redact_path(room_id, event_id, txn)` with `{"reason": ...}` (secret-backends spec §5.3). Best-effort: the coordinator never
+/// gates storage on it and the caller only logs a failure (the bot may lack the room's redact power level). The reason is
+/// fixed text; it says nothing about the message.
+async fn send_redaction(
+    http: &reqwest::Client,
+    broker_matrix_url: &str,
+    broker_token_file: &str,
+    room_id: &str,
+    event_id: &str,
+) -> anyhow::Result<()> {
+    let txn = redaction_txn_id(event_id);
+    let Some(path) = redact_path(room_id, event_id, &txn) else {
+        anyhow::bail!(
+            "room_id or event_id is empty or a dot-segment; refusing to build a redact URL from it"
+        );
+    };
+    let token = read_broker_token(broker_token_file)?;
+    let url = format!("{broker_matrix_url}{path}");
+    let resp = http
+        .put(&url)
+        .header(kubeclaw_proto::TOKEN_HEADER, &token)
+        .json(&serde_json::json!({"reason": "removed by the assistant"}))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("redact request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("redact endpoint returned status {status}");
+    }
+    Ok(())
+}
+
 async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &reqwest::Client) {
     match msg.payload {
         // Sent unconditionally for every turn by the real coordinator
@@ -657,6 +692,21 @@ async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &r
                 tracing::warn!(room_id = %room_id, turn_id = %e.turn_id, error = %err, "failed to send matrix reply");
             }
         }
+        // Secret-backends spec §5.3: the coordinator consumed a `/secret` message in this room and asks for it to be removed.
+        // `conversation_ref` is the room (this adapter's M8 mapping); `native_message_id` is the event id `to_inbound` sent.
+        Some(coordinator_msg::Payload::Redact(r)) => {
+            if let Err(err) = send_redaction(
+                http,
+                &cfg.broker_matrix_url,
+                &cfg.broker_token_file,
+                &r.conversation_ref,
+                &r.native_message_id,
+            )
+            .await
+            {
+                tracing::warn!(room_id = %r.conversation_ref, event_id = %r.native_message_id, error = %err, "failed to redact matrix event");
+            }
+        }
         // This adapter declares threads: false at Register (spec M8:
         // `conversation_ref` is the room, there are no threads), and
         // Presence has no Matrix typing-indicator surface this adapter
@@ -666,9 +716,7 @@ async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &r
         // that "never" is a coordinator-side contract, not something this
         // match should silently assume.
         Some(coordinator_msg::Payload::OutboundChunk(_))
-        // Redact is only sent to adapters that declared Features.redaction; this one does not.
         | Some(coordinator_msg::Payload::Presence(_))
-        | Some(coordinator_msg::Payload::Redact(_))
         | None => {}
     }
 }
@@ -1714,6 +1762,147 @@ mod tests {
             requests.len(),
             1,
             "a room keyed \"..\" must never produce an HTTP request built from that room_id: {requests:#?}"
+        );
+    }
+
+    // ---- redaction (secret-backends spec §5.3) ----
+
+    #[test]
+    fn register_declares_redaction() {
+        let cfg = test_cfg("http://broker/matrix-client".to_string());
+        let features = cfg.register().features.expect("features must be set");
+        assert!(
+            features.redaction,
+            "this adapter implements Redact (m.room.redaction)"
+        );
+    }
+
+    fn redact_msg(room: &str, event: &str) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::Redact(
+                kubeclaw_proto::channel::Redact {
+                    conversation_ref: room.to_string(),
+                    native_message_id: event.to_string(),
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_redaction_puts_to_the_redact_path_with_the_capability_token_and_a_reason() {
+        let server = wiremock::MockServer::start().await;
+        let expected_path = format!(
+            "/matrix-client{}",
+            kubeclaw_channel_matrix::redact_path(
+                "!r:s",
+                "$evt:s",
+                &kubeclaw_channel_matrix::redaction_txn_id("$evt:s")
+            )
+            .unwrap()
+        );
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(&expected_path))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"event_id": "$redaction"})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "cap-token").unwrap();
+
+        send_redaction(
+            &reqwest::Client::new(),
+            &format!("{}/matrix-client", server.uri()),
+            token_path.to_str().unwrap(),
+            "!r:s",
+            "$evt:s",
+        )
+        .await
+        .expect("send_redaction should succeed");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-kubeclaw-token")
+                .map(|v| v.to_str().unwrap()),
+            Some("cap-token")
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(body["reason"].is_string(), "{body}");
+        assert!(
+            !body.to_string().contains("secret"),
+            "the redaction body must not repeat anything about the message"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_redact_sends_exactly_one_redaction_for_the_named_event() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"event_id": "$r"})),
+            )
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+
+        dispatch(
+            redact_msg("!room:s", "$evt:s"),
+            &TurnRooms::default(),
+            &cfg,
+            &reqwest::Client::new(),
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .url
+                .path()
+                .ends_with("/rooms/%21room%3As/redact/%24evt%3As/kc%2Dredact%2D%24evt%3As"),
+            "{}",
+            requests[0].url.path()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_homeserver_does_not_stop_the_adapter_and_unsafe_ids_send_nothing() {
+        let failing = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&failing)
+            .await;
+        let cfg = test_cfg(format!("{}/matrix-client", failing.uri()));
+        // best-effort: a 403 (no redact power) is logged, never a panic or a retry loop
+        dispatch(
+            redact_msg("!room:s", "$evt:s"),
+            &TurnRooms::default(),
+            &cfg,
+            &reqwest::Client::new(),
+        )
+        .await;
+        assert_eq!(failing.received_requests().await.unwrap().len(), 1);
+
+        let quiet = wiremock::MockServer::start().await;
+        let cfg = test_cfg(format!("{}/matrix-client", quiet.uri()));
+        for (room, event) in [("..", "$e"), ("!r:s", ""), ("", "$e")] {
+            dispatch(
+                redact_msg(room, event),
+                &TurnRooms::default(),
+                &cfg,
+                &reqwest::Client::new(),
+            )
+            .await;
+        }
+        assert!(
+            quiet.received_requests().await.unwrap().is_empty(),
+            "unsafe ids must never reach the wire"
         );
     }
 }

@@ -340,7 +340,10 @@ async fn http_request_reference_tool_is_conformant_against_a_service_url() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].url.path(), "/s/abc/v1/items");
     assert_eq!(
-        seen[0].headers.get("x-kubeclaw-token").map(|v| v.to_str().unwrap()),
+        seen[0]
+            .headers
+            .get("x-kubeclaw-token")
+            .map(|v| v.to_str().unwrap()),
         Some("test-token-value")
     );
 }

@@ -48,7 +48,7 @@ use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload,
     channel_service_server::{ChannelService, ChannelServiceServer},
     coordinator_msg::Payload as CoordinatorPayload,
-    ChannelMsg, CoordinatorMsg, Inbound, OutboundEnd, OutboundStart, Register,
+    ChannelMsg, CoordinatorMsg, Inbound, OutboundEnd, OutboundStart, Redact, Register,
 };
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -373,6 +373,10 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     assert!(!features.streaming, "spec §5: streaming: false");
     assert!(!features.threads, "spec M8: threads: false");
     assert!(!features.attachments, "spec §2: attachments: false");
+    assert!(
+        features.redaction,
+        "secret-backends spec §5.3: the adapter declares redaction"
+    );
 
     // ---- check 2: Inbound fields as mapped (spec §5) ----
     let inbound = wait_for(inbound_rx, "Inbound").await;
@@ -382,6 +386,10 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     assert_eq!(inbound.idempotency_key, EVENT_ID);
     assert_eq!(inbound.signed_payload, EVENT_ID.as_bytes().to_vec());
     assert_eq!(inbound.ts, ORIGIN_SERVER_TS);
+    assert_eq!(
+        inbound.native_message_id, EVENT_ID,
+        "the coordinator needs the event id back to redact"
+    );
 
     // ---- check 3 & 4: exactly one PUT with txn = turn_id, and a
     // redelivered End resolves to the same txn ----
@@ -620,4 +628,136 @@ async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
         "shared conformance suite findings: {:#?}",
         report.failed
     );
+}
+
+/// A coordinator that, after `Register`, asks the adapter to redact one event, and holds the stream open.
+struct RedactCoordinator {
+    register_tx: Mutex<Option<oneshot::Sender<Register>>>,
+}
+
+#[tonic::async_trait]
+impl ChannelService for RedactCoordinator {
+    type SessionStream = SessionStream;
+
+    async fn session(
+        &self,
+        request: Request<Streaming<ChannelMsg>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        let mut inbound_stream = request.into_inner();
+        let register_tx = self.register_tx.lock().await.take();
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let register = match inbound_stream.message().await {
+                Ok(Some(ChannelMsg {
+                    payload: Some(ChannelPayload::Register(r)),
+                })) => r,
+                other => panic!("expected Register as the first message, got {other:?}"),
+            };
+            if let Some(rt) = register_tx {
+                let _ = rt.send(register);
+            }
+            let _ = tx
+                .send(Ok(CoordinatorMsg {
+                    payload: Some(CoordinatorPayload::Redact(Redact {
+                        conversation_ref: ROOM_ID.to_string(),
+                        native_message_id: EVENT_ID.to_string(),
+                    })),
+                }))
+                .await;
+            // keep the stream open past the assertion window (the test kills the adapter itself)
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_matrix_redacts_the_event_the_coordinator_names() {
+    let adapter_bin = channel_matrix_binary();
+    let broker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/matrix-client/_matrix/client/v3/account/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"user_id": BOT_USER_ID})),
+        )
+        .mount(&broker)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/matrix-client/_matrix/client/v3/sync"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"next_batch": "s1", "rooms": {}})),
+        )
+        .mount(&broker)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"event_id": "$redaction"})),
+        )
+        .mount(&broker)
+        .await;
+
+    let (register_tx, register_rx) = oneshot::channel();
+    let coordinator = RedactCoordinator {
+        register_tx: Mutex::new(Some(register_tx)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let coordinator_addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        Server::builder()
+            .add_service(ChannelServiceServer::new(coordinator))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let credential_path = dir.path().join("credential");
+    std::fs::write(&credential_path, "conformance-test-credential").unwrap();
+    let broker_token_path = dir.path().join("broker-token");
+    std::fs::write(&broker_token_path, "conformance-broker-token").unwrap();
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://{coordinator_addr}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "matrix-conformance")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &credential_path)
+        .env(
+            "KUBECLAW_BROKER_MATRIX_URL",
+            format!("{}/matrix-client", broker.uri()),
+        )
+        .env("KUBECLAW_BROKER_TOKEN_FILE", &broker_token_path)
+        .env("MATRIX_BOT_USER_ID", BOT_USER_ID)
+        .env("MATRIX_SERVER_NAME", SERVER_NAME)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn channel-matrix adapter");
+
+    let register = wait_for(register_rx, "Register").await;
+    assert!(register.features.expect("features").redaction);
+
+    let expected_path = format!(
+        "/matrix-client{}",
+        kubeclaw_channel_matrix::redact_path(
+            ROOM_ID,
+            EVENT_ID,
+            &kubeclaw_channel_matrix::redaction_txn_id(EVENT_ID)
+        )
+        .unwrap()
+    );
+    let puts =
+        wait_for_broker_put_count(&broker, Duration::from_secs(10), "the redaction PUT", 1).await;
+    assert_eq!(puts.len(), 1, "one Redact produces exactly one PUT");
+    assert_eq!(puts[0].url.path(), expected_path);
+    assert_eq!(
+        puts[0]
+            .headers
+            .get("x-kubeclaw-token")
+            .map(|v| v.to_str().unwrap()),
+        Some("conformance-broker-token")
+    );
+    let _ = adapter.kill().await;
 }

@@ -62,7 +62,10 @@ struct CallToolResult {
 
 fn tool_result(text: String, is_error: bool) -> CallToolResult {
     CallToolResult {
-        content: vec![ContentBlock { kind: "text".into(), text }],
+        content: vec![ContentBlock {
+            kind: "text".into(),
+            text,
+        }],
         is_error,
     }
 }
@@ -107,7 +110,13 @@ fn parse_arguments(args: &Value) -> Result<RequestSpec, String> {
     let a: Arguments =
         serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
 
-    let method = match a.method.as_deref().unwrap_or("GET").to_ascii_uppercase().as_str() {
+    let method = match a
+        .method
+        .as_deref()
+        .unwrap_or("GET")
+        .to_ascii_uppercase()
+        .as_str()
+    {
         "GET" => Method::GET,
         "POST" => Method::POST,
         "PUT" => Method::PUT,
@@ -138,7 +147,10 @@ fn parse_arguments(args: &Value) -> Result<RequestSpec, String> {
     let route = path.split(['?', '#']).next().unwrap_or("");
     if route.split('/').any(|seg| {
         let seg = seg.to_ascii_lowercase();
-        matches!(seg.as_str(), "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e.")
+        matches!(
+            seg.as_str(),
+            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+        )
     }) {
         return Err("path must not contain '.' or '..' segments".to_string());
     }
@@ -153,12 +165,16 @@ fn parse_arguments(args: &Value) -> Result<RequestSpec, String> {
                 return Err(format!("header name {name:?} is not a valid HTTP token"));
             }
             if name.eq_ignore_ascii_case(TOKEN_HEADER) {
-                return Err("the capability header is set by the tool and cannot be supplied".to_string());
+                return Err(
+                    "the capability header is set by the tool and cannot be supplied".to_string(),
+                );
             }
             if value.len() > MAX_HEADER_VALUE_BYTES
                 || value.chars().any(|c| c.is_control() && c != '\t')
             {
-                return Err(format!("header value for {name:?} is too long or has control characters"));
+                return Err(format!(
+                    "header value for {name:?} is too long or has control characters"
+                ));
             }
             headers.push((name, value));
         }
@@ -177,11 +193,18 @@ fn parse_arguments(args: &Value) -> Result<RequestSpec, String> {
             return Err("GET cannot carry a body".to_string());
         }
         if bytes.len() > MAX_REQUEST_BODY_BYTES {
-            return Err(format!("body is longer than {MAX_REQUEST_BODY_BYTES} bytes"));
+            return Err(format!(
+                "body is longer than {MAX_REQUEST_BODY_BYTES} bytes"
+            ));
         }
     }
 
-    Ok(RequestSpec { method, path, headers, body })
+    Ok(RequestSpec {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 /// The token is a FILE (spec §6.2): env leaks to `ps`, crash dumps and child processes.
@@ -261,7 +284,9 @@ async fn do_request(
     }
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if truncated {
-        text.push_str(&format!("\n[response truncated at {MAX_RESPONSE_BYTES} bytes]"));
+        text.push_str(&format!(
+            "\n[response truncated at {MAX_RESPONSE_BYTES} bytes]"
+        ));
     }
     if status.is_success() {
         tool_result(text, false)
