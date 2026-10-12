@@ -148,7 +148,9 @@ async fn user_services_requires_a_string_service_parameter_and_round_trips() {
         json!({"type": "object", "properties": {"service": {"type": "integer"}}}),
         json!({"type": "object", "properties": {"other": {"type": "string"}}}),
     ] {
-        let r = w.put("tools", "t", &tool("t", &[], true, schema.clone())).await;
+        let r = w
+            .put("tools", "t", &tool("t", &[], true, schema.clone()))
+            .await;
         assert_eq!(r.status(), 400, "{schema}");
         assert!(r.text().await.unwrap().contains("service"));
     }

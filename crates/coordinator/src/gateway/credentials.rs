@@ -3,9 +3,13 @@
 //! declared credentials that the service principal is granted AND that are usable catalog entries. This module holds
 //! the pure planning, the authorizer loop and the audit grammar; `exchange.rs` calls them.
 
+use kubeclaw_broker::token::SvcDescriptor;
 use kubeclaw_broker::{Catalog, Destination};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+
+use crate::secrets::resolve::{shared_service_for_capability, SharedLookup};
 
 /// A capability manifest may declare at most this many credentials (the JSON schema's `maxItems`, enforced again at
 /// exchange time because stored manifests are never re-validated, R216). It bounds the per-exchange authz audit rows.
@@ -23,6 +27,8 @@ pub enum WithheldReason {
     NotInCatalog,
     ModeNotUsable,
     OverCap,
+    /// An operator service the capability cannot use: a per-user template, not `active`, or without a usable key.
+    ServiceNotUsable,
 }
 
 impl WithheldReason {
@@ -32,6 +38,7 @@ impl WithheldReason {
             WithheldReason::NotInCatalog => "not_in_catalog",
             WithheldReason::ModeNotUsable => "mode_not_usable",
             WithheldReason::OverCap => "over_cap",
+            WithheldReason::ServiceNotUsable => "service_not_usable",
         }
     }
 }
@@ -97,6 +104,15 @@ pub struct Effective {
     pub creds: Vec<String>,
     /// Sorted by id.
     pub withheld: Vec<(String, WithheldReason)>,
+    /// Operator `shared` services granted to this capability, as signed descriptors (spec 5.1, G6b shared only).
+    pub services: Vec<NamedService>,
+}
+
+/// A granted operator service: the manifest name and the descriptor the broker token carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedService {
+    pub name: String,
+    pub descriptor: SvcDescriptor,
 }
 
 fn request(principal: PrincipalId, capability: &str, id: &str) -> AuthzRequest {
@@ -130,7 +146,73 @@ pub async fn grant_credentials(
         }
     }
     withheld.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Effective { creds, withheld })
+    Ok(Effective {
+        creds,
+        withheld,
+        services: Vec::new(),
+    })
+}
+
+/// `plan_credentials`, then: an id the static catalog does not know may name an OPERATOR service. A `shared`, `active`, keyed one
+/// becomes a candidate (authorized below like any credential); a template, an inactive one or one without a usable key stays
+/// withheld as `service_not_usable`; an id that names nothing stays `not_in_catalog`. A store failure is an `Err` (the exchange fails
+/// closed).
+pub async fn plan_with_services(
+    pool: &PgPool,
+    manifest_ids: &[String],
+    catalog: &Catalog,
+) -> anyhow::Result<(Plan, Vec<NamedService>)> {
+    let mut plan = plan_credentials(manifest_ids, catalog);
+    let mut services = Vec::new();
+    let withheld = std::mem::take(&mut plan.withheld);
+    for (id, reason) in withheld {
+        if reason != WithheldReason::NotInCatalog || id == OVER_CAP_ID {
+            plan.withheld.push((id, reason));
+            continue;
+        }
+        match shared_service_for_capability(pool, &id).await? {
+            SharedLookup::NotAService => plan.withheld.push((id, WithheldReason::NotInCatalog)),
+            SharedLookup::NotUsable => plan.withheld.push((id, WithheldReason::ServiceNotUsable)),
+            SharedLookup::Usable(descriptor) => services.push(NamedService {
+                name: id,
+                descriptor,
+            }),
+        }
+    }
+    Ok((plan, services))
+}
+
+/// `grant_credentials` for the static candidates AND the service candidates (same `credential:<id>` resource, same `via`): one
+/// authorizer call and one engine audit row per candidate. A service the principal is not granted is withheld `not_granted`.
+pub async fn effective_with_services(
+    policy: &dyn PolicyEngine,
+    principal: PrincipalId,
+    capability: &str,
+    plan: Plan,
+    services: Vec<NamedService>,
+) -> anyhow::Result<Effective> {
+    let mut effective = grant_credentials(policy, principal, capability, plan).await?;
+    if services.is_empty() {
+        return Ok(effective);
+    }
+    let names: Vec<String> = services.iter().map(|s| s.name.clone()).collect();
+    let granted = grant_credentials(
+        policy,
+        principal,
+        capability,
+        Plan {
+            candidates: names,
+            withheld: Vec::new(),
+        },
+    )
+    .await?;
+    effective.services = services
+        .into_iter()
+        .filter(|s| granted.creds.contains(&s.name))
+        .collect();
+    effective.withheld.extend(granted.withheld);
+    effective.withheld.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(effective)
 }
 
 /// An id is catalog-authored, but a stored manifest can hold anything: a grammar character, a control character or the
@@ -176,6 +258,7 @@ fn fit(items: &[String], budget: usize) -> (String, bool) {
 /// carry the detail).
 pub fn success_reason(effective: &Effective) -> String {
     let mut creds = effective.creds.clone();
+    creds.extend(effective.services.iter().map(|s| s.name.clone()));
     creds.sort();
     let mut withheld = effective.withheld.clone();
     withheld.sort_by(|a, b| a.0.cmp(&b.0));
@@ -632,6 +715,7 @@ mod tests {
 
     fn eff(creds: &[&str], withheld: &[(&str, WithheldReason)]) -> Effective {
         Effective {
+            services: Vec::new(),
             creds: ids(creds),
             withheld: withheld.iter().map(|(i, r)| (i.to_string(), *r)).collect(),
         }
@@ -681,6 +765,7 @@ mod tests {
         // 16 withheld items of 52 bytes each; "exchanged;withheld=" is 19 bytes, so 9 whole items plus ",+7" fit.
         let long = |i: usize| format!("{i:02}{}", "x".repeat(38));
         let many = Effective {
+            services: Vec::new(),
             creds: vec![],
             withheld: (0..16).map(|i| (long(i), NotGranted)).collect(),
         };
@@ -696,18 +781,21 @@ mod tests {
         assert_eq!(success_reason(&many), out, "deterministic");
         // Exactly at the cap is not cut; one byte over keeps zero whole items and says how many were dropped.
         let exact = Effective {
+            services: Vec::new(),
             creds: vec![],
             withheld: vec![("i".repeat(481), NotGranted)],
         };
         assert_eq!(success_reason(&exact).len(), AUDIT_REASON_MAX);
         assert!(!success_reason(&exact).contains('+'));
         let over = Effective {
+            services: Vec::new(),
             creds: vec![],
             withheld: vec![("i".repeat(482), NotGranted)],
         };
         assert_eq!(success_reason(&over), "exchanged;withheld=+1");
         // A creds list over the cap is cut the same way and the withheld list is then omitted.
         let creds = Effective {
+            services: Vec::new(),
             creds: (0..16)
                 .map(|i| format!("{i:02}{}", "y".repeat(60)))
                 .collect(),

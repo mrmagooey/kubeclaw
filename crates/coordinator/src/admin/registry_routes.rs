@@ -477,7 +477,7 @@ pub async fn put_capability_route(
         &state.kubeclaw_namespace,
         &service_names,
     )
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.name != name {
         return Err((
             StatusCode::BAD_REQUEST,
