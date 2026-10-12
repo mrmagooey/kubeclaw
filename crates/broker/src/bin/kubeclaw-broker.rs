@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
+use kubeclaw_broker::secrets::RoutedSecretStore;
 use kubeclaw_broker::secrets::{parse_cache_ttl, validate_catalog_secret_refs};
 use kubeclaw_broker::{CachedSecretStore, Catalog, KeyRing, SecretBackendKind, SecretStore};
 
@@ -77,6 +78,13 @@ fn env_opt(name: &str) -> anyhow::Result<Option<String>> {
     }
 }
 
+/// The legacy secrets directory store: static catalog `Secret`/`file` credentials are served from it on EVERY backend.
+fn file_store(secrets_dir: &str) -> FileSecretStore {
+    FileSecretStore {
+        base_dir: PathBuf::from(secrets_dir),
+    }
+}
+
 /// Builds the process's secret store for `kind`, wrapped in the TTL cache (which caches nothing for the file backend:
 /// file values are never cacheable). Each backend task replaces its own arm below; until it lands the arm refuses to
 /// start rather than falling back to another backend.
@@ -101,7 +109,10 @@ async fn build_secret_store(
                 kubeclaw_broker::secrets::kubernetes::MANAGED_NAMESPACE,
                 kubeclaw_broker::secrets::kubernetes::EXTERNAL_NAMESPACE
             );
-            Ok(Arc::new(CachedSecretStore::new(store, cache_ttl)))
+            Ok(Arc::new(CachedSecretStore::new(
+                RoutedSecretStore::new(file_store(secrets_dir), store),
+                cache_ttl,
+            )))
         }
         // --- end Task 2 ---
         // --- Task 3: vault backend ---
@@ -109,7 +120,10 @@ async fn build_secret_store(
             let cfg = kubeclaw_broker::secrets::vault::VaultConfig::from_env()?;
             let store = kubeclaw_broker::secrets::vault::VaultSecretStore::new(cfg)?;
             println!("kubeclaw-broker: secret backend {}", store.describe());
-            Ok(Arc::new(CachedSecretStore::new(store, cache_ttl)))
+            Ok(Arc::new(CachedSecretStore::new(
+                RoutedSecretStore::new(file_store(secrets_dir), store),
+                cache_ttl,
+            )))
         } // --- end Task 3 ---
     }
 }

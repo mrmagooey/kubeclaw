@@ -7,6 +7,7 @@
 
 pub mod cache;
 pub mod file;
+pub mod routed;
 // --- Task 2: Kubernetes-Secrets backend ---
 pub mod kubernetes;
 // --- end Task 2 ---
@@ -17,6 +18,7 @@ pub mod vault;
 pub use cache::{is_cacheable, CachedSecretStore};
 pub use file::FileSecretStore;
 pub use kubernetes::KubernetesSecretStore;
+pub use routed::RoutedSecretStore;
 pub use vault::VaultSecretStore;
 
 use std::time::Duration;
