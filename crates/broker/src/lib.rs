@@ -15,6 +15,7 @@ use tower::{Service, ServiceExt};
 pub mod catalog;
 pub mod connect;
 pub mod dns_filter;
+pub mod dynamic;
 pub mod internal;
 pub mod proxy;
 pub mod secrets;
