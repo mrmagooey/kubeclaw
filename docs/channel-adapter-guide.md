@@ -39,6 +39,9 @@ protocol handling, not its HTTP surface.
   `oidc_jwt`, `matrix_event` and `signed_webhook` channels (`cancel_not_supported`), so a captured
   signed message cannot be replayed as a cancel. See section 10, "Where it works", for how to know
   your scheme and what to tell the user.
+- **Credentials pasted in chat (`/secret`): read section 14.** Send `conversation_kind` DIRECT only for a genuine 1:1
+  conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
+  quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
 
 ## 1. What an adapter is
 
@@ -81,6 +84,7 @@ ignore any it receives anyway.
 | `reactions` | support reactions |
 | `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
+| `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -472,3 +476,34 @@ running turns, minted delegation tokens, background tasks and schedules owned by
 `attested` instances are `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
 `group_tools_disabled` before any gate or the model. The bot does not run tools, and sends no model reply,
 in groups on an attested instance (risk 241).
+
+## 14. Credentials pasted in chat (`/secret`) and redaction
+
+Spec: `docs/specs/2026-10-10-v2-secret-backends.md` sections 5.2 and 5.3.
+
+A user stores a key for a service by pasting it: `/secret <name>` shows where the key will go, `/secret <name> <key>` stores it.
+The coordinator consumes any message whose text starts with the command word (after leading whitespace and invisible format
+characters, matched case-insensitively, `/secret@<botname>` accepted) BEFORE the turn queue and the model. For `signed_webhook`
+channels the text it looks at is the verified body text. **A consumed message never reaches the model, the history, the audit
+body or the logs.** The coordinator answers it itself: a success or preview is an ordinary reply (`OutboundEnd`), a refusal is an
+`Error` with code `secret_refused` whose message text is coordinator-authored and never contains the key. Show that text to the
+user. You do not implement the command; you only have to make these things true:
+
+1. **`conversation_kind`.** The key is accepted only when you set `Inbound.conversation_kind` to DIRECT. Unspecified and GROUP are
+   refused ("Not stored. You posted in a group conversation - revoke this key at the provider."). Set DIRECT only for a real 1:1
+   conversation; a lying adapter defeats this rule (the same trust as `dm_only`, risks 236 and 249).
+2. **Strip reply fallbacks and quotes** before you put the user's text in `Inbound.text`. The command word must be first: a
+   Matrix `> quoted line` fallback or a forwarded-from header in front of `/secret` pushes it out of first position, and the
+   message then goes to the model as ordinary text (key included).
+3. **`native_message_id`.** Put the platform's id for the user's message in `Inbound.native_message_id` (field 13), so the
+   coordinator can name it back to you. It may be empty if the platform cannot address a message.
+4. **Redaction, if you can.** Declare `Features.redaction` (field 7). For each consumed `/secret` message that carries a
+   `native_message_id` the coordinator sends `CoordinatorMsg.redact` = `Redact { conversation_ref, native_message_id }` (tag 5).
+   Delete (redact) that message in `conversation_ref`. It is **best effort**: log a failure without the message content, do not
+   retry it in a loop, and never let it affect anything else; storage never depends on it. Make the operation idempotent per
+   message (the Matrix reference uses the transaction id `kc-redact-<event_id>`). An adapter that did not declare `redaction`
+   never receives `Redact`, and the success reply then tells the user to delete their message themselves.
+
+The reference implementation is `reference/channel-matrix` (an `m.room.redaction` through the `matrix-client` broker entry; the
+bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
+keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.

@@ -1283,3 +1283,136 @@ fn secret_backends_kube_api_egress_is_port_restricted() {
     assert!(doc.contains("toPorts"), "broker-egress-apiserver must restrict ports");
     assert!(doc.contains("\"8443\"") && doc.contains("\"443\""), "the apiserver ports must be allowed");
 }
+
+fn read_doc(rel: &str) -> String {
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"))
+}
+
+fn assert_mentions(doc_name: &str, doc: &str, needles: &[&str]) {
+    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
+    assert!(
+        missing.is_empty(),
+        "{doc_name} does not mention: {missing:?}"
+    );
+}
+
+#[test]
+fn docs_install_covers_backends_policy_dynamic_egress_and_upgrade() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "## Operating secret backends and dynamic services",
+            // the plain statements (spec U10 d)
+            "zero-dependency",
+            "recommended for production",
+            "compromised broker exposes every secret",
+            "etcd encryption at rest",
+            // every env name
+            "KUBECLAW_SECRET_BACKEND",
+            "KUBECLAW_SECRET_CACHE_SECONDS",
+            "KUBECLAW_VAULT_ADDR",
+            "KUBECLAW_VAULT_ROLE",
+            "KUBECLAW_VAULT_KV_MOUNT",
+            "KUBECLAW_VAULT_PREFIX",
+            "KUBECLAW_VAULT_CA_BUNDLE",
+            "KUBECLAW_VAULT_TOKEN_FILE",
+            "KUBECLAW_SERVICE_POLICY_PATH",
+            "KUBECLAW_DYNAMIC_CA_BUNDLE",
+            "KUBECLAW_BROKER_INTERNAL_URL",
+            "KUBECLAW_INTERNAL_LISTEN",
+            "KUBECLAW_INTERNAL_RANGES",
+            // backends
+            "kubeclaw-secrets-external",
+            "k8s:<name>#<key>",
+            "vault:<mount>/<path>#<field>",
+            "backend_read_only",
+            "secret_store_unavailable",
+            "RoutedSecretStore",
+            // policy, modes, grants
+            "host_patterns",
+            "allow_private_cidrs",
+            "max_services_per_user",
+            "services:propose",
+            "services:create_own",
+            "admin:secrets",
+            "admin:services",
+            "deploy/components/service-policy",
+            "deploy/components/secret-backend-kubernetes",
+            "deploy/secret-namespaces",
+            // dynamic egress
+            "deploy/components/dynamic-egress",
+            "toFQDNs",
+            "destination_denied",
+            // internal port, replicas, upgrade
+            "8444",
+            "single broker replica",
+            "0034_secret_backends",
+            "0037_service_notice",
+        ],
+    );
+}
+
+#[test]
+fn docs_tool_guide_covers_user_services() {
+    let doc = read_doc("docs/tool-author-guide.md");
+    assert_mentions(
+        "docs/tool-author-guide.md",
+        &doc,
+        &[
+            "user_services",
+            "KUBECLAW_SERVICE_URL",
+            "KUBECLAW_SERVICE_<NAME>_URL",
+            "reference/tool-http-request",
+            "/secret",
+            "needs a direct conversation",
+            "secret_missing",
+            "binding_mismatch",
+            "upstream returned",
+        ],
+    );
+}
+
+#[test]
+fn docs_channel_guide_covers_redaction_and_secret_interception() {
+    let doc = read_doc("docs/channel-adapter-guide.md");
+    assert_mentions(
+        "docs/channel-adapter-guide.md",
+        &doc,
+        &[
+            "redaction",
+            "native_message_id",
+            "Redact",
+            "/secret",
+            "conversation_kind",
+            "DIRECT",
+            "reference/channel-matrix",
+            "secret_refused",
+        ],
+    );
+}
+
+#[test]
+fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_262() {
+    let doc = read_doc("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &doc,
+        &[
+            "docs/specs/2026-10-10-v2-secret-backends.md",
+            "feat/secret-backends",
+        ],
+    );
+    for n in 247..=262 {
+        assert!(
+            doc.lines().any(|l| l.starts_with(&format!("{n}. **"))),
+            "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}"
+        );
+    }
+    // Spec section 8 lists ten, section 10 A1 an eleventh (257); 258-262 are the residuals found during implementation.
+    assert!(
+        !doc.lines().any(|l| l.starts_with("263. **")),
+        "unexpected risk 263: update this test when a risk is added deliberately"
+    );
+}
