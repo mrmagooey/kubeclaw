@@ -167,8 +167,14 @@ mod tests {
         };
         assert_eq!(s.put(&loc, &value()).await.unwrap(), 7);
         s.delete(&loc).await.unwrap();
-        assert_eq!(s.backend.puts.lock().unwrap().as_slice(), &[loc.clone()]);
-        assert_eq!(s.backend.deletes.lock().unwrap().as_slice(), &[loc]);
+        assert_eq!(
+            s.backend.puts.lock().unwrap().as_slice(),
+            std::slice::from_ref(&loc)
+        );
+        assert_eq!(
+            s.backend.deletes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&loc)
+        );
     }
 
     /// A File put/delete is the BACKEND's to refuse (it answers Denied, as the real stores do); the router never lets it touch
