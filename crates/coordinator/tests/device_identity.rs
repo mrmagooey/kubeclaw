@@ -155,6 +155,39 @@ impl H {
         }
     }
 
+    /// Grants an arbitrary resource (`credential:..`) to `user` AND the instance ceiling.
+    pub async fn grant_tool_resource(&self, user: Uuid, resource: &str) {
+        let role = Uuid::new_v4();
+        sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+            .bind(role)
+            .bind(format!("g7r-{role}"))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2)",
+        )
+        .bind(role)
+        .bind(resource)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        for (kind, subject) in [
+            ("user", user.to_string()),
+            ("channel_instance", self.instance.clone()),
+        ] {
+            sqlx::query(
+                "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)",
+            )
+            .bind(role)
+            .bind(kind)
+            .bind(subject)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+    }
+
     pub fn inb(native: &str, conv: &str, key: &str, text: &str) -> Inbound {
         Inbound {
             conversation_ref: conv.into(),
@@ -1899,5 +1932,61 @@ async fn a_cancel_in_a_group_is_refused_and_none_instances_are_unaffected() {
     assert!(
         none.end().await.error.is_none(),
         "a none instance's group message is processed exactly as before"
+    );
+}
+
+/// Spec 5.1, admit -> turn: a DIRECT Inbound makes a DIRECT turn. The harness's `ServiceContext` has no broker origin, so a
+/// per-user service that PASSES the DIRECT gate fails later with "not available" (it cannot be pointed at), while a non-DIRECT turn
+/// would be refused earlier with "needs a direct conversation": the message tells the two apart. (An attested channel refuses
+/// non-DIRECT conversations before admit, so the negative half of the wiring is the pure `origin_for_conversation_kind` unit test and
+/// the scheduler / dispatch tests in `service_dispatch.rs`.)
+#[tokio::test]
+async fn a_direct_inbound_reaches_the_turn_as_a_direct_origin() {
+    use kubeclaw_coordinator::llm::StreamEvent;
+    let call = vec![
+        StreamEvent::ToolCall {
+            id: "c1".into(),
+            name: "crm_lookup".into(),
+            arguments: serde_json::json!({}),
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ];
+    let end = vec![
+        StreamEvent::TextDelta("done".into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ];
+    let llm = Arc::new(FakeLlm::scripted(vec![call, end]));
+    let mut h = H::start_with("adapter_attested", llm.clone(), Some(llm.clone())).await;
+    let alice = h.link(ACI_A, "alice").await;
+    sqlx::query("INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) VALUES ('crm_lookup', $1, 'd', '{}'::jsonb, '{crm}', '{}'::jsonb, 30, false)")
+        .bind(format!("registry.example/crm_lookup@sha256:{}", "0".repeat(64)))
+        .execute(&h.pool).await.unwrap();
+    let tmpl = Uuid::new_v4();
+    sqlx::query("INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, shared_secret, status, created_by, created_at, updated_at) VALUES ($1, 'crm', NULL, 'per_user', 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, NULL, 'active', 'test', now(), now())")
+        .bind(tmpl).execute(&h.pool).await.unwrap();
+    sqlx::query("INSERT INTO secret_meta (owner_user_id, key, mode, external_ref, version, updated_at, updated_by) VALUES ($1, $2, 'managed', NULL, 1, now(), 'test')")
+        .bind(alice).bind(tmpl.to_string()).execute(&h.pool).await.unwrap();
+    h.grant_tool(alice, "crm_lookup").await;
+    h.grant_tool_resource(alice, "credential:crm").await;
+    widen_attested_ceiling(&h.pool, "tool:crm_lookup").await;
+    widen_attested_ceiling(&h.pool, "credential:crm").await;
+
+    h.send(H::inb(ACI_A, "c-direct", "k1", "look it up")).await;
+    assert!(h.end().await.error.is_none());
+    let reqs = llm.requests();
+    let result = reqs[1]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "c1")
+        .expect("the tool result reached the model")["content"]
+        .to_string();
+    assert!(
+        result.contains("crm is not available") && !result.contains("needs a direct conversation"),
+        "a DIRECT inbound passed the DIRECT gate: {result}"
     );
 }

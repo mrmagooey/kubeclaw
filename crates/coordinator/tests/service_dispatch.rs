@@ -991,3 +991,61 @@ async fn a_tool_with_only_static_credentials_gets_an_empty_grant_and_runs_as_bef
     );
     assert_eq!(result_text(&t.fake_llm.requests()[1], "c1"), "looked up");
 }
+
+/// P8 through the real scheduler: a schedule-fired turn is originated, not DIRECT, so a tool that needs the user's own key is refused
+/// with no Job -- even though the user is keyed, enabled and granted everything (positive control: the same setup in a DIRECT
+/// inbound turn runs the Job; see `a_direct_turn_runs_the_tool_with_the_users_descriptor_and_the_service_env`).
+#[tokio::test]
+async fn p8_a_scheduled_turn_is_never_direct() {
+    use common::due_schedule_fixture;
+    use kubeclaw_coordinator::schedule::{fire_one, FireOutcome};
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, channel, _id) = due_schedule_fixture(&pool).await;
+    let tmpl = Uuid::new_v4();
+    seed_service(
+        &pool,
+        &SeedService {
+            id: tmpl,
+            name: "crm",
+            owner: None,
+            scope: "per_user",
+            status: "active",
+            shared_secret: None,
+        },
+    )
+    .await;
+    seed_user_secret(&pool, principal.0, &tmpl.to_string()).await;
+    tool_row(&pool, "crm_lookup", &["crm"], false).await;
+    grant_both(&pool, &principal, &channel, "tool:crm_lookup").await;
+    grant_both(&pool, &principal, &channel, "credential:crm").await;
+    let t = turn_deps(
+        &pool,
+        vec![tool_call("c1", "crm_lookup", json!({})), done()],
+        ok_result(),
+        ctx(policy("*.acme.test")),
+    );
+    let now = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let row = kubeclaw_store::schedule::due_schedules(&pool, now)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the fixture schedule is due");
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        fire_one(&t.deps, &row, now),
+    )
+    .await
+    .expect("fire_one must not hang")
+    .expect("fire_one");
+    assert!(
+        !matches!(outcome, FireOutcome::SkippedCancelled),
+        "the schedule really fired: {outcome:?}"
+    );
+    assert!(
+        t.fake_jobs.service_grants().is_empty(),
+        "no Job was created for a scheduled turn"
+    );
+    let text = result_text(&t.fake_llm.requests()[1], "c1");
+    assert!(text.contains("crm needs a direct conversation"), "{text}");
+}

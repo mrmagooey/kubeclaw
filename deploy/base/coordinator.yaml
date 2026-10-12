@@ -163,6 +163,11 @@ spec:
             # set KUBECLAW_VAULT_KV_MOUNT / KUBECLAW_VAULT_PREFIX here for vault).
             - name: KUBECLAW_SECRET_BACKEND
               value: "file"
+            # The user-service boundary policy (docs/specs/2026-10-10-v2-secret-backends.md section 4.4). The ConfigMap below is
+            # OPTIONAL: no file means user-owned services are disabled (operator services and templates need none); the coordinator
+            # logs the effective state at startup. The broker reads the same ConfigMap key.
+            - name: KUBECLAW_SERVICE_POLICY_PATH
+              value: /etc/kubeclaw/service-policy/policy.json
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -176,6 +181,9 @@ spec:
             - name: signing-key
               mountPath: /etc/kubeclaw/keyring.json
               subPath: keyring.json
+              readOnly: true
+            - name: service-policy
+              mountPath: /etc/kubeclaw/service-policy
               readOnly: true
           readinessProbe:
             tcpSocket:
@@ -195,6 +203,10 @@ spec:
           secret:
             secretName: broker-signing-key
             defaultMode: 0440
+        - name: service-policy
+          configMap:
+            name: kubeclaw-service-policy
+            optional: true
 ---
 apiVersion: v1
 kind: Service
