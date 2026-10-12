@@ -4,12 +4,13 @@
 //! never take or return a key: `service_add` registers a destination and tells the model the USER must send `/secret <name>`.
 //! Replies are fixed text; nothing the model typed is echoed except the name, which `valid_service_name` has already restricted.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use kubeclaw_broker::service_policy::ServicePolicy;
 use kubeclaw_broker::token::ServicePosition;
+use kubeclaw_broker::Catalog;
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::audit::insert_identity_audit;
 use kubeclaw_store::secret_meta;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 
 use super::chat::user_is_enabled_human;
 use super::lifecycle::{self, LifecycleDeps, LifecycleError};
+use super::names::{self, NameRefusal};
 use super::service_spec::{self, valid_service_name, ServiceTarget};
 use super::writer::SecretWriter;
 use crate::turn::tools::{BuiltinTool, CallMeta};
@@ -44,6 +46,24 @@ const URL_HOST_NOT_ADMITTED: &str =
     "That host is not allowed by this installation's service policy.";
 const URL_PORT: &str = "That port is not allowed by this installation's service policy.";
 const NO_SUCH: &str = "no such service";
+const TEMP_UNAVAILABLE: &str = "The service tools are temporarily unavailable; try again later.";
+
+/// Internal failures (database, policy engine) reach the model as one fixed sentence; the detail goes to the log only.
+trait Fixed<T> {
+    fn fixed(self, what: &'static str) -> anyhow::Result<T>;
+}
+impl<T, E: std::fmt::Display> Fixed<T> for Result<T, E> {
+    fn fixed(self, what: &'static str) -> anyhow::Result<T> {
+        self.map_err(|e| {
+            tracing::error!(error = %e, what, "service tool failed");
+            anyhow::anyhow!(TEMP_UNAVAILABLE)
+        })
+    }
+}
+
+/// Test seam: runs between the cap check and the insert of `service_add`, so a test can place a competing row exactly there.
+#[doc(hidden)]
+pub type BeforeInsertHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Spec 5.4: the destination of a user-created service. The shape rules are `service_spec::parse_service_url` (shared with the
 /// operator route); the installation's boundary policy (`host_patterns`, `ports`) is applied on top, which operator services skip.
@@ -141,7 +161,10 @@ impl ServiceDeleter for LifecycleDeleter {
             Err(LifecycleError::Backend(_)) | Err(LifecycleError::Incomplete(_)) => {
                 Ok(DeleteOutcome::Deferred)
             }
-            Err(LifecycleError::Store(m)) => anyhow::bail!("deleting the service failed: {m}"),
+            Err(LifecycleError::Store(m)) => {
+                tracing::error!(error = %m, service = %id, "deleting a service failed before it was marked");
+                anyhow::bail!("deleting the service failed")
+            }
         }
     }
 }
@@ -152,9 +175,10 @@ pub struct UserServicesCtx {
     policy: Arc<dyn PolicyEngine + Send + Sync>,
     /// `None` = the boundary policy file is absent: nobody can add (P10).
     service_policy: Option<Arc<ServicePolicy>>,
-    catalog_ids: Arc<HashSet<String>>,
+    catalog: Arc<Catalog>,
     writer: Arc<dyn SecretWriter>,
     deleter: Arc<dyn ServiceDeleter>,
+    before_insert: Option<BeforeInsertHook>,
 }
 
 impl UserServicesCtx {
@@ -162,7 +186,7 @@ impl UserServicesCtx {
         pool: PgPool,
         policy: Arc<dyn PolicyEngine + Send + Sync>,
         service_policy: Option<Arc<ServicePolicy>>,
-        catalog_ids: Arc<HashSet<String>>,
+        catalog: Arc<Catalog>,
         writer: Arc<dyn SecretWriter>,
         deleter: Arc<dyn ServiceDeleter>,
     ) -> Self {
@@ -170,10 +194,17 @@ impl UserServicesCtx {
             pool,
             policy,
             service_policy,
-            catalog_ids,
+            catalog,
             writer,
             deleter,
+            before_insert: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_before_insert_hook(mut self, hook: BeforeInsertHook) -> Self {
+        self.before_insert = Some(hook);
+        self
     }
 
     async fn holds(&self, ctx: &TurnContext, grant: &str) -> anyhow::Result<bool> {
@@ -186,7 +217,8 @@ impl UserServicesCtx {
                 channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
                 via: None,
             })
-            .await?;
+            .await
+            .fixed("authorizing a service grant")?;
         Ok(matches!(d, Decision::Allow))
     }
 
@@ -211,7 +243,10 @@ impl UserServicesCtx {
         if !turn_is_direct(ctx) {
             anyhow::bail!(NEEDS_DIRECT);
         }
-        if !user_is_enabled_human(&self.pool, ctx.principal.0).await? {
+        if !user_is_enabled_human(&self.pool, ctx.principal.0)
+            .await
+            .fixed("checking the user")?
+        {
             anyhow::bail!(NOT_PERMITTED);
         }
         Ok(())
@@ -252,9 +287,12 @@ To store or replace a key the USER sends `/secret <name>` themselves in this dir
         let c = &self.0;
         c.gate(ctx).await?;
         let user = ctx.principal.0;
-        let own = service::list_services(&c.pool, Some(Some(user)), None).await?;
+        let own = service::list_services(&c.pool, Some(Some(user)), None)
+            .await
+            .fixed("listing own services")?;
         let templates: Vec<ServiceRow> = service::list_services(&c.pool, Some(None), None)
-            .await?
+            .await
+            .fixed("listing templates")?
             .into_iter()
             .filter(|r| {
                 matches!(r.scope, ServiceScope::PerUser)
@@ -264,8 +302,9 @@ To store or replace a key the USER sends `/secret <name>` themselves in this dir
         let mut out = Vec::new();
         for (kind, rows) in [("own", own), ("template", templates)] {
             for r in rows {
-                let meta =
-                    secret_meta::get_secret_meta(&c.pool, Some(user), &r.id.to_string()).await?;
+                let meta = secret_meta::get_secret_meta(&c.pool, Some(user), &r.id.to_string())
+                    .await
+                    .fixed("reading key metadata")?;
                 out.push(serde_json::json!({
                     "name": r.name,
                     "kind": kind,
@@ -380,26 +419,29 @@ this direct chat to see where the key would go, then send it; never ask them to 
                 .await;
             anyhow::bail!(NOT_PERMITTED);
         };
-        if !valid_service_name(&args.name) {
-            anyhow::bail!(BAD_NAME);
-        }
-        if c.catalog_ids.contains(&args.name)
-            || service::find_service_by_name(&c.pool, None, &args.name)
-                .await?
-                .is_some()
-            || service::find_service_by_name(&c.pool, Some(user), &args.name)
-                .await?
-                .is_some()
+        match names::user_name_refusal(&c.pool, &c.catalog, user, &args.name)
+            .await
+            .fixed("checking the service name")?
         {
-            anyhow::bail!(NAME_TAKEN);
+            None => {}
+            Some(NameRefusal::Invalid) => anyhow::bail!(BAD_NAME),
+            Some(_) => anyhow::bail!(NAME_TAKEN),
         }
         let target = parse_user_service_url(&args.url, sp).map_err(|m| anyhow::anyhow!(m))?;
         let position = service_spec::parse_auth(&args.auth).map_err(|m| anyhow::anyhow!(m))?;
         let max = i64::from(sp.max_services_per_user);
-        if service::count_user_services(&c.pool, user).await? >= max {
+        if service::count_user_services(&c.pool, user)
+            .await
+            .fixed("counting services")?
+            >= max
+        {
             anyhow::bail!(TOO_MANY);
         }
-        let new = build_new_service(user, ctx, &args.name, &target, &position, mode)?;
+        let new = build_new_service(user, ctx, &args.name, &target, &position, mode)
+            .fixed("building the service")?;
+        if let Some(hook) = &c.before_insert {
+            hook().await;
+        }
         let row = match service::insert_service(&c.pool, &new).await {
             Ok(r) => r,
             // Unique (owner, name) or the operator/user exclusion trigger (migration 0035): the same friendly refusal.
@@ -410,9 +452,19 @@ this direct chat to see where the key would go, then send it; never ask them to 
                 anyhow::bail!("creating the service failed");
             }
         };
-        // Concurrent adds could both pass the count above; the loser(s) are removed so the maximum holds.
-        if service::count_user_services(&c.pool, user).await? > max {
-            service::delete_service_row(&c.pool, row.id).await?;
+        // Concurrent adds could both pass the count above. Re-count after the insert; over the cap, remove THIS call's own row only
+        // (it has no key yet, so there is nothing in the backend to clean up). Two true races can both see the other's row and
+        // both back out, over-refusing; that errs on the side of the cap and the user simply retries. If the removal itself fails the
+        // row stays over the cap until the user removes a service: log it and answer with fixed text, never an internal error.
+        if service::count_user_services(&c.pool, user)
+            .await
+            .fixed("re-counting services")?
+            > max
+        {
+            if let Err(e) = service::delete_service_row(&c.pool, row.id).await {
+                tracing::error!(error = %e, service = %row.id, "removing a service that exceeded the per-user maximum failed");
+                anyhow::bail!(TEMP_UNAVAILABLE);
+            }
             anyhow::bail!(TOO_MANY);
         }
         c.audit(
@@ -493,11 +545,18 @@ user's stored key for it. Argument: name."
         }
         let user = ctx.principal.0;
         // Own service first.
-        if let Some(own) = service::find_service_by_name(&c.pool, Some(user), &args.name).await? {
+        if let Some(own) = service::find_service_by_name(&c.pool, Some(user), &args.name)
+            .await
+            .fixed("looking up the service")?
+        {
             if own.owner_user_id != Some(user) {
                 anyhow::bail!(NO_SUCH);
             }
-            let outcome = c.deleter.delete_service(own.id).await?;
+            let outcome = c
+                .deleter
+                .delete_service(own.id)
+                .await
+                .fixed("deleting the service")?;
             c.audit(
                 ctx,
                 "allow",
@@ -514,11 +573,15 @@ user's stored key for it. Argument: name."
             });
         }
         // An operator per-user template: only the caller's key.
-        if let Some(t) = service::find_service_by_name(&c.pool, None, &args.name).await? {
+        if let Some(t) = service::find_service_by_name(&c.pool, None, &args.name)
+            .await
+            .fixed("looking up the template")?
+        {
             if t.owner_user_id.is_none() && matches!(t.scope, ServiceScope::PerUser) {
                 let key = t.id.to_string();
                 if secret_meta::get_secret_meta(&c.pool, Some(user), &key)
-                    .await?
+                    .await
+                    .fixed("reading key metadata")?
                     .is_none()
                 {
                     return Ok(serde_json::json!({
@@ -530,7 +593,9 @@ user's stored key for it. Argument: name."
                     .delete(Some(user), &key)
                     .await
                     .map_err(|_| anyhow::anyhow!("removing the key failed; try again later"))?;
-                secret_meta::delete_secret_meta(&c.pool, Some(user), &key).await?;
+                secret_meta::delete_secret_meta(&c.pool, Some(user), &key)
+                    .await
+                    .fixed("removing key metadata")?;
                 c.audit(
                     ctx,
                     "allow",

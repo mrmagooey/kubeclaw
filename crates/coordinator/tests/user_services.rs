@@ -1,7 +1,6 @@
 //! The three user service tools through a real turn loop and Postgres (secret backends spec 5.4; P10).
 mod common;
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use common::{
@@ -102,12 +101,11 @@ impl World {
             self.pool.clone(),
             Arc::new(kubeclaw_policy::SqlPolicyEngine::new(self.pool.clone())),
             policy,
-            Arc::new(
-                catalog
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<HashSet<_>>(),
-            ),
+            Arc::new(kubeclaw_broker::Catalog::from_json(&serde_json::json!({
+                "entries": catalog.iter().map(|id| serde_json::json!({
+                    "id": id, "host": "h.example", "port": 443, "scheme": "https", "position": "header", "base_url_envs": {}
+                })).collect::<Vec<_>>()
+            })).unwrap()),
             self.writer.clone(),
             self.deleter.clone(),
         ))
@@ -604,5 +602,78 @@ async fn the_service_add_result_tells_the_model_the_user_sends_the_key() {
     assert!(
         next.contains("/secret acme") && next.contains("themselves") && next.contains("Never ask"),
         "{next}"
+    );
+}
+
+#[tokio::test]
+async fn i2_a_row_over_the_cap_after_the_insert_removes_only_the_losers_own_row() {
+    let w = world().await;
+    w.grant_tools().await;
+    w.grant(&w.alice, "services:create_own").await;
+    // Cap 2; alice already has one. The hook places a competing second row between the pre-insert check and the insert, so the
+    // post-insert count is 3 (> 2): this call must remove ITS row, and only that one.
+    let pool = w.pool.clone();
+    let alice = w.alice.0;
+    let hook: kubeclaw_coordinator::secrets::user_services::BeforeInsertHook = Arc::new(
+        move || {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query("INSERT INTO service (name, owner_user_id, scope, host, port, path_prefix, position, status, created_by) VALUES ('racer', $1, 'per_user', 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, 'active', 'test')")
+                .bind(alice).execute(&pool).await.unwrap();
+            })
+        },
+    );
+    w.seed(Some(w.alice.0), "first", "per_user", "active").await;
+    let c = Arc::new(
+        UserServicesCtx::new(
+            w.pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(w.pool.clone())),
+            Some(policy(2)),
+            Arc::new(
+                kubeclaw_broker::Catalog::from_json(&serde_json::json!({"entries": []})).unwrap(),
+            ),
+            w.writer.clone(),
+            w.deleter.clone(),
+        )
+        .with_before_insert_hook(hook),
+    );
+    let out = add(&w, c, true, add_args("loser")).await;
+    assert!(out.contains("maximum"), "{out}");
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id = $1 ORDER BY name")
+            .bind(w.alice.0)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        names,
+        vec!["first".to_string(), "racer".to_string()],
+        "the cap holds and the others' rows are untouched"
+    );
+}
+
+async fn grant_user_only(w: &World, who: &PrincipalId, resource: &str) {
+    grant_role(&w.pool, "user", &who.0.to_string(), "invoke", resource).await;
+}
+
+#[tokio::test]
+async fn i3_the_channel_ceiling_bounds_the_mode_grants() {
+    // The user holds create_own, the channel's ceiling does not: no mode at all.
+    let w = world().await;
+    w.grant_tools().await;
+    grant_user_only(&w, &w.alice, "services:create_own").await;
+    let out = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("acme")).await;
+    assert!(out.contains("not permitted"), "{out}");
+    assert_eq!(w.count(w.alice.0).await, 0);
+    // The user holds both, the channel only propose: mode B (pending), never C.
+    let w = world().await;
+    w.grant_tools().await;
+    grant_user_only(&w, &w.alice, "services:create_own").await;
+    w.grant(&w.alice, "services:propose").await;
+    let out = add(&w, w.ctx(Some(policy(5)), &[]), true, add_args("acme")).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["status"],
+        "pending",
+        "{out}"
     );
 }

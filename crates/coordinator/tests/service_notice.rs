@@ -3,7 +3,6 @@ mod common;
 
 use std::sync::Arc;
 
-use chrono::{Duration as Chrono, Utc};
 use kubeclaw_coordinator::secrets::notice::{notice_text, run_notice_pass};
 use kubeclaw_coordinator::{ConnectionRegistry, RegistryOutboundSink};
 use kubeclaw_proto::channel::{coordinator_msg, CoordinatorMsg, Features};
@@ -81,20 +80,10 @@ async fn an_offline_adapter_defers_the_notice_and_it_is_sent_exactly_once_on_rec
         .await
         .unwrap();
     // No live session: nothing is sent and the notice stays queued.
-    assert_eq!(
-        run_notice_pass(&w.pool, w.sink.as_ref(), Utc::now())
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
     assert_eq!(due(&w.pool, 10).await.unwrap().len(), 1, "still pending");
     let mut rx = attach(&w);
-    assert_eq!(
-        run_notice_pass(&w.pool, w.sink.as_ref(), Utc::now())
-            .await
-            .unwrap(),
-        1
-    );
+    assert_eq!(run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1);
     let texts = ends(&mut rx);
     assert_eq!(texts.len(), 1, "exactly one notice");
     assert!(
@@ -104,9 +93,7 @@ async fn an_offline_adapter_defers_the_notice_and_it_is_sent_exactly_once_on_rec
     );
     assert!(due(&w.pool, 10).await.unwrap().is_empty());
     assert_eq!(
-        run_notice_pass(&w.pool, w.sink.as_ref(), Utc::now())
-            .await
-            .unwrap(),
+        run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(),
         0,
         "never sent twice"
     );
@@ -120,13 +107,11 @@ async fn a_notice_older_than_a_day_is_dropped_unsent() {
     enqueue(&w.pool, w.service, NoticeOutcome::Approved)
         .await
         .unwrap();
-    let later = Utc::now() + Chrono::hours(25);
-    assert_eq!(
-        run_notice_pass(&w.pool, w.sink.as_ref(), later)
-            .await
-            .unwrap(),
-        0
-    );
+    sqlx::query("UPDATE service_notice SET created_at = now() - interval '25 hours'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
     assert!(ends(&mut rx).is_empty());
     assert!(
         due(&w.pool, 10).await.unwrap().is_empty(),
@@ -146,12 +131,7 @@ async fn a_disabled_owner_or_a_service_without_an_origin_is_not_told_anything() 
     enqueue(&w.pool, w.service, NoticeOutcome::Approved)
         .await
         .unwrap();
-    assert_eq!(
-        run_notice_pass(&w.pool, w.sink.as_ref(), Utc::now())
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
     assert!(
         due(&w.pool, 10).await.unwrap().is_empty(),
         "dropped, not retried for ever"
@@ -173,12 +153,7 @@ async fn a_disabled_owner_or_a_service_without_an_origin_is_not_told_anything() 
     enqueue(&w.pool, w.service, NoticeOutcome::Rejected)
         .await
         .unwrap();
-    assert_eq!(
-        run_notice_pass(&w.pool, w.sink.as_ref(), Utc::now())
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 0);
     assert!(due(&w.pool, 10).await.unwrap().is_empty());
     assert!(ends(&mut rx).is_empty());
 }
@@ -267,5 +242,108 @@ async fn approving_and_rejecting_through_the_admin_api_queue_a_notice() {
     assert_eq!(
         (n[0].service_id, n[0].outcome),
         (other, NoticeOutcome::Rejected)
+    );
+}
+
+/// Wraps the real sink and fails or misroutes the first `end_failures` terminal sends.
+struct FlakySink {
+    inner: Arc<RegistryOutboundSink>,
+    end_failures: std::sync::atomic::AtomicUsize,
+    unknown_instead: bool,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::turn::OutboundSink for FlakySink {
+    fn bind_turn(&self, t: &str, i: &str) {
+        self.inner.bind_turn(t, i)
+    }
+    fn has_session(&self, i: &str) -> bool {
+        self.inner.has_session(i)
+    }
+    async fn send_start(&self, t: &str, c: &str) -> anyhow::Result<()> {
+        self.inner.send_start(t, c).await
+    }
+    async fn send_chunk(&self, t: &str, d: &str) -> anyhow::Result<()> {
+        self.inner.send_chunk(t, d).await
+    }
+    async fn send_end(
+        &self,
+        t: &str,
+        text: &str,
+        e: Option<String>,
+        rich: kubeclaw_coordinator::turn::OutboundRich,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.end_failures.load(SeqCst) > 0 {
+            self.end_failures.fetch_sub(1, SeqCst);
+            if self.unknown_instance() {
+                return Ok(kubeclaw_coordinator::RouteOutcome::UnknownInstance);
+            }
+            anyhow::bail!("transport down");
+        }
+        self.inner.send_end(t, text, e, rich).await
+    }
+}
+impl FlakySink {
+    fn unknown_instance(&self) -> bool {
+        self.unknown_instead
+    }
+}
+
+#[tokio::test]
+async fn a_failed_send_keeps_the_notice_with_its_age_and_the_next_pass_delivers_it() {
+    for unknown_instead in [false, true] {
+        let w = world().await;
+        let mut rx = attach(&w);
+        enqueue(&w.pool, w.service, NoticeOutcome::Approved)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE service_notice SET created_at = now() - interval '2 hours'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let before = due(&w.pool, 10).await.unwrap()[0].created_at;
+        let sink = FlakySink {
+            inner: w.sink.clone(),
+            end_failures: std::sync::atomic::AtomicUsize::new(1),
+            unknown_instead,
+        };
+        assert_eq!(
+            run_notice_pass(&w.pool, &sink).await.unwrap(),
+            0,
+            "unknown_instead={unknown_instead}"
+        );
+        let kept = due(&w.pool, 10).await.unwrap();
+        assert_eq!(kept.len(), 1, "a failed send must leave the row");
+        assert_eq!(kept[0].created_at, before, "and must not reset its age");
+        assert_eq!(run_notice_pass(&w.pool, &sink).await.unwrap(), 1);
+        assert!(due(&w.pool, 10).await.unwrap().is_empty());
+        let texts = ends(&mut rx);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+    }
+}
+
+#[tokio::test]
+async fn notices_stuck_behind_an_offline_adapter_cannot_starve_a_healthy_one() {
+    let w = world().await;
+    // 60 notices (more than one batch) for an adapter that is not connected, older than the healthy one's.
+    common::insert_channel(&w.pool, "chan-off").await;
+    for i in 0..60 {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, status, origin_instance, origin_conversation, created_by, created_at, updated_at) VALUES ($1,$2,$3,'per_user','api.acme.test',443,'','{\"type\":\"bearer\"}'::jsonb,'active','chan-off','dm-x','test',now(),now())")
+            .bind(id).bind(format!("stuck-{i}")).bind(w.owner).execute(&w.pool).await.unwrap();
+        enqueue(&w.pool, id, NoticeOutcome::Approved).await.unwrap();
+        sqlx::query("UPDATE service_notice SET created_at = now() - interval '3 hours' WHERE service_id = $1").bind(id).execute(&w.pool).await.unwrap();
+    }
+    let mut rx = attach(&w);
+    enqueue(&w.pool, w.service, NoticeOutcome::Approved)
+        .await
+        .unwrap();
+    assert_eq!(run_notice_pass(&w.pool, w.sink.as_ref()).await.unwrap(), 1);
+    assert_eq!(ends(&mut rx).len(), 1);
+    assert_eq!(
+        due(&w.pool, 100).await.unwrap().len(),
+        60,
+        "the offline adapter's notices wait"
     );
 }

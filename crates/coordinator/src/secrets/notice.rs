@@ -8,12 +8,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use kubeclaw_store::service::{self, ServiceRow};
 use kubeclaw_store::service_notice::{self, NoticeOutcome};
 use sqlx::PgPool;
 
 use super::chat::user_is_enabled_human;
+use crate::channel::registry::RouteOutcome;
 use crate::turn::{OutboundRich, OutboundSink};
 
 pub const NOTICE_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
@@ -47,16 +47,20 @@ fn origin(svc: &ServiceRow) -> Option<(&str, &str)> {
     ))
 }
 
-/// One sweep. Returns how many notices were sent. Every drop (too old, service gone, no origin, channel gone, owner disabled)
-/// removes the row; only "adapter offline" leaves it for the next pass.
-pub async fn run_notice_pass(
-    pool: &PgPool,
-    outbound: &dyn OutboundSink,
-    now: DateTime<Utc>,
-) -> anyhow::Result<usize> {
+/// One sweep. Returns how many notices were delivered. Delivery is AT LEAST ONCE: the row is deleted only after a successful send, so a
+/// send error (or an `UnknownInstance` / `Dropped` routing outcome) leaves it, with its original `created_at`, for the next pass. A
+/// failure between `send_end` succeeding and the delete could repeat a notice; that is the price of never losing one.
+/// Every drop (too old by the DATABASE clock, service gone, no origin, channel gone, owner disabled) removes the row. Notices for an
+/// adapter with no live session are not even selected, so they cannot crowd healthy adapters out of the batch.
+pub async fn run_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyhow::Result<usize> {
+    let live: Vec<String> = service_notice::origin_instances(pool)
+        .await?
+        .into_iter()
+        .filter(|i| outbound.has_session(i))
+        .collect();
     let mut sent = 0;
-    for n in service_notice::due(pool, BATCH).await? {
-        if now - n.created_at > NOTICE_MAX_AGE {
+    for n in service_notice::due_live(pool, &live, NOTICE_MAX_AGE.num_seconds(), BATCH).await? {
+        if n.age_secs > NOTICE_MAX_AGE.num_seconds() {
             service_notice::claim(pool, n.service_id).await?;
             continue;
         }
@@ -75,15 +79,12 @@ pub async fn run_notice_pass(
             continue;
         }
         if !outbound.has_session(instance) {
-            continue; // deferred: retried on the next pass
-        }
-        if !service_notice::claim(pool, n.service_id).await? {
-            continue; // another pass took it
+            continue; // went offline since the selection: retried on a later pass
         }
         let turn_id = uuid::Uuid::new_v4().to_string();
         outbound.bind_turn(&turn_id, instance);
         if let Err(e) = outbound.send_start(&turn_id, conversation).await {
-            tracing::warn!(service = %svc.id, error = ?e, "sending a service notice failed");
+            tracing::warn!(service = %svc.id, error = ?e, "sending a service notice failed; it stays queued");
             continue;
         }
         let text = notice_text(n.outcome, &svc.name, &svc.host);
@@ -91,9 +92,18 @@ pub async fn run_notice_pass(
             .send_end(&turn_id, &text, None, OutboundRich::default())
             .await
         {
-            Ok(_) => sent += 1,
+            Ok(RouteOutcome::UnknownInstance) => {
+                tracing::warn!(service = %svc.id, instance, "service notice routed to an unknown channel instance; it stays queued");
+            }
+            Ok(RouteOutcome::Dropped) => {
+                tracing::warn!(service = %svc.id, instance, "service notice was dropped by the router; it stays queued");
+            }
+            Ok(_) => {
+                service_notice::claim(pool, n.service_id).await?;
+                sent += 1;
+            }
             Err(e) => {
-                tracing::warn!(service = %svc.id, error = ?e, "sending a service notice failed")
+                tracing::warn!(service = %svc.id, error = ?e, "sending a service notice failed; it stays queued")
             }
         }
     }
@@ -108,7 +118,7 @@ pub fn spawn_service_notice_worker(
         let mut tick = tokio::time::interval(TICK);
         loop {
             tick.tick().await;
-            if let Err(e) = run_notice_pass(&pool, outbound.as_ref(), Utc::now()).await {
+            if let Err(e) = run_notice_pass(&pool, outbound.as_ref()).await {
                 tracing::error!(error = ?e, "service notice pass failed");
             }
         }

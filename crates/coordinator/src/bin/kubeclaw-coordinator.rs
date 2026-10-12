@@ -665,7 +665,7 @@ async fn run_server_inner(
             pool.clone(),
             policy.clone(),
             service_policy.clone(),
-            Arc::new(catalog.entries.iter().map(|e| e.id.clone()).collect()),
+            service_ctx.catalog.clone(),
             secret_writer.clone(),
             Arc::new(
                 kubeclaw_coordinator::secrets::user_services::LifecycleDeleter::new(
