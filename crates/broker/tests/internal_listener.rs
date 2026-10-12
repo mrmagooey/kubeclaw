@@ -100,7 +100,7 @@ fn write() -> InternalSecretWrite {
     InternalSecretWrite {
         owner: None,
         key: "acme".to_string(),
-        value: Some("sk-1".to_string()),
+        value: Some(zeroize::Zeroizing::new("sk-1".to_string())),
         binding: None,
     }
 }
@@ -111,7 +111,7 @@ fn token(ring: &KeyRing, method: &str, w: &InternalSecretWrite) -> String {
         w.owner,
         &w.key,
         w.binding.as_ref(),
-        w.value.as_deref(),
+        w.value.as_ref().map(|v| v.as_str()),
     ))
     .unwrap()
 }

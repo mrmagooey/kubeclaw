@@ -26,6 +26,7 @@ use crate::secrets::{
     is_valid_secret_key, HostBinding, SecretBackendKind, SecretError, SecretLocator, SecretOwner,
     SecretStore, StoredSecret, CODE_BACKEND_READ_ONLY, CODE_SECRET_STORE_UNAVAILABLE,
 };
+use crate::service_policy::is_dns_name;
 use crate::token::{secret_admin_op_hash, KeyRing, VerifyingKeyRing};
 
 /// Header carrying the secret-admin token (not the 8443 `x-kubeclaw-token`).
@@ -45,7 +46,7 @@ pub struct InternalSecretWrite {
     pub owner: Option<uuid::Uuid>,
     pub key: String,
     #[serde(default)]
-    pub value: Option<String>,
+    pub value: Option<Zeroizing<String>>,
     #[serde(default)]
     pub binding: Option<HostBinding>,
 }
@@ -61,15 +62,8 @@ fn refuse(status: StatusCode, text: &'static str) -> Response {
 }
 
 fn valid_binding(b: &HostBinding) -> bool {
-    let h = b.host.as_str();
-    b.port != 0
-        && !h.is_empty()
-        && h.len() <= 253
-        && !h.starts_with('.')
-        && !h.ends_with('.')
-        && !h.contains("..")
-        && h.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
+    // R-E: the same host rule as every dynamic service (lower-case LDH labels, at least two, no IP literal).
+    b.port != 0 && is_dns_name(&b.host)
 }
 
 /// The shape rules of §4.6, pure so they can be tested without a server. `Err` carries a fixed
@@ -141,8 +135,8 @@ pub struct InternalState {
     /// The configured backend. A store `Denied` on a write means "read-only" ONLY for the file backend; this is decided
     /// here from the configuration, never by guessing from error text.
     backend: SecretBackendKind,
-    /// jti -> the token's `exp`; an entry is dropped once `exp` has passed (the token is then
-    /// refused by expiry anyway).
+    /// jti -> the token's `exp`. An entry is kept while `now <= exp` and dropped only strictly after `exp`: a token is
+    /// still valid AT `exp` (expiry is `exp < now`, zero leeway), so purging at `now == exp` would allow a replay.
     seen: Mutex<BTreeMap<String, i64>>,
     clock: Arc<dyn Fn() -> anyhow::Result<i64> + Send + Sync>,
 }
@@ -178,7 +172,7 @@ impl InternalState {
             return Err(JtiRefusal::Malformed);
         }
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        seen.retain(|_, until| *until > now);
+        seen.retain(|_, until| *until >= now);
         if seen.contains_key(jti) {
             return Err(JtiRefusal::Replayed);
         }
@@ -204,6 +198,16 @@ fn audit(method: &str, owner: &str, key: &str, decision: &str) {
     eprintln!("{line}");
 }
 
+/// An operator diagnostic: stderr plus the test sink, the same destination as `audit`, so the no-value-in-logs tests
+/// see every line this module can emit. Callers pass fixed strings only, never a value.
+fn diag(line: impl Into<String>) {
+    let line: String = line.into();
+    if let Some(sink) = crate::proxy::LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
+}
+
 fn store_unavailable() -> Response {
     coded_refusal(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -222,8 +226,8 @@ fn store_refusal(
     audit(method, owner, key, "denied");
     match e {
         SecretError::Denied if backend == SecretBackendKind::File => {
-            eprintln!(
-                "kubeclaw-broker: internal write refused: the file backend does not accept writes"
+            diag(
+                "kubeclaw-broker: internal write refused: the file backend does not accept writes",
             );
             coded_refusal(
                 StatusCode::CONFLICT,
@@ -233,18 +237,20 @@ fn store_refusal(
         }
         SecretError::Denied => {
             // A writable backend refused this particular write (e.g. a managed-area violation). Not "read-only".
-            eprintln!("kubeclaw-broker: internal write refused by the {backend} backend");
+            diag(format!(
+                "kubeclaw-broker: internal write refused by the {backend} backend"
+            ));
             refuse(StatusCode::FORBIDDEN, "forbidden")
         }
         SecretError::NotFound => {
-            eprintln!(
-                "kubeclaw-broker: internal write failed: the backend reported not-found on a write"
+            diag(
+                "kubeclaw-broker: internal write failed: the backend reported not-found on a write",
             );
             store_unavailable()
         }
         SecretError::Unavailable(detail) => {
             // The stores only ever put fixed strings in here (never a value, never a response body).
-            eprintln!("kubeclaw-broker: internal write failed: {detail}");
+            diag(format!("kubeclaw-broker: internal write failed: {detail}"));
             store_unavailable()
         }
     }
@@ -260,7 +266,7 @@ async fn write_handler(
     let now = match (st.clock)() {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("kubeclaw-broker: internal listener: {e}");
+            diag(format!("kubeclaw-broker: internal listener: {e}"));
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
@@ -272,32 +278,18 @@ async fn write_handler(
         audit(&method_str, "-", "-", "denied");
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let claims = match st.verifier.verify_secret_admin(token) {
+    let claims = match st.verifier.verify_secret_admin_at(token, now) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("kubeclaw-broker: internal token refused: {e}");
+            diag(format!("kubeclaw-broker: internal token refused: {e}"));
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
         }
     };
-    match st.consume_jti(&claims.jti, claims.exp, now) {
-        Ok(()) => {}
-        Err(JtiRefusal::Full) => {
-            eprintln!("kubeclaw-broker: internal token refused: too many live tokens");
-            audit(&method_str, "-", "-", "denied");
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
-        }
-        Err(why) => {
-            eprintln!("kubeclaw-broker: internal token refused: {why:?}");
-            audit(&method_str, "-", "-", "denied");
-            return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
-    }
-
     let mut write: InternalSecretWrite = match serde_json::from_slice(&body) {
         Ok(w) => w,
         Err(_) => {
-            eprintln!("kubeclaw-broker: internal write refused: body is not a valid request");
+            diag("kubeclaw-broker: internal write refused: body is not a valid request");
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::BAD_REQUEST, "bad request");
         }
@@ -307,7 +299,7 @@ async fn write_handler(
         .map(|u| u.to_string())
         .unwrap_or_else(|| "shared".to_string());
     if let Err(reason) = validate_write(&method, &write) {
-        eprintln!("kubeclaw-broker: internal write refused: {reason}");
+        diag(format!("kubeclaw-broker: internal write refused: {reason}"));
         audit(&method_str, &owner_str, &write.key, "denied");
         return refuse(StatusCode::BAD_REQUEST, "bad request");
     }
@@ -316,14 +308,30 @@ async fn write_handler(
         write.owner,
         &write.key,
         write.binding.as_ref(),
-        write.value.as_deref(),
+        write.value.as_ref().map(|v| v.as_str()),
     );
     if !ct_eq(&expected, &claims.op) {
-        eprintln!(
-            "kubeclaw-broker: internal write refused: the token was minted for a different request"
+        diag(
+            "kubeclaw-broker: internal write refused: the token was minted for a different request",
         );
         audit(&method_str, &owner_str, &write.key, "denied");
         return refuse(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    // Only now, with the body parsed, shaped and bound to the token, is the token spent (and still before any store
+    // call): a captured token cannot be burned by a request whose body was mutated.
+    match st.consume_jti(&claims.jti, claims.exp, now) {
+        Ok(()) => {}
+        Err(JtiRefusal::Full) => {
+            diag("kubeclaw-broker: internal token refused: too many live tokens");
+            audit(&method_str, "-", "-", "denied");
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
+        }
+        Err(why) => {
+            diag(format!("kubeclaw-broker: internal token refused: {why:?}"));
+            audit(&method_str, "-", "-", "denied");
+            return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
     }
 
     let owner = match write.owner {
@@ -340,7 +348,7 @@ async fn write_handler(
             return refuse(StatusCode::BAD_REQUEST, "bad request");
         };
         let stored = StoredSecret {
-            value: Zeroizing::new(value),
+            value,
             binding: write.binding.take(),
         };
         match st.secrets.put(&locator, &stored).await {
@@ -417,7 +425,7 @@ mod tests {
         InternalSecretWrite {
             owner,
             key: key.to_string(),
-            value: value.map(str::to_string),
+            value: value.map(|v| Zeroizing::new(v.to_string())),
             binding: binding.map(|(h, p)| HostBinding {
                 host: h.to_string(),
                 port: p,
@@ -495,6 +503,11 @@ mod tests {
             ("", 443),
             ("API.acme.test", 443),
             ("api acme.test", 443),
+            ("127.0.0.1", 443),
+            ("10.0.0.1", 443),
+            ("2130706433", 443),
+            ("localhost", 443),
+            ("db", 443),
             (".acme.test", 443),
             ("acme.test.", 443),
             ("a..b", 443),
@@ -536,8 +549,10 @@ mod tests {
         assert_eq!(st.consume_jti("a", 1020, 1000), Ok(()));
         assert_eq!(st.consume_jti("a", 1020, 1001), Err(JtiRefusal::Replayed));
         assert_eq!(st.consume_jti("b", 1020, 1001), Ok(()));
-        // After exp the entry is purged (the token itself is refused by expiry by then).
-        assert_eq!(st.consume_jti("a", 1050, 1020), Ok(()));
+        // AT exp the token still verifies (expiry is exp < now), so the entry must still be there ...
+        assert_eq!(st.consume_jti("a", 1020, 1020), Err(JtiRefusal::Replayed));
+        // ... and it is purged only strictly after exp (the token is refused by expiry by then).
+        assert_eq!(st.consume_jti("a", 1050, 1021), Ok(()));
         assert_eq!(st.consume_jti("", 1020, 1000), Err(JtiRefusal::Malformed));
         assert_eq!(
             st.consume_jti(&"j".repeat(65), 1020, 1000),
@@ -554,6 +569,36 @@ mod tests {
         );
         // ... and expiry frees room again.
         assert_eq!(full.consume_jti("one-more", 1100, 1021), Ok(()));
+    }
+
+    /// Verify + consume against ONE injected clock, across the expiry boundary: a replay at now == exp must be refused
+    /// by the jti set (the token still verifies there), and at exp + 1 by expiry.
+    #[test]
+    fn a_replay_at_exactly_exp_is_refused_by_the_jti_set_and_after_exp_by_expiry() {
+        let ring = KeyRing::generate("k1");
+        let st = InternalState::with_clock(
+            &ring,
+            Arc::new(NullStore),
+            SecretBackendKind::Kubernetes,
+            Arc::new(|| Ok(0)),
+        );
+        let token = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        let claims = st.verifier.verify_secret_admin(&token).unwrap();
+        let exp = claims.exp;
+        let admit = |now: i64| {
+            let c = st
+                .verifier
+                .verify_secret_admin_at(&token, now)
+                .map_err(|_| "expired")?;
+            st.consume_jti(&c.jti, c.exp, now).map_err(|_| "replayed")
+        };
+        assert_eq!(admit(exp - 5), Ok(()));
+        assert_eq!(
+            admit(exp),
+            Err("replayed"),
+            "still valid at exp, so the jti must still be remembered"
+        );
+        assert_eq!(admit(exp + 1), Err("expired"));
     }
 
     #[test]

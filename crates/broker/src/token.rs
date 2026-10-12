@@ -1129,6 +1129,21 @@ impl VerifyingKeyRing {
     /// all `Err`. Single-use of the `jti` and the `op` comparison are the listener's job
     /// (`internal.rs`), because they need state and the request body.
     pub fn verify_secret_admin(&self, token: &str) -> anyhow::Result<SecretAdminClaims> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
+            .as_secs();
+        let now = i64::try_from(now).map_err(|_| anyhow::anyhow!("system time overflows i64"))?;
+        self.verify_secret_admin_at(token, now)
+    }
+
+    /// `verify_secret_admin` against an explicit `now` (Unix seconds), so the listener's single-use set and the
+    /// verifier agree on one clock. Expiry is `exp < now` with zero leeway: a token is still valid AT `exp`.
+    pub fn verify_secret_admin_at(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> anyhow::Result<SecretAdminClaims> {
         let header = jsonwebtoken::decode_header(token)?;
         let kid = header
             .kid
@@ -1144,9 +1159,14 @@ impl VerifyingKeyRing {
         validation.leeway = 0;
         validation.set_audience(&[BROKER_INTERNAL_AUDIENCE]);
         validation.set_required_spec_claims(&["exp", "aud"]);
+        // Expiry is checked below against the injected `now` (same rule as jsonwebtoken: expired iff exp < now).
+        validation.validate_exp = false;
         let claims =
             jsonwebtoken::decode::<SecretAdminClaims>(token, &decoding_key, &validation)?.claims;
 
+        if claims.exp < now {
+            anyhow::bail!("secret-admin token has expired");
+        }
         if claims.typ != TYP_SECRET_ADMIN {
             anyhow::bail!("token typ '{}' is not a secret-admin token", claims.typ);
         }
@@ -1162,11 +1182,6 @@ impl VerifyingKeyRing {
         if claims.jti.is_empty() || claims.jti.len() > SECRET_ADMIN_MAX_JTI_LEN {
             anyhow::bail!("secret-admin token has no usable jti");
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
-            .as_secs();
-        let now = i64::try_from(now).map_err(|_| anyhow::anyhow!("system time overflows i64"))?;
         if claims.iat > now.saturating_add(SECRET_ADMIN_MAX_IAT_SKEW_SECS) {
             anyhow::bail!("secret-admin token iat is in the future");
         }

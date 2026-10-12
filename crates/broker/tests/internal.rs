@@ -206,7 +206,7 @@ fn write_body(
     InternalSecretWrite {
         owner,
         key: key.to_string(),
-        value: value.map(str::to_string),
+        value: value.map(|v| Zeroizing::new(v.to_string())),
         binding: binding.map(|(h, p)| HostBinding {
             host: h.to_string(),
             port: p,
@@ -220,7 +220,7 @@ fn op_token(ring: &KeyRing, method: &str, w: &InternalSecretWrite) -> String {
         w.owner,
         &w.key,
         w.binding.as_ref(),
-        w.value.as_deref(),
+        w.value.as_ref().map(|v| v.as_str()),
     ))
     .unwrap()
 }
@@ -350,6 +350,14 @@ async fn malformed_requests_are_400_and_store_nothing() {
         (
             "key with dot-dot",
             write_body(None, "a..b", Some("v"), None),
+        ),
+        (
+            "ip literal host",
+            write_body(Some(u), &us, Some("v"), Some(("127.0.0.1", 443))),
+        ),
+        (
+            "single label host",
+            write_body(Some(u), &us, Some("v"), Some(("localhost", 443))),
         ),
         (
             "uppercase host",
@@ -573,6 +581,95 @@ async fn p7_a_token_minted_for_another_request_is_403() {
     assert!(h.mem.value(&format!("{u2}/{svc}")).is_none());
 }
 
+/// A captured token must not be burnable by a request whose body was mutated: the jti is spent only once the body
+/// is parsed, shaped and matched to the token's op.
+#[tokio::test]
+async fn a_refused_mismatched_request_does_not_burn_the_token() {
+    let h = start_default().await;
+    let good = write_body(None, "acme", Some("A"), None);
+    let t = op_token(&h.ring, "PUT", &good);
+    // mutated value (op mismatch), malformed shape, and an unparsable body all leave the token unspent
+    let (s, _) = h
+        .send(
+            Method::PUT,
+            Some(&t),
+            &write_body(None, "acme", Some("B"), None),
+        )
+        .await;
+    assert_eq!(s, 403);
+    let (s, _) = h
+        .send(
+            Method::PUT,
+            Some(&t),
+            &write_body(None, "a/b", Some("A"), None),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let resp = h
+        .client
+        .put(format!("{}/internal/secrets", h.base))
+        .header(INTERNAL_TOKEN_HEADER, &t)
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(h.mem.is_empty(), "nothing stored by any refused attempt");
+    // the correct request still works with the same token ...
+    let (s, b) = h.send(Method::PUT, Some(&t), &good).await;
+    assert_eq!((s, b["version"].as_u64()), (200, Some(1)), "{b}");
+    // ... exactly once
+    let (s, _) = h.send(Method::PUT, Some(&t), &good).await;
+    assert_eq!(s, 401);
+    assert_eq!(h.mem.version("shared/acme"), Some(1));
+}
+
+/// Verify and the single-use set share one injected clock. At now == exp the token still verifies (expiry is
+/// exp < now), so the replay must be stopped by the jti set; one second later by expiry.
+#[tokio::test]
+async fn p7_replay_exactly_at_exp_is_refused() {
+    ensure_crypto_provider();
+    let ring = KeyRing::generate("k1");
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let mem = MemStore::default();
+    let c = clock.clone();
+    let state = Arc::new(InternalState::with_clock(
+        &ring,
+        Arc::new(mem.clone()),
+        SecretBackendKind::Kubernetes,
+        Arc::new(move || Ok(c.load(Ordering::SeqCst))),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_internal_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let h = Harness {
+        base: format!("http://{addr}"),
+        ring: ring.clone(),
+        mem: mem.clone(),
+        client: reqwest::Client::new(),
+    };
+    let w = write_body(None, "acme", Some("v"), None);
+    let t = op_token(&ring, "PUT", &w);
+    let exp = ring.verifying_only().verify_secret_admin(&t).unwrap().exp;
+    clock.store(exp, Ordering::SeqCst);
+    let (s, b) = h.send(Method::PUT, Some(&t), &w).await;
+    assert_eq!((s, b["version"].as_u64()), (200, Some(1)), "{b}");
+    let (s, _) = h.send(Method::PUT, Some(&t), &w).await;
+    assert_eq!(s, 401, "a replay at now == exp must be refused");
+    assert_eq!(
+        mem.version("shared/acme"),
+        Some(1),
+        "the replay wrote nothing"
+    );
+    clock.store(exp + 1, Ordering::SeqCst);
+    let (s, _) = h.send(Method::PUT, Some(&t), &w).await;
+    assert_eq!(s, 401, "after exp the token is expired");
+    assert_eq!(mem.version("shared/acme"), Some(1));
+}
+
 #[tokio::test]
 async fn p7_a_token_signed_by_another_key_ring_is_refused() {
     let h = start_default().await;
@@ -789,6 +886,11 @@ async fn no_value_ever_appears_in_a_response_or_a_log_line() {
         "audit lines are written:\n{logged}"
     );
     assert!(logged.contains("decision=allowed") && logged.contains("decision=denied"));
+    // The error-path diagnostics go through the same captured sink: prove they were captured too.
+    assert!(
+        logged.contains("internal write refused") && logged.contains("internal token refused"),
+        "diagnostic lines are captured:\n{logged}"
+    );
     assert!(
         !logged.contains(secret),
         "a log line contained the value:\n{logged}"

@@ -282,12 +282,13 @@ async fn main() -> anyhow::Result<()> {
     let serve_internal = axum::serve(internal_listener, internal_router.into_make_service())
         .with_graceful_shutdown(shutdown.clone().wait());
     let serve_both = async move {
-        let (main_result, internal_result) = tokio::join!(
+        // try_join!: if either listener stops with an error the other is dropped and the process exits non-zero,
+        // never limping on with half its surface. On shutdown both drain gracefully and finish Ok.
+        tokio::try_join!(
             std::future::IntoFuture::into_future(serve),
             std::future::IntoFuture::into_future(serve_internal),
-        );
-        main_result?;
-        internal_result
+        )
+        .map(|_| ())
     };
     // --- end Task 4 ---
     let deadline = kubeclaw_broker::shutdown::drain_deadline();
