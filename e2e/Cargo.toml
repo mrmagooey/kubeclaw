@@ -14,7 +14,9 @@ publish = false
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-kubeclaw-broker = { path = "../crates/broker" }
+# test-support: the secret-backends e2e signs tokens the real mint refuses (a descriptor owned by someone other than the token's
+# principal) to exercise the broker's own verify-side checks. This crate ships nothing.
+kubeclaw-broker = { path = "../crates/broker", features = ["test-support"] }
 # blocking, not async: turn.rs stays in the same fully-synchronous style as
 # egress.rs (plain std::process::Command, no tokio runtime anywhere in this
 # crate) - there is no async work here that benefits from one.

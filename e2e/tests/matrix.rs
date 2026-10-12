@@ -375,6 +375,50 @@ impl Drop for QuotaCleanup {
     }
 }
 
+/// The default `redact` power level is 50 and the bot has 0 in a room alice created, so redaction would be refused for a reason that
+/// has nothing to do with the feature. Lower it to 0 (any member may redact) as alice, who created the room.
+fn allow_member_redaction(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    token: &str,
+    room_id: &str,
+) -> Result<()> {
+    let url = format!(
+        "{base}/_matrix/client/v3/rooms/{}/state/m.room.power_levels/",
+        percent_encode_segment(room_id)
+    );
+    let resp = client.get(&url).bearer_auth(token).send().context("GET power_levels")?;
+    if !resp.status().is_success() {
+        bail!("reading power_levels failed: {} / {}", resp.status(), resp.text().unwrap_or_default());
+    }
+    let mut levels: serde_json::Value = resp.json().context("parsing power_levels")?;
+    levels["redact"] = serde_json::json!(0);
+    let put = client.put(&url).bearer_auth(token).json(&levels).send().context("PUT power_levels")?;
+    if !put.status().is_success() {
+        bail!("lowering the redact power level failed: {} / {}", put.status(), put.text().unwrap_or_default());
+    }
+    Ok(())
+}
+
+fn get_event(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    token: &str,
+    room_id: &str,
+    event_id: &str,
+) -> Result<serde_json::Value> {
+    let url = format!(
+        "{base}/_matrix/client/v3/rooms/{}/event/{}",
+        percent_encode_segment(room_id),
+        percent_encode_segment(event_id)
+    );
+    let resp = client.get(url).bearer_auth(token).send().context("GET event")?;
+    if !resp.status().is_success() {
+        bail!("reading event {event_id} failed: {} / {}", resp.status(), resp.text().unwrap_or_default());
+    }
+    resp.json().context("parsing event")
+}
+
 #[test]
 fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     let _ring = broker_and_coordinator();
@@ -784,5 +828,66 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
          returned, not the adapter's own idempotency_key or anything else"
     );
 
+    // ---------- 11. redaction of a `/secret` message (docs/specs/2026-10-10-v2-secret-backends.md §5.3) ----------
+    //
+    // Alice is linked by now, the room is not a DIRECT conversation (this adapter sends conversation_kind 0), so the coordinator
+    // consumes the message, answers "Not stored ...", and asks the adapter (which declared `redaction`) to redact the event.
+    // Redaction is best effort and never gates storage; it is the only thing that removes the pasted text from the room.
+    const CANARY: &str = "sk-matrix-redaction-canary-7d41";
+    allow_member_redaction(&client, &conduit_base, &alice_token, &room_id)?;
+    let fake_llm_pf = PortForward::start("fake-llm", 8080)?;
+    let llm_calls_before = fake_llm_call_list(fake_llm_pf.local_port)?.len();
+
+    let secret_event_id = send_text(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &room_id,
+        "txn-secret",
+        &format!("/secret acme {CANARY}"),
+    )?;
+    poll_sync_until(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &mut cursor,
+        Duration::from_secs(90),
+        |ev| {
+            ev["type"] == "m.room.message"
+                && ev["sender"] == bot_mxid.as_str()
+                && ev["content"]["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("Not stored"))
+        },
+    )
+    .context("the bot never answered the /secret message with a refusal within 90s")?;
+
+    // Positive control for the redaction check: an ordinary event of the same room still reads back WITH its body through the same
+    // call, so a missing body below is the redaction, not something get_event does to every event.
+    let control = get_event(&client, &conduit_base, &alice_token, &room_id, &hello_event_id)?;
+    assert!(
+        control["content"]["body"].as_str().is_some_and(|b| !b.is_empty()),
+        "control: an unredacted event must keep its body: {control}"
+    );
+    wait_until(
+        "the /secret message to be redacted",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || {
+            let ev = get_event(&client, &conduit_base, &alice_token, &room_id, &secret_event_id)?;
+            Ok(ev["content"].get("body").is_none().then_some(()))
+        },
+        || "the event still carries its body".to_string(),
+    )?;
+
+    assert_eq!(
+        fake_llm_call_list(fake_llm_pf.local_port)?.len(),
+        llm_calls_before,
+        "a consumed /secret message must never start a model turn"
+    );
+    assert_absent_from_postgres(CANARY)?;
+    assert_absent_from_logs(CANARY, &["coordinator"])?;
+
     Ok(())
 }
+

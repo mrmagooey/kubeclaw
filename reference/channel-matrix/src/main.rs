@@ -67,6 +67,8 @@ const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 /// Fixed, short reply sent in place of the real turn text when an
 /// `OutboundEnd` carries an error (spec §5) -- never the error detail
 /// itself, which may not be fit for a room full of humans.
+/// The `End` error code the coordinator uses for a refused `/secret` command (secret-backends spec §5.2).
+const SECRET_REFUSED_CODE: &str = "secret_refused";
 const MATRIX_ERROR_TEXT: &str = "Sorry, something went wrong processing that message.";
 
 // ---------- configuration ----------
@@ -201,8 +203,12 @@ fn leave_url(base: &str, room_id: &str) -> Option<String> {
 /// Spec §5: an `OutboundEnd` that carries an error sends the fixed
 /// `MATRIX_ERROR_TEXT` instead of its (possibly-empty, possibly internal)
 /// `text` field -- never the error detail itself.
+///
+/// One exception: a refused `/secret` command (code `secret_refused`) carries a coordinator-authored message that never contains
+/// the value and that the user NEEDS (a pasted key in a group says "revoke this key at the provider"); the fixed text would hide it.
 fn reply_text_for(text: &str, error: Option<&ProtoError>) -> String {
     match error {
+        Some(e) if e.code == SECRET_REFUSED_CODE && !e.message.is_empty() => e.message.clone(),
         Some(_) => MATRIX_ERROR_TEXT.to_string(),
         None => text.to_string(),
     }
@@ -1001,6 +1007,36 @@ mod tests {
             }),
         );
         assert!(!text.contains("stack trace"));
+    }
+
+    #[test]
+    fn a_refused_secret_command_shows_the_coordinators_own_refusal_text() {
+        let text = reply_text_for(
+            "",
+            Some(&ProtoError {
+                code: "secret_refused".into(),
+                message: "Not stored. You posted in a group conversation.".into(),
+            }),
+        );
+        assert_eq!(text, "Not stored. You posted in a group conversation.");
+        // Only that one code is let through: any other code still gets the fixed text.
+        let other = reply_text_for(
+            "",
+            Some(&ProtoError {
+                code: "turn_failed".into(),
+                message: "Not stored. detail".into(),
+            }),
+        );
+        assert_eq!(other, MATRIX_ERROR_TEXT);
+        // An empty message falls back to the fixed text rather than posting an empty reply.
+        let empty = reply_text_for(
+            "",
+            Some(&ProtoError {
+                code: "secret_refused".into(),
+                message: String::new(),
+            }),
+        );
+        assert_eq!(empty, MATRIX_ERROR_TEXT);
     }
 
     // ---- TurnRooms ----
