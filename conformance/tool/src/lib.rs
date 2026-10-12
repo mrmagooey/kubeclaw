@@ -28,13 +28,14 @@ pub enum ToolOutcome {
 
 /// Env vars forwarded into the container, by name suffix. The credential
 /// catalog injects base URLs via `base_url_envs` (spec §5.1) using names
-/// like `HTTP_GET_BASE_URL` — this is the only category of host env var a
+/// like `HTTP_GET_BASE_URL`, and `user_services` tools get `KUBECLAW_SERVICE_URL`
+/// (secret-backends spec §5.1) — these are the only categories of host env var a
 /// tool image is ever meant to see. Forwarding the harness process's whole
 /// environment (an earlier version of this file did) reintroduces exactly
 /// the leak vector the §6.2 token-as-file rule exists to prevent: it would
 /// put every host env var, secrets included, on the `docker run` argv,
 /// visible via `ps` and `/proc/<pid>/cmdline` for the run's duration.
-const FORWARDED_ENV_SUFFIXES: &[&str] = &["_BASE_URL"];
+const FORWARDED_ENV_SUFFIXES: &[&str] = &["_BASE_URL", "_SERVICE_URL"];
 
 /// Keep only the last `max_lines` lines. A misbehaving tool image can log
 /// forever; the model only ever sees a bounded stderr tail (spec §6.2), so
