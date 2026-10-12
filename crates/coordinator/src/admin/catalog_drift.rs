@@ -40,10 +40,19 @@ pub async fn find_catalog_drift(
     let known: std::collections::HashMap<&str, &kubeclaw_broker::CatalogEntry> =
         catalog.entries.iter().map(|e| (e.id.as_str(), e)).collect();
 
+    // An id that names an OPERATOR service is not drift (spec 5.1): services are resolved at dispatch, not from the catalog.
+    let service_names: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+
     let mut drifted = Vec::new();
     for tool in kubeclaw_store::registry::list_tools(pool).await? {
         for credential_id in &tool.credentials {
-            if !known.contains_key(credential_id.as_str()) {
+            if !known.contains_key(credential_id.as_str()) && !service_names.contains(credential_id)
+            {
                 drifted.push(DriftedCredential {
                     kind: "tool",
                     name: tool.name.clone(),
@@ -54,7 +63,8 @@ pub async fn find_catalog_drift(
     }
     for capability in kubeclaw_store::registry::list_capabilities(pool).await? {
         for credential_id in &capability.credentials {
-            if !known.contains_key(credential_id.as_str()) {
+            if !known.contains_key(credential_id.as_str()) && !service_names.contains(credential_id)
+            {
                 drifted.push(DriftedCredential {
                     kind: "capability",
                     name: capability.name.clone(),

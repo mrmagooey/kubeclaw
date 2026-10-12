@@ -36,6 +36,32 @@ pub fn unknown_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<
         .collect()
 }
 
+/// `unknown_credential_ids` for a manifest whose `credentials` may also name an OPERATOR service (spec 5.1): a name in `service_names`
+/// is known. The service itself is resolved (status, scope, key) at dispatch; registration checks only that it exists.
+pub fn unknown_credential_ids_excluding_services(
+    credentials: &[String],
+    catalog: &Catalog,
+    service_names: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    unknown_credential_ids(credentials, catalog)
+        .into_iter()
+        .filter(|id| !service_names.contains(id))
+        .collect()
+}
+
+/// `user_services: true` requires the tool's own `args_json_schema` to declare a string parameter `service` (spec 5.1): the model
+/// picks the service through it and the coordinator reads `arguments.service` at dispatch.
+pub fn user_services_schema_error(args_json_schema: &serde_json::Value) -> Option<&'static str> {
+    let ty = args_json_schema
+        .get("properties")
+        .and_then(|p| p.get("service"))
+        .and_then(|s| s.get("type"))
+        .and_then(|t| t.as_str());
+    (ty != Some("string")).then_some(
+        "user_services: true requires args_json_schema.properties.service.type to be \"string\"",
+    )
+}
+
 /// Spec §4.2, the pure half of `uses` validation: the list must not name the
 /// manifest's own name (self-use) or any reserved name. Returns one message
 /// per offending entry; empty means valid. The DB half (referenced
@@ -1600,5 +1626,37 @@ mod workload_tests {
                 && !other[0].contains("user enable"),
             "{other:?}"
         );
+    }
+
+    #[test]
+    fn unknown_credential_ids_excluding_services_lets_operator_service_names_through() {
+        let catalog = Catalog::default();
+        let services: std::collections::HashSet<String> = ["crm".to_string()].into();
+        let ids = vec!["crm".to_string(), "nope".to_string()];
+        assert_eq!(
+            unknown_credential_ids_excluding_services(&ids, &catalog, &services),
+            vec!["nope".to_string()]
+        );
+        assert_eq!(
+            unknown_credential_ids_excluding_services(&ids, &catalog, &Default::default()),
+            ids
+        );
+    }
+
+    #[test]
+    fn user_services_needs_a_string_service_property() {
+        assert!(user_services_schema_error(
+            &serde_json::json!({"properties": {"service": {"type": "string"}}})
+        )
+        .is_none());
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"properties": {}}),
+            serde_json::json!({"properties": {"service": {}}}),
+            serde_json::json!({"properties": {"service": {"type": "array"}}}),
+            serde_json::json!({"properties": "service"}),
+        ] {
+            assert!(user_services_schema_error(&bad).is_some(), "{bad}");
+        }
     }
 }
