@@ -15,6 +15,7 @@ use tower::{Service, ServiceExt};
 pub mod catalog;
 pub mod connect;
 pub mod dns_filter;
+pub mod internal;
 pub mod proxy;
 pub mod secrets;
 pub mod service_policy;
@@ -28,6 +29,10 @@ pub use catalog::{
 };
 pub use dns_filter::{
     cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
+};
+pub use internal::{
+    build_internal_router, InternalSecretWrite, InternalSecretWriteResponse, InternalState,
+    INTERNAL_TOKEN_HEADER,
 };
 pub use proxy::{build_router, AppState};
 pub use secrets::{

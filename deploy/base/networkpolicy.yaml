@@ -142,3 +142,30 @@ spec:
       ports:
         - protocol: TCP
           port: 9003
+---
+# Secret-backends spec §4.6 / P7. The broker had NO ingress policy, so selecting it for Ingress
+# default-denies whatever is not listed: rule 1 deliberately RESTATES today's behaviour (any
+# source) for 8443, unchanged and not widened; only the new internal write port is
+# source-restricted, to the coordinator. Workload egress (kubeclaw-workload-egress) allows only
+# 8443 to the broker, so a tool pod is blocked on this side AND on its own egress side.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 8444

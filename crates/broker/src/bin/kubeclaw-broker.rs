@@ -232,6 +232,24 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let router = build_router(state.clone());
+    // --- Task 4: internal write listener (8444) ---
+    // Bound BEFORE the main serve starts so a port clash is a startup error (exit 1), never a
+    // silently missing write path. `state.secrets` is the same (cache-wrapped) handle the 8443
+    // routes read through, so a write here invalidates what 8443 would serve from cache.
+    let internal_bind = std::env::var("KUBECLAW_INTERNAL_LISTEN")
+        .unwrap_or_else(|_| kubeclaw_broker::internal::DEFAULT_INTERNAL_LISTEN.to_string());
+    let internal_router = kubeclaw_broker::internal::build_internal_router(Arc::new(
+        kubeclaw_broker::internal::InternalState::new(
+            &state.keyring,
+            state.secrets.clone(),
+            backend,
+        ),
+    ));
+    let internal_listener = tokio::net::TcpListener::bind(&internal_bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding the internal listener on {internal_bind}: {e}"))?;
+    println!("kubeclaw-broker internal listener on {internal_bind}");
+    // --- end Task 4 ---
     // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
     // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
     let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
@@ -260,14 +278,20 @@ async fn main() -> anyhow::Result<()> {
         tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
     )
     .with_graceful_shutdown(shutdown.clone().wait());
+    // --- Task 4: serve the internal listener beside 8443, drained by the same shutdown ---
+    let serve_internal = axum::serve(internal_listener, internal_router.into_make_service())
+        .with_graceful_shutdown(shutdown.clone().wait());
+    let serve_both = async move {
+        let (main_result, internal_result) = tokio::join!(
+            std::future::IntoFuture::into_future(serve),
+            std::future::IntoFuture::into_future(serve_internal),
+        );
+        main_result?;
+        internal_result
+    };
+    // --- end Task 4 ---
     let deadline = kubeclaw_broker::shutdown::drain_deadline();
-    match kubeclaw_broker::shutdown::with_deadline(
-        std::future::IntoFuture::into_future(serve),
-        shutdown,
-        deadline,
-    )
-    .await
-    {
+    match kubeclaw_broker::shutdown::with_deadline(serve_both, shutdown, deadline).await {
         Ok(served) => served?,
         Err(e) => {
             eprintln!("kubeclaw-broker: WARN {e} ({deadline:?}); severing remaining connections")

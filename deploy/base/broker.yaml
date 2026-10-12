@@ -69,7 +69,12 @@ spec:
           image: kubeclaw-broker:e2e
           imagePullPolicy: Never
           ports:
-            - containerPort: 8443
+            - name: https
+              containerPort: 8443
+            # Secret-backends spec §4.6: the internal write listener. Reachable only from the
+            # coordinator (broker-ingress in networkpolicy.yaml); no probe targets it.
+            - name: internal
+              containerPort: 8444
           env:
             - name: KUBECLAW_CATALOG_PATH
               value: /etc/kubeclaw/catalog.json
@@ -158,3 +163,6 @@ spec:
     - name: https
       port: 8443
       targetPort: 8443
+    - name: internal
+      port: 8444
+      targetPort: 8444

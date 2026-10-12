@@ -1084,6 +1084,96 @@ impl KeyRing {
     }
 }
 
+/// Longest `exp - iat` a secret-admin token may have and still verify (spec §4.6: "≤ 30 s").
+pub const SECRET_ADMIN_MAX_LIFETIME_SECS: i64 = 30;
+/// What `mint_secret_admin` actually uses: well inside the bound, so ordinary scheduling delay
+/// between mint and use never trips it, and a verifier's bound check is not the only thing
+/// keeping a token short.
+pub const SECRET_ADMIN_TOKEN_TTL_SECS: i64 = 20;
+/// How far in the future a token's `iat` may be (clock skew between coordinator and broker). A
+/// larger skew would stretch the effective validity past `SECRET_ADMIN_MAX_LIFETIME_SECS`.
+const SECRET_ADMIN_MAX_IAT_SKEW_SECS: i64 = 10;
+const SECRET_ADMIN_MAX_JTI_LEN: usize = 64;
+
+impl KeyRing {
+    /// Mints the single-use token the coordinator presents on the broker's internal listener
+    /// (8444). `op` is `secret_admin_op_hash(...)` over the exact request about to be sent: the
+    /// token authorises that one write and nothing else, the broker recomputes the hash from the
+    /// body it actually received. `typ` is `secret-admin` and `aud` is `broker-internal`, so
+    /// neither 8443's verifiers nor any other `verify_*` here will accept it.
+    pub fn mint_secret_admin(&self, op: &str) -> anyhow::Result<String> {
+        if op.len() != 64 || !op.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!(
+                "secret-admin op must be a 64-character hex digest (secret_admin_op_hash)"
+            );
+        }
+        let iat = Self::expiry_secs(Duration::ZERO)?;
+        let exp = iat
+            .checked_add(SECRET_ADMIN_TOKEN_TTL_SECS)
+            .ok_or_else(|| anyhow::anyhow!("secret-admin token expiry overflows i64"))?;
+        self.sign(&SecretAdminClaims {
+            typ: TYP_SECRET_ADMIN.to_string(),
+            aud: BROKER_INTERNAL_AUDIENCE.to_string(),
+            jti: uuid::Uuid::new_v4().to_string(),
+            iat,
+            exp,
+            op: op.to_string(),
+        })
+    }
+}
+
+impl VerifyingKeyRing {
+    /// Fully fail-closed verification of a secret-admin token: unknown `kid`, bad signature,
+    /// expiry (zero leeway), `aud != broker-internal`, `typ != secret-admin`, a lifetime outside
+    /// `1..=30` seconds, an `iat` more than 10 s in the future, or a missing/oversized `jti` are
+    /// all `Err`. Single-use of the `jti` and the `op` comparison are the listener's job
+    /// (`internal.rs`), because they need state and the request body.
+    pub fn verify_secret_admin(&self, token: &str) -> anyhow::Result<SecretAdminClaims> {
+        let header = jsonwebtoken::decode_header(token)?;
+        let kid = header
+            .kid
+            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
+        let x = self
+            .verifying_keys
+            .get(&kid)
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
+        let decoding_key = DecodingKey::from_ed_components(x)
+            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[BROKER_INTERNAL_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        let claims =
+            jsonwebtoken::decode::<SecretAdminClaims>(token, &decoding_key, &validation)?.claims;
+
+        if claims.typ != TYP_SECRET_ADMIN {
+            anyhow::bail!("token typ '{}' is not a secret-admin token", claims.typ);
+        }
+        let lifetime = claims
+            .exp
+            .checked_sub(claims.iat)
+            .ok_or_else(|| anyhow::anyhow!("secret-admin token timestamps overflow"))?;
+        if !(1..=SECRET_ADMIN_MAX_LIFETIME_SECS).contains(&lifetime) {
+            anyhow::bail!(
+                "secret-admin token lifetime {lifetime}s is outside 1..={SECRET_ADMIN_MAX_LIFETIME_SECS}s"
+            );
+        }
+        if claims.jti.is_empty() || claims.jti.len() > SECRET_ADMIN_MAX_JTI_LEN {
+            anyhow::bail!("secret-admin token has no usable jti");
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
+            .as_secs();
+        let now = i64::try_from(now).map_err(|_| anyhow::anyhow!("system time overflows i64"))?;
+        if claims.iat > now.saturating_add(SECRET_ADMIN_MAX_IAT_SKEW_SECS) {
+            anyhow::bail!("secret-admin token iat is in the future");
+        }
+        Ok(claims)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3241,5 +3331,280 @@ mod tests {
         let back: SecretAdminClaims =
             serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
         assert_eq!(back, c);
+    }
+
+    // ---- secret-admin tokens (Task 4, spec §4.6) --------------------------------------------
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    /// Signs a `SecretAdminClaims` with arbitrary typ / aud / timing, the way an attacker (or a
+    /// buggy coordinator) holding no signing key could NOT, but a compromised signer could.
+    fn forged_secret_admin(
+        ring: &KeyRing,
+        typ: &str,
+        aud: &str,
+        iat_offset: i64,
+        lifetime: i64,
+        jti: &str,
+    ) -> String {
+        let iat = now_secs() + iat_offset;
+        ring.sign(&SecretAdminClaims {
+            typ: typ.to_string(),
+            aud: aud.to_string(),
+            jti: jti.to_string(),
+            iat,
+            exp: iat + lifetime,
+            op: "b".repeat(64),
+        })
+        .unwrap()
+    }
+
+    fn good_forged(ring: &KeyRing, iat_offset: i64, lifetime: i64) -> String {
+        forged_secret_admin(
+            ring,
+            TYP_SECRET_ADMIN,
+            BROKER_INTERNAL_AUDIENCE,
+            iat_offset,
+            lifetime,
+            "jti-1",
+        )
+    }
+
+    #[test]
+    fn secret_admin_token_round_trips_and_is_short_lived() {
+        let ring = KeyRing::generate("k1");
+        let op = "a".repeat(64);
+        let token = ring.mint_secret_admin(&op).unwrap();
+        let claims = ring.verifying_only().verify_secret_admin(&token).unwrap();
+        assert_eq!(claims.typ, TYP_SECRET_ADMIN);
+        assert_eq!(claims.aud, BROKER_INTERNAL_AUDIENCE);
+        assert_eq!(claims.op, op);
+        assert_eq!(claims.exp - claims.iat, SECRET_ADMIN_TOKEN_TTL_SECS);
+        assert!(claims.exp - claims.iat <= SECRET_ADMIN_MAX_LIFETIME_SECS);
+        assert!(!claims.jti.is_empty());
+        let second = ring.mint_secret_admin(&op).unwrap();
+        let second = ring.verifying_only().verify_secret_admin(&second).unwrap();
+        assert_ne!(claims.jti, second.jti, "every mint has its own jti");
+    }
+
+    #[test]
+    fn mint_secret_admin_refuses_a_malformed_op() {
+        let ring = KeyRing::generate("k1");
+        let (g64, a63, a65) = ("g".repeat(64), "a".repeat(63), "a".repeat(65));
+        for bad in ["", "abc", g64.as_str(), a63.as_str(), a65.as_str()] {
+            assert!(ring.mint_secret_admin(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            ring.mint_secret_admin(&"A".repeat(64)).is_ok(),
+            "uppercase hex digits are hex"
+        );
+    }
+
+    #[test]
+    fn p7_every_other_token_kind_is_refused_by_verify_secret_admin() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let broker = ring
+            .mint(
+                "w",
+                "p",
+                &[CredentialId("a".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let tunnel = ring
+            .mint_tunnel(
+                "w",
+                "p",
+                &[CredentialId("a".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let identity = ring
+            .mint_identity("p", "chan", "conv", "aud", Duration::from_secs(60))
+            .unwrap();
+        let delegation = ring
+            .mint_delegation(
+                &DelegationClaims {
+                    sub: "p".into(),
+                    via: "capability:docs".into(),
+                    mode: DelegationMode::Service,
+                    turn_id: None,
+                    channel_instance: None,
+                    conversation_ref: None,
+                    depth: 1,
+                    epoch: Some(0),
+                    task_id: None,
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        for (name, token) in [
+            ("broker", &broker),
+            ("tunnel", &tunnel),
+            ("identity", &identity),
+            ("delegation", &delegation),
+        ] {
+            assert!(
+                vr.verify_secret_admin(token).is_err(),
+                "a {name} token must not be accepted on the internal listener"
+            );
+        }
+        let ok = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        assert!(vr.verify_secret_admin(&ok).is_ok(), "positive control");
+    }
+
+    #[test]
+    fn p7_a_secret_admin_token_is_refused_by_every_other_verifier() {
+        let ring = KeyRing::generate("k1");
+        let token = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        assert!(ring.verify(&token).is_err(), "8443 broker verifier");
+        assert!(ring.verify_tunnel(&token).is_err(), "CONNECT verifier");
+        assert!(ring.verify_delegation(&token).is_err(), "gateway verifier");
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&token, BROKER_INTERNAL_AUDIENCE)
+                .is_err(),
+            "identity verifier, even asked for the internal audience"
+        );
+    }
+
+    #[test]
+    fn p7_a_claims_shaped_token_with_typ_secret_admin_is_refused_by_the_broker_verifier() {
+        // Shaped exactly like a broker token (sub/workload/creds/exp) so deserialization alone
+        // cannot save us: only the `typ` check does.
+        #[derive(Serialize)]
+        struct Forged {
+            sub: &'static str,
+            workload: &'static str,
+            creds: Vec<String>,
+            exp: i64,
+            typ: &'static str,
+        }
+        let ring = KeyRing::generate("k1");
+        let forge = |typ: &'static str| {
+            ring.sign(&Forged {
+                sub: "p",
+                workload: "w",
+                creds: vec!["a".into()],
+                exp: now_secs() + 60,
+                typ,
+            })
+            .unwrap()
+        };
+        assert!(ring.verify(&forge(TYP_BROKER)).is_ok(), "positive control");
+        assert!(ring.verify(&forge(TYP_SECRET_ADMIN)).is_err());
+        assert!(ring.verify_tunnel(&forge(TYP_SECRET_ADMIN)).is_err());
+    }
+
+    #[test]
+    fn p7_wrong_typ_with_the_secret_admin_shape_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        assert!(
+            vr.verify_secret_admin(&good_forged(&ring, 0, 20)).is_ok(),
+            "positive control"
+        );
+        for typ in [TYP_BROKER, TYP_TUNNEL, "identity", ""] {
+            let t = forged_secret_admin(&ring, typ, BROKER_INTERNAL_AUDIENCE, 0, 20, "jti-1");
+            assert!(vr.verify_secret_admin(&t).is_err(), "typ {typ:?}");
+        }
+    }
+
+    #[test]
+    fn p7_wrong_or_missing_audience_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        for aud in [GATEWAY_AUDIENCE, "broker", "broker-internal ", ""] {
+            let t = forged_secret_admin(&ring, TYP_SECRET_ADMIN, aud, 0, 20, "jti-1");
+            assert!(vr.verify_secret_admin(&t).is_err(), "aud {aud:?}");
+        }
+    }
+
+    #[test]
+    fn p7_lifetime_beyond_thirty_seconds_or_not_positive_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        for lifetime in [1, 20, 30] {
+            assert!(
+                vr.verify_secret_admin(&good_forged(&ring, 0, lifetime))
+                    .is_ok(),
+                "lifetime {lifetime} is within the bound"
+            );
+        }
+        // exp is still in the future (or just now) for these, so only the lifetime bound can
+        // refuse them.
+        for lifetime in [31, 60, 3600, 0, -5] {
+            let t = good_forged(&ring, 0, lifetime);
+            assert!(
+                vr.verify_secret_admin(&t).is_err(),
+                "lifetime {lifetime} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn p7_expired_token_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        assert!(vr
+            .verify_secret_admin(&good_forged(&ring, -100, 20))
+            .is_err());
+        assert!(
+            vr.verify_secret_admin(&good_forged(&ring, -10, 20)).is_ok(),
+            "positive control"
+        );
+    }
+
+    #[test]
+    fn p7_iat_far_in_the_future_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        assert!(
+            vr.verify_secret_admin(&good_forged(&ring, 5, 20)).is_ok(),
+            "small skew is fine"
+        );
+        assert!(vr.verify_secret_admin(&good_forged(&ring, 60, 20)).is_err());
+        assert!(vr
+            .verify_secret_admin(&good_forged(&ring, 3600, 20))
+            .is_err());
+    }
+
+    #[test]
+    fn a_secret_admin_token_signed_by_another_key_ring_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let other = KeyRing::generate("k1"); // same kid, different key
+        let token = other.mint_secret_admin(&"a".repeat(64)).unwrap();
+        assert!(ring.verifying_only().verify_secret_admin(&token).is_err());
+        let unknown_kid = KeyRing::generate("zzz")
+            .mint_secret_admin(&"a".repeat(64))
+            .unwrap();
+        assert!(ring
+            .verifying_only()
+            .verify_secret_admin(&unknown_kid)
+            .is_err());
+    }
+
+    #[test]
+    fn a_secret_admin_token_needs_a_bounded_non_empty_jti() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let long = "j".repeat(65);
+        for jti in ["", long.as_str()] {
+            let t = forged_secret_admin(
+                &ring,
+                TYP_SECRET_ADMIN,
+                BROKER_INTERNAL_AUDIENCE,
+                0,
+                20,
+                jti,
+            );
+            assert!(vr.verify_secret_admin(&t).is_err(), "jti {jti:?}");
+        }
     }
 }
