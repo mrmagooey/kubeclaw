@@ -1052,7 +1052,9 @@ impl KeyRing {
     /// Verifies signature, key freshness, expiry and `typ`, fully
     /// fail-closed: an unknown `kid`, a bad signature, an expired token, or
     /// `typ != TYP_BROKER` (e.g. an identity token presented here) are all
-    /// `Err`, never a `Claims` with an empty or partial `creds`.
+    /// `Err`, never a `Claims` with an empty or partial `creds`. The one
+    /// difference from the signed claims: once `svc_exp` has passed, the
+    /// returned `svc` is empty (the token still holds for its `creds`).
     pub fn verify(&self, token: &str) -> anyhow::Result<Claims> {
         let decoding_key = self.decoding_key(token)?;
 
