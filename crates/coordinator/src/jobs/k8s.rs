@@ -1709,8 +1709,8 @@ impl K8sJobRunner {
             Ok(c) => c,
             Err(e) => return fail(e),
         };
-        // deadline + 60 s, NO clamp (`KeyRing::mint` applies only an overflow guard): the pod's own
-        // `activeDeadlineSeconds` is the kill switch if the coordinator is down.
+        // The token lives deadline + 60 s (the pod's own `activeDeadlineSeconds` is the kill switch if the coordinator
+        // is down); only its service descriptors are capped (`svc_exp`, 15 min), so catalog credentials keep working.
         let token = match self.keyring.mint_with_services(
             &task_id,
             &req.principal.0.to_string(),
@@ -4494,6 +4494,15 @@ mod mock_apiserver_tests {
             "a service name is a descriptor, never a catalog credential id: {:?}",
             claims.creds
         );
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            claims.svc_exp > now && claims.svc_exp <= now + 900 && claims.svc_exp <= claims.exp
+        );
+        assert!(
+            (claims.exp - now - (t.timeout_seconds as i64 + TIMEOUT_SLACK.as_secs() as i64)).abs()
+                <= 5,
+            "the foreground token keeps timeout + slack"
+        );
     }
 
     #[tokio::test]
@@ -5227,10 +5236,11 @@ mod background_tests {
         assert!(!s.iter().any(|(m, _, _)| m == "DELETE"));
     }
 
-    /// The background start mints through `mint_with_services`: descriptors and `pri` are signed in, the lifetime is capped at
-    /// `SERVICE_TOKEN_MAX_TTL` (not deadline + 60 s) and service names never reach `creds`.
+    /// The background start mints through `mint_with_services`: descriptors and `pri` are signed in, the token lives
+    /// deadline + 60 s while `svc_exp` is capped at `SERVICE_TOKEN_MAX_TTL`, and service names never reach `creds`.
     #[tokio::test]
-    async fn start_bg_token_carries_the_descriptors_pri_and_the_fifteen_minute_cap() {
+    async fn start_bg_token_carries_the_descriptors_pri_and_caps_only_the_descriptors_at_fifteen_minutes(
+    ) {
         let (client, seen) = route_client(|method, path, body| match (method, path_of(path)) {
             ("POST", p) if p.ends_with("/jobs") => {
                 let mut j: Value = serde_json::from_slice(body).unwrap();
@@ -5291,10 +5301,20 @@ mod background_tests {
             "service names are not credentials: {:?}",
             claims.creds
         );
-        let remaining = claims.exp - chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
+        let remaining = claims.exp - now;
         assert!(
-            (remaining - 900).abs() <= 5,
-            "capped at 15 minutes, not deadline + 60 s: {remaining}"
+            (remaining - (req.deadline_seconds as i64 + 60)).abs() <= 5,
+            "the token lives deadline + 60 s, not 15 minutes: {remaining}"
+        );
+        assert!(
+            req.deadline_seconds > 900,
+            "the fixture must outlive the descriptor cap"
+        );
+        let svc_remaining = claims.svc_exp - now;
+        assert!(
+            (svc_remaining - 900).abs() <= 5,
+            "only the descriptors are capped at 15 minutes: {svc_remaining}"
         );
     }
 

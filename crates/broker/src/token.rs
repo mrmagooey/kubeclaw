@@ -71,13 +71,23 @@ pub struct Claims {
     /// Dynamic-service descriptors, at most `MAX_SVC_DESCRIPTORS`. Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svc: Vec<SvcDescriptor>,
+    /// Absolute expiry (unix seconds) of the `svc` descriptors ONLY; the catalog `creds` live until `exp`. Non-zero
+    /// exactly when `svc` is non-empty and never after `exp`. Once it passes, `verify` still accepts the token for its
+    /// catalog creds but returns it with `svc` cleared. Omitted from the wire when zero.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub svc_exp: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 /// The most descriptors one broker token may carry (`mint_with_services` refuses more; `verify` rejects more).
 pub const MAX_SVC_DESCRIPTORS: usize = 16;
 
-/// A broker token carrying service descriptors lives at most this long (spec section 8, accepted risk 4: a disabled /
-/// deleted / rejected service or user stops working within 15 minutes).
+/// The service descriptors in a broker token (`Claims::svc_exp`) stop being honoured at most this long after minting
+/// (spec section 8, accepted risk 4: a disabled / deleted / rejected service or user stops working within 15 minutes).
+/// The token itself (and its catalog credentials) may live longer.
 pub const SERVICE_TOKEN_MAX_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// How the secret is placed on the outbound request (mirrors the `service.position` JSON in the registry).
@@ -742,6 +752,7 @@ impl KeyRing {
             typ: TYP_BROKER.to_string(),
             pri: String::new(),
             svc: Vec::new(),
+            svc_exp: 0,
         };
         self.sign(&claims)
     }
@@ -750,6 +761,9 @@ impl KeyRing {
     /// Refuses more than `MAX_SVC_DESCRIPTORS` descriptors, a `pri` that is neither empty nor a uuid, a duplicate
     /// descriptor id, and any descriptor whose `owner` is not exactly `pri`: the coordinator can never sign a token
     /// that acts for one user with another user's service (property P4, first half; the broker re-checks).
+    /// The token lives the full `ttl`; only the descriptors are capped: `svc_exp = min(now + SERVICE_TOKEN_MAX_TTL,
+    /// exp)` (zero when there are none), so a long-running job keeps its catalog credentials but its services stop
+    /// within 15 minutes.
     pub fn mint_with_services(
         &self,
         workload: &str,
@@ -759,24 +773,20 @@ impl KeyRing {
         svc: &[SvcDescriptor],
         ttl: Duration,
     ) -> anyhow::Result<String> {
-        let ttl = if svc.is_empty() {
-            ttl
+        let exp = Self::expiry_secs(ttl)?;
+        let svc_exp = if svc.is_empty() {
+            0
         } else {
-            ttl.min(SERVICE_TOKEN_MAX_TTL)
+            let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            exp.min(now + SERVICE_TOKEN_MAX_TTL.as_secs() as i64)
         };
-        self.mint_with_services_until(
-            workload,
-            principal,
-            creds,
-            pri,
-            svc,
-            Self::expiry_secs(ttl)?,
-        )
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp)
     }
 
     /// `mint_with_services` with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
     /// descriptors an `exp` more than `SERVICE_TOKEN_MAX_TTL` (+1 s) ahead is refused rather than clamped: the caller
-    /// owns the sanity of a value it also reports to the client.
+    /// owns the sanity of a value it also reports to the client. The descriptors then live exactly as long as the
+    /// token (`svc_exp = exp`).
     pub fn mint_with_services_until(
         &self,
         workload: &str,
@@ -786,7 +796,6 @@ impl KeyRing {
         svc: &[SvcDescriptor],
         exp: i64,
     ) -> anyhow::Result<String> {
-        check_service_descriptors(pri, svc)?;
         if !svc.is_empty() {
             let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
             anyhow::ensure!(
@@ -795,6 +804,22 @@ impl KeyRing {
                 SERVICE_TOKEN_MAX_TTL.as_secs()
             );
         }
+        let svc_exp = if svc.is_empty() { 0 } else { exp };
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mint_services_signed(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        pri: &str,
+        svc: &[SvcDescriptor],
+        exp: i64,
+        svc_exp: i64,
+    ) -> anyhow::Result<String> {
+        check_service_descriptors(pri, svc)?;
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
@@ -803,6 +828,7 @@ impl KeyRing {
             typ: TYP_BROKER.to_string(),
             pri: pri.to_string(),
             svc: svc.to_vec(),
+            svc_exp,
         };
         self.sign(&claims)
     }
@@ -933,6 +959,7 @@ impl KeyRing {
             typ: TYP_TUNNEL.to_string(),
             pri: String::new(),
             svc: Vec::new(),
+            svc_exp: 0,
         };
         self.sign(&claims)
     }
@@ -1036,7 +1063,7 @@ impl KeyRing {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.leeway = 0;
 
-        let data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
+        let mut data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
         if data.claims.typ != TYP_BROKER {
             anyhow::bail!("token typ '{}' is not a broker token", data.claims.typ);
         }
@@ -1045,6 +1072,22 @@ impl KeyRing {
                 "broker token carries {} service descriptors (maximum {MAX_SVC_DESCRIPTORS})",
                 data.claims.svc.len()
             );
+        }
+        if !data.claims.svc.is_empty() {
+            // Fail closed: descriptors need their own expiry, and it can never outlive the token.
+            anyhow::ensure!(
+                data.claims.svc_exp != 0,
+                "broker token carries service descriptors but no svc_exp"
+            );
+            anyhow::ensure!(
+                data.claims.svc_exp <= data.claims.exp,
+                "broker token svc_exp is later than its exp"
+            );
+            let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            if now >= data.claims.svc_exp {
+                // The token stays valid for its catalog creds; the services are gone (same refusal as an unknown one).
+                data.claims.svc.clear();
+            }
         }
         Ok(data.claims)
     }
@@ -1609,6 +1652,7 @@ mod tests {
                 typ: TYP_IDENTITY.to_string(),
                 pri: String::new(),
                 svc: Vec::new(),
+                svc_exp: 0,
                 sub: "user:alice".to_string(),
                 workload: "job-1".to_string(),
                 creds: vec!["anthropic".to_string()],
@@ -1714,6 +1758,7 @@ mod tests {
                 typ: TYP_BROKER.to_string(),
                 pri: String::new(),
                 svc: Vec::new(),
+                svc_exp: 0,
             })
             .unwrap();
         assert!(
@@ -2130,6 +2175,7 @@ mod tests {
             typ: TYP_DELEGATION.to_string(),
             pri: String::new(),
             svc: Vec::new(),
+            svc_exp: 0,
         })
         .unwrap()
     }
@@ -2885,6 +2931,7 @@ mod tests {
                 typ: TYP_BROKER.into(),
                 pri: String::new(),
                 svc: Vec::new(),
+                svc_exp: 0,
             }
         );
     }
@@ -3252,31 +3299,101 @@ mod tests {
     }
 
     #[test]
-    fn a_token_with_descriptors_lives_at_most_fifteen_minutes() {
+    fn only_the_descriptors_are_capped_at_fifteen_minutes_not_the_token() {
         let ring = KeyRing::generate("k1");
         let svc = vec![svc_desc(1)];
+        let creds = [CredentialId("anthropic".into())];
         let long = ring
-            .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(3600))
+            .mint_with_services("job-1", "u", &creds, "", &svc, Duration::from_secs(3600))
             .unwrap();
-        let exp = ring.verify(&long).unwrap().exp;
+        let c = ring.verify(&long).unwrap();
         assert!(
-            exp <= unix_now() + 901,
-            "capped at 15 min, got {} s",
-            exp - unix_now()
+            (unix_now() + 3590..=unix_now() + 3601).contains(&c.exp),
+            "the token keeps its full ttl, got {} s",
+            c.exp - unix_now()
         );
-        assert!(exp >= unix_now() + 890, "and not shortened below the cap");
+        assert!(
+            (unix_now() + 890..=unix_now() + 901).contains(&c.svc_exp),
+            "descriptors capped at 15 min, got {} s",
+            c.svc_exp - unix_now()
+        );
+        assert_eq!(c.svc, svc);
+        assert_eq!(c.creds, vec!["anthropic".to_string()]);
         let short = ring
             .mint_with_services("job-1", "u", &[], "", &svc, Duration::from_secs(60))
             .unwrap();
-        assert!(
-            ring.verify(&short).unwrap().exp <= unix_now() + 61,
-            "a shorter ttl is kept"
-        );
-        // Without descriptors the ttl is NOT capped (a plain tool token keeps its timeout + slack).
+        let c = ring.verify(&short).unwrap();
+        assert!(c.exp <= unix_now() + 61);
+        assert_eq!(c.svc_exp, c.exp, "a shorter ttl bounds the descriptors too");
+        // Without descriptors there is no svc_exp at all, on the wire or in the claims.
         let plain = ring
             .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(3600))
             .unwrap();
-        assert!(ring.verify(&plain).unwrap().exp > unix_now() + 3000);
+        let c = ring.verify(&plain).unwrap();
+        assert!(c.exp > unix_now() + 3000);
+        assert_eq!(c.svc_exp, 0);
+        let payload = plain.split('.').nth(1).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert!(
+            json.get("svc_exp").is_none() && json.get("svc").is_none(),
+            "{json}"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    fn forged_svc_claims(svc_exp: i64, exp: i64, svc: Vec<SvcDescriptor>) -> Claims {
+        Claims {
+            sub: "u".into(),
+            workload: "w".into(),
+            creds: vec!["anthropic".into()],
+            exp,
+            typ: TYP_BROKER.into(),
+            pri: String::new(),
+            svc,
+            svc_exp,
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn verify_fails_closed_on_a_bad_svc_exp() {
+        let ring = KeyRing::generate("k1");
+        let now = unix_now();
+        let svc = vec![svc_desc(1)];
+        let missing = ring
+            .sign_claims_unchecked_for_tests(&forged_svc_claims(0, now + 600, svc.clone()))
+            .unwrap();
+        assert!(
+            ring.verify(&missing).is_err(),
+            "descriptors without svc_exp"
+        );
+        let beyond = ring
+            .sign_claims_unchecked_for_tests(&forged_svc_claims(now + 601, now + 600, svc.clone()))
+            .unwrap();
+        assert!(ring.verify(&beyond).is_err(), "svc_exp after exp");
+        let ok = ring
+            .sign_claims_unchecked_for_tests(&forged_svc_claims(now + 300, now + 600, svc))
+            .unwrap();
+        assert_eq!(ring.verify(&ok).unwrap().svc.len(), 1);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn verify_drops_expired_descriptors_but_keeps_the_token_and_its_creds() {
+        let ring = KeyRing::generate("k1");
+        let now = unix_now();
+        let t = ring
+            .sign_claims_unchecked_for_tests(&forged_svc_claims(
+                now - 1,
+                now + 3600,
+                vec![svc_desc(1)],
+            ))
+            .unwrap();
+        let c = ring.verify(&t).unwrap();
+        assert!(c.svc.is_empty(), "expired descriptors are cleared");
+        assert_eq!(c.creds, vec!["anthropic".to_string()]);
+        assert!(c.exp > now + 3000);
     }
 
     #[test]
@@ -3366,6 +3483,7 @@ mod tests {
                 typ: TYP_BROKER.into(),
                 pri: String::new(),
                 svc: (1..=17).map(svc_desc).collect(),
+                svc_exp: 0,
             })
             .unwrap();
         assert!(ring.verify(&forged).is_err());

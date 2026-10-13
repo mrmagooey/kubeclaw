@@ -579,6 +579,12 @@ fn forged_get(port: u16, token: &str, svc_id: &str, path: &str, extra: &[(&str, 
 /// of that rule with a token the coordinator would never produce.
 fn forge_token(s: &Ssb, pri: &str, svc: Vec<SvcDescriptor>) -> Result<String> {
     let exp = chrono::Utc::now().timestamp() + 120;
+    let svc_exp = if svc.is_empty() { 0 } else { exp };
+    forge_token_expiring(s, pri, svc, exp, svc_exp)
+}
+
+/// `forge_token` with the token's `exp` and the descriptors' `svc_exp` stated (unix seconds).
+fn forge_token_expiring(s: &Ssb, pri: &str, svc: Vec<SvcDescriptor>, exp: i64, svc_exp: i64) -> Result<String> {
     s.ring.sign_claims_unchecked_for_tests(&Claims {
         sub: pri.to_string(),
         workload: "ssb-forged-workload".to_string(),
@@ -586,6 +592,7 @@ fn forge_token(s: &Ssb, pri: &str, svc: Vec<SvcDescriptor>) -> Result<String> {
         exp,
         typ: TYP_BROKER.to_string(),
         pri: pri.to_string(),
+        svc_exp,
         svc,
     })
 }
@@ -991,6 +998,16 @@ fn p4_p3_forged_descriptors_are_refused_and_client_headers_are_stripped() -> Res
         (400..500).contains(&st) && body.contains("binding_mismatch") && !body.contains(&key),
         "P3: the key was stored for {ACME}, not other.acme.test: {st} {body}"
     );
+
+    // Descriptors past their own expiry while the token (a long background Job's) is still valid: the service is refused like
+    // an unknown one (403, not the 401 of a dead token) and nothing is stamped.
+    let now = chrono::Utc::now().timestamp();
+    let stale = forge_token_expiring(s, &s.uid_a, vec![user_descriptor(&s.uid_a, &id, ACME)], now + 3600, now - 5)?;
+    let (st, body) = get(&stale, &[])?;
+    ensure!(st == 403 && !body.contains(&key), "expired descriptors must be refused as an unknown service (403): {st} {}", scrub(&body));
+    let live = forge_token_expiring(s, &s.uid_a, vec![user_descriptor(&s.uid_a, &id, ACME)], now + 3600, now + 600)?;
+    let (st, body) = get(&live, &[])?;
+    ensure!(st == 200 && body.contains(&format!("Bearer {key}")), "a long token with live descriptors works: {st} {}", scrub(&body));
 
     let (st, _) = forged_get(pf.local_port, &good, "00000000-0000-4000-8000-0000000000aa", "/headers", &[])?;
     ensure!((400..500).contains(&st), "a service id with no descriptor in the token must be refused: {st}");
