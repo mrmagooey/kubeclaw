@@ -27,7 +27,9 @@ use kubeclaw_broker::secrets::{
 };
 use kubeclaw_broker::service_policy::ServicePolicy;
 use kubeclaw_broker::token::{Claims, ServicePosition, SvcDescriptor, SvcSecret, TYP_BROKER};
-use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_broker::{
+    Catalog, CatalogEntry, CredentialPosition, Destination, KeyRing, SecretRef, UpstreamScheme,
+};
 use reqwest::{Method, StatusCode};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -233,9 +235,27 @@ async fn spawn_dynamic_broker(
         Arc::new(HostMapResolver(dns)),
     )
     .unwrap();
-    let catalog = Catalog { entries: vec![] }
-        .into_servable(&internal_ranges, None)
-        .unwrap();
+    // One credentialled catalog entry so a catalog-credential request can be told apart from a service request.
+    let catalog = Catalog {
+        entries: vec![CatalogEntry {
+            websocket: false,
+            id: "up".to_string(),
+            destination: Destination::Host {
+                host: "api.acme.test".to_string(),
+                port: 443,
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "upstream-key".to_string(),
+                key: "token".to_string(),
+            }),
+        }],
+    }
+    .into_servable(&internal_ranges, None)
+    .unwrap();
     let state = Arc::new(AppState {
         catalog,
         keyring,
@@ -371,20 +391,28 @@ impl Fixture {
     /// tokens a compromised or buggy coordinator could produce (owner != pri, empty pri): the broker must refuse them
     /// on its own.
     fn token_for(&self, pri: &str, descs: &[SvcDescriptor]) -> String {
-        let exp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-            + 60;
+        let svc_exp = if descs.is_empty() { 0 } else { now_secs() + 60 };
+        self.token_with(pri, descs, now_secs() + 60, svc_exp, vec![])
+    }
+
+    fn token_with(
+        &self,
+        pri: &str,
+        descs: &[SvcDescriptor],
+        exp: i64,
+        svc_exp: i64,
+        creds: Vec<String>,
+    ) -> String {
         self.keyring
             .sign_claims_unchecked_for_tests(&Claims {
                 sub: "user:alice".to_string(),
                 workload: "job-1".to_string(),
-                creds: vec![],
+                creds,
                 exp,
                 typ: TYP_BROKER.to_string(),
                 pri: pri.to_string(),
                 svc: descs.to_vec(),
+                svc_exp,
             })
             .unwrap()
     }
@@ -396,6 +424,13 @@ impl Fixture {
     fn upstream_hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
 }
 
 async fn send(
@@ -1148,4 +1183,79 @@ async fn a_token_with_more_than_sixteen_descriptors_is_refused() {
     );
     assert_eq!(f.upstream_hits(), 0);
     assert_eq!(f.store.read_count(), 0);
+}
+
+/// Regression: a long-lived token (a background tool job) whose service descriptors have expired must keep working
+/// for its catalog credentials and lose ONLY the service route.
+#[tokio::test]
+async fn expired_descriptors_refuse_the_service_route_but_not_the_catalog_credential() {
+    let f = Fixture::new(Opts::bearer()).await;
+    let pri = f.owner.to_string();
+    let descs = std::slice::from_ref(&f.desc);
+    let catalog_get = |token: String| {
+        let broker = f.broker;
+        async move {
+            reqwest::Client::new()
+                .get(format!("http://{broker}/up/v1/ping"))
+                .header("x-kubeclaw-token", token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // Control: descriptors still live -> the service route works.
+    let live = f.token_with(
+        &pri,
+        descs,
+        now_secs() + 3600,
+        now_secs() + 600,
+        vec!["up".into()],
+    );
+    let resp = send(f.broker, Method::GET, Some(&live), f.svc, "/v1/ping", |b| b).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(f.upstream_hits(), 1);
+
+    // Descriptors expired, token itself still valid for an hour.
+    let stale = f.token_with(
+        &pri,
+        descs,
+        now_secs() + 3600,
+        now_secs() - 5,
+        vec!["up".into()],
+    );
+    let resp = send(
+        f.broker,
+        Method::GET,
+        Some(&stale),
+        f.svc,
+        "/v1/ping",
+        |b| b,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "service refused like an unknown one"
+    );
+    assert_eq!(f.upstream_hits(), 1, "no second dial");
+    // The catalog route still accepts the token (anything but 401: the scripted store simply has no catalog secret).
+    let stale_status = catalog_get(stale.clone()).await;
+    assert_ne!(
+        stale_status,
+        StatusCode::UNAUTHORIZED,
+        "catalog credential must survive"
+    );
+    assert_eq!(stale_status, catalog_get(live).await);
+
+    // An expired token as a whole is still 401 on the catalog route.
+    let dead = f.token_with(
+        &pri,
+        descs,
+        now_secs() - 5,
+        now_secs() - 5,
+        vec!["up".into()],
+    );
+    assert_eq!(catalog_get(dead).await, StatusCode::UNAUTHORIZED);
 }

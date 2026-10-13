@@ -258,8 +258,9 @@ refuses the flag without it):
    (`/var/run/kubeclaw/token`, sent as the `x-kubeclaw-token` header).
 3. **Per-user credentials are minted only when the turn came from a direct (1:1) conversation.** A scheduled turn or a task
    follow-up is not direct, so a scheduled call to such a tool is refused with "needs a direct conversation".
-4. A token that carries service descriptors lives at most 15 minutes. A background tool Job that calls a service for longer than
-   that gets broker 401s: keep service calls early in a background Job, or split the work.
+4. The service descriptors in a Job's token stop working after at most 15 minutes (the token and its catalog credentials last the
+   whole deadline). A background tool Job that calls a service for longer than that has those calls refused (403): keep service
+   calls early in a background Job, or split the work.
 
 **Operator services by name.** A manifest can instead name an operator service in `credentials` (the same field that names static
 catalog credentials). The Job then gets `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`, so `acme-crm` is

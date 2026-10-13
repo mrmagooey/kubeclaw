@@ -378,7 +378,7 @@ P10 B/C refused when the policy is absent even with grants.
 2. Coordinator compromise: observes future pastes; can direct shared/external secrets to
    any public host; can use stored user keys only against their bound host.
 3. `conversation_kind` is adapter-asserted (same trust as G7 dm_only).
-4. Broker tokens stay valid ≤ 15 min after a disable/delete/reject.
+4. Service descriptors in a broker token stop being honoured ≤ 15 min after a disable/delete/reject (the token itself, and its catalog credentials, may live longer).
 5. Platforms and third-party adapters may retain the pasted message; redaction is
    best-effort.
 6. A look-alike host the user approves in the preview (social engineering residual;
@@ -435,4 +435,4 @@ per-user credential; disabled user refused; a tool pod cannot reach broker:8444.
 - A3 Further migrations: `0035_service_name_exclusion.sql` (operator/user name exclusion trigger), `0036_tool_user_services.sql` (manifest flag column), `0037_service_notice.sql` (durable approve/reject notices for offline adapters).
 - A4 Coded broker refusals are JSON `{error, code}`; uncoded ones keep the existing plain-text body. `backend_read_only` is 409.
 - A5 Every dynamic-service host must be a DNS name (≥ 2 LDH labels, letter-initial last label); IP literals in any notation are refused for operator services too. Static catalog id `s` is reserved.
-- A6 Named operator services reach a tool as `KUBECLAW_SERVICE_<NAME>_URL`; tokens carrying descriptors live ≤ 15 minutes.
+- A6 Named operator services reach a tool as `KUBECLAW_SERVICE_<NAME>_URL`; descriptors in a token (`svc_exp`) live ≤ 15 minutes (the token itself keeps its normal lifetime).

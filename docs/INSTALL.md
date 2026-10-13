@@ -1690,9 +1690,9 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
   being deleted, the delete answers 409 ("the backend value was already deleted and must be set again") and the service gets
   `secret_missing` until the secret is put again (accepted risk 260).
 * **Revocation lag.** Disabling a user, disabling or deleting a service, or rejecting one stops NEW tokens at once; a broker token
-  already issued keeps working for at most 15 minutes (accepted risk 250). A token carrying service descriptors lives at most 15
-  minutes in total, so a tool Job (including a BACKGROUND tool Job) that uses a service credential for longer than that gets broker
-  401s.
+  already issued keeps working for at most 15 minutes (accepted risk 250). The service descriptors in a token (`svc_exp`) stop
+  working after at most 15 minutes, so a tool Job (including a BACKGROUND tool Job) that uses a service credential for longer than that
+  has its service calls refused (403); the token itself and its catalog credentials last the Job's whole deadline.
 * **Per-user keys are only used in a direct conversation.** A scheduled turn mints no per-user credential (accepted risk 255): a
   tool that needs one answers "needs a direct conversation".
 * **Approve/reject notices** are delivered to the originating conversation at least once (a rare duplicate is possible); a
