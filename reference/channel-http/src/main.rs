@@ -627,6 +627,14 @@ impl TurnBinder {
         self.bound.lock().unwrap().remove(turn_id);
     }
 
+    /// Handles an End carrying `duplicate_delivery` (guide: never render it). It answers a RESEND of a message the
+    /// coordinator already has, so it must not complete the waiter (the original turn's real reply is still
+    /// coming, under its own turn id) nor be cached as the reply: just forget the duplicate's own turn.
+    fn on_duplicate_end(&self, turn_id: &str) {
+        self.release(turn_id);
+        self.forget_unclaimed(turn_id);
+    }
+
     /// Removes a waiter that will never be served (a `POST /cancel` that timed out), so a stale
     /// entry cannot claim a LATER turn's first message from the FIFO.
     fn forget_waiter(&self, tx: &mpsc::Sender<TurnEvent>) {
@@ -1041,6 +1049,12 @@ async fn post_message(
 
 // ---------- coordinator link ----------
 
+fn is_duplicate_delivery(e: &kubeclaw_proto::channel::OutboundEnd) -> bool {
+    e.error
+        .as_ref()
+        .is_some_and(|err| err.code == "duplicate_delivery")
+}
+
 async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
@@ -1052,6 +1066,10 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             }
         }
         Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            if is_duplicate_delivery(&e) {
+                turns.on_duplicate_end(&e.turn_id);
+                return;
+            }
             let error = e.error.map(|err| format!("{err:?}"));
             if let Some(tx) = turns.resolve(&e.turn_id) {
                 let _ = tx
@@ -2455,7 +2473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_replays_start_and_end_reach_the_request_that_sent_that_key() {
+    async fn a_duplicate_delivery_end_never_completes_the_waiter_and_leaves_the_original_binding() {
         use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
         let declared = Declared {
             attachments: false,
@@ -2463,17 +2481,17 @@ mod tests {
         };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
-        binder.register_waiter("replayed", tx);
-        dispatch(
-            start_msg("t-dup", "replayed", OriginReply),
-            &binder,
-            &declared,
-        )
-        .await;
+        binder.register_waiter("replayed", tx.clone());
+        binder.track_inflight("replayed", Inbound::default(), tx);
+        // The original turn T1 is running; the link blips and the message is replayed.
+        dispatch(start_msg("t1", "replayed", OriginReply), &binder, &declared).await;
+        assert_eq!(binder.replay_inflight().len(), 1);
+        // The coordinator answers the resend with the duplicate pair.
+        dispatch(start_msg("t2", "replayed", OriginReply), &binder, &declared).await;
         let end = CoordinatorMsg {
             payload: Some(coordinator_msg::Payload::OutboundEnd(
                 kubeclaw_proto::channel::OutboundEnd {
-                    turn_id: "t-dup".into(),
+                    turn_id: "t2".into(),
                     error: Some(kubeclaw_proto::channel::Error {
                         code: "duplicate_delivery".into(),
                         message: "duplicate delivery ignored".into(),
@@ -2483,9 +2501,29 @@ mod tests {
             )),
         };
         dispatch(end, &binder, &declared).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the duplicate End is not delivered as the reply"
+        );
+        assert!(
+            !binder.bound.lock().unwrap().contains_key("t2"),
+            "T2's binding is released"
+        );
+        // The real reply still lands on the original request.
+        let real = CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: "t1".into(),
+                    text: "real reply".into(),
+                    ..Default::default()
+                },
+            )),
+        };
+        dispatch(real, &binder, &declared).await;
         match rx.recv().await {
-            Some(TurnEvent::Done { error, .. }) => {
-                assert!(error.expect("error").contains("duplicate_delivery"))
+            Some(TurnEvent::Done { text, error, .. }) => {
+                assert_eq!(text, "real reply");
+                assert!(error.is_none());
             }
             _ => panic!("expected Done"),
         }

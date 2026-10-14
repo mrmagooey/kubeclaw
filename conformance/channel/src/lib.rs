@@ -958,6 +958,37 @@ async fn handle_inbound(
         return true;
     }
 
+    // The resend of the message cut off by the forced drop: the real coordinator already recorded that
+    // key (the original turn is running or done), so it answers the duplicate pair -- Start bound to the
+    // key (origin REPLY), then End `duplicate_delivery` -- and never replies twice. An adapter must not
+    // render that End as the reply (guide section 3); it must keep waiting for the original turn's reply.
+    let is_forced_drop_resend = {
+        let s = state.lock().unwrap();
+        !inb.idempotency_key.is_empty()
+            && s.forced_drop_key.as_deref() == Some(inb.idempotency_key.as_str())
+    };
+    if is_forced_drop_resend {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let _ = tx
+            .send(Ok(wrap(CoordinatorPayload::OutboundStart(reply_start(
+                &turn_id, &inb,
+            )))))
+            .await;
+        let _ = tx
+            .send(Ok(wrap(CoordinatorPayload::OutboundEnd(OutboundEnd {
+                turn_id,
+                text: String::new(),
+                attachments: vec![],
+                error: Some(WireError {
+                    code: "duplicate_delivery".to_string(),
+                    message: "duplicate delivery ignored".to_string(),
+                }),
+                consulted_links: vec![],
+            }))))
+            .await;
+        return false;
+    }
+
     // Check 3: reply exactly per the Features the adapter itself declared at
     // Register time. A non-streaming adapter gets one buffered OutboundEnd;
     // a streaming one gets Start -> N x Chunk -> End.
