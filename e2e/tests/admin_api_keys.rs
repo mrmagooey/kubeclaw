@@ -91,7 +91,7 @@ fn cli_created_api_key_lists_roles_over_raw_http_and_revoke_makes_it_401() -> Re
     assert!(ok, "api-key list with --api-key: {stderr}");
     assert!(!listing.contains(&key), "{listing}");
     let parsed: serde_json::Value = serde_json::from_str(&listing)?;
-    let id = parsed["items"][0]["id"]
+    let id = parsed[0]["id"]
         .as_str()
         .expect("one key")
         .to_string();
