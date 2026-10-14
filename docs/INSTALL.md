@@ -660,7 +660,7 @@ manifest expects.
 Per channel instance that reaches a third-party system through the broker, mint its **tunnel/broker token** through the
 coordinator (this path enforces the channel type's `allowed_entries`, unlike `mint-workload-token`). This is **not** the
 channel session credential the adapter uses to authenticate to the coordinator; that one is minted when you create the
-instance (see "Create a channel instance and its session credential" below):
+instance (see "Create a channel instance and its session credential" above):
 
 ```bash
 kubeclaw-admin channel-token mint \

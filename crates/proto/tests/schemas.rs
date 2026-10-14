@@ -1,3 +1,5 @@
+#![cfg(feature = "schemas")]
+
 use kubeclaw_proto::{validate, SchemaKind};
 use serde_json::json;
 

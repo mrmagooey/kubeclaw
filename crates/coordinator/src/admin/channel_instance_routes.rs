@@ -176,18 +176,24 @@ async fn stored_with_credential(
     }
     // A channel instance with no role bound to it has an empty ceiling: every one of its users gets no tools.
     // Only the PUT asks for this; GET and rotate return the plain stored shape.
-    if warn_unbound
-        && !rbac::channel_instance_has_binding(&state.pool, id)
-            .await
-            .map_err(|_| AdminError::internal())?
-    {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert(
-                "warnings".to_string(),
-                serde_json::json!([
-                    "no role is bound to this channel instance: its users get no tools"
-                ]),
-            );
+    // The warning is advisory and runs AFTER the write: if this query fails, log it and answer without warnings. A 500 here
+    // would lose the one-time credential of a create that already succeeded.
+    if warn_unbound {
+        match rbac::channel_instance_has_binding(&state.pool, id).await {
+            Ok(false) => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "warnings".to_string(),
+                        serde_json::json!([
+                            "no role is bound to this channel instance: its users get no tools"
+                        ]),
+                    );
+                }
+            }
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!(instance = %id, error = %e, "could not check role bindings for the unbound-instance warning");
+            }
         }
     }
     Ok(body)
