@@ -249,4 +249,4 @@ cluster is needed or touched.
     builtin-git: PASS
     git-cli: PASS
 
-Row of the §6 table that applies: 2. Guide §17 wording therefore: the `git-fetch-with-cli` setting is not needed for the public forge (cargo's built-in git client fetched it anonymously), so keep one sentence recommending it only for private mirrors and authenticated remotes.
+Row of the §6 table that applies: 2, **provisionally**. This run was made from a LAN host: `forge.example` resolved to 192.0.2.33 (RFC1918), so the PASS proves only LAN reachability. The reporter's 401 may come from the external path (e.g. a reverse proxy in front of the forge), which this run cannot see. The maintainer must rerun `scripts/verify-consumer.sh --tag v0.1.0` from an external network after publishing, before closing #41. Guide §17 wording meanwhile: the `git-fetch-with-cli` setting was not needed from the LAN, so say it is recommended for private mirrors and authenticated remotes, and note that it is unverified from outside until the external rerun.
