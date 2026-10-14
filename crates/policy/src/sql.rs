@@ -171,14 +171,12 @@ impl ChannelTrust {
 
 /// U6: the deny reason when the channel's own ceiling granted a permission but the trust cap removed it. Both texts contain
 /// their role name, so `reason.contains("unverified-ceiling")` assertions elsewhere stay valid.
-fn cap_denial(trust: ChannelTrust, verb: Verb, resource: &str) -> String {
+fn cap_denial(trust: ChannelTrust, role: &str, verb: Verb, resource: &str) -> String {
     match trust {
-        ChannelTrust::Attested => format!(
-            "channel is adapter-attested; attested-ceiling does not permit {verb:?} on {resource}"
-        ),
-        _ => format!(
-            "channel is unverified; unverified-ceiling does not permit {verb:?} on {resource}"
-        ),
+        ChannelTrust::Attested => {
+            format!("channel is adapter-attested; {role} does not permit {verb:?} on {resource}")
+        }
+        _ => format!("channel is unverified; {role} does not permit {verb:?} on {resource}"),
     }
 }
 
@@ -230,6 +228,20 @@ impl SqlPolicyEngine {
         .fetch_optional(&self.pool)
         .await
         .map_err(Into::into)
+    }
+
+    /// Forgejo #5: the instance's own `ceiling_role` override (migration
+    /// 0041), `None` when unset or the instance is unknown.
+    async fn load_channel_ceiling_override(
+        &self,
+        channel_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let role: Option<Option<String>> =
+            sqlx::query_scalar("SELECT ceiling_role FROM channel_instance WHERE id = $1")
+                .bind(channel_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(role.flatten())
     }
 
     /// U1/U4: the named cap role's (`unverified-ceiling` / `attested-ceiling`) own permissions, read by name
@@ -382,10 +394,17 @@ impl PolicyEngine for SqlPolicyEngine {
                 is_schedule_self_resource(resource) && has_exact_grant(&raw, req.verb, resource);
             let trust = channel_trust(verification.as_deref());
             match trust.ceiling_role() {
-                Some(role) if !exempt => {
-                    let restricted = self.load_ceiling_role(role).await?;
+                Some(install_wide) if !exempt => {
+                    // Per-instance override applies exactly where the
+                    // install-wide cap does (none / adapter_attested);
+                    // Verified channels never reach this arm.
+                    let role = self
+                        .load_channel_ceiling_override(&channel.0)
+                        .await?
+                        .unwrap_or_else(|| install_wide.to_string());
+                    let restricted = self.load_ceiling_role(&role).await?;
                     let capped = PermissionSet::effective(&raw, Some(&restricted));
-                    (Some(capped), Some((raw, trust)))
+                    (Some(capped), Some((raw, trust, role)))
                 }
                 _ => (Some(raw), None),
             }
@@ -400,7 +419,7 @@ impl PolicyEngine for SqlPolicyEngine {
             Decision::Deny {
                 reason: format!("principal has no grant for {:?} on {resource}", req.verb),
             }
-        } else if let Some((raw_ceiling, trust)) = &capped_from {
+        } else if let Some((raw_ceiling, trust, cap_role)) = &capped_from {
             // U6: distinguish "the channel's OWN ceiling never granted
             // this" from "the channel's ceiling granted it, but the
             // unverified-channel cap removed it" -- recompute what the
@@ -409,7 +428,7 @@ impl PolicyEngine for SqlPolicyEngine {
             let pre_cap_effective = PermissionSet::effective(&user_grants, Some(raw_ceiling));
             if pre_cap_effective.allows(req.verb, resource) {
                 Decision::Deny {
-                    reason: cap_denial(*trust, req.verb, resource),
+                    reason: cap_denial(*trust, cap_role, req.verb, resource),
                 }
             } else {
                 Decision::Deny {
@@ -532,12 +551,22 @@ mod tests {
 
     #[test]
     fn the_deny_text_names_the_cap_role_that_removed_the_grant() {
-        let a = cap_denial(ChannelTrust::Attested, Verb::Invoke, "tool:x");
+        let a = cap_denial(
+            ChannelTrust::Attested,
+            "attested-ceiling",
+            Verb::Invoke,
+            "tool:x",
+        );
         assert_eq!(
             a,
             "channel is adapter-attested; attested-ceiling does not permit Invoke on tool:x"
         );
-        let u = cap_denial(ChannelTrust::Unverified, Verb::Invoke, "tool:x");
+        let u = cap_denial(
+            ChannelTrust::Unverified,
+            "unverified-ceiling",
+            Verb::Invoke,
+            "tool:x",
+        );
         assert_eq!(
             u,
             "channel is unverified; unverified-ceiling does not permit Invoke on tool:x"

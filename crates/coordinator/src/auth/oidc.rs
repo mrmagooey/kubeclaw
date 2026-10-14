@@ -51,6 +51,30 @@ const KEYLESS_REFETCH_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// default that could silently change under a dependency bump.
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
+/// Why `OidcVerifier::verify` refused (issue #25). The class decides the wire code the
+/// adapter sees; the text is operator-log detail only and never contains the token.
+#[derive(Debug)]
+pub enum OidcVerifyError {
+    /// The token was well formed and signed correctly but `exp` has passed.
+    Expired(String),
+    /// The token itself is bad: malformed, no/unknown `kid`, bad signature, wrong
+    /// `iss`/`aud`, missing required claims.
+    Invalid(String),
+    /// Verification could not be attempted or finished: the JWKS fetch failed or timed out,
+    /// or the key set held an unusable key. Not the token holder's fault.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for OidcVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Expired(m) | Self::Invalid(m) | Self::Unavailable(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for OidcVerifyError {}
+
 /// A verified OIDC ID token's claims, in this system's own vocabulary.
 /// Field names deliberately match
 /// `kubeclaw_store::identity::VerifiedOidcIdentity` (`issuer`, `subject`,
@@ -170,9 +194,9 @@ impl OidcVerifier {
     /// key does not sanction. Every error below describes *why*
     /// verification failed -- never the token itself, which must never be
     /// logged.
-    pub async fn verify(&self, id_token: &str) -> anyhow::Result<OidcClaims> {
+    pub async fn verify(&self, id_token: &str) -> Result<OidcClaims, OidcVerifyError> {
         let header = jsonwebtoken::decode_header(id_token)
-            .map_err(|e| anyhow::anyhow!("decoding token header: {e}"))?;
+            .map_err(|e| OidcVerifyError::Invalid(format!("decoding token header: {e}")))?;
         let kid = header.kid.as_deref();
         let (jwk, from_cache) = self.key_for(kid).await?;
         match validate_token(id_token, &jwk, &self.issuer, &self.audience) {
@@ -180,10 +204,14 @@ impl OidcVerifier {
             // key" the way an unknown kid does, so after an IdP key rotation
             // it would fail against the stale cached sole key forever. Refetch
             // once (rate-limited) and retry once.
-            Err(first) if kid.is_none() && from_cache => match self.refetch_for_keyless().await {
-                Some(fresh) => validate_token(id_token, &fresh, &self.issuer, &self.audience),
-                None => Err(first),
-            },
+            Err(first)
+                if kid.is_none() && from_cache && !matches!(first, OidcVerifyError::Expired(_)) =>
+            {
+                match self.refetch_for_keyless().await {
+                    Some(fresh) => validate_token(id_token, &fresh, &self.issuer, &self.audience),
+                    None => Err(first),
+                }
+            }
             other => other,
         }
     }
@@ -213,7 +241,7 @@ impl OidcVerifier {
     /// is exactly the drift a M2b capability shipped and review caught: it
     /// would let a caller holding a bad-but-known-kid token force a broker
     /// round trip on every single attempt.
-    async fn key_for(&self, kid: Option<&str>) -> anyhow::Result<(Jwk, bool)> {
+    async fn key_for(&self, kid: Option<&str>) -> Result<(Jwk, bool), OidcVerifyError> {
         {
             let cached = self.jwks.read().await;
             if let Some(set) = cached.as_ref() {
@@ -229,17 +257,21 @@ impl OidcVerifier {
         found.map(|j| (j, false))
     }
 
-    async fn fetch_jwks(&self) -> anyhow::Result<JwkSet> {
+    async fn fetch_jwks(&self) -> Result<JwkSet, OidcVerifyError> {
         self.http
             .get(&self.broker_jwks_url)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("fetching JWKS through the broker: {e}"))?
+            .map_err(|e| {
+                OidcVerifyError::Unavailable(format!("fetching JWKS through the broker: {e}"))
+            })?
             .error_for_status()
-            .map_err(|e| anyhow::anyhow!("broker rejected the JWKS fetch: {e}"))?
+            .map_err(|e| {
+                OidcVerifyError::Unavailable(format!("broker rejected the JWKS fetch: {e}"))
+            })?
             .json::<JwkSet>()
             .await
-            .map_err(|e| anyhow::anyhow!("parsing JWKS response: {e}"))
+            .map_err(|e| OidcVerifyError::Unavailable(format!("parsing JWKS response: {e}")))
     }
 }
 
@@ -251,22 +283,23 @@ fn is_encryption_key(k: &Jwk) -> bool {
 /// token with no `kid` -- the JWKS's only signing key. A keyless token
 /// against a multi-key set is refused rather than tried key by key: which
 /// key signed it would be a guess.
-fn select_jwk<'a>(set: &'a JwkSet, kid: Option<&str>) -> anyhow::Result<&'a Jwk> {
+fn select_jwk<'a>(set: &'a JwkSet, kid: Option<&str>) -> Result<&'a Jwk, OidcVerifyError> {
     match kid {
         Some(kid) => set
             .find(kid)
             .filter(|k| !is_encryption_key(k))
             // The kid is attacker-supplied: not echoed into the error.
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id")),
+            .ok_or_else(|| OidcVerifyError::Invalid("unknown signing key id".to_string())),
         None => {
             let mut signing = set.keys.iter().filter(|k| !is_encryption_key(k));
             match (signing.next(), signing.next()) {
                 (Some(only), None) => Ok(only),
-                (None, _) => Err(anyhow::anyhow!(
-                    "token header carries no kid and the JWKS holds no signing key"
+                (None, _) => Err(OidcVerifyError::Unavailable(
+                    "token header carries no kid and the JWKS holds no signing key".to_string(),
                 )),
-                _ => Err(anyhow::anyhow!(
+                _ => Err(OidcVerifyError::Invalid(
                     "token header carries no kid and the JWKS holds more than one signing key"
+                        .to_string(),
                 )),
             }
         }
@@ -279,15 +312,15 @@ fn select_jwk<'a>(set: &'a JwkSet, kid: Option<&str>) -> anyhow::Result<&'a Jwk>
 /// become an accepted algorithm. This, never the token header, decides how a
 /// token is verified (the header is attacker-controlled: trusting it is the
 /// classic alg-confusion hole).
-fn jwk_algorithm(jwk: &Jwk) -> anyhow::Result<Algorithm> {
+fn jwk_algorithm(jwk: &Jwk) -> Result<Algorithm, OidcVerifyError> {
     let derived = match &jwk.algorithm {
         AlgorithmParameters::RSA(_) => Algorithm::RS256,
         AlgorithmParameters::EllipticCurve(ec) if ec.curve == EllipticCurve::P256 => {
             Algorithm::ES256
         }
         _ => {
-            return Err(anyhow::anyhow!(
-                "signing key type is not supported (RSA or P-256 EC only)"
+            return Err(OidcVerifyError::Unavailable(
+                "signing key type is not supported (RSA or P-256 EC only)".to_string(),
             ))
         }
     };
@@ -299,9 +332,9 @@ fn jwk_algorithm(jwk: &Jwk) -> anyhow::Result<Algorithm> {
         KeyAlgorithm::PS256 => Algorithm::PS256,
         KeyAlgorithm::ES256 => Algorithm::ES256,
         other => {
-            return Err(anyhow::anyhow!(
+            return Err(OidcVerifyError::Unavailable(format!(
                 "signing key algorithm {other} is not supported"
-            ))
+            )))
         }
     };
     // A declared alg must fit the key material (PS256 on an EC key is nonsense).
@@ -312,9 +345,9 @@ fn jwk_algorithm(jwk: &Jwk) -> anyhow::Result<Algorithm> {
     if fits {
         Ok(declared)
     } else {
-        Err(anyhow::anyhow!(
+        Err(OidcVerifyError::Unavailable(format!(
             "signing key algorithm {declared:?} does not match its key type"
-        ))
+        )))
     }
 }
 
@@ -324,18 +357,18 @@ fn validate_token(
     jwk: &Jwk,
     issuer: &str,
     audience: &str,
-) -> anyhow::Result<OidcClaims> {
+) -> Result<OidcClaims, OidcVerifyError> {
     let header = jsonwebtoken::decode_header(id_token)
-        .map_err(|e| anyhow::anyhow!("decoding token header: {e}"))?;
+        .map_err(|e| OidcVerifyError::Invalid(format!("decoding token header: {e}")))?;
     let key_alg = jwk_algorithm(jwk)?;
     if header.alg != key_alg {
-        return Err(anyhow::anyhow!(
+        return Err(OidcVerifyError::Invalid(format!(
             "token header algorithm {:?} does not match the signing key's {key_alg:?}",
             header.alg
-        ));
+        )));
     }
-    let decoding_key =
-        DecodingKey::from_jwk(jwk).map_err(|e| anyhow::anyhow!("building a decoding key: {e}"))?;
+    let decoding_key = DecodingKey::from_jwk(jwk)
+        .map_err(|e| OidcVerifyError::Unavailable(format!("building a decoding key: {e}")))?;
 
     let mut validation = Validation::new(key_alg);
     validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
@@ -349,7 +382,13 @@ fn validate_token(
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
 
     let data = jsonwebtoken::decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
-        .map_err(|e| anyhow::anyhow!("token verification failed: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("token verification failed: {e}");
+            match e.kind() {
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature => OidcVerifyError::Expired(msg),
+                _ => OidcVerifyError::Invalid(msg),
+            }
+        })?;
 
     Ok(OidcClaims {
         issuer: data.claims.iss,
@@ -454,7 +493,7 @@ mod tests {
         format!("{header}.{payload}.{}", B64.encode(signature))
     }
 
-    fn check(token: &str, jwk: &Jwk) -> anyhow::Result<OidcClaims> {
+    fn check(token: &str, jwk: &Jwk) -> Result<OidcClaims, OidcVerifyError> {
         validate_token(token, jwk, ISS, AUD)
     }
 
@@ -527,7 +566,9 @@ mod tests {
     fn es256_header_against_an_rsa_key_is_refused() {
         let k = rsa_key();
         let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
-        let err = check(&ec_token(), &jwk).unwrap_err().to_string();
+        let typed = check(&ec_token(), &jwk).unwrap_err();
+        assert!(matches!(typed, OidcVerifyError::Invalid(_)), "{typed:?}");
+        let err = typed.to_string();
         assert!(err.contains("does not match"), "{err}");
     }
 
@@ -548,6 +589,26 @@ mod tests {
         let oct: Jwk =
             serde_json::from_value(serde_json::json!({"kty":"oct","k":"c2VjcmV0"})).unwrap();
         assert!(jwk_algorithm(&oct).is_err());
+        // An unusable signing key is the operator's/IdP's fault, not the token's.
+        assert!(matches!(
+            jwk_algorithm(&oct),
+            Err(OidcVerifyError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn expired_token_is_typed_expired() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
+        let pem = k.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        let mut c = claims();
+        c["exp"] = serde_json::json!(1_000_000_000u64);
+        let token = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &c, &key).unwrap();
+        assert!(matches!(
+            check(&token, &jwk),
+            Err(OidcVerifyError::Expired(_))
+        ));
     }
 
     #[test]
@@ -576,7 +637,9 @@ mod tests {
         }))
         .unwrap();
         let set = JwkSet { keys: vec![enc] };
-        let err = select_jwk(&set, Some("e")).unwrap_err().to_string();
+        let typed = select_jwk(&set, Some("e")).unwrap_err();
+        assert!(matches!(typed, OidcVerifyError::Invalid(_)), "{typed:?}");
+        let err = typed.to_string();
         assert_eq!(err, "unknown signing key id", "kid must not be echoed");
     }
 

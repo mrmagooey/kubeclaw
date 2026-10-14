@@ -310,6 +310,15 @@ type SessionStream = Pin<Box<dyn Stream<Item = Result<CoordinatorMsg, Status>> +
 impl ChannelService for FakeCoordinator {
     type SessionStream = SessionStream;
 
+    async fn history(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::HistoryResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "History is not part of this fake",
+        ))
+    }
+
     async fn session(
         &self,
         request: Request<Streaming<ChannelMsg>>,
@@ -526,6 +535,7 @@ async fn handle_inbound(
             .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
                 turn_id: turn_id.clone(),
                 conversation_ref: inb.conversation_ref.clone(),
+                ..Default::default()
             }))))
             .await;
         let _ = tx
@@ -613,6 +623,7 @@ async fn handle_inbound(
             .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
                 turn_id: "conformance-forced-drop".to_string(),
                 conversation_ref: inb.conversation_ref.clone(),
+                ..Default::default()
             }))))
             .await;
         return true;
@@ -657,6 +668,7 @@ async fn handle_inbound(
         .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
             turn_id: turn_id.clone(),
             conversation_ref: inb.conversation_ref.clone(),
+            ..Default::default()
         }))))
         .await
         .is_ok();

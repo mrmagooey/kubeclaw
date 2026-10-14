@@ -441,6 +441,7 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
 
     let id_token = login_via_dex(&client, &dex_base, &web_base, "conv-identity-1")
         .context("driving the OIDC Authorization Code + PKCE flow against the real Dex")?;
+    let logged_in_at = std::time::Instant::now();
 
     // First message: no grants exist for this subject yet, so this is what
     // JIT-provisions the zero-grant `user` row (identity::
@@ -557,9 +558,42 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
         "a tampered token must never reach the capability or resolve the real principal: {bad_done:?}"
     );
     assert!(
-        bad_text.contains("verified identity"),
-        "a tampered token must be rejected with the fail-closed message, never silently \
+        bad_text.contains("identity_invalid"),
+        "a tampered token must be rejected with the typed `identity_invalid` code, never silently \
          downgraded to anonymous: {bad_done:?}"
+    );
+
+    // Issue #25: the SAME genuine token, once past `exp` plus the verifier's 60 s clock-skew leeway, is refused as
+    // `identity_expired` (not `identity_invalid`), so the adapter can ask the user to sign in again. Dex issues 3-minute
+    // ID tokens (e2e/manifests/dex.yaml); this waits out the remainder.
+    let expired_after = Duration::from_secs(3 * 60 + 60 + 30);
+    if let Some(remaining) = expired_after.checked_sub(logged_in_at.elapsed()) {
+        std::thread::sleep(remaining);
+    }
+    let expired_resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        "conv-identity-1",
+        "CALL_TOOL:echo__echo:{\"text\":\"should-not-run-expired\"}",
+        "turn-identity-expired",
+    )?;
+    let expired_body = expired_resp
+        .text()
+        .context("reading expired-token SSE body")?;
+    let expired_events = parse_sse_events(&expired_body);
+    let expired_done = expired_events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events for the expired-token call: {expired_body}"));
+    let expired_text = expired_done["text"].as_str().unwrap_or_default();
+    let expired_error = expired_done["error"].as_str().unwrap_or_default();
+    assert!(
+        !expired_text.contains("should-not-run-expired"),
+        "an expired token must never reach the capability: {expired_done:?}"
+    );
+    assert!(
+        format!("{expired_text}{expired_error}").contains("identity_expired"),
+        "an expired ID token must surface `identity_expired` to the adapter: {expired_done:?}"
     );
 
     Ok(())

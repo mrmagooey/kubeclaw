@@ -74,7 +74,7 @@ pub(crate) struct CreateBindingResponse {
     warnings: Vec<String>,
     /// The trust-cap role the warnings were computed against (`unverified-ceiling` / `attested-ceiling`); omitted with no warnings.
     #[serde(skip_serializing_if = "Option::is_none")]
-    ceiling: Option<&'static str>,
+    ceiling: Option<String>,
 }
 
 /// U5: informational only -- U2's authorize()-time cap is the actual
@@ -103,24 +103,30 @@ pub(crate) async fn ceiling_cap_warnings(
     role_name: &str,
     subject_kind: &str,
     subject: &str,
-) -> anyhow::Result<(Vec<String>, Option<&'static str>)> {
+) -> anyhow::Result<(Vec<String>, Option<String>)> {
     if subject_kind != "channel_instance" {
         return Ok((Vec::new(), None));
     }
-    let verification: Option<String> = sqlx::query_scalar(
-        "SELECT cm.verification FROM channel_instance ci \
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT cm.verification, ci.ceiling_role FROM channel_instance ci \
          JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
     )
     .bind(subject)
     .fetch_optional(pool)
     .await?;
-    let Some(cap_role) = channel_trust(verification.as_deref()).ceiling_role() else {
+    let (verification, override_role) = match row {
+        Some((v, o)) => (Some(v), o),
+        None => (None, None),
+    };
+    let Some(install_wide) = channel_trust(verification.as_deref()).ceiling_role() else {
         return Ok((Vec::new(), None)); // Verified: no cap, no warnings
     };
+    // Forgejo #5: the instance's own override, when set, is the cap.
+    let cap_role = override_role.unwrap_or_else(|| install_wide.to_string());
     let Some(role) = rbac::get_role(pool, role_name).await? else {
         return Ok((Vec::new(), None));
     };
-    let restricted_set = match rbac::get_role(pool, cap_role).await? {
+    let restricted_set = match rbac::get_role(pool, &cap_role).await? {
         Some(restricted) => escalation::to_permission_set(&restricted.permissions),
         None => PermissionSet(Vec::new()),
     };

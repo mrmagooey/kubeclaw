@@ -264,16 +264,22 @@ impl MatrixVerifier {
     /// alone even once encoded, and why this check exists as a second,
     /// independent line of defense rather than relying on the encoder
     /// alone.
-    pub async fn verify(&self, claim: &MatrixClaim<'_>, event_id: &str) -> anyhow::Result<()> {
+    pub async fn verify(
+        &self,
+        claim: &MatrixClaim<'_>,
+        event_id: &str,
+    ) -> Result<(), MatrixVerifyError> {
         if is_unsafe_path_segment(claim.room_id) {
-            anyhow::bail!(
+            return Err(MatrixVerifyError::Invalid(
                 "room_id is empty or a dot-segment; refusing to build a request path from it"
-            );
+                    .to_string(),
+            ));
         }
         if is_unsafe_path_segment(event_id) {
-            anyhow::bail!(
+            return Err(MatrixVerifyError::Invalid(
                 "event_id is empty or a dot-segment; refusing to build a request path from it"
-            );
+                    .to_string(),
+            ));
         }
 
         let url = format!(
@@ -285,39 +291,67 @@ impl MatrixVerifier {
 
         let mut request = self.http.get(&url);
         if let Some(keyring) = &self.keyring {
-            let token = keyring.mint(
-                "coordinator",
-                "coordinator",
-                &[CredentialId(MATRIX_VERIFY_CREDENTIAL.to_string())],
-                TOKEN_TTL,
-            )?;
+            let token = keyring
+                .mint(
+                    "coordinator",
+                    "coordinator",
+                    &[CredentialId(MATRIX_VERIFY_CREDENTIAL.to_string())],
+                    TOKEN_TTL,
+                )
+                .map_err(|e| {
+                    MatrixVerifyError::Unavailable(format!("minting the broker token: {e}"))
+                })?;
             request = request.header(kubeclaw_proto::TOKEN_HEADER, token);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("fetching matrix event through the broker: {e}"))?;
+        let response = request.send().await.map_err(|e| {
+            MatrixVerifyError::Unavailable(format!("fetching matrix event through the broker: {e}"))
+        })?;
         // Not `error_for_status()`: that only flags 4xx/5xx, and with
         // redirects disabled (`new`'s doc comment) a 3xx now comes back as
         // this response directly rather than being followed -- it must be
         // treated as a failure too, not silently accepted as if `.json()`
         // below would ever produce a matrix event from it.
         if !response.status().is_success() {
-            anyhow::bail!(
+            let msg = format!(
                 "broker/homeserver responded with a non-success status: {}",
                 response.status()
             );
+            // The homeserver saying "no such event" is about the claim; any other status is the
+            // path to the homeserver misbehaving.
+            return Err(if response.status() == reqwest::StatusCode::NOT_FOUND {
+                MatrixVerifyError::Invalid(msg)
+            } else {
+                MatrixVerifyError::Unavailable(msg)
+            });
         }
-        let event: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("parsing matrix event response: {e}"))?;
+        let event: serde_json::Value = response.json().await.map_err(|e| {
+            MatrixVerifyError::Unavailable(format!("parsing matrix event response: {e}"))
+        })?;
 
-        check_event(&event, claim, now_ms())
-            .map_err(|reject| anyhow::anyhow!("matrix event check failed: {reject:?}"))
+        check_event(&event, claim, now_ms()).map_err(|reject| {
+            MatrixVerifyError::Invalid(format!("matrix event check failed: {reject:?}"))
+        })
     }
 }
+
+/// Why `MatrixVerifier::verify` refused (issue #25): the claim is bad, or the check could
+/// not be completed. Text is operator-log detail only.
+#[derive(Debug)]
+pub enum MatrixVerifyError {
+    Invalid(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for MatrixVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::Unavailable(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for MatrixVerifyError {}
 
 #[cfg(test)]
 mod check_event_tests {

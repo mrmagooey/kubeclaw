@@ -5,6 +5,44 @@ service ChannelService {
   // Named Session, not Connect: tonic generates a `connect(dst)` client
   // constructor, and an rpc named Connect collides with it (E0592).
   rpc Session(stream ChannelMsg) returns (stream CoordinatorMsg);
+
+  // Reads one of this instance's conversation transcripts (user and assistant messages only). Unary. Metadata:
+  // `x-kubeclaw-channel-credential` AND `x-kubeclaw-channel-instance` (the instance the credential belongs to);
+  // either missing or not matching -> UNAUTHENTICATED. A conversation that does not exist for this instance, or that
+  // belongs to another instance, -> NOT_FOUND (the same status, so existence is not an oracle).
+  rpc History(HistoryRequest) returns (HistoryResponse);
+}
+
+message HistoryRequest {
+  // The adapter's own conversation_ref, as sent on `Inbound`.
+  string conversation_ref = 1;
+  // Opaque cursor: the `next_before` of a previous response. Empty = start from the newest message.
+  string before = 2;
+  // Page size. 0 = 50 (default); above 200 is clamped to 200.
+  uint32 limit = 3;
+}
+
+message HistoryResponse {
+  // Oldest first within the page. Pages walk backwards in time via `before`.
+  // A page may hold fewer than `limit` messages (tool-only rows are skipped): page on `next_before`, never on the count.
+  repeated HistoryMessage messages = 1;
+  // Pass as `before` for the next older page; empty when there are no older messages.
+  string next_before = 2;
+}
+
+message HistoryMessage {
+  // Stable per message; opaque to the adapter.
+  string id = 1;
+  // "user" or "assistant". A "user" row with an empty `native_identity` is NOT necessarily typed by a user: it is a scheduler- or
+  // system-originated prompt the model saw, or a row stored before this field existed.
+  string role = 2;
+  string text = 3;
+  // Unix epoch milliseconds, on the coordinator's clock.
+  int64 ts = 4;
+  // User messages: the sender's `Inbound.native_identity` as the adapter supplied it. Empty for assistant messages
+  // (and for user messages stored before this field existed).
+  string native_identity = 5;
+  repeated AttachmentRef attachments = 6;
 }
 
 message AttachmentRef {
@@ -96,6 +134,7 @@ message Inbound {
   repeated AttachmentRef attachments = 4;
   string reply_to = 5;
   string idempotency_key = 6;
+  // Unix epoch milliseconds, on the adapter's clock. Carried on the wire but not read by the coordinator today.
   int64 ts = 7;
   bytes signed_payload = 8;
   SignedRequest signed_request = 9;   // new, additive (proto3 field addition is wire-compatible)
@@ -109,11 +148,15 @@ message Inbound {
   string native_message_id = 13;
 }
 
+// RESERVED: the coordinator reads and discards `Ack`; it has no effect today. Its semantics (rendered vs durable,
+// repeated, redelivered) are undefined and may be given later, so do not rely on any behaviour.
 message Ack {
   string turn_id = 1;
   string native_message_id = 2;
 }
 
+// RESERVED: the coordinator reads and discards an adapter-sent `Error`; it has no effect today. (The `Error` inside
+// `OutboundEnd` is a different use: coordinator to adapter, and it is honoured by adapters.)
 message Error {
   string code = 1;
   string message = 2;
@@ -129,7 +172,32 @@ message ChannelMsg {
   }
 }
 
-message OutboundStart { string turn_id = 1; string conversation_ref = 2; }
+// Where an `OutboundStart` came from.
+enum OutboundOrigin {
+  ORIGIN_UNSPECIFIED = 0;
+  // A reply to an Inbound this session sent; `idempotency_key` / `native_message_id` echo that Inbound's.
+  ORIGIN_REPLY = 1;
+  // Not a reply to any Inbound (a scheduled or background follow-up, a task delivery). Key and native id are empty.
+  ORIGIN_UNSOLICITED = 2;
+}
+
+// Sent when the coordinator ACCEPTS a message (including one that is queued behind a running turn), or starts an
+// unsolicited turn. It is NOT a "running" signal: a queued message gets its Start immediately and may later end with
+// an error (for example `duplicate_delivery` or `turn_cancelled`) without ever having run.
+//
+// Correlate a Start with its Inbound by `idempotency_key` (and `native_message_id`), never by arrival order.
+message OutboundStart {
+  string turn_id = 1;
+  string conversation_ref = 2;
+  // The originating Inbound's `idempotency_key`, verbatim, for ORIGIN_REPLY. Empty for ORIGIN_UNSOLICITED, and for a
+  // reply to an Inbound that carried no key.
+  string idempotency_key = 3;
+  // The originating Inbound's `native_message_id`, verbatim, for ORIGIN_REPLY. Empty otherwise.
+  string native_message_id = 4;
+  OutboundOrigin origin = 5;
+  // True when the message was accepted but is waiting behind a running turn on the same conversation.
+  bool queued = 6;
+}
 message OutboundChunk { string turn_id = 1; string text_delta = 2; }
 // A web link a tool reported the turn consulted.
 //
@@ -158,6 +226,7 @@ message OutboundEnd {
   // citations.
   repeated Link consulted_links = 5;
 }
+// RESERVED: the coordinator never sends `Presence` today and an adapter may ignore it; no effect.
 message Presence { string conversation_ref = 1; bool typing = 2; }
 
 // Ask the adapter to delete one message it previously delivered as an Inbound. Best-effort; the coordinator never
@@ -174,5 +243,28 @@ message CoordinatorMsg {
     OutboundEnd outbound_end = 3;
     Presence presence = 4;
     Redact redact = 5;
+    // Sent exactly once, as the FIRST frame, after a good Register. Clients
+    // that do not know this variant can ignore it.
+    Registered registered = 6;
   }
+}
+
+// The coordinator's acknowledgement of a Register.
+message Registered {
+  string instance_id = 1;
+  // The instance's verification scheme as stored ("none", "oidc_jwt",
+  // "adapter_attested", "signed_webhook", "matrix_event").
+  string verification = 2;
+  // The features the coordinator will use for this session (what Register declared).
+  Features effective_features = 3;
+  Limits limits = 4;
+  string server_version = 5;
+  // The instance's operator-supplied `config` object, serialized as JSON ("{}" when absent).
+  string config_json = 6;
+}
+
+message Limits {
+  uint32 max_attachment_bytes = 1;
+  uint32 max_pending_per_conversation = 2;
+  uint32 outbound_buffer_frames = 3;
 }

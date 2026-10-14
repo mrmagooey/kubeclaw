@@ -16,7 +16,7 @@ type Reply = Result<CoordinatorMsg, Status>;
 /// for a channel that never reconnects would leak memory forever; this caps
 /// it. Not sized from measurement -- raise it if a real workload needs more
 /// in-flight turns than this per disconnected instance.
-const MAX_PENDING_PER_INSTANCE: usize = 256;
+pub const MAX_PENDING_PER_INSTANCE: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteOutcome {
@@ -652,6 +652,7 @@ mod tests {
             OutboundStart {
                 turn_id: "t1".to_string(),
                 conversation_ref: "conv-1".to_string(),
+                ..Default::default()
             },
         );
         assert_eq!(start_outcome, RouteOutcome::Delivered);

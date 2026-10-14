@@ -12,8 +12,8 @@ use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
     ChannelServiceImpl, CANCEL_ACK_TEXT, CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE,
     CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE, DUPLICATE_DELIVERY_CODE,
-    NOTHING_TO_CANCEL_CODE, NOTHING_TO_CANCEL_MESSAGE, SETUP_FAILED_CODE, UNSUPPORTED_CONTROL_CODE,
-    UNSUPPORTED_CONTROL_MESSAGE,
+    IDENTITY_UNAVAILABLE_CODE, NOTHING_TO_CANCEL_CODE, NOTHING_TO_CANCEL_MESSAGE,
+    UNSUPPORTED_CONTROL_CODE, UNSUPPORTED_CONTROL_MESSAGE,
 };
 use kubeclaw_coordinator::turn::control::{Canceller, TurnCancel, TurnState};
 use kubeclaw_coordinator::turn::{TurnDeps, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE};
@@ -24,7 +24,7 @@ use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, Control, CoordinatorMsg, Features, Inbound,
-    OutboundEnd, OutboundStart, Register, SignedRequest,
+    OutboundEnd, OutboundOrigin, OutboundStart, Register, SignedRequest,
 };
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
@@ -405,7 +405,7 @@ fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
-            channel_type: "test".to_string(),
+            channel_type: format!("{instance_id}-type"),
             version: "0.0.0".to_string(),
             features: Some(Features {
                 streaming,
@@ -648,6 +648,7 @@ async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
     let mut inbound = client.session(req).await.unwrap().into_inner();
+    expect_registered(&mut inbound, "chan-1").await;
 
     let delivered = tokio::time::timeout(Duration::from_secs(5), inbound.message())
         .await
@@ -1111,8 +1112,22 @@ async fn connect_and_register(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
-    let stream = client.session(req).await.unwrap().into_inner();
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    expect_registered(&mut stream, instance_id).await;
     (tx, stream)
+}
+
+/// Consumes (and checks) the `Registered` frame every good Register is answered with first.
+async fn expect_registered(stream: &mut tonic::Streaming<CoordinatorMsg>, instance_id: &str) {
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("Registered must arrive promptly")
+        .expect("stream must not error")
+        .expect("stream must not end before Registered");
+    match first.payload {
+        Some(coordinator_msg::Payload::Registered(r)) => assert_eq!(r.instance_id, instance_id),
+        other => panic!("expected Registered first, got {other:?}"),
+    }
 }
 
 /// Row 1: `verification = oidc_jwt`, a valid OIDC token presented. The
@@ -1216,10 +1231,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
         let err = end.error.expect(
             "an absent signed_payload on a channel demanding oidc_jwt verification must be refused",
         );
-        assert!(
-            err.message.contains("verified identity"),
-            "the refusal should name the reason: {err:?}"
-        );
+        assert_eq!(err.code, "identity_invalid", "{err:?}");
         assert!(
             end.text.is_empty(),
             "the turn must never have run: {:?}",
@@ -1248,10 +1260,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
         let err = end
             .error
             .expect("an invalid signed_payload on a channel demanding verified identity must be refused, never fall back to anonymous");
-        assert!(
-            err.message.contains("verified identity"),
-            "the refusal should name the reason: {err:?}"
-        );
+        assert_eq!(err.code, "identity_invalid", "{err:?}");
         assert!(
             end.text.is_empty(),
             "the turn must never have run: {:?}",
@@ -1445,7 +1454,10 @@ async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() 
     ]]);
     let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
-    for signed_payload in [vec![], b"some-matrix-event-id".to_vec()] {
+    for (signed_payload, code) in [
+        (vec![], "identity_invalid"),
+        (b"some-matrix-event-id".to_vec(), "identity_unavailable"),
+    ] {
         let (tx, mut stream) = connect_and_register(addr, "chan-matrix", "cred").await;
         let end =
             send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", signed_payload))
@@ -1453,10 +1465,7 @@ async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() 
         let err = end
             .error
             .expect("a matrix_event channel with no MatrixVerifier configured must be refused");
-        assert!(
-            err.message.contains("verified identity"),
-            "the refusal should name the reason: {err:?}"
-        );
+        assert_eq!(err.code, code, "{err:?}");
         assert!(
             end.text.is_empty(),
             "the turn must never have run: {:?}",
@@ -1691,6 +1700,21 @@ async fn no_further_message_arrives(
     tokio::time::timeout(dur, stream.message()).await.is_err()
 }
 
+/// The explicit answer to a dropped replay (#14): a Start echoing the replay's own key (origin REPLY, not
+/// queued), then an End with `duplicate_delivery` on that Start's turn id.
+async fn expect_duplicate_pair(stream: &mut tonic::Streaming<CoordinatorMsg>, key: &str) {
+    let start = recv_start(stream).await;
+    assert_eq!(
+        start.idempotency_key, key,
+        "the Start echoes the replay's key"
+    );
+    assert_eq!(start.origin, OutboundOrigin::OriginReply as i32);
+    assert!(!start.queued);
+    let end = recv_end(stream).await;
+    assert_eq!(end.turn_id, start.turn_id, "the End is on the Start's turn");
+    assert_eq!(end.error.expect("coded").code, DUPLICATE_DELIVERY_CODE);
+}
+
 /// Row: the same `idempotency_key` delivered twice on a `none` channel
 /// starts exactly one turn -- the second delivery is acked by doing nothing
 /// further (M7). Control: two distinct keys each start their own turn, so
@@ -1739,9 +1763,10 @@ async fn the_same_idempotency_key_delivered_twice_starts_exactly_one_turn() {
     })
     .await
     .unwrap();
+    expect_duplicate_pair(&mut stream, "same-key").await;
     assert!(
         no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
-        "a duplicate delivery must be acked by doing nothing further -- no reject, no turn"
+        "a duplicate delivery gets exactly Start + End `duplicate_delivery` -- no turn, nothing more"
     );
     assert_eq!(
         user_message_count(&pool, "chan-dedupe", "conv-dup").await,
@@ -1871,30 +1896,26 @@ async fn two_concurrent_identical_deliveries_start_exactly_one_turn() {
         .unwrap();
     }
 
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let msg = stream
-                .message()
-                .await
-                .expect("stream must not error")
-                .expect("stream must not end before OutboundEnd");
-            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
-                return e;
-            }
-        }
-    })
-    .await
-    .expect("must receive a terminal message instead of hanging");
+    // The loser is answered Start + End `duplicate_delivery`; the winner runs. Their Ends may arrive in either order.
+    let (starts, ends) = collect(&mut stream, 2, 2).await;
+    assert!(starts.iter().all(|s| s.idempotency_key == "race-key"));
+    let (dup, won): (Vec<_>, Vec<_>) = ends.into_iter().partition(|e| {
+        e.error
+            .as_ref()
+            .is_some_and(|x| x.code == DUPLICATE_DELIVERY_CODE)
+    });
+    assert_eq!((dup.len(), won.len()), (1, 1));
     assert!(
-        first.error.is_none(),
+        won[0].error.is_none(),
         "the winner must succeed: {:?}",
-        first.error
+        won[0].error
     );
-    assert_eq!(first.text, "won the race");
+    assert_eq!(won[0].text, "won the race");
+    assert_ne!(dup[0].turn_id, won[0].turn_id);
 
     assert!(
         no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
-        "the loser of the race must be acked by doing nothing further, not a second reply"
+        "the loser gets only Start + End `duplicate_delivery`, not a second reply"
     );
     assert_eq!(
         user_message_count(&pool, "chan-race", "conv-race").await,
@@ -2125,6 +2146,7 @@ async fn a_turn_that_errors_never_releases_its_dedupe_key() {
     })
     .await
     .unwrap();
+    expect_duplicate_pair(&mut stream, "turn-err-key").await;
     assert!(
         no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
         "a redelivery of a key whose turn already started (and errored) must still be \
@@ -2449,7 +2471,7 @@ async fn the_per_owner_cap_and_the_key_cap_refuse_with_conversation_busy_and_rec
 }
 
 #[tokio::test]
-async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_terminal_end() {
+async fn duplicates_get_start_and_duplicate_end_and_never_hold_a_slot() {
     let (pool, _g) = test_pool().await;
     insert_channel(&pool, "chan-dup", "cred").await;
     link_identity_with_grants(&pool, "chan-dup", "alice-native", &[]).await;
@@ -2462,11 +2484,13 @@ async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_termin
         .await
         .unwrap();
 
-    // (1) An idle conversation + a recorded key: silent, no Start; the marker that follows
-    // IS the first message we see start.
+    // (1) An idle conversation + a recorded key: Start (the replay's key) + End `duplicate_delivery`;
+    // the marker that follows is the first turn that starts.
     send_in(&tx, dedupe_test_inbound("conv-1", "k-db", vec![])).await;
     send_in(&tx, dedupe_test_inbound("conv-1", "marker", vec![])).await;
+    expect_duplicate_pair(&mut stream, "k-db").await;
     let marker_start = recv_start(&mut stream).await;
+    assert_eq!(marker_start.idempotency_key, "marker");
     let snap = deps.turn_control.snapshot();
     assert_eq!(snap.len(), 1, "the DB duplicate never held a slot");
     assert_eq!(snap[0].turn_id, marker_start.turn_id);
@@ -2474,26 +2498,45 @@ async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_termin
     release.add_permits(1);
     assert!(recv_end(&mut stream).await.error.is_none());
 
-    // (2) In-memory duplicate of a RUNNING and of a QUEUED key: dropped silently.
+    // (2) In-memory duplicate of a RUNNING and of a QUEUED key: each answered Start + End.
     send_in(&tx, dedupe_test_inbound("conv-2", "r1", vec![])).await;
     send_in(&tx, dedupe_test_inbound("conv-2", "q1", vec![])).await;
     send_in(&tx, dedupe_test_inbound("conv-2", "r1", vec![])).await; // dup of running
     send_in(&tx, dedupe_test_inbound("conv-2", "q1", vec![])).await; // dup of queued
     send_in(&tx, dedupe_test_inbound("conv-2", "q2", vec![])).await; // positive control
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        ids.push(recv_start(&mut stream).await.turn_id);
-    }
+    let (starts, ends) = collect(&mut stream, 5, 2).await;
     let live: Vec<String> = deps
         .turn_control
         .snapshot()
         .into_iter()
         .map(|t| t.turn_id)
         .collect();
-    assert_eq!(live.len(), 3);
-    assert!(
-        ids.iter().all(|id| live.contains(id)),
-        "every Start that was sent belongs to an admitted turn: a duplicate emitted none"
+    assert_eq!(
+        live.len(),
+        3,
+        "r1, q1, q2 only: the duplicates hold no slot"
+    );
+    for e in &ends {
+        assert_eq!(
+            e.error.as_ref().expect("coded").code,
+            DUPLICATE_DELIVERY_CODE
+        );
+        assert!(!live.contains(&e.turn_id));
+        let s = starts
+            .iter()
+            .find(|s| s.turn_id == e.turn_id)
+            .expect("a Start per End");
+        assert!(s.idempotency_key == "r1" || s.idempotency_key == "q1");
+    }
+    let queued: Vec<&str> = starts
+        .iter()
+        .filter(|s| s.queued)
+        .map(|s| s.idempotency_key.as_str())
+        .collect();
+    assert_eq!(
+        queued,
+        vec!["q1", "q2"],
+        "behind the running r1, q1 and q2 are queued; r1 is not"
     );
     started.recv().await; // r1 (call #2)
 
@@ -2547,6 +2590,7 @@ async fn a_queued_message_is_not_recorded_seen_so_a_replay_after_a_restart_runs_
     let (tx2, mut stream2) = connect_and_register(addr2, "chan-restart", "cred").await;
     send_in(&tx2, dedupe_test_inbound("conv", "k1", vec![])).await; // started before: deduplicated
     send_in(&tx2, dedupe_test_inbound("conv", "k2", vec![])).await; // never started: runs
+    expect_duplicate_pair(&mut stream2, "k1").await;
     let end = recv_end(&mut stream2).await;
     assert_eq!(end.text, "replayed", "the replayed k2 ran");
     assert_eq!(
@@ -2850,6 +2894,7 @@ async fn cancel_ends_only_the_owners_turns_a_stranger_gets_nothing_to_cancel_and
     // (5) Positive control: alice's conversation works afterwards, and her replayed m2 is dropped.
     send_in(&tx, inbound_from("alice-native", "conv", "m2")).await; // a replay of a cancelled key
     send_in(&tx, inbound_from("alice-native", "conv", "after")).await;
+    expect_duplicate_pair(&mut stream, "m2").await;
     let after_start = recv_start(&mut stream).await;
     assert_eq!(started.recv().await, Some(3));
     release.add_permits(1);
@@ -2942,7 +2987,7 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
 
     // matrix_event and signed_webhook: refused as well, decided from the scheme alone. For EACH,
     // the positive control is the same Inbound with `control = NONE`: it is not refused as a cancel,
-    // it reaches verification and fails closed there (`turn_setup_failed`: no matrix verifier is
+    // it reaches verification and fails closed there (`identity_unavailable`: no matrix verifier is
     // configured; a signed_webhook delivery without a verifiable request is refused), which is what
     // proves the cancel refusal came from the scheme and not from a broken channel.
     //
@@ -2955,9 +3000,19 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
             ("x-timestamp".to_string(), "1700000000".to_string()),
         ]),
     };
-    for (instance, payload, signed_request) in [
-        ("chan-mx-c", b"$event".to_vec(), None),
-        ("chan-sw-c", vec![], Some(captured)),
+    for (instance, payload, signed_request, verify_code) in [
+        (
+            "chan-mx-c",
+            b"$event".to_vec(),
+            None,
+            IDENTITY_UNAVAILABLE_CODE,
+        ),
+        (
+            "chan-sw-c",
+            vec![],
+            Some(captured),
+            IDENTITY_UNAVAILABLE_CODE,
+        ),
     ] {
         let (tx2, mut stream2) = connect_and_register(addr, instance, "cred").await;
         let as_message = Inbound {
@@ -2968,7 +3023,7 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
         let control_none = collect(&mut stream2, 1, 1).await.1.remove(0);
         assert_eq!(
             coded(&control_none).0,
-            SETUP_FAILED_CODE,
+            verify_code,
             "{instance}: positive control, the message reaches verification"
         );
         let flipped = Inbound {
@@ -3265,10 +3320,751 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
     let e2 = recv_end(&mut stream).await;
     assert_eq!(
         coded(&e2).0,
-        "turn_setup_failed",
+        // (the fixture's second message is a matrix message with an empty payload, which is refused as invalid; what matters is that it
+        // got its own End at all)
+        "identity_invalid",
         "the next message of the session was sequenced after the cut-off, not held forever"
     );
     assert_ne!(e1.turn_id, e2.turn_id);
+}
+
+// ---------- Registered frame; first-frame and channel_type validation (#15, #16, #17, #21) ----------
+
+/// Opens a session whose first frame is `first`, returning the stream (no Registered consumed).
+async fn open_session_with(
+    addr: SocketAddr,
+    first: ChannelMsg,
+    credential: &str,
+) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(first).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
+    let stream = client.session(req).await.unwrap().into_inner();
+    (tx, stream)
+}
+
+#[tokio::test]
+async fn a_good_register_is_answered_first_with_registered_carrying_the_session_terms() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-reg", "cred").await;
+    sqlx::query(
+        "UPDATE channel_instance SET config = '{\"room\":\"ops\"}'::jsonb WHERE id = 'chan-reg'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+
+    let (_tx, mut stream) = open_session_with(addr, register_msg("chan-reg"), "cred").await;
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("Registered must arrive promptly")
+        .unwrap()
+        .expect("a frame");
+    let Some(coordinator_msg::Payload::Registered(r)) = first.payload else {
+        panic!("the first frame must be Registered, got {first:?}");
+    };
+    assert_eq!(r.instance_id, "chan-reg");
+    assert_eq!(r.verification, "none");
+    let features = r.effective_features.expect("effective features");
+    assert_eq!(features.max_message_bytes, 65_536);
+    assert!(!features.streaming);
+    let limits = r.limits.expect("limits");
+    assert_eq!(limits.max_attachment_bytes, 5 * 1024 * 1024);
+    assert_eq!(
+        limits.max_pending_per_conversation,
+        kubeclaw_coordinator::turn::control::MAX_QUEUED_PER_KEY as u32
+    );
+    assert_eq!(limits.outbound_buffer_frames, 256);
+    assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
+    let config: serde_json::Value = serde_json::from_str(&r.config_json).unwrap();
+    assert_eq!(config, serde_json::json!({"room": "ops"}));
+}
+
+#[tokio::test]
+async fn an_instance_with_no_config_is_registered_with_an_empty_object() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-noconf", "cred").await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (_tx, mut stream) = open_session_with(addr, register_msg("chan-noconf"), "cred").await;
+    let Some(coordinator_msg::Payload::Registered(r)) =
+        stream.message().await.unwrap().unwrap().payload
+    else {
+        panic!("expected Registered");
+    };
+    assert_eq!(r.config_json, "{}");
+}
+
+#[tokio::test]
+async fn a_non_register_first_frame_is_refused_invalid_argument_not_a_clean_close() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-first", "cred").await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let first = ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(test_inbound("n", Vec::new()))),
+    };
+    let (_tx, mut stream) = open_session_with(addr, first, "cred").await;
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("must answer")
+        .expect_err("a non-Register first frame must be an error status");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("first frame must be Register"));
+}
+
+#[tokio::test]
+async fn a_wrong_channel_type_is_refused_failed_precondition_naming_both_types() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-type", "cred").await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut msg = register_msg("chan-type");
+    if let Some(channel_msg::Payload::Register(r)) = msg.payload.as_mut() {
+        r.channel_type = "other".to_string();
+    }
+    let (_tx, mut stream) = open_session_with(addr, msg, "cred").await;
+    let err = stream
+        .message()
+        .await
+        .expect_err("a channel_type mismatch must be an error status");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("chan-type-type") && err.message().contains("other"));
+    assert_eq!(
+        registry.live_session_count("chan-type"),
+        0,
+        "a refused Register must not attach"
+    );
+}
+
+/// Review Focus 3: a client written before `Registered` existed matches only the variants it knows
+/// and ignores the rest; it must still complete a turn.
+#[tokio::test]
+async fn a_client_loop_ignoring_unknown_variants_still_completes_a_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-old", "cred").await;
+    link_identity_with_grants(&pool, "chan-old", "alice-native", &[]).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("still works".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (_registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
+    let (tx, mut stream) = open_session_with(addr, register_msg("chan-old"), "cred").await;
+    let end =
+        send_inbound_and_await_end(&tx, &mut stream, test_inbound("alice-native", Vec::new()))
+            .await;
+    assert_eq!(end.text, "still works");
+}
+
+// ---------- OutboundStart correlation, dropped-replay End (#14, #29, #30, #44) ----------
+
+fn one_reply(text: &str) -> FakeLlm {
+    FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta(text.to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]])
+}
+
+#[tokio::test]
+async fn a_replys_start_echoes_the_inbounds_key_and_native_id_with_origin_reply() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-corr", "cred").await;
+    link_identity_with_grants(&pool, "chan-corr", "alice-native", &[]).await;
+    let (_registry, addr) = spawn_server(pool, one_reply("hi"), HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-corr", "cred").await;
+
+    let mut inbound = dedupe_test_inbound("conv-corr", "k-corr", vec![]);
+    inbound.native_message_id = "$evt-1".to_string();
+    send_in(&tx, inbound).await;
+    let start = recv_start(&mut stream).await;
+    assert_eq!(start.idempotency_key, "k-corr");
+    assert_eq!(start.native_message_id, "$evt-1");
+    assert_eq!(start.origin, OutboundOrigin::OriginReply as i32);
+    assert!(
+        !start.queued,
+        "an idle conversation runs at once: not queued"
+    );
+    assert_eq!(start.conversation_ref, "conv-corr");
+    let end = recv_end(&mut stream).await;
+    assert_eq!(end.turn_id, start.turn_id);
+    assert!(end.error.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_inbounds_start_still_carries_its_key_so_the_error_binds_to_it() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-refk", "cred").await;
+    // No identity link needed: a signed payload on a `none` channel is refused.
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-refk", "cred").await;
+    send_in(
+        &tx,
+        dedupe_test_inbound("conv-refk", "k-refused", b"unexpected".to_vec()),
+    )
+    .await;
+    let start = recv_start(&mut stream).await;
+    assert_eq!(start.idempotency_key, "k-refused");
+    assert_eq!(start.origin, OutboundOrigin::OriginReply as i32);
+    assert!(recv_end(&mut stream).await.error.is_some());
+}
+
+#[tokio::test]
+async fn a_message_waiting_behind_a_running_turn_gets_a_queued_start() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-q", "cred").await;
+    link_identity_with_grants(&pool, "chan-q", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (_deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-q", "cred").await;
+
+    send_in(&tx, dedupe_test_inbound("conv-q", "q-first", vec![])).await;
+    let first = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1), "the first turn is running");
+    send_in(&tx, dedupe_test_inbound("conv-q", "q-second", vec![])).await;
+    let second = recv_start(&mut stream).await;
+
+    assert_eq!(
+        (first.idempotency_key.as_str(), first.queued),
+        ("q-first", false)
+    );
+    assert_eq!(
+        (second.idempotency_key.as_str(), second.queued),
+        ("q-second", true)
+    );
+    assert_eq!(second.origin, OutboundOrigin::OriginReply as i32);
+    release.add_permits(2);
+    recv_end(&mut stream).await;
+    recv_end(&mut stream).await;
+}
+
+/// A turn nobody sent an Inbound for (a scheduled or background follow-up) starts UNSOLICITED with an empty
+/// key and native id, so an adapter never binds it to a waiting request.
+#[tokio::test]
+async fn an_unsolicited_start_has_origin_unsolicited_and_empty_correlation_fields() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-unsol", "cred").await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (_tx, mut stream) = connect_and_register(addr, "chan-unsol", "cred").await;
+
+    let sink = kubeclaw_coordinator::channel::sink::RegistryOutboundSink::new(registry);
+    use kubeclaw_coordinator::turn::OutboundSink;
+    sink.bind_turn("turn-followup", "chan-unsol");
+    sink.send_start("turn-followup", "conv-x").await.unwrap();
+
+    let start = recv_start(&mut stream).await;
+    assert_eq!(start.turn_id, "turn-followup");
+    assert_eq!(start.origin, OutboundOrigin::OriginUnsolicited as i32);
+    assert_eq!(start.idempotency_key, "");
+    assert_eq!(start.native_message_id, "");
+    assert!(!start.queued);
+}
+
+/// Review Focus 5: a replay arriving on a NEW session for a key the coordinator already completed gets the
+/// Start + End `duplicate_delivery` pair (never silence), and the turn is not run again.
+#[tokio::test]
+async fn a_replay_on_a_new_session_of_a_completed_key_gets_the_pair_and_does_not_rerun() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-reconn", "cred").await;
+    link_identity_with_grants(&pool, "chan-reconn", "alice-native", &[]).await;
+    // One scripted reply: a re-run would exhaust the script and surface as an error End.
+    let (_registry, addr) =
+        spawn_server(pool.clone(), one_reply("once"), HashMap::new(), None).await;
+
+    let (tx1, mut stream1) = connect_and_register(addr, "chan-reconn", "cred").await;
+    send_in(&tx1, dedupe_test_inbound("conv-r", "k-reconn", vec![])).await;
+    let s1 = recv_start(&mut stream1).await;
+    let e1 = recv_end(&mut stream1).await;
+    assert_eq!(
+        (s1.idempotency_key.as_str(), e1.text.as_str()),
+        ("k-reconn", "once")
+    );
+    drop(tx1);
+    drop(stream1);
+
+    let (tx2, mut stream2) = connect_and_register(addr, "chan-reconn", "cred").await;
+    send_in(&tx2, dedupe_test_inbound("conv-r", "k-reconn", vec![])).await;
+    expect_duplicate_pair(&mut stream2, "k-reconn").await;
+    assert!(no_further_message_arrives(&mut stream2, Duration::from_secs(2)).await);
+    assert_eq!(user_message_count(&pool, "chan-reconn", "conv-r").await, 1);
+}
+
+// ---------- Typed identity refusal codes (#25, Decision 18) ----------
+
+/// Sends `token` on a fresh session of the oidc_jwt channel `chan` and returns the refusal code, asserting the turn never ran.
+async fn oidc_refusal_code(addr: SocketAddr, chan: &str, token: Vec<u8>) -> (String, String) {
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", token)).await;
+    assert!(
+        end.text.is_empty(),
+        "the turn must never have run: {:?}",
+        end.text
+    );
+    let err = end.error.expect("the identity must be refused");
+    (err.code, err.message)
+}
+
+#[tokio::test]
+async fn identity_refusals_carry_the_expired_invalid_and_unavailable_codes() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-id-codes", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (other_private, _) = oidc_rsa_keypair();
+    let (_jwks_server, verifier) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("ok".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (_registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+
+    // Expired: validly signed, exp well past the 60 s leeway.
+    let mut expired = oidc_good_claims("expired-subject");
+    expired.exp = oidc_now() - 3600;
+    let (code, message) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&private, "kid-a", &expired).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_expired");
+    assert!(!message.contains("expired-subject"), "{message}");
+
+    // Invalid: signed by a key the JWKS does not hold, under the published kid.
+    let (code, _) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&other_private, "kid-a", &oidc_good_claims("forged")).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_invalid", "bad signature");
+
+    // Invalid, not expired: an expired token signed with a forged key. The signature is checked before the claims, so an
+    // attacker cannot use expiry to probe which tokens were once genuine.
+    let mut forged_expired = oidc_good_claims("forged-expired");
+    forged_expired.exp = oidc_now() - 3600;
+    let (code, _) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&other_private, "kid-a", &forged_expired).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_invalid", "expired + forged signature");
+
+    // Invalid: wrong audience.
+    let mut wrong_aud = oidc_good_claims("wrong-aud");
+    wrong_aud.aud = "someone-else".to_string();
+    let (code, _) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&private, "kid-a", &wrong_aud).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_invalid", "wrong audience");
+
+    // Disabled user: a valid token for an account an admin disabled is the same code as any other refused identity.
+    let good = oidc_sign(&private, "kid-a", &oidc_good_claims("soon-disabled"));
+    let (tx, mut stream) = connect_and_register(addr, "chan-id-codes", "cred").await;
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        test_inbound("native", good.clone().into_bytes()),
+    )
+    .await;
+    assert!(
+        end.error.is_none(),
+        "control: the active account is accepted: {:?}",
+        end.error
+    );
+    drop(tx);
+    sqlx::query(
+        r#"UPDATE "user" SET status = 'disabled'
+           WHERE id = (SELECT user_id FROM identity WHERE subject = 'soon-disabled')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (code, message) = oidc_refusal_code(addr, "chan-id-codes", good.into_bytes()).await;
+    assert_eq!(code, "identity_invalid", "disabled folds into invalid");
+    assert!(
+        !message.contains("disabled"),
+        "status must not leak: {message}"
+    );
+}
+
+#[tokio::test]
+async fn identity_unavailable_when_no_verifier_is_configured_or_the_jwks_is_unreachable() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-id-unavail", "cred").await;
+    let (private, _public) = oidc_rsa_keypair();
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("subject")).into_bytes();
+
+    // No OIDC verifier configured at all.
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![]),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    let (code, message) = oidc_refusal_code(addr, "chan-id-unavail", token.clone()).await;
+    assert_eq!(code, "identity_unavailable", "no verifier");
+    assert_eq!(
+        message,
+        "identity verification is temporarily unavailable; try again later"
+    );
+
+    // A verifier whose JWKS endpoint refuses connections.
+    let dead = Arc::new(OidcVerifier::new(
+        OIDC_ISSUER.to_string(),
+        OIDC_AUDIENCE.to_string(),
+        "http://127.0.0.1:1/jwks.json".to_string(),
+    ));
+    let (_r2, addr2) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), Some(dead)).await;
+    let (code, _) = oidc_refusal_code(addr2, "chan-id-unavail", token).await;
+    assert_eq!(code, "identity_unavailable", "JWKS unreachable");
+}
+
+// ---------- History rpc (issue #9) ----------
+
+use kubeclaw_proto::channel::{HistoryRequest, HistoryResponse};
+
+fn history_request(
+    instance: Option<&str>,
+    credential: Option<&str>,
+    conversation: &str,
+    before: &str,
+    limit: u32,
+) -> Request<HistoryRequest> {
+    let mut req = Request::new(HistoryRequest {
+        conversation_ref: conversation.to_string(),
+        before: before.to_string(),
+        limit,
+    });
+    if let Some(i) = instance {
+        req.metadata_mut().insert(
+            kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
+            MetadataValue::try_from(i).unwrap(),
+        );
+    }
+    if let Some(c) = credential {
+        req.metadata_mut()
+            .insert(CRED_HEADER, MetadataValue::try_from(c).unwrap());
+    }
+    req
+}
+
+async fn history_client(addr: SocketAddr) -> ChannelServiceClient<tonic::transport::Channel> {
+    ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
+}
+
+/// Seeds `n` alternating user/assistant rows (user text `u<i>`, assistant text `a<i>`) into `(instance, conv)`.
+async fn seed_transcript(pool: &PgPool, instance: &str, conv: &str, n: usize) {
+    use kubeclaw_store::conversation::{append_message, append_message_from};
+    let id = kubeclaw_store::conversation::load_or_create_conversation(pool, instance, conv)
+        .await
+        .unwrap();
+    for i in 0..n {
+        append_message_from(
+            pool,
+            id,
+            "user",
+            &serde_json::json!(format!("u{i}")),
+            None,
+            Some("alice-native"),
+        )
+        .await
+        .unwrap();
+        append_message(
+            pool,
+            id,
+            "assistant",
+            &serde_json::json!([{"type": "text", "text": format!("a{i}")}]),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn texts(r: &HistoryResponse) -> Vec<&str> {
+    r.messages.iter().map(|m| m.text.as_str()).collect()
+}
+
+#[tokio::test]
+async fn history_returns_the_transcript_oldest_first_and_pages_backwards() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-h", "cred-h").await;
+    seed_transcript(&pool, "chan-h", "conv-h", 3).await; // u0 a0 u1 a1 u2 a2
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+
+    let p1 = client
+        .history(history_request(
+            Some("chan-h"),
+            Some("cred-h"),
+            "conv-h",
+            "",
+            4,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        texts(&p1),
+        ["u1", "a1", "u2", "a2"],
+        "newest page, oldest first within it"
+    );
+    assert!(!p1.next_before.is_empty());
+    assert_eq!(p1.messages[0].role, "user");
+    assert_eq!(p1.messages[0].native_identity, "alice-native");
+    assert_eq!(p1.messages[1].role, "assistant");
+    assert_eq!(p1.messages[1].native_identity, "");
+    assert!(p1.messages[0].ts > 1_600_000_000_000, "ts is Unix ms");
+
+    let p2 = client
+        .history(history_request(
+            Some("chan-h"),
+            Some("cred-h"),
+            "conv-h",
+            &p1.next_before,
+            4,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&p2), ["u0", "a0"]);
+    assert_eq!(p2.next_before, "", "no older messages remain");
+}
+
+#[tokio::test]
+async fn history_excludes_tool_rows_and_tool_call_only_assistant_rows() {
+    use kubeclaw_store::conversation::append_message;
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-x", "cred-x").await;
+    let id = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan-x", "conv-x")
+        .await
+        .unwrap();
+    append_message(&pool, id, "user", &serde_json::json!("question"), None)
+        .await
+        .unwrap();
+    append_message(
+        &pool,
+        id,
+        "assistant",
+        &serde_json::json!([{"type": "tool_use", "id": "t1", "name": "n", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    append_message(
+        &pool,
+        id,
+        "tool",
+        &serde_json::json!([{"type": "tool_result", "tool_use_id": "t1", "content": "SECRET-TOOL-OUTPUT"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    // A tool row whose content happens to be text must still never be returned: the exclusion is by role, not by shape.
+    append_message(
+        &pool,
+        id,
+        "tool",
+        &serde_json::json!("SECRET-TOOL-TEXT"),
+        None,
+    )
+    .await
+    .unwrap();
+    append_message(
+        &pool,
+        id,
+        "assistant",
+        &serde_json::json!([
+            {"type": "text", "text": "answer"},
+            {"type": "tool_use", "id": "t2", "name": "n", "input": {"k": "SECRET-ARGS"}}
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let r = history_client(addr)
+        .await
+        .history(history_request(
+            Some("chan-x"),
+            Some("cred-x"),
+            "conv-x",
+            "",
+            0,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&r), ["question", "answer"]);
+    assert!(!format!("{r:?}").contains("SECRET"));
+}
+
+#[tokio::test]
+async fn history_of_another_instances_or_an_unknown_conversation_is_the_same_not_found() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-a", "cred-a").await;
+    insert_channel(&pool, "chan-b", "cred-b").await;
+    seed_transcript(&pool, "chan-b", "shared-ref", 1).await;
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    let cross = client
+        .history(history_request(
+            Some("chan-a"),
+            Some("cred-a"),
+            "shared-ref",
+            "",
+            0,
+        ))
+        .await
+        .unwrap_err();
+    let unknown = client
+        .history(history_request(
+            Some("chan-a"),
+            Some("cred-a"),
+            "nope",
+            "",
+            0,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(cross.code(), tonic::Code::NotFound);
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    assert_eq!(cross.message(), unknown.message(), "no existence oracle");
+    // Positive control: the owner can read it.
+    let ok = client
+        .history(history_request(
+            Some("chan-b"),
+            Some("cred-b"),
+            "shared-ref",
+            "",
+            0,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&ok), ["u0", "a0"]);
+}
+
+#[tokio::test]
+async fn history_requires_the_instance_and_a_matching_credential() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-a", "cred-a").await;
+    insert_channel(&pool, "chan-b", "cred-b").await;
+    seed_transcript(&pool, "chan-a", "c", 1).await;
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    for (label, req) in [
+        (
+            "wrong credential",
+            history_request(Some("chan-a"), Some("nope"), "c", "", 0),
+        ),
+        // B's valid credential presented for A's instance.
+        (
+            "another instance's credential",
+            history_request(Some("chan-a"), Some("cred-b"), "c", "", 0),
+        ),
+        (
+            "no instance",
+            history_request(None, Some("cred-a"), "c", "", 0),
+        ),
+        (
+            "no credential",
+            history_request(Some("chan-a"), None, "c", "", 0),
+        ),
+        (
+            "unknown instance",
+            history_request(Some("ghost"), Some("cred-a"), "c", "", 0),
+        ),
+    ] {
+        let e = client.history(req).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn history_limit_defaults_to_50_clamps_to_200_and_a_bad_cursor_is_invalid() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-l", "cred-l").await;
+    seed_transcript(&pool, "chan-l", "c", 130).await; // 260 rows
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    let n = |limit| {
+        let req = history_request(Some("chan-l"), Some("cred-l"), "c", "", limit);
+        let mut c = client.clone();
+        async move { c.history(req).await.unwrap().into_inner().messages.len() }
+    };
+    assert_eq!(n(0).await, 50);
+    assert_eq!(n(7).await, 7);
+    assert_eq!(n(200).await, 200);
+    assert_eq!(n(100_000).await, 200, "clamped, not an error");
+    let e = client
+        .history(history_request(
+            Some("chan-l"),
+            Some("cred-l"),
+            "c",
+            "garbage",
+            0,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn a_real_turn_is_readable_via_history_with_the_senders_native_identity() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-t", "cred-t").await;
+    link_identity_with_grants(&pool, "chan-t", "alice-native", &[]).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello alice".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (_r, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-t", "cred-t").await;
+    let end =
+        send_inbound_and_await_end(&tx, &mut stream, test_inbound("alice-native", vec![])).await;
+    assert_eq!(end.text, "hello alice");
+    let r = history_client(addr)
+        .await
+        .history(history_request(
+            Some("chan-t"),
+            Some("cred-t"),
+            "conv-1",
+            "",
+            0,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&r), ["hi there", "hello alice"]);
+    assert_eq!(r.messages[0].native_identity, "alice-native");
+    assert_eq!(r.messages[1].native_identity, "");
+    drop(tx);
 }
 
 // ---------- #4: per-channel-instance OIDC override ----------
@@ -3429,6 +4225,11 @@ async fn a_malformed_stored_oidc_override_fails_closed_and_does_not_fall_back() 
         end.error.is_some(),
         "a malformed override must refuse the turn"
     );
+    assert_eq!(
+        end.error.unwrap().code,
+        "identity_unavailable",
+        "a malformed stored override is an operator-side fault"
+    );
 }
 
 /// A per-instance override's JWKS endpoint that answers 302 is NOT followed: the
@@ -3495,5 +4296,10 @@ async fn an_instance_override_jwks_redirect_is_not_followed() {
     assert!(
         end.error.is_some(),
         "a redirected JWKS must not be followed"
+    );
+    assert_eq!(
+        end.error.unwrap().code,
+        "identity_unavailable",
+        "a refused redirect is a JWKS fetch failure, not the token's fault"
     );
 }

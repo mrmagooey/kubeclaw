@@ -63,6 +63,25 @@ fn full_turn_calls_fake_llm_and_a_real_tool_job_then_renders_the_reply() -> Resu
         &credential_file,
     )?;
 
+    // The coordinator answers a good Register with `Registered`; the reference adapter logs the instance id.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !adapter
+        .log()
+        .contains("registered with the coordinator")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reference adapter never logged the Registered frame: {}",
+            adapter.log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        adapter.log().contains("http-e2e-main"),
+        "the Registered log line must name the instance: {}",
+        adapter.log()
+    );
+
     let client = reqwest::blocking::Client::new();
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))
@@ -497,6 +516,86 @@ fn a_transient_429_from_the_llm_is_retried_and_the_turn_still_completes() -> Res
         "the reply must be fake-llm's normal scripted echo, proving the retried request -- \
          not just the first, 429'd one -- is what the turn actually completed with: {events:#?}"
     );
+    Ok(())
+}
+
+// ---------- test 4b: History returns the transcript of a turn (issue #9) ----------
+//
+// After one turn through channel-http, the adapter's own `GET /history` vehicle route (which calls the coordinator's
+// `History` rpc with the adapter's credential and instance id) returns the user message and the assistant reply, oldest
+// first, with the sender's native identity on the user row; another conversation of the instance is NOT_FOUND (404).
+#[test]
+fn history_returns_the_user_and_assistant_messages_of_a_turn() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let credential = seed_e2e_fixture("http-e2e-history", "history-user", &[], &[])?;
+    let credential_file = write_credential_file("history", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "http-e2e-history",
+        &credential_file,
+    )?;
+
+    let conversation = format!("conv-history-{}", std::process::id());
+    let text = format!("hello history {}", std::process::id());
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": conversation,
+            "text": text,
+            "idempotency_key": format!("turn-history-{}", std::process::id())
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let _ = resp.text().context("reading SSE body")?;
+
+    let resp = client
+        .get(format!("http://{}/history", adapter.http_addr))
+        .query(&[("conversation", conversation.as_str())])
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("GET /history failed")?;
+    assert!(
+        resp.status().is_success(),
+        "GET /history returned {}",
+        resp.status()
+    );
+    let body: serde_json::Value = resp.json().context("GET /history was not JSON")?;
+    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "one user and one assistant message: {body:#}"
+    );
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[0]["text"], text.as_str());
+    assert_eq!(msgs[0]["native_identity"], "e2e-user");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["text"], format!("echo: {text}").as_str());
+    assert_eq!(msgs[1]["native_identity"], "");
+    assert!(msgs[0]["ts"].as_i64().unwrap_or(0) > 1_600_000_000_000);
+    assert_eq!(body["next_before"], "");
+
+    let missing = client
+        .get(format!("http://{}/history", adapter.http_addr))
+        .query(&[("conversation", "conv-that-never-existed")])
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("GET /history (unknown) failed")?;
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
     Ok(())
 }
 

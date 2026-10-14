@@ -55,6 +55,7 @@ async fn make(
 
 fn ctx_for(who: PrincipalId, conv_ref: &str, conv: ConversationId) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: conv,
         principal: who,
@@ -293,6 +294,7 @@ async fn the_tools_are_authorized_like_every_builtin_including_the_unverified_ce
             );
             deps.builtins = vec![Arc::new(ListTasksBuiltin::new(pool.clone()))];
             let ctx = TurnContext {
+                native_identity: None,
                 origin: Default::default(),
                 conversation: conv,
                 principal: alice,

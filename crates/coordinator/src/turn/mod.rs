@@ -52,6 +52,9 @@ pub struct TurnContext {
     /// Spec 5.1: where this turn came from. `origin.direct` is true only for a turn built from an Inbound the adapter declared DIRECT;
     /// scheduled turns and task follow-ups use the default (not direct). Per-user service credentials are minted only when it is true.
     pub origin: crate::secrets::resolve::TurnOrigin,
+    /// The admitting Inbound's `native_identity`, as the adapter supplied it; stored on the user message row for `History`.
+    /// `None` for turns no Inbound started (schedules, task follow-ups).
+    pub native_identity: Option<String>,
 }
 
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
@@ -1239,12 +1242,13 @@ async fn run_turn_body(
             // content at all, so this only ever surfaced once a shape-checking
             // fake (this task's `reference/fake-llm`) sat on the other end of
             // a real `AnthropicProvider` call.
-            let id = append_message(
+            let id = kubeclaw_store::conversation::append_message_from(
                 &deps.pool,
                 ctx.conversation,
                 "user",
                 &serde_json::json!(text),
                 None,
+                ctx.native_identity.as_deref(),
             )
             .await?;
             current_message_id = Some(id);
@@ -1273,6 +1277,7 @@ async fn run_turn_body(
                 &serde_json::json!(blocks),
                 &ctx.channel_instance,
                 &shas,
+                ctx.native_identity.as_deref(),
             )
             .await
             .map_err(|e| {
@@ -2366,6 +2371,7 @@ mod claims_site_tests {
 
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
+            native_identity: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(principal),

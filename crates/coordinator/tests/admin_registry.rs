@@ -2451,3 +2451,70 @@ async fn creating_a_manifest_directly_as_attested_is_audited() {
         vec!["verification:(new)->adapter_attested".to_string()]
     );
 }
+
+/// Forgejo #18/#19/#20: a channel manifest with no `features` and no `image`
+/// registers (201) and reads back without either field; `max_message_bytes: 0`
+/// ("no limit") registers too; a malformed `image` is still 400.
+#[tokio::test]
+async fn a_channel_manifest_without_features_or_image_registers_and_zero_max_message_bytes_is_accepted(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), tunnel_catalog()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let bare = client
+        .put(format!("http://{addr}/admin/registry/channels/bare"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "bare", "credential_mode": "brokered", "verification": "none",
+            "allowed_entries": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), 201);
+    let got: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/channels/bare"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        got.get("image").is_none() && got.get("features").is_none(),
+        "{got}"
+    );
+
+    let zero = client
+        .put(format!("http://{addr}/admin/registry/channels/zero"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "zero", "credential_mode": "brokered", "verification": "none",
+            "allowed_entries": [], "features": {"max_message_bytes": 0, "redaction": true}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zero.status(), 201);
+
+    let bad_image = client
+        .put(format!("http://{addr}/admin/registry/channels/badimg"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "badimg", "image": "ghcr.io/x:latest", "credential_mode": "brokered",
+            "verification": "none", "allowed_entries": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_image.status(),
+        400,
+        "image shape is still checked when present"
+    );
+}

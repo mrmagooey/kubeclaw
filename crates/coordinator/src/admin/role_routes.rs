@@ -270,6 +270,12 @@ pub async fn delete_role_route(
             escalation::log_refusal(principal, "role", &name, "delete", err);
             Err((StatusCode::FORBIDDEN, err.to_string()))
         }
+        Err(e)
+            if e.downcast_ref::<kubeclaw_store::rbac::RoleInUse>()
+                .is_some() =>
+        {
+            Err((StatusCode::CONFLICT, e.to_string()))
+        }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
             Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))
         }

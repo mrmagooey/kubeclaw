@@ -196,6 +196,7 @@ fn call_script(caps: &[&str]) -> Vec<Vec<StreamEvent>> {
 
 async fn ctx(w: &World, user: PrincipalId, thread: &str, turn: &str) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: load_or_create_conversation(&w.pool, "chan-ic", thread)
             .await

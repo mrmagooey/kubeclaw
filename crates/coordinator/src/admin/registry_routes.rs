@@ -762,7 +762,7 @@ fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &Chann
     };
     tracing::info!(
         admin = %principal.0, kind = "channel", name = %m.type_, action = "put",
-        outcome = outcome_str, image = %m.image,
+        outcome = outcome_str, image = ?m.image,
         "admin registry put"
     );
     if let ChannelPutOutcome::Updated {

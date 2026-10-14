@@ -333,7 +333,7 @@ async fn connect(
     tx.send(ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance.into(),
-            channel_type: "secret-chat".into(),
+            channel_type: format!("{instance}-type"),
             version: "0.0.0".into(),
             features: Some(Features {
                 max_message_bytes: 65_536,
@@ -684,7 +684,12 @@ async fn a_duplicate_delivery_stores_once() {
     assert!(first.error.is_none());
     h.send(H::inb(NATIVE, "c1", "dup", "/secret acme sk-1"))
         .await;
-    // The duplicate is dropped in silence (like any dedupe); a following normal message is answered.
+    // The duplicate gets Start + End `duplicate_delivery` (and stores nothing); a following normal message is answered.
+    let (_, dup) = h.next().await;
+    assert_eq!(
+        dup.error.as_ref().expect("coded").code,
+        "duplicate_delivery"
+    );
     let next = h.say(NATIVE, "c1", "k9", "hello").await;
     assert_eq!(next.text, "ok");
     assert_eq!(h.writer.calls.lock().unwrap().len(), 1);
@@ -744,6 +749,34 @@ async fn p1_secret_never_reaches_model_history_audit_or_logs() {
     // A normal message after it (positive control for the log capture) is logged and answered.
     let ok = h.say(NATIVE, "c1", "k3", "hello").await;
     assert_eq!(ok.text, "ok");
+
+    // The `History` rpc is a new read path over the same transcript: the consumed /secret messages are not in it, only the
+    // ordinary exchange is (control).
+    let mut req = tonic::Request::new(kubeclaw_proto::channel::HistoryRequest {
+        conversation_ref: "c1".into(),
+        before: String::new(),
+        limit: 0,
+    });
+    req.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from(format!("cred-{}", h.instance)).unwrap(),
+    );
+    req.metadata_mut().insert(
+        kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
+        MetadataValue::try_from(h.instance.as_str()).unwrap(),
+    );
+    let hist = kubeclaw_coordinator::channel::history::history(&h.pool, req)
+        .await
+        .unwrap()
+        .into_inner();
+    let texts: Vec<&str> = hist.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["hello", "ok"],
+        "History holds only the ordinary exchange"
+    );
+    assert!(!format!("{hist:?}").contains(VALUE));
+
     let lines = kubeclaw_log_lines();
     assert!(!lines.is_empty(), "control: KubeClaw events were captured");
     assert!(

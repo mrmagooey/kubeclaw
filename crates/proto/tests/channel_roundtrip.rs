@@ -1,7 +1,7 @@
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, ConversationKind,
-    CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound, Link, OutboundEnd, Redact,
-    SignedRequest,
+    CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound, Link, OutboundEnd,
+    OutboundOrigin, OutboundStart, Redact, SignedRequest,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -439,4 +439,42 @@ fn native_message_id_is_wire_compatible_with_an_older_inbound() {
     };
     let decoded_old = InboundV1::decode(&new.encode_to_vec()[..]).expect("new bytes decode as old");
     assert_eq!(decoded_old.text, "hi");
+}
+
+/// #14: `OutboundStart`'s correlation fields (3-6) survive a roundtrip, and a Start without them (what an older
+/// coordinator sends) decodes with the zero values: empty key, UNSPECIFIED origin, not queued.
+#[test]
+fn outbound_start_correlation_fields_survive_a_roundtrip_and_default_to_zero() {
+    let full = CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::OutboundStart(OutboundStart {
+            turn_id: "t".into(),
+            conversation_ref: "c".into(),
+            idempotency_key: "k".into(),
+            native_message_id: "$e".into(),
+            origin: OutboundOrigin::OriginReply as i32,
+            queued: true,
+        })),
+    };
+    assert_eq!(
+        CoordinatorMsg::decode(&full.encode_to_vec()[..]).unwrap(),
+        full
+    );
+
+    let old = CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::OutboundStart(OutboundStart {
+            turn_id: "t".into(),
+            conversation_ref: "c".into(),
+            ..Default::default()
+        })),
+    };
+    match CoordinatorMsg::decode(&old.encode_to_vec()[..])
+        .unwrap()
+        .payload
+    {
+        Some(coordinator_msg::Payload::OutboundStart(s)) => {
+            assert_eq!(s.origin, OutboundOrigin::OriginUnspecified as i32);
+            assert!(s.idempotency_key.is_empty() && !s.queued);
+        }
+        other => panic!("expected a Start, got {other:?}"),
+    }
 }

@@ -1196,3 +1196,75 @@ async fn attested_ceiling_put_succeeds_but_delete_is_refused_with_409() {
         .unwrap();
     assert!(del.status().is_success(), "{}", del.status());
 }
+
+/// Forgejo #5: deleting a role that a channel instance names as its
+/// `ceiling_role` is a 409 naming the instance (not a 500 from the FK), and
+/// the role survives; once the instance stops naming it the delete works.
+#[tokio::test]
+async fn deleting_a_role_named_as_an_instance_ceiling_role_is_409_naming_the_instance() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "role-inuse-admin", "correct-horse-battery-41").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "role-inuse-admin",
+        "correct-horse-battery-41",
+    )
+    .await;
+
+    let create = client
+        .put(format!("http://{addr}/admin/roles/inuse-cap"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, credential_mode, verification) \
+         VALUES ('http', 'brokered', 'none')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, ceiling_role) \
+         VALUES ('inst-inuse', 'http', '{}'::jsonb, 'inuse-cap')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/roles/inuse-cap"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    let text = refused.text().await.unwrap();
+    assert!(
+        text.contains("inst-inuse"),
+        "must name the instance: {text}"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM role WHERE name = 'inuse-cap'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the role must survive a refused delete");
+
+    sqlx::query("UPDATE channel_instance SET ceiling_role = NULL WHERE id = 'inst-inuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ok = client
+        .delete(format!("http://{addr}/admin/roles/inuse-cap"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::NO_CONTENT);
+}

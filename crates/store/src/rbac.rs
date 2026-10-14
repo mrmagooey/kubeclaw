@@ -540,6 +540,26 @@ impl std::fmt::Display for ProtectedRole {
 }
 impl std::error::Error for ProtectedRole {}
 
+/// `delete_role` refused because channel instances still name the role as
+/// their `ceiling_role` override (migration 0041, FK RESTRICT).
+#[derive(Debug)]
+pub struct RoleInUse {
+    pub role: String,
+    pub instances: Vec<String>,
+}
+
+impl std::fmt::Display for RoleInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "role {:?} is the ceiling_role of channel instance(s): {}",
+            self.role,
+            self.instances.join(", ")
+        )
+    }
+}
+impl std::error::Error for RoleInUse {}
+
 /// `put_role` refused: a permission's `verb` or `resource` failed
 /// validation. Carries a message naming which one and why.
 #[derive(Debug)]
@@ -816,6 +836,19 @@ where
     // a `commit()`, and sqlx rolls it back, undoing any write already
     // issued on it.
     check(&permissions)?;
+
+    let in_use: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM channel_instance WHERE ceiling_role = $1 ORDER BY id")
+            .bind(name)
+            .fetch_all(&mut *tx)
+            .await?;
+    if !in_use.is_empty() {
+        return Err(RoleInUse {
+            role: name.to_string(),
+            instances: in_use,
+        }
+        .into());
+    }
 
     let res = sqlx::query("DELETE FROM role WHERE id = $1")
         .bind(role_id)

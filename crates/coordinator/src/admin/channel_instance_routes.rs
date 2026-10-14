@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, SchemaKind};
+use kubeclaw_store::rbac;
 use kubeclaw_store::registry::{
     self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
 };
@@ -43,6 +44,7 @@ type PutBody = (
     serde_json::Value,
     Option<String>,
     Option<String>,
+    Option<String>,
     Option<serde_json::Value>,
 );
 
@@ -60,13 +62,19 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         .as_str()
         .ok_or_else(|| "missing type".to_string())?
         .to_string();
-    let config = body["config"].clone();
+    // `config` is optional (migration-free: stored as `{}` when absent).
+    let config = body
+        .get("config")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let ceiling_role = body["ceiling_role"].as_str().map(str::to_string);
     let verification_credential = non_blank(body["verification_credential"].as_str());
     let verification_namespace = non_blank(body["verification_namespace"].as_str());
     let oidc = body.get("oidc").cloned();
     Ok((
         type_,
         config,
+        ceiling_role,
         verification_credential,
         verification_namespace,
         oidc,
@@ -160,11 +168,27 @@ pub async fn put_channel_instance_route(
         .await
         .map_err(no_body)?;
 
-    let (type_, config, verification_credential, verification_namespace, oidc) =
+    let (type_, config, ceiling_role, verification_credential, verification_namespace, oidc) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    }
+
+    // The override must name an existing role. Checked here (not left to
+    // the FK) so the refusal is a clear 400, and a lookup failure fails
+    // closed as a 500.
+    if let Some(role) = &ceiling_role {
+        match rbac::get_role(&state.pool, role).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown ceiling_role {role:?}: no such role"),
+                ))
+            }
+            Err(_) => return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        }
     }
 
     // V15: whenever this instance's TYPE declares signed_webhook
@@ -206,6 +230,7 @@ pub async fn put_channel_instance_route(
         &id,
         &type_,
         &config,
+        ceiling_role.as_deref(),
         verification_credential.as_deref(),
         verification_namespace.as_deref(),
         oidc.as_ref(),
