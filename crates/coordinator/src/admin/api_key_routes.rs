@@ -8,40 +8,24 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use kubeclaw_store::api_key::{self, ApiKeyRow, CreateOutcome};
 use kubeclaw_policy::Verb;
+use kubeclaw_store::api_key::{self, ApiKeyRow, CreateOutcome};
 use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::error::AdminError;
 use super::escalation;
-use super::{authenticated_principal, json_error, require_admin_grant, AdminJson, AdminState};
+use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:users";
 const MIN_EXPIRES_IN_SECS: u64 = 60;
 /// Ten years.
 const MAX_EXPIRES_IN_SECS: u64 = 10 * 365 * 24 * 3600;
 const MAX_NAME_CHARS: usize = 64;
-
-fn unauthorized() -> Response {
-    // Bare, like every other 401 on the admin surface.
-    StatusCode::UNAUTHORIZED.into_response()
-}
-
-fn forbidden() -> Response {
-    json_error(
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        "not permitted to manage this user's API keys",
-    )
-}
-
-fn internal() -> Response {
-    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-}
 
 struct Target {
     caller: PrincipalId,
@@ -50,30 +34,24 @@ struct Target {
 }
 
 /// Authenticates the caller and authorizes them for `username`'s keys: the user themself, or an `admin:users`
-/// holder. The caller's right is decided BEFORE the target's existence is revealed (403 vs 404).
-#[allow(clippy::result_large_err)]
+/// holder with `verb` (`Verb::Read` for the GET routes, `Verb::Admin` for create/revoke). The caller's right is
+/// decided BEFORE the target's existence is revealed (403 vs 404).
 async fn authorize(
     state: &AdminState,
     headers: &HeaderMap,
     username: &str,
-) -> Result<Target, Response> {
-    let caller = match authenticated_principal(state, headers).await {
-        Ok(p) => p,
-        Err(e) => return Err(e.into_response()),
-    };
+    verb: Verb,
+) -> Result<Target, AdminError> {
+    let caller = authenticated_principal(state, headers).await?;
     let target: Option<(Uuid, String)> =
         sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
             .bind(username)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|_| internal())?;
+            .map_err(|_| AdminError::internal())?;
     let is_self = target.as_ref().is_some_and(|(id, _)| *id == caller.0);
     if !is_self {
-        match require_admin_grant(state.policy.as_ref(), caller, GRANT, Verb::Admin).await {
-            Ok(()) => {}
-            Err(e) if e.status == StatusCode::FORBIDDEN => return Err(forbidden()),
-            Err(e) => return Err(e.into_response()),
-        }
+        require_admin_grant(state.policy.as_ref(), caller, GRANT, verb).await?;
     }
     match target {
         Some((user_id, kind))
@@ -85,12 +63,11 @@ async fn authorize(
                 is_self,
             })
         }
-        Some(_) => Err(json_error(
-            StatusCode::BAD_REQUEST,
+        Some(_) => Err(AdminError::bad_request(
             "api_key_unsupported_user",
             "API keys can only be issued to human users",
         )),
-        None => Err(json_error(
+        None => Err(AdminError::new(
             StatusCode::NOT_FOUND,
             "user_not_found",
             "no such user",
@@ -116,7 +93,7 @@ async fn audit(state: &AdminState, admin: PrincipalId, reason: &str) {
 }
 
 #[derive(Serialize)]
-struct KeyView {
+pub(crate) struct KeyView {
     id: Uuid,
     name: String,
     prefix: String,
@@ -147,7 +124,7 @@ pub(crate) struct CreateRequest {
 }
 
 #[derive(Serialize)]
-struct CreateResponse {
+pub(crate) struct CreateResponse {
     id: Uuid,
     name: String,
     prefix: String,
@@ -162,37 +139,33 @@ pub async fn create_api_key_route(
     headers: HeaderMap,
     Path(username): Path<String>,
     AdminJson(body): AdminJson<CreateRequest>,
-) -> Response {
-    let t = match authorize(&state, &headers, &username).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
+    let t = authorize(&state, &headers, &username, Verb::Admin).await?;
     // A leaked key must not be able to make itself persistent by minting successors.
     if super::bearer_token(&headers).is_some_and(|t| t.starts_with(api_key::KEY_PREFIX)) {
-        return json_error(
-            StatusCode::FORBIDDEN,
+        return Err(AdminError::forbidden_because(
             "api_key_cannot_mint",
             "API keys cannot create API keys; authenticate with a session",
-        );
+        ));
     }
     let name = body.name.trim();
     if name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS
         || name.chars().any(|c| c.is_control())
     {
-        return json_error(
-            StatusCode::BAD_REQUEST,
+        return Err(AdminError::bad_request(
             "invalid_name",
             "name must be 1-64 characters with no control characters",
-        );
+        )
+        .with_field("name"));
     }
     if let Some(s) = body.expires_in_secs {
         if !(MIN_EXPIRES_IN_SECS..=MAX_EXPIRES_IN_SECS).contains(&s) {
-            return json_error(
-                StatusCode::BAD_REQUEST,
+            return Err(AdminError::bad_request(
                 "invalid_expiry",
                 "expires_in_secs must be between 60 and 315360000 (10 years)",
-            );
+            )
+            .with_field("expires_in_secs"));
         }
     }
     // Issuing a key FOR someone else is an impersonation path like set-password: the actor must already dominate the
@@ -208,15 +181,14 @@ pub async fn create_api_key_route(
         }
         .await;
         let Ok((actor, target)) = grants else {
-            return internal();
+            return Err(AdminError::internal());
         };
         if let Some(err) = escalation::not_dominated(&actor, &target) {
             escalation::log_refusal(t.caller, "user", &username, "create_api_key", &err);
-            return json_error(
-                StatusCode::FORBIDDEN,
+            return Err(AdminError::forbidden_because(
                 "escalation_refused",
-                &err.to_string(),
-            );
+                err.to_string(),
+            ));
         }
     }
     match api_key::create(&state.pool, t.user_id, name, body.expires_in_secs).await {
@@ -230,7 +202,7 @@ pub async fn create_api_key_route(
                 ),
             )
             .await;
-            (
+            Ok((
                 StatusCode::CREATED,
                 Json(CreateResponse {
                     id: row.id,
@@ -240,38 +212,36 @@ pub async fn create_api_key_route(
                     created_at: row.created_at,
                     expires_at: row.expires_at,
                 }),
-            )
-                .into_response()
+            ))
         }
-        Ok(CreateOutcome::NameTaken) => json_error(
-            StatusCode::CONFLICT,
+        Ok(CreateOutcome::NameTaken) => Err(AdminError::conflict(
             "api_key_name_taken",
             "this user already has an API key with that name",
-        ),
-        Err(_) => internal(),
+        )),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
+/// `GET /admin/users/:username/api-keys[?limit=&cursor=]`: keyset-paginated on `(created_at, id)`.
 pub async fn list_api_keys_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> Response {
-    let t = match authorize(&state, &headers, &username).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    match api_key::list(&state.pool, t.user_id).await {
-        Ok(rows) => {
-            let items: Vec<KeyView> = rows.into_iter().map(Into::into).collect();
-            Json(serde_json::json!({ "items": items, "next_cursor": null })).into_response()
-        }
-        Err(_) => internal(),
-    }
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<KeyView>>, AdminError> {
+    let t = authorize(&state, &headers, &username, Verb::Read).await?;
+    let page = page.resolve()?;
+    let after = parse_ts_id(&page.after)?;
+    let rows = api_key::list_page(&state.pool, t.user_id, after, page.limit + 1)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(
+        Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id)).map(KeyView::from),
+    ))
 }
 
-fn key_not_found() -> Response {
-    json_error(
+fn key_not_found() -> AdminError {
+    AdminError::new(
         StatusCode::NOT_FOUND,
         "api_key_not_found",
         "no such API key",
@@ -282,15 +252,12 @@ pub async fn get_api_key_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path((username, id)): Path<(String, Uuid)>,
-) -> Response {
-    let t = match authorize(&state, &headers, &username).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+) -> Result<Json<KeyView>, AdminError> {
+    let t = authorize(&state, &headers, &username, Verb::Read).await?;
     match api_key::get(&state.pool, t.user_id, id).await {
-        Ok(Some(row)) => Json(KeyView::from(row)).into_response(),
-        Ok(None) => key_not_found(),
-        Err(_) => internal(),
+        Ok(Some(row)) => Ok(Json(KeyView::from(row))),
+        Ok(None) => Err(key_not_found()),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -299,11 +266,8 @@ pub async fn revoke_api_key_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path((username, id)): Path<(String, Uuid)>,
-) -> Response {
-    let t = match authorize(&state, &headers, &username).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+) -> Result<StatusCode, AdminError> {
+    let t = authorize(&state, &headers, &username, Verb::Admin).await?;
     match api_key::revoke(&state.pool, t.user_id, id).await {
         Ok(true) => {
             audit(
@@ -312,9 +276,9 @@ pub async fn revoke_api_key_route(
                 &format!("revoke api key id={id} user={username:?}"),
             )
             .await;
-            StatusCode::NO_CONTENT.into_response()
+            Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => key_not_found(),
-        Err(_) => internal(),
+        Ok(false) => Err(key_not_found()),
+        Err(_) => Err(AdminError::internal()),
     }
 }

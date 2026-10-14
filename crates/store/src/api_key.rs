@@ -134,6 +134,28 @@ pub async fn list(pool: &PgPool, user_id: Uuid) -> anyhow::Result<Vec<ApiKeyRow>
     .await?)
 }
 
+/// One keyset page of `user_id`'s keys ordered by `(created_at, id)`: the rows strictly after `after` (when given),
+/// at most `limit` of them (callers ask for one extra row to learn whether more remain).
+pub async fn list_page(
+    pool: &PgPool,
+    user_id: Uuid,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ApiKeyRow>> {
+    let (after_ts, after_id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM admin_api_key WHERE user_id = $1 \
+         AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3)) \
+         ORDER BY created_at, id LIMIT $4"
+    ))
+    .bind(user_id)
+    .bind(after_ts)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn get(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Result<Option<ApiKeyRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM admin_api_key WHERE user_id = $1 AND id = $2"

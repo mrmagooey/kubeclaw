@@ -519,3 +519,116 @@ async fn create_and_revoke_are_audited_without_the_key() {
     assert!(reasons[1].starts_with("revoke api key") && reasons[1].contains(&id));
     assert!(reasons.iter().all(|r| !r.contains(&key)));
 }
+
+async fn grant_read(pool: &PgPool, user: Uuid, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("read-role-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'read', $2)")
+        .bind(role_id)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(user.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_users_grant_can_list_and_get_but_not_create_or_revoke() {
+    let e = env().await;
+    seed_user(&e.pool, "bob", "pw").await;
+    let ro = seed_user(&e.pool, "ro", "pw").await;
+    grant_read(&e.pool, ro, "admin:users").await;
+    let bob_s = e.login("bob", "pw").await;
+    let ro_s = e.login("ro", "pw").await;
+    let (id, _) = e.mint(&bob_s, "bob", "b1").await;
+
+    assert_eq!(
+        e.status(Method::GET, "/admin/users/bob/api-keys", &ro_s)
+            .await,
+        200
+    );
+    let item = format!("/admin/users/bob/api-keys/{id}");
+    assert_eq!(e.status(Method::GET, &item, &ro_s).await, 200);
+
+    let denied = e.create_key(&ro_s, "bob", "x").await;
+    assert_eq!(denied.status(), 403);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["required_permission"], "admin:users");
+    assert_eq!(body["required_verb"], "admin");
+    assert_eq!(e.status(Method::DELETE, &item, &ro_s).await, 403);
+
+    // A holder with no grant at all is told the READ verb is missing on a GET.
+    seed_user(&e.pool, "nobody", "pw").await;
+    let n_s = e.login("nobody", "pw").await;
+    let denied = e
+        .call(Method::GET, "/admin/users/bob/api-keys", &n_s, None)
+        .await;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["required_verb"],
+        "read"
+    );
+}
+
+#[tokio::test]
+async fn the_key_list_is_keyset_paginated_and_rejects_bad_limit_and_cursor() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", "pw").await;
+    let s = e.login("alice", "pw").await;
+    let mut want = Vec::new();
+    for n in 0..5 {
+        want.push(e.mint(&s, "alice", &format!("k{n}")).await.0);
+    }
+
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut path = "/admin/users/alice/api-keys?limit=2".to_string();
+        if let Some(c) = &cursor {
+            path.push_str(&format!("&cursor={c}"));
+        }
+        let page: Value = e
+            .call(Method::GET, &path, &s, None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        pages += 1;
+        for it in page["items"].as_array().unwrap() {
+            got.push(it["id"].as_str().unwrap().to_string());
+        }
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(got, want, "every key once, in creation order");
+
+    for q in ["limit=0", "limit=501", "cursor=not-a-cursor"] {
+        let r = e
+            .call(
+                Method::GET,
+                &format!("/admin/users/alice/api-keys?{q}"),
+                &s,
+                None,
+            )
+            .await;
+        assert_eq!(r.status(), 400, "{q}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["field"], q.split('=').next().unwrap(), "{body}");
+    }
+}

@@ -655,16 +655,6 @@ struct AuthenticateResponse {
     token: String,
 }
 
-/// A `{"code", "message"}` JSON response for the throttle and logout paths
-/// (the admin-wide error type lives on another branch).
-fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "code": code, "message": message })),
-    )
-        .into_response()
-}
-
 /// No auth required (this IS the login endpoint). On failure, returns a
 /// bare 401 with no body at all -- not even a generic error string -- so
 /// there is nothing in the response for "unknown username" and "wrong
@@ -695,11 +685,12 @@ async fn authenticate(
             if refused.audit {
                 audit_login_failure(&state, "throttled", username, &ip).await;
             }
-            let mut resp = json_error(
+            let mut resp = AdminError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "login_throttled",
                 "too many failed login attempts; retry later",
-            );
+            )
+            .into_response();
             // Whole seconds, rounded up.
             let secs = refused.wait.as_millis().div_ceil(1000).max(1);
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
@@ -735,31 +726,20 @@ async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip
 
 /// `POST /admin/logout`: revokes the bearer session token (204). A missing,
 /// unknown or already-revoked token is 401, like every authenticated route.
-async fn logout(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Response {
-    let unauthorized = || {
-        json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "not authenticated",
-        )
-    };
-    match authenticated_principal(&state, &headers).await {
-        Ok(_) => {}
-        Err(e) if e.status == StatusCode::UNAUTHORIZED => return unauthorized(),
-        Err(e) => return e.into_response(),
-    }
-    let Some(token) = bearer_token(&headers) else {
-        return unauthorized();
-    };
+async fn logout(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AdminError> {
+    authenticated_principal(&state, &headers).await?;
+    let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
     if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
+        return Err(AdminError::bad_request(
             "not_a_session",
             "an API key is not a session; revoke it with DELETE /admin/users/:username/api-keys/:id",
-        );
+        ));
     }
     state.sessions.revoke(token).await;
-    StatusCode::NO_CONTENT.into_response()
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

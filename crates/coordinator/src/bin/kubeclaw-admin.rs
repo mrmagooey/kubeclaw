@@ -2784,17 +2784,9 @@ async fn run() -> anyhow::Result<()> {
                 username,
                 token: TokenArg { token },
             } => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["users", &username, "api-keys"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let url = admin_url(&cli.url, &["users", &username, "api-keys"])?;
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
             ApiKeyAction::Revoke {
                 username,
