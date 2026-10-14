@@ -10,7 +10,13 @@ below are in `docs/PROJECT-STATE.md` §4.
 **Worked example:** `reference/channel-http/src/main.rs` is a complete adapter
 (Register, inbound upload, streaming, attachments, links, reconnect, idempotency).
 It is a vehicle for the core interfaces, not a production adapter; copy its
-protocol handling, not its HTTP surface.
+protocol handling, not its HTTP surface. In particular it **trusts the `user` field in request bodies**: anyone who can reach it
+can claim any identity, and its whole HTTP surface (including `/history` and `/unsolicited`) is an unauthenticated test vehicle.
+Never expose it to untrusted peers.
+
+New here: section 17 says how to get the proto and the conformance harness, section 18 lists the environment variables and
+stdout line the reference adapters share, and `docs/INSTALL.md` (step 12) is the operator side: creating your instance and giving its
+users tool access.
 
 ## Security checklist (read this first)
 
@@ -51,6 +57,13 @@ metadata), sends `Register` first, then `Inbound` frames, and renders
 `OutboundStart` / `OutboundChunk` / `OutboundEnd`. It never decides who a user
 is: send `native_identity` un-namespaced (the coordinator applies
 `channel:<instance_id>`). The coordinator never dials an adapter.
+
+**Two secrets, do not mix them up.** The *session credential* above is minted once, when the operator creates your channel
+instance (`kubeclaw-admin channel-instance put`; printed or written to a file once, replaced with `channel-instance
+rotate-credential`). It authenticates you to the coordinator (gRPC 9000, `History`, blob 9001), and it never expires. If your adapter also
+reaches a third-party system through the broker, the operator separately mints a *tunnel/broker token* (`kubeclaw-admin
+channel-token mint`), which does expire and which you renew yourself with the session credential (section 16). A token is never a
+substitute for the credential, or the other way round. Both are secrets: see the checklist. INSTALL step 12 has the operator commands.
 
 Minimal sequence:
 
@@ -643,3 +656,75 @@ rotated or the instance deleted. The reference IRC adapter (tunnel token) re-rea
 adapter (a broker token, `KUBECLAW_BROKER_TOKEN_FILE`) re-reads its file on every request, so neither needs a restart:
 something that holds the channel credential (a sidecar or CronJob) calls this route and updates the Secret the file is
 mounted from. The reference adapters do not renew by themselves; a production adapter should.
+
+## 17. Consuming the contract
+
+The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.proto` (package `kubeclaw.channel.v1`, no imports),
+and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
+published to crates.io and there are no release tags yet, so pin an exact commit. Two ways to consume it:
+
+**A. Git dependency on `crates/proto`** (Rust adapters):
+
+```toml
+[dependencies]
+kubeclaw-proto = { git = "<repo-url>", rev = "<commit sha>", default-features = false }
+```
+
+`default-features = false` drops the `schemas` feature (the `jsonschema`, `serde_json` and `once_cell` dependencies and the
+manifest validators), which an adapter does not need. Cargo finds the crate inside the workspace by its package name. The crate
+re-exports the exact versions its generated code was built against, so use them rather than adding your own and risking a version
+mismatch:
+
+```rust
+use kubeclaw_proto::channel::{channel_service_client::ChannelServiceClient, ChannelMsg, CoordinatorMsg};
+use kubeclaw_proto::{prost, tonic};
+```
+
+The generated code is for `tonic` **0.12** and `prost` **0.13** (`crates/proto/Cargo.toml`); anything else you depend on that
+names `tonic` or `prost` types must use the same minor versions. If `cargo` cannot fetch the git dependency with its built-in git client (an
+SSH-only or authenticated remote, a credential helper it does not know), set `CARGO_NET_GIT_FETCH_WITH_CLI=true` so cargo shells out
+to your `git`, which already has your credentials.
+
+**B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
+`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit and generate a client with your own
+toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
+it when you move to a newer commit, and read the diff: the contract changes only additively (new fields and messages, never a reused
+tag), so an older adapter keeps working against a newer coordinator, and you must ignore frames and `oneof` payloads you do
+not recognise.
+
+**Running the conformance harness.** It is the crate `conformance/channel` (`kubeclaw-conformance-channel`, in the same repository). From a
+checkout at the commit you pinned, or with `cargo install --git <repo-url> --rev <commit sha> kubeclaw-conformance-channel`:
+
+```bash
+cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000     # a fake coordinator on that address
+# in another shell: your adapter, with its coordinator address pointed at http://127.0.0.1:9000
+```
+
+It prints `PASS`, `FAIL` and `WARN` lines and exits non-zero only on a failure. What each check proves, what is advisory, and the scheme
+options are in section 9. A Rust adapter can also call `run_channel_suite` from its own tests (the crate is a library too; see
+`conformance/channel/tests/reference_adapter.rs`).
+
+## 18. Reference adapter conventions (recommended, not required)
+
+The reference adapters in `reference/` share a few conventions. Nothing in the coordinator depends on them: a production adapter may
+configure itself any way it likes. Following them means the e2e harness, the conformance tests and the INSTALL walkthrough
+work with your adapter unchanged.
+
+| Name | Meaning | Required | Read by |
+|---|---|---|---|
+| `KUBECLAW_COORDINATOR_ADDR` | gRPC address of the coordinator's channel listener, e.g. `http://coordinator:9000` (plaintext unless the operator enabled listener TLS; see INSTALL "Network exposure and listener TLS") | yes | all |
+| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and as `x-kubeclaw-channel-instance` | yes | all |
+| `KUBECLAW_CHANNEL_CREDENTIAL_FILE` | path to a file holding the session credential (mounted from a Secret; re-read on every connection attempt, so a rotation needs no rebuild) | yes | all |
+| `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
+| `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
+| `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |
+| `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
+| `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
+
+The adapter-specific variables (`KUBECLAW_IRC_*`, `MATRIX_*`, `KUBECLAW_OIDC_*`, ...) are documented in each adapter's `main.rs`.
+
+**The `KUBECLAW_HTTP_BOUND=` line.** Once its HTTP listener is bound and before it serves, an adapter prints one line to stdout:
+`KUBECLAW_HTTP_BOUND=127.0.0.1:41873` (the real address). With `KUBECLAW_HTTP_BIND=127.0.0.1:0` the port is chosen by the OS, and this line is
+the only race-free way for a parent process (a test, a supervisor, the conformance runner) to learn it: the alternative is
+binding a port, closing it and hoping nobody takes it before you rebind. Print it as the first stdout line and nothing else on stdout
+before it; send logs to stderr.

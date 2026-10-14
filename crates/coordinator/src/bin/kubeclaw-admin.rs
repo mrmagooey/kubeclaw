@@ -2214,8 +2214,15 @@ async fn run() -> anyhow::Result<()> {
                 if !status.is_success() {
                     anyhow::bail!(rbac_error_message(status, &response_body));
                 }
-                // Only a CREATE (201) mints a credential; an UPDATE (200)
-                // carries no body at all -- never attempt to parse one.
+                // Advisory warnings (e.g. no role bound: the instance's users get no tools) go to stderr, on create and update.
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&response_body) {
+                    for w in parsed["warnings"].as_array().into_iter().flatten() {
+                        if let Some(w) = w.as_str() {
+                            eprintln!("warning: {w}");
+                        }
+                    }
+                }
+                // Only a CREATE (201) mints a credential; an UPDATE (200) never carries one.
                 if status == reqwest::StatusCode::CREATED {
                     let parsed: serde_json::Value = serde_json::from_str(&response_body)
                         .context("parsing channel-instance create response")?;

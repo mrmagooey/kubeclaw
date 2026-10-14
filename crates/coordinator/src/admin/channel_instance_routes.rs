@@ -164,6 +164,7 @@ async fn stored_with_credential(
     state: &AdminState,
     id: &str,
     credential: Option<String>,
+    warn_unbound: bool,
 ) -> Result<serde_json::Value, AdminError> {
     let instance = registry::get_channel_instance(&state.pool, id)
         .await
@@ -172,6 +173,22 @@ async fn stored_with_credential(
     let mut body = serde_json::to_value(&instance).map_err(|_| AdminError::internal())?;
     if let (Some(credential), Some(obj)) = (credential, body.as_object_mut()) {
         obj.insert("credential".to_string(), serde_json::json!(credential));
+    }
+    // A channel instance with no role bound to it has an empty ceiling: every one of its users gets no tools.
+    // Only the PUT asks for this; GET and rotate return the plain stored shape.
+    if warn_unbound
+        && !rbac::channel_instance_has_binding(&state.pool, id)
+            .await
+            .map_err(|_| AdminError::internal())?
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "warnings".to_string(),
+                serde_json::json!([
+                    "no role is bound to this channel instance: its users get no tools"
+                ]),
+            );
+        }
     }
     Ok(body)
 }
@@ -264,7 +281,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::CREATED,
-                Json(stored_with_credential(&state, &id, Some(credential)).await?),
+                Json(stored_with_credential(&state, &id, Some(credential), true).await?),
             )
                 .into_response())
         }
@@ -276,7 +293,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::OK,
-                Json(stored_with_credential(&state, &id, None).await?),
+                Json(stored_with_credential(&state, &id, None, true).await?),
             )
                 .into_response())
         }
@@ -427,7 +444,7 @@ pub async fn rotate_channel_instance_credential_route(
                 "admin registry rotate -- credential minted, never logged"
             );
             Ok(Json(
-                stored_with_credential(&state, &id, Some(credential)).await?,
+                stored_with_credential(&state, &id, Some(credential), false).await?,
             ))
         }
         None => Err(AdminError::not_found(format!("no channel instance `{id}`"))),

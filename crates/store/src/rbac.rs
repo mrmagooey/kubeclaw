@@ -1270,6 +1270,20 @@ where
     Ok(true)
 }
 
+/// Whether any role is bound to the channel instance (`subject_kind='channel_instance'`). With none, the instance's
+/// ceiling is empty and its users get no tools; the admin PUT surfaces that as a warning.
+pub async fn channel_instance_has_binding(
+    pool: &PgPool,
+    instance_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = $1)",
+    )
+    .bind(instance_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// A7: "LIST filters by role or subject" -- either filter may be omitted
 /// (`None` matches everything for that column). `subject_id` is the
 /// RESOLVED id `role_binding.subject_id` actually stores, not the raw
