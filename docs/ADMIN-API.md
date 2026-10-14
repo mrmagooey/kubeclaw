@@ -106,7 +106,7 @@ verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"tok
 Too many failed logins are throttled: while the attempted username, or the TCP peer address, is backed off, the
 request is refused before any password is checked with `429` and code `login_throttled`, plus a `Retry-After` header
 (whole seconds). `X-Forwarded-For` is not consulted. The first four failures are free; from the fifth the backoff starts at one second and doubles with each further failure,
-capped at 15 minutes. A successful login clears it. Refusals and failures are audited (never the password).
+capped at 15 minutes. A successful login clears the username's counter; the peer address's failures are not cleared by a success and only expire with time, so one valid account cannot reset a password-spraying address. Refusals and failures are audited (never the password).
 
 ```json
 {"code": "login_throttled", "message": "too many failed login attempts; retry later"}
@@ -587,4 +587,4 @@ An adapter should renew before expiry (for example at 80% of the token's lifetim
 reload the token in memory; the old token stays valid until its own expiry, and a tunnel already open is not cut
 when its token expires (a token is checked when a tunnel is opened). The reference adapters re-read their token files
 (IRC on every connection, web on every request) but do not renew by themselves: see the channel adapter guide,
-section 15.
+section 16.
