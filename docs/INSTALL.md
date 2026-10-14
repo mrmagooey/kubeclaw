@@ -503,6 +503,9 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 * `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
   (`resource` `admin:api_keys`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
   not audited.
+* A key cannot create keys: `POST .../api-keys` authenticated by an API key is 403 `api_key_cannot_mint` (for any user,
+  including its own owner), so a leaked key cannot make itself persistent. Listing and revoking with a key are allowed;
+  create keys with a session. Malformed `kcak_` tokens are refused with 401 before any database lookup.
 * An API key is not a session: `POST /admin/logout` with one is 400.
 
 Register each tool/capability/channel manifest (digest-pinned images from

@@ -1130,10 +1130,6 @@ fn render_users(users: &[UserSummary]) -> String {
         .collect()
 }
 
-/// Pretty-prints a manifest (or list of manifests) response body as
-/// indented JSON -- there is no fixed column set to tabulate the way
-/// `render_users` does (three different shapes across the three kinds), so
-/// this is the honest rendering.
 /// The `POST /admin/users/:username/api-keys` body.
 fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::Value {
     match expires_in_secs {
@@ -1142,6 +1138,10 @@ fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::
     }
 }
 
+/// Pretty-prints a manifest (or list of manifests) response body as
+/// indented JSON -- there is no fixed column set to tabulate the way
+/// `render_users` does (three different shapes across the three kinds), so
+/// this is the honest rendering.
 fn render_manifest_json(body: &serde_json::Value) -> String {
     serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }

@@ -257,6 +257,11 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .unwrap();
     assert_eq!(e.status(Method::GET, "/admin/whoami", &exp).await, 401);
 
+    // Malformed kcak_ tokens are refused before any lookup.
+    for malformed in ["kcak_", "kcak_short", &format!("kcak_{}", "A".repeat(44))] {
+        assert_eq!(e.status(Method::GET, "/admin/whoami", malformed).await, 401);
+    }
+
     // Unknown / malformed kcak_ keys: the same bare 401 as any other bad token.
     let bad = e
         .call(Method::GET, "/admin/whoami", "kcak_nope", None)
@@ -304,7 +309,13 @@ async fn cross_user_authorization_matrix() {
             .await,
         200
     );
-    assert_eq!(e.create_key(&bob_key, "bob", "b2").await.status(), 201);
+    // A key cannot mint keys, even for its own owner; list and revoke remain allowed.
+    let denied = e.create_key(&bob_key, "bob", "b2").await;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["code"],
+        "api_key_cannot_mint"
+    );
 
     // bob may not touch alice's keys, by session or by key; unknown users look the same (no existence oracle).
     for bearer in [&bob_s, &bob_key] {
@@ -351,9 +362,20 @@ async fn cross_user_authorization_matrix() {
 
     // A key owned by an admin:users holder carries that right; a key of a non-holder does not.
     let (_, alice_key) = e.mint(&alice_s, "alice", "a2").await;
+    let via_key = e.create_key(&alice_key, "bob", "via-key").await;
     assert_eq!(
-        e.create_key(&alice_key, "bob", "via-key").await.status(),
-        201
+        via_key.status(),
+        403,
+        "even an admin:users holder's key cannot mint"
+    );
+    assert_eq!(
+        via_key.json::<Value>().await.unwrap()["code"],
+        "api_key_cannot_mint"
+    );
+    assert_eq!(
+        e.status(Method::GET, "/admin/users/bob/api-keys", &alice_key)
+            .await,
+        200
     );
     assert_eq!(
         e.status(Method::GET, "/admin/users/alice/api-keys", &bob_key)

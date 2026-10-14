@@ -167,6 +167,14 @@ pub async fn create_api_key_route(
         Ok(t) => t,
         Err(r) => return r,
     };
+    // A leaked key must not be able to make itself persistent by minting successors.
+    if super::bearer_token(&headers).is_some_and(|t| t.starts_with(api_key::KEY_PREFIX)) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "api_key_cannot_mint",
+            "API keys cannot create API keys; authenticate with a session",
+        );
+    }
     let name = body.name.trim();
     if name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS

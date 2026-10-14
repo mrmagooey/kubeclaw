@@ -23,6 +23,18 @@ pub struct NewKey {
     pub prefix: String,
 }
 
+/// Length of the base64url part of a key (32 bytes, no padding).
+const RANDOM_LEN: usize = 43;
+
+/// Cheap shape check done before any DB lookup: `kcak_` + exactly 43 base64url characters.
+pub fn is_well_formed(key: &str) -> bool {
+    key.strip_prefix(KEY_PREFIX).is_some_and(|r| {
+        r.len() == RANDOM_LEN
+            && r.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    })
+}
+
 /// 32 bytes from the OS CSPRNG.
 pub fn generate() -> NewKey {
     let mut bytes = [0u8; 32];
@@ -147,6 +159,9 @@ pub async fn revoke(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Result<bo
 /// Resolves a presented `kcak_` key to its owning user. `None` for an unknown, revoked or expired key or a
 /// non-active owner (all indistinguishable to the caller). Updates `last_used_at` at most once a minute per key.
 pub async fn authenticate(pool: &PgPool, presented: &str) -> anyhow::Result<Option<Uuid>> {
+    if !is_well_formed(presented) {
+        return Ok(None);
+    }
     let hash = hash_key(presented);
     #[allow(clippy::type_complexity)]
     let row: Option<(
@@ -206,6 +221,18 @@ mod tests {
         assert_eq!(k.hash, hash_key(&k.plaintext));
         assert_eq!(k.hash.len(), 64);
         assert_ne!(generate().plaintext, k.plaintext);
+    }
+
+    #[test]
+    fn well_formed_requires_exact_length_and_charset() {
+        assert!(is_well_formed(&generate().plaintext));
+        let good = generate().plaintext;
+        assert!(!is_well_formed(&good[..good.len() - 1]));
+        assert!(!is_well_formed(&format!("{good}A")));
+        assert!(!is_well_formed(&format!("{}+", &good[..good.len() - 1])));
+        assert!(!is_well_formed(&format!("{}=", &good[..good.len() - 1])));
+        assert!(!is_well_formed("kcak_"));
+        assert!(!is_well_formed(&good[KEY_PREFIX.len()..]));
     }
 
     #[test]
