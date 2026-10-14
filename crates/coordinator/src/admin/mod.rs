@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
+mod api_key_routes;
 mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
@@ -364,6 +365,14 @@ fn router_routes() -> Router<Arc<AdminState>> {
             "/admin/users/:username/enable",
             post(user_routes::enable_user_route),
         )
+        .route(
+            "/admin/users/:username/api-keys",
+            get(api_key_routes::list_api_keys_route).post(api_key_routes::create_api_key_route),
+        )
+        .route(
+            "/admin/users/:username/api-keys/:id",
+            get(api_key_routes::get_api_key_route).delete(api_key_routes::revoke_api_key_route),
+        )
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
@@ -620,6 +629,13 @@ async fn logout(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Res
     let Some(token) = bearer_token(&headers) else {
         return unauthorized();
     };
+    if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "not_a_session",
+            "an API key is not a session; revoke it with DELETE /admin/users/:username/api-keys/:id",
+        );
+    }
     state.sessions.revoke(token).await;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -637,6 +653,14 @@ async fn authenticated_principal(
     headers: &HeaderMap,
 ) -> Result<PrincipalId, StatusCode> {
     let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    // An admin API key never touches the session store: branch on the prefix.
+    if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
+        return match kubeclaw_store::api_key::authenticate(&state.pool, token).await {
+            Ok(Some(user_id)) => Ok(PrincipalId(user_id)),
+            Ok(None) => Err(StatusCode::UNAUTHORIZED),
+            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+    }
     let (principal, issued_at) = state
         .sessions
         .lookup(token)

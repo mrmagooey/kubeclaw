@@ -133,6 +133,11 @@ enum Command {
     /// Manage services: operator services (`add`) and every user's (`ls`, `approve`, `reject`, `disable`, `rm`). Requires
     /// admin:services. A service's host, port, path and auth position are immutable: to change one, `rm` and `add` again.
     Service(ServiceArgs),
+    /// Create, list or revoke admin API keys: long-lived machine credentials that authenticate as
+    /// their owning user (same grants), sent as `Authorization: Bearer kcak_...` and usable with
+    /// `--api-key`/KUBECLAW_ADMIN_API_KEY on any command here. Allowed for your own keys, or any
+    /// user's with admin:users.
+    ApiKey(ApiKeyArgs),
     /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
@@ -767,6 +772,46 @@ enum GroupAction {
 }
 
 #[derive(Args)]
+struct ApiKeyArgs {
+    #[command(subcommand)]
+    action: ApiKeyAction,
+}
+
+#[derive(Subcommand)]
+enum ApiKeyAction {
+    /// Create a key. The plaintext is printed ONCE, on stdout; it cannot be retrieved later.
+    Create {
+        /// The owning user.
+        #[arg(long)]
+        username: String,
+        /// Operator label, unique per user.
+        #[arg(long)]
+        name: String,
+        /// Lifetime in seconds (60 .. 10 years). Omit for a key that never expires.
+        #[arg(long)]
+        expires_in_secs: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List a user's keys (never the plaintext).
+    List {
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Revoke a key by id (idempotent).
+    Revoke {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct ScheduleArgs {
     #[command(subcommand)]
     action: ScheduleAction,
@@ -963,16 +1008,60 @@ struct LoginPassword {
     password_stdin: bool,
 }
 
-#[derive(Args)]
+/// The caller's credential: a session token (`--token`) or an admin API key
+/// (`--api-key`). Both go out as the same `Authorization: Bearer` value, so
+/// the rest of the CLI only ever sees `token`; the key wins when both are set.
 struct TokenArg {
+    token: String,
+}
+
+#[derive(Args)]
+struct TokenArgRaw {
     /// Session token from a prior `login`/`login-oidc`.
     ///
     /// Prefer the KUBECLAW_ADMIN_TOKEN environment variable over this flag
     /// for the same argv-leak reason `--password` carries above: a token
     /// on the command line is readable via `ps` / `/proc/<pid>/cmdline` /
     /// `kubectl describe pod`.
-    #[arg(long, env = "KUBECLAW_ADMIN_TOKEN")]
-    token: String,
+    #[arg(
+        long,
+        env = "KUBECLAW_ADMIN_TOKEN",
+        required_unless_present = "api_key"
+    )]
+    token: Option<String>,
+    /// Admin API key (`kcak_...`, see `api-key create`) to authenticate with
+    /// instead of a session token. Same argv-leak advice: prefer the
+    /// KUBECLAW_ADMIN_API_KEY environment variable.
+    #[arg(long, env = "KUBECLAW_ADMIN_API_KEY")]
+    api_key: Option<String>,
+}
+
+impl clap::FromArgMatches for TokenArg {
+    fn from_arg_matches(m: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let raw = TokenArgRaw::from_arg_matches(m)?;
+        let token = raw.api_key.or(raw.token).ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "one of --token or --api-key is required\n",
+            )
+        })?;
+        Ok(TokenArg { token })
+    }
+
+    fn update_from_arg_matches(&mut self, m: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
+}
+
+impl Args for TokenArg {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        TokenArgRaw::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        TokenArgRaw::augment_args_for_update(cmd)
+    }
 }
 
 /// Joins `base` and `path`, collapsing exactly one trailing slash on `base`
@@ -1045,6 +1134,14 @@ fn render_users(users: &[UserSummary]) -> String {
 /// indented JSON -- there is no fixed column set to tabulate the way
 /// `render_users` does (three different shapes across the three kinds), so
 /// this is the honest rendering.
+/// The `POST /admin/users/:username/api-keys` body.
+fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::Value {
+    match expires_in_secs {
+        Some(s) => serde_json::json!({ "name": name, "expires_in_secs": s }),
+        None => serde_json::json!({ "name": name }),
+    }
+}
+
 fn render_manifest_json(body: &serde_json::Value) -> String {
     serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }
@@ -2420,6 +2517,72 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::ApiKey(ApiKeyArgs { action }) => match action {
+            ApiKeyAction::Create {
+                username,
+                name,
+                expires_in_secs,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .bearer_auth(&token)
+                    .json(&api_key_create_body(&name, expires_in_secs))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let v: serde_json::Value = serde_json::from_str(&body)?;
+                let key = v["key"]
+                    .as_str()
+                    .context("create response carried no key")?;
+                eprintln!(
+                    "created API key {} ({}); it is shown once -- store it now",
+                    v["id"].as_str().unwrap_or("?"),
+                    v["name"].as_str().unwrap_or("?")
+                );
+                println!("{key}");
+            }
+            ApiKeyAction::List {
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ApiKeyAction::Revoke {
+                username,
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(
+                        &cli.url,
+                        &["users", &username, "api-keys", &id.to_string()],
+                    )?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("revoked {id}");
+            }
+        },
         Command::Schedule(ScheduleArgs { action }) => match action {
             ScheduleAction::List {
                 principal,
@@ -3265,6 +3428,77 @@ mod tests {
             ok.as_str(),
             "http://host:9002/admin/channel-instances/http-1"
         );
+    }
+
+    #[test]
+    fn api_key_flag_authenticates_in_place_of_token() {
+        let cli = Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "whoami",
+            "--api-key",
+            "kcak_abc",
+        ])
+        .expect("--api-key alone satisfies the credential requirement");
+        let Command::Whoami(TokenArg { token }) = cli.command else {
+            panic!("wrong command");
+        };
+        assert_eq!(token, "kcak_abc");
+    }
+
+    #[test]
+    fn a_credential_is_still_required() {
+        // (Skipped if the ambient environment supplies one.)
+        if std::env::var_os("KUBECLAW_ADMIN_TOKEN").is_some()
+            || std::env::var_os("KUBECLAW_ADMIN_API_KEY").is_some()
+        {
+            return;
+        }
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "whoami"]).is_err());
+    }
+
+    #[test]
+    fn api_key_subcommands_parse_and_the_create_body_omits_absent_expiry() {
+        let cli = Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "api-key",
+            "create",
+            "--username",
+            "alice",
+            "--name",
+            "ci",
+            "--expires-in-secs",
+            "3600",
+            "--token",
+            "t",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::ApiKey(_)));
+        assert_eq!(
+            api_key_create_body("ci", Some(3600)),
+            serde_json::json!({"name": "ci", "expires_in_secs": 3600})
+        );
+        assert_eq!(
+            api_key_create_body("ci", None),
+            serde_json::json!({"name": "ci"})
+        );
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "api-key",
+            "revoke",
+            "--username",
+            "alice",
+            "--id",
+            "not-a-uuid",
+            "--token",
+            "t",
+        ])
+        .is_err());
     }
 
     #[test]

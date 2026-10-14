@@ -1,0 +1,499 @@
+//! Admin API keys (forgejo #1): create/list/get/revoke routes, `kcak_` bearer authentication, and the cross-user
+//! authorization matrix. Fixture helpers are copied per this crate's convention (each `tests/*.rs` is its own crate).
+
+use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
+use kubeclaw_policy::SqlPolicyEngine;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use uuid::Uuid;
+
+async fn seed_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = argon2::Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn grant(pool: &PgPool, user: Uuid, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', $2)")
+        .bind(role_id)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(user.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+struct Env {
+    pool: PgPool,
+    addr: std::net::SocketAddr,
+    client: reqwest::Client,
+    _guard: kubeclaw_test_support::Guard,
+}
+
+async fn env() -> Env {
+    let (pool, guard) = kubeclaw_test_support::fresh_db().await;
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool.clone(),
+        Arc::new(Catalog::default()),
+        Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Env {
+        pool,
+        addr,
+        client: reqwest::Client::new(),
+        _guard: guard,
+    }
+}
+
+impl Env {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+
+    async fn login(&self, username: &str, password: &str) -> String {
+        self.client
+            .post(self.url("/authenticate"))
+            .json(&json!({ "type": "local", "username": username, "password": password }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> reqwest::Response {
+        let mut r = self
+            .client
+            .request(method, self.url(path))
+            .bearer_auth(bearer);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        r.send().await.unwrap()
+    }
+
+    async fn create_key(&self, bearer: &str, user: &str, name: &str) -> reqwest::Response {
+        self.call(
+            reqwest::Method::POST,
+            &format!("/admin/users/{user}/api-keys"),
+            bearer,
+            Some(json!({ "name": name })),
+        )
+        .await
+    }
+
+    /// Creates a key via `bearer` and returns (id, plaintext).
+    async fn mint(&self, bearer: &str, user: &str, name: &str) -> (String, String) {
+        let resp = self.create_key(bearer, user, name).await;
+        assert_eq!(resp.status(), 201);
+        let v: Value = resp.json().await.unwrap();
+        (
+            v["id"].as_str().unwrap().into(),
+            v["key"].as_str().unwrap().into(),
+        )
+    }
+
+    async fn status(&self, method: reqwest::Method, path: &str, bearer: &str) -> u16 {
+        self.call(method, path, bearer, None)
+            .await
+            .status()
+            .as_u16()
+    }
+}
+
+use reqwest::Method;
+
+#[tokio::test]
+async fn create_returns_plaintext_once_and_list_and_get_never_do() {
+    let e = env().await;
+    let alice = seed_user(&e.pool, "alice", "pw").await;
+    let session = e.login("alice", "pw").await;
+
+    let resp = e.create_key(&session, "alice", "ci").await;
+    assert_eq!(resp.status(), 201);
+    let created: Value = resp.json().await.unwrap();
+    let key = created["key"].as_str().unwrap();
+    assert!(key.starts_with("kcak_"));
+    assert_eq!(created["name"], "ci");
+    assert_eq!(created["prefix"], &key[5..13]);
+    assert!(created["expires_at"].is_null());
+    assert!(created["created_at"].is_string());
+    let id = created["id"].as_str().unwrap();
+
+    let list = e
+        .call(Method::GET, "/admin/users/alice/api-keys", &session, None)
+        .await
+        .text()
+        .await
+        .unwrap();
+    let get = e
+        .call(
+            Method::GET,
+            &format!("/admin/users/alice/api-keys/{id}"),
+            &session,
+            None,
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    for body in [&list, &get] {
+        assert!(!body.contains(key), "plaintext leaked: {body}");
+        assert!(!body.contains("key_hash"));
+        assert!(body.contains(created["prefix"].as_str().unwrap()));
+    }
+    let list: Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert!(list["next_cursor"].is_null());
+
+    // Only the hash is stored.
+    let stored: String =
+        sqlx::query_scalar("SELECT key_hash FROM admin_api_key WHERE user_id = $1")
+            .bind(alice)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, kubeclaw_store::api_key::hash_key(key));
+    assert_ne!(stored, key);
+}
+
+#[tokio::test]
+async fn key_authenticates_as_its_owner_with_exactly_the_owners_grants() {
+    let e = env().await;
+    let alice = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice, "admin:users").await;
+    let session = e.login("alice", "pw").await;
+    let (_, key) = e.mint(&session, "alice", "ci").await;
+
+    let who: Value = e
+        .call(Method::GET, "/admin/whoami", &key, None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["username"], "alice");
+    assert_eq!(e.status(Method::GET, "/admin/users", &key).await, 200);
+    // alice holds admin:users and nothing else.
+    assert_eq!(e.status(Method::GET, "/admin/roles", &key).await, 403);
+}
+
+#[tokio::test]
+async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", "pw").await;
+    let session = e.login("alice", "pw").await;
+
+    // Baseline: a good key works.
+    let (id_ok, ok) = e.mint(&session, "alice", "ok").await;
+    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 200);
+
+    // Revoked.
+    let (id_rev, rev) = e.mint(&session, "alice", "rev").await;
+    assert_eq!(
+        e.status(
+            Method::DELETE,
+            &format!("/admin/users/alice/api-keys/{id_rev}"),
+            &session
+        )
+        .await,
+        204
+    );
+    assert_eq!(e.status(Method::GET, "/admin/whoami", &rev).await, 401);
+
+    // Expired.
+    let (id_exp, exp) = e.mint(&session, "alice", "exp").await;
+    sqlx::query("UPDATE admin_api_key SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(Uuid::parse_str(&id_exp).unwrap())
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(e.status(Method::GET, "/admin/whoami", &exp).await, 401);
+
+    // Unknown / malformed kcak_ keys: the same bare 401 as any other bad token.
+    let bad = e
+        .call(Method::GET, "/admin/whoami", "kcak_nope", None)
+        .await;
+    let other = e.call(Method::GET, "/admin/whoami", "nope", None).await;
+    assert_eq!(bad.status(), 401);
+    assert_eq!(bad.text().await.unwrap(), other.text().await.unwrap());
+
+    // Disabled owner: refused while disabled, and the still-valid key works again once re-enabled.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'alice'"#)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 401);
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE username = 'alice'"#)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 200);
+    let _ = id_ok;
+}
+
+#[tokio::test]
+async fn cross_user_authorization_matrix() {
+    let e = env().await;
+    let alice = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice, "admin:users").await;
+    seed_user(&e.pool, "bob", "pw").await;
+    let dave = seed_user(&e.pool, "dave", "pw").await;
+    grant(&e.pool, dave, "admin:roles").await;
+
+    let alice_s = e.login("alice", "pw").await;
+    let bob_s = e.login("bob", "pw").await;
+    let (alice_key_id, _) = e.mint(&alice_s, "alice", "a1").await;
+
+    // bob (no grants): own keys yes, via session or via his own key.
+    let (_, bob_key) = e.mint(&bob_s, "bob", "b1").await;
+    assert_eq!(
+        e.status(Method::GET, "/admin/users/bob/api-keys", &bob_s)
+            .await,
+        200
+    );
+    assert_eq!(
+        e.status(Method::GET, "/admin/users/bob/api-keys", &bob_key)
+            .await,
+        200
+    );
+    assert_eq!(e.create_key(&bob_key, "bob", "b2").await.status(), 201);
+
+    // bob may not touch alice's keys, by session or by key; unknown users look the same (no existence oracle).
+    for bearer in [&bob_s, &bob_key] {
+        assert_eq!(e.create_key(bearer, "alice", "x").await.status(), 403);
+        assert_eq!(e.create_key(bearer, "ghost", "x").await.status(), 403);
+        assert_eq!(
+            e.status(Method::GET, "/admin/users/alice/api-keys", bearer)
+                .await,
+            403
+        );
+        let item = format!("/admin/users/alice/api-keys/{alice_key_id}");
+        assert_eq!(e.status(Method::GET, &item, bearer).await, 403);
+        assert_eq!(e.status(Method::DELETE, &item, bearer).await, 403);
+    }
+    // ...and alice's key is untouched.
+    let revoked: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT revoked_at FROM admin_api_key WHERE id = $1")
+            .bind(Uuid::parse_str(&alice_key_id).unwrap())
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert!(revoked.is_none());
+
+    // alice (admin:users): can list and manage bob's keys, and mint one for bob (bob has no grants to dominate).
+    assert_eq!(
+        e.status(Method::GET, "/admin/users/bob/api-keys", &alice_s)
+            .await,
+        200
+    );
+    let (bob_k_by_alice, _) = e.mint(&alice_s, "bob", "from-alice").await;
+    assert_eq!(
+        e.status(
+            Method::DELETE,
+            &format!("/admin/users/bob/api-keys/{bob_k_by_alice}"),
+            &alice_s
+        )
+        .await,
+        204
+    );
+    // An admin:users holder gets 404 (not 403) for a user that does not exist.
+    assert_eq!(e.create_key(&alice_s, "ghost", "x").await.status(), 404);
+    // ...but cannot mint a key for a user holding grants she lacks (impersonation).
+    assert_eq!(e.create_key(&alice_s, "dave", "x").await.status(), 403);
+
+    // A key owned by an admin:users holder carries that right; a key of a non-holder does not.
+    let (_, alice_key) = e.mint(&alice_s, "alice", "a2").await;
+    assert_eq!(
+        e.create_key(&alice_key, "bob", "via-key").await.status(),
+        201
+    );
+    assert_eq!(
+        e.status(Method::GET, "/admin/users/alice/api-keys", &bob_key)
+            .await,
+        403
+    );
+
+    // A key id under the wrong user is 404.
+    let (bob_id, _) = e.mint(&bob_s, "bob", "b3").await;
+    assert_eq!(
+        e.status(
+            Method::GET,
+            &format!("/admin/users/alice/api-keys/{bob_id}"),
+            &alice_s
+        )
+        .await,
+        404
+    );
+}
+
+#[tokio::test]
+async fn create_validation_and_revoke_semantics() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", "pw").await;
+    let s = e.login("alice", "pw").await;
+    let path = "/admin/users/alice/api-keys";
+    let post = |body: Value| e.call(Method::POST, path, &s, Some(body));
+
+    assert_eq!(post(json!({"name": ""})).await.status(), 400);
+    assert_eq!(
+        post(json!({"name": "n", "expires_in_secs": 59}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        post(json!({"name": "n", "expires_in_secs": 315_360_001u64}))
+            .await
+            .status(),
+        400
+    );
+    let ok = post(json!({"name": "n", "expires_in_secs": 3600})).await;
+    assert_eq!(ok.status(), 201);
+    let ok: Value = ok.json().await.unwrap();
+    assert!(ok["expires_at"].is_string());
+    let max = post(json!({"name": "m", "expires_in_secs": 315_360_000u64})).await;
+    assert_eq!(max.status(), 201);
+    // Name unique per user.
+    assert_eq!(post(json!({"name": "n"})).await.status(), 409);
+
+    // DELETE is idempotent; the row stays, marked revoked; unknown id is 404.
+    let item = format!("/admin/users/alice/api-keys/{}", ok["id"].as_str().unwrap());
+    assert_eq!(e.status(Method::DELETE, &item, &s).await, 204);
+    assert_eq!(e.status(Method::DELETE, &item, &s).await, 204);
+    let got: Value = e
+        .call(Method::GET, &item, &s, None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(got["revoked_at"].is_string());
+    assert_eq!(
+        e.status(
+            Method::DELETE,
+            &format!("/admin/users/alice/api-keys/{}", Uuid::new_v4()),
+            &s
+        )
+        .await,
+        404
+    );
+
+    // Unauthenticated.
+    assert_eq!(
+        e.client.get(e.url(path)).send().await.unwrap().status(),
+        401
+    );
+    // A key is not a session: logout refuses it and leaves it working.
+    let (_, key) = e.mint(&s, "alice", "lo").await;
+    assert_eq!(e.status(Method::POST, "/admin/logout", &key).await, 400);
+    assert_eq!(e.status(Method::GET, "/admin/whoami", &key).await, 200);
+}
+
+#[tokio::test]
+async fn last_used_is_recorded_at_most_once_a_minute() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", "pw").await;
+    let s = e.login("alice", "pw").await;
+    let (id, key) = e.mint(&s, "alice", "lu").await;
+    let id = Uuid::parse_str(&id).unwrap();
+    let last = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT last_used_at FROM admin_api_key WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+    };
+    assert!(last().await.is_none());
+    e.status(Method::GET, "/admin/whoami", &key).await;
+    let first = last().await.expect("first use recorded");
+
+    // Within the minute: no further write.
+    e.status(Method::GET, "/admin/whoami", &key).await;
+    assert_eq!(last().await, Some(first));
+
+    // Older than a minute: refreshed.
+    sqlx::query(
+        "UPDATE admin_api_key SET last_used_at = now() - interval '2 minutes' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let stale = last().await.unwrap();
+    e.status(Method::GET, "/admin/whoami", &key).await;
+    assert!(last().await.unwrap() > stale);
+}
+
+#[tokio::test]
+async fn create_and_revoke_are_audited_without_the_key() {
+    let e = env().await;
+    let alice = seed_user(&e.pool, "alice", "pw").await;
+    let s = e.login("alice", "pw").await;
+    let (id, key) = e.mint(&s, "alice", "aud").await;
+    e.status(
+        Method::DELETE,
+        &format!("/admin/users/alice/api-keys/{id}"),
+        &s,
+    )
+    .await;
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'admin:api_keys' ORDER BY created_at, id",
+    )
+    .bind(alice)
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[0].starts_with("create api key") && reasons[0].contains(&id));
+    assert!(reasons[1].starts_with("revoke api key") && reasons[1].contains(&id));
+    assert!(reasons.iter().all(|r| !r.contains(&key)));
+}

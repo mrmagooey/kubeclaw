@@ -472,6 +472,39 @@ Session lifetime, logout and brute-force protection:
   password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
   The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
 
+### Admin API keys
+
+For scripts and CI, which cannot sit through a 1-hour session, a user can mint an **admin API key**: a long-lived,
+revocable bearer credential that authenticates as that user, with exactly that user's grants (no separate scoping).
+Migration `0042` adds the `admin_api_key` table.
+
+```bash
+kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
+kubeclaw-admin api-key list   --username ci-bot                                               # metadata only
+kubeclaw-admin api-key revoke --username ci-bot --id <uuid>
+
+export KUBECLAW_ADMIN_API_KEY=kcak_...        # or --api-key; works on every kubeclaw-admin command
+curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admin/roles
+```
+
+* Format `kcak_` + 32 random bytes (base64url). Only the SHA-256 is stored; the plaintext is returned once at creation
+  (`201 {id, name, prefix, key, created_at, expires_at}`) and is never logged or returned by list/get. Treat it like a
+  password. `prefix` (the first 8 characters after `kcak_`) is shown to help you recognise a key.
+* Routes: `POST/GET /admin/users/:username/api-keys`, `GET/DELETE /admin/users/:username/api-keys/:id`. `DELETE`
+  revokes (204, idempotent; the row is kept). `name` is a label, unique per user. `expires_in_secs` is optional
+  (60 s to 10 years); omitted means the key never expires -- prefer an expiry.
+* Who may manage keys: the user themself (session or key), or a holder of `admin:users`. A key therefore cannot mint
+  a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
+  path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
+  Only human users can own keys.
+* A key is refused (401, the same bare body as any bad token) when unknown, revoked, expired, or when its owner is
+  disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
+  of a departing user; deleting the user also deletes their keys.
+* `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
+  (`resource` `admin:api_keys`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
+  not audited.
+* An API key is not a session: `POST /admin/logout` with one is 400.
+
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
 `admin:{tools,capabilities,channels}` grant).
