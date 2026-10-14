@@ -259,6 +259,27 @@ spec-compliant IdP — the default (`openid` alone, backward compatible) never
 requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
 without `openid` in it.
 
+### OIDC requirements
+
+What your IdP's ID tokens and JWKS must look like for the coordinator to
+accept them (`crates/coordinator/src/auth/oidc.rs`):
+
+- **Algorithms: RS256, PS256 and ES256 (P-256).** The algorithm comes from the
+  signing key in your JWKS (its `alg`, or if absent derived from `kty`/`crv`:
+  `RSA` is RS256, `EC` with `P-256` is ES256), never from the token header. A
+  token whose header `alg` differs from its key's is refused, as are
+  `HS*`, `none`, RS384/RS512 and any other algorithm.
+- **`kid`:** a token that names a `kid` must match a key in the JWKS with that
+  `kid`. A token with **no** `kid` is accepted only when the JWKS holds exactly
+  one signing key (keys marked `"use": "enc"` are not counted); with two or more
+  it is refused. The JWKS is refetched (through the broker) only when the
+  cached set cannot resolve the token's key.
+- **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
+  `KUBECLAW_OIDC_ISSUER` and `aud` must contain `KUBECLAW_OIDC_AUDIENCE`.
+- **Clock skew:** `exp` is checked with 60 seconds of leeway.
+- **Optional claims:** `email` and `groups` (the latter only appears if your
+  client requests the `groups` scope, see above).
+
 ## 9. Catalog Host entries and internal addresses (I10)
 
 The broker checks every `Host` catalog entry's resolved address against the

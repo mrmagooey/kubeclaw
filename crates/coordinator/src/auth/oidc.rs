@@ -18,7 +18,9 @@
 
 use std::time::Duration;
 
-use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::jwk::{
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse,
+};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -101,63 +103,39 @@ impl OidcVerifier {
     }
 
     /// Verifies `id_token`, fail-closed on every path: unknown `kid`, bad
-    /// signature, expiry, wrong issuer, wrong audience. Every error below
-    /// describes *why* verification failed -- never the token itself, which
-    /// must never be logged.
+    /// signature, expiry, wrong issuer, wrong audience, an algorithm the
+    /// key does not sanction. Every error below describes *why*
+    /// verification failed -- never the token itself, which must never be
+    /// logged.
     pub async fn verify(&self, id_token: &str) -> anyhow::Result<OidcClaims> {
         let header = jsonwebtoken::decode_header(id_token)
             .map_err(|e| anyhow::anyhow!("decoding token header: {e}"))?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token header carries no kid"))?;
-
-        let jwk = self.key_for(&kid).await?;
-        let decoding_key = DecodingKey::from_jwk(&jwk)
-            .map_err(|e| anyhow::anyhow!("building a decoding key for kid {kid}: {e}"))?;
-
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
-        validation.set_issuer(&[self.issuer.as_str()]);
-        validation.set_audience(&[self.audience.as_str()]);
-        // `Validation`'s built-in iss/aud checks only run when the *token*
-        // happens to carry that claim at all -- a token that omits `aud` or
-        // `iss` entirely would otherwise sail through unchecked. Requiring
-        // them here closes that gap; `sub` is required because `OidcClaims`
-        // cannot exist without a subject.
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-
-        let data = jsonwebtoken::decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
-            .map_err(|e| anyhow::anyhow!("token verification failed: {e}"))?;
-
-        Ok(OidcClaims {
-            issuer: data.claims.iss,
-            subject: data.claims.sub,
-            email: data.claims.email,
-            groups: data.claims.groups,
-        })
+        let jwk = self.key_for(header.kid.as_deref()).await?;
+        validate_token(id_token, &jwk, &self.issuer, &self.audience)
     }
 
-    /// Resolves `kid` to a JWK, refreshing the JWKS cache at most once per
-    /// call and only when `kid` isn't already known in it -- never on a
-    /// verification failure for a *known* kid (bad signature, expired,
-    /// wrong issuer or audience all leave the cache untouched). Refreshing
-    /// on every failure is exactly the drift a M2b capability shipped and
-    /// review caught: it would let a caller holding a bad-but-known-kid
-    /// token force a broker round trip on every single attempt.
-    async fn key_for(&self, kid: &str) -> anyhow::Result<Jwk> {
+    /// Resolves the token's `kid` (or, absent one, the JWKS's sole signing
+    /// key) to a JWK, refreshing the JWKS cache at most once per call and
+    /// only when the cached set cannot answer -- never on a verification
+    /// failure for a *known* kid (bad signature, expired, wrong issuer or
+    /// audience all leave the cache untouched). Refreshing on every failure
+    /// is exactly the drift a M2b capability shipped and review caught: it
+    /// would let a caller holding a bad-but-known-kid token force a broker
+    /// round trip on every single attempt.
+    async fn key_for(&self, kid: Option<&str>) -> anyhow::Result<Jwk> {
         {
             let cached = self.jwks.read().await;
             if let Some(set) = cached.as_ref() {
-                if let Some(jwk) = set.find(kid) {
+                if let Ok(jwk) = select_jwk(set, kid) {
                     return Ok(jwk.clone());
                 }
             }
         }
 
         let fresh = self.fetch_jwks().await?;
-        let found = fresh.find(kid).cloned();
+        let found = select_jwk(&fresh, kid).cloned();
         *self.jwks.write().await = Some(fresh);
-        found.ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))
+        found
     }
 
     async fn fetch_jwks(&self) -> anyhow::Result<JwkSet> {
@@ -171,5 +149,321 @@ impl OidcVerifier {
             .json::<JwkSet>()
             .await
             .map_err(|e| anyhow::anyhow!("parsing JWKS response: {e}"))
+    }
+}
+
+/// Picks the verification key: the one whose `kid` matches, or -- for a
+/// token with no `kid` -- the JWKS's only signing key. A keyless token
+/// against a multi-key set is refused rather than tried key by key: which
+/// key signed it would be a guess.
+fn select_jwk<'a>(set: &'a JwkSet, kid: Option<&str>) -> anyhow::Result<&'a Jwk> {
+    match kid {
+        Some(kid) => set
+            .find(kid)
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}")),
+        None => {
+            let mut signing = set
+                .keys
+                .iter()
+                .filter(|k| !matches!(k.common.public_key_use, Some(PublicKeyUse::Encryption)));
+            match (signing.next(), signing.next()) {
+                (Some(only), None) => Ok(only),
+                (None, _) => Err(anyhow::anyhow!(
+                    "token header carries no kid and the JWKS holds no signing key"
+                )),
+                _ => Err(anyhow::anyhow!(
+                    "token header carries no kid and the JWKS holds more than one signing key"
+                )),
+            }
+        }
+    }
+}
+
+/// The algorithm a JWK sanctions: its own `alg` when present, else derived
+/// from `kty`/`crv`. Only RS256, PS256 and ES256 are ever returned -- the
+/// allow-list is closed, so a symmetric (`oct`) or `none`-style key cannot
+/// become an accepted algorithm. This, never the token header, decides how a
+/// token is verified (the header is attacker-controlled: trusting it is the
+/// classic alg-confusion hole).
+fn jwk_algorithm(jwk: &Jwk) -> anyhow::Result<Algorithm> {
+    let derived = match &jwk.algorithm {
+        AlgorithmParameters::RSA(_) => Algorithm::RS256,
+        AlgorithmParameters::EllipticCurve(ec) if ec.curve == EllipticCurve::P256 => {
+            Algorithm::ES256
+        }
+        _ => {
+            return Err(anyhow::anyhow!(
+                "signing key type is not supported (RSA or P-256 EC only)"
+            ))
+        }
+    };
+    let Some(declared) = jwk.common.key_algorithm else {
+        return Ok(derived);
+    };
+    let declared = match declared {
+        KeyAlgorithm::RS256 => Algorithm::RS256,
+        KeyAlgorithm::PS256 => Algorithm::PS256,
+        KeyAlgorithm::ES256 => Algorithm::ES256,
+        other => {
+            return Err(anyhow::anyhow!(
+                "signing key algorithm {other} is not supported"
+            ))
+        }
+    };
+    // A declared alg must fit the key material (PS256 on an EC key is nonsense).
+    let fits = match declared {
+        Algorithm::ES256 => derived == Algorithm::ES256,
+        _ => derived == Algorithm::RS256,
+    };
+    if fits {
+        Ok(declared)
+    } else {
+        Err(anyhow::anyhow!(
+            "signing key algorithm {declared:?} does not match its key type"
+        ))
+    }
+}
+
+/// Verifies `id_token` against one already-selected key.
+fn validate_token(
+    id_token: &str,
+    jwk: &Jwk,
+    issuer: &str,
+    audience: &str,
+) -> anyhow::Result<OidcClaims> {
+    let header = jsonwebtoken::decode_header(id_token)
+        .map_err(|e| anyhow::anyhow!("decoding token header: {e}"))?;
+    let key_alg = jwk_algorithm(jwk)?;
+    if header.alg != key_alg {
+        return Err(anyhow::anyhow!(
+            "token header algorithm {:?} does not match the signing key's {key_alg:?}",
+            header.alg
+        ));
+    }
+    let decoding_key =
+        DecodingKey::from_jwk(jwk).map_err(|e| anyhow::anyhow!("building a decoding key: {e}"))?;
+
+    let mut validation = Validation::new(key_alg);
+    validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
+    validation.set_issuer(&[issuer]);
+    validation.set_audience(&[audience]);
+    // `Validation`'s built-in iss/aud checks only run when the *token*
+    // happens to carry that claim at all -- a token that omits `aud` or
+    // `iss` entirely would otherwise sail through unchecked. Requiring
+    // them here closes that gap; `sub` is required because `OidcClaims`
+    // cannot exist without a subject.
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+
+    let data = jsonwebtoken::decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
+        .map_err(|e| anyhow::anyhow!("token verification failed: {e}"))?;
+
+    Ok(OidcClaims {
+        issuer: data.claims.iss,
+        subject: data.claims.sub,
+        email: data.claims.email,
+        groups: data.claims.groups,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use jsonwebtoken::{EncodingKey, Header};
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    use rsa::traits::PublicKeyParts;
+    use rsa::RsaPrivateKey;
+
+    const ISS: &str = "https://idp.example.com";
+    const AUD: &str = "kubeclaw-web";
+
+    // P-256 test keys (openssl-generated, test-only) and their JWK coordinates.
+    const EC1_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3bWbcm9HS57dI3n5\nOShm3S9ZDTrDjaOygFjVu+I8P5ShRANCAAQOvPnSKmFmU5SDFrD1SP74bNCtwx7p\noZ/riY5N7sFUIgWfPUuf6rRr1sfcBg9CGQmwVPJ+RZjU4vdUw1SvlZzp\n-----END PRIVATE KEY-----\n";
+    const EC1_X: &str = "Drz50iphZlOUgxaw9Uj--GzQrcMe6aGf64mOTe7BVCI";
+    const EC1_Y: &str = "BZ89S5_qtGvWx9wGD0IZCbBU8n5FmNTi91TDVK-VnOk";
+
+    fn rsa_key() -> RsaPrivateKey {
+        RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap()
+    }
+
+    fn rsa_jwk(private: &RsaPrivateKey, kid: Option<&str>, alg: Option<&str>) -> Jwk {
+        let public = private.to_public_key();
+        let mut v = serde_json::json!({
+            "kty": "RSA",
+            "n": B64.encode(public.n().to_bytes_be()),
+            "e": B64.encode(public.e().to_bytes_be()),
+        });
+        if let Some(k) = kid {
+            v["kid"] = k.into();
+        }
+        if let Some(a) = alg {
+            v["alg"] = a.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn ec_jwk(kid: Option<&str>, alg: Option<&str>) -> Jwk {
+        let mut v = serde_json::json!({"kty":"EC","crv":"P-256","x":EC1_X,"y":EC1_Y});
+        if let Some(k) = kid {
+            v["kid"] = k.into();
+        }
+        if let Some(a) = alg {
+            v["alg"] = a.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn claims() -> serde_json::Value {
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        serde_json::json!({"iss": ISS, "sub": "u1", "aud": AUD, "exp": exp})
+    }
+
+    fn rsa_token(private: &RsaPrivateKey, alg: Algorithm) -> String {
+        let pem = private.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&Header::new(alg), &claims(), &key).unwrap()
+    }
+
+    fn ec_token() -> String {
+        let key = EncodingKey::from_ec_pem(EC1_PEM.as_bytes()).unwrap();
+        jsonwebtoken::encode(&Header::new(Algorithm::ES256), &claims(), &key).unwrap()
+    }
+
+    /// Builds a token whose header carries an arbitrary `alg` string.
+    fn forged(alg: &str, signature: &[u8]) -> String {
+        let header = B64.encode(format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#));
+        let payload = B64.encode(serde_json::to_vec(&claims()).unwrap());
+        format!("{header}.{payload}.{}", B64.encode(signature))
+    }
+
+    fn check(token: &str, jwk: &Jwk) -> anyhow::Result<OidcClaims> {
+        validate_token(token, jwk, ISS, AUD)
+    }
+
+    #[test]
+    fn es256_token_verifies() {
+        let c = check(&ec_token(), &ec_jwk(Some("k"), Some("ES256"))).unwrap();
+        assert_eq!(c.subject, "u1");
+    }
+
+    #[test]
+    fn es256_token_verifies_against_a_jwk_without_alg() {
+        // alg derived from kty/crv.
+        assert!(check(&ec_token(), &ec_jwk(Some("k"), None)).is_ok());
+    }
+
+    #[test]
+    fn ps256_token_verifies() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("PS256"));
+        assert!(check(&rsa_token(&k, Algorithm::PS256), &jwk).is_ok());
+    }
+
+    #[test]
+    fn rs256_token_still_verifies() {
+        let k = rsa_key();
+        assert!(check(
+            &rsa_token(&k, Algorithm::RS256),
+            &rsa_jwk(&k, Some("k"), Some("RS256"))
+        )
+        .is_ok());
+        assert!(check(
+            &rsa_token(&k, Algorithm::RS256),
+            &rsa_jwk(&k, Some("k"), None)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn hs256_header_against_an_rsa_jwk_is_refused() {
+        // Classic alg confusion: HMAC "signed" with the public modulus bytes.
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
+        let n = k.to_public_key().n().to_bytes_be();
+        let signing_input = {
+            let t = forged("HS256", b"");
+            t[..t.rfind('.').unwrap()].to_string()
+        };
+        let mac = {
+            use hmac::{Hmac, Mac};
+            let mut m = Hmac::<sha2::Sha256>::new_from_slice(&n).unwrap();
+            m.update(signing_input.as_bytes());
+            m.finalize().into_bytes()
+        };
+        let token = forged("HS256", &mac);
+        let err = check(&token, &jwk).unwrap_err().to_string();
+        assert!(err.contains("does not match"), "{err}");
+        // Positive control: the genuine RS256 token verifies with the same key.
+        assert!(check(&rsa_token(&k, Algorithm::RS256), &jwk).is_ok());
+    }
+
+    #[test]
+    fn alg_none_is_refused() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
+        assert!(check(&forged("none", b""), &jwk).is_err());
+        assert!(check(&forged("none", b""), &ec_jwk(Some("k"), None)).is_err());
+    }
+
+    #[test]
+    fn es256_header_against_an_rsa_key_is_refused() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("RS256"));
+        let err = check(&ec_token(), &jwk).unwrap_err().to_string();
+        assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn rs256_header_against_a_ps256_key_is_refused() {
+        let k = rsa_key();
+        let jwk = rsa_jwk(&k, Some("k"), Some("PS256"));
+        assert!(check(&rsa_token(&k, Algorithm::RS256), &jwk).is_err());
+    }
+
+    #[test]
+    fn unsupported_or_mismatched_jwk_algs_are_refused() {
+        let k = rsa_key();
+        assert!(jwk_algorithm(&rsa_jwk(&k, None, Some("RS512"))).is_err());
+        assert!(jwk_algorithm(&rsa_jwk(&k, None, Some("HS256"))).is_err());
+        assert!(jwk_algorithm(&rsa_jwk(&k, None, Some("ES256"))).is_err());
+        assert!(jwk_algorithm(&ec_jwk(None, Some("PS256"))).is_err());
+        let oct: Jwk =
+            serde_json::from_value(serde_json::json!({"kty":"oct","k":"c2VjcmV0"})).unwrap();
+        assert!(jwk_algorithm(&oct).is_err());
+    }
+
+    #[test]
+    fn no_kid_with_one_key_selects_it() {
+        let set = JwkSet {
+            keys: vec![ec_jwk(Some("only"), None)],
+        };
+        assert!(select_jwk(&set, None).is_ok());
+    }
+
+    #[test]
+    fn no_kid_with_two_keys_is_refused() {
+        let set = JwkSet {
+            keys: vec![ec_jwk(Some("a"), None), ec_jwk(Some("b"), None)],
+        };
+        let err = select_jwk(&set, None).unwrap_err().to_string();
+        assert!(err.contains("more than one"), "{err}");
+        // Positive control: with a kid the same set resolves.
+        assert!(select_jwk(&set, Some("b")).is_ok());
+    }
+
+    #[test]
+    fn no_kid_ignores_encryption_keys_when_counting() {
+        let enc: Jwk = serde_json::from_value(serde_json::json!({
+            "kty":"EC","crv":"P-256","x":EC1_X,"y":EC1_Y,"use":"enc","kid":"e"
+        }))
+        .unwrap();
+        let set = JwkSet {
+            keys: vec![ec_jwk(Some("sig"), None), enc],
+        };
+        assert!(select_jwk(&set, None).is_ok());
     }
 }

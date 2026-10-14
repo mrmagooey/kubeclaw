@@ -331,6 +331,95 @@ async fn a_token_omitting_aud_or_iss_entirely_is_rejected() {
     );
 }
 
+// -- #28: ES256 end to end, kid handling, alg pinned to the JWK --
+
+// P-256 test key (openssl-generated, test-only) and its JWK coordinates.
+const EC_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3bWbcm9HS57dI3n5\nOShm3S9ZDTrDjaOygFjVu+I8P5ShRANCAAQOvPnSKmFmU5SDFrD1SP74bNCtwx7p\noZ/riY5N7sFUIgWfPUuf6rRr1sfcBg9CGQmwVPJ+RZjU4vdUw1SvlZzp\n-----END PRIVATE KEY-----\n";
+const EC_X: &str = "Drz50iphZlOUgxaw9Uj--GzQrcMe6aGf64mOTe7BVCI";
+const EC_Y: &str = "BZ89S5_qtGvWx9wGD0IZCbBU8n5FmNTi91TDVK-VnOk";
+
+fn ec_jwk_json(kid: Option<&str>) -> serde_json::Value {
+    let mut v =
+        serde_json::json!({"kty": "EC", "crv": "P-256", "alg": "ES256", "x": EC_X, "y": EC_Y});
+    if let Some(k) = kid {
+        v["kid"] = k.into();
+    }
+    v
+}
+
+fn sign_es256(kid: Option<&str>) -> String {
+    let key = EncodingKey::from_ec_pem(EC_PEM.as_bytes()).expect("EC encoding key");
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = kid.map(str::to_string);
+    jsonwebtoken::encode(&header, &good_claims(), &key).expect("sign ES256 token")
+}
+
+#[tokio::test]
+async fn an_es256_token_verifies_end_to_end_through_the_jwks_fetch() {
+    let (_server, verifier) = verifier_with_jwks(vec![ec_jwk_json(Some("ec-1"))]).await;
+    let claims = verifier
+        .verify(&sign_es256(Some("ec-1")))
+        .await
+        .expect("an ES256 token signed by a published EC key must verify");
+    assert_eq!(claims.subject, "user-42");
+    // Control: the RS256-signed token for a different key is still refused here.
+    let (other, _) = rsa_keypair();
+    assert!(verifier
+        .verify(&sign(&other, "ec-1", &good_claims()))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_token_without_kid_verifies_only_against_a_single_key_jwks() {
+    let (_server, single) = verifier_with_jwks(vec![ec_jwk_json(Some("ec-1"))]).await;
+    assert!(
+        single.verify(&sign_es256(None)).await.is_ok(),
+        "no kid + exactly one signing key must verify"
+    );
+
+    let (_server2, double) =
+        verifier_with_jwks(vec![ec_jwk_json(Some("ec-1")), ec_jwk_json(Some("ec-2"))]).await;
+    assert!(
+        double.verify(&sign_es256(None)).await.is_err(),
+        "no kid + two keys must be refused"
+    );
+    assert!(
+        double.verify(&sign_es256(Some("ec-1"))).await.is_ok(),
+        "control: the same JWKS verifies a token that names its kid"
+    );
+}
+
+#[tokio::test]
+async fn an_hs256_token_forged_with_the_public_key_is_refused_in_a_mixed_kty_jwks() {
+    use hmac::{Hmac, Mac};
+    let (_private, public) = rsa_keypair();
+    let (_server, verifier) =
+        verifier_with_jwks(vec![jwk_json("rsa-1", &public), ec_jwk_json(Some("ec-1"))]).await;
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"rsa-1"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&good_claims()).unwrap());
+    let input = format!("{header}.{payload}");
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&public.n().to_bytes_be()).unwrap();
+    mac.update(input.as_bytes());
+    let forged = format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+    assert!(
+        verifier.verify(&forged).await.is_err(),
+        "HS256 must be refused"
+    );
+
+    let none = format!(
+        "{}.{payload}.",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"rsa-1"}"#)
+    );
+    assert!(
+        verifier.verify(&none).await.is_err(),
+        "alg none must be refused"
+    );
+}
+
 // -- S3-T4: OIDC admin login refuses a disabled account (design decision 2) --
 
 async fn test_pool() -> (sqlx::PgPool, kubeclaw_test_support::Guard) {
