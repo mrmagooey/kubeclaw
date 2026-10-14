@@ -292,7 +292,9 @@ Read. List of instances `{id, type, config, ...}`.
 Admin. Body: `{"id": "<:id>", "type": "<channel type>", "config": {...}}` plus optional `verification_credential` and
 `verification_namespace` (signed-webhook channels). `201` on create, with a one-time `credential` (the adapter's
 bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
-`id` that differs from the URL, or a signing secret another instance already uses.
+`id` that differs from the URL, or a signing secret another instance already uses. Both `201` and `200` carry
+`"warnings": ["no role is bound to this channel instance: its users get no tools"]` while no binding with
+`subject_kind` `channel_instance` names the instance (the field is absent otherwise; the CLI prints it as `warning: ...` on stderr).
 
 ### GET /admin/channel-instances/:id
 

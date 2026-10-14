@@ -610,6 +610,56 @@ async fn put_mints_a_credential_only_on_create_and_never_again_on_update() {
 }
 
 #[tokio::test]
+async fn put_warns_while_no_role_is_bound_to_the_instance_and_stops_once_one_is() {
+    let (pool, addr, client, token, _c) = setup("ci-warn", "correct-horse-battery-1").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/inst-w");
+    let put = |config: Value| {
+        let (client, url, token) = (client.clone(), url.clone(), token.clone());
+        async move {
+            let r = client
+                .put(url)
+                .bearer_auth(token)
+                .json(&json!({"id": "inst-w", "type": "http", "config": config}))
+                .send()
+                .await
+                .unwrap();
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let expected = json!(["no role is bound to this channel instance: its users get no tools"]);
+
+    let created = put(json!({})).await;
+    assert_eq!(
+        created["warnings"], expected,
+        "create without a binding: {created}"
+    );
+    assert!(created["credential"].is_string());
+    let updated = put(json!({"x": 1})).await;
+    assert_eq!(
+        updated["warnings"], expected,
+        "update without a binding: {updated}"
+    );
+
+    sqlx::query("INSERT INTO role (name) VALUES ('w-role')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+         SELECT id, 'channel_instance', 'inst-w' FROM role WHERE name = 'w-role'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let bound = put(json!({"x": 2})).await;
+    assert!(
+        bound.get("warnings").is_none(),
+        "bound instance must not warn: {bound}"
+    );
+}
+
+#[tokio::test]
 async fn put_rejects_url_id_mismatch_with_400() {
     let (pool, addr, client, token, _c) =
         setup("ci-admin-mismatch", "correct-horse-battery-6").await;

@@ -528,6 +528,76 @@ Session lifetime, logout and brute-force protection:
   password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
   The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
 
+### Create a channel instance and its session credential
+
+A channel *type* (`registry put channel`, a manifest) says what an adapter is; a channel *instance* is one deployed
+adapter of that type. Create it with `kubeclaw-admin channel-instance put` (a desired-state `PUT`; the file's `id` is the instance id and
+its `type` names an already registered channel type; `config` is optional):
+
+```bash
+echo '{"id": "irc-main", "type": "irc"}' > /tmp/irc-main.json
+kubeclaw-admin channel-instance put --file /tmp/irc-main.json --credential-out /tmp/irc-main.cred
+```
+
+The **channel session credential** (64 hex characters) is minted **once, on create**, and printed to stdout, or written
+(mode `0600`) to `--credential-out`. It is never stored in the clear and never shown again: a later `put` of the same id
+returns no credential. Lose it and you mint a replacement with `kubeclaw-admin channel-instance rotate-credential <id>
+--credential-out ...`, which also ends the adapter's live session and makes the old credential refuse immediately. Seed it into the
+Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
+`x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
+listener (9001).
+
+Two different secrets belong to an instance; do not mix them up:
+
+| | channel session credential | tunnel / broker token |
+|---|---|---|
+| Minted by | `channel-instance put` (create) or `channel-instance rotate-credential` | `channel-token mint` (`POST /admin/channel-tokens`) |
+| Authenticates the adapter to | the coordinator (gRPC 9000, blob 9001) | the broker (CONNECT tunnel, or a brokered call) |
+| Lifetime | until rotated or the instance is deleted | at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` |
+| Renewal | none needed | the adapter `POST`s its session credential to `/v1/channel-token` on 9001 |
+
+The `put` response also carries `warnings` (printed by the CLI as `warning: ...` on stderr) when no role is bound to the
+instance, which is the next subsection.
+
+### Give a channel's users tool access
+
+A new channel instance can chat but its users get **no tools**, and nothing errors: a tool the turn may not call is simply
+absent from the model's tool list. A tool call is allowed only when all three of these hold:
+
+1. **A user grant.** The user the sender is linked to (or the anonymous principal, for an unlinked sender on an
+   `adapter_attested` channel) holds `invoke` on the tool, directly or through a group.
+2. **A role bound to the instance.** The instance's own ceiling is the union of the roles bound to it with `--subject-kind
+   channel_instance`. An instance with no bound role has an empty ceiling and withholds everything.
+3. **The trust cap**, for channels that cannot prove who the sender is (`verification` `none` or `adapter_attested`):
+   the install-wide role `unverified-ceiling` or `attested-ceiling` (empty by default, steps 11 and 11a), or the instance's own
+   `ceiling_role` (see "Per-instance ceiling role"). Verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`) have no cap.
+
+The effective permission is the **intersection** of user grants, the instance's bound roles and the cap. Example, letting the
+users of an unverified IRC instance `irc-main` use `tool:web_search` (all commands need `admin:roles`; widen the cap as in step 11):
+
+```bash
+# the cap: widen unverified-ceiling (or set the instance's ceiling_role) to include the tool (step 11)
+kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json   # {"permissions":[{"verb":"invoke","resource":"tool:web_search"}]}
+
+# the channel side: a role holding the tools this channel may ever use, bound to the instance
+echo '{"permissions": [{"verb": "invoke", "resource": "tool:web_search"}]}' > /tmp/irc-tools.json
+kubeclaw-admin role put irc-tools --file /tmp/irc-tools.json
+kubeclaw-admin binding create --role irc-tools --subject-kind channel_instance --subject irc-main
+
+# the user side: the same role (or any role holding the grant) bound to the user the sender is linked to
+kubeclaw-admin binding create --role irc-tools --subject-kind user --subject dev-user
+```
+
+If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
+parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
+`unverified-ceiling`/`attested-ceiling`/your `ceiling_role`):
+
+```bash
+kubeclaw-admin audit authz --user dev-user --verdict deny --resource tool:web_search --since 2026-10-01T00:00:00Z
+```
+
+(`--user`, `--resource` and `--since` are optional filters; omit them to see every recent deny.)
+
 ### Admin API keys
 
 For scripts and CI, which cannot sit through a 1-hour session, a user can mint an **admin API key**: a long-lived,
@@ -587,9 +657,10 @@ manifest expects.
 > token from the exchange: grant `credential:<id>` to `svc:<capability>` instead (see "Operating externally-deployed
 > capabilities", "Third-party credentials for a workload capability (G6b)").
 
-Per channel, mint its tunnel/session credential through the coordinator
-(this path enforces the channel type's `allowed_entries`, unlike
-`mint-workload-token`):
+Per channel instance that reaches a third-party system through the broker, mint its **tunnel/broker token** through the
+coordinator (this path enforces the channel type's `allowed_entries`, unlike `mint-workload-token`). This is **not** the
+channel session credential the adapter uses to authenticate to the coordinator; that one is minted when you create the
+instance (see "Create a channel instance and its session credential" above):
 
 ```bash
 kubeclaw-admin channel-token mint \
@@ -1058,7 +1129,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_ADMIN_OIDC_ISSUER` | `KUBECLAW_OIDC_ISSUER` | `iss` an admin ID token must carry. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_OIDC_ISSUER` set, startup aborts. | all |
 | `KUBECLAW_ADMIN_OIDC_JWKS_URL` | `KUBECLAW_BROKER_OIDC_JWKS_URL` | Broker-fronted JWKS URL for admin ID tokens. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_BROKER_OIDC_JWKS_URL` set, startup aborts. | all |
 | `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` | `86400` | Longest lifetime of a channel tunnel/broker token, for both `POST /admin/channel-tokens` and renewal on `POST /v1/channel-token`. Digits only, `60..=4294967295`; anything else aborts startup. | all |
-| `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Listener TLS". | all |
+| `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Network exposure and listener TLS". | all |
 | `KUBECLAW_LISTENER_TLS_KEY_FILE` | unset | PEM private key matching `KUBECLAW_LISTENER_TLS_CERT_FILE`. Both or neither. | all |
 | `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
 | `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. Set it to your own `broker.<ns>.svc.cluster.local` (see "Operating secret backends and dynamic services"). | all |
@@ -1228,11 +1299,12 @@ curl -s -X POST 127.0.0.1:8081/message -H 'content-type: application/json' \
 # data: {"done":true,"text":"echo: hello there"}
 ```
 
-A plain chat turn needs the registered type, the instance, and a linked identity: no role or binding. A `user` that is not
+A plain chat turn needs the registered type, the instance, and a linked identity: no role or binding (the `put` above prints
+`warning: no role is bound to this channel instance`, which only means its users get no *tools* yet). A `user` that is not
 linked is refused (`not permitted: this identity has no access on this channel`). Roles and bindings only matter for what a
 turn may call: a tool needs `invoke tool:<name>` bound to the user and, for an unverified channel, also to the channel
 instance as its ceiling; `llm:messages` is the workload gateway's resource, not the turn's own model call. The commands
-for those are in the runbook (step 12) and `e2e/tests/unverified_ceiling.rs`. The adapter's other endpoints are `/cancel`,
+for those are in the runbook (step 12, "Give a channel's users tool access") and `e2e/tests/unverified_ceiling.rs`. The adapter's other endpoints are `/cancel`,
 `/unsolicited` and `/healthz`.
 
 To tear down: stop the background processes and `docker rm -f kc-pg`. To run the same stack under Docker Compose, give each

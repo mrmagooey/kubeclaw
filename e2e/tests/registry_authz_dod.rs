@@ -374,6 +374,11 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         None,
     )?;
     assert!(ok, "PUT channel-instance must succeed, stderr: {stderr}");
+    // No role is bound to the instance yet (Step 4 binds one): the CLI must warn on stderr, keeping stdout the credential only.
+    assert!(
+        stderr.contains("warning: no role is bound to this channel instance"),
+        "CLI must print the unbound-instance warning, stderr: {stderr}"
+    );
     let credential = out.trim().to_string();
     assert_eq!(
         credential.len(),

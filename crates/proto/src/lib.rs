@@ -7,7 +7,13 @@ pub mod channel {
     tonic::include_proto!("kubeclaw.channel.v1");
 }
 
+// Re-exported so an adapter author depends on exactly the tonic/prost versions the generated code was built with.
+pub use prost;
+pub use tonic;
+
+#[cfg(feature = "schemas")]
 mod schema;
+#[cfg(feature = "schemas")]
 pub use schema::{validate, validate_args_json_schema, SchemaError, SchemaKind};
 
 /// HTTP header carrying a workload's capability token to the broker.
@@ -23,10 +29,12 @@ pub use schema::{validate, validate_args_json_schema, SchemaError, SchemaKind};
 /// This is the source of truth for **first-party** components only —
 /// anything in this workspace that speaks this header should import it
 /// from here, full stop. `reference/tool-http-get` deliberately does not:
-/// it exists to model what a *third-party* tool author has to do, and an
-/// outside author can never depend on `kubeclaw-proto`. They get this
-/// value from published documentation and hardcode it, so the reference
-/// tool hardcodes it too, on purpose, with its own comment saying so. If
+/// it exists to model what a *third-party* tool author has to do, and a
+/// tool author does not need to depend on `kubeclaw-proto` (channel-adapter
+/// authors do, see docs/channel-adapter-guide.md "Consuming the contract").
+/// Tool authors get this value from published documentation and hardcode it,
+/// so the reference tool hardcodes it too, on purpose, with its own comment
+/// saying so. If
 /// you're tempted to "fix" that tool by making it import this constant,
 /// don't — that would quietly hide how much of the contract is actually
 /// discoverable from outside this repo.
