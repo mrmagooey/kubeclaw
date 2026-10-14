@@ -378,6 +378,27 @@ impl AdminOidcConfig {
             jwks_url,
         }))
     }
+
+    /// `KUBECLAW_ADMIN_OIDC_ISSUER` / `KUBECLAW_ADMIN_OIDC_JWKS_URL` set while `KUBECLAW_ADMIN_OIDC_AUDIENCE` is not:
+    /// admin OIDC login stays disabled, which an operator who set the other two would not expect. `Some(message)`
+    /// names the missing variable; startup logs it at warn.
+    pub fn orphan_warning(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let set = |k: &str| lookup(k).is_some_and(|v| !v.is_empty());
+        if set("KUBECLAW_ADMIN_OIDC_AUDIENCE") {
+            return None;
+        }
+        let present: Vec<&str> = ["KUBECLAW_ADMIN_OIDC_ISSUER", "KUBECLAW_ADMIN_OIDC_JWKS_URL"]
+            .into_iter()
+            .filter(|k| set(k))
+            .collect();
+        if present.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} set but KUBECLAW_ADMIN_OIDC_AUDIENCE is not: admin OIDC login stays disabled until KUBECLAW_ADMIN_OIDC_AUDIENCE is set",
+            present.join(" and ")
+        ))
+    }
 }
 
 /// Default for `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h).
@@ -899,6 +920,38 @@ mod tests {
             ("KUBECLAW_LISTENER_TLS_KEY_FILE", ""),
         ]));
         assert_eq!(empty.unwrap(), None);
+    }
+
+    #[test]
+    fn admin_oidc_issuer_or_jwks_without_an_audience_warns_naming_the_missing_variable() {
+        let w = AdminOidcConfig::orphan_warning(admin_lookup(&[(
+            "KUBECLAW_ADMIN_OIDC_ISSUER",
+            "https://admin-idp",
+        )]))
+        .expect("warns");
+        assert!(w.contains("KUBECLAW_ADMIN_OIDC_ISSUER"), "{w}");
+        assert!(w.contains("KUBECLAW_ADMIN_OIDC_AUDIENCE"), "{w}");
+        let w = AdminOidcConfig::orphan_warning(admin_lookup(&[(
+            "KUBECLAW_ADMIN_OIDC_JWKS_URL",
+            "http://b/jwks",
+        )]))
+        .expect("warns");
+        assert!(w.contains("KUBECLAW_ADMIN_OIDC_JWKS_URL"), "{w}");
+        // An empty audience counts as unset.
+        assert!(AdminOidcConfig::orphan_warning(admin_lookup(&[
+            ("KUBECLAW_ADMIN_OIDC_ISSUER", "https://admin-idp"),
+            ("KUBECLAW_ADMIN_OIDC_AUDIENCE", ""),
+        ]))
+        .is_some());
+        // Nothing set, or the audience set: silent.
+        assert_eq!(AdminOidcConfig::orphan_warning(admin_lookup(&[])), None);
+        assert_eq!(
+            AdminOidcConfig::orphan_warning(admin_lookup(&[
+                ("KUBECLAW_ADMIN_OIDC_ISSUER", "https://admin-idp"),
+                ("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin"),
+            ])),
+            None
+        );
     }
 
     #[test]

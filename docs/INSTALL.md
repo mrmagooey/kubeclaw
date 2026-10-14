@@ -430,6 +430,10 @@ of an existing role in the instance's optional `ceiling_role`:
 `unverified-ceiling` / `attested-ceiling`: the override role is whatever you
 make it, and the install-wide cap no longer applies to that instance. Only
 `admin:channel_instances` holders can set it, so grant that sparingly.
+There is **no dominance check**: nothing compares `ceiling_role` against the
+install-wide ceiling or anyone's grants. It only replaces the cap; a
+principal's own grants still apply (a user can never do more than their own
+grants allow, whatever the ceiling).
 
 That role replaces the install-wide cap **for that instance only** (an
 unknown role name is refused with 400, and deleting a role that an instance
@@ -514,7 +518,7 @@ Session lifetime, logout and brute-force protection:
   `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
   limit is the effective one). After **5 consecutive failures** the key is refused with `429`
   (`{"code":"login_throttled",...}`) and a `Retry-After` header for **1 s**, doubling with each further failure up to
-  **15 min**. A successful login resets that username's counter and that IP's counter. While backed off the
+  **15 min**. A successful login resets that username's counter only; the IP's failures decay by time alone (a valid account cannot be used to reset a spraying IP). While backed off the
   password is not even checked, so the correct password is refused too. Attempts still being checked count as
   provisional failures, so parallel guesses cannot beat the limit (at most 5 per key reach the password check at once).
   OIDC logins have no username and count against the IP counter only. If the tracking table is full of backed-off

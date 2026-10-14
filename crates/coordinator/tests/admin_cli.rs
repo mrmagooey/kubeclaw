@@ -680,16 +680,31 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
         "a create PUT must print the minted credential to stdout"
     );
     let created_credential = put.stdout.clone();
-    // The minted credential must never appear on stderr -- the success
-    // path prints nothing there at all (only `main`'s failure branch
-    // writes to stderr, and this run did not fail).
-    assert!(
-        put.stderr.is_empty(),
-        "channel-instance put's success path must print nothing to stderr: {}",
-        put.stderr
+    // stdout is exactly the credential (plus its newline). stderr is empty except for the advisory
+    // `warning: no role is bound...` line a create PUT prints while the instance has no binding (this
+    // flow binds a USER, not the instance, so the warning legitimately appears). The credential itself
+    // never appears on stderr.
+    assert_eq!(
+        put.stdout.trim_end(),
+        created_credential.trim(),
+        "stdout must be exactly the minted credential"
     );
+    assert_eq!(
+        put.stdout.trim().lines().count(),
+        1,
+        "stdout must carry only the credential: {}",
+        put.stdout
+    );
+    for line in put.stderr.lines().filter(|l| !l.trim().is_empty()) {
+        assert_eq!(
+            line.trim(),
+            "warning: no role is bound to this channel instance: its users get no tools",
+            "the only stderr line a create PUT may print is the unbound-instance warning: {}",
+            put.stderr
+        );
+    }
     assert!(
-        !put.stderr.contains(&created_credential),
+        !put.stderr.contains(created_credential.trim()),
         "the minted credential must never appear on stderr: {}",
         put.stderr
     );

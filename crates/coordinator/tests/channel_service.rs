@@ -334,6 +334,7 @@ async fn spawn_server_configured(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -4229,6 +4230,67 @@ async fn a_malformed_stored_oidc_override_fails_closed_and_does_not_fall_back() 
         end.error.unwrap().code,
         "identity_unavailable",
         "a malformed stored override is an operator-side fault"
+    );
+}
+
+/// A stored per-instance override whose audience equals the admin OIDC audience (e.g. written before the admin
+/// audience was configured) must fail closed -- `identity_unavailable` -- rather than verify a token that would
+/// also be a valid admin login. Positive control: the same override works when the admin audience differs.
+#[tokio::test]
+async fn an_override_with_the_admin_audience_fails_closed() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-adm-aud", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks_server, _v) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let real = format!("{}{}", jwks_server.uri(), OIDC_JWKS_PATH);
+    sqlx::query("UPDATE channel_instance SET oidc = $2 WHERE id = $1")
+        .bind("chan-adm-aud")
+        .bind(serde_json::json!({"issuer": OIDC_ISSUER, "audience": "tenant-admin-aud", "jwks_url": real}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let script = || {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let mut claims = oidc_good_claims("sub-adm-aud");
+    claims.aud = "tenant-admin-aud".to_string();
+    let token = oidc_sign(&private, "kid-a", &claims);
+
+    // Positive control: the admin audience is something else, so the override verifies.
+    let (_deps, _r, addr) = spawn_server_configured(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![script()])),
+        HashMap::new(),
+        None,
+        |d| d.admin_oidc_audience = Some("some-other-admin-aud".to_string()),
+    )
+    .await;
+    let (tx, mut s) = connect_and_register(addr, "chan-adm-aud", "cred").await;
+    let end =
+        send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.clone().into_bytes()))
+            .await;
+    assert!(end.error.is_none(), "control must verify: {:?}", end.error);
+
+    // The admin audience equals the override's: refused, never verified.
+    let (_deps, _r, addr) = spawn_server_configured(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![script()])),
+        HashMap::new(),
+        None,
+        |d| d.admin_oidc_audience = Some("tenant-admin-aud".to_string()),
+    )
+    .await;
+    let (tx, mut s) = connect_and_register(addr, "chan-adm-aud", "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.into_bytes())).await;
+    assert_eq!(
+        end.error.expect("must refuse").code,
+        "identity_unavailable",
+        "an override carrying the admin audience is an operator-side fault"
     );
 }
 

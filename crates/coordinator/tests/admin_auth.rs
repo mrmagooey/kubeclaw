@@ -1026,19 +1026,25 @@ async fn sixth_bad_password_is_429_with_retry_after_audited_and_never_reaches_th
     let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
     assert_eq!(r.status(), 429);
 
-    // After the backoff the right password works and resets the counters.
+    // After the backoff the right password works. It resets the USERNAME counter only: the IP's failures
+    // decay by time alone, so a valid account cannot launder a spraying IP.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
     assert_eq!(r.status(), 200);
-    for _ in 0..4 {
-        assert_eq!(
-            authenticate_http(&client, addr, "alice", "wrong-password-xyzzy")
-                .await
-                .status(),
-            401,
-            "the success reset the counter, so four more failures are not throttled"
-        );
-    }
+    // One more failure is admitted (the IP's backoff has expired) and is the IP's 7th: it backs the IP off
+    // again at once, where a reset IP counter would allow four more.
+    assert_eq!(
+        authenticate_http(&client, addr, "alice", "wrong-password-xyzzy")
+            .await
+            .status(),
+        401
+    );
+    let r = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+    assert_eq!(r.status(), 429, "the success did not reset the IP counter");
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["code"],
+        "login_throttled"
+    );
 
     let rows = login_audit_reasons(&pool).await;
     let classes: Vec<&str> = rows
@@ -1051,7 +1057,8 @@ async fn sixth_bad_password_is_429_with_retry_after_audited_and_never_reaches_th
             .iter()
             .copied()
             .chain(["throttled"]) // the second refusal in the window is not re-audited
-            .chain(["bad_credentials"; 4])
+            .chain(["bad_credentials"])
+            .chain(["throttled"]) // a new failure opens a new window
             .collect::<Vec<_>>()
     );
     for (_, verdict, reason) in &rows {

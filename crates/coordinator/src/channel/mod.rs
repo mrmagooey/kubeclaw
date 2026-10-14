@@ -1765,9 +1765,19 @@ async fn oidc_verifier_for_instance(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("the instance's oidc override lacks {k}"))
         };
+        let audience = field("audience")?;
+        // The PUT refuses this too; a row stored before the admin audience was configured must fail closed
+        // here rather than make a channel ID token a valid admin login.
+        if deps.admin_oidc_audience.as_deref() == Some(audience) {
+            tracing::warn!(
+                instance_id = %instance_id,
+                "the instance's oidc override audience equals KUBECLAW_ADMIN_OIDC_AUDIENCE: refusing to verify against it"
+            );
+            anyhow::bail!("the instance's oidc override audience equals the admin OIDC audience");
+        }
         return Ok(crate::auth::shared_verifier(
             field("issuer")?,
-            field("audience")?,
+            audience,
             field("jwks_url")?,
         ));
     }
@@ -2304,6 +2314,7 @@ mod prepare_admit_tests {
             live_turns: Default::default(),
             turn_control: Default::default(),
             oidc: None,
+            admin_oidc_audience: None,
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),

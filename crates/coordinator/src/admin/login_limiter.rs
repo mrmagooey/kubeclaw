@@ -3,8 +3,9 @@
 //! Two independent counters: one per attempted username, one per source IP.
 //! Each counts CONSECUTIVE failures; after `FREE_FAILURES` (5) the key is
 //! backed off for 1 s, doubling with every further failure up to
-//! `MAX_BACKOFF` (15 min). A success resets that username's counter and that
-//! IP's counter -- and only those two. While a key is backed off the request
+//! `MAX_BACKOFF` (15 min). A success resets that username's counter only; the IP's
+//! failures are never reset by a success (they decay by time), so a valid account cannot be used to
+//! launder a password-spraying IP. While a key is backed off the request
 //! is refused before the authenticator runs (so a throttled attempt costs no
 //! password check, and cannot itself extend the backoff).
 //!
@@ -169,6 +170,18 @@ impl Table {
         }
     }
 
+    /// Success that must NOT reset this key's failures (the per-IP counter): frees the in-flight slot only,
+    /// so failures decay by time alone. Otherwise one valid account lets an attacker interleave successes
+    /// and spray usernames from a single IP.
+    fn succeed_keep_failures(&mut self, key: &str) {
+        if let Some(e) = self.0.get_mut(key) {
+            e.in_flight = e.in_flight.saturating_sub(1);
+            if e.in_flight == 0 && e.failures == 0 {
+                self.0.remove(key);
+            }
+        }
+    }
+
     /// Releases a reservation without counting it either way.
     #[cfg(test)]
     fn release(&mut self, key: &str) {
@@ -301,13 +314,14 @@ impl LoginLimiter {
         g.by_ip.fail(key(ip), now);
     }
 
-    /// Resets this username's counter and this IP's counter, nothing else.
+    /// Resets this username's counter only. The IP's slot is freed but its failures stay: they decay by time
+    /// (the backoff expiring or the entry going idle), never by another account's success.
     fn succeed_at(&self, username: &str, ip: &str, now: Instant) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !username.is_empty() {
             g.by_user.succeed(key(username), now);
         }
-        g.by_ip.succeed(key(ip), now);
+        g.by_ip.succeed_keep_failures(key(ip));
     }
 
     #[cfg(test)]
@@ -387,14 +401,34 @@ mod tests {
     }
 
     #[test]
-    fn success_resets_that_username_and_that_ip_only() {
+    fn success_resets_that_username_only_not_the_ip() {
         let l = LoginLimiter::default();
         let t = Instant::now();
         fail_n(&l, "alice", "ipA", 5, t);
         fail_n(&l, "bob", "ipB", 5, t);
         l.succeed_at("alice", "ipA", t);
-        assert_eq!(l.check_at("alice", "ipA", t), None);
+        // alice's own counter is clear (seen from another IP); ipA is still backed off.
+        assert_eq!(l.check_at("alice", "ipC", t), None);
+        assert!(l.check_at("alice", "ipA", t).is_some());
         assert!(l.check_at("bob", "ipB", t).is_some());
+    }
+
+    #[test]
+    fn a_success_from_an_ip_does_not_launder_that_ips_username_spray() {
+        let l = LoginLimiter::default();
+        let t = Instant::now();
+        // The attacker fails against four different usernames from IP A (under the free limit)...
+        for u in ["u1", "u2", "u3", "u4"] {
+            l.record_failure_at(u, "ipA", t);
+        }
+        // ...logs in once with a valid account of their own from the same IP...
+        l.reserve_at("mine", "ipA", t).unwrap();
+        l.succeed_at("mine", "ipA", t);
+        // ...the next failure is the IP's 5th, so the IP is throttled (a reset would have allowed 4 more).
+        l.record_failure_at("u5", "ipA", t);
+        assert_eq!(l.check_at("u6", "ipA", t), Some(INITIAL_BACKOFF));
+        // The backoff then expires by time alone.
+        assert_eq!(l.check_at("u6", "ipA", t + INITIAL_BACKOFF), None);
     }
 
     #[test]
@@ -517,12 +551,18 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_success_frees_the_slot_and_clears_failures() {
+    fn a_completed_success_frees_the_slot_and_clears_the_username_but_not_the_ip() {
         let l = LoginLimiter::default();
         let t = Instant::now();
         fail_n(&l, "alice", "ip", 3, t);
         l.reserve_at("alice", "ip", t).unwrap();
         l.succeed_at("alice", "ip", t);
+        assert_eq!(l.sizes(), (0, 1));
+        assert_eq!(l.inner.lock().unwrap().by_ip.0["ip"].in_flight, 0);
+        // Without any prior failures the IP entry is not left behind.
+        let l = LoginLimiter::default();
+        l.reserve_at("bob", "ip2", t).unwrap();
+        l.succeed_at("bob", "ip2", t);
         assert_eq!(l.sizes(), (0, 0));
     }
 

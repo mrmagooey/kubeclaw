@@ -248,6 +248,7 @@ async fn spawn_channel_grpc(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),

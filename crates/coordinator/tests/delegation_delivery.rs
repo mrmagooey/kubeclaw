@@ -251,6 +251,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),

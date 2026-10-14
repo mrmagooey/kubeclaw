@@ -59,7 +59,7 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 | 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only` | the request conflicts with current state |
 | 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
-A body that is not valid JSON, lacks `Content-Type: application/json`, or has an unknown or mistyped field is a `400`.
+A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
 Every request has a 30 second whole-request timeout.
 
 ### Pagination

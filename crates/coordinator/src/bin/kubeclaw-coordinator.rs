@@ -641,6 +641,11 @@ async fn run_server_inner(
             c.jwks_url.clone(),
         ))
     });
+    if let Some(w) =
+        kubeclaw_coordinator::config::AdminOidcConfig::orphan_warning(|k| std::env::var(k).ok())
+    {
+        tracing::warn!("{w}");
+    }
     if admin_oidc.is_none() {
         tracing::info!(
             "admin OIDC login is disabled: KUBECLAW_ADMIN_OIDC_AUDIENCE is not set \
@@ -770,6 +775,7 @@ async fn run_server_inner(
         live_turns: live_turns.clone(),
         turn_control: turn_control.clone(),
         oidc,
+        admin_oidc_audience: config.admin_oidc.as_ref().map(|c| c.audience.clone()),
         matrix,
         signed_webhook,
         health: health.clone(),
