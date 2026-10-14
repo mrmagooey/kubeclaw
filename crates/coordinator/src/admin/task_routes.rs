@@ -107,17 +107,8 @@ pub async fn list_tasks_route(
     let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after)
         .await
         .map_err(internal)?;
-    let keys: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| ts_id_key(r.created_at, r.id.0))
-        .collect();
-    let items: Vec<(Vec<String>, serde_json::Value)> =
-        keys.into_iter().zip(rows.iter().map(task_json)).collect();
-    let page = Page::from_probe(items, page.limit, |(k, _)| k.clone());
-    Ok(Json(Page {
-        items: page.items.into_iter().map(|(_, v)| v).collect(),
-        next_cursor: page.next_cursor,
-    }))
+    let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
+    Ok(Json(page.map(|r| task_json(&r))))
 }
 
 pub async fn get_task_route(

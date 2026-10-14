@@ -1014,13 +1014,13 @@ fn trim_trailing_newline(s: &str) -> &str {
     s.strip_suffix('\n').unwrap_or(s)
 }
 
-/// Renders a `GET /admin/users` response body as one `id\tusername\tstatus`
-/// line per entry, in the order given (the server already sorts by
-/// username -- this must not re-sort). An empty slice renders no lines and
-/// must not panic.
+/// Hard cap on pages followed by `list_all` (500 rows each at most).
+const MAX_LIST_PAGES: usize = 10_000;
+
 /// Fetches a list endpoint (`{"items": [...], "next_cursor": ...}`) page by page and returns the concatenated `items`
 /// as one JSON array. `max` (the global `--limit`) caps the rows returned and the page size requested; without it every
-/// page is fetched.
+/// page is fetched (`--limit` is the bound on memory for a large list). A cursor that repeats, or more than
+/// `MAX_LIST_PAGES` pages, is an error rather than an endless loop.
 async fn list_all(
     client: &reqwest::Client,
     url: reqwest::Url,
@@ -1030,7 +1030,14 @@ async fn list_all(
 ) -> anyhow::Result<serde_json::Value> {
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pages = 0usize;
     loop {
+        pages += 1;
+        anyhow::ensure!(
+            pages <= MAX_LIST_PAGES,
+            "list did not end after {MAX_LIST_PAGES} pages; use --limit"
+        );
         let mut page_url = url.clone();
         {
             let mut q = page_url.query_pairs_mut();
@@ -1061,13 +1068,23 @@ async fn list_all(
             }
         }
         match page.get("next_cursor").and_then(|c| c.as_str()) {
-            Some(c) => cursor = Some(c.to_string()),
+            Some(c) => {
+                anyhow::ensure!(
+                    seen_cursors.insert(c.to_string()),
+                    "the server returned the same next_cursor twice; refusing to loop"
+                );
+                cursor = Some(c.to_string());
+            }
             None => break,
         }
     }
     Ok(serde_json::Value::Array(items))
 }
 
+/// Renders a `GET /admin/users` response body as one `id\tusername\tstatus`
+/// line per entry, in the order given (the server already sorts by
+/// username -- this must not re-sort). An empty slice renders no lines and
+/// must not panic.
 fn render_users(users: &[UserSummary]) -> String {
     users
         .iter()
@@ -2841,6 +2858,43 @@ mod tests {
             "t"
         ])
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn list_all_follows_cursors_and_refuses_a_cursor_that_does_not_advance() {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use std::collections::HashMap;
+        async fn paged(Query(q): Query<HashMap<String, String>>) -> Json<serde_json::Value> {
+            match q.get("cursor").map(String::as_str) {
+                None => Json(serde_json::json!({"items": [1], "next_cursor": "b"})),
+                Some("b") => Json(serde_json::json!({"items": [2], "next_cursor": null})),
+                _ => unreachable!(),
+            }
+        }
+        async fn stuck() -> Json<serde_json::Value> {
+            Json(serde_json::json!({"items": [1], "next_cursor": "same"}))
+        }
+        let app = Router::new()
+            .route("/paged", get(paged))
+            .route("/stuck", get(stuck));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let url = |p: &str| reqwest::Url::parse(&format!("http://{addr}{p}")).unwrap();
+        let ok = list_all(&client, url("/paged"), "t", None, rbac_error_message)
+            .await
+            .unwrap();
+        assert_eq!(ok, serde_json::json!([1, 2]));
+        let err = list_all(&client, url("/stuck"), "t", None, rbac_error_message)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("same next_cursor"), "{err}");
+        // `--limit` stops before the loop matters.
+        let capped = list_all(&client, url("/stuck"), "t", Some(1), rbac_error_message)
+            .await
+            .unwrap();
+        assert_eq!(capped, serde_json::json!([1]));
     }
 
     #[test]

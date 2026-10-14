@@ -1599,7 +1599,7 @@ schedules, tasks, turns, audit rows, registry tools, capabilities and channels, 
 ```
 
 `next_cursor` is `null` on the last page. Pass it back as `?cursor=<value>` to get the next page; it is opaque (base64url of the
-position of the last row returned) and tied to the same filters. `?limit=N` sets the page size: 1 to 500, default 100; `0`, more than
+position of the last row returned); it carries no filter, so keep the same filters for every page of a walk. `?limit=N` sets the page size: 1 to 500, default 100; `0`, more than
 500 or a non-number is a 400 with `"field": "limit"`, and a cursor that is not one the server issued is a 400 with `"field": "cursor"`.
 Pages are keyset-paginated on a stable order (username, name, id or `(created_at, id)` per list), so a row that is neither added nor
 removed while you page appears exactly once. `GET /admin/secrets` lists shared secrets (`"kind": "shared"`) and one count per owner

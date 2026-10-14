@@ -702,7 +702,7 @@ async fn list_users(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
     let page = page.resolve()?;
-    let after = page.after.as_ref().and_then(|a| a.first()).cloned();
+    let after = pagination::exactly::<1>(&page.after)?.map(|a| a[0].clone());
 
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         r#"SELECT id, username, status FROM "user"

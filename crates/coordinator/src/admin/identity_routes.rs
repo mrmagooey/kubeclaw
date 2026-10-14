@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::error::AdminError;
 use super::escalation;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::pagination::{exactly, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -37,16 +37,7 @@ pub async fn list_identities_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
-    let after = match page.after.as_deref() {
-        None => None,
-        Some([provider, subject]) => Some((provider.clone(), subject.clone())),
-        Some(_) => {
-            return Err(
-                AdminError::bad_request("invalid_cursor", "the cursor is not valid")
-                    .with_field("cursor"),
-            )
-        }
-    };
+    let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
     let provider = q.instance.map(|i| format!("channel:{i}"));
     let rows = identity::list_identities(
         &state.pool,

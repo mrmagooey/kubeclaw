@@ -189,7 +189,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
     let (_, v) = get("/admin/tasks?limit=2".into()).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 2);
     assert!(v["next_cursor"].is_string());
-    // Ordering (newest first) and offset paging: created a1, a2, b1 => b1, a2, a1; offset 1 limit 1 => a2.
+    // Ordering (newest first): created a1, a2, b1 => b1, a2, a1; keyset paging follows below.
     let (_, v) = get("/admin/tasks".into()).await;
     let order: Vec<&str> = v["items"]
         .as_array()

@@ -95,15 +95,8 @@ pub async fn list_schedules_route(
     )
     .await
     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let items: Vec<(Vec<String>, serde_json::Value)> = rows
-        .iter()
-        .map(|r| (ts_id_key(r.created_at, r.id.0), schedule_json(r)))
-        .collect();
-    let page = Page::from_probe(items, page.limit, |(k, _)| k.clone());
-    Ok(Json(Page {
-        items: page.items.into_iter().map(|(_, v)| v).collect(),
-        next_cursor: page.next_cursor,
-    }))
+    let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
+    Ok(Json(page.map(|r| schedule_json(&r))))
 }
 
 /// Soft cancel, idempotent. The audit trail is one `info` line naming the

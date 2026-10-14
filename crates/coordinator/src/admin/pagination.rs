@@ -62,10 +62,25 @@ pub fn encode_cursor(position: &[String]) -> String {
     URL_SAFE_NO_PAD.encode(serde_json::to_vec(position).unwrap_or_default())
 }
 
+/// The one 400 for a cursor that is not one this server issued for this list.
+pub fn invalid_cursor() -> AdminError {
+    AdminError::bad_request("invalid_cursor", "the cursor is not valid").with_field("cursor")
+}
+
+/// Requires a decoded cursor to hold exactly `N` parts; any other length is an invalid cursor.
+pub fn exactly<const N: usize>(
+    after: &Option<Vec<String>>,
+) -> Result<Option<&[String; N]>, AdminError> {
+    match after {
+        None => Ok(None),
+        Some(v) => <&[String; N]>::try_from(v.as_slice())
+            .map(Some)
+            .map_err(|_| invalid_cursor()),
+    }
+}
+
 pub fn decode_cursor(cursor: &str) -> Result<Vec<String>, AdminError> {
-    let bad = || {
-        AdminError::bad_request("invalid_cursor", "the cursor is not valid").with_field("cursor")
-    };
+    let bad = invalid_cursor;
     let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
     let position: Vec<String> = serde_json::from_slice(&bytes).map_err(|_| bad())?;
     if position.is_empty() {
@@ -92,6 +107,14 @@ impl<T> Page<T> {
         }
     }
 
+    /// Maps the items, keeping the cursor.
+    pub fn map<U>(self, f: impl FnMut(T) -> U) -> Page<U> {
+        Page {
+            items: self.items.into_iter().map(f).collect(),
+            next_cursor: self.next_cursor,
+        }
+    }
+
     /// For small, configuration-sized collections the store returns whole: sorts by `key` (which must be
     /// unique), drops everything up to the cursor and slices one page.
     pub fn from_all(mut rows: Vec<T>, page: &Resolved, key: impl Fn(&T) -> Vec<String>) -> Page<T> {
@@ -114,17 +137,19 @@ pub fn parse_ts_id(
     after: &Option<Vec<String>>,
 ) -> Result<Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>, AdminError> {
     let Some(pos) = after else { return Ok(None) };
+    // Years 1..=9999 only: chrono accepts far wider values than Postgres, which would turn a forged cursor into a 500.
+    const MIN_MICROS: i64 = -62_135_596_800_000_000;
+    const MAX_MICROS: i64 = 253_402_300_799_999_999;
     let parsed = match pos.as_slice() {
         [micros, id] => micros
             .parse::<i64>()
             .ok()
+            .filter(|m| (MIN_MICROS..=MAX_MICROS).contains(m))
             .and_then(chrono::DateTime::from_timestamp_micros)
             .zip(uuid::Uuid::parse_str(id).ok()),
         _ => None,
     };
-    parsed.map(Some).ok_or_else(|| {
-        AdminError::bad_request("invalid_cursor", "the cursor is not valid").with_field("cursor")
-    })
+    parsed.map(Some).ok_or_else(invalid_cursor)
 }
 
 /// `Query` whose rejection is the admin JSON error instead of axum's plain text.
@@ -185,6 +210,26 @@ mod tests {
         let got = parse_ts_id(&Some(ts_id_key(ts, id))).unwrap().unwrap();
         assert_eq!(got, (ts, id));
         assert!(parse_ts_id(&Some(vec!["x".into()])).is_err());
+        let id = uuid::Uuid::new_v4().to_string();
+        for m in [
+            "-9223372036854775808",
+            "9223372036854775807",
+            "253402300800000000",
+        ] {
+            assert!(
+                parse_ts_id(&Some(vec![m.into(), id.clone()])).is_err(),
+                "{m}"
+            );
+        }
+    }
+
+    #[test]
+    fn exactly_requires_the_expected_length() {
+        let one = Some(vec!["a".to_string()]);
+        assert!(exactly::<1>(&one).unwrap().is_some());
+        assert!(exactly::<1>(&None).unwrap().is_none());
+        assert!(exactly::<2>(&one).is_err());
+        assert!(exactly::<1>(&Some(vec!["a".into(), "b".into()])).is_err());
     }
 
     #[test]

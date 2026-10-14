@@ -291,14 +291,10 @@ pub async fn list_services_route(
         service::list_services_page(&state.pool, owner_filter, status, page.limit + 1, after)
             .await
             .map_err(|_| internal())?;
-    let keys: Vec<Vec<String>> = rows.iter().map(|r| ts_id_key(r.created_at, r.id)).collect();
-    let views = views_of(&state.pool, rows).await?;
-    let items: Vec<(Vec<String>, ServiceView)> = keys.into_iter().zip(views).collect();
-    let page = Page::from_probe(items, page.limit, |(k, _)| k.clone());
-    Ok(Json(Page {
-        items: page.items.into_iter().map(|(_, v)| v).collect(),
-        next_cursor: page.next_cursor,
-    }))
+    let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
+    let next_cursor = page.next_cursor;
+    let items = views_of(&state.pool, page.items).await?;
+    Ok(Json(Page { items, next_cursor }))
 }
 
 /// `DELETE /admin/services/:id`: backend keys first, then the row. 204 done, 404 unknown, 202 when a backend failure left the row

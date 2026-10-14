@@ -24,7 +24,7 @@ use kubeclaw_store::audit;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use kubeclaw_policy::Verb;
@@ -92,19 +92,9 @@ pub async fn list_authz_audit_route(
         return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
     let page = page.resolve()?;
-    let before_id = match page.after.as_deref() {
-        None => None,
-        Some([id]) => Some(id.parse::<i64>().map_err(|_| {
-            AdminError::bad_request("invalid_cursor", "the cursor is not valid")
-                .with_field("cursor")
-        })?),
-        Some(_) => {
-            return Err(
-                AdminError::bad_request("invalid_cursor", "the cursor is not valid")
-                    .with_field("cursor"),
-            )
-        }
-    };
+    let before_id = exactly::<1>(&page.after)?
+        .map(|[id]| id.parse::<i64>().map_err(|_| invalid_cursor()))
+        .transpose()?;
     let since = q
         .since
         .as_deref()
