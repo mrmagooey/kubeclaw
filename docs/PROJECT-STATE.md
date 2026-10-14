@@ -2106,7 +2106,7 @@ Deliberate decisions and deferred minors from the 49-issue milestone (triage `do
 - **The login limiter fails closed at full cap.** With the limiter at its cap and every key blocked, a new key is refused; a spray of more than 10k distinct keys can lock out new users.
 - **Shared-IP throttling.** In an office behind one IP, failing users can throttle others, because a successful login resets only the username counter, not the IP counter.
 - **Small admin sets are paged in memory.** Admin list endpoints with small result sets fetch everything and page in memory.
-- **Re-enabling an API key revives it.** There is no separate revoked state.
+- **Re-enabling a disabled user revives their API keys.** Disabling the owner stops their keys at once, but unlike sessions, unrevoked keys work again after re-enable.
 - **`last_used` update is non-atomic** (last writer wins; informational only).
 - **Override `jwks_url` can point at internal hosts.** Admin-only, http(s), no redirects; the admin is trusted for this.
 - **History cannot tell scheduled-prompt user rows from pre-migration rows** (native identity on messages, migration 0043).
