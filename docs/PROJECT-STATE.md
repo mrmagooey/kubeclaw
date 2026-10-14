@@ -1,6 +1,6 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-10-03. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-10-14. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
@@ -9,6 +9,8 @@ The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
 the channel manifest, centralized channel-token minting) are both merged to
 `v2`** (§5f), followed by the IRC channel, a reference vehicle for the
 tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. **Capability composition cycles 1+2** (workload gateway, aggregated `/mcp`, delegation tokens, `uses` manifests, service principals, D0 credential check; `docs/specs/2026-10-02-v2-capability-composition.md`) is merged to `v2` at `c21dc2cb` (2026-10-03). Signal is still undesigned.
+
+**Forgejo issues #1-#49** (admin API, channel protocol, auth, conformance, devex, docs) are merged to `v2` at `56606915` (2026-10-14); see the §2 row and the §4 risks. Open: #6 https on reference adapters, #9 conversation deletion, #41 release tag.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -106,8 +108,11 @@ Plus a follow-up that shaped the whole security design:
 | **Capability health (G6c)** | A background prober (`initialize` + `tools/list` every ~30 s with a `kubeclaw-probe` identity, `purpose: probe`), transport-level evidence from real listings (calls and hooks count only pre-response failures, spec C4), a four-state machine (unknown/healthy/degraded/unreachable, 3 consecutive failures to unreachable), a circuit breaker on BOTH tool-listing paths, and `health` in `GET /admin/registry/capabilities[/:name]` and the CLI JSON; migration 0032; typed transport errors in `HttpMcpClient`; `KeyRing::mint_probe_identity` (`docs/specs/2026-10-08-v2-capability-health.md`, plan `docs/plans/2026-10-08-v2-capability-health.md`; risks 227-232) | **shipped on feat/capability-health; gate pending** |
 | **Device-bound channel identity (G7, option A)** | Verification scheme `adapter_attested` (migration `0033`): the adapter is the verifier, capped by the protected `attested-ceiling` role (seeded empty) via `kubeclaw_policy::channel_trust`; `Inbound.conversation_kind` + `attested_fingerprint` and `IdentityEvent` in the channel proto; fingerprint pinning with `needs_relink` (dequeue `identity_needs_relink`, `identity list --needs-relink` / `clear-relink`, `link-identity --fingerprint`); link codes `LINK-XXXX-XXXX-XXXX` via `kubeclaw/link_device` with two-step YES consent (2 min); `dm_only` (`group_tools_disabled`); `channel_trust` identity claim; identity audit rows; conformance advisories; vehicle `reference/channel-device` (`docs/specs/2026-10-09-v2-device-bound-identity.md`, plan `docs/plans/2026-10-09-v2-device-bound-identity.md`; risks 233-246) | **shipped on feat/device-bound-identity; gate pending** (2026-10-09) |
 | **External secret backends, dynamic services, per-user credentials** | The broker's `SecretStore` is async with three backends (`file` default, `kubernetes`, `vault` KV v2; static catalog file credentials keep working through `RoutedSecretStore`) and a coordinator-only write endpoint on :8444 (`secret-admin` tokens); operator and end-user secret CRUD (`kubeclaw-admin secret|service`, `/admin/secrets`, `/admin/services`, chat `/secret` consumed before the model with a host preview and group refusal, additive proto `Redact` / `Features.redaction` / `Inbound.native_message_id`, `reference/channel-matrix` redaction); services in Postgres (migrations `0034`-`0037`) with immutable host/port/path/position, shared or per-user scope, modes A/B/C by grants `services:propose` / `services:create_own` inside an operator boundary policy; the coordinator puts a signed descriptor in the broker token and the broker re-checks owner, host binding, boundary and a private-space deny-list on every request (`/s/<uuid>`, dynamic HTTPS client, no redirects); built-in tools `kubeclaw/services_list|service_add|service_remove`; manifest `user_services` with `KUBECLAW_SERVICE_URL` and named `KUBECLAW_SERVICE_<NAME>_URL`; reference tool `reference/tool-http-request`; opt-in components `secret-backend-kubernetes`, `service-policy` and `dynamic-egress` plus `deploy/secret-namespaces` (`docs/specs/2026-10-10-v2-secret-backends.md`, plan `docs/plans/2026-10-10-v2-secret-backends.md`; risks 247-263) | **MERGED to v2 2026-10-12** (plan `docs/plans/2026-10-10-v2-secret-backends.md`; workspace 3415 passed + 1 load-only flake, e2e 203/0/3) |
+| **Forgejo issues #1-#49 (admin UI and HTTP channel adapter feedback)** | 49 issues filed 2026-10-14 on forgejo `mrmagooey/kubeclaw-core` by authors building `kc-http-admin` and `kc-http-channel` against v2 @ `e683a1a2` (triage `docs/specs/2026-10-13-v2-forgejo-issue-triage.md`: 48 confirmed, #44 partial; plan `docs/plans/2026-10-13-v2-forgejo-issue-fixes.md`, Decisions 1-23, workstreams A auth, B admin API, C channel protocol, D conformance, E devex, F docs). Admin API conventions (JSON error body `{code,message}`, `{items,next_cursor}` pagination with `limit` default 100 max 500, item URLs, bodyless deletes); admin login throttling (per-username and per-IP, `429 login_throttled`, success resets the username counter only); admin API keys (migration `0042`; key-authenticated callers cannot mint keys); logout; read-only operator; `/healthz` on 9001/9002/broker plus tonic-health on 9000 (probes use httpGet `/healthz` on 9001); per-channel-instance OIDC (`0038`; RS256/PS256/ES256, alg from the JWK, kidless only with a single key, throttled refetch, override `jwks_url` http(s) with no redirects); admin grant names (`0039`); manifest relax (`0040`); channel instance overrides (`0041`); native identity on messages (`0043`); History; tunnel token renewal with an entries subset; conformance CLI (trigger-only checks reported not exercisable); new `docs/ADMIN-API.md`, `docs/INSTALL.md` and `docs/channel-adapter-guide.md` sections 9, 15, 16, 17, 18. Open: #6 (reference adapters lack https; gateway 9003 TLS), #9 (conversation deletion, follow-up issue), #41 (no release tag, maintainer decision); risks in section 4 "From the forgejo issue fixes" | **MERGED to v2 2026-10-14** (merge `56606915`, doc fix `f6a5a52c`, pushed to forgejo; workspace 3692 passed / 0 failed / 2 ignored; full e2e green after 4 test-only harness fixes: admin_* tests bring up the control plane via `support::ensure_control_plane`, the mode_b reject-notice race, the turn_control user B quota bucket, the workload_identity assertion on the server message) |
 
 ### Current numbers
+
+- **Latest merged gate (forgejo issues #1-#49, v2 @ `f6a5a52c`, 2026-10-14): 3692 workspace tests passed, 0 failed, 2 ignored; full e2e run green** after 4 test-only harness fixes (see the §2 row). The bullets below are historical.
 
 - **Last merged gate (signed_webhook, `feat/signed-webhook` @ `ba67c1a9`):
   1556 workspace tests** (2 ignored), 0 failures across 100 binaries, and
@@ -2091,6 +2096,24 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
 261. **Approve/reject notices are at least once** (a rare duplicate after a crash between send and delete), and a `pending` service can already be keyed before approval.
 262. **The reaper's stray-key sweep has a 10-minute grace.** A deleted user's keys, or a key whose service row never committed, are removed within about 10 minutes plus a 60-second reaper tick.
 263. **A hostile upstream can make the coordinator append the `/secret <name>` hint.** A JSON body with `code` `secret_missing` or `binding_mismatch` from a user-chosen upstream is indistinguishable from the broker's own refusal in a foreground tool result, so the hint can be appended. The key stays bound to the already-bound host.
+
+### From the forgejo issue fixes, `docs/plans/2026-10-13-v2-forgejo-issue-fixes.md`
+
+Deliberate decisions and deferred minors from the 49-issue milestone (triage `docs/specs/2026-10-13-v2-forgejo-issue-triage.md`). Do not rediscover these as bugs.
+
+- **OIDC verifier cache never evicts.** The process-wide per-channel-instance verifier cache only grows with admin-created instances (admin-only growth).
+- **One DB read per OIDC inbound.** The instance config is read for every inbound message.
+- **The login limiter fails closed at full cap.** With the limiter at its cap and every key blocked, a new key is refused; a spray of more than 10k distinct keys can lock out new users.
+- **Shared-IP throttling.** In an office behind one IP, failing users can throttle others, because a successful login resets only the username counter, not the IP counter.
+- **Small admin sets are paged in memory.** Admin list endpoints with small result sets fetch everything and page in memory.
+- **Re-enabling an API key revives it.** There is no separate revoked state.
+- **`last_used` update is non-atomic** (last writer wins; informational only).
+- **Override `jwks_url` can point at internal hosts.** Admin-only, http(s), no redirects; the admin is trusted for this.
+- **History cannot tell scheduled-prompt user rows from pre-migration rows** (native identity on messages, migration 0043).
+- **The conformance CLI gives a partial verdict.** Trigger-only checks are reported as not exercisable rather than passed.
+- **From the review ledger's deferred list:** channel-web FIFO binding, a `delete_role` race, and no TLS handshake-timeout test.
+- **Open from the issues themselves:** #6 reference adapters lack https (deferred, adapters are vehicles; mesh/sidecar documented) and the gateway's 9003 TLS is not covered; #9 conversation deletion is deferred to a follow-up issue; #41 (no release tag) is the maintainer's decision. #44 was only partly confirmed.
+
 
 ---
 
