@@ -663,11 +663,11 @@ The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.p
 and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
 published to crates.io and there are no release tags yet, so pin an exact commit. Two ways to consume it:
 
-**A. Git dependency on `crates/proto`** (Rust adapters):
+**A. Git dependency on `crates/proto`** (Rust adapters; the repository is public at `https://github.com/mrmagooey/kubeclaw.git`, and a fork or mirror substitutes its own URL):
 
 ```toml
 [dependencies]
-kubeclaw-proto = { git = "<repo-url>", rev = "<commit sha>", default-features = false }
+kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", rev = "<commit sha>", default-features = false }
 ```
 
 `default-features = false` drops the `schemas` feature (the `jsonschema`, `serde_json` and `once_cell` dependencies and the
@@ -693,7 +693,7 @@ tag), so an older adapter keeps working against a newer coordinator, and you mus
 not recognise.
 
 **Running the conformance harness.** It is the crate `conformance/channel` (`kubeclaw-conformance-channel`, in the same repository). From a
-checkout at the commit you pinned, or with `cargo install --git <repo-url> --rev <commit sha> kubeclaw-conformance-channel`:
+checkout at the commit you pinned, or with `cargo install --git https://github.com/mrmagooey/kubeclaw.git --rev <commit sha> kubeclaw-conformance-channel`:
 
 ```bash
 cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000     # a fake coordinator on that address
