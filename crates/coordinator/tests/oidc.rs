@@ -6,7 +6,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use kubeclaw_coordinator::{OidcClaims, OidcVerifier};
+use kubeclaw_coordinator::{OidcClaims, OidcVerifier, OidcVerifyError};
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
@@ -149,7 +149,10 @@ async fn a_token_signed_by_an_unknown_kid_is_rejected() {
         .verify(&unknown)
         .await
         .expect_err("a kid absent from the JWKS must be rejected");
-    assert!(err.to_string().contains("unknown signing key id"));
+    assert!(
+        matches!(err, OidcVerifyError::Invalid(_)),
+        "an unknown kid after a successful refetch is the token's fault: {err:?}"
+    );
 
     // Positive control: the same verifier, same JWKS, accepts a token
     // signed with the kid it DOES publish.
@@ -177,10 +180,11 @@ async fn a_tampered_signature_is_rejected() {
     let tampered_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims_json).unwrap());
     let tampered = format!("{}.{}.{}", parts[0], tampered_payload, parts[2]);
 
-    assert!(
-        verifier.verify(&tampered).await.is_err(),
-        "a payload edited after signing must fail signature verification"
-    );
+    let err = verifier
+        .verify(&tampered)
+        .await
+        .expect_err("a payload edited after signing must fail signature verification");
+    assert!(matches!(err, OidcVerifyError::Invalid(_)), "{err:?}");
     // Positive control: the original, untampered token still verifies.
     assert!(
         verifier.verify(&token).await.is_ok(),
@@ -196,10 +200,17 @@ async fn an_expired_token_is_rejected() {
     let mut expired = good_claims();
     expired.exp = now() - 3600; // well past the 60s leeway
     let expired_token = sign(&private, "kid-a", &expired);
-    assert!(
-        verifier.verify(&expired_token).await.is_err(),
-        "a token whose exp is an hour in the past must be rejected"
-    );
+    let err = verifier
+        .verify(&expired_token)
+        .await
+        .expect_err("a token whose exp is an hour in the past must be rejected");
+    assert!(matches!(err, OidcVerifyError::Expired(_)), "{err:?}");
+
+    // Expiry must not be an oracle: an expired token with a forged signature is plain Invalid.
+    let (other_private, _) = rsa_keypair();
+    let forged = sign(&other_private, "kid-a", &expired);
+    let err = verifier.verify(&forged).await.expect_err("forged");
+    assert!(matches!(err, OidcVerifyError::Invalid(_)), "{err:?}");
 
     // Positive control: the same key, same claims otherwise, a future exp.
     let fresh_token = sign(&private, "kid-a", &good_claims());
@@ -207,6 +218,36 @@ async fn an_expired_token_is_rejected() {
         verifier.verify(&fresh_token).await.is_ok(),
         "control: an unexpired token must verify"
     );
+}
+
+#[tokio::test]
+async fn an_unreachable_or_failing_jwks_is_unavailable_not_invalid() {
+    let (private, _public) = rsa_keypair();
+    let token = sign(&private, "kid-a", &good_claims());
+
+    // Connection refused.
+    let dead = OidcVerifier::new(
+        ISSUER.to_string(),
+        AUDIENCE.to_string(),
+        "http://127.0.0.1:1/jwks.json".to_string(),
+    );
+    let err = dead.verify(&token).await.expect_err("no JWKS");
+    assert!(matches!(err, OidcVerifyError::Unavailable(_)), "{err:?}");
+
+    // The endpoint answers 500.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(JWKS_PATH))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let failing = OidcVerifier::new(
+        ISSUER.to_string(),
+        AUDIENCE.to_string(),
+        format!("{}{}", server.uri(), JWKS_PATH),
+    );
+    let err = failing.verify(&token).await.expect_err("500 JWKS");
+    assert!(matches!(err, OidcVerifyError::Unavailable(_)), "{err:?}");
 }
 
 #[tokio::test]

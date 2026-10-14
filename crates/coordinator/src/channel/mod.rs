@@ -98,7 +98,21 @@ impl From<&crate::auth::signed_webhook::SignedWebhookReject> for VerifyError {
         match r {
             // Operator-side: a misconfigured instance, no verify URL, or the broker verify call failed.
             R::ConfigInvalid(_) | R::BrokerVerifyFailed(_) => Self::Unavailable,
-            _ => Self::Invalid(IDENTITY_INVALID_MESSAGE),
+            // Exhaustive on purpose: a new reject variant must be classed here, never defaulted to the user's fault.
+            R::BodyTooLarge
+            | R::TooManyHeaders
+            | R::HeadersTooLarge
+            | R::MissingHeader(_)
+            | R::NotJson
+            | R::BadTimestamp
+            | R::Skew
+            | R::NamespaceMismatch
+            | R::GuardFailed(_)
+            | R::AttachmentsNotSupported
+            | R::MissingPointer(_)
+            | R::PointerNotString(_)
+            | R::ConversationMismatch
+            | R::SignatureInvalid => Self::Invalid(IDENTITY_INVALID_MESSAGE),
         }
     }
 }
@@ -1179,8 +1193,6 @@ async fn record_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>) 
     }
 }
 
-const DEDUPE_FAILED_MESSAGE: &str = IDENTITY_UNAVAILABLE_MESSAGE;
-
 /// Task 10 fix (kept): wrapped in `catch_unwind`. If a panic happens after `accept` but
 /// before `run_turn` sends its `OutboundEnd`, the adapter would otherwise wait forever
 /// after its `OutboundStart`; `bound` says whether the turn is the sink's concern and, if
@@ -1307,7 +1319,7 @@ async fn handle_inbound_body(
                 Seen::Duplicate => nothing,
                 Seen::Failed => Reply::Error {
                     code: IDENTITY_UNAVAILABLE_CODE,
-                    message: DEDUPE_FAILED_MESSAGE,
+                    message: IDENTITY_UNAVAILABLE_MESSAGE,
                 },
                 Seen::Proceed => {
                     // Same code path the admin cancel uses for a queued turn (spec D11): the
@@ -1352,7 +1364,7 @@ async fn handle_inbound_body(
                         &bound,
                         Reply::Error {
                             code: IDENTITY_UNAVAILABLE_CODE,
-                            message: DEDUPE_FAILED_MESSAGE,
+                            message: IDENTITY_UNAVAILABLE_MESSAGE,
                         },
                     )
                     .await;
@@ -1404,7 +1416,7 @@ async fn handle_inbound_body(
                         &bound,
                         Reply::Error {
                             code: IDENTITY_UNAVAILABLE_CODE,
-                            message: DEDUPE_FAILED_MESSAGE,
+                            message: IDENTITY_UNAVAILABLE_MESSAGE,
                         },
                     )
                     .await;
@@ -1522,7 +1534,7 @@ async fn handle_inbound_body(
                     &bound,
                     Reply::Error {
                         code: IDENTITY_UNAVAILABLE_CODE,
-                        message: DEDUPE_FAILED_MESSAGE,
+                        message: IDENTITY_UNAVAILABLE_MESSAGE,
                     },
                 )
                 .await;
@@ -1620,7 +1632,7 @@ async fn handle_inbound_body(
                             &sink,
                             &turn_id,
                             IDENTITY_UNAVAILABLE_CODE,
-                            DEDUPE_FAILED_MESSAGE,
+                            IDENTITY_UNAVAILABLE_MESSAGE,
                         )
                         .await;
                     }
@@ -2536,7 +2548,7 @@ mod verify_error_tests {
     }
 
     #[test]
-    fn no_wire_message_carries_token_contents_or_account_status() {
+    fn no_identity_wire_message_mentions_account_status() {
         for e in [
             VerifyError::Expired,
             VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),

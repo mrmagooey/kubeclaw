@@ -530,6 +530,45 @@ async fn a_404_event_fetch_is_rejected() {
     drop(tx);
 }
 
+/// A homeserver 5xx is the operator side failing: `identity_unavailable`, not `identity_invalid`.
+#[tokio::test]
+async fn a_5xx_event_fetch_is_unavailable_not_invalid() {
+    let (pool, _container) = test_pool().await;
+    let chan = "chan-matrix-500";
+    insert_channel_requiring_matrix_event(&pool, chan, "cred").await;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let matrix = Arc::new(MatrixVerifier::new(server.uri(), None));
+
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        scripted_reply("should never run"),
+        Some(matrix),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+
+    let event_id = "$event-500";
+    let end = send_inbound_and_await_end(&tx, &mut stream, matrix_inbound(event_id, "k1")).await;
+
+    let err = end.error.expect("a 5xx event fetch must be refused");
+    assert_eq!(
+        err.code, "identity_unavailable",
+        "an operator-side homeserver failure is not the user's fault"
+    );
+    assert!(end.text.is_empty(), "the turn must never have run");
+
+    let seen = dedupe_row_count(&pool, chan, event_id).await;
+    assert_eq!(seen, 0, "a rejected delivery must never burn a dedupe key");
+
+    let _ = registry;
+    drop(tx);
+}
+
 /// Fix round 1 (quality review, Important #1): a channel-level regression
 /// test for the dot-segment issue `MatrixVerifier::verify` itself already
 /// rejects (`auth::matrix::verify_path_safety_tests`) -- `conversation_ref`

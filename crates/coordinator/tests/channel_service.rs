@@ -3320,6 +3320,8 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
     let e2 = recv_end(&mut stream).await;
     assert_eq!(
         coded(&e2).0,
+        // (the fixture's second message is a matrix message with an empty payload, which is refused as invalid; what matters is that it
+        // got its own End at all)
         "identity_invalid",
         "the next message of the session was sequenced after the cut-off, not held forever"
     );
@@ -3650,6 +3652,18 @@ async fn identity_refusals_carry_the_expired_invalid_and_unavailable_codes() {
     )
     .await;
     assert_eq!(code, "identity_invalid", "bad signature");
+
+    // Invalid, not expired: an expired token signed with a forged key. The signature is checked before the claims, so an
+    // attacker cannot use expiry to probe which tokens were once genuine.
+    let mut forged_expired = oidc_good_claims("forged-expired");
+    forged_expired.exp = oidc_now() - 3600;
+    let (code, _) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&other_private, "kid-a", &forged_expired).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_invalid", "expired + forged signature");
 
     // Invalid: wrong audience.
     let mut wrong_aud = oidc_good_claims("wrong-aud");

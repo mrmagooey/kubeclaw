@@ -26,7 +26,7 @@ pub mod workspace_frame;
 pub use admin::{router as admin_router, AdminState};
 pub use auth::{
     Authenticator, Credentials, LocalAuthenticator, MatrixVerifier, OidcClaims, OidcVerifier,
-    Principal, SignedWebhookVerifier,
+    OidcVerifyError, Principal, SignedWebhookVerifier,
 };
 pub use blob::{router as blob_router, BlobState};
 pub use capability::{

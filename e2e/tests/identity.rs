@@ -512,9 +512,9 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     );
 
     // Issue #25: the SAME genuine token, once past `exp` plus the verifier's 60 s clock-skew leeway, is refused as
-    // `identity_expired` (not `identity_invalid`), so the adapter can ask the user to sign in again. Dex issues 5-minute
+    // `identity_expired` (not `identity_invalid`), so the adapter can ask the user to sign in again. Dex issues 3-minute
     // ID tokens (e2e/manifests/dex.yaml); this waits out the remainder.
-    let expired_after = Duration::from_secs(5 * 60 + 60 + 10);
+    let expired_after = Duration::from_secs(3 * 60 + 60 + 30);
     if let Some(remaining) = expired_after.checked_sub(logged_in_at.elapsed()) {
         std::thread::sleep(remaining);
     }

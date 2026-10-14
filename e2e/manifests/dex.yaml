@@ -36,9 +36,9 @@ data:
       responseTypes: ["code"]
     enablePasswordDB: false
     # Issue #25: a short-lived ID token lets identity.rs wait out `exp` (+ the verifier's 60 s leeway) and prove the
-    # adapter sees `identity_expired`. Every other test logs in fresh and finishes well inside 5 minutes.
+    # adapter sees `identity_expired`. Every other test logs in fresh and finishes well inside 3 minutes (plus the verifier's 60 s leeway).
     expiry:
-      idTokens: "5m"
+      idTokens: "3m"
     staticClients:
     - id: kubeclaw-web
       # Matches the `oidc-client-secret` key cluster-up.sh seeds into the
