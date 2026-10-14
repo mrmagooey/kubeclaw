@@ -77,8 +77,16 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
 /// already uses for the gRPC side, so two suites started at the same
 /// instant never race for the same port.
 async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
+    let auth = Arc::new(LocalAuthenticator::new(pool.clone()));
+    spawn_admin_server_with(pool, auth).await
+}
+
+async fn spawn_admin_server_with(
+    pool: PgPool,
+    authenticator: Arc<dyn Authenticator>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
-        Arc::new(LocalAuthenticator::new(pool.clone())),
+        authenticator,
         Arc::new(SqlPolicyEngine::new(pool.clone())),
         pool,
         Arc::new(Catalog::default()),
@@ -94,7 +102,12 @@ async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
         .local_addr()
         .expect("bound listener has a local addr");
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }
@@ -470,12 +483,13 @@ async fn delete_admin_identities(
     provider: &str,
     subject: &str,
 ) -> reqwest::Response {
-    let mut req = client
-        .delete(format!("http://{addr}/admin/identities"))
-        .json(&serde_json::json!({
-            "provider": provider,
-            "subject": subject,
-        }));
+    let mut req = client.delete({
+        let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+        u.path_segments_mut()
+            .unwrap()
+            .extend(["identities", provider, subject]);
+        u.to_string()
+    });
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }
@@ -841,4 +855,356 @@ async fn unlinking_an_oidc_provider_is_400_and_the_row_survives() {
         Some(alice.0),
         "the row must survive a rejected unlink"
     );
+}
+
+// ---------- #12: the admin surface has its own OIDC verifier ----------
+
+const OIDC_ISSUER: &str = "https://idp.example.com";
+const CHANNEL_AUDIENCE: &str = "kubeclaw-web";
+const ADMIN_AUDIENCE: &str = "kubeclaw-admin";
+
+fn oidc_token(private: &rsa::RsaPrivateKey, audience: &str, subject: &str) -> String {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    let pem = private.to_pkcs1_pem(LineEnding::LF).expect("pem");
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("key");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("kid-a".into());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    jsonwebtoken::encode(
+        &header,
+        &serde_json::json!({"iss": OIDC_ISSUER, "sub": subject, "aud": audience, "exp": exp}),
+        &key,
+    )
+    .expect("sign")
+}
+
+/// Admin REST server wired exactly like the binary: the OIDC authenticator
+/// is built from the ADMIN audience's verifier, one JWKS serving both.
+/// `mutation_use_channel_verifier` wires it to the channel audience's
+/// verifier instead (the #12 bug) -- used only by the mutation check.
+async fn spawn_oidc_admin_server(
+    pool: PgPool,
+    jwks_url: String,
+    mutation_use_channel_verifier: bool,
+) -> std::net::SocketAddr {
+    use kubeclaw_coordinator::auth::{CompositeAuthenticator, OidcAuthenticator};
+    let audience = if mutation_use_channel_verifier {
+        CHANNEL_AUDIENCE
+    } else {
+        ADMIN_AUDIENCE
+    };
+    let admin_verifier = Arc::new(kubeclaw_coordinator::OidcVerifier::new(
+        OIDC_ISSUER.to_string(),
+        audience.to_string(),
+        jwks_url,
+    ));
+    let oidc: Arc<dyn Authenticator> =
+        Arc::new(OidcAuthenticator::new(admin_verifier, pool.clone()));
+    let auth = Arc::new(CompositeAuthenticator::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Some(oidc),
+    ));
+    let state = Arc::new(AdminState::new(
+        auth,
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+        Arc::new(Catalog::default()),
+        Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = admin_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+async fn jwks_server(public: &rsa::RsaPublicKey) -> (wiremock::MockServer, String) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use rsa::traits::PublicKeyParts;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/jwks.json"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{"kty":"RSA","use":"sig","alg":"RS256","kid":"kid-a",
+                    "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
+                    "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be())}]
+            })),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/jwks.json", server.uri());
+    (server, url)
+}
+
+async fn oidc_authenticate(addr: std::net::SocketAddr, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/authenticate"))
+        .json(&serde_json::json!({"type": "oidc", "id_token": token}))
+        .send()
+        .await
+        .expect("send /authenticate")
+}
+
+/// #12 regression: an ID token minted for the channel audience is NOT an
+/// admin login; one for the admin audience is. Must fail under the mutation
+/// "admin uses the channel verifier" (`mutation_use_channel_verifier`).
+#[tokio::test]
+async fn a_channel_audience_id_token_is_refused_at_admin_login_but_the_admin_audience_is_accepted()
+{
+    let (pool, _c) = test_pool().await;
+    let (private, public) = {
+        let p = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let q = p.to_public_key();
+        (p, q)
+    };
+    let (_server, jwks_url) = jwks_server(&public).await;
+    let addr = spawn_oidc_admin_server(pool.clone(), jwks_url, false).await;
+
+    // Positive control: the admin-audience token logs in.
+    let ok = oidc_authenticate(addr, &oidc_token(&private, ADMIN_AUDIENCE, "root")).await;
+    assert_eq!(ok.status(), 200, "an admin-audience token must log in");
+    assert!(ok.json::<serde_json::Value>().await.unwrap()["token"].is_string());
+
+    // The bug: the same IdP's token for a channel adapter must be refused.
+    let refused = oidc_authenticate(addr, &oidc_token(&private, CHANNEL_AUDIENCE, "root")).await;
+    assert_eq!(
+        refused.status(),
+        401,
+        "a token minted for the channel audience must not be an admin login"
+    );
+}
+
+// ---- #2 login throttling + failure audit, #3 logout -----------------------
+
+/// A client whose TCP source address is `ip` (any 127.x.y.z reaches a
+/// loopback listener on Linux), so tests can play two different source IPs.
+fn client_from(ip: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .local_address(Some(ip.parse().unwrap()))
+        .build()
+        .unwrap()
+}
+
+async fn login_audit_reasons(pool: &PgPool) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT resource, verdict, reason FROM authz_audit WHERE resource = 'admin:login' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn sixth_bad_password_is_429_with_retry_after_audited_and_never_reaches_the_password_check() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "alice", "correct horse battery staple").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = client_from("127.0.0.1");
+
+    for i in 1..=5 {
+        let r = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+        assert_eq!(r.status(), 401, "failure {i} is a plain 401");
+        assert!(r.text().await.unwrap().is_empty(), "401 stays a bare body");
+    }
+    let r = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()["retry-after"], "1");
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "login_throttled");
+
+    // While backed off even the CORRECT password is refused: the request never
+    // reached the authenticator.
+    let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
+    assert_eq!(r.status(), 429);
+
+    // After the backoff the right password works. It resets the USERNAME counter only: the IP's failures
+    // decay by time alone, so a valid account cannot launder a spraying IP.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
+    assert_eq!(r.status(), 200);
+    // One more failure is admitted (the IP's backoff has expired) and is the IP's 7th: it backs the IP off
+    // again at once, where a reset IP counter would allow four more.
+    assert_eq!(
+        authenticate_http(&client, addr, "alice", "wrong-password-xyzzy")
+            .await
+            .status(),
+        401
+    );
+    let r = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+    assert_eq!(r.status(), 429, "the success did not reset the IP counter");
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["code"],
+        "login_throttled"
+    );
+
+    let rows = login_audit_reasons(&pool).await;
+    let classes: Vec<&str> = rows
+        .iter()
+        .map(|(_, _, r)| r.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        classes,
+        ["bad_credentials"; 5]
+            .iter()
+            .copied()
+            .chain(["throttled"]) // the second refusal in the window is not re-audited
+            .chain(["bad_credentials"])
+            .chain(["throttled"]) // a new failure opens a new window
+            .collect::<Vec<_>>()
+    );
+    for (_, verdict, reason) in &rows {
+        assert_eq!(verdict, "deny");
+        assert!(reason.contains("username=alice") && reason.contains("ip=127.0.0.1"));
+        assert!(!reason.contains("wrong-password-xyzzy"));
+        assert!(!reason.contains("correct horse"));
+    }
+}
+
+/// Decision 4 / Review Focus 4, exactly as documented: the per-username and
+/// per-IP counters are independent, so a flood against X from IP A also backs
+/// X off from IP B (the username limit), and backs A off for every username
+/// (the IP limit) -- but never beyond the backoff window, and a different user
+/// from a different IP is untouched.
+#[tokio::test]
+async fn throttling_is_per_username_and_per_ip_independently() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "x", "x-correct-password").await;
+    seed_local_user(&pool, "y", "y-correct-password").await;
+    let addr = spawn_admin_server(pool).await;
+    let (a, b) = (client_from("127.0.0.1"), client_from("127.0.0.2"));
+
+    for _ in 0..5 {
+        authenticate_http(&a, addr, "x", "nope").await;
+    }
+    // Username limit: X is refused from the other IP too.
+    assert_eq!(
+        authenticate_http(&b, addr, "x", "x-correct-password")
+            .await
+            .status(),
+        429
+    );
+    // IP limit: Y is refused from the flooding IP...
+    assert_eq!(
+        authenticate_http(&a, addr, "y", "y-correct-password")
+            .await
+            .status(),
+        429
+    );
+    // ...but Y from the clean IP is fine.
+    assert_eq!(
+        authenticate_http(&b, addr, "y", "y-correct-password")
+            .await
+            .status(),
+        200
+    );
+    // The cap is the backoff window, not forever: after it elapses X can log in.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(
+        authenticate_http(&b, addr, "x", "x-correct-password")
+            .await
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn logout_revokes_the_token_and_it_cannot_be_reused() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "alice", "pw-alice-123").await;
+    let addr = spawn_admin_server(pool).await;
+    let client = reqwest::Client::new();
+    let logout = |token: Option<String>| {
+        let client = client.clone();
+        async move {
+            let mut rb = client.post(format!("http://{addr}/admin/logout"));
+            if let Some(t) = token {
+                rb = rb.bearer_auth(t);
+            }
+            rb.send().await.unwrap()
+        }
+    };
+    let whoami = |token: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/admin/whoami"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let token = authenticate_http(&client, addr, "alice", "pw-alice-123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        whoami(token.clone()).await.status(),
+        200,
+        "positive control"
+    );
+
+    assert_eq!(logout(None).await.status(), 401, "unauthenticated logout");
+    assert_eq!(logout(Some("not-a-token".into())).await.status(), 401);
+    assert_eq!(logout(Some(token.clone())).await.status(), 204);
+    assert_eq!(whoami(token.clone()).await.status(), 401, "revoked token");
+    assert_eq!(
+        logout(Some(token)).await.status(),
+        401,
+        "no reuse, no double logout"
+    );
+}
+
+/// Always rejects, slowly (so every concurrent request is inside the
+/// authenticator at once), counting how many calls got that far.
+struct SlowRejecting(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Authenticator for SlowRejecting {
+    async fn authenticate(
+        &self,
+        _: &Credentials,
+    ) -> anyhow::Result<kubeclaw_coordinator::Principal> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        anyhow::bail!("rejected")
+    }
+}
+
+/// Review I1: the limiter must reserve before the (slow) password check, so a
+/// burst of parallel guesses for one username cannot all pass the check.
+#[tokio::test]
+async fn parallel_bad_logins_for_one_username_reach_the_authenticator_at_most_five_times() {
+    let (pool, _c) = test_pool().await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let addr = spawn_admin_server_with(pool, Arc::new(SlowRejecting(calls.clone()))).await;
+    let client = client_from("127.0.0.1");
+
+    let statuses: Vec<u16> = futures::future::join_all(
+        (0..20).map(|_| authenticate_http(&client, addr, "victim", "guess")),
+    )
+    .await
+    .into_iter()
+    .map(|r| r.status().as_u16())
+    .collect();
+
+    let reached = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(reached <= 5, "{reached} attempts reached the authenticator");
+    assert_eq!(statuses.iter().filter(|s| **s == 401).count(), reached);
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 20 - reached);
+    assert!(reached >= 1, "positive control: some attempts are admitted");
 }

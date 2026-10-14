@@ -134,7 +134,11 @@ async fn add_ls_approve_reject_disable_and_rm_round_trip() {
         None,
     );
     assert!(!rm_again.status_ok);
-    assert!(rm_again.stderr.contains("not found"), "{}", rm_again.stderr);
+    assert!(
+        rm_again.stderr.contains("no service with id"),
+        "{}",
+        rm_again.stderr
+    );
 
     let bad = run_cli(
         &[

@@ -1,4 +1,4 @@
-//! `POST|DELETE|GET /admin/bindings` (spec A7/A9/A12/A13/A14). Both `POST`
+//! `POST|GET /admin/bindings`, `GET|DELETE /admin/bindings/:role/:subject_kind/:subject` (spec A7/A9/A12/A13/A14). Both `POST`
 //! and `DELETE` are escalation-guarded (A9): the actor's effective grants
 //! must dominate the TARGET role's permission set, for every subject kind
 //! uniformly -- a channel instance has no grants of its own to union
@@ -29,7 +29,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_policy::{channel_trust, first_uncovered, Grant, PermissionSet, ResourceRef};
@@ -40,13 +40,16 @@ use kubeclaw_store::rbac::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::escalation::{self, NotDominated};
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:roles";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// Builds the `check` closure both routes pass to `rbac::create_binding`/
@@ -65,16 +68,18 @@ fn dominance_check(
     }
 }
 
-/// U5: the response body `POST /admin/bindings` returns on success.
+/// U5: the response body `POST /admin/bindings` returns on success: the binding itself plus the advisory fields.
 /// `warnings` is omitted entirely when empty, so an existing caller that
 /// only checked the status code sees no change at all for the common case.
-#[derive(Serialize, Default)]
+#[derive(Serialize)]
 pub(crate) struct CreateBindingResponse {
+    #[serde(flatten)]
+    binding: BindingResponse,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
     /// The trust-cap role the warnings were computed against (`unverified-ceiling` / `attested-ceiling`); omitted with no warnings.
     #[serde(skip_serializing_if = "Option::is_none")]
-    ceiling: Option<&'static str>,
+    ceiling: Option<String>,
 }
 
 /// U5: informational only -- U2's authorize()-time cap is the actual
@@ -103,24 +108,30 @@ pub(crate) async fn ceiling_cap_warnings(
     role_name: &str,
     subject_kind: &str,
     subject: &str,
-) -> anyhow::Result<(Vec<String>, Option<&'static str>)> {
+) -> anyhow::Result<(Vec<String>, Option<String>)> {
     if subject_kind != "channel_instance" {
         return Ok((Vec::new(), None));
     }
-    let verification: Option<String> = sqlx::query_scalar(
-        "SELECT cm.verification FROM channel_instance ci \
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT cm.verification, ci.ceiling_role FROM channel_instance ci \
          JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
     )
     .bind(subject)
     .fetch_optional(pool)
     .await?;
-    let Some(cap_role) = channel_trust(verification.as_deref()).ceiling_role() else {
+    let (verification, override_role) = match row {
+        Some((v, o)) => (Some(v), o),
+        None => (None, None),
+    };
+    let Some(install_wide) = channel_trust(verification.as_deref()).ceiling_role() else {
         return Ok((Vec::new(), None)); // Verified: no cap, no warnings
     };
+    // Forgejo #5: the instance's own override, when set, is the cap.
+    let cap_role = override_role.unwrap_or_else(|| install_wide.to_string());
     let Some(role) = rbac::get_role(pool, role_name).await? else {
         return Ok((Vec::new(), None));
     };
-    let restricted_set = match rbac::get_role(pool, cap_role).await? {
+    let restricted_set = match rbac::get_role(pool, &cap_role).await? {
         Some(restricted) => escalation::to_permission_set(&restricted.permissions),
         None => PermissionSet(Vec::new()),
     };
@@ -144,6 +155,20 @@ pub(crate) async fn ceiling_cap_warnings(
     Ok((warnings, ceiling))
 }
 
+/// The UUID of a `user` binding's subject, for the POST response (best effort: the write already succeeded).
+async fn user_id_of(pool: &sqlx::PgPool, subject_kind: &str, subject: &str) -> Option<String> {
+    if subject_kind != "user" {
+        return None;
+    }
+    sqlx::query_scalar::<_, uuid::Uuid>(r#"SELECT id FROM "user" WHERE username = $1"#)
+        .bind(subject)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|id| id.to_string())
+}
+
 #[derive(Deserialize)]
 pub(crate) struct BindingRequest {
     role: String,
@@ -159,13 +184,9 @@ pub async fn create_binding_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<BindingRequest>,
-) -> Result<(StatusCode, Json<CreateBindingResponse>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<CreateBindingResponse>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -220,42 +241,55 @@ pub async fn create_binding_route(
             });
             Ok((
                 StatusCode::CREATED,
-                Json(CreateBindingResponse { warnings, ceiling }),
+                Json(CreateBindingResponse {
+                    binding: BindingResponse {
+                        role: body.role.clone(),
+                        subject_kind: body.subject_kind.clone(),
+                        subject: body.subject.clone(),
+                        user_id: user_id_of(&state.pool, &body.subject_kind, &body.subject).await,
+                    },
+                    warnings,
+                    ceiling,
+                }),
             ))
         }
-        Ok(CreateBindingOutcome::AlreadyExists) => {
-            Err((StatusCode::CONFLICT, "binding already exists".to_string()))
-        }
+        Ok(CreateBindingOutcome::AlreadyExists) => Err(AdminError::conflict(
+            "binding_exists",
+            "binding already exists",
+        )),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
             escalation::log_refusal(principal, "binding", &target, "create", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e) if e.downcast_ref::<UnknownRole>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()))
+            Err((StatusCode::NOT_FOUND, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<UnknownSubject>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()))
+            Err((StatusCode::NOT_FOUND, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<AnonymousBindingRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
 
-/// `DELETE /admin/bindings` (a JSON body on DELETE, matching
-/// `/admin/identities`' existing precedent). Controller ruling: carries the
+/// `DELETE /admin/bindings/:role/:subject_kind/:subject` (no body; a binding has no id of its own, its key is the triple, with
+/// each segment percent-encoded). Controller ruling: carries the
 /// SAME escalation guard as `POST` -- deleting a binding only ever narrows
 /// access from the SUBJECT's point of view, but an actor who does not
 /// dominate the role could otherwise strip a rival admin's own binding to a
@@ -265,14 +299,15 @@ pub async fn create_binding_route(
 pub async fn delete_binding_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminJson(body): AdminJson<BindingRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+    Path((role, subject_kind, subject)): Path<(String, String, String)>,
+) -> Result<StatusCode, AdminError> {
+    let body = BindingRequest {
+        role,
+        subject_kind,
+        subject,
+    };
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -301,21 +336,24 @@ pub async fn delete_binding_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Ok(false) => Err(AdminError::not_found("no such binding")),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
             escalation::log_refusal(principal, "binding", &target, "delete", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e) if e.downcast_ref::<AdminLockout>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -331,17 +369,57 @@ pub struct ListBindingsQuery {
 pub(crate) struct BindingResponse {
     role: String,
     subject_kind: String,
+    /// The key as the write routes take it: a username for `user` bindings (never the UUID), a group name or channel instance id otherwise.
     subject: String,
+    /// The bound user's UUID; present only for `subject_kind == "user"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
 }
 
-impl From<Binding> for BindingResponse {
-    fn from(b: Binding) -> Self {
-        BindingResponse {
-            role: b.role,
-            subject_kind: b.subject_kind,
-            subject: b.subject_id,
-        }
-    }
+/// Renders store bindings in the write routes' vocabulary: `user` bindings are stored by UUID, so their `subject` is resolved to the
+/// username (the UUID moves to `user_id`). A user row that no longer resolves keeps the raw id as its subject.
+async fn render_bindings(
+    pool: &sqlx::PgPool,
+    bindings: Vec<Binding>,
+) -> Result<Vec<BindingResponse>, AdminError> {
+    let ids: Vec<uuid::Uuid> = bindings
+        .iter()
+        .filter(|b| b.subject_kind == "user")
+        .filter_map(|b| b.subject_id.parse().ok())
+        .collect();
+    let names: std::collections::HashMap<uuid::Uuid, String> =
+        sqlx::query_as::<_, (uuid::Uuid, String)>(
+            r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#,
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .collect();
+    Ok(bindings
+        .into_iter()
+        .map(|b| {
+            let name = (b.subject_kind == "user")
+                .then(|| b.subject_id.parse::<uuid::Uuid>().ok())
+                .flatten()
+                .and_then(|id| names.get(&id).cloned());
+            match name {
+                Some(username) => BindingResponse {
+                    role: b.role,
+                    subject_kind: b.subject_kind,
+                    subject: username,
+                    user_id: Some(b.subject_id),
+                },
+                None => BindingResponse {
+                    role: b.role,
+                    subject_kind: b.subject_kind,
+                    subject: b.subject_id,
+                    user_id: None,
+                },
+            }
+        })
+        .collect())
 }
 
 /// `GET /admin/bindings[?role=&subject=]` (A7). No dominance guard -- a
@@ -349,16 +427,41 @@ impl From<Binding> for BindingResponse {
 pub async fn list_bindings_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListBindingsQuery>,
-) -> Result<Json<Vec<BindingResponse>>, StatusCode> {
+    AdminQuery(q): AdminQuery<ListBindingsQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<BindingResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
-    Ok(Json(
-        rbac::list_bindings(&state.pool, q.role.as_deref(), q.subject.as_deref())
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .into_iter()
-            .map(BindingResponse::from)
-            .collect(),
-    ))
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
+    // The `subject` filter is in the write routes' vocabulary (a username for `user` bindings), so it applies after rendering.
+    let bindings = rbac::list_bindings(&state.pool, q.role.as_deref(), None)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    let bindings: Vec<BindingResponse> = render_bindings(&state.pool, bindings)
+        .await?
+        .into_iter()
+        .filter(|b| q.subject.as_deref().is_none_or(|s| b.subject == s))
+        .collect();
+    Ok(Json(Page::from_all(bindings, &page, |b| {
+        vec![b.role.clone(), b.subject_kind.clone(), b.subject.clone()]
+    })))
+}
+
+/// `GET /admin/bindings/:role/:subject_kind/:subject`: one binding. 404 when the triple is not bound.
+pub async fn get_binding_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((role, subject_kind, subject)): Path<(String, String, String)>,
+) -> Result<Json<BindingResponse>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let bindings = rbac::list_bindings(&state.pool, Some(&role), None)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    render_bindings(&state.pool, bindings)
+        .await?
+        .into_iter()
+        .find(|b| b.subject_kind == subject_kind && b.subject == subject)
+        .map(Json)
+        .ok_or_else(|| AdminError::not_found("no such binding"))
 }

@@ -134,6 +134,7 @@ fn test_ctx(
     channel_instance: &str,
 ) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal,
@@ -191,6 +192,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),

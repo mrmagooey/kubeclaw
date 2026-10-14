@@ -6,6 +6,7 @@ use clap::Parser;
 use kubeclaw_broker::shutdown::{drain_deadline, Shutdown};
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::{run_inbound_pruner, run_link_code_pruner, ChannelServiceImpl};
+use kubeclaw_coordinator::config::JobRunnerKind;
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
     CancelTaskBuiltin, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
@@ -390,6 +391,21 @@ async fn run_server_inner(
     )?;
 
     let config = CoordinatorConfig::from_env()?;
+    // Optional TLS on 9000/9001/9002 (docs/INSTALL.md "Listener TLS"). Loaded eagerly so a bad
+    // file is a startup error, never a silent plaintext fallback.
+    let listener_tls = match &config.listener_tls {
+        Some(f) => {
+            let t = kubeclaw_coordinator::net::ListenerTls::load(&f.cert_file, &f.key_file)?;
+            tracing::info!("TLS enabled on the gRPC, blob and admin listeners");
+            Some(t)
+        }
+        None => {
+            tracing::info!(
+                "listener TLS not configured: gRPC, blob and admin listeners are plaintext"
+            );
+            None
+        }
+    };
 
     // G6a: operator CA roots for capability endpoints. Read ONCE, here, before the database and before any listener:
     // a bad bundle stops the process (never a silent fallback to system roots), and the ONE client built from it below
@@ -452,19 +468,41 @@ async fn run_server_inner(
         )
     })?;
 
-    let kube_client = kube::Client::try_default()
-        .await
-        .context("building an in-cluster Kubernetes client")?;
-    // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
-    let review_client = kube_client.clone();
-    let jobs: Arc<dyn JobRunner> = Arc::new(K8sJobRunner::new(
-        kube_client,
-        config.namespace.clone(),
-        keyring.clone(),
-        catalog.clone(),
-        config.restricted_dns_ip.clone(),
-        config.workspace_init_image.clone(),
-    ));
+    // `none` builds no Kubernetes client at all: tool calls are refused and the workload-identity exchange fails closed.
+    let (jobs, token_reviewer): (
+        Arc<dyn JobRunner>,
+        Arc<dyn kubeclaw_coordinator::gateway::token_review::TokenReviewer>,
+    ) = match config.job_runner {
+        JobRunnerKind::Kubernetes => {
+            let kube_client = kube::Client::try_default()
+                .await
+                .context("building a Kubernetes client (reads in-cluster config or KUBECONFIG)")?;
+            // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
+            let review_client = kube_client.clone();
+            (
+                Arc::new(K8sJobRunner::new(
+                    kube_client,
+                    config.namespace.clone(),
+                    keyring.clone(),
+                    catalog.clone(),
+                    config.restricted_dns_ip.clone(),
+                    config.workspace_init_image.clone(),
+                )),
+                Arc::new(
+                    kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
+                        review_client,
+                    ),
+                ),
+            )
+        }
+        JobRunnerKind::None => {
+            tracing::warn!("KUBECLAW_JOB_RUNNER=none: tool execution and workload-identity exchange are disabled");
+            (
+                Arc::new(kubeclaw_coordinator::jobs::DisabledJobRunner),
+                Arc::new(kubeclaw_coordinator::gateway::token_review::DisabledTokenReviewer),
+            )
+        }
+    };
 
     // `AnthropicProvider` hardcodes the `/anthropic/v1/messages` suffix
     // that matches its own `ANTHROPIC_CREDENTIAL` constant ("anthropic"),
@@ -593,8 +631,29 @@ async fn run_server_inner(
     //
     // `oidc` is `None` on an install with no IdP configured, and a
     // `Credentials::Oidc` then fails closed rather than falling back.
+    //
+    // The admin surface has its OWN verifier (#12): built from the admin
+    // audience, never from `oidc`, so a channel ID token is not an admin login.
+    let admin_oidc = config.admin_oidc.as_ref().map(|c| {
+        Arc::new(kubeclaw_coordinator::OidcVerifier::new(
+            c.issuer.clone(),
+            c.audience.clone(),
+            c.jwks_url.clone(),
+        ))
+    });
+    if let Some(w) =
+        kubeclaw_coordinator::config::AdminOidcConfig::orphan_warning(|k| std::env::var(k).ok())
+    {
+        tracing::warn!("{w}");
+    }
+    if admin_oidc.is_none() {
+        tracing::info!(
+            "admin OIDC login is disabled: KUBECLAW_ADMIN_OIDC_AUDIENCE is not set \
+             (channel OIDC audiences are never accepted for admin login)"
+        );
+    }
     let oidc_authenticator: Option<Arc<dyn kubeclaw_coordinator::auth::Authenticator>> =
-        oidc.as_ref().map(|verifier| {
+        admin_oidc.as_ref().map(|verifier| {
             Arc::new(kubeclaw_coordinator::auth::OidcAuthenticator::new(
                 verifier.clone(),
                 pool.clone(),
@@ -716,6 +775,7 @@ async fn run_server_inner(
         live_turns: live_turns.clone(),
         turn_control: turn_control.clone(),
         oidc,
+        admin_oidc_audience: config.admin_oidc.as_ref().map(|c| c.audience.clone()),
         matrix,
         signed_webhook,
         health: health.clone(),
@@ -736,9 +796,7 @@ async fn run_server_inner(
         .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(service_ctx.clone())
-        .with_token_reviewer(Arc::new(
-            kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
-        )),
+        .with_token_reviewer(token_reviewer),
     );
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
@@ -836,14 +894,21 @@ async fn run_server_inner(
             turn_control.clone(),
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
-        .with_kubeclaw_namespace(config.namespace.clone())
+        .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
+        .with_kubeclaw_namespace(if config.namespace.is_empty() {
+            kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
+        } else {
+            config.namespace.clone()
+        })
         .with_health(health.clone())
-        .with_secrets(secret_writer.clone(), secrets_cfg.clone()),
+        .with_secrets(secret_writer.clone(), secrets_cfg.clone())
+        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();
+    let admin_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
     let admin_task = tokio::spawn(async move {
-        if let Err(e) = serve_admin(admin_bind, admin_state, admin_shutdown).await {
+        if let Err(e) = serve_admin(admin_bind, admin_state, admin_shutdown, admin_tls).await {
             tracing::error!(error = %e, "admin REST server exited");
         }
     });
@@ -852,11 +917,16 @@ async fn run_server_inner(
     // alongside admin REST above and gRPC ChannelService below, on the
     // bind address `CoordinatorConfig::blob_bind` has declared since M2a
     // with nothing behind it until now.
-    let blob_state = Arc::new(BlobState::new(pool.clone()));
+    let blob_state = Arc::new(BlobState::new(pool.clone()).with_channel_token_minting(
+        keyring.clone(),
+        Arc::new(catalog.clone()),
+        config.channel_token_max_ttl_secs,
+    ));
     let blob_bind = config.blob_bind;
     let blob_shutdown = shutdown.clone();
+    let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
     let blob_task = tokio::spawn(async move {
-        if let Err(e) = serve_blob(blob_bind, blob_state, blob_shutdown).await {
+        if let Err(e) = serve_blob(blob_bind, blob_state, blob_shutdown, blob_tls).await {
             tracing::error!(error = %e, "blob upload server exited");
         }
     });
@@ -867,10 +937,23 @@ async fn run_server_inner(
     // would burn the whole drain deadline on every rollout. The server stops
     // accepting (GOAWAY) at once; sessions get `GRPC_SESSION_GRACE` to wind
     // down and are then severed (adapters reconnect, as after any restart).
-    let grpc = Server::builder()
+    // Standard gRPC health service (grpc.health.v1) for the kubelet's grpc probe: SERVING from
+    // here on, since every dependency the listener needs was initialised above.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<ChannelServiceServer<ChannelServiceImpl>>()
+        .await;
+    let mut grpc_builder = Server::builder();
+    if let Some(t) = &listener_tls {
+        grpc_builder = grpc_builder
+            .tls_config(t.grpc.clone())
+            .context("configuring gRPC listener TLS")?;
+    }
+    let grpc = grpc_builder
         .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
         .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
+        .add_service(health_service)
         .add_service(ChannelServiceServer::new(service))
         .serve_with_shutdown(config.grpc_bind, shutdown.clone().wait());
     match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
@@ -916,20 +999,16 @@ async fn serve_admin(
     bind: std::net::SocketAddr,
     state: Arc<AdminState>,
     shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> anyhow::Result<()> {
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding admin REST listener on {bind}"))?;
     tracing::info!(%bind, "admin REST API listening");
-    kubeclaw_coordinator::net::serve_with_header_timeout(
-        listener,
-        app,
-        HEADER_READ_TIMEOUT,
-        shutdown,
-    )
-    .await
-    .context("serving admin REST API")?;
+    kubeclaw_coordinator::net::serve_maybe_tls(listener, app, HEADER_READ_TIMEOUT, shutdown, tls)
+        .await
+        .context("serving admin REST API")?;
     Ok(())
 }
 
@@ -943,20 +1022,16 @@ async fn serve_blob(
     bind: std::net::SocketAddr,
     state: Arc<BlobState>,
     shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> anyhow::Result<()> {
     let app = kubeclaw_coordinator::blob_router(state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding blob upload listener on {bind}"))?;
     tracing::info!(%bind, "attachment blob upload server listening");
-    kubeclaw_coordinator::net::serve_with_header_timeout(
-        listener,
-        app,
-        HEADER_READ_TIMEOUT,
-        shutdown,
-    )
-    .await
-    .context("serving attachment blob upload server")?;
+    kubeclaw_coordinator::net::serve_maybe_tls(listener, app, HEADER_READ_TIMEOUT, shutdown, tls)
+        .await
+        .context("serving attachment blob upload server")?;
     Ok(())
 }
 
@@ -2259,8 +2334,8 @@ mod tests {
         for needle in [
             ".with_token_reviewer(",
             ".with_capabilities(capabilities.clone())",
-            "K8sTokenReviewer::new(review_client)",
-            ".with_kubeclaw_namespace(config.namespace.clone())",
+            "K8sTokenReviewer::new(",
+            ".with_kubeclaw_namespace(",
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }

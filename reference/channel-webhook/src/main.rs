@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_proto::channel::{
@@ -39,6 +38,8 @@ const MAX_SIGNED_BODY_BYTES: usize = 1_048_576;
 struct Config {
     coordinator_addr: String,
     instance_id: String,
+    /// Sent as `Register.channel_type`; must equal the instance's registered type.
+    channel_type: String,
     credential_file: String,
     http_bind: String,
 }
@@ -50,6 +51,8 @@ impl Config {
                 .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
             instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
                 .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
+            channel_type: std::env::var("KUBECLAW_CHANNEL_TYPE")
+                .unwrap_or_else(|_| "webhook".to_string()),
             credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
                 .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
@@ -60,7 +63,7 @@ impl Config {
     fn register(&self) -> Register {
         Register {
             instance_id: self.instance_id.clone(),
-            channel_type: "webhook".to_string(),
+            channel_type: self.channel_type.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: Some(Features {
                 streaming: false,
@@ -168,13 +171,65 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn dispatch(_msg: kubeclaw_proto::channel::CoordinatorMsg) {
+async fn dispatch(msg: kubeclaw_proto::channel::CoordinatorMsg) {
+    if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload {
+        tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+    }
     // This reference vehicle does not relay replies back to Slack (no real
     // Slack API client, and a real signed_webhook reply would go through a
     // vendor-specific chat API, not this HTTP response) -- an e2e test
     // instead asserts on the reply the coordinator attempted to deliver via
     // the conversation it was addressed to (e.g. a direct DB read), not
     // round-tripped through this adapter's own HTTP surface.
+}
+
+/// Client-side liveness settings for the coordinator link (guide section 3).
+/// The coordinator never closes a healthy idle stream itself; a half-open path
+/// (NAT drop, killed route) is only ever detected by these client pings.
+struct LinkTuning {
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
+    keep_alive_while_idle: bool,
+    tcp_keepalive: Duration,
+    connect_timeout: Duration,
+}
+
+const LINK_TUNING: LinkTuning = LinkTuning {
+    keep_alive_interval: Duration::from_secs(15),
+    keep_alive_timeout: Duration::from_secs(10),
+    keep_alive_while_idle: true,
+    tcp_keepalive: Duration::from_secs(60),
+    connect_timeout: Duration::from_secs(10),
+};
+
+/// The ONLY place a coordinator endpoint is built.
+fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
+    Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
+        .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
+        .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
+        .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
+        .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
+        .connect_timeout(LINK_TUNING.connect_timeout))
+}
+
+#[cfg(test)]
+mod link_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_values_are_the_documented_ones() {
+        assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
+        assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
+        assert!(LINK_TUNING.keep_alive_while_idle);
+        assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
+        assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
+        assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
+        assert!(coordinator_endpoint("not a uri").is_err());
+    }
 }
 
 async fn connect_once(
@@ -184,7 +239,7 @@ async fn connect_once(
     let credential = std::fs::read_to_string(&cfg.credential_file)?
         .trim()
         .to_string();
-    let channel = TonicChannel::from_shared(cfg.coordinator_addr.clone())?
+    let channel = coordinator_endpoint(&cfg.coordinator_addr)?
         .connect()
         .await?;
     let mut client = ChannelServiceClient::new(channel);

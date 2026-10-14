@@ -159,22 +159,26 @@ impl SecretsConfig {
 }
 
 /// Validates an external reference for registration: it parses, its kind is one the active backend can read, and (Vault) it does
-/// not address the managed subtree. The error strings are the 400 bodies of `POST /admin/secrets`.
-pub fn check_external_ref(cfg: &SecretsConfig, raw: &str) -> Result<ExternalRef, &'static str> {
-    let parsed = parse_external_ref(raw).map_err(|_| "malformed external reference")?;
+/// not address the managed subtree. The error strings are the 400 `message`s of `POST /admin/secrets`;
+/// a malformed reference carries the parser's own text, which names the expected syntax.
+pub fn check_external_ref(cfg: &SecretsConfig, raw: &str) -> Result<ExternalRef, String> {
+    let parsed =
+        parse_external_ref(raw).map_err(|e| format!("malformed external reference: {e}"))?;
     match (&parsed, cfg.backend) {
         (ExternalRef::K8s { .. }, BackendKind::Kubernetes) => Ok(parsed),
         (ExternalRef::Vault { path, .. }, BackendKind::Vault) => {
             let Some(area) = &cfg.vault_area else {
-                return Err("the vault managed area is not configured");
+                return Err("the vault managed area is not configured".to_string());
             };
             if area.contains(path) {
-                Err("external reference points into the managed secret area")
+                Err("external reference points into the managed secret area".to_string())
             } else {
                 Ok(parsed)
             }
         }
-        _ => Err("external reference kind does not match the configured secret backend"),
+        _ => {
+            Err("external reference kind does not match the configured secret backend".to_string())
+        }
     }
 }
 
@@ -346,13 +350,22 @@ mod tests {
             "the file backend holds no external refs"
         );
         assert!(check_external_ref(&k8s_cfg(), "k8s:acme-creds#token").is_ok());
-        assert_eq!(
-            check_external_ref(&k8s_cfg(), "not a ref").unwrap_err(),
-            "malformed external reference"
+        // The parser's text passes through, so the caller learns the expected syntax.
+        let err = check_external_ref(&k8s_cfg(), "not a ref").unwrap_err();
+        assert!(err.contains("malformed external reference"), "{err}");
+        assert!(
+            err.contains("expected a 'k8s:' or 'vault:' prefix"),
+            "{err}"
         );
-        assert_eq!(
-            check_external_ref(&k8s_cfg(), "k8s:#token").unwrap_err(),
-            "malformed external reference"
+        let err = check_external_ref(&k8s_cfg(), "k8s:acme-creds").unwrap_err();
+        assert!(err.contains("expected k8s:<name>#<key>"), "{err}");
+        let err = check_external_ref(&vault_cfg(), "vault:secret/team").unwrap_err();
+        assert!(
+            err.contains("expected vault:<mount>/<path>#<field>"),
+            "{err}"
         );
+        assert!(check_external_ref(&k8s_cfg(), "k8s:#token")
+            .unwrap_err()
+            .contains("malformed external reference"));
     }
 }

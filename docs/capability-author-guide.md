@@ -956,7 +956,7 @@ limits are 10 failed exchanges per minute per ServiceAccount (burst 10), 20 succ
 ([section 7](#7-diagnosing-a-refusal)). Others: `400 invalid_request_error` (bad body), `403 principal_disabled` (`svc:<capability>` is disabled),
 `408 request_timeout` (the body was not fully received within 30 s), `413 request_too_large` (the exchange body is capped
 at 16 KiB, far below the 4 MiB of the other routes, [section 6](#6-what-to-expect)), `429 exchange_rate_limited`, `429 concurrency_cap`,
-`503 token_review_unavailable` (the cluster could not verify the token; retry with backoff) and
+`503 token_review_unavailable` (the cluster could not verify the token; retry. It never succeeds when `KUBECLAW_JOB_RUNNER=none`, so retrying on such an install is futile) and
 `404 operation_not_configured` (a stripped coordinator build).
 
 ### Third-party credentials

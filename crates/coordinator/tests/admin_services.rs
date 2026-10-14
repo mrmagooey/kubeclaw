@@ -116,9 +116,10 @@ impl World {
             .send()
             .await
             .unwrap()
-            .json()
+            .json::<Value>()
             .await
-            .unwrap()
+            .unwrap()["items"]
+            .clone()
     }
     async fn status_of(&self, id: &str) -> Option<String> {
         sqlx::query_scalar("SELECT status FROM service WHERE id = $1::uuid")
@@ -149,7 +150,7 @@ async fn a_shared_service_is_created_active_and_listed() {
     assert_eq!(v["url"], "https://api.acme.test/v1");
     assert_eq!(v["position"], json!({ "type": "bearer" }));
     assert_eq!(v["shared_secret"], "acme-key");
-    assert!(v["owner"].is_null());
+    assert!(v["username"].is_null());
     let listed = w.list("").await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], v["id"]);
@@ -182,7 +183,10 @@ async fn exactly_one_of_secret_or_per_user_and_the_secret_must_exist() {
     assert_eq!(w.add(both).await.status(), 400);
     let r = w.add(shared_body("a", "no-such-secret")).await;
     assert_eq!(r.status(), 400);
-    assert_eq!(r.text().await.unwrap(), "unknown shared secret");
+    assert_eq!(
+        common::admin_error_message(r).await,
+        "unknown shared secret"
+    );
     assert!(w.list("").await.as_array().unwrap().is_empty());
 }
 
@@ -226,7 +230,10 @@ async fn hosts_must_be_dns_names_with_two_labels_and_a_shared_secret_must_be_a_l
     for key in ["bad key", "../x", "a..b", ""] {
         let r = w.add(json!({ "name": "a", "url": "https://a.acme.test", "auth": "bearer", "secret": key })).await;
         assert_eq!(r.status(), 400, "{key:?}");
-        assert_eq!(r.text().await.unwrap(), "unknown shared secret");
+        assert_eq!(
+            common::admin_error_message(r).await,
+            "unknown shared secret"
+        );
     }
 }
 
@@ -280,7 +287,7 @@ async fn names_may_not_collide_with_catalog_ids_or_other_services() {
     let r = w.add(shared_body("brave", "k")).await;
     assert_eq!(r.status(), 409);
     assert_eq!(
-        r.text().await.unwrap(),
+        common::admin_error_message(r).await,
         "this name is a static catalog credential id"
     );
     // An existing user service of any owner.
@@ -300,7 +307,7 @@ async fn names_may_not_collide_with_catalog_ids_or_other_services() {
     let r = w.add(shared_body("mine", "k")).await;
     assert_eq!(r.status(), 409);
     assert_eq!(
-        r.text().await.unwrap(),
+        common::admin_error_message(r).await,
         "a user service already has this name"
     );
     // A duplicate operator service.
@@ -308,7 +315,7 @@ async fn names_may_not_collide_with_catalog_ids_or_other_services() {
     let r = w.add(shared_body("acme", "k")).await;
     assert_eq!(r.status(), 409);
     assert_eq!(
-        r.text().await.unwrap(),
+        common::admin_error_message(r).await,
         "a service with this name already exists"
     );
 }
@@ -552,16 +559,16 @@ async fn list_filters_by_owner_operator_and_status() {
         n
     };
     assert_eq!(names(&w.list("").await), ["a1", "a2", "b1", "op1"]);
-    assert_eq!(names(&w.list("?owner=alice").await), ["a1", "a2"]);
+    assert_eq!(names(&w.list("?user=alice").await), ["a1", "a2"]);
     assert_eq!(names(&w.list("?operator=true").await), ["op1"]);
     assert_eq!(names(&w.list("?status=pending").await), ["a2"]);
-    assert_eq!(names(&w.list("?owner=alice&status=active").await), ["a1"]);
-    let listed = w.list("?owner=alice").await;
-    assert_eq!(listed[0]["owner"], "alice");
+    assert_eq!(names(&w.list("?user=alice&status=active").await), ["a1"]);
+    let listed = w.list("?user=alice").await;
+    assert_eq!(listed[0]["username"], "alice");
     for bad in [
         "?status=bogus",
-        "?owner=nobody-here",
-        "?owner=alice&operator=true",
+        "?user=nobody-here",
+        "?user=alice&operator=true",
     ] {
         let r = w
             .http
@@ -757,7 +764,11 @@ async fn a_store_failure_before_the_row_is_marked_is_a_500_not_a_fake_deleting()
         .await
         .unwrap();
     assert_eq!(r.status(), 500);
-    assert_eq!(r.text().await.unwrap(), "", "generic body");
+    assert_eq!(
+        common::admin_error(r).await["code"],
+        "internal_error",
+        "generic body"
+    );
     assert_eq!(
         w.status_of(&id).await.as_deref(),
         Some("active"),
@@ -885,7 +896,7 @@ async fn a_service_appearing_during_the_secret_delete_gets_a_distinct_409_saying
         .await
         .unwrap();
     assert_eq!(r.status(), 409);
-    let body = r.text().await.unwrap();
+    let body = common::admin_error_message(r).await;
     assert_eq!(body, kubeclaw_coordinator::admin::RACED_BODY);
     assert!(
         !body.starts_with("referenced by"),
@@ -912,7 +923,11 @@ async fn f1_file_backend_refuses_shared_and_template_services_up_front() {
     ] {
         let r = w.add(body).await;
         assert_eq!(r.status(), 409);
-        assert_eq!(r.text().await.unwrap(), "this deployment cannot store keys");
+        let e = common::admin_error(r).await;
+        assert_eq!(e["code"], "backend_cannot_store_keys");
+        let msg = e["message"].as_str().unwrap();
+        assert!(msg.contains("this deployment cannot store keys"), "{msg}");
+        assert!(msg.contains("KUBECLAW_SECRET_BACKEND"), "{msg}");
     }
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM service")
         .fetch_one(&w.pool)

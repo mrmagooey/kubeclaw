@@ -1,9 +1,9 @@
-//! G7 operator tools for `needs_relink` identities: `GET /admin/identities?needs_relink=true[&instance=<id>]` and
+//! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&instance=<id>]` and
 //! `POST /admin/identities/clear-relink`. Both need `admin:users`, exactly like linking and unlinking.
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::audit::insert_identity_audit;
@@ -12,8 +12,11 @@ use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::error::AdminError;
 use super::escalation;
+use super::pagination::{exactly, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:users";
 
@@ -23,25 +26,49 @@ pub(crate) struct ListIdentitiesQuery {
     instance: Option<String>,
 }
 
-/// 400 unless `needs_relink=true`: this listing exists only for the re-link workflow.
+/// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `instance=<id>` are optional
+/// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListIdentitiesQuery>,
-) -> Result<Json<Vec<RelinkEntry>>, StatusCode> {
+    AdminQuery(q): AdminQuery<ListIdentitiesQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<RelinkEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
-    if q.needs_relink != Some(true) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
+    let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
     let provider = q.instance.map(|i| format!("channel:{i}"));
-    identity::list_needs_relink(&state.pool, provider.as_deref())
+    let rows = identity::list_identities(
+        &state.pool,
+        provider.as_deref(),
+        q.needs_relink,
+        page.limit + 1,
+        after,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "listing identities failed");
+        AdminError::internal()
+    })?;
+    Ok(Json(Page::from_probe(rows, page.limit, |r| {
+        vec![r.provider.clone(), r.subject.clone()]
+    })))
+}
+
+/// `GET /admin/identities/:provider/:subject`: one identity link (both segments percent-encoded). 404 when unlinked.
+pub async fn get_identity_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((provider, subject)): Path<(String, String)>,
+) -> Result<Json<RelinkEntry>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    identity::get_identity(&state.pool, &provider, &subject)
         .await
+        .map_err(|_| AdminError::internal())?
         .map(Json)
-        .map_err(|e| {
-            tracing::error!(error = %e, "listing needs_relink identities failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
+        .ok_or_else(|| AdminError::not_found("no such identity link"))
 }
 
 #[derive(Deserialize)]
@@ -55,35 +82,35 @@ pub async fn clear_relink_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(req): AdminJson<ClearRelinkRequest>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let provider = format!("channel:{}", req.instance);
     // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
     // affected owner (unfiltered lookup: the rows are flagged). Bulk: one non-dominated owner refuses the whole call.
     let owners: Vec<uuid::Uuid> = match req.native_identity.as_deref() {
         Some(subject) => identity::get_row(&state.pool, &provider, subject)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| AdminError::internal())?
             .map(|r| r.user_id)
             .into_iter()
             .collect(),
         None => identity::needs_relink_owners(&state.pool, &provider)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            .map_err(|_| AdminError::internal())?,
     };
     if !owners.is_empty() {
         let actor_grants = state
             .policy
             .effective_grants(principal)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         for &owner in &owners {
             let target_grants = state
                 .policy
                 .effective_grants(PrincipalId(owner))
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|_| AdminError::internal())?;
             if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
                 escalation::log_refusal(
                     principal,
@@ -92,7 +119,10 @@ pub async fn clear_relink_route(
                     "clear_relink",
                     &err,
                 );
-                return Err(StatusCode::FORBIDDEN);
+                return Err(AdminError::forbidden_because(
+                    "escalation_refused",
+                    err.to_string(),
+                ));
             }
         }
     }

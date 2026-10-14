@@ -199,7 +199,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
-            channel_type: "test".to_string(),
+            channel_type: "http".to_string(),
             version: "0.0.0".to_string(),
             features: Some(Features {
                 streaming: false,
@@ -248,6 +248,7 @@ async fn spawn_channel_grpc(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -322,7 +323,13 @@ async fn connect_and_register(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
-    let stream = client.session(req).await.unwrap().into_inner();
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    // The first frame of a good Register is `Registered`.
+    let first = stream.message().await.unwrap().expect("Registered");
+    assert!(matches!(
+        first.payload,
+        Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(_))
+    ));
     (tx, stream)
 }
 
@@ -349,6 +356,11 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
         .await
         .unwrap();
     let old_credential = create["credential"].as_str().unwrap().to_string();
+    assert_eq!(
+        (create["id"].as_str(), create["type"].as_str()),
+        (Some("inst-revoke"), Some("http")),
+        "a PUT returns the stored instance alongside the one-time credential: {create}"
+    );
 
     // Positive control: connect with credential A and prove the session is
     // live and routable BEFORE any rotation.
@@ -390,6 +402,10 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
         .await
         .unwrap();
     let new_credential = rotate["credential"].as_str().unwrap().to_string();
+    assert_eq!(
+        rotate["id"], "inst-revoke",
+        "a rotation returns the instance too: {rotate}"
+    );
     assert_ne!(new_credential, old_credential);
 
     // The old session's stream must end -- an error or a clean EOF, either
@@ -591,6 +607,56 @@ async fn put_mints_a_credential_only_on_create_and_never_again_on_update() {
     assert!(
         !update_body.contains("credential"),
         "an update response must never carry a credential field: {update_body}"
+    );
+}
+
+#[tokio::test]
+async fn put_warns_while_no_role_is_bound_to_the_instance_and_stops_once_one_is() {
+    let (pool, addr, client, token, _c) = setup("ci-warn", "correct-horse-battery-1").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/inst-w");
+    let put = |config: Value| {
+        let (client, url, token) = (client.clone(), url.clone(), token.clone());
+        async move {
+            let r = client
+                .put(url)
+                .bearer_auth(token)
+                .json(&json!({"id": "inst-w", "type": "http", "config": config}))
+                .send()
+                .await
+                .unwrap();
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let expected = json!(["no role is bound to this channel instance: its users get no tools"]);
+
+    let created = put(json!({})).await;
+    assert_eq!(
+        created["warnings"], expected,
+        "create without a binding: {created}"
+    );
+    assert!(created["credential"].is_string());
+    let updated = put(json!({"x": 1})).await;
+    assert_eq!(
+        updated["warnings"], expected,
+        "update without a binding: {updated}"
+    );
+
+    sqlx::query("INSERT INTO role (name) VALUES ('w-role')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+         SELECT id, 'channel_instance', 'inst-w' FROM role WHERE name = 'w-role'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let bound = put(json!({"x": 2})).await;
+    assert!(
+        bound.get("warnings").is_none(),
+        "bound instance must not warn: {bound}"
     );
 }
 
@@ -1073,7 +1139,7 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
         .json()
         .await
         .unwrap();
-    let list = list_body.as_array().unwrap();
+    let list = list_body["items"].as_array().unwrap();
     assert!(!list.is_empty());
     for entry in list {
         let keys: std::collections::BTreeSet<&str> = entry
@@ -1518,4 +1584,270 @@ async fn put_create_logs_kind_id_action_and_type_but_never_the_credential() {
         !log_text.contains(&credential),
         "the minted credential must never appear in a log line: {log_text}"
     );
+}
+
+/// Forgejo #21: an instance PUT without `config` succeeds and is stored/read
+/// back as `{}` (C2 will deliver it to adapters as JSON).
+#[tokio::test]
+async fn put_without_config_stores_an_empty_object() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-noconf", "correct-horse-battery-30").await;
+    seed_channel_manifest(&pool, "http").await;
+    let create = client
+        .put(format!("http://{addr}/admin/channel-instances/inst-noconf"))
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-noconf", "type": "http"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    let stored: Value =
+        sqlx::query_scalar("SELECT config FROM channel_instance WHERE id = 'inst-noconf'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, json!({}));
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/inst-noconf"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["config"], json!({}));
+    assert!(got.get("ceiling_role").is_none());
+}
+
+/// Forgejo #5: `ceiling_role` must name an existing role (unknown -> 400,
+/// nothing stored); a known one is stored, returned by GET, and a later PUT
+/// without it clears it.
+#[tokio::test]
+async fn ceiling_role_must_name_an_existing_role_and_round_trips() {
+    let (pool, addr, client, token, _c) = setup("ci-admin-cap", "correct-horse-battery-31").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/inst-cap");
+
+    let bad = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-cap", "type": "http", "ceiling_role": "no-such-role"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_instance WHERE id = 'inst-cap'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused PUT must store nothing");
+
+    sqlx::query("INSERT INTO role (id, name) VALUES (gen_random_uuid(), 'chan-cap')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ok = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-cap", "type": "http", "ceiling_role": "chan-cap"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["ceiling_role"], "chan-cap");
+
+    let cleared = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-cap", "type": "http"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got.get("ceiling_role").is_none(), "{got}");
+}
+
+#[tokio::test]
+async fn put_with_a_partial_oidc_override_is_400_and_a_full_one_is_stored_and_returned() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-oidc", "correct-horse-battery-oidc").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/inst-oidc");
+
+    for missing in ["issuer", "audience", "jwks_url"] {
+        let mut oidc = json!({"issuer": "https://i", "audience": "a", "jwks_url": "http://j"});
+        oidc.as_object_mut().unwrap().remove(missing);
+        let resp = client
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&json!({"id": "inst-oidc", "type": "http", "config": {}, "oidc": oidc}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "oidc without {missing} must be refused"
+        );
+    }
+    let none: Option<Value> =
+        sqlx::query_scalar("SELECT oidc FROM channel_instance WHERE id = 'inst-oidc'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert!(none.is_none(), "a refused PUT must store nothing");
+
+    let full = json!({"issuer": "https://i", "audience": "a", "jwks_url": "http://j"});
+    let ok = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-oidc", "type": "http", "config": {}, "oidc": full}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["oidc"], full);
+
+    // A PUT without `oidc` clears the override (a PUT is a full replace).
+    let cleared = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-oidc", "type": "http", "config": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(cleared.status().is_success());
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got.get("oidc").is_none(), "{got}");
+}
+
+async fn put_oidc(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: &str,
+    oidc: Value,
+) -> reqwest::StatusCode {
+    client
+        .put(format!("http://{addr}/admin/channel-instances/inst-ssrf"))
+        .bearer_auth(token)
+        .json(&json!({"id": "inst-ssrf", "type": "http", "config": {}, "oidc": oidc}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn put_refuses_a_non_http_jwks_url_with_400() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-ssrf", "correct-horse-battery-ssrf").await;
+    seed_channel_manifest(&pool, "http").await;
+    for bad in [
+        "file:///etc/passwd",
+        "data:text/plain,{}",
+        "ftp://h/x",
+        "http://",
+        "not a url",
+    ] {
+        let s = put_oidc(
+            &client,
+            addr,
+            &token,
+            json!({"issuer": "https://i", "audience": "a", "jwks_url": bad}),
+        )
+        .await;
+        assert_eq!(s, reqwest::StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // Positive control: an https URL is accepted.
+    let ok = put_oidc(
+        &client,
+        addr,
+        &token,
+        json!({"issuer": "https://i", "audience": "a", "jwks_url": "https://idp.example/jwks"}),
+    )
+    .await;
+    assert_eq!(ok, reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn put_refuses_an_override_audience_equal_to_the_admin_oidc_audience() {
+    let (pool, container) = test_pool().await;
+    let principal = seed_local_user(&pool, "ci-admin-aud", "correct-horse-battery-aud").await;
+    grant(&pool, &principal, "admin", "admin:channel_instances").await;
+    seed_channel_manifest(&pool, "http").await;
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(Catalog { entries: vec![] }),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_admin_oidc_audience(Some("kubeclaw-admin".to_string())),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "ci-admin-aud", "correct-horse-battery-aud").await;
+
+    let bad = put_oidc(
+        &client,
+        addr,
+        &token,
+        json!({"issuer": "https://i", "audience": "kubeclaw-admin", "jwks_url": "https://j/k"}),
+    )
+    .await;
+    assert_eq!(bad, reqwest::StatusCode::BAD_REQUEST);
+    let ok = put_oidc(
+        &client,
+        addr,
+        &token,
+        json!({"issuer": "https://i", "audience": "tenant", "jwks_url": "https://j/k"}),
+    )
+    .await;
+    assert_eq!(ok, reqwest::StatusCode::CREATED);
+    drop(container);
 }

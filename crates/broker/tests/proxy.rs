@@ -844,6 +844,28 @@ async fn the_key_endpoint_publishes_public_keys_and_never_the_signing_key() {
         .is_ok());
 }
 
+/// `GET /healthz` (#11): 200 "ok" with no token, ahead of the catch-all proxy fallback.
+#[tokio::test]
+async fn healthz_answers_ok_without_a_token() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let broker = spawn_broker(upstream, dir.path(), KeyRing::generate("k1"), false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "must not reach any upstream"
+    );
+}
+
 /// Sends a request with a literal, unnormalized request-target over a raw
 /// TCP connection. `reqwest` (via the `url` crate) normalizes dot segments
 /// — including percent-encoded ones — while *parsing* the URL passed to

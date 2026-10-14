@@ -201,7 +201,7 @@ impl Reason {
             Reason::TokenReviewUnavailable => (
                 S::SERVICE_UNAVAILABLE,
                 "api_error",
-                "token_review_unavailable: the cluster could not verify the token; retry",
+                "token_review_unavailable: the cluster could not verify the token; retry (never succeeds when KUBECLAW_JOB_RUNNER=none)",
             ),
             Reason::CredentialCheckUnavailable => (
                 S::SERVICE_UNAVAILABLE,
@@ -359,7 +359,7 @@ mod tests {
                 S::SERVICE_UNAVAILABLE,
                 "api_error",
                 "token_review_unavailable",
-                "token_review_unavailable: the cluster could not verify the token; retry",
+                "token_review_unavailable: the cluster could not verify the token; retry (never succeeds when KUBECLAW_JOB_RUNNER=none)",
                 "server_error",
             ),
             (

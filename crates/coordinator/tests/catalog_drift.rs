@@ -123,10 +123,10 @@ async fn seed_channel_instance_with_verification_credential(
         pool,
         &ChannelManifest {
             type_: "slack".to_string(),
-            image: format!("ghcr.io/kubeclaw/slack@sha256:{REAL_DIGEST}"),
+            image: Some(format!("ghcr.io/kubeclaw/slack@sha256:{REAL_DIGEST}")),
             credential_mode: "brokered".to_string(),
             verification: "signed_webhook".to_string(),
-            features: serde_json::json!({}),
+            features: Some(serde_json::json!({})),
             allowed_entries: vec![],
             verification_config: Some(serde_json::json!({})),
         },
@@ -138,8 +138,10 @@ async fn seed_channel_instance_with_verification_credential(
         instance_id,
         "slack",
         &serde_json::json!({}),
+        None,
         Some(credential_id),
         Some("T1"),
+        None,
     )
     .await
     .unwrap();
@@ -234,10 +236,10 @@ async fn find_catalog_drift_reports_a_channel_allowed_entries_id_absent_from_the
         &pool,
         &ChannelManifest {
             type_: "signal".to_string(),
-            image: format!("ghcr.io/kubeclaw/signal@sha256:{REAL_DIGEST}"),
+            image: Some(format!("ghcr.io/kubeclaw/signal@sha256:{REAL_DIGEST}")),
             credential_mode: "local".to_string(),
             verification: "none".to_string(),
-            features: serde_json::json!({}),
+            features: Some(serde_json::json!({})),
             allowed_entries: vec!["tunnel-echo".to_string()],
             verification_config: None,
         },
@@ -255,10 +257,10 @@ async fn find_catalog_drift_reports_a_channel_allowed_entries_id_absent_from_the
         &pool,
         &ChannelManifest {
             type_: "signal".to_string(),
-            image: format!("ghcr.io/kubeclaw/signal@sha256:{REAL_DIGEST}"),
+            image: Some(format!("ghcr.io/kubeclaw/signal@sha256:{REAL_DIGEST}")),
             credential_mode: "local".to_string(),
             verification: "none".to_string(),
-            features: serde_json::json!({}),
+            features: Some(serde_json::json!({})),
             allowed_entries: vec!["tunnel-echo".to_string(), "stale-entry".to_string()],
             verification_config: None,
         },
@@ -354,10 +356,10 @@ async fn log_catalog_drift_warns_on_a_dangling_channel_allowed_entries_id() {
         &pool,
         &ChannelManifest {
             type_: "signal".to_string(),
-            image: format!("ghcr.io/kubeclaw/signal@sha256:{REAL_DIGEST}"),
+            image: Some(format!("ghcr.io/kubeclaw/signal@sha256:{REAL_DIGEST}")),
             credential_mode: "local".to_string(),
             verification: "none".to_string(),
-            features: serde_json::json!({}),
+            features: Some(serde_json::json!({})),
             allowed_entries: vec!["tunnel-echo".to_string(), "stale-entry".to_string()],
             verification_config: None,
         },

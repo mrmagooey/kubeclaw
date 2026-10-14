@@ -9,6 +9,8 @@ operator CLI step, not a Job or a hook.
 
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
 
+**Upgrading an install that uses OIDC admin login? Admin OIDC login stops working until you set `KUBECLAW_ADMIN_OIDC_AUDIENCE`** (see [Admin OIDC login](#admin-oidc-login-and-per-channel-oidc) below). The coordinator logs once at startup, at info level, that admin OIDC login is disabled when it is unset.
+
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
@@ -43,8 +45,8 @@ docker push REGISTRY/kubeclaw-coordinator:VERSION
 
 Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s.rs`
 — spawns as a Job) must be **digest-pinned registry references**. The
-store's schema enforces this: `tool_manifest.image` (and `capability_
-manifest.image`/`channel_manifest.image`) carry a `CHECK` constraint
+store's schema enforces this: `tool_manifest.image` and `capability_
+manifest.image` carry a `CHECK` constraint
 requiring `^[^\s]+@sha256:[a-f0-9]{64}$` (`crates/store/migrations/0018_
 tighten_manifest_image_checks.sql`) — PROJECT-STATE risk 44. A local
 `:tag`-only reference is accepted only in the e2e database seeded by the
@@ -53,6 +55,15 @@ anything other than a `repo@sha256:...` reference is rejected at insert
 time. Push each tool image and record its digest (`docker push` prints it,
 or `docker inspect --format '{{index .RepoDigests 0}}'`) before registering
 it via `kubeclaw-admin registry` (step 12).
+
+A **channel** manifest's `image` is different: nothing in the coordinator
+spawns a channel image (channel adapters run wherever you run them and
+connect over gRPC), so `image` is optional and purely informational. When
+you do set it, the same digest-pin shape check still applies
+(`channel_manifest.image` is `NULL` or `repo@sha256:...`; migration `0040`).
+A channel manifest's `features` is likewise optional and informational: the
+adapter's `Register` frame is authoritative for what it renders
+(`max_message_bytes: 0` means no limit).
 
 ## 2. Set the image refs
 
@@ -169,8 +180,10 @@ IfNotPresent` and PVC-instead-of-`emptyDir` patches applied and the
 
 The coordinator runs its own Postgres migrations on boot
 (`run_migrations`, called from `kubeclaw-coordinator`'s normal server-mode
-`main` before it starts serving) — there is no separate `kubeclaw-store
-migrate` step to run by hand. Broker and coordinator Pods sit
+`main` before it starts serving) — no separate migrate step is needed in
+this flow. (`kubeclaw-store migrate` does exist for flows where the
+coordinator has not run yet, and `kubeclaw-store seed` runs the same
+migrations first, so seeding an unmigrated database works.) Broker and coordinator Pods sit
 `Pending`/`ContainerCreating` until steps 5-6's three Secrets
 (`postgres-credentials`, `broker-credentials`, `broker-signing-key`) all
 exist.
@@ -259,6 +272,63 @@ spec-compliant IdP — the default (`openid` alone, backward compatible) never
 requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
 without `openid` in it.
 
+### Admin OIDC login and per-channel OIDC
+
+The admin surface (`POST /authenticate` with `{"type":"oidc",...}`) has its **own
+verifier**, separate from the one `oidc_jwt` channels use. Before this change one
+verifier served both, so an ID token handed to a channel adapter was also a valid
+admin login. Now:
+
+| Variable | Meaning |
+| --- | --- |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | **Required to enable admin OIDC login.** The `aud` an admin ID token must carry. Register a separate client at your IdP for it. Unset: admin OIDC login is refused (fail closed; there is no fallback to the channel verifier). |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | Optional; defaults to `KUBECLAW_OIDC_ISSUER`. |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | Optional; defaults to `KUBECLAW_BROKER_OIDC_JWKS_URL`. |
+
+The coordinator refuses to start if `KUBECLAW_ADMIN_OIDC_AUDIENCE` equals
+`KUBECLAW_OIDC_AUDIENCE`. `deploy/base/coordinator.yaml` sets it to
+`kubeclaw-admin`.
+
+**Upgrade note.** An existing install that logs in to the admin API with an OIDC
+ID token loses that ability on upgrade until `KUBECLAW_ADMIN_OIDC_AUDIENCE` is set
+and the IdP issues tokens with that audience. Local-account login is unaffected.
+
+**Per-channel-instance override.** A channel instance (`PUT /admin/channel-instances/<id>`)
+may carry `"oidc": {"issuer": ..., "audience": ..., "jwks_url": ...}` (all three
+required). That instance's `oidc_jwt` tokens are then verified against it and
+install-wide-audience tokens are refused; an instance without `oidc` uses the
+install-wide `KUBECLAW_OIDC_*` verifier. A `PUT` is a full replace: a `PUT` without `oidc` clears an existing override. `jwks_url` must be an http(s) URL and its redirects are not followed; the override `audience` must not equal `KUBECLAW_ADMIN_OIDC_AUDIENCE`. The coordinator fetches an override `jwks_url` itself (not through the broker), so a holder of `admin:channel_instances` can make it issue GETs to that URL: point it at the broker or the IdP. Instances that share an issuer, audience
+and JWKS URL share one JWKS cache. The `jwks_url` must be reachable by the
+coordinator, i.e. a broker-fronted passthrough catalog entry, like
+`KUBECLAW_BROKER_OIDC_JWKS_URL`. The override is stored in migration 0038.
+
+### OIDC requirements
+
+What your IdP's ID tokens and JWKS must look like for the coordinator to
+accept them (`crates/coordinator/src/auth/oidc.rs`):
+
+- **Algorithms: RS256, PS256 and ES256 (P-256).** The algorithm comes from the
+  signing key in your JWKS (its `alg`, or if absent derived from `kty`/`crv`:
+  `RSA` is RS256, `EC` with `P-256` is ES256), never from the token header. A
+  token whose header `alg` differs from its key's is refused, as are
+  `HS*`, `none`, RS384/RS512 and any other algorithm. An RSA key with no
+  `alg` is treated as RS256, so an IdP that signs with **PS256 must publish
+  `"alg": "PS256"`** on its JWK or its tokens are refused.
+- **`kid`:** a token that names a `kid` must match a key in the JWKS with that
+  `kid`. A token with **no** `kid` is accepted only when the JWKS holds exactly
+  one signing key (keys marked `"use": "enc"` are not counted); with two or more
+  it is refused. If the IdP rotates its sole key, a keyless token that fails
+  against the cached key triggers one JWKS refetch and retry (at most one per
+  30 seconds). The JWKS is refetched (through the broker) only when the
+  cached set cannot resolve the token's key.
+- **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
+  the verifier's issuer and `aud` must contain its audience: `KUBECLAW_OIDC_ISSUER` /
+  `KUBECLAW_OIDC_AUDIENCE` for channels, the admin or per-instance values above
+  where those apply.
+- **Clock skew:** `exp` is checked with 60 seconds of leeway.
+- **Optional claims:** `email` and `groups` (the latter only appears if your
+  client requests the `groups` scope, see above).
+
 ## 9. Catalog Host entries and internal addresses (I10)
 
 The broker checks every `Host` catalog entry's resolved address against the
@@ -297,6 +367,23 @@ account (and no way to authenticate to the admin surface at all) until this
 runs. There is no default credential; skipping this step leaves the
 install with no way to administer it.
 
+`seed` applies any pending migrations first (idempotent), so it also works
+on a brand-new database before the coordinator has ever started. It never
+changes an existing admin's password. Exit codes:
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Admin created, or (with `--if-missing`) the admin already existed and was left unchanged |
+| 3 | The admin username already exists; nothing was changed (stderr: `admin user '<name>' already exists; not changed`) |
+| 1 | Any other error (unreachable database, bad arguments, migration failure) |
+
+Pass `--if-missing` in init Jobs and compose entrypoints that run on every
+start, so a re-run is a no-op instead of a failure:
+
+```bash
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
+```
+
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 
 Every channel type whose manifest declares `"verification": "none"`
@@ -328,6 +415,34 @@ everything else back out. `unverified-ceiling` cannot itself be deleted
 or bound to a user/group/channel instance — it only ever acts as this
 one structural cap.
 
+### Per-instance ceiling role (`ceiling_role`)
+
+By default every `none` channel instance is capped by the install-wide
+`unverified-ceiling` role and every `adapter_attested` one by
+`attested-ceiling`. To give a single instance a different cap, put the name
+of an existing role in the instance's optional `ceiling_role`:
+
+```
+{"id": "irc-public", "type": "irc", "ceiling_role": "irc-public-cap"}
+```
+
+**Security note:** `ceiling_role` can *widen* a channel's ceiling beyond
+`unverified-ceiling` / `attested-ceiling`: the override role is whatever you
+make it, and the install-wide cap no longer applies to that instance. Only
+`admin:channel_instances` holders can set it, so grant that sparingly.
+There is **no dominance check**: nothing compares `ceiling_role` against the
+install-wide ceiling or anyone's grants. It only replaces the cap; a
+principal's own grants still apply (a user can never do more than their own
+grants allow, whatever the ceiling).
+
+That role replaces the install-wide cap **for that instance only** (an
+unknown role name is refused with 400, and deleting a role that an instance
+still names is refused with 409 naming the instance). Absent, the instance uses the install-wide role.
+The override applies only where the install-wide cap does: it is ignored for
+verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`), which are
+never capped. A PUT is a full replace, so omitting `ceiling_role` on a later
+PUT clears it. An instance's `config` is optional too (stored as `{}`).
+
 ## 11a. Device-bound channels: size `attested-ceiling` (G7)
 
 A channel type whose manifest declares `"verification": "adapter_attested"`
@@ -355,7 +470,7 @@ independent: widening one never widens the other.
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
   (trust on first use, risk 234).
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
-  fingerprint changed; the user re-links with a fresh code, or
+  fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
   (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
   device may really have been recycled; clear only after you have confirmed with the user out of band.
@@ -378,6 +493,10 @@ network, so no external exposure is needed):
 kubectl port-forward -n kubeclaw svc/coordinator 9002:9002 &
 ```
 
+(Port-forward is not subject to NetworkPolicy, so it works whatever the admin-port policy says. An in-cluster admin
+client, such as a CI job or an operator pod, must carry the label `kubeclaw.io/admin-client: "true"`; see "Network
+exposure and listener TLS".)
+
 Log in once and export the session token (or pass `--token` per command):
 
 ```bash
@@ -386,9 +505,142 @@ kubeclaw-admin login --username admin --password-stdin <<<"<admin password from 
 export KUBECLAW_ADMIN_TOKEN=<token printed above>
 ```
 
+Session lifetime, logout and brute-force protection:
+
+* A session token lives **1 hour** (fixed; there is no refresh -- log in again). Tokens are held in the coordinator
+  process's memory only, so a coordinator restart ends every session, and a second coordinator replica would not
+  recognise tokens issued by the first (admin sessions assume a single replica). Expired tokens are swept from memory
+  each time a new one is issued.
+* `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
+  (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
+  `KUBECLAW_ADMIN_TOKEN`.
+* `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
+  `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
+  limit is the effective one). After **5 consecutive failures** the key is refused with `429`
+  (`{"code":"login_throttled",...}`) and a `Retry-After` header for **1 s**, doubling with each further failure up to
+  **15 min**. A successful login resets that username's counter only; the IP's failures decay by time alone (a valid account cannot be used to reset a spraying IP). While backed off the
+  password is not even checked, so the correct password is refused too. Attempts still being checked count as
+  provisional failures, so parallel guesses cannot beat the limit (at most 5 per key reach the password check at once).
+  OIDC logins have no username and count against the IP counter only. If the tracking table is full of backed-off
+  keys, a brand-new username or IP is refused (429) rather than evicting an active lockout. Counters are in memory (reset by a restart)
+  and bounded in size.
+* Trade-off: because the per-username counter is global, someone who keeps failing as `admin` from anywhere can keep
+  the real `admin` backed off from every IP -- but never for longer than the 15 min cap after their last failure, and
+  they must keep sending failures to extend it. Wait out `Retry-After`, or log in as another admin account.
+* Every failed login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
+  no principal) whose `reason` is `bad_credentials` or `throttled` (the latter at most once per key per backoff window) plus `username=<attempted> ip=<peer>` -- never the
+  password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
+  The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
+
+### Create a channel instance and its session credential
+
+A channel *type* (`registry put channel`, a manifest) says what an adapter is; a channel *instance* is one deployed
+adapter of that type. Create it with `kubeclaw-admin channel-instance put` (a desired-state `PUT`; the file's `id` is the instance id and
+its `type` names an already registered channel type; `config` is optional):
+
+```bash
+echo '{"id": "irc-main", "type": "irc"}' > /tmp/irc-main.json
+kubeclaw-admin channel-instance put --file /tmp/irc-main.json --credential-out /tmp/irc-main.cred
+```
+
+The **channel session credential** (64 hex characters) is minted **once, on create**, and printed to stdout, or written
+(mode `0600`) to `--credential-out`. It is never stored in the clear and never shown again: a later `put` of the same id
+returns no credential. Lose it and you mint a replacement with `kubeclaw-admin channel-instance rotate-credential <id>
+--credential-out ...`, which also ends the adapter's live session and makes the old credential refuse immediately. Seed it into the
+Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
+`x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
+listener (9001).
+
+Two different secrets belong to an instance; do not mix them up:
+
+| | channel session credential | tunnel / broker token |
+|---|---|---|
+| Minted by | `channel-instance put` (create) or `channel-instance rotate-credential` | `channel-token mint` (`POST /admin/channel-tokens`) |
+| Authenticates the adapter to | the coordinator (gRPC 9000, blob 9001) | the broker (CONNECT tunnel, or a brokered call) |
+| Lifetime | until rotated or the instance is deleted | at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` |
+| Renewal | none needed | the adapter `POST`s its session credential to `/v1/channel-token` on 9001 |
+
+The `put` response also carries `warnings` (printed by the CLI as `warning: ...` on stderr) when no role is bound to the
+instance, which is the next subsection.
+
+### Give a channel's users tool access
+
+A new channel instance can chat but its users get **no tools**, and nothing errors: a tool the turn may not call is simply
+absent from the model's tool list. A tool call is allowed only when all three of these hold:
+
+1. **A user grant.** The user the sender is linked to (or the anonymous principal, for an unlinked sender on an
+   `adapter_attested` channel) holds `invoke` on the tool, directly or through a group.
+2. **A role bound to the instance.** The instance's own ceiling is the union of the roles bound to it with `--subject-kind
+   channel_instance`. An instance with no bound role has an empty ceiling and withholds everything.
+3. **The trust cap**, for channels that cannot prove who the sender is (`verification` `none` or `adapter_attested`):
+   the install-wide role `unverified-ceiling` or `attested-ceiling` (empty by default, steps 11 and 11a), or the instance's own
+   `ceiling_role` (see "Per-instance ceiling role"). Verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`) have no cap.
+
+The effective permission is the **intersection** of user grants, the instance's bound roles and the cap. Example, letting the
+users of an unverified IRC instance `irc-main` use `tool:web_search` (all commands need `admin:roles`; widen the cap as in step 11):
+
+```bash
+# the cap: widen unverified-ceiling (or set the instance's ceiling_role) to include the tool (step 11)
+kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json   # {"permissions":[{"verb":"invoke","resource":"tool:web_search"}]}
+
+# the channel side: a role holding the tools this channel may ever use, bound to the instance
+echo '{"permissions": [{"verb": "invoke", "resource": "tool:web_search"}]}' > /tmp/irc-tools.json
+kubeclaw-admin role put irc-tools --file /tmp/irc-tools.json
+kubeclaw-admin binding create --role irc-tools --subject-kind channel_instance --subject irc-main
+
+# the user side: the same role (or any role holding the grant) bound to the user the sender is linked to
+kubeclaw-admin binding create --role irc-tools --subject-kind user --subject dev-user
+```
+
+If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
+parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
+`unverified-ceiling`/`attested-ceiling`/your `ceiling_role`):
+
+```bash
+kubeclaw-admin audit authz --user dev-user --verdict deny --resource tool:web_search --since 2026-10-01T00:00:00Z
+```
+
+(`--user`, `--resource` and `--since` are optional filters; omit them to see every recent deny.)
+
+### Admin API keys
+
+For scripts and CI, which cannot sit through a 1-hour session, a user can mint an **admin API key**: a long-lived,
+revocable bearer credential that authenticates as that user, with exactly that user's grants (no separate scoping).
+Migration `0042` adds the `admin_api_key` table.
+
+```bash
+kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
+kubeclaw-admin api-key list   --username ci-bot                                               # metadata only
+kubeclaw-admin api-key revoke --username ci-bot --id <uuid>
+
+export KUBECLAW_ADMIN_API_KEY=kcak_...        # or --api-key; works on every kubeclaw-admin command
+curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admin/roles
+```
+
+* Format `kcak_` + 32 random bytes (base64url). Only the SHA-256 is stored; the plaintext is returned once at creation
+  (`201 {id, name, prefix, key, created_at, expires_at}`) and is never logged or returned by list/get. Treat it like a
+  password. `prefix` (the first 8 characters after `kcak_`) is shown to help you recognise a key.
+* Routes: `POST/GET /admin/users/:username/api-keys`, `GET/DELETE /admin/users/:username/api-keys/:id`. `DELETE`
+  revokes (204, idempotent; the row is kept). `name` is a label, unique per user. `expires_in_secs` is optional
+  (60 s to 10 years); omitted means the key never expires -- prefer an expiry.
+* Who may manage keys: the user themself (session or key), or a holder of `admin:users`. A key therefore cannot mint
+  a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
+  path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
+  Only human users can own keys.
+* A key is refused (401, the same bare body as any bad token) when unknown, revoked, expired, or when its owner is
+  disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
+  of a departing user; deleting the user also deletes their keys.
+* `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
+  (`resource` `admin:api_keys`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
+  not audited.
+* A key cannot create keys: `POST .../api-keys` authenticated by an API key is 403 `api_key_cannot_mint` (for any user,
+  including its own owner), so a leaked key cannot make itself persistent. Listing and revoking with a key are allowed;
+  create keys with a session. Malformed `kcak_` tokens are refused with 401 before any database lookup.
+* An API key is not a session: `POST /admin/logout` with one is 400.
+
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
-`admin:{tools,capabilities,channels}` grant).
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
 
 Per credentialled capability, mint its workload token offline against the
 keyring file (this subcommand opens no database connection):
@@ -409,9 +661,10 @@ manifest expects.
 > token from the exchange: grant `credential:<id>` to `svc:<capability>` instead (see "Operating externally-deployed
 > capabilities", "Third-party credentials for a workload capability (G6b)").
 
-Per channel, mint its tunnel/session credential through the coordinator
-(this path enforces the channel type's `allowed_entries`, unlike
-`mint-workload-token`):
+Per channel instance that reaches a third-party system through the broker, mint its **tunnel/broker token** through the
+coordinator (this path enforces the channel type's `allowed_entries`, unlike `mint-workload-token`). This is **not** the
+channel session credential the adapter uses to authenticate to the coordinator; that one is minted when you create the
+instance (see "Create a channel instance and its session credential" above):
 
 ```bash
 kubeclaw-admin channel-token mint \
@@ -425,6 +678,20 @@ kubeclaw-admin channel-token mint \
 (Omit `--entry` entirely to mint every entry the type's `allowed_entries`
 names.) Seed the token into the Secret that channel instance's manifest
 expects, the same way as `broker-signing-key`.
+
+**Lifetime and renewal.** A channel token lasts at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default `86400`, 24 h;
+minimum `60`; anything else stops the coordinator at startup). `--ttl-secs` defaults to that maximum and a larger value is
+refused with a `400` naming `ttl_secs`, never clamped. `--workload` must be the id of an existing channel instance, and
+`--principal` is only a label (1 to 128 printable characters) that the broker logs as `principal=` in its tunnel audit lines.
+
+A running adapter renews its own token, so nobody re-mints by hand every day: it POSTs to the blob listener (port 9001)
+`/v1/channel-token` with its channel credential (`x-kubeclaw-channel-credential`, `x-kubeclaw-channel-instance`) and gets
+`{"token", "expires_at"}` for that instance only (see `docs/ADMIN-API.md` and the channel adapter guide). Renew at about 80% of the
+lifetime. Raise the maximum with the coordinator's environment (for example `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS=604800`); it is
+read at startup. Every mint and renewal writes an `authz_audit` row (`resource = channel-token:<instance>`).
+
+The admin REST API (every route, grant, body and error, the session lifetime, and why a browser needs a same-origin proxy)
+is documented in `docs/ADMIN-API.md`.
 
 > **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use. Diagnose refusals with the author guide section 7 and `kubeclaw-admin audit authz`.
 
@@ -480,6 +747,71 @@ invocation, must succeed (its `kubernetes` plugin still answers
 cluster-internal names). If the external lookup instead succeeds, treat it
 as a hard failure: it means a workload pod has an exfiltration path this
 milestone's entire DNS-tier design exists to close.
+
+## Network exposure and listener TLS
+
+**The coordinator's listeners are plaintext by default.** 9000 (gRPC channel sessions), 9001 (blob upload and channel-token
+renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
+tokens. Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
+
+1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 from
+   any pod, **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from
+   the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+   (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
+
+   ```yaml
+   metadata:
+     labels:
+       kubeclaw.io/admin-client: "true"
+   ```
+
+   The shipped policies need no matching egress rule: the egress policies select only `kubeclaw.io/workload` pods (and
+   the coordinator, broker and database), so an admin client pod that carries none of those labels has unrestricted
+   egress. If your own namespace has a default-deny egress policy, give the admin-client pods an egress rule to
+   `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
+   subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
+   so keep pod-create permission in this namespace narrow.
+2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
+3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
+   yourself, readable by uid 65532):
+
+   | Variable | Meaning |
+   |---|---|
+   | `KUBECLAW_LISTENER_TLS_CERT_FILE` | PEM certificate chain served on 9000, 9001 and 9002 |
+   | `KUBECLAW_LISTENER_TLS_KEY_FILE` | PEM private key for it |
+
+   **Both or neither**: setting only one stops the coordinator at startup with an error, as does an unreadable file, a
+   file without a certificate or key, or a key that does not match the certificate. Unset (the default) the listeners
+   stay plaintext and the startup log says so. With TLS on, plaintext clients are refused (the handshake fails). The
+   gateway listener (9003) is not covered: it carries only broker-to-coordinator traffic inside the namespace.
+   Clients then use `https://` for the admin API (`KUBECLAW_ADMIN_URL=https://...`); `kubeclaw-admin` trusts the
+   built-in web roots, and a private CA is added with `KUBECLAW_ADMIN_CA_FILE=/path/ca.pem` (or `--ca-file`). **The reference channel adapters dial the coordinator in plaintext
+   (`http://` addresses only) and cannot yet trust a private CA**, so with listener TLS on, run adapters behind a mesh
+   or a TLS-terminating sidecar, or use an adapter of your own built on a gRPC client with TLS; adding `https://` and
+   a CA-file option to the reference adapters is tracked as follow-up work.
+
+   If you enable listener TLS, the only probe change is `scheme: HTTPS` on both coordinator probes (kubelet does not
+   verify the serving certificate). Patch, for example:
+
+   ```bash
+   kubectl -n kubeclaw patch deployment coordinator --type json -p '[
+     {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/scheme","value":"HTTPS"},
+     {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/scheme","value":"HTTPS"}]'
+   ```
+
+### Health endpoints
+
+| Where | Probe |
+|---|---|
+| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
+| Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
+| Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
+
+`deploy/base` now uses them: both coordinator probes are `httpGet` `/healthz` on 9001 and the broker's are `httpGet`
+`/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
+The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
+the broker.
 
 ## Upgrading to capability composition (migration 0025)
 
@@ -567,8 +899,9 @@ call cannot connect (the rest of the install is unaffected).
    `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
 5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
    The coordinator previously had no ingress policy; adding any ingress policy
-   default-denies everything unlisted, so the policy restates 9000/9001/9002
-   (any source, unchanged) and admits 9003 only from `app: broker`.
+   default-denies everything unlisted, so the policy restates 9000/9001
+   (any source, unchanged) and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
+   labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS").
 
 ### After you upgrade
 
@@ -766,6 +1099,222 @@ none` channels is denied by default.
 
 Third-party authors: see `docs/capability-author-guide.md`.
 
+## Environment variable reference
+
+Every `KUBECLAW_*` variable the coordinator and the broker read, taken from their parse sites
+(`crates/coordinator/src/config.rs`, `crates/coordinator/src/gateway/mod.rs`, `crates/coordinator/src/secrets/mod.rs`,
+`crates/broker/src/bin/kubeclaw-broker.rs` and the modules they call). A test (`crates/coordinator/tests/docs_env_reference.rs`)
+fails if a variable is read in the source and has no row here. "Mode" says when a variable matters: `all`, or only with
+`KUBECLAW_JOB_RUNNER=kubernetes` (the default) or `none` (see "Job runner modes" below). Values are read once at startup; a
+malformed value stops the process with an error naming the variable (there is no silent fallback to a default) unless the
+row says otherwise. The long-form sections linked from a row hold the semantics.
+
+### Coordinator
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_DATABASE_URL` | **required** | Postgres DSN (it carries the password; it is redacted from debug output). Migrations run at startup. | all |
+| `KUBECLAW_CATALOG_PATH` | **required** | The broker catalog JSON, the same file the broker reads. Used to resolve a tool's credential ids to base-URL envs. | all |
+| `KUBECLAW_KEYRING_PATH` | **required** | The signing keyring JSON shared with the broker (`kubeclaw-broker init-keyring`). The coordinator mints its own workload and delegation tokens with it. | all |
+| `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must be an `http`/`https` URL whose path ends in `/anthropic` (one trailing slash is trimmed; a query or fragment is refused). | all |
+| `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. See "Job runner modes". | all |
+| `KUBECLAW_NAMESPACE` | **required** with `kubernetes`; optional with `none` | The namespace the coordinator runs in and spawns tool Jobs into. | kubernetes |
+| `KUBECLAW_RESTRICTED_DNS_IP` | **required** with `kubernetes`; optional with `none` | ClusterIP of the restricted-DNS Service, pinned into every tool Job's `dnsConfig` (section 3). | kubernetes |
+| `KUBECLAW_WORKSPACE_INIT_IMAGE` | **required** with `kubernetes`; optional with `none` | The coordinator's own image reference, run as the init container that stages attachments for `needs_workspace` tools. | kubernetes |
+| `KUBECLAW_GRPC_BIND` | `0.0.0.0:9000` | Socket address of the channel gRPC service. | all |
+| `KUBECLAW_BLOB_BIND` | `0.0.0.0:9001` | Socket address of the attachment blob server. | all |
+| `KUBECLAW_ADMIN_BIND` | `0.0.0.0:9002` | Socket address of the admin REST API. | all |
+| `KUBECLAW_GATEWAY_BIND` | `0.0.0.0:9003` | Socket address of the workload gateway (reached through the broker's `kubeclaw-gateway` entry). | all |
+| `KUBECLAW_OIDC_ISSUER` | unset | `iss` an OIDC ID token must carry. The three OIDC variables are a group: an OIDC verifier is wired only when `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` are all set; otherwise OIDC credentials are refused (fail closed) and local accounts still work. | all |
+| `KUBECLAW_OIDC_AUDIENCE` | unset | `aud` an OIDC ID token must carry (the web adapter's client id). Part of the OIDC group above. | all |
+| `KUBECLAW_BROKER_OIDC_JWKS_URL` | unset | Full broker-fronted URL of the IdP's JWKS (a passthrough catalog entry; the coordinator has no internet egress). Part of the OIDC group above. | all |
+| `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | unset | Broker-fronted URL of the `matrix-verify` catalog entry. Unset: a channel manifest declaring `matrix_event` verification is refused. | all |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | unset | The `aud` an admin OIDC ID token must carry; setting it is what enables admin OIDC login (unset: `credentials.type = oidc` is refused, with no fallback to the channel verifier). Startup aborts if it equals `KUBECLAW_OIDC_AUDIENCE`; a channel-instance `oidc` override with this audience is refused. See "Admin OIDC login and per-channel OIDC". | all |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | `KUBECLAW_OIDC_ISSUER` | `iss` an admin ID token must carry. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_OIDC_ISSUER` set, startup aborts. | all |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | `KUBECLAW_BROKER_OIDC_JWKS_URL` | Broker-fronted JWKS URL for admin ID tokens. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_BROKER_OIDC_JWKS_URL` set, startup aborts. | all |
+| `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` | `86400` | Longest lifetime of a channel tunnel/broker token, for both `POST /admin/channel-tokens` and renewal on `POST /v1/channel-token`. Digits only, `60..=4294967295`; anything else aborts startup. | all |
+| `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Network exposure and listener TLS". | all |
+| `KUBECLAW_LISTENER_TLS_KEY_FILE` | unset | PEM private key matching `KUBECLAW_LISTENER_TLS_CERT_FILE`. Both or neither. | all |
+| `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
+| `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. Set it to your own `broker.<ns>.svc.cluster.local` (see "Operating secret backends and dynamic services"). | all |
+| `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`; set identically on the broker. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_VAULT_KV_MOUNT` | **required** when the backend is `vault` | KV v2 mount name (must match the broker's). | all |
+| `KUBECLAW_VAULT_PREFIX` | **required** when the backend is `vault` | Managed area under the mount (must match the broker's). | all |
+| `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
+| `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
+| `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
+| `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
+| `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | `4096` | Byte budget of one encoded identity token; positive integer. | all |
+| `KUBECLAW_CAPABILITY_CA_BUNDLE` | unset | PEM file of extra CA roots for `https` capability endpoints (built-in roots stay enabled). Unreadable or empty is an error. | all |
+| `KUBECLAW_GATEWAY_ALLOWED_MODELS` | the turn model | Comma list of models the gateway's `/v1/messages` accepts. | all |
+| `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | `8192` | Upper bound on `max_tokens` per gateway call; positive integer. | all |
+| `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | `32` | Nested gateway calls one turn may make. | all |
+| `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` | `256` | Nested gateway calls one background task may make. | all |
+| `KUBECLAW_GATEWAY_MAX_DEPTH` | `3` | Maximum delegation depth. | all |
+| `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset | Catalog id of the chat upstream; unset leaves `/v1/chat/completions` answering `404 operation_not_configured`. Setting any `CHAT_*` variable without it is a startup error. | all |
+| `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` | Upstream path. | all |
+| `KUBECLAW_GATEWAY_CHAT_MODELS` | **required** when the upstream is set | Comma list of models the chat operation allows. | all |
+| `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered chat reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset | Catalog id of the embeddings upstream; unset leaves `/v1/embeddings` answering `404 operation_not_configured`. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Upstream path. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` | **required** when the upstream is set | Comma list of models the embeddings operation allows. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered embeddings reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
+
+### Broker
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_CATALOG_PATH` | `/etc/kubeclaw/catalog.json` | The catalog JSON (section 8). A missing or malformed file stops the broker. | all |
+| `KUBECLAW_KEYRING_PATH` | `/etc/kubeclaw/keyring.json` | The signing keyring; the broker loads it and never generates one. Overridable so it can run without root-owned paths. | all |
+| `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
+| `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
+| `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
+| `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
+| `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_SECRET_CACHE_SECONDS` | `60` | TTL cache for shared secret values; `0` disables it, more than `3600` is refused. | all |
+| `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
+| `KUBECLAW_DYNAMIC_CA_BUNDLE` | built-in roots | Extra CA file for dynamic services (tests, private PKI). | all |
+| `KUBECLAW_VAULT_ADDR` | **required** when the backend is `vault` | Bare `scheme://host[:port]` of Vault; plain `http` only for loopback and in-cluster names. | all |
+| `KUBECLAW_VAULT_ROLE` | unset | Vault Kubernetes-auth role. Set exactly one of this and `KUBECLAW_VAULT_TOKEN_FILE`. | all |
+| `KUBECLAW_VAULT_TOKEN_FILE` | unset | Token-auth file (for example a Vault Agent sink); re-read on a 403. | all |
+| `KUBECLAW_VAULT_KV_MOUNT` | `secret` | KV v2 mount name. | all |
+| `KUBECLAW_VAULT_PREFIX` | `kubeclaw` | Managed area under the mount. | all |
+| `KUBECLAW_VAULT_CA_BUNDLE` | built-in roots | CA file for an `https` Vault; it pins trust (built-in roots are disabled when set). | all |
+| `KUBECLAW_DRAIN_DEADLINE_SECS` | `20` | Test-only: shortens the shutdown drain deadline. Clamped to at most 20; zero or unparseable falls back to 20. | test only |
+
+### Operator CLI
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_ADMIN_URL` | **required** (or `--url`) | The coordinator's admin base URL for `kubeclaw-admin`, e.g. `http://127.0.0.1:9002`. | all |
+| `KUBECLAW_ADMIN_TOKEN` | **required** unless an API key is given (or `--token`) | Session token from `kubeclaw-admin login`; preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_API_KEY` | unset (or `--api-key`) | Admin API key (`kcak_...`, from `kubeclaw-admin api-key create`) used instead of a session token; same grants as its owner. Preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_CA_FILE` | unset (or `--ca-file`) | PEM file of an extra CA to trust for an `https://` admin URL (coordinator listener TLS with a private CA). Without it the built-in web roots apply. | all |
+
+### Job runner modes
+
+`kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
+`KUBECLAW_NAMESPACE`, `KUBECLAW_RESTRICTED_DNS_IP` and `KUBECLAW_WORKSPACE_INIT_IMAGE` are required.
+
+`none` is for clusterless development (a laptop, Docker Compose, CI). The coordinator builds no Kubernetes client and
+needs no kubeconfig, and the three variables above become optional. Every tool call is refused with the tool error
+`tool execution is disabled: KUBECLAW_JOB_RUNNER=none`, which the model sees as an ordinary failed tool result, so
+conversations still work. The workload-identity exchange fails closed (every TokenReview is refused), so capabilities and
+tools cannot authenticate to the gateway. Postgres, the catalog and keyring files, and an Anthropic-shaped upstream at
+`KUBECLAW_BROKER_ANTHROPIC_BASE_URL` are still required. `reference/fake-llm` serves `/anthropic/v1/messages`, so a
+coordinator can point straight at it. The recipe below uses this mode.
+
+## Running outside Kubernetes
+
+A development or test stack on one machine: no cluster, no broker, no tools. It exercises the real coordinator, the real
+admin API and channel protocol, and a reference channel adapter against a fake model. Nothing here is a production
+topology.
+
+What does **not** work without Kubernetes (`KUBECLAW_JOB_RUNNER=none`):
+
+- **Tools.** No tool Job ever runs; each tool call returns the tool error above to the model. Registering a tool still works,
+  it just cannot execute. Background tool Jobs (`KUBECLAW_BACKGROUND_*`) are likewise inert.
+- **Workload identity.** `POST /v1/service-token` (the ServiceAccount TokenReview exchange) always fails, so externally
+  deployed capabilities cannot obtain gateway tokens. The workload gateway (9003) still listens, but only a delegation the
+  coordinator mints for its own turns can call it.
+- **The broker's protections.** With the base URL pointed straight at a model server, no catalog policy, credential
+  injection, NetworkPolicy or egress filtering applies. To exercise the broker too, run `kubeclaw-broker` yourself
+  (`KUBECLAW_BROKER_BIND`, `KUBECLAW_CATALOG_PATH`, `KUBECLAW_KEYRING_PATH`, `KUBECLAW_SECRETS_DIR`, with an `anthropic`
+  catalog entry whose host is your upstream) and point `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` at it.
+
+Conversations, the admin API, users, roles, bindings, channel instances, schedules and the turn loop all work.
+
+```bash
+# 1. Postgres (any 14+ instance; this one is disposable)
+docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 127.0.0.1:5432:5432 postgres:16
+export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
+# a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
+until docker exec kc-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done
+
+# 2. The admin account. `seed` applies migrations first, so this works on an empty database;
+#    --if-missing makes a re-run a no-op (step 10 of the runbook has the exit codes).
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"dev-password"
+
+# 3. The two files the coordinator insists on. An empty catalog is valid; the keyring is generated
+#    by the broker binary (never by the coordinator) and must not be group/world readable.
+mkdir -p dev && echo '{"entries":[]}' > dev/catalog.json
+kubeclaw-broker init-keyring dev/keyring.json && chmod 0400 dev/keyring.json
+
+# 4. A model. fake-llm answers /anthropic/v1/messages with scripted replies (`DELAY_MS:<n>` in a
+#    user message holds the reply). For a real Anthropic-compatible upstream, run kubeclaw-broker
+#    instead (see above) and use its URL in step 5.
+KUBECLAW_FAKE_LLM_BIND=127.0.0.1:8080 fake-llm &
+
+# 5. The coordinator, with no Kubernetes client
+KUBECLAW_JOB_RUNNER=none \
+KUBECLAW_DATABASE_URL="$DATABASE_URL" \
+KUBECLAW_CATALOG_PATH=$PWD/dev/catalog.json \
+KUBECLAW_KEYRING_PATH=$PWD/dev/keyring.json \
+KUBECLAW_BROKER_ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic \
+KUBECLAW_GRPC_BIND=127.0.0.1:9000 KUBECLAW_BLOB_BIND=127.0.0.1:9001 \
+KUBECLAW_ADMIN_BIND=127.0.0.1:9002 KUBECLAW_GATEWAY_BIND=127.0.0.1:9003 \
+  kubeclaw-coordinator &
+```
+
+The coordinator is serving once port 9000 accepts connections. Then register a channel type and instance, link an identity to a user, and connect the reference HTTP adapter:
+
+```bash
+export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
+kubeclaw-admin login --username admin --password-stdin <<<"dev-password"   # prints the session token
+export KUBECLAW_ADMIN_TOKEN=<token printed above>
+
+# The type must be `http`: that is the channel_type the reference adapter sends in Register. The channel is
+# unverified ("none"); `image` is only shape-checked because no pod is ever started. `features` here mirrors the
+# adapter's defaults; the adapter's own Register is authoritative.
+cat > dev/channel-type.json <<'JSON'
+{"type": "http", "image": "registry.example/channel-http@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+ "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
+ "features": {"streaming": true, "attachments": true, "threads": false, "reactions": false, "max_message_bytes": 65536}}
+JSON
+kubeclaw-admin registry put channel --file dev/channel-type.json
+
+echo '{"id": "http-dev-1", "type": "http", "config": {}}' > dev/instance.json
+kubeclaw-admin channel-instance put --file dev/instance.json --credential-out dev/channel.cred   # printed once
+
+# the user a chat turn runs as, and the channel-side name that maps to it
+kubeclaw-admin user create --username dev-user
+kubeclaw-admin link-identity --provider channel:http-dev-1 --subject me --username dev-user
+
+# the reference adapter (reference/channel-http); it connects to the coordinator over gRPC on 9000
+KUBECLAW_COORDINATOR_ADDR=http://127.0.0.1:9000 \
+KUBECLAW_CHANNEL_INSTANCE_ID=http-dev-1 \
+KUBECLAW_CHANNEL_CREDENTIAL_FILE=$PWD/dev/channel.cred \
+KUBECLAW_BLOB_BASE_URL=http://127.0.0.1:9001 \
+KUBECLAW_HTTP_BIND=127.0.0.1:8081 \
+  kubeclaw-channel-http &
+```
+
+Send a message. `user` is the `--subject` linked above; the reply streams back on the same response:
+
+```bash
+curl -s -X POST 127.0.0.1:8081/message -H 'content-type: application/json' \
+  -d '{"user":"me","conversation":"c1","text":"hello there","idempotency_key":"k1"}'
+# data: {"delta":"echo: hello there"}
+#
+# data: {"done":true,"text":"echo: hello there"}
+```
+
+A plain chat turn needs the registered type, the instance, and a linked identity: no role or binding (the `put` above prints
+`warning: no role is bound to this channel instance`, which only means its users get no *tools* yet). A `user` that is not
+linked is refused (`not permitted: this identity has no access on this channel`). Roles and bindings only matter for what a
+turn may call: a tool needs `invoke tool:<name>` bound to the user and, for an unverified channel, also to the channel
+instance as its ceiling; `llm:messages` is the workload gateway's resource, not the turn's own model call. The commands
+for those are in the runbook (step 12, "Give a channel's users tool access") and `e2e/tests/unverified_ceiling.rs`. The adapter's other endpoints are `/cancel`,
+`/unsolicited` and `/healthz`.
+
+To tear down: stop the background processes and `docker rm -f kc-pg`. To run the same stack under Docker Compose, give each
+process above its own service and replace `127.0.0.1` in the bind variables with `0.0.0.0` and in the URLs with the
+service names; the variables are identical.
+
 ## Operating schedules (migration 0027)
 
 A schedule is a deferred or recurring turn in one conversation, created by the
@@ -780,7 +1329,8 @@ already covers it; for a narrower role bind
 `{"verb":"admin","resource":"admin:schedules"}` with `kubeclaw-admin role put`).
 
 ```bash
-kubeclaw-admin schedule list [--principal <username>] [--include-cancelled] [--limit 100] [--offset 0]
+kubeclaw-admin schedule list [--user <username>] [--include-cancelled] [--limit N]
+kubeclaw-admin schedule get <schedule-id>
 kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 ```
 
@@ -788,9 +1338,9 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   first. `status` is `active`, `failed` (with `failed_reason`) or `cancelled`;
   cancelled wins over failed. `next_fire_at: null` means a one-shot that has
   already run. Cancelled schedules are hidden unless `--include-cancelled`.
-  `--limit` is 1 to 500 (default 100), `--offset` is 0 or more (a bad value is
-  rejected with 400). Pagination: `has_more` in the body. An unknown
-  `--principal` username, or an unknown schedule id on `cancel`, prints
+  The REST list is paginated (see "Admin API list responses"); the CLI follows
+  every page unless `--limit` caps the rows. An unknown
+  `--user` username, or an unknown schedule id on `get`/`cancel`, prints
   `not found` on stderr (HTTP 404) and exits non-zero.
 - `cancel` is a **soft delete** and idempotent (`already_cancelled: true` in the
   body when it was already cancelled). It deletes the schedule's two invoke
@@ -800,10 +1350,10 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   leave one allow row in the audit log; no further occurrence fires.
 - **This is the only way to cancel a schedule whose conversation or channel no
   longer exists** (the model can cancel only schedules of its own conversation).
-- **Deleting a channel instance.** The server returns 409 Conflict (no body; the
-  CLI prints its generic `conflict`). Active and *failed* schedules block the
+- **Deleting a channel instance.** The server returns 409 Conflict with
+  code `in_use` (the CLI prints `conflict: channel instance ... still has schedules`). Active and *failed* schedules block the
   delete; cancelled ones do not. To unblock it:
-  1. `kubeclaw-admin schedule list --principal <username>` and find the
+  1. `kubeclaw-admin schedule list --user <username>` and find the
      schedules of that instance;
   2. cancel each with `kubeclaw-admin schedule cancel <id>`;
   3. retry the delete.
@@ -865,7 +1415,7 @@ kubeclaw-admin turn list                  # running and queued turns, oldest fir
 kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 ```
 
-- `list` shows `turn_id`, channel instance, conversation, principal and username, `state`
+- `list` (optionally `--user <username>`) and `get <turn-id>` show `turn_id`, channel instance, conversation, `user_id` and `username`, `state`
   (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
 - `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
   conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
@@ -968,7 +1518,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
   `{"verb":"admin","resource":"admin:tasks"}`):
 
 ```bash
-kubeclaw-admin task list [--principal <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N] [--offset N]
+kubeclaw-admin task list [--user <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
 kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
 kubeclaw-admin task cancel <task-id>   # idempotent
 ```
@@ -1549,12 +2099,14 @@ printf %s "$VALUE" | kubeclaw-admin secret set github-shared --from-stdin
 kubeclaw-admin secret set github-shared --from-file ./token.txt             # rotate = set again (the version rises)
 kubeclaw-admin secret register github --ref 'k8s:github-token#token'        # external pointer; never written or deleted by KubeClaw
 kubeclaw-admin secret ls                                                     # metadata only
+kubeclaw-admin secret get github-shared                                      # one secret's metadata, never the value
 kubeclaw-admin secret rm github-shared                                       # 409 while a service references it
 
 # an operator service: shared (one credential for everyone) or a per-user template (the host is fixed, each user supplies a key)
 kubeclaw-admin service add github --url https://api.github.com --auth bearer --secret github-shared
 kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
-kubeclaw-admin service ls --status pending                                   # also --owner <username>, --operator
+kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
+kubeclaw-admin service get <id>
 kubeclaw-admin service approve <id>                                          # also reject | disable
 kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
 ```
@@ -1573,6 +2125,110 @@ auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and
 * **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
   dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.
 * `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys." On `file` the services that need a managed key are refused up front with "this deployment cannot store keys": the `service_add` tool, `service add --per-user` and `service add --secret`. Deleting a service there needs no backend call.
+
+### Admin API error bodies
+
+Every failure from the admin REST API (port 9002) carries one JSON body, whatever the route:
+
+```json
+{"code": "forbidden", "message": "this operation requires the `admin admin:roles` permission", "required_permission": "admin:roles", "required_verb": "admin"}
+```
+
+`code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
+request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
+`backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
+`invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
+
+### Admin API list responses
+
+Every admin `GET` that returns a collection (users, identities, roles, groups and group members, bindings, quota, secrets, services,
+schedules, tasks, turns, audit rows, registry tools, capabilities and channels, channel instances) answers one envelope:
+
+```json
+{"items": [ ... ], "next_cursor": "eyJ..." }
+```
+
+`next_cursor` is `null` on the last page. Pass it back as `?cursor=<value>` to get the next page; it is opaque (base64url of the
+position of the last row returned); it carries no filter, so keep the same filters for every page of a walk. `?limit=N` sets the page size: 1 to 500, default 100; `0`, more than
+500 or a non-number is a 400 with `"field": "limit"`, and a cursor that is not one the server issued is a 400 with `"field": "cursor"`.
+Pages are keyset-paginated on a stable order (username, name, id or `(created_at, id)` per list), so a row that is neither added nor
+removed while you page appears exactly once. `GET /admin/secrets` lists shared secrets (`"kind": "shared"`) and one count per owner
+(`"kind": "per_user"`) in the same `items`, shared first. The `kubeclaw-admin` list commands fetch every page and print the
+concatenated `items` array; the global `--limit N` stops after N rows. `GET /admin/identities` lists every link (`needs_relink` is an
+optional `true`/`false` filter, `instance` an optional channel-instance filter). `POST .../service-token` and
+`.../service-token/rotate` take an optional JSON body: with no body (or an empty one) they use the defaults.
+
+### Admin API resources, keys and item URLs
+
+Every admin resource has an item URL that answers `GET` (the same body a list row has, or for a POST/PUT the body it returned).
+`DELETE` never takes a body: the whole key is in the path, and each path segment is percent-encoded (a Matrix id
+`@alice:example.org` or a subject containing `/` must be encoded; `kubeclaw-admin` does it for you). The old body-carrying
+`DELETE /admin/bindings`, `DELETE /admin/identities` and `DELETE /admin/quota` are gone (they answer `405`).
+
+| Resource | Key (the field a row carries) | Item URL |
+|---|---|---|
+| user | `username` (`user_id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
+| group | `name` | `/admin/groups/:name` (members: `/admin/groups/:name/members[/:username]`) |
+| role | `name` | `/admin/roles/:name` |
+| binding | `role` + `subject_kind` + `subject` (no id of its own) | `/admin/bindings/:role/:subject_kind/:subject` |
+| identity link | `provider` + `subject` | `/admin/identities/:provider/:subject` |
+| quota bucket | `subject` (`user` or `channel_instance`) + `kind` | `/admin/quota/:subject_kind/:subject/:kind`, `subject_kind` being `user` or `channel_instance` |
+| shared secret | `name` | `/admin/secrets/:name` (metadata only, never the value) |
+| service | `id` (UUID) | `/admin/services/:id` |
+| schedule | `id` (UUID) | `/admin/schedules/:id` |
+| task | `id` (UUID) | `/admin/tasks/:id` |
+| turn | `turn_id` (UUID) | `/admin/turns/:turn_id` |
+| registry tool, capability | `name` | `/admin/registry/tools/:name`, `/admin/registry/capabilities/:name` |
+| registry channel | `type` | `/admin/registry/channels/:type` |
+| channel instance | `id` | `/admin/channel-instances/:id` |
+
+Per-user secrets have no admin item URL: a user's keys belong to that user, and the admin sees only a count per owner in
+`GET /admin/secrets` (`"kind": "per_user"`, with `user_id` and `username`). A user binding's `subject` is the **username** (a list row
+also carries `user_id`), so a row's `subject` feeds straight back into the item path.
+
+One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
+username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
+`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answers `user_id` and `username`.
+
+Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
+the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`
+the role, `POST /admin/bindings` the binding (plus its `warnings`/`ceiling` advisories when there are any), `POST /admin/identities` the link,
+`PUT /admin/quota` the bucket, `PUT`/`POST /admin/secrets` the secret's metadata, `PUT /admin/registry/...` the stored manifest (with `warnings`
+as an extra field only when there are any), `PUT /admin/channel-instances/:id` and its credential rotation the instance (plus the one-time
+`credential`). `DELETE /admin/services/:id` answers `204` when done and `202` with `{"status":"deleting"}` while the secret backend is
+unavailable and the reaper finishes it. Token mints (`channel-tokens`, `service-token`) answer the token itself.
+
+### Admin permissions
+
+Admin routes are authorised by a grant `<verb> admin:<resource>`. Every `GET` route needs `read`; every route that changes state needs `admin`,
+and `admin` on a resource implies `read` on it (not the other way round, and only for the same resource). A read-only operator therefore holds
+`read admin:roles` and can list and inspect roles but not change them. `admin:*` (the bootstrap admin's grant) covers every resource.
+
+Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` that is not in the table is refused with a 400
+(`unknown_admin_resource`) whose message lists the names below, so a typo can no longer silently grant nothing.
+
+| Resource | Covers |
+|---|---|
+| `admin:audit` | the authorization audit log (`audit authz`) |
+| `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |
+| `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
+| `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
+| `admin:channels` | channel manifests in the registry |
+| `admin:groups` | groups and their membership |
+| `admin:quota` | quota buckets |
+| `admin:roles` | roles and role bindings |
+| `admin:schedules` | listing and cancelling schedules |
+| `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
+| `admin:services` | dynamic services: add, list, approve, reject, delete |
+| `admin:tasks` | background tasks: list, show, cancel |
+| `admin:tools` | tool registry entries |
+| `admin:turns` | listing and cancelling running/queued turns |
+| `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
+
+Upgrade note: `admin:channel-tokens` was renamed `admin:channel_tokens`. Migration `0039_admin_grant_names.sql` rewrites stored grants
+automatically; any role file you keep outside the database must use the new spelling.
 
 ### Letting users add their own services: the boundary policy and modes A, B, C
 

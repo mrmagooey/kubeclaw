@@ -24,7 +24,7 @@ impl QuotaKind {
         matches!(self, QuotaKind::LlmCall | QuotaKind::EmbeddingCall)
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             QuotaKind::LlmTurn => "llm_turn",
             QuotaKind::ToolInvocation => "tool_invocation",

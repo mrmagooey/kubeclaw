@@ -447,7 +447,8 @@ fn every_workload_is_selected_by_an_egress_networkpolicy() {
     // particular `app` value, not that they lack labels altogether.
     // Reported, not silently exempted-and-forgotten: see the gap-closure
     // report.
-    const E2E_EXTERNAL_FIXTURES: &[&str] = &["echo-upstream", "fake-llm", "fake-public-dns", "vault"];
+    const E2E_EXTERNAL_FIXTURES: &[&str] =
+        &["echo-upstream", "fake-llm", "fake-public-dns", "vault"];
 
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
@@ -897,7 +898,7 @@ fn rules(doc: &str, key: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_coordinator_gateway_ingress_admits_only_the_broker_on_9003_and_restates_the_old_ports() {
+fn the_coordinator_gateway_ingress_restricts_9002_to_admin_clients_and_9003_to_the_broker() {
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
         let doc = policy_doc(&rendered, "coordinator-gateway-ingress");
@@ -910,9 +911,9 @@ fn the_coordinator_gateway_ingress_admits_only_the_broker_on_9003_and_restates_t
             "{path}: must select the coordinator"
         );
         let r = rules(doc, "ingress");
-        assert_eq!(r.len(), 2, "{path}: exactly two ingress rules, got {r:?}");
-        // Rule 1 restates today's behaviour (any source) for 9000/9001/9002 -- unchanged, not widened.
-        for p in ["port: 9000", "port: 9001", "port: 9002"] {
+        assert_eq!(r.len(), 3, "{path}: exactly three ingress rules, got {r:?}");
+        // Rule 1 restates today's behaviour (any source) for 9000/9001 only -- 9002 is no longer in it (#7).
+        for p in ["port: 9000", "port: 9001"] {
             assert!(
                 r[0].contains(p),
                 "{path}: first rule must restate {p}: {}",
@@ -920,28 +921,93 @@ fn the_coordinator_gateway_ingress_admits_only_the_broker_on_9003_and_restates_t
             );
         }
         assert!(
-            !r[0].contains("from:") && !r[0].contains("9003"),
-            "{path}: rule 1 is source-unrestricted ports only: {}",
+            !r[0].contains("from:") && !r[0].contains("9002") && !r[0].contains("9003"),
+            "{path}: rule 1 is source-unrestricted 9000/9001 only: {}",
             r[0]
         );
-        // Rule 2: the NEW port is source-restricted to the broker, nothing else.
+        // Rule 2: the admin port, only from pods labelled kubeclaw.io/admin-client: "true", same namespace.
         assert!(
-            r[1].contains("from:") && r[1].contains("app: broker") && r[1].contains("port: 9003"),
+            r[1].contains("from:")
+                && r[1].contains("kubeclaw.io/admin-client: \"true\"")
+                && r[1].contains("port: 9002"),
             "{path}: {}",
             r[1]
         );
         assert!(
             !r[1].contains("ipBlock")
                 && !r[1].contains("namespaceSelector")
-                && !r[1].contains("port: 9000"),
+                && !r[1].contains("port: 9000")
+                && !r[1].contains("port: 9001")
+                && !r[1].contains("port: 9003"),
             "{path}: {}",
             r[1]
+        );
+        // Rule 3: the gateway port is source-restricted to the broker, nothing else.
+        assert!(
+            r[2].contains("from:") && r[2].contains("app: broker") && r[2].contains("port: 9003"),
+            "{path}: {}",
+            r[2]
+        );
+        assert!(
+            !r[2].contains("ipBlock")
+                && !r[2].contains("namespaceSelector")
+                && !r[2].contains("port: 9000")
+                && !r[2].contains("port: 9002"),
+            "{path}: {}",
+            r[2]
         );
         assert_eq!(
             doc.matches("9003").count(),
             1,
             "{path}: 9003 appears exactly once"
         );
+        assert_eq!(
+            doc.matches("9002").count(),
+            1,
+            "{path}: 9002 appears exactly once"
+        );
+    }
+}
+
+/// The container block of Deployment `name` (rendered), for probe assertions.
+fn deployment_doc<'a>(rendered: &'a str, name: &str) -> &'a str {
+    rendered
+        .split("\n---")
+        .find(|d| d.contains("kind: Deployment") && top_level_name(d) == name)
+        .unwrap_or_else(|| panic!("Deployment {name:?} not rendered"))
+}
+
+#[test]
+fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let coord = deployment_doc(&rendered, "coordinator");
+        assert!(
+            !coord.contains("tcpSocket"),
+            "{path}: coordinator probes must not be tcpSocket"
+        );
+        for kind in ["readinessProbe", "livenessProbe"] {
+            assert!(
+                coord.contains(&format!(
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9001\n"
+                )),
+                "{path}: coordinator {kind} is GET /healthz on 9001:\n{coord}"
+            );
+        }
+        assert!(!coord.contains("grpc:"), "{path}: no grpc probe (k8s minimum stays 1.22)");
+        let broker = deployment_doc(&rendered, "broker");
+        assert!(
+            !broker.contains("tcpSocket"),
+            "{path}: broker probes must not be tcpSocket"
+        );
+        for kind in ["readinessProbe", "livenessProbe"] {
+            assert!(
+                broker.contains(&format!(
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 8443\n"
+                )),
+                "{path}: broker {kind} is GET /healthz on 8443"
+            );
+        }
     }
 }
 
@@ -1078,48 +1144,108 @@ fn the_coordinator_egress_admits_capability_pods_in_labelled_namespaces_with_one
         let rendered = kustomize(path);
         let doc = policy_doc(&rendered, "coordinator-egress");
         let r = rules(doc, "egress");
-        let capability_rules: Vec<&String> = r.iter().filter(|rule| rule.contains("kubeclaw.io/role: capability")).collect();
-        assert_eq!(capability_rules.len(), 1, "{path}: exactly one capability rule: {r:?}");
+        let capability_rules: Vec<&String> = r
+            .iter()
+            .filter(|rule| rule.contains("kubeclaw.io/role: capability"))
+            .collect();
+        assert_eq!(
+            capability_rules.len(),
+            1,
+            "{path}: exactly one capability rule: {r:?}"
+        );
         let rule = capability_rules[0];
         // One rule, two peers: the same-namespace pods (as before) OR labelled namespaces' pods (namespaceSelector AND
         // podSelector in ONE peer, so a label alone never opens a non-capability pod).
-        assert_eq!(rule.matches("- podSelector:").count(), 1, "{path}: the legacy same-namespace peer: {rule}");
-        assert_eq!(rule.matches("- namespaceSelector:").count(), 1, "{path}: the new peer: {rule}");
-        assert!(rule.contains("kubeclaw.io/capability-namespace: \"true\""), "{path}: {rule}");
-        assert_eq!(rule.matches("kubeclaw.io/role: capability").count(), 2, "{path}: both peers select role=capability: {rule}");
-        assert!(!rule.contains("ports:"), "{path}: any port, as the same-namespace peer already is: {rule}");
+        assert_eq!(
+            rule.matches("- podSelector:").count(),
+            1,
+            "{path}: the legacy same-namespace peer: {rule}"
+        );
+        assert_eq!(
+            rule.matches("- namespaceSelector:").count(),
+            1,
+            "{path}: the new peer: {rule}"
+        );
+        assert!(
+            rule.contains("kubeclaw.io/capability-namespace: \"true\""),
+            "{path}: {rule}"
+        );
+        assert_eq!(
+            rule.matches("kubeclaw.io/role: capability").count(),
+            2,
+            "{path}: both peers select role=capability: {rule}"
+        );
+        assert!(
+            !rule.contains("ports:"),
+            "{path}: any port, as the same-namespace peer already is: {rule}"
+        );
         assert!(!rule.contains("ipBlock"), "{path}");
-        assert_eq!(doc.matches("capability-namespace").count(), 1, "{path}: no other rule mentions the label");
+        assert_eq!(
+            doc.matches("capability-namespace").count(),
+            1,
+            "{path}: no other rule mentions the label"
+        );
     }
 }
 
 #[test]
 fn the_coordinator_is_bound_to_system_auth_delegator_and_the_e2e_binding_is_renamed() {
     let prod = kustomize("deploy/overlays/production");
-    let bindings: Vec<&str> = docs_of(&prod, "ClusterRoleBinding").into_iter().filter(|d| d.contains("auth-delegator")).collect();
+    let bindings: Vec<&str> = docs_of(&prod, "ClusterRoleBinding")
+        .into_iter()
+        .filter(|d| d.contains("auth-delegator"))
+        .collect();
     assert_eq!(bindings.len(), 1, "{bindings:?}");
     let b = bindings[0];
     assert_eq!(top_level_name(b), "kubeclaw-coordinator-auth-delegator");
-    for needle in ["kind: ServiceAccount", "name: coordinator", "namespace: kubeclaw", "kind: ClusterRole", "name: system:auth-delegator", "apiGroup: rbac.authorization.k8s.io"] {
-        assert!(b.contains(needle), "production binding lacks {needle:?}: {b}");
+    for needle in [
+        "kind: ServiceAccount",
+        "name: coordinator",
+        "namespace: kubeclaw",
+        "kind: ClusterRole",
+        "name: system:auth-delegator",
+        "apiGroup: rbac.authorization.k8s.io",
+    ] {
+        assert!(
+            b.contains(needle),
+            "production binding lacks {needle:?}: {b}"
+        );
     }
-    assert!(!prod.contains("auth-delegator-e2e"), "the -e2e rename is an e2e-overlay setting only");
+    assert!(
+        !prod.contains("auth-delegator-e2e"),
+        "the -e2e rename is an e2e-overlay setting only"
+    );
     // SD14: kustomize rewrote the subject namespace; the e2e overlay renames the cluster-scoped object (collision) and
     // leaves the built-in roleRef alone.
     let e2e = kustomize("e2e/manifests");
-    let b = docs_of(&e2e, "ClusterRoleBinding").into_iter().find(|d| d.contains("auth-delegator")).expect("e2e binding");
+    let b = docs_of(&e2e, "ClusterRoleBinding")
+        .into_iter()
+        .find(|d| d.contains("auth-delegator"))
+        .expect("e2e binding");
     assert_eq!(top_level_name(b), "kubeclaw-coordinator-auth-delegator-e2e");
-    assert!(b.contains("namespace: kubeclaw-e2e") && b.contains("name: system:auth-delegator"), "{b}");
+    assert!(
+        b.contains("namespace: kubeclaw-e2e") && b.contains("name: system:auth-delegator"),
+        "{b}"
+    );
     assert!(!b.contains("name: system:auth-delegator-e2e"), "{b}");
 }
 
 #[test]
-fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_vehicle_is_not_in_the_overlay() {
-    let text = std::fs::read_to_string(repo_root().join("deploy/reference/capability-namespace-networkpolicy.yaml")).expect("reference policy");
+fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_vehicle_is_not_in_the_overlay(
+) {
+    let text = std::fs::read_to_string(
+        repo_root().join("deploy/reference/capability-namespace-networkpolicy.yaml"),
+    )
+    .expect("reference policy");
     for placeholder in ["KUBECLAW_NS", "CAPABILITY_PORT"] {
-        assert!(text.contains(placeholder), "template placeholder {placeholder}");
+        assert!(
+            text.contains(placeholder),
+            "template placeholder {placeholder}"
+        );
     }
-    let rendered = text.replace("KUBECLAW_NS", "kubeclaw-e2e").replace("CAPABILITY_PORT", "8080");
+    let rendered = text
+        .replace("KUBECLAW_NS", "kubeclaw-e2e")
+        .replace("CAPABILITY_PORT", "8080");
     for needle in [
         "name: kubeclaw-capability",
         "kubeclaw.io/role: capability",
@@ -1132,17 +1258,32 @@ fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_ve
     ] {
         assert!(rendered.contains(needle), "{needle}");
     }
-    assert_eq!(rendered.matches("kubernetes.io/metadata.name: kubeclaw-e2e").count(), 2, "coordinator ingress + broker egress");
-    assert!(!rendered.contains("ipBlock") && !rendered.contains("restricted-dns"), "this pod uses its namespace's normal resolver");
+    assert_eq!(
+        rendered
+            .matches("kubernetes.io/metadata.name: kubeclaw-e2e")
+            .count(),
+        2,
+        "coordinator ingress + broker egress"
+    );
+    assert!(
+        !rendered.contains("ipBlock") && !rendered.contains("restricted-dns"),
+        "this pod uses its namespace's normal resolver"
+    );
     assert!(!rendered.contains("KUBECLAW_NS") && !rendered.contains("CAPABILITY_PORT"));
     // Not shipped by any render: a template the chart or operator applies; the e2e test applies a rendered copy.
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let r = kustomize(path);
         assert!(!r.contains("name: kubeclaw-capability"), "{path}");
-        assert!(!r.contains("capability-external"), "{path}: the vehicle is applied by the test, not the overlay");
+        assert!(
+            !r.contains("capability-external"),
+            "{path}: the vehicle is applied by the test, not the overlay"
+        );
     }
     let base = std::fs::read_to_string(repo_root().join("deploy/base/kustomization.yaml")).unwrap();
-    assert!(!base.contains("reference"), "deploy/base must not include the reference policy");
+    assert!(
+        !base.contains("reference"),
+        "deploy/base must not include the reference policy"
+    );
 }
 
 // ---- secret backends, Task 5: the opt-in dynamic-egress component ----------
@@ -1153,8 +1294,14 @@ fn the_reference_capability_namespace_policy_is_an_unapplied_template_and_the_ve
 fn dynamic_egress_component_opens_only_tcp_443_and_excepts_every_private_and_reserved_range() {
     let rendered = kustomize("deploy/components/dynamic-egress");
     assert!(rendered.contains("kind: NetworkPolicy"), "{rendered}");
-    assert!(rendered.contains("name: broker-dynamic-egress"), "{rendered}");
-    assert!(rendered.contains("app: broker"), "selects the broker only: {rendered}");
+    assert!(
+        rendered.contains("name: broker-dynamic-egress"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("app: broker"),
+        "selects the broker only: {rendered}"
+    );
     assert!(rendered.contains("cidr: 0.0.0.0/0"), "{rendered}");
     assert!(rendered.contains("port: 443"), "{rendered}");
     assert_eq!(
@@ -1236,21 +1383,48 @@ fn secret_backends_policy_mount_is_optional_so_an_absent_policy_disables_user_se
     for deployment in ["broker", "coordinator"] {
         let doc = rendered
             .split("\n---")
-            .find(|d| d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n")))
+            .find(|d| {
+                d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n"))
+            })
             .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
-        assert_eq!(doc.matches("name: service-policy").count(), 2, "{deployment}: exactly one policy volume and one mount");
-        assert!(doc.contains("name: kubeclaw-service-policy"), "{deployment}: policy ConfigMap missing");
-        assert!(doc.contains("optional: true"), "{deployment}: the policy volume must be optional");
-        assert!(doc.contains("mountPath: /etc/kubeclaw/service-policy"), "{deployment}: policy mount missing");
-        assert!(!doc.contains("subPath: policy.json"), "{deployment}: never subPath-mount an optional ConfigMap");
+        assert_eq!(
+            doc.matches("name: service-policy").count(),
+            2,
+            "{deployment}: exactly one policy volume and one mount"
+        );
+        assert!(
+            doc.contains("name: kubeclaw-service-policy"),
+            "{deployment}: policy ConfigMap missing"
+        );
+        assert!(
+            doc.contains("optional: true"),
+            "{deployment}: the policy volume must be optional"
+        );
+        assert!(
+            doc.contains("mountPath: /etc/kubeclaw/service-policy"),
+            "{deployment}: policy mount missing"
+        );
+        assert!(
+            !doc.contains("subPath: policy.json"),
+            "{deployment}: never subPath-mount an optional ConfigMap"
+        );
     }
 }
 
 #[test]
 fn secret_backends_production_overlay_carries_no_secret_backend_fixture() {
     let rendered = kustomize("deploy/overlays/production");
-    for needle in ["name: vault", "acme.test", "dynamic-ca", "e2e-root", "192.168.58.13"] {
-        assert!(!rendered.contains(needle), "found e2e/opt-in marker {needle:?} in the production render");
+    for needle in [
+        "name: vault",
+        "acme.test",
+        "dynamic-ca",
+        "e2e-root",
+        "192.168.58.13",
+    ] {
+        assert!(
+            !rendered.contains(needle),
+            "found e2e/opt-in marker {needle:?} in the production render"
+        );
     }
 }
 
@@ -1261,14 +1435,23 @@ fn secret_backends_e2e_default_backend_is_file_on_broker_and_coordinator() {
     for deployment in ["broker", "coordinator"] {
         let doc = rendered
             .split("\n---")
-            .find(|d| d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n")))
+            .find(|d| {
+                d.contains("kind: Deployment") && d.contains(&format!("\n  name: {deployment}\n"))
+            })
             .unwrap_or_else(|| panic!("no {deployment} Deployment in the e2e render"));
         let at = doc
             .find("name: KUBECLAW_SECRET_BACKEND")
             .unwrap_or_else(|| panic!("{deployment}: no KUBECLAW_SECRET_BACKEND"));
         let value_line = doc[at..].lines().nth(1).unwrap_or_default().trim();
-        assert_eq!(value_line, "value: file", "{deployment}: the e2e default backend must be file");
-        assert_eq!(doc.matches("name: KUBECLAW_SECRET_BACKEND").count(), 1, "{deployment}: duplicate backend env");
+        assert_eq!(
+            value_line, "value: file",
+            "{deployment}: the e2e default backend must be file"
+        );
+        assert_eq!(
+            doc.matches("name: KUBECLAW_SECRET_BACKEND").count(),
+            1,
+            "{deployment}: duplicate backend env"
+        );
     }
 }
 
@@ -1280,8 +1463,14 @@ fn secret_backends_kube_api_egress_is_port_restricted() {
         .split("\n---")
         .find(|d| d.contains("name: broker-egress-apiserver\n"))
         .expect("broker-egress-apiserver CiliumNetworkPolicy");
-    assert!(doc.contains("toPorts"), "broker-egress-apiserver must restrict ports");
-    assert!(doc.contains("\"8443\"") && doc.contains("\"443\""), "the apiserver ports must be allowed");
+    assert!(
+        doc.contains("toPorts"),
+        "broker-egress-apiserver must restrict ports"
+    );
+    assert!(
+        doc.contains("\"8443\"") && doc.contains("\"443\""),
+        "the apiserver ports must be allowed"
+    );
 }
 
 fn read_doc(rel: &str) -> String {

@@ -178,6 +178,8 @@ struct Cleanup {
     channel_type: String,
     channel_instance_id: String,
     ceiling_role: String,
+    /// Forgejo #5: the per-instance `ceiling_role` override role.
+    override_role: String,
     username: String,
     tool_a: String,
     tool_b: String,
@@ -293,6 +295,14 @@ impl Drop for Cleanup {
             ],
             None,
         );
+        // The override role is deletable only once no instance names it
+        // (FK RESTRICT) -- i.e. after the instance delete above.
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &["role", "delete", &self.override_role, "--token", &self.token],
+            None,
+        );
         // No `user delete` CLI subcommand exists (see this file's own
         // header) -- the user row is intentionally left behind, harmless
         // because `self.username` is pid-unique.
@@ -313,6 +323,7 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
     let tool_b = format!("d4_tool_b_{pid}");
     let ceiling_role = format!("d4-ceiling-role-{pid}");
     let username = format!("d4-ceiling-user-{pid}");
+    let override_role = format!("d4-override-cap-{pid}");
 
     let admin_pf = PortForward::start("coordinator", 9002)?;
     let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
@@ -330,8 +341,7 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
     // exists (its own doc comment: "re-seeding never silently resets an
     // existing admin's password"), same reasoning as
     // `registry_authz_dod.rs`'s own pre-delete of `e2e-dod-admin`.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-d4-admin'"#)?;
-    seed_local_admin(&database_url, "e2e-d4-admin", "d4-correct-horse-battery")
+    seed_local_admin_if_missing(&database_url, "e2e-d4-admin", "d4-correct-horse-battery")
         .context("seeding the local admin via kubeclaw-store seed")?;
 
     let (ok, token, stderr) = run_admin_cli(
@@ -349,6 +359,7 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
         channel_type: channel_type.clone(),
         channel_instance_id: channel_instance_id.clone(),
         ceiling_role: ceiling_role.clone(),
+        override_role: override_role.clone(),
         username: username.clone(),
         tool_a: tool_a.clone(),
         tool_b: tool_b.clone(),
@@ -577,11 +588,12 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
-    let adapter = ChannelHttpProcess::start(
+    let adapter = ChannelHttpProcess::start_with_env(
         &binary,
         &coordinator_addr,
         &channel_instance_id,
         &credential_file,
+        &[("KUBECLAW_CHANNEL_TYPE", &channel_type)],
     )?;
 
     let client = reqwest::blocking::Client::new();
@@ -672,6 +684,101 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
     assert!(
         text_b2.contains("tool result received:"),
         "tool_b must dispatch once unverified-ceiling is explicitly widened: {text_b2:?}"
+    );
+
+    // Forgejo #5: a per-instance `ceiling_role` override replaces the
+    // install-wide cap for THIS instance. At this point BOTH tools are
+    // widened into the global unverified-ceiling, so both dispatch. Point
+    // the instance at a role that allows only tool_a: tool_b must become
+    // invisible again (attributable only to the override, since the global
+    // cap still lists it), and tool_a must still dispatch.
+    let override_role_file = write_json_file(
+        "override-role",
+        &serde_json::json!({"permissions": [
+            {"verb": "invoke", "resource": format!("tool:{tool_a}")},
+            {"verb": "invoke", "resource": "credential:echo-passthrough"}
+        ]}),
+    );
+    cleanup.files.push(override_role_file.clone());
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "role",
+            "put",
+            &override_role,
+            "--file",
+            override_role_file.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(ok, "put {override_role} must succeed, stderr: {stderr}");
+
+    let set_override = |role: Option<&str>| -> Result<()> {
+        let mut body =
+            serde_json::json!({"id": channel_instance_id, "type": channel_type, "config": {}});
+        if let Some(role) = role {
+            body["ceiling_role"] = serde_json::json!(role);
+        }
+        let file = write_json_file("instance-override", &body);
+        let (ok, _out, stderr) = run_admin_cli(
+            &admin_binary,
+            &admin_addr,
+            &[
+                "channel-instance",
+                "put",
+                "--file",
+                file.to_str().unwrap(),
+                "--token",
+                &token,
+            ],
+            None,
+        )?;
+        let _ = std::fs::remove_file(&file);
+        assert!(ok, "PUT channel-instance ceiling_role must succeed, stderr: {stderr}");
+        Ok(())
+    };
+    let say = |conv: &str, key: &str, tool: &str| -> Result<String> {
+        let resp = client
+            .post(format!("http://{}/message", adapter.http_addr))
+            .json(&serde_json::json!({
+                "user": "e2e-user", "conversation": conv,
+                "text": format!("CALL_TOOL:{tool}:{{\"path\":\"/get\"}}"),
+                "idempotency_key": key
+            }))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .context("POST /message (override) failed")?;
+        assert!(resp.status().is_success());
+        let body = resp.text().context("reading SSE body (override)")?;
+        Ok(parse_sse_events(&body)
+            .last()
+            .expect("no SSE events at all (override)")["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    };
+
+    set_override(Some(&override_role))?;
+    let text_o_b = say("conv-d4-o-b", "d4-turn-o-b", &tool_b)?;
+    assert!(
+        text_o_b.contains("unknown tool") && text_o_b.contains(&tool_b),
+        "tool_b must be invisible under the per-instance ceiling_role override: {text_o_b:?}"
+    );
+    let text_o_a = say("conv-d4-o-a", "d4-turn-o-a", &tool_a)?;
+    assert!(
+        text_o_a.contains("tool result received:"),
+        "tool_a is allowed by the override role and must dispatch: {text_o_a:?}"
+    );
+    // Clearing the override falls back to the install-wide cap, where
+    // tool_b is widened again.
+    set_override(None)?;
+    let text_o_b2 = say("conv-d4-o-b2", "d4-turn-o-b2", &tool_b)?;
+    assert!(
+        text_o_b2.contains("tool result received:"),
+        "with the override cleared tool_b must dispatch under the install-wide cap: {text_o_b2:?}"
     );
 
     // U8(c): idempotent cleanup of BOTH this run's widenings (tool_a and

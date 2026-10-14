@@ -256,6 +256,7 @@ async fn a_request_without_a_delivered_result_in_history_does_not_define_the_mar
     let d = world(1).await;
     // A plain user turn on the same conversation (no task delivered).
     let ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: d.conv,
         principal: d.principal,
@@ -364,6 +365,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
     let sink2 = Arc::new(RecordingSink::default());
     let deps2 = deps_on(&d.pool, llm2.clone(), sink2.clone());
     let ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: d.conv,
         principal: d.principal,
@@ -884,7 +886,7 @@ async fn the_follow_up_turn_is_cancellable_by_an_operator_through_admin_turns() 
         .json()
         .await
         .unwrap();
-    let turn = listed["turns"]
+    let turn = listed["items"]
         .as_array()
         .unwrap()
         .iter()

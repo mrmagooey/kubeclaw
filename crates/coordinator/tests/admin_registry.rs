@@ -255,7 +255,10 @@ async fn put_tool_then_get_then_list_then_delete_round_trips() {
         .send()
         .await
         .unwrap();
-    let listed: Vec<serde_json::Value> = list.json().await.unwrap();
+    let listed: Vec<serde_json::Value> = list.json::<serde_json::Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(listed.len(), 1);
 
     let delete = client
@@ -312,7 +315,10 @@ async fn put_replaces_an_existing_tool_and_reports_200_not_201() {
         .send()
         .await
         .unwrap();
-    let listed: Vec<serde_json::Value> = list.json().await.unwrap();
+    let listed: Vec<serde_json::Value> = list.json::<serde_json::Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(listed.len(), 1, "an upsert must not create a second row");
 }
 
@@ -2115,9 +2121,14 @@ async fn an_unfiltered_groups_declaration_returns_the_warning_and_a_filtered_one
     )
     .await;
     assert_eq!(s, 200);
+    let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        stored["name"], "warn_tool",
+        "a PUT returns the stored resource: {text:?}"
+    );
     assert!(
-        text.is_empty(),
-        "no warnings -> the response body stays empty as before: {text:?}"
+        stored.get("warnings").is_none(),
+        "no warnings -> no `warnings` field: {text:?}"
     );
     // capabilities warn too
     let (_, text) = put_json(
@@ -2241,7 +2252,9 @@ async fn a_background_tool_is_registered_with_its_warnings_and_a_malformed_decla
     // A foreground tool: no body at all (positive control for the warnings above).
     let (s, text) = put_json(&client, url.clone(), &token, &tool_json("scan_site", &[])).await;
     assert_eq!(s, 200);
-    assert!(text.is_empty(), "{text:?}");
+    let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(stored.get("warnings").is_none(), "{text:?}");
+    assert_eq!(stored["name"], "scan_site");
     // Malformed declarations are 400 and store nothing new.
     for bad in [
         serde_json::json!({"deadline_seconds": 0}),
@@ -2450,4 +2463,116 @@ async fn creating_a_manifest_directly_as_attested_is_audited() {
         audit(pool.clone(), "dev-newatt").await,
         vec!["verification:(new)->adapter_attested".to_string()]
     );
+}
+
+/// Forgejo #18/#19/#20: a channel manifest with no `features` and no `image`
+/// registers (201) and reads back without either field; `max_message_bytes: 0`
+/// ("no limit") registers too; a malformed `image` is still 400.
+#[tokio::test]
+async fn a_channel_manifest_without_features_or_image_registers_and_zero_max_message_bytes_is_accepted(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), tunnel_catalog()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let bare = client
+        .put(format!("http://{addr}/admin/registry/channels/bare"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "bare", "credential_mode": "brokered", "verification": "none",
+            "allowed_entries": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), 201);
+    let got: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/channels/bare"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        got.get("image").is_none() && got.get("features").is_none(),
+        "{got}"
+    );
+
+    let zero = client
+        .put(format!("http://{addr}/admin/registry/channels/zero"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "zero", "credential_mode": "brokered", "verification": "none",
+            "allowed_entries": [], "features": {"max_message_bytes": 0, "redaction": true}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zero.status(), 201);
+
+    let bad_image = client
+        .put(format!("http://{addr}/admin/registry/channels/badimg"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "badimg", "image": "ghcr.io/x:latest", "credential_mode": "brokered",
+            "verification": "none", "allowed_entries": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_image.status(),
+        400,
+        "image shape is still checked when present"
+    );
+}
+
+/// #26: a PUT answers with the stored resource (what a GET returns), with `warnings` as an extra field only when there are any.
+#[tokio::test]
+async fn put_returns_the_stored_manifest_for_tools_capabilities_and_channels() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let tool = tool_json("item_tool", &[]);
+    let (s, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/tools/item_tool"),
+        &token,
+        &tool,
+    )
+    .await;
+    assert_eq!(s, 201);
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let got: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/tools/item_tool"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put, got, "PUT returns exactly what GET returns");
+
+    let channel = channel_json("itemchan");
+    let (s, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/channels/itemchan"),
+        &token,
+        &channel,
+    )
+    .await;
+    assert_eq!(s, 201);
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(put["type"], "itemchan", "{text}");
+    assert!(put.get("warnings").is_none());
 }

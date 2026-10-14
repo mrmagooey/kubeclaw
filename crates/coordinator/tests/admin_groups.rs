@@ -191,7 +191,7 @@ async fn group_create_list_delete_round_trips_through_the_route() {
         .unwrap();
     assert_eq!(list.status(), reqwest::StatusCode::OK);
     let groups: Value = list.json().await.unwrap();
-    let groups = groups.as_array().unwrap();
+    let groups = groups["items"].as_array().unwrap();
     assert_eq!(groups.len(), 1, "expected exactly one group: {groups:?}");
     assert_eq!(groups[0]["name"], "engineers");
     assert_eq!(groups[0]["local_members"], 0);
@@ -212,7 +212,7 @@ async fn group_create_list_delete_round_trips_through_the_route() {
         .await
         .unwrap();
     let groups2: Value = list2.json().await.unwrap();
-    assert_eq!(groups2.as_array().unwrap().len(), 0);
+    assert_eq!(groups2["items"].as_array().unwrap().len(), 0);
 
     // Deleting again is a 404: nothing left to delete.
     let delete_again = client
@@ -332,7 +332,7 @@ async fn group_member_add_remove_round_trips_and_add_is_idempotent() {
         .await
         .unwrap();
     let members: Value = members.json().await.unwrap();
-    let members = members.as_array().unwrap();
+    let members = members["items"].as_array().unwrap();
     assert_eq!(members.len(), 1);
     assert_eq!(members[0]["username"], "member-1");
     assert_eq!(members[0]["source"], "local");
@@ -357,7 +357,7 @@ async fn group_member_add_remove_round_trips_and_add_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(
-        members2.as_array().unwrap().len(),
+        members2["items"].as_array().unwrap().len(),
         1,
         "a repeat add must not create a second row"
     );
@@ -381,7 +381,7 @@ async fn group_member_add_remove_round_trips_and_add_is_idempotent() {
         .json()
         .await
         .unwrap();
-    assert_eq!(members3.as_array().unwrap().len(), 0);
+    assert_eq!(members3["items"].as_array().unwrap().len(), 0);
 
     // Removing again is a 404: nothing left to remove.
     let remove_again = client

@@ -5,9 +5,10 @@
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
 
-use axum::extract::{FromRequest, Request, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get, post, put};
+use axum::extract::{ConnectInfo, FromRequest, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -23,14 +24,24 @@ use uuid::Uuid;
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
+mod api_key_routes;
 mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
+pub(crate) use channel_token_routes::{
+    audit_mint as audit_channel_token_mint, check_ttl, expires_at as channel_token_expires_at,
+    mint_for_entries,
+};
+pub(crate) mod error;
+pub use error::AdminError;
 pub(crate) mod escalation;
+mod grants;
 mod group_routes;
 mod identity_routes;
+mod login_limiter;
+pub mod pagination;
 mod quota_routes;
 mod registry_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
@@ -56,8 +67,9 @@ mod validation;
 /// 12345678901234}` -- a number where a string was expected -- produces a
 /// body containing `12345678901234`). Fine for a debugging tool, not fine
 /// for a surface whose bodies can carry a password. This maps ANY
-/// `JsonRejection` to a flat 400 with a fixed, generic body instead, and is
-/// used in place of `Json<T>` in every admin route that takes one.
+/// `JsonRejection` to a 400 `AdminError` with fixed message text instead (naming
+/// the offending field when serde reports one, never its value), and is used
+/// in place of `Json<T>` in every admin route that takes one.
 pub(crate) struct AdminJson<T>(pub(crate) T);
 
 #[async_trait::async_trait]
@@ -66,7 +78,7 @@ where
     T: serde::de::DeserializeOwned,
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, String);
+    type Rejection = AdminError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
@@ -92,10 +104,100 @@ where
                     _ => "unknown",
                 };
                 tracing::debug!(kind, "admin json body rejected");
-                Err((StatusCode::BAD_REQUEST, "invalid JSON body".to_string()))
+                Err(json_rejection_error(&rejection))
             }
         }
     }
+}
+
+/// [`AdminJson`] for a body that is optional: an absent or empty body (with or without a content type) yields
+/// `T::default()`; a present body is parsed exactly as `AdminJson` would, so a malformed one is still a 400.
+pub(crate) struct OptionalAdminJson<T>(pub(crate) T);
+
+#[async_trait::async_trait]
+impl<T, S> FromRequest<S> for OptionalAdminJson<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+    S: Send + Sync,
+{
+    type Rejection = AdminError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes =
+            axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+                .await
+                .map_err(|_| {
+                    AdminError::bad_request("invalid_body", "the request body could not be read")
+                })?;
+        if bytes.is_empty() {
+            return Ok(Self(T::default()));
+        }
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+        AdminJson::<T>::from_request(req, state)
+            .await
+            .map(|AdminJson(v)| Self(v))
+    }
+}
+
+/// Maps a body rejection to the admin error shape. The message is fixed text
+/// (never serde's, which can echo a rejected value); only the NAME of the
+/// offending field is surfaced, and only when serde reports one: a
+/// `serde_path_to_error` path prefix (`name: invalid type ...`), or a
+/// `missing field `x`` / `unknown field `x``.
+fn json_rejection_error(rejection: &axum::extract::rejection::JsonRejection) -> AdminError {
+    use axum::extract::rejection::JsonRejection as R;
+    match rejection {
+        R::JsonDataError(_) => {
+            let field = field_from_serde_text(&rejection.body_text());
+            match field {
+                Some(f) => AdminError::bad_request(
+                    "invalid_body",
+                    format!("the request body has a missing or invalid `{f}` field"),
+                )
+                .with_field(f),
+                None => AdminError::bad_request(
+                    "invalid_body",
+                    "the request body does not match the expected shape",
+                ),
+            }
+        }
+        R::JsonSyntaxError(_) => {
+            AdminError::bad_request("invalid_json", "the request body is not valid JSON")
+        }
+        R::MissingJsonContentType(_) => AdminError::bad_request(
+            "invalid_content_type",
+            "the request needs a `Content-Type: application/json` header",
+        ),
+        _ => AdminError::bad_request("invalid_body", "the request body could not be read"),
+    }
+}
+
+/// Extracts a field NAME from axum's `JsonDataError` text, which looks like
+/// `Failed to deserialize the JSON body into the target type: <path>: <serde msg>` or, with
+/// an empty path, `...: missing field `x` at line 1 column 2`.
+fn field_from_serde_text(text: &str) -> Option<String> {
+    let rest = text.split_once("target type: ").map(|(_, r)| r)?;
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-'))
+    };
+    for marker in ["missing field `", "unknown field `"] {
+        if let Some((_, after)) = rest.split_once(marker) {
+            if let Some((name, _)) = after.split_once('`') {
+                if ident(name) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    if let Some((path, _)) = rest.split_once(": ") {
+        if ident(path) && path != "." {
+            return Some(path.to_string());
+        }
+    }
+    None
 }
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
@@ -130,9 +232,10 @@ struct Session {
 /// In-memory bearer-token store.
 ///
 /// ponytail: tokens live only in this process's memory (lost on restart,
-/// invisible to a second coordinator replica) and expired entries are never
-/// swept, only skipped on lookup. Both are fine for a single-process
-/// install with a read-mostly, low-traffic admin surface; upgrade path if
+/// invisible to a second coordinator replica). Expired entries are swept on
+/// every `issue` (and skipped on lookup); `revoke` backs `POST /admin/logout`.
+/// Fine for a single-process install with a read-mostly, low-traffic admin
+/// surface; upgrade path if
 /// the coordinator ever runs more than one replica or needs sessions to
 /// survive a restart: persist `(token_hash, principal, expires_at)` in
 /// Postgres instead of this map.
@@ -163,18 +266,36 @@ impl SessionStore {
         let issued_at: chrono::DateTime<chrono::Utc> =
             sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
 
+        Ok(self.insert(principal, issued_at, SESSION_TTL).await)
+    }
+
+    /// Mints the token and stores the session, sweeping expired entries first.
+    async fn insert(
+        &self,
+        principal: PrincipalId,
+        issued_at: chrono::DateTime<chrono::Utc>,
+        ttl: Duration,
+    ) -> String {
         // High-entropy, machine-generated bearer token -- same construction
         // `seed-e2e-fixture` already uses for its channel credential.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        self.sessions.write().await.insert(
+        let now = Instant::now();
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, s| s.expires_at >= now);
+        sessions.insert(
             token.clone(),
             Session {
                 principal,
-                expires_at: Instant::now() + SESSION_TTL,
+                expires_at: now + ttl,
                 issued_at,
             },
         );
-        Ok(token)
+        token
+    }
+
+    /// Forgets `token` (logout). Returns whether it was present.
+    async fn revoke(&self, token: &str) -> bool {
+        self.sessions.write().await.remove(token).is_some()
     }
 
     async fn lookup(&self, token: &str) -> Option<(PrincipalId, chrono::DateTime<chrono::Utc>)> {
@@ -186,6 +307,10 @@ impl SessionStore {
         Some((session.principal, session.issued_at))
     }
 }
+
+/// `AdminState`'s namespace when none is configured (`KUBECLAW_JOB_RUNNER=none` leaves `KUBECLAW_NAMESPACE` unset; with no
+/// cluster, nothing is spawned or looked up there, so the value only feeds the `workload.namespace` refusal).
+pub const DEFAULT_KUBECLAW_NAMESPACE: &str = "kubeclaw";
 
 pub struct AdminState {
     pub authenticator: Arc<dyn Authenticator>,
@@ -211,6 +336,8 @@ pub struct AdminState {
     /// process): `GET/DELETE /admin/turns` read and cancel through it.
     pub turns: Arc<crate::turn::control::TurnControl>,
     sessions: SessionStore,
+    /// Brute-force limiter for `/authenticate` (per username and per source IP).
+    login_limiter: login_limiter::LoginLimiter,
     /// F1 follow-up (att-f1-brief.md): whole-request timeout, see
     /// `DEFAULT_REQUEST_TIMEOUT`'s doc comment. A state field (not a
     /// baked-in constant) so a test can use a short duration -- `new`
@@ -228,6 +355,11 @@ pub struct AdminState {
     pub secret_writer: Arc<dyn crate::secrets::writer::SecretWriter>,
     /// The coordinator's secret-backend view (backend kind, managed Vault area).
     pub secrets: Arc<crate::secrets::SecretsConfig>,
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when configured: a channel-instance `oidc` override
+    /// with this audience is refused at PUT (it would make that channel's tokens admin logins).
+    pub admin_oidc_audience: Option<String>,
+    /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
+    pub channel_token_max_ttl_secs: u64,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -254,13 +386,28 @@ impl AdminState {
             keyring,
             turns,
             sessions: SessionStore::default(),
+            login_limiter: login_limiter::LoginLimiter::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
-            kubeclaw_namespace: "kubeclaw".to_string(),
+            kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
+            admin_oidc_audience: None,
+            channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
         }
+    }
+
+    /// The configured admin OIDC audience (see the field's doc).
+    pub fn with_admin_oidc_audience(mut self, audience: Option<String>) -> Self {
+        self.admin_oidc_audience = audience;
+        self
+    }
+
+    /// Sets the longest TTL a channel token may be minted with (`main` passes the configured value).
+    pub fn with_channel_token_max_ttl_secs(mut self, secs: u64) -> Self {
+        self.channel_token_max_ttl_secs = secs;
+        self
     }
 
     /// G6c: the live capability health handle (`main` passes the one the turn loop and the prober share).
@@ -308,15 +455,18 @@ pub fn router(state: Arc<AdminState>) -> Router {
             crate::net::request_timeout_layer,
         ))
         .with_state(state)
+        .merge(crate::net::healthz_router())
 }
 
 fn router_routes() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/authenticate", post(authenticate))
+        .route("/admin/logout", post(logout))
         .route(
             "/admin/users",
             get(list_users).post(user_routes::create_user_route),
         )
+        .route("/admin/users/:username", get(user_routes::get_user_route))
         .route(
             "/admin/users/:username/password",
             post(user_routes::set_password_route),
@@ -329,12 +479,22 @@ fn router_routes() -> Router<Arc<AdminState>> {
             "/admin/users/:username/enable",
             post(user_routes::enable_user_route),
         )
+        .route(
+            "/admin/users/:username/api-keys",
+            get(api_key_routes::list_api_keys_route).post(api_key_routes::create_api_key_route),
+        )
+        .route(
+            "/admin/users/:username/api-keys/:id",
+            get(api_key_routes::get_api_key_route).delete(api_key_routes::revoke_api_key_route),
+        )
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
-            get(identity_routes::list_identities_route)
-                .post(link_identity_route)
-                .delete(unlink_identity_route),
+            get(identity_routes::list_identities_route).post(link_identity_route),
+        )
+        .route(
+            "/admin/identities/:provider/:subject",
+            get(identity_routes::get_identity_route).delete(unlink_identity_route),
         )
         .route(
             "/admin/identities/clear-relink",
@@ -393,9 +553,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/bindings",
-            post(binding_routes::create_binding_route)
-                .delete(binding_routes::delete_binding_route)
-                .get(binding_routes::list_bindings_route),
+            post(binding_routes::create_binding_route).get(binding_routes::list_bindings_route),
+        )
+        .route(
+            "/admin/bindings/:role/:subject_kind/:subject",
+            get(binding_routes::get_binding_route).delete(binding_routes::delete_binding_route),
         )
         .route(
             "/admin/channel-tokens",
@@ -411,9 +573,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/quota",
-            put(quota_routes::put_quota_route)
-                .get(quota_routes::list_quota_route)
-                .delete(quota_routes::delete_quota_route),
+            put(quota_routes::put_quota_route).get(quota_routes::list_quota_route),
+        )
+        .route(
+            "/admin/quota/:subject_kind/:subject/:kind",
+            get(quota_routes::get_quota_route).delete(quota_routes::delete_quota_route),
         )
         .route(
             "/admin/secrets",
@@ -421,7 +585,9 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/secrets/:name",
-            put(secret_routes::put_secret_route).delete(secret_routes::delete_secret_route),
+            get(secret_routes::get_secret_route)
+                .put(secret_routes::put_secret_route)
+                .delete(secret_routes::delete_secret_route),
         )
         .route(
             "/admin/services",
@@ -429,7 +595,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/services/:id",
-            delete(service_routes::delete_service_route),
+            get(service_routes::get_service_route).delete(service_routes::delete_service_route),
         )
         .route(
             "/admin/services/:id/approve",
@@ -449,7 +615,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/schedules/:id",
-            delete(schedule_routes::cancel_schedule_route),
+            get(schedule_routes::get_schedule_route).delete(schedule_routes::cancel_schedule_route),
         )
         .route("/admin/tasks", get(task_routes::list_tasks_route))
         .route(
@@ -459,7 +625,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route("/admin/turns", get(turn_routes::list_turns_route))
         .route(
             "/admin/turns/:turn_id",
-            delete(turn_routes::cancel_turn_route),
+            get(turn_routes::get_turn_route).delete(turn_routes::cancel_turn_route),
         )
         .route(
             "/admin/groups",
@@ -467,7 +633,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/groups/:name",
-            delete(group_routes::delete_group_route),
+            get(group_routes::get_group_route).delete(group_routes::delete_group_route),
         )
         .route(
             "/admin/groups/:name/members",
@@ -494,23 +660,86 @@ struct AuthenticateResponse {
 /// there is nothing in the response for "unknown username" and "wrong
 /// password" to differ on, and no `anyhow::Error`'s `Display` (which
 /// stringifies whatever the failing check said) ever reaches the wire.
+///
+/// Throttled (`login_limiter`): while the attempted username or the TCP peer
+/// IP is backed off, the request is refused with 429 + `Retry-After` BEFORE
+/// the authenticator runs. `X-Forwarded-For` is deliberately not consulted:
+/// it is client-controlled. Every refusal and every failure writes an audit
+/// row (never the password).
 async fn authenticate(
     State(state): State<Arc<AdminState>>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     AdminJson(creds): AdminJson<Credentials>,
-) -> Result<Json<AuthenticateResponse>, StatusCode> {
-    let Principal::User(id) = state
-        .authenticator
-        .authenticate(&creds)
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+) -> Response {
+    let ip = peer
+        .map(|ConnectInfo(a)| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let username = match &creds {
+        Credentials::Local { username, .. } => username.as_str(),
+        Credentials::Oidc { .. } => "",
+    };
+    let reservation = match state.login_limiter.reserve(username, &ip) {
+        Ok(r) => r,
+        Err(refused) => {
+            // One audit row per key per backoff window, not one per request.
+            if refused.audit {
+                audit_login_failure(&state, "throttled", username, &ip).await;
+            }
+            let mut resp = AdminError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "login_throttled",
+                "too many failed login attempts; retry later",
+            )
+            .into_response();
+            // Whole seconds, rounded up.
+            let secs = refused.wait.as_millis().div_ceil(1000).max(1);
+            if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+            return resp;
+        }
+    };
+    let Ok(Principal::User(id)) = state.authenticator.authenticate(&creds).await else {
+        reservation.failure();
+        audit_login_failure(&state, "bad_credentials", username, &ip).await;
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    reservation.success();
     // (fix round 3) Fails closed: a DB error here means no session is
     // created at all, never a session with an unverifiable `issued_at`.
-    let token = state
-        .sessions
-        .issue(&state.pool, id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(AuthenticateResponse { token }))
+    match state.sessions.issue(&state.pool, id).await {
+        Ok(token) => Json(AuthenticateResponse { token }).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Best effort: an audit-store outage must not turn a 401/429 into a 500
+/// (the refusal itself is already decided), but is logged.
+async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip: &str) {
+    if let Err(e) =
+        kubeclaw_store::audit::insert_login_failure_audit(&state.pool, class, username, ip).await
+    {
+        tracing::warn!(error = %e, class, "writing the login-failure audit row failed");
+    }
+}
+
+/// `POST /admin/logout`: revokes the bearer session token (204). A missing,
+/// unknown or already-revoked token is 401, like every authenticated route.
+async fn logout(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AdminError> {
+    authenticated_principal(&state, &headers).await?;
+    let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
+    if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
+        return Err(AdminError::bad_request(
+            "not_a_session",
+            "an API key is not a session; revoke it with DELETE /admin/users/:username/api-keys/:id",
+        ));
+    }
+    state.sessions.revoke(token).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -524,13 +753,21 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 async fn authenticated_principal(
     state: &AdminState,
     headers: &HeaderMap,
-) -> Result<PrincipalId, StatusCode> {
-    let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+) -> Result<PrincipalId, AdminError> {
+    let token = bearer_token(headers).ok_or_else(AdminError::unauthorized)?;
+    // An admin API key never touches the session store: branch on the prefix.
+    if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
+        return match kubeclaw_store::api_key::authenticate(&state.pool, token).await {
+            Ok(Some(user_id)) => Ok(PrincipalId(user_id)),
+            Ok(None) => Err(AdminError::unauthorized()),
+            Err(_) => Err(AdminError::internal()),
+        };
+    }
     let (principal, issued_at) = state
         .sessions
         .lookup(token)
         .await
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(AdminError::unauthorized)?;
 
     // S3-T4: a session issued before its principal was disabled must stop
     // working immediately, not merely lose every grant on the next
@@ -557,73 +794,77 @@ async fn authenticated_principal(
             .bind(principal.0)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
     match row {
         Some((true, status_changed_at)) if issued_at >= status_changed_at => Ok(principal),
-        _ => Err(StatusCode::UNAUTHORIZED),
+        _ => Err(AdminError::unauthorized()),
     }
 }
 
 /// The one authorization check every `admin:*` endpoint shares: ceiling RBAC
-/// (architecture §4.1/§4.3), `Verb::Admin` on the endpoint's own resource
-/// string, `channel: None` since an admin API call has no channel context
+/// (architecture §4.1/§4.3), `verb` on the endpoint's own resource string
+/// (`Verb::Read` for GET/list handlers, `Verb::Admin` for mutations; the
+/// policy engine lets `Admin` satisfy `Read`), `channel: None` since an admin API call has no channel context
 /// to ceiling it against. Not a new mechanism -- the same `PolicyEngine`
 /// every tool/capability invocation already goes through.
 async fn require_admin_grant(
     policy: &dyn PolicyEngine,
     principal: PrincipalId,
     resource: &str,
-) -> Result<(), StatusCode> {
+    verb: Verb,
+) -> Result<(), AdminError> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
-            verb: Verb::Admin,
+            verb,
             resource: ResourceRef(resource.to_string()),
             channel: None,
             via: None,
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     match decision {
         Decision::Allow => Ok(()),
-        Decision::Deny { .. } => Err(StatusCode::FORBIDDEN),
+        Decision::Deny { .. } => Err(AdminError::forbidden(resource, verb)),
     }
-}
-
-#[derive(Serialize)]
-struct UserSummary {
-    id: String,
-    username: String,
-    status: String,
 }
 
 async fn list_users(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<UserSummary>>, StatusCode> {
+    pagination::AdminQuery(page): pagination::AdminQuery<pagination::PageQuery>,
+) -> Result<Json<pagination::Page<user_routes::UserSummary>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
+    let page = page.resolve()?;
+    let after = pagination::exactly::<1>(&page.after)?.map(|a| a[0].clone());
 
-    let rows: Vec<(Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, username, status FROM "user" ORDER BY username"#)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        r#"SELECT id, username, status FROM "user"
+           WHERE ($1::text IS NULL OR username > $1) ORDER BY username LIMIT $2"#,
+    )
+    .bind(after)
+    .bind(page.limit + 1)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
 
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, username, status)| UserSummary {
-                id: id.to_string(),
-                username,
-                status,
-            })
-            .collect(),
-    ))
+    let rows = rows
+        .into_iter()
+        .map(|(id, username, status)| user_routes::UserSummary {
+            user_id: id.to_string(),
+            username,
+            status,
+        })
+        .collect();
+    Ok(Json(pagination::Page::from_probe(rows, page.limit, |u| {
+        vec![u.username.clone()]
+    })))
 }
 
 #[derive(Serialize)]
 struct WhoamiResponse {
-    id: String,
+    user_id: String,
     username: String,
 }
 
@@ -633,17 +874,17 @@ struct WhoamiResponse {
 async fn whoami(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<WhoamiResponse>, StatusCode> {
+) -> Result<Json<WhoamiResponse>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
 
     let username: String = sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
         .bind(principal.0)
         .fetch_one(&state.pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
 
     Ok(Json(WhoamiResponse {
-        id: principal.0.to_string(),
+        user_id: principal.0.to_string(),
         username,
     }))
 }
@@ -677,9 +918,9 @@ async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(req): AdminJson<LinkIdentityRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<(StatusCode, Json<kubeclaw_store::identity::RelinkEntry>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 
     // A10: target-user escalation guard. Resolve the target user (if any --
     // an unknown username is left to identity::link_identity's own
@@ -691,21 +932,24 @@ async fn link_identity_route(
             .bind(&req.username)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
     if let Some(target_id) = target_id {
         let actor_grants = state
             .policy
             .effective_grants(principal)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         let target_grants = state
             .policy
             .effective_grants(PrincipalId(target_id))
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
             escalation::log_refusal(principal, "user", &req.username, "link_identity", &err);
-            return Err(StatusCode::FORBIDDEN);
+            return Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ));
         }
     }
 
@@ -746,38 +990,54 @@ async fn link_identity_route(
                 "admin identity link"
             );
             match outcome {
-                identity::LinkOutcome::Linked => Ok(StatusCode::CREATED),
-                identity::LinkOutcome::AlreadyLinked => Err(StatusCode::CONFLICT),
+                identity::LinkOutcome::Linked => {
+                    let entry = identity::get_identity(&state.pool, &req.provider, &req.subject)
+                        .await
+                        .map_err(|_| AdminError::internal())?
+                        .ok_or_else(AdminError::internal)?;
+                    Ok((StatusCode::CREATED, Json(entry)))
+                }
+                identity::LinkOutcome::AlreadyLinked => Err(AdminError::conflict(
+                    "already_linked",
+                    "this identity is already linked",
+                )),
             }
         }
-        Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
-            Err(StatusCode::NOT_FOUND)
+        Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => Err(
+            AdminError::not_found(format!("no user named `{}`", req.username))
+                .with_field("username"),
+        ),
+        Err(e) if is_bad_request(&e) => {
+            Err(AdminError::bad_request("invalid_identity", e.to_string()))
         }
-        Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
         Err(e)
             if e.downcast_ref::<kubeclaw_store::rbac::ServicePrincipalRefused>()
                 .is_some() =>
         {
-            Err(StatusCode::BAD_REQUEST)
+            Err(AdminError::bad_request(
+                "service_principal_refused",
+                "identities cannot be linked to a service principal",
+            ))
         }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
-#[derive(Deserialize)]
 struct UnlinkIdentityRequest {
     provider: String,
     subject: String,
 }
 
-/// `DELETE /admin/identities` (spec M15).
+/// `DELETE /admin/identities/:provider/:subject` (spec M15; no body, both segments percent-encoded -- a subject such as a Matrix
+/// id `@alice:example.org` or one containing `/` must be encoded).
 async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminJson(req): AdminJson<UnlinkIdentityRequest>,
-) -> Result<StatusCode, StatusCode> {
+    axum::extract::Path((provider, subject)): axum::extract::Path<(String, String)>,
+) -> Result<StatusCode, AdminError> {
+    let req = UnlinkIdentityRequest { provider, subject };
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 
     // A10, symmetric with link_identity_route: resolve who this (provider,
     // subject) currently links to (if anyone -- no link means nothing to
@@ -788,19 +1048,19 @@ async fn unlink_identity_route(
     // actor who does not dominate that user could unlink them.
     if let Some(target_id) = identity::get_row(&state.pool, &req.provider, &req.subject)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(|r| PrincipalId(r.user_id))
     {
         let actor_grants = state
             .policy
             .effective_grants(principal)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         let target_grants = state
             .policy
             .effective_grants(target_id)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
             escalation::log_refusal(
                 principal,
@@ -809,7 +1069,10 @@ async fn unlink_identity_route(
                 "unlink_identity",
                 &err,
             );
-            return Err(StatusCode::FORBIDDEN);
+            return Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ));
         }
     }
 
@@ -826,9 +1089,11 @@ async fn unlink_identity_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(StatusCode::NOT_FOUND),
-        Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(false) => Err(AdminError::not_found("no such identity link")),
+        Err(e) if is_bad_request(&e) => {
+            Err(AdminError::bad_request("invalid_identity", e.to_string()))
+        }
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -876,5 +1141,40 @@ mod tests {
             store.sessions.read().await.is_empty(),
             "a failed issuance must leave no session behind"
         );
+    }
+
+    #[tokio::test]
+    async fn issuing_sweeps_expired_sessions_and_keeps_live_ones() {
+        let store = SessionStore::default();
+        let p = PrincipalId(Uuid::new_v4());
+        let now = chrono::Utc::now();
+        let stale = store.insert(p, now, Duration::from_millis(1)).await;
+        let live = store.insert(p, now, Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let fresh = store.insert(p, now, Duration::from_secs(60)).await;
+        let sessions = store.sessions.read().await;
+        assert!(
+            !sessions.contains_key(&stale),
+            "expired entry must be swept"
+        );
+        assert!(sessions.contains_key(&live) && sessions.contains_key(&fresh));
+        assert_eq!(sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn revoke_removes_the_session_once() {
+        let store = SessionStore::default();
+        let t = store
+            .insert(
+                PrincipalId(Uuid::new_v4()),
+                chrono::Utc::now(),
+                Duration::from_secs(60),
+            )
+            .await;
+        assert!(store.lookup(&t).await.is_some());
+        assert!(store.revoke(&t).await);
+        assert!(store.lookup(&t).await.is_none());
+        assert!(!store.revoke(&t).await, "second revoke finds nothing");
+        assert!(!store.revoke("never-issued").await);
     }
 }

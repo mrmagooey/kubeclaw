@@ -553,25 +553,41 @@ pub async fn list_conversation_schedules(
     raw.into_iter().map(ScheduleSummary::try_from).collect()
 }
 
+/// Operator view of one schedule by id (cancelled rows included); `None` when unknown.
+pub async fn get_schedule_admin(
+    pool: &PgPool,
+    id: ScheduleId,
+) -> anyhow::Result<Option<ScheduleSummary>> {
+    let raw: Option<ScheduleSummaryRaw> =
+        sqlx::query_as(&format!("{SUMMARY_SELECT} WHERE s.id = $1"))
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?;
+    raw.map(ScheduleSummary::try_from).transpose()
+}
+
 /// Operator view: optionally filtered to one principal, cancelled rows only
-/// when `include_cancelled`, paginated by `limit`/`offset`, newest first.
+/// when `include_cancelled`, keyset-paginated (`after` = `(created_at, id)` of the previous page's last row),
+/// newest first.
 pub async fn list_schedules_admin(
     pool: &PgPool,
     principal: Option<PrincipalId>,
     include_cancelled: bool,
     limit: i64,
-    offset: i64,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
 ) -> anyhow::Result<Vec<ScheduleSummary>> {
     let raw: Vec<ScheduleSummaryRaw> = sqlx::query_as(&format!(
         "{SUMMARY_SELECT}
          WHERE ($1::uuid IS NULL OR s.principal = $1)
            AND ($2 OR s.cancelled_at IS NULL)
-         ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4"
+           AND ($3::timestamptz IS NULL OR (s.created_at, s.id) < ($3, $4::uuid))
+         ORDER BY s.created_at DESC, s.id DESC LIMIT $5"
     ))
     .bind(principal.map(|p| p.0))
     .bind(include_cancelled)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
     .bind(limit)
-    .bind(offset)
     .fetch_all(pool)
     .await?;
     raw.into_iter().map(ScheduleSummary::try_from).collect()

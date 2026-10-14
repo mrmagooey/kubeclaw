@@ -138,13 +138,15 @@ async fn capability_put_get_list_delete_round_trips() {
 fn a_channel(type_: &str) -> ChannelManifest {
     ChannelManifest {
         type_: type_.to_string(),
-        image: format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
+        image: Some(format!(
+            "ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"
+        )),
         credential_mode: "brokered".to_string(),
         verification: "none".to_string(),
-        features: serde_json::json!({
+        features: Some(serde_json::json!({
             "streaming": false, "attachments": false, "threads": false,
             "reactions": false, "max_message_bytes": 65536
-        }),
+        })),
         allowed_entries: vec!["some-credential".to_string()],
         verification_config: None,
     }
@@ -399,6 +401,8 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
         &serde_json::json!({"k": "v"}),
         None,
         None,
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -435,9 +439,11 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
     assert_eq!(
         fetched,
         ChannelInstance {
+            oidc: None,
             id: "inst-1".to_string(),
             type_: "http".to_string(),
             config: serde_json::json!({"k": "v"}),
+            ceiling_role: None,
             verification_credential: None,
             verification_namespace: None,
         }
@@ -455,9 +461,18 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
 
-    let created = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    let created = put_channel_instance(
+        &pool,
+        "inst-2",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let original_hash: String =
         sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-2'")
             .fetch_one(&pool)
@@ -470,6 +485,8 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         "inst-2",
         "http",
         &serde_json::json!({"new": true}),
+        None,
+        None,
         None,
         None,
     )
@@ -499,15 +516,26 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
     seed_channel_manifest(&pool, "http").await;
     seed_channel_manifest(&pool, "matrix").await;
 
-    put_channel_instance(&pool, "inst-3", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "inst-3",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let err = put_channel_instance(
         &pool,
         "inst-3",
         "matrix",
         &serde_json::json!({}),
+        None,
+        None,
         None,
         None,
     )
@@ -531,9 +559,18 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
 ) {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    let created = put_channel_instance(&pool, "inst-4", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    let created = put_channel_instance(
+        &pool,
+        "inst-4",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let ChannelInstancePutOutcome::Created {
         credential: original,
     } = created
@@ -574,9 +611,18 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
 async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    put_channel_instance(&pool, "inst-5", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "inst-5",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let role_id: uuid::Uuid =
         sqlx::query_scalar("INSERT INTO role (name) VALUES ('ceiling-role-1') RETURNING id")
@@ -621,9 +667,18 @@ async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
 async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    put_channel_instance(&pool, "inst-6", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "inst-6",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let role_id: uuid::Uuid =
         sqlx::query_scalar("INSERT INTO role (name) VALUES ('ceiling-role-2') RETURNING id")
@@ -685,8 +740,10 @@ async fn put_channel_instance_persists_verification_credential_and_namespace() {
         "slack-1",
         "slack",
         &serde_json::json!({}),
+        None,
         Some("slack-prod-signing-secret"),
         Some("T0123456"),
+        None,
     )
     .await
     .unwrap();
@@ -709,9 +766,18 @@ async fn put_channel_instance_with_no_verification_fields_leaves_them_null() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
 
-    put_channel_instance(&pool, "http-1", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "http-1",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let got = get_channel_instance(&pool, "http-1")
         .await
@@ -736,8 +802,10 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         "slack-1",
         "slack",
         &serde_json::json!({}),
+        None,
         Some("shared-secret"),
         Some("T1"),
+        None,
     )
     .await
     .unwrap();
@@ -747,8 +815,10 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         "slack-2",
         "slack",
         &serde_json::json!({}),
+        None,
         Some("shared-secret"),
         Some("T2"),
+        None,
     )
     .await
     .unwrap_err();
@@ -772,9 +842,18 @@ async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
     seed_channel_manifest(&pool, "http").await;
 
     for id in ["http-null-1", "http-null-2", "http-null-3"] {
-        put_channel_instance(&pool, id, "http", &serde_json::json!({}), None, None)
-            .await
-            .unwrap();
+        put_channel_instance(
+            &pool,
+            id,
+            "http",
+            &serde_json::json!({}),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     }
 
     for id in ["http-null-1", "http-null-2", "http-null-3"] {
@@ -1005,4 +1084,134 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
         deadline_seconds: 604801,
     });
     assert!(put_tool(&pool, &bad).await.is_err());
+}
+
+/// Forgejo #18/#20 (migration 0040): a channel manifest with no `image` and
+/// no `features` stores NULLs and reads them back as `None`.
+#[tokio::test]
+async fn channel_manifest_without_image_or_features_round_trips() {
+    let (pool, _c) = test_pool().await;
+    let m = ChannelManifest {
+        image: None,
+        features: None,
+        ..a_channel("bare")
+    };
+    put_channel(&pool, &m).await.unwrap();
+    let fetched = get_channel(&pool, "bare").await.unwrap().unwrap();
+    assert_eq!(fetched, m);
+    assert_eq!(fetched.image, None);
+    assert_eq!(fetched.features, None);
+}
+
+/// Migration 0040 keeps the shape check on `image` when it is present.
+#[tokio::test]
+async fn channel_manifest_image_shape_is_still_checked_when_present() {
+    let (pool, _c) = test_pool().await;
+    let m = ChannelManifest {
+        image: Some("ghcr.io/x:latest".to_string()),
+        ..a_channel("badimg")
+    };
+    assert!(put_channel(&pool, &m).await.is_err());
+}
+
+/// Forgejo #5 (migration 0041): `ceiling_role` round-trips, an update
+/// replaces it (including back to None), and the FK refuses an unknown role.
+#[tokio::test]
+async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    sqlx::query("INSERT INTO role (id, name) VALUES (gen_random_uuid(), 'my-cap')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cfg = serde_json::json!({});
+    put_channel_instance(
+        &pool,
+        "inst-cap",
+        "http",
+        &cfg,
+        Some("my-cap"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let got = get_channel_instance(&pool, "inst-cap")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.ceiling_role.as_deref(), Some("my-cap"));
+
+    put_channel_instance(&pool, "inst-cap", "http", &cfg, None, None, None, None)
+        .await
+        .unwrap();
+    let got = get_channel_instance(&pool, "inst-cap")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.ceiling_role, None, "a PUT is a full replace");
+
+    let err = put_channel_instance(
+        &pool,
+        "inst-bad",
+        "http",
+        &cfg,
+        Some("no-such-role"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .map(|d| d.code().as_deref() == Some("23503"))
+            .unwrap_or(false),
+        "got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn channel_instance_oidc_override_round_trips_and_clears() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    let o = serde_json::json!({"issuer":"https://i","audience":"a","jwks_url":"http://j"});
+    put_channel_instance(
+        &pool,
+        "oidc-1",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        Some(&o),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kubeclaw_store::registry::channel_instance_oidc(&pool, "oidc-1")
+            .await
+            .unwrap(),
+        Some(o)
+    );
+    put_channel_instance(
+        &pool,
+        "oidc-1",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kubeclaw_store::registry::channel_instance_oidc(&pool, "oidc-1")
+            .await
+            .unwrap(),
+        None
+    );
 }

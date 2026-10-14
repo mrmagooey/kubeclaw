@@ -2,11 +2,25 @@
 use crate::ids::PrincipalId;
 use sqlx::PgPool;
 
+/// `seed_admin` found `username` already taken. A typed error (carried inside
+/// the returned `anyhow::Error`; recover it with `downcast_ref`) so the CLI can
+/// give it its own exit code and `--if-missing` can treat it as success.
+#[derive(Debug)]
+pub struct AdminAlreadyExists(pub String);
+
+impl std::fmt::Display for AdminAlreadyExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "admin user '{}' already exists; not changed", self.0)
+    }
+}
+
+impl std::error::Error for AdminAlreadyExists {}
+
 /// Creates the local admin account: a `user` row with an argon2 password
 /// hash, a `('local', username)` identity link, and an `admin` role bound
-/// to that user granting `admin` on `admin:*`. Fails if `username` is
-/// already taken -- re-seeding never silently resets an existing admin's
-/// password.
+/// to that user granting `admin` on `admin:*`. Fails with
+/// [`AdminAlreadyExists`] if `username` is already taken -- re-seeding never
+/// silently resets an existing admin's password.
 ///
 /// `Argon2::default()` is Argon2id with RFC 9106's low-memory recommended
 /// params (19 MiB, 2 iterations, 1 lane). That is deliberately conservative
@@ -34,7 +48,7 @@ pub async fn seed_admin(
     .bind(&password_hash)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| anyhow::anyhow!("admin user '{username}' already exists"))?;
+    .ok_or_else(|| AdminAlreadyExists(username.to_string()))?;
 
     sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('local', $1, $2)")
         .bind(username)
@@ -73,4 +87,19 @@ pub async fn seed_admin(
 
     tx.commit().await?;
     Ok(PrincipalId(user_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_already_exists_names_the_user_and_is_recoverable_from_anyhow() {
+        let e: anyhow::Error = AdminAlreadyExists("root".into()).into();
+        assert_eq!(
+            e.to_string(),
+            "admin user 'root' already exists; not changed"
+        );
+        assert!(e.downcast_ref::<AdminAlreadyExists>().is_some());
+    }
 }

@@ -479,6 +479,7 @@ fn zz_teardown_deletes_the_capability_namespace() -> Result<()> {
         Ok(())
     })();
     let _ = psql_scalar(&format!("DELETE FROM role WHERE name = '{ROLE}'"));
+    // Teardown of the admin this test seeded, not a seed.
     let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{ADMIN}'"#));
     let _ = kubectl(&[
         "delete",

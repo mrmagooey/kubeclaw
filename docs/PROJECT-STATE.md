@@ -878,7 +878,7 @@ and `kubeclaw-admin audit authz` now read back the `authz_audit` rows
 `SqlPolicyEngine::authorize` has always written (audit finding N3):
 filters on `user` (resolved to a principal, 404 if unknown), `verdict`,
 `resource` (exact match) and `since` (RFC3339, inclusive lower bound),
-newest-first, keyset-paginated via `before_id` (no offset). Read-only, so
+newest-first, keyset-paginated (`limit`, opaque `cursor`; answers `{items, next_cursor}`, no offset). Read-only, so
 no escalation guard -- but it IS gated behind its own admin grant, same as
 every other `admin:*` route, since a read here exposes other principals'
 activity, unlike a config-only list route.

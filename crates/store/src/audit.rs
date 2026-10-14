@@ -26,6 +26,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AuditRow {
     pub id: i64,
+    /// `None` for a row with no principal (e.g. a refused exchange of an unknown token).
+    pub principal: Option<Uuid>,
     pub principal_username: Option<String>,
     pub resource: String,
     pub verb: String,
@@ -57,7 +59,7 @@ pub async fn list_authz_audit(
     limit: i64,
 ) -> anyhow::Result<Vec<AuditRow>> {
     let rows = sqlx::query_as(
-        r#"SELECT a.id, u.username AS principal_username, a.resource, a.verb,
+        r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal
@@ -101,6 +103,31 @@ pub async fn insert_audit(
     .bind(verdict)
     .bind(reason)
     .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A failed or throttled `POST /authenticate` (forgejo #2). There is no
+/// verified principal, so `principal` is NULL and the attempted username goes
+/// in `reason` (control characters replaced, cut to 64 chars) beside the
+/// source IP; `class` is `bad_credentials` or `throttled`. Never the password.
+pub async fn insert_login_failure_audit(
+    pool: &PgPool,
+    class: &str,
+    username: &str,
+    ip: &str,
+) -> anyhow::Result<()> {
+    let username: String = username
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at) \
+         VALUES (NULL, 'admin', 'admin:login', 'deny', $1, now())",
+    )
+    .bind(format!("{class} username={username} ip={ip}"))
     .execute(pool)
     .await?;
     Ok(())

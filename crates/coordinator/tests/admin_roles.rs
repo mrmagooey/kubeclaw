@@ -413,7 +413,7 @@ async fn basic_crud_404s_and_list_and_delete() {
         .json()
         .await
         .unwrap();
-    let names: Vec<&str> = list
+    let names: Vec<&str> = list["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -1195,4 +1195,200 @@ async fn attested_ceiling_put_succeeds_but_delete_is_refused_with_409() {
         .await
         .unwrap();
     assert!(del.status().is_success(), "{}", del.status());
+}
+
+/// Forgejo #5: deleting a role that a channel instance names as its
+/// `ceiling_role` is a 409 naming the instance (not a 500 from the FK), and
+/// the role survives; once the instance stops naming it the delete works.
+#[tokio::test]
+async fn deleting_a_role_named_as_an_instance_ceiling_role_is_409_naming_the_instance() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "role-inuse-admin", "correct-horse-battery-41").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "role-inuse-admin",
+        "correct-horse-battery-41",
+    )
+    .await;
+
+    let create = client
+        .put(format!("http://{addr}/admin/roles/inuse-cap"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, credential_mode, verification) \
+         VALUES ('http', 'brokered', 'none')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, ceiling_role) \
+         VALUES ('inst-inuse', 'http', '{}'::jsonb, 'inuse-cap')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/roles/inuse-cap"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    let text = refused.text().await.unwrap();
+    assert!(
+        text.contains("inst-inuse"),
+        "must name the instance: {text}"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM role WHERE name = 'inuse-cap'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the role must survive a refused delete");
+
+    sqlx::query("UPDATE channel_instance SET ceiling_role = NULL WHERE id = 'inst-inuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ok = client
+        .delete(format!("http://{addr}/admin/roles/inuse-cap"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// forgejo #13: a role holding only `read admin:roles` can list and get
+/// roles but cannot create one; the 403 names the grant AND the verb.
+#[tokio::test]
+async fn read_only_roles_operator_can_list_but_not_mutate() {
+    let (pool, _c) = test_pool().await;
+    let ro = seed_local_user(&pool, "ro-operator", "correct-horse-battery-30").await;
+    grant(&pool, &ro, "read", "admin:roles").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "ro-operator", "correct-horse-battery-30").await;
+
+    let list = client
+        .get(format!("http://{addr}/admin/roles"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), reqwest::StatusCode::OK);
+
+    let put = client
+        .put(format!("http://{addr}/admin/roles/nope"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: Value = put.json().await.unwrap();
+    assert_eq!(body["required_permission"], "admin:roles");
+    assert_eq!(body["required_verb"], "admin");
+
+    let del = client
+        .delete(format!("http://{addr}/admin/roles/nope"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+/// Admin implies Read: an `admin admin:roles` holder (no separate read
+/// grant) can still list; a principal with no grant gets a 403 naming `read`.
+#[tokio::test]
+async fn admin_grant_implies_read_and_no_grant_names_the_read_verb() {
+    let (pool, _c) = test_pool().await;
+    let adm = seed_local_user(&pool, "adm-only", "correct-horse-battery-31").await;
+    grant(&pool, &adm, "admin", "admin:roles").await;
+    let none = seed_local_user(&pool, "no-grants", "correct-horse-battery-32").await;
+    let _ = none;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let t1 = login(&client, addr, "adm-only", "correct-horse-battery-31").await;
+    let t2 = login(&client, addr, "no-grants", "correct-horse-battery-32").await;
+
+    let ok = client
+        .get(format!("http://{addr}/admin/roles"))
+        .bearer_auth(&t1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    let denied = client
+        .get(format!("http://{addr}/admin/roles"))
+        .bearer_auth(&t2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["required_verb"], "read");
+}
+
+/// forgejo #23: an unknown `admin:<x>` grant (verb admin or read) is a 400
+/// whose message lists the canonical names; `admin:*` and canonical names pass.
+#[tokio::test]
+async fn put_rejects_unknown_admin_resources_and_accepts_canonical_ones() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "typo-admin", "correct-horse-battery-33").await;
+    grant(&pool, &principal, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "typo-admin", "correct-horse-battery-33").await;
+
+    for verb in ["admin", "read"] {
+        let resp = client
+            .put(format!("http://{addr}/admin/roles/typo-{verb}"))
+            .bearer_auth(&token)
+            .json(&json!({"permissions": [{"verb": verb, "resource": "admin:channel-instances"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{verb}");
+        let body: Value = resp.json().await.unwrap();
+        let msg = body["message"].as_str().unwrap();
+        assert!(
+            msg.contains("admin:channel_instances") && msg.contains("admin:channel_tokens"),
+            "{msg}"
+        );
+        assert_eq!(body["field"], "permissions[0].resource");
+    }
+    // the old hyphenated spelling is no longer valid either
+    let old = client
+        .put(format!("http://{addr}/admin/roles/old-spelling"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "admin", "resource": "admin:channel-tokens"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let good = client
+        .put(format!("http://{addr}/admin/roles/canonical"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [
+            {"verb": "admin", "resource": "admin:channel_tokens"},
+            {"verb": "read", "resource": "admin:*"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(good.status().is_success(), "{}", good.status());
 }

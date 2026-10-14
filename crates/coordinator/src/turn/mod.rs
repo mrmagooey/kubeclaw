@@ -52,6 +52,9 @@ pub struct TurnContext {
     /// Spec 5.1: where this turn came from. `origin.direct` is true only for a turn built from an Inbound the adapter declared DIRECT;
     /// scheduled turns and task follow-ups use the default (not direct). Per-user service credentials are minted only when it is true.
     pub origin: crate::secrets::resolve::TurnOrigin,
+    /// The admitting Inbound's `native_identity`, as the adapter supplied it; stored on the user message row for `History`.
+    /// `None` for turns no Inbound started (schedules, task follow-ups).
+    pub native_identity: Option<String>,
 }
 
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
@@ -258,6 +261,10 @@ pub struct TurnDeps {
     /// that case, and a `signed_payload` presented with no verifier
     /// configured is treated as unverifiable, never as absent.
     pub oidc: Option<Arc<crate::auth::OidcVerifier>>,
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when set. A per-instance `oidc` override carrying this audience would make
+    /// a channel ID token a valid admin login, so `oidc_verifier_for_instance` fails closed on one (the PUT refuses
+    /// it too; this catches a row written before the admin audience was configured).
+    pub admin_oidc_audience: Option<String>,
     /// The verifier for `Inbound.signed_payload` when it carries a Matrix
     /// event_id (spec §4, M2d Task 4). `None` when this deployment has no
     /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` configured -- a channel whose
@@ -1239,12 +1246,13 @@ async fn run_turn_body(
             // content at all, so this only ever surfaced once a shape-checking
             // fake (this task's `reference/fake-llm`) sat on the other end of
             // a real `AnthropicProvider` call.
-            let id = append_message(
+            let id = kubeclaw_store::conversation::append_message_from(
                 &deps.pool,
                 ctx.conversation,
                 "user",
                 &serde_json::json!(text),
                 None,
+                ctx.native_identity.as_deref(),
             )
             .await?;
             current_message_id = Some(id);
@@ -1273,6 +1281,7 @@ async fn run_turn_body(
                 &serde_json::json!(blocks),
                 &ctx.channel_instance,
                 &shas,
+                ctx.native_identity.as_deref(),
             )
             .await
             .map_err(|e| {
@@ -2358,6 +2367,7 @@ mod claims_site_tests {
             live_turns: Default::default(),
             turn_control: Default::default(),
             oidc: None,
+            admin_oidc_audience: None,
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),
@@ -2366,6 +2376,7 @@ mod claims_site_tests {
 
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
+            native_identity: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(principal),

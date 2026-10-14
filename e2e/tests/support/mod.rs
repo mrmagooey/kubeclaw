@@ -317,6 +317,40 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     Ok(keyring)
 }
 
+/// Makes sure the coordinator is listening, for tests that only need it up and
+/// never called `bring_up_broker_and_coordinator` themselves. `cluster-up.sh`
+/// deliberately does not wait for the coordinator/broker (the broker-signing-key
+/// Secret does not exist until that helper creates it), so a binary that runs
+/// first after cluster-up would otherwise hit a coordinator that never binds.
+/// Idempotent per process, and a no-op when the coordinator is already Ready so
+/// it never restarts a control plane another test brought up.
+pub fn ensure_control_plane() -> Result<()> {
+    use std::sync::OnceLock;
+    static DONE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    DONE.get_or_init(|| {
+        // A failed probe must fail the ensure with its real cause, never read as "not ready".
+        let ready = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "deployment",
+            "coordinator",
+            "-o",
+            "jsonpath={.status.readyReplicas}",
+        ])
+        .map_err(|e| format!("could not read the coordinator's readyReplicas: {e:#}"))?;
+        // An empty value is kubectl's real answer for zero ready replicas; >= 1 tolerates a surge rollout.
+        if ready.trim().parse::<u32>().unwrap_or(0) >= 1 {
+            return Ok(());
+        }
+        bring_up_broker_and_coordinator()
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+    })
+    .clone()
+    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+}
+
 /// Waits for `deployment/<name>`'s rollout to report success AND for
 /// exactly one pod matching `label_selector` to remain -- `rollout status`
 /// alone only guarantees the NEW ReplicaSet is available, not that the OLD
@@ -1375,7 +1409,9 @@ impl PortForward {
             if Instant::now() >= deadline {
                 bail!(
                     "HARNESS_BROKEN: kubectl port-forward to {namespace}/svc/{service}:{remote_port} never \
-                     accepted a local connection on 127.0.0.1:{local_port}"
+                     accepted a local connection on 127.0.0.1:{local_port} (if this is the \
+                     coordinator, it may not be up: call support::ensure_control_plane() or \
+                     bring_up_broker_and_coordinator() first)"
                 );
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -1438,6 +1474,8 @@ pub fn channel_http_binary() -> Result<std::path::PathBuf> {
 pub struct ChannelHttpProcess {
     child: std::process::Child,
     pub http_addr: String,
+    /// The adapter's stdout (where `tracing_subscriber::fmt` writes), so tests can assert on its log lines.
+    log_path: std::path::PathBuf,
     /// A12: kept alive for the life of the process -- `child` holds
     /// `KUBECLAW_BLOB_BASE_URL` pointed at this port-forward's local port,
     /// so dropping it early would break every attachment upload the
@@ -1481,13 +1519,16 @@ impl ChannelHttpProcess {
 
         let http_port = free_port();
         let http_addr = format!("127.0.0.1:{http_port}");
+        let log_path = std::env::temp_dir().join(format!("channel-http-{http_port}.log"));
+        let log_file = std::fs::File::create(&log_path)
+            .context("failed to create the channel-http adapter log file")?;
         let mut cmd = Command::new(binary);
         cmd.env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
             .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
             .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
             .env("KUBECLAW_HTTP_BIND", &http_addr)
             .env("KUBECLAW_BLOB_BASE_URL", &blob_base_url)
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(log_file))
             .stderr(Stdio::null());
         for (k, v) in extra_env {
             cmd.env(k, v);
@@ -1507,6 +1548,7 @@ impl ChannelHttpProcess {
                     return Ok(ChannelHttpProcess {
                         child,
                         http_addr,
+                        log_path,
                         _blob_pf: blob_pf,
                     });
                 }
@@ -1516,6 +1558,11 @@ impl ChannelHttpProcess {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Everything the adapter has logged so far, ANSI colour codes stripped.
+    pub fn log(&self) -> String {
+        strip_ansi_codes(&std::fs::read_to_string(&self.log_path).unwrap_or_default())
     }
 }
 
@@ -1660,24 +1707,45 @@ pub fn mint_workload_token_via_cli(
 }
 
 /// Runs the real `kubeclaw-store seed` operator CLI locally against
-/// `database_url` to create (or, on a second consecutive e2e run, notice
-/// the pre-existing) local admin account. Callers that need this test to
-/// pass twice in a row without recreating the cluster must delete any
-/// prior row for `username` first -- this function does not do that
-/// itself, matching `seed_admin`'s own refusal to silently reset an
-/// existing admin's password.
+/// `database_url` to create the local admin account. An existing admin makes
+/// it fail (exit 3). Callers whose admin has a fixed password and is not
+/// mutated by the test should use [`seed_local_admin_if_missing`] instead;
+/// only a caller that needs a genuinely fresh row deletes it first.
 pub fn seed_local_admin(database_url: &str, username: &str, password: &str) -> Result<()> {
+    seed_local_admin_with(database_url, username, password, false)
+}
+
+/// As [`seed_local_admin`], but an already-existing admin is left unchanged
+/// (`kubeclaw-store seed --if-missing`) instead of failing with exit 3.
+pub fn seed_local_admin_if_missing(
+    database_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    seed_local_admin_with(database_url, username, password, true)
+}
+
+fn seed_local_admin_with(
+    database_url: &str,
+    username: &str,
+    password: &str,
+    if_missing: bool,
+) -> Result<()> {
     let binary = store_binary()?;
-    let out = Command::new(&binary)
-        .args([
-            "--database-url",
-            database_url,
-            "seed",
-            "--admin-username",
-            username,
-            "--admin-password",
-            password,
-        ])
+    let mut cmd = Command::new(&binary);
+    cmd.args([
+        "--database-url",
+        database_url,
+        "seed",
+        "--admin-username",
+        username,
+        "--admin-password",
+        password,
+    ]);
+    if if_missing {
+        cmd.arg("--if-missing");
+    }
+    let out = cmd
         .output()
         .context("failed to spawn kubeclaw-store seed")?;
     if !out.status.success() {
@@ -1743,6 +1811,21 @@ pub struct MintedChannelToken {
     _pg_pf: PortForward,
 }
 
+/// `POST /admin/channel-tokens` requires `workload` to be an existing channel instance. Makes sure a bare instance row
+/// exists for the duration of a mint (it is only checked at mint time) and removes it afterwards if this call created it,
+/// so a type delete or a fixture teardown is never blocked by a leftover instance. Returns whether it created one.
+pub fn ensure_channel_instance_row(id: &str, channel_type: &str) -> Result<bool> {
+    let n = psql_scalar(&format!(
+        "WITH ins AS (INSERT INTO channel_instance (id, type, config) VALUES ('{id}', '{channel_type}', '{{}}'::jsonb) \
+         ON CONFLICT (id) DO NOTHING RETURNING id) SELECT count(*) FROM ins"
+    ))?;
+    Ok(n.trim() == "1")
+}
+
+pub fn drop_channel_instance_row(id: &str) {
+    let _ = psql_scalar(&format!("DELETE FROM channel_instance WHERE id = '{id}'"));
+}
+
 /// Mints a channel adapter's workload token through the real admin surface
 /// end to end -- port-forward to postgres, idempotent reseed of a local
 /// admin (`admin_username`/`admin_password`), port-forward to the
@@ -1772,13 +1855,9 @@ pub fn mint_channel_token_via_cli(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    // Idempotent re-seed: `kubeclaw-store seed` refuses to reset an existing
-    // admin's password (by design), so a second consecutive run of the
-    // calling test must clear any row a prior run left behind first.
-    psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
-    ))?;
-    seed_local_admin(&database_url, admin_username, admin_password)
+    // Idempotent re-seed: `--if-missing` leaves an admin a prior run created
+    // untouched (same fixed password per caller), so no SQL delete is needed.
+    seed_local_admin_if_missing(&database_url, admin_username, admin_password)
         .context("seeding the local admin used to mint a channel token")?;
 
     let coordinator_pf = PortForward::start("coordinator", 9002)?;
@@ -1799,7 +1878,8 @@ pub fn mint_channel_token_via_cli(
         "kubeclaw-e2e-channel-token-{workload}-{}",
         std::process::id()
     ));
-    let (ok, _out, stderr) = run_admin_cli(
+    let created_instance = ensure_channel_instance_row(workload, channel_type)?;
+    let mint_result = run_admin_cli(
         &admin_binary,
         &admin_addr,
         &[
@@ -1819,7 +1899,11 @@ pub fn mint_channel_token_via_cli(
             out_path.to_str().unwrap(),
         ],
         None,
-    )?;
+    );
+    if created_instance {
+        drop_channel_instance_row(workload);
+    }
+    let (ok, _out, stderr) = mint_result?;
     if !ok {
         let _ = std::fs::remove_file(&out_path);
         bail!("minting {workload:?}'s token via channel-token mint failed: {stderr}");
@@ -1956,6 +2040,7 @@ impl WebhookProcess {
         let child = Command::new(binary)
             .env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
             .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
+            .env("KUBECLAW_CHANNEL_TYPE", "slack")
             .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
             .env("KUBECLAW_HTTP_BIND", &http_addr)
             .stdout(Stdio::null())
@@ -2104,6 +2189,67 @@ pub fn wait_for_log_line(deployment: &str, needle: &str, budget: Duration) -> Re
 /// rejects any token whose `iss` claim disagrees with this string.
 pub const DEX_ISSUER: &str = "http://dex.kubeclaw-e2e.svc.cluster.local:5556";
 pub const OIDC_CLIENT_ID: &str = "kubeclaw-web";
+/// dex.yaml's second static client: the ADMIN audience (`KUBECLAW_ADMIN_OIDC_AUDIENCE`).
+pub const ADMIN_OIDC_CLIENT_ID: &str = "kubeclaw-admin";
+pub const ADMIN_OIDC_CLIENT_SECRET: &str = "kubeclaw-admin-secret-e2e";
+pub const ADMIN_OIDC_REDIRECT_URI: &str = "http://localhost/admin-callback";
+pub const WEB_OIDC_CLIENT_SECRET: &str = "kubeclaw-web-secret-e2e";
+pub const WEB_OIDC_REDIRECT_URI: &str =
+    "http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback";
+
+/// Mints an ID token for `client_id` straight from Dex (authorization code
+/// flow with the client secret, no PKCE, driven by hand with redirects off),
+/// so a test can hold a token for either audience without channel-web.
+/// `client` must have redirects disabled.
+pub fn dex_id_token(
+    client: &reqwest::blocking::Client,
+    dex_local_base: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+) -> Result<String> {
+    let enc = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let auth_url = format!(
+        "{dex_local_base}/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&state=e2e",
+        enc(client_id),
+        enc(redirect_uri),
+        enc("openid email"),
+    );
+    let hop1 = follow_redirect(client, &auth_url)?;
+    let hop2 = follow_redirect(client, &rewrite_location(&hop1, dex_local_base))?;
+    let hop3 = follow_redirect(client, &rewrite_location(&hop2, dex_local_base))?;
+    let code = hop3
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix("code="))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("Dex's final redirect carried no code: {hop3}"))?;
+    let resp = client
+        .post(format!("{dex_local_base}/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+        ])
+        .send()
+        .context("POST dex /token failed")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().context("parsing dex /token response")?;
+    body["id_token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("dex /token ({status}) returned no id_token: {body:?}"))
+}
 
 /// POSTs `/message` to channel-web, retrying a `503 coordinator link down`
 /// briefly. channel-web's readiness probe is a bare TCP check on its own
@@ -2692,17 +2838,15 @@ pub struct AdminSession {
 }
 
 pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
+    ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    // Same idempotent-rerun convention as the existing copies (tunnel.rs):
-    // a prior run may have left this user behind; a failed DELETE is not fatal.
-    let _ = psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{username}'"#
-    ));
-    seed_local_admin(&database_url, username, password)?;
+    // Idempotent re-run: a prior run may have left this admin behind (fixed
+    // password per caller), so `--if-missing` rather than a SQL delete.
+    seed_local_admin_if_missing(&database_url, username, password)?;
     let admin_pf = PortForward::start("coordinator", 9002)?;
     let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
     let binary = admin_cli_binary()?;

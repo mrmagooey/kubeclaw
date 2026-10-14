@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
-    ChannelServiceImpl, IDENTITY_NEEDS_RELINK_CODE, NOTHING_TO_CANCEL_CODE, SETUP_FAILED_CODE,
+    ChannelServiceImpl, IDENTITY_NEEDS_RELINK_CODE, NOTHING_TO_CANCEL_CODE,
 };
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, FakeLlm, RegistryOutboundSink};
@@ -240,6 +240,34 @@ impl H {
         .expect("no OutboundEnd within 10 s")
     }
 
+    /// A replay the coordinator drops is answered with Start (origin REPLY) + End `duplicate_delivery` on its turn, and
+    /// nothing more: no turn ran, no other reply.
+    pub async fn expect_duplicate(&mut self, d: Duration) {
+        let start = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let m = self
+                    .stream
+                    .message()
+                    .await
+                    .expect("stream must not error")
+                    .expect("stream must not end");
+                if let Some(coordinator_msg::Payload::OutboundStart(s)) = m.payload {
+                    return s;
+                }
+            }
+        })
+        .await
+        .expect("no OutboundStart for the replay within 10 s");
+        assert_eq!(
+            start.origin,
+            kubeclaw_proto::channel::OutboundOrigin::OriginReply as i32
+        );
+        let end = self.end().await;
+        assert_eq!(end.turn_id, start.turn_id);
+        assert_eq!(end.error.expect("coded").code, "duplicate_delivery");
+        self.expect_silence(d).await;
+    }
+
     /// Proves ABSENCE: nothing at all (no Start, no End) arrives within `d`. Callers pair it with a positive control.
     pub async fn expect_silence(&mut self, d: Duration) {
         match tokio::time::timeout(d, self.stream.message()).await {
@@ -315,6 +343,7 @@ async fn spawn(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -344,7 +373,7 @@ async fn connect(
     tx.send(ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance.into(),
-            channel_type: "device".into(),
+            channel_type: format!("{instance}-type"),
             version: "0.0.0".into(),
             features: Some(Features {
                 max_message_bytes: 65_536,
@@ -357,7 +386,14 @@ async fn connect(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(cred).unwrap());
-    (tx, client.session(req).await.unwrap().into_inner())
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    // A good Register is answered with `Registered` first; consume it so callers see only turn frames.
+    let first = stream.message().await.unwrap().expect("Registered");
+    assert!(matches!(
+        first.payload,
+        Some(coordinator_msg::Payload::Registered(_))
+    ));
+    (tx, stream)
 }
 
 /// An unlinked sender on an attested instance is ANONYMOUS (no tools); a linked one resolves to its principal (tools). The
@@ -396,7 +432,7 @@ async fn a_signed_payload_on_an_attested_channel_is_rejected_and_the_same_messag
     let e = h.end().await;
     assert_eq!(
         e.error.as_ref().map(|x| x.code.as_str()),
-        Some(SETUP_FAILED_CODE)
+        Some("identity_invalid")
     );
     assert!(e
         .error
@@ -430,7 +466,7 @@ async fn a_duplicate_delivery_on_an_attested_channel_starts_exactly_one_turn() {
     h.send(H::inb(ACI_A, "c-dup", "same", "hi")).await;
     assert!(h.end().await.error.is_none());
     h.send(H::inb(ACI_A, "c-dup", "same", "hi")).await;
-    h.expect_silence(Duration::from_millis(800)).await;
+    h.expect_duplicate(Duration::from_millis(800)).await;
     assert_eq!(
         h.user_messages("c-dup").await,
         1,
@@ -581,7 +617,7 @@ async fn an_over_long_or_malformed_fingerprint_is_refused_not_truncated() {
         .await;
         assert_eq!(
             h.end().await.error.map(|e| e.code),
-            Some(SETUP_FAILED_CODE.to_string()),
+            Some("identity_invalid".to_string()),
             "{n}"
         );
         assert_eq!(
@@ -1063,11 +1099,11 @@ async fn redelivery_of_the_code_and_of_yes_produces_no_second_reply() {
     h.send(dm(ACI_A, "dm-1", "same-code", &code)).await;
     assert!(h.end().await.text.starts_with("This will link"));
     h.send(dm(ACI_A, "dm-1", "same-code", &code)).await; // at-least-once redelivery, same idempotency key
-    h.expect_silence(Duration::from_millis(600)).await;
+    h.expect_duplicate(Duration::from_millis(600)).await;
     h.send(dm(ACI_A, "dm-1", "same-yes", "YES")).await;
     assert_eq!(h.end().await.text, "This account is now linked.");
     h.send(dm(ACI_A, "dm-1", "same-yes", "YES")).await;
-    h.expect_silence(Duration::from_millis(600)).await; // no spurious link_code_refused after a success
+    h.expect_duplicate(Duration::from_millis(600)).await; // no spurious link_code_refused after a success
     assert_eq!(link_count(&h).await, 1);
 }
 

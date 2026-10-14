@@ -95,7 +95,7 @@ impl Env {
             .send()
             .await
             .unwrap();
-        (r.status().as_u16(), r.text().await.unwrap_or_default())
+        flat_put(r.status().as_u16(), r.text().await.unwrap_or_default())
     }
     async fn get(&self, name: &str) -> (u16, String) {
         let r = self
@@ -108,7 +108,7 @@ impl Env {
             .send()
             .await
             .unwrap();
-        (r.status().as_u16(), r.text().await.unwrap_or_default())
+        flat(r.status().as_u16(), r.text().await.unwrap_or_default())
     }
     async fn epoch(&self, name: &str) -> Option<i32> {
         sqlx::query_scalar(r#"SELECT token_epoch FROM "user" WHERE username = $1"#)
@@ -392,8 +392,8 @@ async fn a_disabled_principal_stays_disabled_and_the_put_says_so_until_it_is_ena
     let (s, text) = e.put("docs_index", &ext("docs_index")).await;
     assert_eq!(s, 200);
     assert_eq!(
-        serde_json::from_str::<Value>(&text).unwrap(),
-        json!({"warnings": [warning]})
+        serde_json::from_str::<Value>(&text).unwrap()["warnings"],
+        json!([warning])
     );
     let status: String =
         sqlx::query_scalar(r#"SELECT status FROM "user" WHERE username = 'svc:docs_index'"#)
@@ -512,7 +512,7 @@ impl Env {
             .send()
             .await
             .unwrap();
-        (r.status().as_u16(), r.text().await.unwrap_or_default())
+        flat(r.status().as_u16(), r.text().await.unwrap_or_default())
     }
 }
 
@@ -995,7 +995,7 @@ impl Env {
             .send()
             .await
             .unwrap();
-        (r.status().as_u16(), r.text().await.unwrap_or_default())
+        flat_put(r.status().as_u16(), r.text().await.unwrap_or_default())
     }
     async fn put_role(&self, name: &str, permissions: Value) -> u16 {
         self.client
@@ -1017,7 +1017,7 @@ impl Env {
             .send()
             .await
             .unwrap();
-        (r.status().as_u16(), r.text().await.unwrap_or_default())
+        flat(r.status().as_u16(), r.text().await.unwrap_or_default())
     }
 }
 
@@ -1164,4 +1164,32 @@ async fn re_creating_a_deleted_capability_name_inherits_no_grants_so_the_guard_h
     // Delete retires the principal and deletes its bindings, so a re-creation by the registrar is not an inheritance.
     let (s, body) = e.put_as(&reg, "docs_index", &ext("docs_index")).await;
     assert_eq!(s, 201, "{body}");
+}
+
+/// `flat` for a capability PUT: it answers with the stored manifest (covered by `admin_item_routes.rs` and `admin_registry.rs`);
+/// these tests only care whether anything was flagged, so a manifest body without `warnings` is flattened to the old "empty
+/// body" signal.
+fn flat_put(status: u16, text: String) -> (u16, String) {
+    if status < 300 {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if v.is_object() && v.get("warnings").is_none() {
+                return (status, String::new());
+            }
+        }
+    }
+    flat(status, text)
+}
+
+/// Admin errors are JSON (`{"code","message"}`, forgejo #22); these tests pin the human `message`, so flatten a
+/// non-2xx JSON error body to it. Success bodies pass through untouched.
+fn flat(status: u16, text: String) -> (u16, String) {
+    if status >= 400 {
+        if let Some(m) = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+        {
+            return (status, m);
+        }
+    }
+    (status, text)
 }

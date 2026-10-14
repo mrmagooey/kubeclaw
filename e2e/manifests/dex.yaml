@@ -35,6 +35,10 @@ data:
       skipApprovalScreen: true
       responseTypes: ["code"]
     enablePasswordDB: false
+    # Issue #25: a short-lived ID token lets identity.rs wait out `exp` (+ the verifier's 60 s leeway) and prove the
+    # adapter sees `identity_expired`. Every other test logs in fresh and finishes well inside 3 minutes (plus the verifier's 60 s leeway).
+    expiry:
+      idTokens: "3m"
     staticClients:
     - id: kubeclaw-web
       # Matches the `oidc-client-secret` key cluster-up.sh seeds into the
@@ -45,6 +49,14 @@ data:
       redirectURIs:
       - 'http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback'
       name: 'KubeClaw Web (e2e)'
+    # The ADMIN audience (#12): admin OIDC login accepts only tokens minted
+    # for this client, never the channel client's. The e2e test drives the
+    # authorization-code flow by hand and never follows this redirect.
+    - id: kubeclaw-admin
+      secret: kubeclaw-admin-secret-e2e
+      redirectURIs:
+      - 'http://localhost/admin-callback'
+      name: 'KubeClaw Admin (e2e)'
     connectors:
     - type: mockCallback
       id: mock

@@ -20,7 +20,7 @@ path = "src/bin/nonconforming_identity_stub.rs"
 kubeclaw-proto = { path = "../../crates/proto" }
 tonic = "0.12"
 tokio = { version = "1", features = ["full"] }
-# "net" is needed by TcpListenerStream, used by run_channel_suite_on to
+# "net" is needed by TcpListenerStream, used by the run_channel_suite_* entry points to
 # serve a pre-bound listener instead of racing to rebind by port number.
 tokio-stream = { version = "0.1", features = ["net"] }
 anyhow = "1"

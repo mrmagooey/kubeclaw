@@ -79,7 +79,7 @@ fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration)
         Duration::from_millis(300),
         || {
             let listed = admin.json(&["turn", "list"])?;
-            let queued = listed["turns"]
+            let queued = listed
                 .as_array()
                 .map(|ts| {
                     ts.iter()
@@ -247,9 +247,9 @@ fn another_identitys_cancel_is_refused_the_running_turn_survives_and_then_the_ow
     );
     // The turn survived: the coordinator still lists it running and NOT cancelling.
     let listed = admin.json(&["turn", "list"])?;
-    let row = listed["turns"]
+    let row = listed
         .as_array()
-        .context("turn list has no turns array")?
+        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| {
@@ -280,9 +280,9 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-op"));
     wait_for_new_job(&before, Duration::from_secs(90))?;
     let listed = admin.json(&["turn", "list"])?;
-    let row = listed["turns"]
+    let row = listed
         .as_array()
-        .context("turn list has no turns array")?
+        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| format!("the running turn is not listed: {listed}"))?;
@@ -312,5 +312,49 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         || Ok((audit_count()? == "1").then_some(())),
         || format!("count = {:?}", audit_count()),
     )?;
+    Ok(())
+}
+
+/// #14: replies are bound to their requests by `idempotency_key` (OutboundStart echoes it), so two users'
+/// concurrent requests each get their own reply even though they finish out of order: B's quick reply arrives
+/// while A's long tool turn is still running, and neither body carries the other's text.
+#[test]
+fn two_concurrent_users_replies_are_delivered_to_the_right_requests() -> Result<()> {
+    let _ring = shared_ring();
+    let env = env()?;
+    // B (STRANGER) is an unlinked identity -> the anonymous principal, which quota fails closed for unless the
+    // channel has a funded anonymous llm_turn bucket (same seeding as support/device.rs).
+    psql_scalar(&format!("DELETE FROM quota_bucket WHERE channel_instance_id = '{CHANNEL}' AND principal IS NULL"))?;
+    psql_scalar(&format!("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES (NULL, '{CHANNEL}', 'llm_turn', 1000.0, 1000.0, 10.0, now())"))?;
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    turn_control_configured(&admin)?;
+    let conv_a = unique("conv-corr-a");
+    let conv_b = unique("conv-corr-b");
+    let before = job_names()?;
+
+    let a = env
+        .adapter
+        .say_in_background(NATIVE_USER, &conv_a, LONG_TOOL, &unique("k-ca"));
+    wait_for_new_job(&before, Duration::from_secs(90))?; // A is running, blocked in its tool
+    let b_text = unique("beta");
+    let b = env.adapter.say(
+        STRANGER,
+        &conv_b,
+        &format!("hello {b_text}"),
+        &unique("k-cb"),
+    )?;
+    assert!(
+        !a.is_finished(),
+        "A's 10 s tool was still running when B finished (if not, the cluster is too slow for this test)"
+    );
+    assert!(
+        b.contains(&b_text),
+        "B's reply must answer B's own message, not A's: {b}"
+    );
+    assert!(!b.contains("tool result"), "B received A's reply: {b}");
+
+    let a_text = join_text(a)?;
+    assert!(a_text.contains("tool result"), "{a_text}");
+    assert!(!a_text.contains(&b_text), "A received B's reply: {a_text}");
     Ok(())
 }

@@ -6,7 +6,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use kubeclaw_coordinator::{OidcClaims, OidcVerifier};
+use kubeclaw_coordinator::{OidcClaims, OidcVerifier, OidcVerifyError};
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
@@ -149,7 +149,15 @@ async fn a_token_signed_by_an_unknown_kid_is_rejected() {
         .verify(&unknown)
         .await
         .expect_err("a kid absent from the JWKS must be rejected");
+    assert!(
+        matches!(err, OidcVerifyError::Invalid(_)),
+        "an unknown kid after a successful refetch is the token's fault: {err:?}"
+    );
     assert!(err.to_string().contains("unknown signing key id"));
+    assert!(
+        !err.to_string().contains("kid-b"),
+        "attacker kid must not be echoed"
+    );
 
     // Positive control: the same verifier, same JWKS, accepts a token
     // signed with the kid it DOES publish.
@@ -177,10 +185,11 @@ async fn a_tampered_signature_is_rejected() {
     let tampered_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims_json).unwrap());
     let tampered = format!("{}.{}.{}", parts[0], tampered_payload, parts[2]);
 
-    assert!(
-        verifier.verify(&tampered).await.is_err(),
-        "a payload edited after signing must fail signature verification"
-    );
+    let err = verifier
+        .verify(&tampered)
+        .await
+        .expect_err("a payload edited after signing must fail signature verification");
+    assert!(matches!(err, OidcVerifyError::Invalid(_)), "{err:?}");
     // Positive control: the original, untampered token still verifies.
     assert!(
         verifier.verify(&token).await.is_ok(),
@@ -196,10 +205,17 @@ async fn an_expired_token_is_rejected() {
     let mut expired = good_claims();
     expired.exp = now() - 3600; // well past the 60s leeway
     let expired_token = sign(&private, "kid-a", &expired);
-    assert!(
-        verifier.verify(&expired_token).await.is_err(),
-        "a token whose exp is an hour in the past must be rejected"
-    );
+    let err = verifier
+        .verify(&expired_token)
+        .await
+        .expect_err("a token whose exp is an hour in the past must be rejected");
+    assert!(matches!(err, OidcVerifyError::Expired(_)), "{err:?}");
+
+    // Expiry must not be an oracle: an expired token with a forged signature is plain Invalid.
+    let (other_private, _) = rsa_keypair();
+    let forged = sign(&other_private, "kid-a", &expired);
+    let err = verifier.verify(&forged).await.expect_err("forged");
+    assert!(matches!(err, OidcVerifyError::Invalid(_)), "{err:?}");
 
     // Positive control: the same key, same claims otherwise, a future exp.
     let fresh_token = sign(&private, "kid-a", &good_claims());
@@ -207,6 +223,36 @@ async fn an_expired_token_is_rejected() {
         verifier.verify(&fresh_token).await.is_ok(),
         "control: an unexpired token must verify"
     );
+}
+
+#[tokio::test]
+async fn an_unreachable_or_failing_jwks_is_unavailable_not_invalid() {
+    let (private, _public) = rsa_keypair();
+    let token = sign(&private, "kid-a", &good_claims());
+
+    // Connection refused.
+    let dead = OidcVerifier::new(
+        ISSUER.to_string(),
+        AUDIENCE.to_string(),
+        "http://127.0.0.1:1/jwks.json".to_string(),
+    );
+    let err = dead.verify(&token).await.expect_err("no JWKS");
+    assert!(matches!(err, OidcVerifyError::Unavailable(_)), "{err:?}");
+
+    // The endpoint answers 500.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(JWKS_PATH))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let failing = OidcVerifier::new(
+        ISSUER.to_string(),
+        AUDIENCE.to_string(),
+        format!("{}{}", server.uri(), JWKS_PATH),
+    );
+    let err = failing.verify(&token).await.expect_err("500 JWKS");
+    assert!(matches!(err, OidcVerifyError::Unavailable(_)), "{err:?}");
 }
 
 #[tokio::test]
@@ -328,6 +374,137 @@ async fn a_token_omitting_aud_or_iss_entirely_is_rejected() {
     assert!(
         verifier.verify(&no_iss).await.is_err(),
         "a token with NO iss claim must be rejected, not silently accepted"
+    );
+}
+
+// -- #28: ES256 end to end, kid handling, alg pinned to the JWK --
+
+// P-256 test key (openssl-generated, test-only) and its JWK coordinates.
+const EC_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3bWbcm9HS57dI3n5\nOShm3S9ZDTrDjaOygFjVu+I8P5ShRANCAAQOvPnSKmFmU5SDFrD1SP74bNCtwx7p\noZ/riY5N7sFUIgWfPUuf6rRr1sfcBg9CGQmwVPJ+RZjU4vdUw1SvlZzp\n-----END PRIVATE KEY-----\n";
+const EC_X: &str = "Drz50iphZlOUgxaw9Uj--GzQrcMe6aGf64mOTe7BVCI";
+const EC_Y: &str = "BZ89S5_qtGvWx9wGD0IZCbBU8n5FmNTi91TDVK-VnOk";
+
+fn ec_jwk_json(kid: Option<&str>) -> serde_json::Value {
+    let mut v =
+        serde_json::json!({"kty": "EC", "crv": "P-256", "alg": "ES256", "x": EC_X, "y": EC_Y});
+    if let Some(k) = kid {
+        v["kid"] = k.into();
+    }
+    v
+}
+
+fn sign_es256(kid: Option<&str>) -> String {
+    let key = EncodingKey::from_ec_pem(EC_PEM.as_bytes()).expect("EC encoding key");
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = kid.map(str::to_string);
+    jsonwebtoken::encode(&header, &good_claims(), &key).expect("sign ES256 token")
+}
+
+#[tokio::test]
+async fn an_es256_token_verifies_end_to_end_through_the_jwks_fetch() {
+    let (_server, verifier) = verifier_with_jwks(vec![ec_jwk_json(Some("ec-1"))]).await;
+    let claims = verifier
+        .verify(&sign_es256(Some("ec-1")))
+        .await
+        .expect("an ES256 token signed by a published EC key must verify");
+    assert_eq!(claims.subject, "user-42");
+    // Control: the RS256-signed token for a different key is still refused here.
+    let (other, _) = rsa_keypair();
+    assert!(verifier
+        .verify(&sign(&other, "ec-1", &good_claims()))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_token_without_kid_verifies_only_against_a_single_key_jwks() {
+    let (_server, single) = verifier_with_jwks(vec![ec_jwk_json(Some("ec-1"))]).await;
+    assert!(
+        single.verify(&sign_es256(None)).await.is_ok(),
+        "no kid + exactly one signing key must verify"
+    );
+
+    let (_server2, double) =
+        verifier_with_jwks(vec![ec_jwk_json(Some("ec-1")), ec_jwk_json(Some("ec-2"))]).await;
+    assert!(
+        double.verify(&sign_es256(None)).await.is_err(),
+        "no kid + two keys must be refused"
+    );
+    assert!(
+        double.verify(&sign_es256(Some("ec-1"))).await.is_ok(),
+        "control: the same JWKS verifies a token that names its kid"
+    );
+}
+
+#[tokio::test]
+async fn a_kidless_token_verifies_after_the_idp_rotates_its_sole_key() {
+    let (private_old, public_old) = rsa_keypair();
+    let (server, verifier) = verifier_with_jwks(vec![jwk_json("old", &public_old)]).await;
+    let mut old_header = Header::new(Algorithm::RS256);
+    old_header.kid = None;
+    let pem = |k: &RsaPrivateKey| {
+        EncodingKey::from_rsa_pem(k.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes()).unwrap()
+    };
+    let old_token = jsonwebtoken::encode(&old_header, &good_claims(), &pem(&private_old)).unwrap();
+    assert!(
+        verifier.verify(&old_token).await.is_ok(),
+        "control: pre-rotation kidless token"
+    );
+
+    // The IdP rotates to a single new key; the coordinator's cache is stale.
+    let (private_new, public_new) = rsa_keypair();
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(JWKS_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "keys": [jwk_json("new", &public_new)] })),
+        )
+        .mount(&server)
+        .await;
+    let new_token = jsonwebtoken::encode(&old_header, &good_claims(), &pem(&private_new)).unwrap();
+    assert!(
+        verifier.verify(&new_token).await.is_ok(),
+        "a kidless token signed by the rotated key must verify after one refetch"
+    );
+    // Throttle: a bad kidless token right after must not refetch again.
+    let before = server.received_requests().await.unwrap().len();
+    let bad = jsonwebtoken::encode(&old_header, &good_claims(), &pem(&private_old)).unwrap();
+    assert!(verifier.verify(&bad).await.is_err());
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        before,
+        "refetch is rate-limited"
+    );
+}
+
+#[tokio::test]
+async fn an_hs256_token_forged_with_the_public_key_is_refused_in_a_mixed_kty_jwks() {
+    use hmac::{Hmac, Mac};
+    let (_private, public) = rsa_keypair();
+    let (_server, verifier) =
+        verifier_with_jwks(vec![jwk_json("rsa-1", &public), ec_jwk_json(Some("ec-1"))]).await;
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"rsa-1"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&good_claims()).unwrap());
+    let input = format!("{header}.{payload}");
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&public.n().to_bytes_be()).unwrap();
+    mac.update(input.as_bytes());
+    let forged = format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+    assert!(
+        verifier.verify(&forged).await.is_err(),
+        "HS256 must be refused"
+    );
+
+    let none = format!(
+        "{}.{payload}.",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"rsa-1"}"#)
+    );
+    assert!(
+        verifier.verify(&none).await.is_err(),
+        "alg none must be refused"
     );
 }
 

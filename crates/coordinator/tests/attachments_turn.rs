@@ -154,6 +154,7 @@ fn test_ctx(
     turn_id: &str,
 ) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal,
@@ -238,6 +239,7 @@ fn test_deps_with_window(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -834,6 +836,7 @@ fn workspace_test_deps(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),

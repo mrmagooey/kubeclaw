@@ -295,11 +295,16 @@ fn workload_from_columns(ns: Option<String>, sa: Option<String>) -> Option<Workl
 pub struct ChannelManifest {
     #[serde(rename = "type")]
     pub type_: String,
-    pub image: String,
+    /// Informational and optional (migration 0040): nothing spawns a
+    /// channel image. The digest-pin shape is still checked when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub credential_mode: String,
     pub verification: String,
-    #[serde(default = "default_json_object")]
-    pub features: serde_json::Value,
+    /// Informational and optional (migration 0040): the adapter's
+    /// `Register` frame is authoritative for the runtime feature set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<serde_json::Value>,
     #[serde(default)]
     pub allowed_entries: Vec<String>,
     /// New, nullable (risk 97 gap-closure): the signed_webhook vendor
@@ -832,10 +837,10 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
 
 type ChannelRow = (
     String,
+    Option<String>,
     String,
     String,
-    String,
-    serde_json::Value,
+    Option<serde_json::Value>,
     Vec<String>,
     Option<serde_json::Value>,
 );
@@ -938,6 +943,10 @@ pub struct ChannelInstance {
     #[serde(rename = "type")]
     pub type_: String,
     pub config: serde_json::Value,
+    /// Optional per-instance override of the install-wide unverified /
+    /// attested ceiling role (migration 0041); `None` falls back to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceiling_role: Option<String>,
     /// New, nullable: the per-install signing secret (a broker `Verify`
     /// catalog entry id) and expected namespace value. Both `None` for
     /// every non-signed_webhook instance.
@@ -945,6 +954,10 @@ pub struct ChannelInstance {
     pub verification_credential: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_namespace: Option<String>,
+    /// Optional `{issuer, audience, jwks_url}` override for `oidc_jwt`
+    /// verification on this instance; `None` uses the install-wide verifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<serde_json::Value>,
 }
 
 /// The outcome of `put_channel_instance` (A4): a fresh instance gets a
@@ -1018,8 +1031,10 @@ pub async fn put_channel_instance(
     id: &str,
     type_: &str,
     config: &serde_json::Value,
+    ceiling_role: Option<&str>,
     verification_credential: Option<&str>,
     verification_namespace: Option<&str>,
+    oidc: Option<&serde_json::Value>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1050,12 +1065,14 @@ pub async fn put_channel_instance(
             // its own `rotate_channel_instance_credential`).
             sqlx::query(
                 "UPDATE channel_instance SET config = $2, verification_credential = $3, \
-                 verification_namespace = $4 WHERE id = $1",
+                 verification_namespace = $4, oidc = $5, ceiling_role = $6 WHERE id = $1",
             )
             .bind(id)
             .bind(config)
             .bind(verification_credential)
             .bind(verification_namespace)
+            .bind(oidc)
+            .bind(ceiling_role)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1066,8 +1083,8 @@ pub async fn put_channel_instance(
             let hashed = hash_credential(&credential);
             sqlx::query(
                 "INSERT INTO channel_instance \
-                 (id, type, config, credential_ref, verification_credential, verification_namespace) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
             .bind(id)
             .bind(type_)
@@ -1075,6 +1092,8 @@ pub async fn put_channel_instance(
             .bind(&hashed)
             .bind(verification_credential)
             .bind(verification_namespace)
+            .bind(oidc)
+            .bind(ceiling_role)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1089,21 +1108,39 @@ type ChannelInstanceRow = (
     serde_json::Value,
     Option<String>,
     Option<String>,
+    Option<serde_json::Value>,
+    Option<String>,
 );
 
 fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
-    let (id, type_, config, verification_credential, verification_namespace) = row;
+    let (id, type_, config, verification_credential, verification_namespace, oidc, ceiling_role) =
+        row;
     ChannelInstance {
         id,
         type_,
         config,
+        ceiling_role,
         verification_credential,
         verification_namespace,
+        oidc,
     }
 }
 
 const CHANNEL_INSTANCE_COLUMNS: &str =
-    "id, type, config, verification_credential, verification_namespace";
+    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role";
+
+/// The instance's `oidc` override, `None` when it has none (or does not exist).
+pub async fn channel_instance_oidc(
+    pool: &PgPool,
+    id: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let row: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT oidc FROM channel_instance WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.flatten())
+}
 
 pub async fn get_channel_instance(
     pool: &PgPool,

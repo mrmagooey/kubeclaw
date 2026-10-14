@@ -42,6 +42,15 @@ struct NoopCoordinator;
 #[tonic::async_trait]
 impl ChannelService for NoopCoordinator {
     type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
+
+    async fn history(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::HistoryResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "History is not part of this fake",
+        ))
+    }
     async fn session(
         &self,
         _request: Request<Streaming<kubeclaw_proto::channel::ChannelMsg>>,

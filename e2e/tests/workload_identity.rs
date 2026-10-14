@@ -594,7 +594,7 @@ fn mint_is_refused_a_duplicate_pair_is_409_and_a_wrong_namespace_endpoint_is_400
         &["registry", "get", "capability", "--name", "external2"],
     )?;
     ensure!(
-        !ok && err.contains("not found"),
+        !ok && err.contains("no capability named `external2`"),
         "external2 was not stored (404): ok={ok} {err}"
     );
     let wrong = tmp_json(

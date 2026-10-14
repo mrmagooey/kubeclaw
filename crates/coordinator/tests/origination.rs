@@ -48,6 +48,7 @@ async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context
         .expect("load_or_create_conversation");
 
     let ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal: real_principal,
@@ -115,6 +116,7 @@ async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_contr
     insert_principal_bucket(&pool, principal.0, "schedule_create", 1.0).await;
 
     let ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal,
@@ -897,6 +899,7 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
     )];
 
     let authorized_ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal: authorized,
@@ -925,6 +928,7 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
     );
 
     let unauthorized_ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal: unauthorized,

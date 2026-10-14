@@ -1,5 +1,5 @@
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::StatusCode,
     response::sse::{Event, Sse},
     routing::{get, post},
@@ -7,13 +7,12 @@ use axum::{
 };
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_proto::channel::{
@@ -23,6 +22,8 @@ use kubeclaw_proto::channel::{
 use kubeclaw_proto::channel::{AttachmentRef, Link};
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
+/// Names the instance whose credential is presented on the unary `History` rpc.
+const INSTANCE_HEADER: &str = "x-kubeclaw-channel-instance";
 
 /// A12 (quality fix round): ceiling for one blob upload leg, sized for a
 /// worst-case 5 MiB attachment (`kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES`)
@@ -48,6 +49,8 @@ const ATTACHMENT_UPLOAD_FAILED: &str = "attachment upload failed";
 struct Config {
     coordinator_addr: String,
     instance_id: String,
+    /// Sent as `Register.channel_type`; must equal the instance's registered type.
+    channel_type: String,
     credential_file: String,
     http_bind: String,
     max_message_bytes: u32,
@@ -69,6 +72,8 @@ impl Config {
                 .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
             instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
                 .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
+            channel_type: std::env::var("KUBECLAW_CHANNEL_TYPE")
+                .unwrap_or_else(|_| "http".to_string()),
             credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
                 .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
@@ -110,7 +115,7 @@ impl Config {
     fn register(&self) -> Register {
         Register {
             instance_id: self.instance_id.clone(),
-            channel_type: "http".to_string(),
+            channel_type: self.channel_type.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: Some(Features {
                 streaming: self.declare_streaming,
@@ -454,20 +459,23 @@ impl From<&Config> for Declared {
     }
 }
 
-/// Binds a coordinator turn_id to the HTTP request that triggered it. The
-/// coordinator may answer with OutboundStart -> N x OutboundChunk ->
-/// OutboundEnd, or with a bare OutboundEnd (S6.1: a non-streaming reply is
-/// one buffered OutboundEnd). Either way the *first* message carrying a given
-/// turn_id claims the oldest still-unbound waiter.
-// ponytail: single global FIFO queue assumes the coordinator answers turns
-// in the order Inbound was sent -- true for one bidi stream serving one
-// channel instance. Upgrade to conversation_ref-keyed binding if the
-// coordinator ever pipelines turns out of order.
+/// Binds a coordinator turn_id to the HTTP request that triggered it. The coordinator answers each Inbound with an
+/// OutboundStart (echoing the Inbound's `idempotency_key`, origin REPLY) -> N x OutboundChunk -> OutboundEnd, so a
+/// reply is bound to its waiting request BY KEY, never by arrival order. A Start with origin UNSOLICITED (a task
+/// follow-up, a scheduled turn) never claims a waiter: its turn is remembered as unclaimed and its End is recorded.
+/// Only a Start with origin UNSPECIFIED (a coordinator that predates the field) or a message for a turn whose Start
+/// was never seen falls back to the legacy rule of claiming the oldest waiter.
 #[derive(Default)]
 struct TurnBinder {
-    waiting: Mutex<VecDeque<mpsc::Sender<TurnEvent>>>,
+    /// Requests awaiting their reply, oldest first, with the idempotency_key each sent.
+    waiting: Mutex<VecDeque<(String, mpsc::Sender<TurnEvent>)>>,
+    /// Turns whose Start was seen but matched no waiter (UNSOLICITED, or a REPLY whose request is gone).
+    unclaimed: Mutex<HashSet<String>>,
     bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
     unsolicited: Mutex<VecDeque<Unsolicited>>,
+    /// Messages sent but not yet answered by an `OutboundEnd`, with the sender's channel: replayed with the SAME
+    /// idempotency_key after a reconnect (guide section 3), so a coordinator that dropped mid-turn still sees them.
+    inflight: Mutex<HashMap<String, (Inbound, mpsc::Sender<TurnEvent>, std::time::Instant)>>,
 }
 
 /// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
@@ -483,19 +491,120 @@ struct Unsolicited {
     error: Option<String>,
 }
 
+/// Replay buffer bounds (see `TurnBinder::track_inflight` / `expire_inflight`).
+const INFLIGHT_CAP: usize = 256;
+const INFLIGHT_TTL: Duration = Duration::from_secs(5 * 60);
+
 impl TurnBinder {
-    fn register_waiter(&self, tx: mpsc::Sender<TurnEvent>) {
-        self.waiting.lock().unwrap().push_back(tx);
+    /// Bounded: at `INFLIGHT_CAP` entries the oldest is evicted (and logged), so an adapter whose coordinator
+    /// never answers cannot grow this without limit.
+    fn track_inflight(&self, idempotency_key: &str, inbound: Inbound, tx: mpsc::Sender<TurnEvent>) {
+        let mut inflight = self.inflight.lock().unwrap();
+        if inflight.len() >= INFLIGHT_CAP && !inflight.contains_key(idempotency_key) {
+            let oldest = inflight
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                tracing::warn!(idempotency_key = %k, "in-flight replay buffer full: evicting the oldest unanswered message");
+                inflight.remove(&k);
+            }
+        }
+        inflight.insert(
+            idempotency_key.to_string(),
+            (inbound, tx, std::time::Instant::now()),
+        );
     }
 
+    /// Drops unanswered messages older than `max_age` (they are no longer replayed).
+    fn expire_inflight(&self, max_age: Duration) {
+        self.inflight.lock().unwrap().retain(|k, (_, _, at)| {
+            let keep = at.elapsed() <= max_age;
+            if !keep {
+                tracing::warn!(idempotency_key = %k, "dropping an unanswered message from the replay buffer: too old");
+            }
+            keep
+        });
+    }
+
+    fn untrack_inflight(&self, idempotency_key: &str) {
+        self.inflight.lock().unwrap().remove(idempotency_key);
+    }
+
+    /// The unanswered messages to resend on a new session, each with its waiter re-registered so the replay's
+    /// reply (a new turn id) reaches the original request.
+    fn replay_inflight(&self) -> Vec<Inbound> {
+        self.expire_inflight(INFLIGHT_TTL);
+        let inflight = self.inflight.lock().unwrap();
+        let mut waiting = self.waiting.lock().unwrap();
+        inflight
+            .iter()
+            .map(|(key, (inbound, tx, _))| {
+                waiting.retain(|(k, _)| k != key);
+                waiting.push_back((key.clone(), tx.clone()));
+                inbound.clone()
+            })
+            .collect()
+    }
+
+    fn register_waiter(&self, idempotency_key: &str, tx: mpsc::Sender<TurnEvent>) {
+        self.waiting
+            .lock()
+            .unwrap()
+            .push_back((idempotency_key.to_string(), tx));
+    }
+
+    /// Handles an `OutboundStart`: a REPLY binds `turn_id` to the waiter that sent `idempotency_key`; an
+    /// UNSOLICITED one (or a REPLY matching no waiter) binds nothing and marks the turn unclaimed.
+    fn on_start(&self, turn_id: &str, idempotency_key: &str, origin: i32) {
+        use kubeclaw_proto::channel::OutboundOrigin;
+        if origin == OutboundOrigin::OriginUnspecified as i32 {
+            // Legacy coordinator: no correlation fields, arrival order is all there is.
+            self.resolve(turn_id);
+            return;
+        }
+        let mut bound = self.bound.lock().unwrap();
+        if bound.contains_key(turn_id) {
+            return;
+        }
+        let claimed = if origin == OutboundOrigin::OriginReply as i32 && !idempotency_key.is_empty()
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting
+                .iter()
+                .position(|(k, _)| k == idempotency_key)
+                .and_then(|i| waiting.remove(i))
+        } else {
+            None
+        };
+        match claimed {
+            Some((_, tx)) => {
+                bound.insert(turn_id.to_string(), tx);
+            }
+            None => {
+                self.unclaimed.lock().unwrap().insert(turn_id.to_string());
+            }
+        }
+    }
+
+    /// The waiter bound to `turn_id`. An unclaimed turn resolves to nothing. A turn never announced by a Start
+    /// (a coordinator that sends a bare End) falls back to claiming the oldest waiter.
     fn resolve(&self, turn_id: &str) -> Option<mpsc::Sender<TurnEvent>> {
         let mut bound = self.bound.lock().unwrap();
         if let Some(tx) = bound.get(turn_id) {
             return Some(tx.clone());
         }
-        let tx = self.waiting.lock().unwrap().pop_front()?;
+        if self.unclaimed.lock().unwrap().contains(turn_id) {
+            return None;
+        }
+        let (_, tx) = self.waiting.lock().unwrap().pop_front()?;
         bound.insert(turn_id.to_string(), tx.clone());
         Some(tx)
+    }
+
+    /// Forgets an unclaimed turn once its End has been handled.
+    fn forget_unclaimed(&self, turn_id: &str) {
+        self.unclaimed.lock().unwrap().remove(turn_id);
     }
 
     fn record_unsolicited(&self, turn_id: String, text: String, error: Option<String>) {
@@ -518,10 +627,21 @@ impl TurnBinder {
         self.bound.lock().unwrap().remove(turn_id);
     }
 
+    /// Handles an End carrying `duplicate_delivery` (guide: never render it). It answers a RESEND of a message the
+    /// coordinator already has, so it must not complete the waiter (the original turn's real reply is still
+    /// coming, under its own turn id) nor be cached as the reply: just forget the duplicate's own turn.
+    fn on_duplicate_end(&self, turn_id: &str) {
+        self.release(turn_id);
+        self.forget_unclaimed(turn_id);
+    }
+
     /// Removes a waiter that will never be served (a `POST /cancel` that timed out), so a stale
     /// entry cannot claim a LATER turn's first message from the FIFO.
     fn forget_waiter(&self, tx: &mpsc::Sender<TurnEvent>) {
-        self.waiting.lock().unwrap().retain(|w| !w.same_channel(tx));
+        self.waiting
+            .lock()
+            .unwrap()
+            .retain(|(_, w)| !w.same_channel(tx));
     }
 }
 
@@ -565,13 +685,13 @@ async fn post_cancel(
     Json(req): Json<CancelRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
-    state.turns.register_waiter(tx.clone());
+    let cancel = build_cancel(&req.conversation, &req.user);
+    state
+        .turns
+        .register_waiter(&cancel.idempotency_key, tx.clone());
     state
         .outbox_tx
-        .send(Outbox::Inbound(Box::new(build_cancel(
-            &req.conversation,
-            &req.user,
-        ))))
+        .send(Outbox::Inbound(Box::new(cancel)))
         .await
         .map_err(|_| {
             state.turns.forget_waiter(&tx);
@@ -665,6 +785,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/cancel", post(post_cancel))
         .route("/healthz", get(healthz))
         .route("/unsolicited", get(get_unsolicited))
+        .route("/history", get(get_history))
         .with_state(state)
 }
 
@@ -680,6 +801,89 @@ async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json:
         .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
         .collect();
     Json(serde_json::json!({ "ends": ends }))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    conversation: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    limit: u32,
+}
+
+/// The HTTP status a `History` rpc failure is reported with.
+fn history_status(code: tonic::Code) -> StatusCode {
+    match code {
+        tonic::Code::NotFound => StatusCode::NOT_FOUND,
+        tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn history_json(r: kubeclaw_proto::channel::HistoryResponse) -> serde_json::Value {
+    let messages: Vec<serde_json::Value> = r
+        .messages
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "role": m.role,
+                "text": m.text,
+                "ts": m.ts,
+                "native_identity": m.native_identity,
+                "attachments": m.attachments.into_iter().map(|a| serde_json::json!({
+                    "uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "messages": messages, "next_before": r.next_before })
+}
+
+/// `GET /history?conversation=<ref>&before=&limit=`: reads the transcript back over the coordinator's `History` rpc, using
+/// this adapter's own credential (re-read from the file each call, like `connect_once`).
+///
+/// UNAUTHENTICATED test vehicle: it returns the full transcript of any conversation of this instance to any caller. It exists so
+/// the e2e suite can observe `History`; never expose this adapter's port to untrusted peers.
+async fn get_history(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let bad_gateway = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, "{what}");
+        (StatusCode::BAD_GATEWAY, what.to_string())
+    };
+    let credential = std::fs::read_to_string(&state.cfg.credential_file)
+        .map_err(|e| bad_gateway("reading the channel credential failed", &e))?
+        .trim()
+        .to_string();
+    let channel = coordinator_endpoint(&state.cfg.coordinator_addr)
+        .map_err(|e| bad_gateway("coordinator address is invalid", &e))?
+        .connect()
+        .await
+        .map_err(|e| bad_gateway("connecting to the coordinator failed", &e))?;
+    let mut req = Request::new(kubeclaw_proto::channel::HistoryRequest {
+        conversation_ref: q.conversation,
+        before: q.before,
+        limit: q.limit,
+    });
+    let md = req.metadata_mut();
+    md.insert(
+        CRED_HEADER,
+        MetadataValue::try_from(credential.as_str())
+            .map_err(|e| bad_gateway("the channel credential is not valid metadata", &e))?,
+    );
+    md.insert(
+        INSTANCE_HEADER,
+        MetadataValue::try_from(state.cfg.instance_id.as_str())
+            .map_err(|e| bad_gateway("the instance id is not valid metadata", &e))?,
+    );
+    match ChannelServiceClient::new(channel).history(req).await {
+        Ok(r) => Ok(Json(history_json(r.into_inner()))),
+        Err(s) => Err((history_status(s.code()), s.message().to_string())),
+    }
 }
 
 async fn post_message(
@@ -732,7 +936,9 @@ async fn post_message(
     }
 
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
-    state.turns.register_waiter(tx);
+    state
+        .turns
+        .register_waiter(&req.idempotency_key, tx.clone());
 
     let inbound = build_inbound(
         &req.conversation,
@@ -742,10 +948,14 @@ async fn post_message(
         attachment_refs,
     );
     state
+        .turns
+        .track_inflight(&req.idempotency_key, inbound.clone(), tx);
+    state
         .outbox_tx
         .send(Outbox::Inbound(Box::new(inbound)))
         .await
         .map_err(|_| {
+            state.turns.untrack_inflight(&req.idempotency_key);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "coordinator link down".to_string(),
@@ -798,6 +1008,7 @@ async fn post_message(
                         },
                     );
                     turns.release(&turn_id);
+                    turns.untrack_inflight(&idem);
                     let _ = outbox_tx
                         .send(Outbox::Ack(Ack {
                             turn_id: turn_id.clone(),
@@ -838,10 +1049,16 @@ async fn post_message(
 
 // ---------- coordinator link ----------
 
+fn is_duplicate_delivery(e: &kubeclaw_proto::channel::OutboundEnd) -> bool {
+    e.error
+        .as_ref()
+        .is_some_and(|err| err.code == "duplicate_delivery")
+}
+
 async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
-            turns.resolve(&s.turn_id);
+            turns.on_start(&s.turn_id, &s.idempotency_key, s.origin);
         }
         Some(coordinator_msg::Payload::OutboundChunk(c)) => {
             if let Some(tx) = turns.resolve(&c.turn_id) {
@@ -849,6 +1066,10 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             }
         }
         Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            if is_duplicate_delivery(&e) {
+                turns.on_duplicate_end(&e.turn_id);
+                return;
+            }
             let error = e.error.map(|err| format!("{err:?}"));
             if let Some(tx) = turns.resolve(&e.turn_id) {
                 let _ = tx
@@ -871,8 +1092,12 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                     })
                     .await;
             } else {
+                turns.forget_unclaimed(&e.turn_id);
                 turns.record_unsolicited(e.turn_id, e.text, error);
             }
+        }
+        Some(coordinator_msg::Payload::Registered(r)) => {
+            tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
         }
         // Presence has no HTTP representation (no typing indicator on this
         // surface).
@@ -894,6 +1119,147 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
 // across reconnects unchanged.
 type SharedOutboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Outbox>>>;
 
+/// Client-side liveness settings for the coordinator link (guide section 3).
+/// The coordinator never closes a healthy idle stream itself; a half-open path
+/// (NAT drop, killed route) is only ever detected by these client pings.
+struct LinkTuning {
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
+    keep_alive_while_idle: bool,
+    tcp_keepalive: Duration,
+    connect_timeout: Duration,
+}
+
+const LINK_TUNING: LinkTuning = LinkTuning {
+    keep_alive_interval: Duration::from_secs(15),
+    keep_alive_timeout: Duration::from_secs(10),
+    keep_alive_while_idle: true,
+    tcp_keepalive: Duration::from_secs(60),
+    connect_timeout: Duration::from_secs(10),
+};
+
+/// The ONLY place a coordinator endpoint is built.
+fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
+    Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
+        .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
+        .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
+        .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
+        .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
+        .connect_timeout(LINK_TUNING.connect_timeout))
+}
+
+#[cfg(test)]
+mod link_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_values_are_the_documented_ones() {
+        assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
+        assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
+        assert!(LINK_TUNING.keep_alive_while_idle);
+        assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
+        assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
+        assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
+        assert!(coordinator_endpoint("not a uri").is_err());
+    }
+}
+
+/// "Connected" is reported only once the coordinator's `Registered` frame has
+/// arrived: a rejected credential surfaces as UNAUTHENTICATED on the first
+/// read, after `session()` already returned Ok, so stream-open proves nothing.
+/// `registered` additionally remembers that the session got that far, so the
+/// reconnect loop can reset its backoff even when the session later dies on a
+/// keepalive failure (an `Err`).
+#[derive(Default)]
+struct LinkState {
+    connected: std::sync::atomic::AtomicBool,
+    registered: std::sync::atomic::AtomicBool,
+}
+
+impl LinkState {
+    const fn new() -> Self {
+        Self {
+            connected: std::sync::atomic::AtomicBool::new(false),
+            registered: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn observe(&self, msg: &CoordinatorMsg) {
+        if matches!(msg.payload, Some(coordinator_msg::Payload::Registered(_))) {
+            self.connected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.registered
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!("connected to the coordinator");
+        }
+    }
+    fn closed(&self) {
+        self.connected
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether the session that just ended saw `Registered`; clears the mark.
+    fn take_registered(&self) -> bool {
+        self.registered
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+static LINK: LinkState = LinkState::new();
+
+/// Clears `LINK`'s connected flag when the session future ends or is dropped.
+struct ClosedOnDrop;
+
+impl Drop for ClosedOnDrop {
+    fn drop(&mut self) {
+        LINK.closed();
+    }
+}
+
+#[cfg(test)]
+mod link_state_tests {
+    use super::*;
+
+    fn registered() -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::Registered(Default::default())),
+        }
+    }
+
+    #[test]
+    fn connected_only_after_registered() {
+        let s = LinkState::default();
+        assert!(!s.is_connected());
+        s.observe(&CoordinatorMsg { payload: None });
+        assert!(
+            !s.is_connected(),
+            "stream open / other frames are not Registered"
+        );
+        assert!(!s.take_registered());
+        s.observe(&registered());
+        assert!(s.is_connected());
+        s.closed();
+        assert!(!s.is_connected());
+        assert!(s.take_registered(), "closing must not forget Registered");
+        assert!(!s.take_registered(), "take clears the mark");
+    }
+
+    #[test]
+    fn dropping_the_guard_clears_connected() {
+        LINK.observe(&registered());
+        assert!(LINK.is_connected());
+        drop(ClosedOnDrop);
+        assert!(!LINK.is_connected());
+        LINK.take_registered();
+    }
+}
+
 async fn connect_once(
     cfg: &Config,
     outbox_rx: SharedOutboxRx,
@@ -903,17 +1269,22 @@ async fn connect_once(
         .trim()
         .to_string();
 
-    let channel = TonicChannel::from_shared(cfg.coordinator_addr.clone())?
+    let channel = coordinator_endpoint(&cfg.coordinator_addr)?
         .connect()
         .await?;
     let mut client = ChannelServiceClient::new(channel);
 
     let register = cfg.register();
+    let replay_turns = turns.clone();
     let outbound = async_stream::stream! {
         // Register MUST be the first message on every (re)connect, before
         // any Inbound -- it's the only way the coordinator learns our
         // instance_id, channel_type and declared Features.
         yield ChannelMsg { payload: Some(channel_msg::Payload::Register(register)) };
+        // Replay what the previous session never got a reply for, with the same idempotency_keys.
+        for inbound in replay_turns.replay_inflight() {
+            yield ChannelMsg { payload: Some(channel_msg::Payload::Inbound(inbound)) };
+        }
         let mut rx = outbox_rx.lock().await;
         while let Some(item) = rx.recv().await {
             yield match item {
@@ -928,7 +1299,11 @@ async fn connect_once(
         .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
 
     let mut inbound = client.session(req).await?.into_inner();
+    // `Session` returning Ok proves nothing: a rejected credential arrives
+    // as UNAUTHENTICATED from the first read. Connected = `Registered` seen.
+    let _closed = ClosedOnDrop;
     while let Some(msg) = inbound.message().await? {
+        LINK.observe(&msg);
         dispatch(msg, &turns, &Declared::from(cfg)).await;
     }
     Ok(())
@@ -946,7 +1321,8 @@ async fn run_channel_link(cfg: Config, outbox_rx: mpsc::Receiver<Outbox>, turns:
         if let Err(e) = &outcome {
             tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
         }
-        let (delay, next) = backoff_step(&outcome, backoff);
+        let registered = LINK.take_registered();
+        let (delay, next) = backoff_step(&outcome, backoff, registered);
         tokio::time::sleep(delay).await;
         backoff = next;
     }
@@ -965,8 +1341,12 @@ const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(2);
 fn backoff_step(
     outcome: &Result<(), Box<dyn std::error::Error + Send + Sync>>,
     backoff: Duration,
+    registered: bool,
 ) -> (Duration, Duration) {
     let delay = match outcome {
+        // A session that got as far as `Registered` was healthy, however it
+        // ended (clean close or keepalive failure): start over from the floor.
+        _ if registered => MIN_BACKOFF,
         Ok(()) => MIN_BACKOFF,
         Err(e)
             if e.downcast_ref::<tonic::Status>()
@@ -1028,6 +1408,37 @@ async fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn history_statuses_and_json_shape() {
+        assert_eq!(history_status(tonic::Code::NotFound), StatusCode::NOT_FOUND);
+        assert_eq!(
+            history_status(tonic::Code::InvalidArgument),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            history_status(tonic::Code::Unauthenticated),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            history_status(tonic::Code::Internal),
+            StatusCode::BAD_GATEWAY
+        );
+        let j = history_json(kubeclaw_proto::channel::HistoryResponse {
+            messages: vec![kubeclaw_proto::channel::HistoryMessage {
+                id: "7".into(),
+                role: "user".into(),
+                text: "hi".into(),
+                ts: 5,
+                native_identity: "U1".into(),
+                attachments: vec![],
+            }],
+            next_before: "m7".into(),
+        });
+        assert_eq!(j["messages"][0]["text"], "hi");
+        assert_eq!(j["messages"][0]["native_identity"], "U1");
+        assert_eq!(j["next_before"], "m7");
+    }
+
     // ---- G5a cancel ----
 
     #[test]
@@ -1056,13 +1467,13 @@ mod tests {
         let (tx2, _rx2) = mpsc::channel::<TurnEvent>(1);
         // Positive control: without forgetting, the FIFO head claims the first message.
         let kept = TurnBinder::default();
-        kept.register_waiter(tx1.clone());
-        kept.register_waiter(tx2.clone());
+        kept.register_waiter("k1", tx1.clone());
+        kept.register_waiter("k2", tx2.clone());
         assert!(kept.resolve("t").unwrap().same_channel(&tx1));
         // A waiter that will never be served (a cancel that timed out) is removed.
         let binder = TurnBinder::default();
-        binder.register_waiter(tx1.clone());
-        binder.register_waiter(tx2.clone());
+        binder.register_waiter("k1", tx1.clone());
+        binder.register_waiter("k2", tx2.clone());
         binder.forget_waiter(&tx1);
         assert!(binder.resolve("t").unwrap().same_channel(&tx2));
     }
@@ -1120,11 +1531,11 @@ mod tests {
         let long = Duration::from_secs(16);
         // Control: same starting point, only the status code differs.
         assert_eq!(
-            backoff_step(&failed(tonic::Status::unavailable("x")), long).0,
+            backoff_step(&failed(tonic::Status::unavailable("x")), long, false).0,
             long
         );
         assert_eq!(
-            backoff_step(&failed(tonic::Status::unauthenticated("x")), long).0,
+            backoff_step(&failed(tonic::Status::unauthenticated("x")), long, false).0,
             MAX_AUTH_BACKOFF
         );
     }
@@ -1133,7 +1544,7 @@ mod tests {
         let mut backoff = MIN_BACKOFF;
         (0..8)
             .map(|_| {
-                let (delay, next) = backoff_step(&outcome(), backoff);
+                let (delay, next) = backoff_step(&outcome(), backoff, false);
                 backoff = next;
                 delay.as_millis() as u64
             })
@@ -1158,7 +1569,23 @@ mod tests {
 
     #[test]
     fn a_clean_close_resets_the_backoff() {
-        assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF).0, MIN_BACKOFF);
+        assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF, false).0, MIN_BACKOFF);
+    }
+
+    #[test]
+    fn a_session_that_registered_resets_the_backoff_even_if_it_then_errored() {
+        let (delay, next) = backoff_step(
+            &failed(tonic::Status::unavailable("keepalive")),
+            MAX_BACKOFF,
+            true,
+        );
+        assert_eq!(delay, MIN_BACKOFF);
+        assert_eq!(next, MIN_BACKOFF * 2);
+        // Control: the same error without Registered keeps growing.
+        assert_eq!(
+            backoff_step(&failed(tonic::Status::unavailable("x")), MAX_BACKOFF, false).0,
+            MAX_BACKOFF
+        );
     }
 
     #[test]
@@ -1355,6 +1782,7 @@ mod tests {
         Config {
             coordinator_addr: "http://127.0.0.1:1".to_string(), // never dialled by these tests
             instance_id: instance_id.to_string(),
+            channel_type: "http".to_string(),
             credential_file: credential_file.to_string_lossy().to_string(),
             http_bind: "127.0.0.1:0".to_string(),
             max_message_bytes: 65_536,
@@ -1652,10 +2080,60 @@ mod tests {
     }
 
     #[test]
+    fn the_replay_buffer_is_capped_and_expires_old_entries() {
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
+        for i in 0..=INFLIGHT_CAP {
+            binder.track_inflight(&format!("k{i}"), Inbound::default(), tx.clone());
+        }
+        {
+            let inflight = binder.inflight.lock().unwrap();
+            assert_eq!(inflight.len(), INFLIGHT_CAP);
+            assert!(!inflight.contains_key("k0"), "the oldest entry was evicted");
+            assert!(inflight.contains_key(&format!("k{INFLIGHT_CAP}")));
+        }
+        binder.expire_inflight(Duration::ZERO);
+        assert!(
+            binder.inflight.lock().unwrap().is_empty(),
+            "expired entries are gone"
+        );
+        assert!(binder.replay_inflight().is_empty());
+    }
+
+    #[test]
+    fn an_unanswered_message_is_replayed_with_its_key_and_its_replay_reply_reaches_the_original_waiter(
+    ) {
+        use kubeclaw_proto::channel::OutboundOrigin;
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel(4);
+        binder.register_waiter("k1", tx.clone());
+        let inbound = Inbound {
+            idempotency_key: "k1".into(),
+            text: "hi".into(),
+            ..Default::default()
+        };
+        binder.track_inflight("k1", inbound.clone(), tx.clone());
+        // The first session: a Start binds the waiter to a turn that never ends.
+        binder.on_start("cut-off", "k1", OutboundOrigin::OriginReply as i32);
+        assert!(binder.resolve("cut-off").is_some());
+        // After the reconnect the message is replayed, unchanged, and its waiter is back.
+        let replay = binder.replay_inflight();
+        assert_eq!(replay, vec![inbound]);
+        binder.on_start("replayed", "k1", OutboundOrigin::OriginReply as i32);
+        assert!(
+            binder.resolve("replayed").unwrap().same_channel(&tx),
+            "the replay's reply reaches the original request"
+        );
+        // Once answered it is not replayed again.
+        binder.untrack_inflight("k1");
+        assert!(binder.replay_inflight().is_empty());
+    }
+
+    #[test]
     fn turn_binder_binds_on_first_sight_regardless_of_message_kind() {
         let binder = TurnBinder::default();
         let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
-        binder.register_waiter(tx);
+        binder.register_waiter("k", tx);
         // Simulates a coordinator that skips OutboundStart and sends only
         // OutboundEnd: the first sighting of "turn-9" must still claim the
         // sole registered waiter.
@@ -1770,7 +2248,7 @@ mod tests {
         ] {
             let binder = TurnBinder::default();
             let (tx, mut rx) = mpsc::channel(4);
-            binder.register_waiter(tx);
+            binder.register_waiter("k", tx);
             dispatch(end(), &binder, &declared).await;
             match rx.recv().await {
                 Some(TurnEvent::Done {
@@ -1863,7 +2341,7 @@ mod tests {
         );
         // Positive control: with a waiter registered the End goes to the waiter and is NOT recorded.
         let (tx, mut rx) = mpsc::channel(4);
-        binder.register_waiter(tx);
+        binder.register_waiter("k", tx);
         dispatch(end_msg("t-asked", "answer"), &binder, &declared).await;
         assert!(matches!(rx.recv().await, Some(TurnEvent::Done { .. })));
         assert_eq!(
@@ -1908,6 +2386,160 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({"ends": [{"turn_id": "t-1", "text": "hello", "error": "boom"}]})
+        );
+    }
+
+    // ---- #14: bind replies by idempotency_key, never by arrival order ----
+
+    fn start_msg(
+        turn: &str,
+        key: &str,
+        origin: kubeclaw_proto::channel::OutboundOrigin,
+    ) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundStart(
+                kubeclaw_proto::channel::OutboundStart {
+                    turn_id: turn.into(),
+                    conversation_ref: "c".into(),
+                    idempotency_key: key.into(),
+                    origin: origin as i32,
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn replies_bind_to_the_request_with_their_key_even_when_they_arrive_out_of_order() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        binder.register_waiter("key-a", tx_a);
+        binder.register_waiter("key-b", tx_b);
+        // B's turn is announced first: arrival order would hand it to A.
+        dispatch(start_msg("t-b", "key-b", OriginReply), &binder, &declared).await;
+        dispatch(start_msg("t-a", "key-a", OriginReply), &binder, &declared).await;
+        dispatch(end_msg("t-b", "for b"), &binder, &declared).await;
+        dispatch(end_msg("t-a", "for a"), &binder, &declared).await;
+        match rx_a.recv().await {
+            Some(TurnEvent::Done { text, .. }) => assert_eq!(text, "for a"),
+            _ => panic!("A expected its own reply"),
+        }
+        match rx_b.recv().await {
+            Some(TurnEvent::Done { text, .. }) => assert_eq!(text, "for b"),
+            _ => panic!("B expected its own reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsolicited_start_never_claims_a_waiting_request() {
+        use kubeclaw_proto::channel::OutboundOrigin::{OriginReply, OriginUnsolicited};
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        binder.register_waiter("key-a", tx);
+        // A follow-up arrives while A's request is still waiting: it must not steal A's slot.
+        dispatch(
+            start_msg("t-followup", "", OriginUnsolicited),
+            &binder,
+            &declared,
+        )
+        .await;
+        dispatch(
+            end_msg("t-followup", "background result"),
+            &binder,
+            &declared,
+        )
+        .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the waiter was not given the follow-up"
+        );
+        let seen = binder.unsolicited_snapshot();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].text, "background result");
+        // The waiter is still there for its real reply.
+        dispatch(start_msg("t-a", "key-a", OriginReply), &binder, &declared).await;
+        dispatch(end_msg("t-a", "answer"), &binder, &declared).await;
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Done { text, .. }) if text == "answer"));
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_delivery_end_never_completes_the_waiter_and_leaves_the_original_binding() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        binder.register_waiter("replayed", tx.clone());
+        binder.track_inflight("replayed", Inbound::default(), tx);
+        // The original turn T1 is running; the link blips and the message is replayed.
+        dispatch(start_msg("t1", "replayed", OriginReply), &binder, &declared).await;
+        assert_eq!(binder.replay_inflight().len(), 1);
+        // The coordinator answers the resend with the duplicate pair.
+        dispatch(start_msg("t2", "replayed", OriginReply), &binder, &declared).await;
+        let end = CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: "t2".into(),
+                    error: Some(kubeclaw_proto::channel::Error {
+                        code: "duplicate_delivery".into(),
+                        message: "duplicate delivery ignored".into(),
+                    }),
+                    ..Default::default()
+                },
+            )),
+        };
+        dispatch(end, &binder, &declared).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the duplicate End is not delivered as the reply"
+        );
+        assert!(
+            !binder.bound.lock().unwrap().contains_key("t2"),
+            "T2's binding is released"
+        );
+        // The real reply still lands on the original request.
+        let real = CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: "t1".into(),
+                    text: "real reply".into(),
+                    ..Default::default()
+                },
+            )),
+        };
+        dispatch(real, &binder, &declared).await;
+        match rx.recv().await {
+            Some(TurnEvent::Done { text, error, .. }) => {
+                assert_eq!(text, "real reply");
+                assert!(error.is_none());
+            }
+            _ => panic!("expected Done"),
+        }
+    }
+
+    #[test]
+    fn a_reply_start_with_no_matching_waiter_claims_nobody_elses() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel::<TurnEvent>(1);
+        binder.register_waiter("key-a", tx);
+        binder.on_start("t-x", "key-other", OriginReply as i32);
+        assert!(binder.resolve("t-x").is_none());
+        assert!(
+            binder.resolve("t-y").is_some(),
+            "key-a's waiter is untouched (legacy bare-End fallback)"
         );
     }
 }

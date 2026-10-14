@@ -231,6 +231,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix: None,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -244,6 +245,7 @@ fn turn_ctx(
     turn_id: &str,
 ) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: conv,
         principal,

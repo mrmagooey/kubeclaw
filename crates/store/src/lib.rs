@@ -2,6 +2,7 @@ mod ids;
 mod seed;
 mod text;
 
+pub mod api_key;
 pub mod attachment;
 pub mod audit;
 pub mod capability;
@@ -19,7 +20,7 @@ pub mod service_notice;
 pub mod task;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
-pub use seed::seed_admin;
+pub use seed::{seed_admin, AdminAlreadyExists};
 pub use service::StoreError;
 
 use sqlx::PgPool;

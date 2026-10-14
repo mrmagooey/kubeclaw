@@ -56,14 +56,9 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
         pg_pf.local_port
     );
 
-    // Idempotent re-seed, same reasoning as `seed-e2e-fixture`'s own doc
-    // comment: `kubeclaw-store seed` refuses to reset an existing admin's
-    // password (by design -- re-seeding must never silently rotate a real
-    // admin's credential), so a second consecutive run of this test must
-    // clear the row a prior run left behind, or `seed` itself would fail.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-local-admin'"#)?;
-
-    seed_local_admin(
+    // Idempotent re-seed: `--if-missing` leaves a prior run's admin (same fixed
+    // password) in place.
+    seed_local_admin_if_missing(
         &database_url,
         "e2e-local-admin",
         "correct-horse-battery-staple",
@@ -123,9 +118,9 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
         users.status()
     );
     let users_body: serde_json::Value = users.json()?;
-    let usernames: Vec<&str> = users_body
+    let usernames: Vec<&str> = users_body["items"]
         .as_array()
-        .unwrap_or_else(|| panic!("GET /admin/users did not return an array: {users_body:?}"))
+        .unwrap_or_else(|| panic!("GET /admin/users did not return an items array: {users_body:?}"))
         .iter()
         .filter_map(|u| u["username"].as_str())
         .collect();
@@ -190,12 +185,8 @@ fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
         pg_pf.local_port
     );
 
-    // Same idempotent re-seed reasoning as test 1's comment: `kubeclaw-store
-    // seed` refuses to reset an existing admin's password, so a second
-    // consecutive suite run must clear this row first.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-admin-cli-user'"#)?;
-
-    seed_local_admin(
+    // Same idempotent re-seed as test 1: `--if-missing`, fixed password.
+    seed_local_admin_if_missing(
         &database_url,
         "e2e-admin-cli-user",
         "cli-correct-horse-battery",
@@ -290,6 +281,67 @@ fn grant_capability_to_oidc_principal(user_id: &str) -> Result<()> {
          INSERT INTO role_binding (role_id, subject_kind, subject_id) \
          SELECT id, 'channel_instance', 'web-e2e' FROM r"
     ))?;
+    Ok(())
+}
+
+// ---------- #12: admin OIDC login uses its own audience ----------
+
+#[test]
+fn admin_oidc_login_accepts_only_the_admin_audience() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    wait_for_ready("dex")?;
+
+    let dex_pf = PortForward::start("dex", 5556)?;
+    let dex_base = format!("http://127.0.0.1:{}", dex_pf.local_port);
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let dex_client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let client = reqwest::blocking::Client::new();
+
+    let admin_token = dex_id_token(
+        &dex_client,
+        &dex_base,
+        ADMIN_OIDC_CLIENT_ID,
+        ADMIN_OIDC_CLIENT_SECRET,
+        ADMIN_OIDC_REDIRECT_URI,
+    )
+    .context("minting an admin-audience ID token from Dex")?;
+    let channel_token = dex_id_token(
+        &dex_client,
+        &dex_base,
+        OIDC_CLIENT_ID,
+        WEB_OIDC_CLIENT_SECRET,
+        WEB_OIDC_REDIRECT_URI,
+    )
+    .context("minting a channel-audience ID token from Dex")?;
+
+    let login = |id_token: &str| -> Result<reqwest::blocking::Response> {
+        client
+            .post(format!("{admin_addr}/authenticate"))
+            .json(&serde_json::json!({"type": "oidc", "id_token": id_token}))
+            .send()
+            .context("POST /authenticate failed")
+    };
+
+    // Positive control: the admin audience logs in and gets a session token.
+    let ok = login(&admin_token)?;
+    assert!(
+        ok.status().is_success(),
+        "an admin-audience ID token must log in, got {}",
+        ok.status()
+    );
+    let body: serde_json::Value = ok.json()?;
+    assert!(body["token"].is_string(), "no session token: {body:?}");
+
+    // The bug under test: a channel-audience token is not an admin login.
+    let refused = login(&channel_token)?;
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a channel-audience ID token must be refused at admin login"
+    );
     Ok(())
 }
 
@@ -389,6 +441,7 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
 
     let id_token = login_via_dex(&client, &dex_base, &web_base, "conv-identity-1")
         .context("driving the OIDC Authorization Code + PKCE flow against the real Dex")?;
+    let logged_in_at = std::time::Instant::now();
 
     // First message: no grants exist for this subject yet, so this is what
     // JIT-provisions the zero-grant `user` row (identity::
@@ -505,9 +558,42 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
         "a tampered token must never reach the capability or resolve the real principal: {bad_done:?}"
     );
     assert!(
-        bad_text.contains("verified identity"),
-        "a tampered token must be rejected with the fail-closed message, never silently \
+        bad_text.contains("identity_invalid"),
+        "a tampered token must be rejected with the typed `identity_invalid` code, never silently \
          downgraded to anonymous: {bad_done:?}"
+    );
+
+    // Issue #25: the SAME genuine token, once past `exp` plus the verifier's 60 s clock-skew leeway, is refused as
+    // `identity_expired` (not `identity_invalid`), so the adapter can ask the user to sign in again. Dex issues 3-minute
+    // ID tokens (e2e/manifests/dex.yaml); this waits out the remainder.
+    let expired_after = Duration::from_secs(3 * 60 + 60 + 30);
+    if let Some(remaining) = expired_after.checked_sub(logged_in_at.elapsed()) {
+        std::thread::sleep(remaining);
+    }
+    let expired_resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        "conv-identity-1",
+        "CALL_TOOL:echo__echo:{\"text\":\"should-not-run-expired\"}",
+        "turn-identity-expired",
+    )?;
+    let expired_body = expired_resp
+        .text()
+        .context("reading expired-token SSE body")?;
+    let expired_events = parse_sse_events(&expired_body);
+    let expired_done = expired_events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events for the expired-token call: {expired_body}"));
+    let expired_text = expired_done["text"].as_str().unwrap_or_default();
+    let expired_error = expired_done["error"].as_str().unwrap_or_default();
+    assert!(
+        !expired_text.contains("should-not-run-expired"),
+        "an expired token must never reach the capability: {expired_done:?}"
+    );
+    assert!(
+        format!("{expired_text}{expired_error}").contains("identity_expired"),
+        "an expired ID token must surface `identity_expired` to the adapter: {expired_done:?}"
     );
 
     Ok(())

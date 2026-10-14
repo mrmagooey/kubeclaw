@@ -149,6 +149,7 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
 
 1. `Control::try_from(inbound.control)`. Err ⇒ **Refuse** `unsupported_control`.
 2. `channel_verification(pool, instance)`. Err ⇒ **Refuse** `turn_setup_failed`
+   (amended: now `identity_unavailable`, see the 2026-10-14 amendment below)
    with today's text `this channel requires verified identity, which is not
    available` (fail closed, never assume `none`).
 3. If the control is CANCEL and the scheme does not cover it (§7) ⇒ **Refuse**
@@ -156,7 +157,8 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
    and before any lookup of turns, so it is identical for every caller.
 4. Identity verification exactly as today (the arms of
    `handle_inbound_body`, moved verbatim into `verify_inbound`; every failure
-   keeps its current fixed wire text and code `turn_setup_failed`). Result:
+   keeps its current fixed wire text and code `turn_setup_failed` (amended: failures now carry the typed codes
+   `identity_expired` / `identity_invalid` / `identity_unavailable`, see the 2026-10-14 amendment below)). Result:
    principal (+ the verified signed-webhook context). Failure ⇒ **Refuse**.
 5. `Owner::new(principal, native_identity)` (R3).
 6. `dedupe_key` is computed for CANCEL too (only `none`-scheme channels reach here, so it is
@@ -322,7 +324,7 @@ count.
 
 | Phase | Guarantee |
 |---|---|
-| Before accept (verification, sequencer) | Adapter redelivery applies: nothing is recorded. Verification failures are answered with Start + End `turn_setup_failed`. |
+| Before accept (verification, sequencer) | Adapter redelivery applies: nothing is recorded. Verification failures are answered with Start + End `identity_expired` / `identity_invalid` / `identity_unavailable` (amended 2026-10-14: previously `turn_setup_failed`; see the amendment under C6). |
 | Accepted, queued, not started | In memory only. Coordinator restart loses it from memory; the adapter's replay of an unacknowledged message runs it (key not recorded): **at-least-once before start.** An explicit cancel records the key (R5): a cancelled message is not resurrected. |
 | Started (`mark_inbound_seen` recorded) | A replay is deduplicated: **at-most-once after start.** A crash mid-turn loses that turn (as today). |
 | Cancelled running turn | Key already recorded; no replay. One `OutboundEnd turn_cancelled`. |
@@ -831,3 +833,13 @@ C6. **PREPARE is bounded (risk 177 head-of-line).** `handle_inbound_body` wraps 
     message is refused `turn_setup_failed` with the fixed text `setting up this turn took too long`, releases
     its ordering slot, and the session's later messages proceed. Not configurable in production (tests use
     `TurnControl::with_prepare_timeout`). The cancelled future drops any in-flight verifier call.
+
+**Amendment (2026-10-14, forgejo issue #25): typed identity refusal codes.** Steps 2 and 4 above no longer answer every
+verification failure `turn_setup_failed`. `verify_inbound` returns a typed `VerifyError`, mapped per scheme to three codes:
+`identity_expired` (OIDC token past `exp`+leeway), `identity_invalid` (bad signature/issuer/audience/claims, unknown `kid` after a
+refetch, rejected signed webhook or Matrix event, unknown/unlinked or DISABLED user, a `signed_payload` on a `none` channel, an
+invalid attested fingerprint; disabled is folded in on purpose so the wire never reveals account status) and `identity_unavailable`
+(operator side: no verifier configured, JWKS / broker-verify failure or timeout, identity lookup failure, scheme lookup failure,
+dedupe-store failure; fixed text `identity verification is temporarily unavailable; try again later`). `turn_setup_failed` remains
+for conversation-store failures and the C6 PREPARE timeout. The cause is still logged at `error` for operators; wire texts stay
+short, generic and never contain token contents. Codes are listed for adapters in `docs/channel-adapter-guide.md`.

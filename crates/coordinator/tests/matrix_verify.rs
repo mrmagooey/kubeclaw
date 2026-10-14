@@ -148,6 +148,7 @@ async fn spawn_server(
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
+        admin_oidc_audience: None,
         matrix,
         signed_webhook: None,
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
@@ -173,7 +174,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
-            channel_type: "test".to_string(),
+            channel_type: format!("{instance_id}-type"),
             version: "0.0.0".to_string(),
             features: Some(Features {
                 streaming: false,
@@ -470,7 +471,7 @@ async fn a_mismatching_homeserver_event_is_rejected_with_no_turn_and_no_dedupe_r
             .error
             .unwrap_or_else(|| panic!("{label}: a mismatching event must be refused"));
         assert_eq!(
-            err.message, "verification failed",
+            err.message, "identity could not be verified",
             "{label}: the refusal should name a verification failure"
         );
         assert!(
@@ -520,7 +521,46 @@ async fn a_404_event_fetch_is_rejected() {
     let err = end
         .error
         .expect("a 404 event fetch must be refused, not silently pass");
-    assert_eq!(err.message, "verification failed");
+    assert_eq!(err.message, "identity could not be verified");
+    assert!(end.text.is_empty(), "the turn must never have run");
+
+    let seen = dedupe_row_count(&pool, chan, event_id).await;
+    assert_eq!(seen, 0, "a rejected delivery must never burn a dedupe key");
+
+    let _ = registry;
+    drop(tx);
+}
+
+/// A homeserver 5xx is the operator side failing: `identity_unavailable`, not `identity_invalid`.
+#[tokio::test]
+async fn a_5xx_event_fetch_is_unavailable_not_invalid() {
+    let (pool, _container) = test_pool().await;
+    let chan = "chan-matrix-500";
+    insert_channel_requiring_matrix_event(&pool, chan, "cred").await;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let matrix = Arc::new(MatrixVerifier::new(server.uri(), None));
+
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        scripted_reply("should never run"),
+        Some(matrix),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+
+    let event_id = "$event-500";
+    let end = send_inbound_and_await_end(&tx, &mut stream, matrix_inbound(event_id, "k1")).await;
+
+    let err = end.error.expect("a 5xx event fetch must be refused");
+    assert_eq!(
+        err.code, "identity_unavailable",
+        "an operator-side homeserver failure is not the user's fault"
+    );
     assert!(end.text.is_empty(), "the turn must never have run");
 
     let seen = dedupe_row_count(&pool, chan, event_id).await;
@@ -565,7 +605,7 @@ async fn an_inbound_with_a_dot_dot_conversation_ref_is_rejected_with_no_turn() {
     let err = end
         .error
         .expect("a dot-segment conversation_ref must be refused");
-    assert_eq!(err.message, "verification failed");
+    assert_eq!(err.message, "identity could not be verified");
     assert!(end.text.is_empty(), "the turn must never have run");
 
     assert_eq!(
@@ -623,7 +663,7 @@ async fn forged_then_genuine_delivery_of_the_same_event_still_runs_the_genuine_t
             send_inbound_and_await_end(&tx, &mut stream, matrix_inbound(event_id, "k-forged"))
                 .await;
         let err = end.error.expect("the forged delivery must be refused");
-        assert_eq!(err.message, "verification failed");
+        assert_eq!(err.message, "identity could not be verified");
         assert!(end.text.is_empty());
         drop(tx);
     }
@@ -795,8 +835,9 @@ async fn a_matrix_event_channel_with_no_verifier_configured_is_rejected() {
     let err = end
         .error
         .expect("a matrix_event channel with no verifier configured must be refused");
+    assert_eq!(err.code, "identity_unavailable", "{err:?}");
     assert!(
-        err.message.contains("verified identity"),
+        err.message.contains("temporarily unavailable"),
         "the refusal should name the reason: {err:?}"
     );
     assert!(end.text.is_empty(), "the turn must never have run");

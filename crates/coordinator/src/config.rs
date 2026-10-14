@@ -31,8 +31,11 @@ pub struct CoordinatorConfig {
     pub gateway_bind: SocketAddr,
     /// Workload gateway limits and model allow-list (spec §4.4).
     pub gateway: crate::gateway::GatewayConfig,
+    /// `KUBECLAW_JOB_RUNNER`: `kubernetes` (default) spawns tool Jobs; `none` builds no Kubernetes client and refuses
+    /// every tool call (clusterless development).
+    pub job_runner: JobRunnerKind,
     /// The Kubernetes namespace the coordinator itself runs in and spawns
-    /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument).
+    /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument). Empty only when `job_runner` is `none`.
     pub namespace: String,
     /// Path to the operator-authored broker catalog JSON -- the same
     /// ConfigMap-mounted file the broker itself reads, so the coordinator
@@ -61,6 +64,7 @@ pub struct CoordinatorConfig {
     /// explicit `dnsConfig` can never resolve `TOOL_BASE_URL`'s hostname at
     /// all (Task 10 review fix -- see `build_job_spec`'s `dns_ip` doc
     /// comment).
+    /// Empty only when `job_runner` is `none`.
     pub restricted_dns_ip: String,
     /// A14 (docs/specs/2026-09-30-v2-tool-attachments.md): the
     /// coordinator's own image reference, threaded like
@@ -71,7 +75,7 @@ pub struct CoordinatorConfig {
     /// `e2e/tests/install_render.rs` guard. Required: a deployment
     /// with no value here cannot run any `needs_workspace: true` tool
     /// against an attachment-bearing turn, so it must fail at startup,
-    /// not at first use.
+    /// not at first use. Empty only when `job_runner` is `none`.
     pub workspace_init_image: String,
     /// `KUBECLAW_TURN_MAX_SECONDS` (docs/specs/2026-10-05-v2-turn-control.md §10): the
     /// wall-clock bound of one turn, measured from turn start.
@@ -92,6 +96,11 @@ pub struct CoordinatorConfig {
     /// directly, the same "pre-scoped, append nothing further" convention
     /// `broker_anthropic_base_url` documents above for its own suffix.
     pub broker_oidc_jwks_url: Option<String>,
+    /// The verifier the ADMIN surface uses for `Credentials::Oidc` (#12): its
+    /// own audience, so an ID token minted for a channel adapter is never also
+    /// an admin login. `None` (admin OIDC login disabled, fail closed) unless
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE` is set; see `AdminOidcConfig::from_lookup`.
+    pub admin_oidc: Option<AdminOidcConfig>,
     /// The broker-fronted URL for the operator's `matrix-verify` catalog
     /// entry (M2d spec §4/M5) -- `MatrixVerifier` GETs
     /// `_matrix/client/v3/rooms/{room}/event/{event_id}` under this, never
@@ -113,6 +122,39 @@ pub struct CoordinatorConfig {
     pub broker_verify_base_url: Option<String>,
     /// G5c background-job knobs (`KUBECLAW_BACKGROUND_*`).
     pub background: BackgroundConfig,
+    /// Optional TLS on the gRPC (9000), blob (9001) and admin (9002)
+    /// listeners (`KUBECLAW_LISTENER_TLS_CERT_FILE` + `_KEY_FILE`). `None` =
+    /// plaintext, the default (docs/INSTALL.md lists the mitigations).
+    pub listener_tls: Option<ListenerTlsFiles>,
+    /// `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`: the longest TTL a channel tunnel/broker token may be minted or
+    /// renewed with (default 86400, minimum 60).
+    pub channel_token_max_ttl_secs: u64,
+}
+
+/// Paths of the PEM certificate chain and private key for listener TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerTlsFiles {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
+impl ListenerTlsFiles {
+    /// Both variables or neither: one alone is a startup error (a half
+    /// configured TLS listener must never silently fall back to plaintext).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let cert = lookup("KUBECLAW_LISTENER_TLS_CERT_FILE").filter(|v| !v.is_empty());
+        let key = lookup("KUBECLAW_LISTENER_TLS_KEY_FILE").filter(|v| !v.is_empty());
+        match (cert, key) {
+            (None, None) => Ok(None),
+            (Some(c), Some(k)) => Ok(Some(Self {
+                cert_file: c.into(),
+                key_file: k.into(),
+            })),
+            _ => anyhow::bail!(
+                "KUBECLAW_LISTENER_TLS_CERT_FILE and KUBECLAW_LISTENER_TLS_KEY_FILE must be set together (or both unset for plaintext)"
+            ),
+        }
+    }
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -128,6 +170,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("admin_bind", &self.admin_bind)
             .field("gateway_bind", &self.gateway_bind)
             .field("gateway", &self.gateway)
+            .field("job_runner", &self.job_runner)
             .field("namespace", &self.namespace)
             .field("catalog_path", &self.catalog_path)
             .field("keyring_path", &self.keyring_path)
@@ -138,11 +181,54 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
+            .field("admin_oidc", &self.admin_oidc)
             .field("broker_matrix_verify_url", &self.broker_matrix_verify_url)
             .field("broker_verify_base_url", &self.broker_verify_base_url)
             .field("background", &self.background)
+            .field("listener_tls", &self.listener_tls)
             .finish()
     }
+}
+
+/// Where tool Jobs run (`KUBECLAW_JOB_RUNNER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobRunnerKind {
+    Kubernetes,
+    /// No Kubernetes client at all: every tool call is refused and the workload-identity exchange fails closed.
+    None,
+}
+
+impl JobRunnerKind {
+    fn parse(v: Option<&str>) -> anyhow::Result<Self> {
+        match v {
+            None | Some("kubernetes") => Ok(Self::Kubernetes),
+            Some("none") => Ok(Self::None),
+            Some(other) => anyhow::bail!(
+                "KUBECLAW_JOB_RUNNER must be one of: kubernetes, none (got {other:?})"
+            ),
+        }
+    }
+}
+
+/// `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` must be the broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`.
+/// Returns the value normalised to end in exactly `/anthropic` (one trailing slash trimmed), which is what `main`'s
+/// `strip_suffix("/anthropic")` relies on. A query or fragment is refused: it would land mid-path once the suffix is appended.
+fn normalize_anthropic_base_url(v: &str) -> anyhow::Result<String> {
+    let trimmed = v.strip_suffix('/').unwrap_or(v);
+    let ok = reqwest::Url::parse(trimmed)
+        .map(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && u.path().ends_with("/anthropic")
+        })
+        .unwrap_or(false);
+    anyhow::ensure!(
+        ok,
+        "KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be an http(s) URL whose path ends in /anthropic, with no query or fragment, e.g. http://broker:8443/anthropic (got {v:?})"
+    );
+    Ok(trimmed.to_string())
 }
 
 impl CoordinatorConfig {
@@ -166,8 +252,15 @@ impl CoordinatorConfig {
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
         let gateway = crate::gateway::GatewayConfig::from_env()?;
-        let namespace = std::env::var("KUBECLAW_NAMESPACE")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_NAMESPACE must be set"))?;
+        let job_runner =
+            JobRunnerKind::parse(std::env::var("KUBECLAW_JOB_RUNNER").ok().as_deref())?;
+        // These three only matter to `K8sJobRunner`; with no job runner they are optional.
+        let k8s_var = |name: &str| match std::env::var(name) {
+            Ok(v) => Ok(v),
+            Err(_) if job_runner == JobRunnerKind::None => Ok(String::new()),
+            Err(_) => Err(anyhow::anyhow!("{name} must be set")),
+        };
+        let namespace = k8s_var("KUBECLAW_NAMESPACE")?;
         let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_CATALOG_PATH must be set"))?
             .into();
@@ -176,16 +269,21 @@ impl CoordinatorConfig {
             .into();
         let broker_anthropic_base_url = std::env::var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
-        let restricted_dns_ip = std::env::var("KUBECLAW_RESTRICTED_DNS_IP")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_RESTRICTED_DNS_IP must be set"))?;
-        let workspace_init_image = std::env::var("KUBECLAW_WORKSPACE_INIT_IMAGE")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_WORKSPACE_INIT_IMAGE must be set"))?;
+        let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
+        let restricted_dns_ip = k8s_var("KUBECLAW_RESTRICTED_DNS_IP")?;
+        let workspace_init_image = k8s_var("KUBECLAW_WORKSPACE_INIT_IMAGE")?;
         // Optional as a group, matching `Credentials::Oidc` being an
         // optional credential type: a deployment with no OIDC IdP simply
         // never wires an `OidcVerifier`, and must still start.
         let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
         let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
         let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
+        let admin_oidc = AdminOidcConfig::from_lookup(
+            |k| std::env::var(k).ok(),
+            oidc_issuer.as_deref(),
+            oidc_audience.as_deref(),
+            broker_oidc_jwks_url.as_deref(),
+        )?;
         // Optional on its own, not grouped with anything: a deployment with
         // no Matrix channel configured simply never wires a
         // `MatrixVerifier`, and must still start.
@@ -196,6 +294,10 @@ impl CoordinatorConfig {
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
+        let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
+        let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
+            std::env::var_os("KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS").as_deref(),
+        )?;
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -203,6 +305,7 @@ impl CoordinatorConfig {
             admin_bind,
             gateway_bind,
             gateway,
+            job_runner,
             namespace,
             catalog_path,
             keyring_path,
@@ -213,11 +316,104 @@ impl CoordinatorConfig {
             oidc_issuer,
             oidc_audience,
             broker_oidc_jwks_url,
+            admin_oidc,
             broker_matrix_verify_url,
             broker_verify_base_url,
             background,
+            listener_tls,
+            channel_token_max_ttl_secs,
         })
     }
+}
+
+/// Issuer/audience/JWKS URL of the admin OIDC verifier (#12/#4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminOidcConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub jwks_url: String,
+}
+
+impl AdminOidcConfig {
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE` is what enables admin OIDC login; without
+    /// it this is `Ok(None)` and the admin surface refuses `Credentials::Oidc`
+    /// (there is no fallback to the channel verifier). Issuer and JWKS URL
+    /// default to the install-wide values and the config is an error when
+    /// neither is available. An audience equal to the install-wide channel
+    /// audience is refused at startup: it would make a channel ID token a
+    /// valid admin login, which is the bug this verifier exists to close.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        oidc_issuer: Option<&str>,
+        oidc_audience: Option<&str>,
+        broker_jwks_url: Option<&str>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(audience) = lookup("KUBECLAW_ADMIN_OIDC_AUDIENCE").filter(|a| !a.is_empty())
+        else {
+            return Ok(None);
+        };
+        if Some(audience.as_str()) == oidc_audience {
+            anyhow::bail!(
+                "KUBECLAW_ADMIN_OIDC_AUDIENCE must differ from KUBECLAW_OIDC_AUDIENCE: \
+                 with the same audience an ID token issued for a channel would also be a valid admin login"
+            );
+        }
+        let issuer = lookup("KUBECLAW_ADMIN_OIDC_ISSUER")
+            .or_else(|| oidc_issuer.map(str::to_string))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KUBECLAW_ADMIN_OIDC_AUDIENCE is set but neither KUBECLAW_ADMIN_OIDC_ISSUER nor KUBECLAW_OIDC_ISSUER is"
+                )
+            })?;
+        let jwks_url = lookup("KUBECLAW_ADMIN_OIDC_JWKS_URL")
+            .or_else(|| broker_jwks_url.map(str::to_string))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KUBECLAW_ADMIN_OIDC_AUDIENCE is set but neither KUBECLAW_ADMIN_OIDC_JWKS_URL nor KUBECLAW_BROKER_OIDC_JWKS_URL is"
+                )
+            })?;
+        Ok(Some(Self {
+            issuer,
+            audience,
+            jwks_url,
+        }))
+    }
+
+    /// `KUBECLAW_ADMIN_OIDC_ISSUER` / `KUBECLAW_ADMIN_OIDC_JWKS_URL` set while `KUBECLAW_ADMIN_OIDC_AUDIENCE` is not:
+    /// admin OIDC login stays disabled, which an operator who set the other two would not expect. `Some(message)`
+    /// names the missing variable; startup logs it at warn.
+    pub fn orphan_warning(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let set = |k: &str| lookup(k).is_some_and(|v| !v.is_empty());
+        if set("KUBECLAW_ADMIN_OIDC_AUDIENCE") {
+            return None;
+        }
+        let present: Vec<&str> = ["KUBECLAW_ADMIN_OIDC_ISSUER", "KUBECLAW_ADMIN_OIDC_JWKS_URL"]
+            .into_iter()
+            .filter(|k| set(k))
+            .collect();
+        if present.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} set but KUBECLAW_ADMIN_OIDC_AUDIENCE is not: admin OIDC login stays disabled until KUBECLAW_ADMIN_OIDC_AUDIENCE is set",
+            present.join(" and ")
+        ))
+    }
+}
+
+/// Default for `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h).
+pub const DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS: u64 = 86_400;
+
+/// Parses `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`: unset = 86400; otherwise digits only and at least 60
+/// (a shorter ceiling could never be renewed in time). Invalid is a startup error.
+pub fn parse_channel_token_max_ttl(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds(
+        "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
+        raw,
+        DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
+        60,
+        u64::from(u32::MAX),
+    )
 }
 
 pub const BACKGROUND_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -342,7 +538,9 @@ mod tests {
     /// five vars and would otherwise leak state into this one (or vice
     /// versa) depending on test execution order.
     const ALL_VARS: &[&str] = &[
+        "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
+        "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
         "KUBECLAW_BLOB_BIND",
@@ -370,6 +568,9 @@ mod tests {
         "KUBECLAW_OIDC_ISSUER",
         "KUBECLAW_OIDC_AUDIENCE",
         "KUBECLAW_BROKER_OIDC_JWKS_URL",
+        "KUBECLAW_ADMIN_OIDC_AUDIENCE",
+        "KUBECLAW_ADMIN_OIDC_ISSUER",
+        "KUBECLAW_ADMIN_OIDC_JWKS_URL",
         "KUBECLAW_BROKER_MATRIX_VERIFY_URL",
         "KUBECLAW_BROKER_VERIFY_BASE_URL",
         "KUBECLAW_BACKGROUND_JOBS_MAX",
@@ -499,6 +700,7 @@ mod tests {
             admin_bind: "0.0.0.0:9002".parse().unwrap(),
             gateway_bind: "0.0.0.0:9003".parse().unwrap(),
             gateway: crate::gateway::GatewayConfig::from_lookup(|_| None).unwrap(),
+            job_runner: JobRunnerKind::Kubernetes,
             namespace: "kubeclaw-e2e-namespace-marker".to_string(),
             catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
@@ -509,9 +711,12 @@ mod tests {
             oidc_issuer: None,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
+            admin_oidc: None,
             broker_matrix_verify_url: None,
             broker_verify_base_url: None,
             background: BackgroundConfig::default(),
+            listener_tls: None,
+            channel_token_max_ttl_secs: DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -525,6 +730,86 @@ mod tests {
             debug.contains("kubeclaw-e2e-namespace-marker"),
             "an unrelated field must still print normally: {debug}"
         );
+    }
+
+    /// Minimal env for a `none` coordinator: no namespace, DNS IP or init image.
+    fn set_none_mode_env(base_url: &str) {
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", base_url);
+    }
+
+    #[test]
+    fn job_runner_none_needs_no_namespace_dns_or_init_image_and_kubernetes_still_does() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        // default is kubernetes: the three are required
+        let err = CoordinatorConfig::from_env().expect_err("kubernetes needs the namespace");
+        assert!(err.to_string().contains("KUBECLAW_NAMESPACE"));
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "kubernetes");
+        assert!(CoordinatorConfig::from_env().is_err());
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let cfg = CoordinatorConfig::from_env().expect("none needs no cluster settings");
+        assert_eq!(cfg.job_runner, JobRunnerKind::None);
+        assert_eq!(cfg.namespace, "");
+        // values given in none mode are still read
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().namespace, "ns");
+        clear_all();
+    }
+
+    #[test]
+    fn an_unknown_job_runner_is_a_startup_error_naming_the_allowed_values() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "fake");
+        let msg = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(msg.contains("kubernetes") && msg.contains("none"), "{msg}");
+        clear_all();
+    }
+
+    #[test]
+    fn the_anthropic_base_url_must_be_a_url_ending_in_anthropic() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        for bad in [
+            "http://broker:8443/anthropic?q=1",
+            "http://broker:8443/anthropic#f",
+            "http://broker:8443/anthropic/?q=1",
+            "http://broker:8443/anthropicx",
+            "http://broker:8443/anthropic//",
+            "http://broker:8443",
+            "http://broker:8443/",
+            "http://broker:8443/anthropic/v1",
+            "http://broker:8443/notanthropic",
+            "broker:8443/anthropic",
+            "not a url",
+        ] {
+            set_none_mode_env(bad);
+            let msg = CoordinatorConfig::from_env().expect_err(bad).to_string();
+            assert!(
+                msg.contains("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
+                    && msg.contains("http://broker:8443/anthropic"),
+                "{bad}: {msg}"
+            );
+        }
+        for good in [
+            "http://broker:8443/anthropic",
+            "http://broker:8443/anthropic/",
+        ] {
+            set_none_mode_env(good);
+            let cfg = CoordinatorConfig::from_env().expect(good);
+            // normalised: the binary's strip_suffix("/anthropic") must always match
+            assert_eq!(
+                cfg.broker_anthropic_base_url,
+                "http://broker:8443/anthropic"
+            );
+        }
+        clear_all();
     }
 
     #[test]
@@ -593,6 +878,148 @@ mod tests {
         );
 
         clear_all();
+    }
+
+    fn admin_lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn listener_tls_is_both_or_neither() {
+        let get = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(ListenerTlsFiles::from_lookup(get(&[])).unwrap(), None);
+        let both = ListenerTlsFiles::from_lookup(get(&[
+            ("KUBECLAW_LISTENER_TLS_CERT_FILE", "/c.pem"),
+            ("KUBECLAW_LISTENER_TLS_KEY_FILE", "/k.pem"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(both.cert_file, PathBuf::from("/c.pem"));
+        assert_eq!(both.key_file, PathBuf::from("/k.pem"));
+        let only_cert =
+            ListenerTlsFiles::from_lookup(get(&[("KUBECLAW_LISTENER_TLS_CERT_FILE", "/c.pem")]));
+        assert!(only_cert.unwrap_err().to_string().contains("together"));
+        let only_key =
+            ListenerTlsFiles::from_lookup(get(&[("KUBECLAW_LISTENER_TLS_KEY_FILE", "/k.pem")]));
+        assert!(only_key.is_err());
+        // An empty value counts as unset.
+        let empty = ListenerTlsFiles::from_lookup(get(&[
+            ("KUBECLAW_LISTENER_TLS_CERT_FILE", ""),
+            ("KUBECLAW_LISTENER_TLS_KEY_FILE", ""),
+        ]));
+        assert_eq!(empty.unwrap(), None);
+    }
+
+    #[test]
+    fn admin_oidc_issuer_or_jwks_without_an_audience_warns_naming_the_missing_variable() {
+        let w = AdminOidcConfig::orphan_warning(admin_lookup(&[(
+            "KUBECLAW_ADMIN_OIDC_ISSUER",
+            "https://admin-idp",
+        )]))
+        .expect("warns");
+        assert!(w.contains("KUBECLAW_ADMIN_OIDC_ISSUER"), "{w}");
+        assert!(w.contains("KUBECLAW_ADMIN_OIDC_AUDIENCE"), "{w}");
+        let w = AdminOidcConfig::orphan_warning(admin_lookup(&[(
+            "KUBECLAW_ADMIN_OIDC_JWKS_URL",
+            "http://b/jwks",
+        )]))
+        .expect("warns");
+        assert!(w.contains("KUBECLAW_ADMIN_OIDC_JWKS_URL"), "{w}");
+        // An empty audience counts as unset.
+        assert!(AdminOidcConfig::orphan_warning(admin_lookup(&[
+            ("KUBECLAW_ADMIN_OIDC_ISSUER", "https://admin-idp"),
+            ("KUBECLAW_ADMIN_OIDC_AUDIENCE", ""),
+        ]))
+        .is_some());
+        // Nothing set, or the audience set: silent.
+        assert_eq!(AdminOidcConfig::orphan_warning(admin_lookup(&[])), None);
+        assert_eq!(
+            AdminOidcConfig::orphan_warning(admin_lookup(&[
+                ("KUBECLAW_ADMIN_OIDC_ISSUER", "https://admin-idp"),
+                ("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin"),
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn admin_oidc_is_disabled_without_an_admin_audience() {
+        let got = AdminOidcConfig::from_lookup(
+            admin_lookup(&[]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn admin_oidc_issuer_and_jwks_default_to_the_install_wide_values() {
+        let got = AdminOidcConfig::from_lookup(
+            admin_lookup(&[("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin")]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .unwrap()
+        .expect("enabled");
+        assert_eq!(got.audience, "kubeclaw-admin");
+        assert_eq!(got.issuer, "https://idp");
+        assert_eq!(got.jwks_url, "http://b/jwks");
+    }
+
+    #[test]
+    fn admin_oidc_explicit_issuer_and_jwks_override_the_defaults() {
+        let got = AdminOidcConfig::from_lookup(
+            admin_lookup(&[
+                ("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin"),
+                ("KUBECLAW_ADMIN_OIDC_ISSUER", "https://admin-idp"),
+                ("KUBECLAW_ADMIN_OIDC_JWKS_URL", "http://b/admin-jwks"),
+            ]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .unwrap()
+        .expect("enabled");
+        assert_eq!(got.issuer, "https://admin-idp");
+        assert_eq!(got.jwks_url, "http://b/admin-jwks");
+    }
+
+    #[test]
+    fn admin_oidc_audience_equal_to_the_channel_audience_is_refused() {
+        let err = AdminOidcConfig::from_lookup(
+            admin_lookup(&[("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-web")]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .expect_err("same audience must fail startup");
+        assert!(err.to_string().contains("must differ"), "{err}");
+    }
+
+    #[test]
+    fn admin_oidc_with_no_issuer_or_jwks_anywhere_is_an_error() {
+        let pairs = [("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin")];
+        let e = AdminOidcConfig::from_lookup(admin_lookup(&pairs), None, None, Some("u"))
+            .expect_err("no issuer");
+        assert!(e.to_string().contains("ISSUER"), "{e}");
+        let e = AdminOidcConfig::from_lookup(admin_lookup(&pairs), Some("i"), None, None)
+            .expect_err("no jwks");
+        assert!(e.to_string().contains("JWKS_URL"), "{e}");
     }
 
     /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` is optional on its own (not
@@ -896,5 +1323,27 @@ mod tests {
         let err = CoordinatorConfig::from_env().unwrap_err().to_string();
         assert!(err.contains("KUBECLAW_BACKGROUND_JOBS_MAX"), "{err}");
         clear_all();
+    }
+
+    #[test]
+    fn channel_token_max_ttl_defaults_to_a_day_and_rejects_nonsense() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_channel_token_max_ttl(None).unwrap(), 86_400);
+        assert_eq!(
+            parse_channel_token_max_ttl(Some(OsStr::new("60"))).unwrap(),
+            60
+        );
+        assert_eq!(
+            parse_channel_token_max_ttl(Some(OsStr::new("3600"))).unwrap(),
+            3600
+        );
+        for bad in ["59", "0", "", "-5", "1h", " 90", "99999999999999"] {
+            let err = parse_channel_token_max_ttl(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

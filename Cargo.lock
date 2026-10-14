@@ -2082,6 +2082,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "fake-llm",
  "futures",
  "hex",
  "hmac",
@@ -2115,6 +2116,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tonic-health",
  "tower 0.4.13",
  "tower-service",
  "tracing",
@@ -2157,6 +2159,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "cron",
@@ -4184,8 +4187,10 @@ dependencies = [
  "percent-encoding",
  "pin-project",
  "prost",
+ "rustls-pemfile",
  "socket2 0.5.10",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower 0.4.13",
  "tower-layer",
@@ -4205,6 +4210,19 @@ dependencies = [
  "prost-types",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tonic-health"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1eaf34ddb812120f5c601162d5429933c9b527d901ab0e7f930d3147e33a09b2"
+dependencies = [
+ "async-stream",
+ "prost",
+ "tokio",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]

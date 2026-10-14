@@ -62,6 +62,7 @@ struct UsersCleanup {
 
 impl Drop for UsersCleanup {
     fn drop(&mut self) {
+        // Teardown of rows this test created, not a seed.
         for username in &self.usernames {
             let _ = psql_scalar(&format!(
                 r#"DELETE FROM "user" WHERE username = '{username}'"#
@@ -114,10 +115,7 @@ fn disabling_the_fixture_user_refuses_its_next_turn_and_enabling_restores_a_real
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
-    ))?;
-    seed_local_admin(&database_url, &admin_username, admin_password)
+    seed_local_admin_if_missing(&database_url, &admin_username, admin_password)
         .context("seeding the local admin used to drive kubeclaw-admin user disable/enable")?;
 
     let _cleanup = UsersCleanup {

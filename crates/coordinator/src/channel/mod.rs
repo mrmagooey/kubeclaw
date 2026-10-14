@@ -2,6 +2,7 @@ pub mod auth;
 mod device;
 pub(crate) use device::valid_native;
 pub mod gate;
+pub mod history;
 pub mod registry;
 pub mod sink;
 
@@ -13,7 +14,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, AttachmentRef,
-    ChannelMsg, Control, CoordinatorMsg, Inbound,
+    ChannelMsg, Control, CoordinatorMsg, HistoryRequest, HistoryResponse, Inbound, Limits,
+    Registered,
 };
 use registry::ConnectionRegistry;
 use sink::RegistryOutboundSink;
@@ -33,9 +35,89 @@ pub type SessionStream =
 
 /// The code every setup failure has always carried (verification, dedupe store, conversation).
 pub const SETUP_FAILED_CODE: &str = "turn_setup_failed";
-/// The one generic text for "this channel's verification could not be satisfied".
-pub const VERIFIED_IDENTITY_UNAVAILABLE: &str =
-    "this channel requires verified identity, which is not available";
+/// Identity refusal codes (issue #25, Decision 18). `identity_expired`: the token's `exp` passed (sign in again).
+pub const IDENTITY_EXPIRED_CODE: &str = "identity_expired";
+pub const IDENTITY_EXPIRED_MESSAGE: &str = "your sign-in has expired; sign in again";
+/// The credential was refused: bad signature/claims, unknown/unlinked or DISABLED user (disabled is folded in so status never leaks).
+pub const IDENTITY_INVALID_CODE: &str = "identity_invalid";
+pub const IDENTITY_INVALID_MESSAGE: &str = "identity could not be verified";
+/// Operator-side: no verifier, JWKS/verify endpoint failure, identity or dedupe store failure. The user did nothing wrong.
+pub const IDENTITY_UNAVAILABLE_CODE: &str = "identity_unavailable";
+pub const IDENTITY_UNAVAILABLE_MESSAGE: &str =
+    "identity verification is temporarily unavailable; try again later";
+
+/// Why `verify_inbound` refused; decides the wire code (Decision 18). The cause went to the log at the failure site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyError {
+    Expired,
+    /// Carries the fixed wire text (a few scheme-local refusals keep their own).
+    Invalid(&'static str),
+    Unavailable,
+}
+
+impl VerifyError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Expired => IDENTITY_EXPIRED_CODE,
+            Self::Invalid(_) => IDENTITY_INVALID_CODE,
+            Self::Unavailable => IDENTITY_UNAVAILABLE_CODE,
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Expired => IDENTITY_EXPIRED_MESSAGE,
+            Self::Invalid(m) => m,
+            Self::Unavailable => IDENTITY_UNAVAILABLE_MESSAGE,
+        }
+    }
+}
+
+impl From<crate::auth::OidcVerifyError> for VerifyError {
+    fn from(e: crate::auth::OidcVerifyError) -> Self {
+        use crate::auth::OidcVerifyError as E;
+        match e {
+            E::Expired(_) => Self::Expired,
+            E::Invalid(_) => Self::Invalid(IDENTITY_INVALID_MESSAGE),
+            E::Unavailable(_) => Self::Unavailable,
+        }
+    }
+}
+
+impl From<crate::auth::MatrixVerifyError> for VerifyError {
+    fn from(e: crate::auth::MatrixVerifyError) -> Self {
+        use crate::auth::MatrixVerifyError as E;
+        match e {
+            E::Invalid(_) => Self::Invalid(IDENTITY_INVALID_MESSAGE),
+            E::Unavailable(_) => Self::Unavailable,
+        }
+    }
+}
+
+impl From<&crate::auth::signed_webhook::SignedWebhookReject> for VerifyError {
+    fn from(r: &crate::auth::signed_webhook::SignedWebhookReject) -> Self {
+        use crate::auth::signed_webhook::SignedWebhookReject as R;
+        match r {
+            // Operator-side: a misconfigured instance, no verify URL, or the broker verify call failed.
+            R::ConfigInvalid(_) | R::BrokerVerifyFailed(_) => Self::Unavailable,
+            // Exhaustive on purpose: a new reject variant must be classed here, never defaulted to the user's fault.
+            R::BodyTooLarge
+            | R::TooManyHeaders
+            | R::HeadersTooLarge
+            | R::MissingHeader(_)
+            | R::NotJson
+            | R::BadTimestamp
+            | R::Skew
+            | R::NamespaceMismatch
+            | R::GuardFailed(_)
+            | R::AttachmentsNotSupported
+            | R::MissingPointer(_)
+            | R::PointerNotString(_)
+            | R::ConversationMismatch
+            | R::SignatureInvalid => Self::Invalid(IDENTITY_INVALID_MESSAGE),
+        }
+    }
+}
 pub const CONVERSATION_BUSY_CODE: &str = "conversation_busy";
 pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pending messages; wait for the current turn to finish and try again";
 /// The wire text when one message's PREPARE phase exceeded `TurnControl::prepare_timeout`.
@@ -131,6 +213,13 @@ impl ChannelService for ChannelServiceImpl {
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
+
+    async fn history(
+        &self,
+        request: Request<HistoryRequest>,
+    ) -> Result<Response<HistoryResponse>, Status> {
+        history::history(&self.deps.pool, request).await
+    }
 }
 
 /// Reads the mandatory first `Register` frame, verifies the presented
@@ -220,6 +309,80 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Builds the `Registered` acknowledgement for a Register whose credential already verified,
+/// or the refusal status. Fails closed: an instance or verification scheme that cannot be read
+/// is an `internal` error, never a default.
+async fn registered_frame(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+    channel_type: &str,
+    features: kubeclaw_proto::channel::Features,
+) -> Result<CoordinatorMsg, Status> {
+    let instance = match kubeclaw_store::registry::get_channel_instance(pool, instance_id).await {
+        Ok(Some(instance)) => instance,
+        Ok(None) => {
+            tracing::warn!(instance_id = %instance_id, "rejecting Session: channel instance vanished");
+            return Err(Status::unauthenticated(
+                "credential did not match this channel instance",
+            ));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "channel instance lookup failed");
+            return Err(Status::internal("channel instance lookup failed"));
+        }
+    };
+    if instance.type_ != channel_type {
+        tracing::warn!(
+            instance_id = %instance_id,
+            expected = %instance.type_,
+            got = %channel_type,
+            "rejecting Session: Register.channel_type does not match the instance's type"
+        );
+        return Err(Status::failed_precondition(format!(
+            "channel_type mismatch: instance {instance_id:?} is of type {:?}, Register said {channel_type:?}",
+            instance.type_
+        )));
+    }
+    let verification = match kubeclaw_store::channel_verification(pool, instance_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "could not determine the channel's verification scheme");
+            return Err(Status::internal("channel verification lookup failed"));
+        }
+    };
+    Ok(build_registered(
+        instance_id,
+        verification.as_db_str(),
+        features,
+        &instance.config,
+    ))
+}
+
+/// The pure part of `registered_frame`: the session terms the coordinator tells the adapter about.
+fn build_registered(
+    instance_id: &str,
+    verification: &str,
+    features: kubeclaw_proto::channel::Features,
+    config: &serde_json::Value,
+) -> CoordinatorMsg {
+    CoordinatorMsg {
+        payload: Some(
+            kubeclaw_proto::channel::coordinator_msg::Payload::Registered(Registered {
+                instance_id: instance_id.to_string(),
+                verification: verification.to_string(),
+                effective_features: Some(features),
+                limits: Some(Limits {
+                    max_attachment_bytes: crate::blob::MAX_ATTACHMENT_BYTES as u32,
+                    max_pending_per_conversation: crate::turn::control::MAX_QUEUED_PER_KEY as u32,
+                    outbound_buffer_frames: registry::MAX_PENDING_PER_INSTANCE as u32,
+                }),
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                config_json: config.to_string(),
+            }),
+        ),
+    }
+}
+
 async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -277,15 +440,52 @@ async fn handle_connection_body(
             // explains why keying on this hash, not on token identity, is
             // what closes the verify-then-attach race.
             let verified_hash = kubeclaw_store::registry::hash_credential(&credential);
+            let features = register.features.unwrap_or_default();
+            // Checked only AFTER the credential matched, so an unauthenticated
+            // caller cannot probe an instance's type or config.
+            let registered = match registered_frame(
+                &deps.pool,
+                &register.instance_id,
+                &register.channel_type,
+                features,
+            )
+            .await
+            {
+                Ok(frame) => frame,
+                Err(status) => {
+                    let _ = tx.send(Err(status)).await;
+                    return;
+                }
+            };
+            tracing::info!(
+                instance_id = %register.instance_id,
+                version = %register.version,
+                "channel adapter attaching"
+            );
+            // Sent before `attach`, which drains buffered outbound frames onto `tx`:
+            // `Registered` must be the first frame the adapter sees.
+            // A peer that already hung up is not an error here: it still attaches, then its
+            // session ends on the next read, exactly as before `Registered` existed.
+            let _ = tx.send(Ok(registered)).await;
             let token = registry.attach(
                 register.instance_id.clone(),
-                register.features.unwrap_or_default(),
+                features,
                 tx.clone(),
                 verified_hash.clone(),
             );
             (register.instance_id, token, verified_hash)
         }
-        _ => return, // non-conforming first frame: nothing to attach, connection dropped
+        _ => {
+            // Not a bare `return`: that would drop `tx` and close the stream with an `Ok`
+            // status, which reconnect loops treat as "retry immediately" (see above).
+            tracing::warn!("rejecting Session: first frame was not Register");
+            let _ = tx
+                .send(Err(Status::invalid_argument(
+                    "first frame must be Register",
+                )))
+                .await;
+            return;
+        }
     };
 
     let _session_guard = SessionGuard {
@@ -451,7 +651,7 @@ async fn verify_inbound(
     instance_id: &str,
     verification: kubeclaw_store::Verification,
     inbound: &Inbound,
-) -> Result<Verified, &'static str> {
+) -> Result<Verified, VerifyError> {
     let mut signed_webhook: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
     let mut weak_sender: Option<String> = None;
     let weak = matches!(
@@ -470,11 +670,13 @@ async fn verify_inbound(
                     "rejecting turn: a signed_payload was presented on a channel with no \
                      verification scheme"
                 );
-                return Err("this channel does not accept signed payloads");
+                return Err(VerifyError::Invalid(
+                    "this channel does not accept signed payloads",
+                ));
             }
             // G7: the fingerprint is adapter-asserted free text. Refuse (never truncate) before it can reach SQL.
             if !kubeclaw_store::identity::fingerprint_is_valid(&inbound.attested_fingerprint) {
-                return Err("the attested fingerprint is invalid");
+                return Err(VerifyError::Invalid("the attested fingerprint is invalid"));
             }
             let provider = format!("channel:{instance_id}");
             match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
@@ -498,7 +700,7 @@ async fn verify_inbound(
                     Ok(false) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
                     Err(e) => {
                         tracing::error!(error = %e, instance_id = %instance_id, "fingerprint check failed");
-                        return Err("looking up identity failed");
+                        return Err(VerifyError::Unavailable);
                     }
                 },
                 // Architecture §4.2 and §7 step 3: an unresolved identity is
@@ -516,14 +718,16 @@ async fn verify_inbound(
                     // to a party outside the coordinator -- send a generic,
                     // stable message instead.
                     tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
-                    return Err("looking up identity failed");
+                    return Err(VerifyError::Unavailable);
                 }
             }
         }
         kubeclaw_store::Verification::OidcJwt => {
-            match verify_and_resolve_oidc_principal(deps, &inbound.signed_payload).await {
+            match verify_and_resolve_oidc_principal(deps, instance_id, &inbound.signed_payload)
+                .await
+            {
                 Ok(p) => p,
-                Err(e) => {
+                Err((kind, e)) => {
                     // A failed verification never downgrades to anonymous --
                     // that would make this weaker than the placeholder guard
                     // it replaced. `e` describes *why* verification failed
@@ -535,7 +739,7 @@ async fn verify_inbound(
                         instance_id = %instance_id,
                         "rejecting turn: identity verification failed"
                     );
-                    return Err(VERIFIED_IDENTITY_UNAVAILABLE);
+                    return Err(kind);
                 }
             }
         }
@@ -559,7 +763,7 @@ async fn verify_inbound(
                     instance_id = %instance_id,
                     "rejecting turn: no matrix event_id (signed_payload) was presented"
                 );
-                return Err(VERIFIED_IDENTITY_UNAVAILABLE);
+                return Err(VerifyError::Invalid(IDENTITY_INVALID_MESSAGE));
             }
             let event_id = match std::str::from_utf8(&inbound.signed_payload) {
                 Ok(s) => s,
@@ -569,7 +773,7 @@ async fn verify_inbound(
                         instance_id = %instance_id,
                         "rejecting turn: matrix signed_payload is not valid UTF-8"
                     );
-                    return Err(VERIFIED_IDENTITY_UNAVAILABLE);
+                    return Err(VerifyError::Invalid(IDENTITY_INVALID_MESSAGE));
                 }
             };
             let Some(verifier) = deps.matrix.as_deref() else {
@@ -577,7 +781,7 @@ async fn verify_inbound(
                     instance_id = %instance_id,
                     "rejecting turn: no Matrix verifier is configured for this coordinator"
                 );
-                return Err(VERIFIED_IDENTITY_UNAVAILABLE);
+                return Err(VerifyError::Unavailable);
             };
 
             let claim = crate::auth::matrix::MatrixClaim {
@@ -594,7 +798,7 @@ async fn verify_inbound(
                     instance_id = %instance_id,
                     "rejecting turn: matrix event verification failed"
                 );
-                return Err("verification failed");
+                return Err(e.into());
             }
 
             // M14: the principal is the linked user or anonymous -- never
@@ -608,7 +812,7 @@ async fn verify_inbound(
                 Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
                 Err(e) => {
                     tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
-                    return Err("looking up identity failed");
+                    return Err(VerifyError::Unavailable);
                 }
             }
         }
@@ -639,7 +843,7 @@ async fn verify_inbound(
                         instance_id = %instance_id,
                         "rejecting turn: signed_webhook verification failed"
                     );
-                    return Err(VERIFIED_IDENTITY_UNAVAILABLE);
+                    return Err((&reject_reason).into());
                 }
             }
         }
@@ -682,6 +886,8 @@ struct Accepted {
     weak_sender: Option<String>,
     /// Spec 5.1: the admitting Inbound's conversation was DIRECT as the adapter declared it. Becomes `TurnContext::origin`.
     direct: bool,
+    /// The Inbound's `native_identity` verbatim; becomes `TurnContext::native_identity` (what `History` reports).
+    native_identity: String,
 }
 
 impl Admit {
@@ -691,6 +897,12 @@ impl Admit {
             message: message.to_string(),
         }
     }
+}
+
+/// What `History` may report as a sender: `Inbound.native_identity` is adapter-supplied and otherwise unbounded, so only a value that
+/// passes the one native-identity rule (non-empty, <= 256 chars, no control character) is stored; anything else is stored as absent.
+fn storable_native_identity(native: String) -> Option<String> {
+    device::valid_native(&native).then_some(native)
 }
 
 /// The turn origin an admitted Inbound produces: DIRECT only when the adapter declared the conversation DIRECT (spec 5.1; the same
@@ -787,7 +999,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
                 "could not determine this channel's verification scheme; \
                  refusing the turn rather than assuming it does not require one"
             );
-            return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
+            return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
         }
     };
     // Spec D8, §7: decided from the scheme alone, before any broker call and before any lookup
@@ -797,14 +1009,14 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
     }
     let mut verified = match verify_inbound(deps, instance_id, verification, inbound).await {
         Ok(v) => v,
-        Err(message) => return Admit::refuse(SETUP_FAILED_CODE, message),
+        Err(e) => return Admit::refuse(e.code(), e.message()),
     };
     let owner = Owner::new(verified.principal, &inbound.native_identity);
     let idem = match dedupe_key(verification, inbound, verified.signed_webhook.as_ref()) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, instance_id = %instance_id, "computing the inbound dedupe key failed");
-            return Admit::refuse(SETUP_FAILED_CODE, VERIFIED_IDENTITY_UNAVAILABLE);
+            return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
         }
     };
     // Spec section 8: on a weak channel a whole-message `LINK-XXXX-XXXX-XXXX` (or a YES while a consent prompt is pending for this sender
@@ -884,6 +1096,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         attachments: inbound.attachments.clone(),
         weak_sender: verified.weak_sender,
         direct: origin_for_conversation_kind(inbound.conversation_kind).direct,
+        native_identity: inbound.native_identity.clone(),
     })
 }
 
@@ -947,6 +1160,30 @@ async fn respond(
     }
 }
 
+/// The explicit answer to a replayed delivery the coordinator drops: a Start carrying the replay's own
+/// `idempotency_key` (origin REPLY), then an End with `duplicate_delivery`. `OutboundEnd` has no key field, so the
+/// Start is what lets the adapter tie the End to the message it re-sent. The turn is never run.
+async fn respond_duplicate(
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: &str,
+    bound: &AtomicBool,
+) {
+    respond(
+        sink,
+        instance_id,
+        turn_id,
+        conversation_ref,
+        bound,
+        Reply::Error {
+            code: DUPLICATE_DELIVERY_CODE,
+            message: DUPLICATE_DELIVERY_MESSAGE,
+        },
+    )
+    .await;
+}
+
 /// Spec R6 step: records the dedupe key as seen. `Proceed` also when there is no key.
 enum Seen {
     Proceed,
@@ -976,8 +1213,6 @@ async fn record_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>) 
     }
 }
 
-const DEDUPE_FAILED_MESSAGE: &str = "checking inbound deduplication failed";
-
 /// Task 10 fix (kept): wrapped in `catch_unwind`. If a panic happens after `accept` but
 /// before `run_turn` sends its `OutboundEnd`, the adapter would otherwise wait forever
 /// after its `OutboundStart`; `bound` says whether the turn is the sink's concern and, if
@@ -993,6 +1228,12 @@ async fn handle_inbound(
     let instance_id = origin.instance_id.clone();
     let turn_id = uuid::Uuid::new_v4().to_string();
     let bound = Arc::new(AtomicBool::new(false));
+    // Every Start this Inbound's turn emits echoes the Inbound's own key and native id (set before `prepare`, which
+    // may scrub the Inbound), so the adapter can bind a reply by key instead of by arrival order.
+    sink.set_start_meta(
+        &turn_id,
+        sink::StartMeta::reply(&inbound.idempotency_key, &inbound.native_message_id),
+    );
 
     let result = AssertUnwindSafe(handle_inbound_body(
         deps,
@@ -1027,6 +1268,7 @@ async fn handle_inbound(
                 .await;
         }
     }
+    sink.forget_turn(&turn_id);
 }
 
 async fn handle_inbound_body(
@@ -1096,8 +1338,8 @@ async fn handle_inbound_body(
             let reply = match record_seen(&deps, &instance_id, &idem).await {
                 Seen::Duplicate => nothing,
                 Seen::Failed => Reply::Error {
-                    code: SETUP_FAILED_CODE,
-                    message: DEDUPE_FAILED_MESSAGE,
+                    code: IDENTITY_UNAVAILABLE_CODE,
+                    message: IDENTITY_UNAVAILABLE_MESSAGE,
                 },
                 Seen::Proceed => {
                     // Same code path the admin cancel uses for a queued turn (spec D11): the
@@ -1126,9 +1368,13 @@ async fn handle_inbound_body(
             return;
         }
         Admit::LinkCode(attempt) => {
-            // Sequenced, after record_seen on the message's own idempotency key (a duplicate delivery gets the usual silence).
+            // Sequenced, after record_seen on the message's own idempotency key (a duplicate delivery gets Start + End `duplicate_delivery`).
             match record_seen(&deps, &instance_id, &attempt.idem).await {
-                Seen::Duplicate => return,
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
+                        .await;
+                    return;
+                }
                 Seen::Failed => {
                     respond(
                         &sink,
@@ -1137,8 +1383,8 @@ async fn handle_inbound_body(
                         &conversation_ref,
                         &bound,
                         Reply::Error {
-                            code: SETUP_FAILED_CODE,
-                            message: DEDUPE_FAILED_MESSAGE,
+                            code: IDENTITY_UNAVAILABLE_CODE,
+                            message: IDENTITY_UNAVAILABLE_MESSAGE,
                         },
                     )
                     .await;
@@ -1174,9 +1420,13 @@ async fn handle_inbound_body(
             return;
         }
         Admit::Secret(attempt) => {
-            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets the usual silence).
+            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets Start + End `duplicate_delivery`).
             match record_seen(&deps, &instance_id, &attempt.idem).await {
-                Seen::Duplicate => return,
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
+                        .await;
+                    return;
+                }
                 Seen::Failed => {
                     respond(
                         &sink,
@@ -1185,8 +1435,8 @@ async fn handle_inbound_body(
                         &conversation_ref,
                         &bound,
                         Reply::Error {
-                            code: SETUP_FAILED_CODE,
-                            message: DEDUPE_FAILED_MESSAGE,
+                            code: IDENTITY_UNAVAILABLE_CODE,
+                            message: IDENTITY_UNAVAILABLE_MESSAGE,
                         },
                     )
                     .await;
@@ -1245,13 +1495,14 @@ async fn handle_inbound_body(
         idempotency_key: m.idem.clone(),
     };
     match deps.turn_control.enter(key, admission) {
-        // Dropped before any Start exists: silent, exactly like a DB duplicate (spec D3).
+        // Dropped before any turn exists (spec D3), but answered: Start (with the replay's key) + End `duplicate_delivery`.
         Entered::Duplicate => {
             tracing::debug!(
                 instance_id = %instance_id,
                 conversation_ref = ?conversation_ref,
                 "dropping an inbound whose idempotency key is already running or queued"
             );
+            respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
         }
         Entered::Shutdown => {
             // The coordinator is shutting down: nothing new is admitted (generic wire text).
@@ -1290,8 +1541,10 @@ async fn handle_inbound_body(
             .await;
         }
         Entered::Running(guard) => match record_seen(&deps, &instance_id, &m.idem).await {
-            // The key was recorded by an earlier delivery: silent, no Start (spec R6).
-            Seen::Duplicate => {}
+            // The key was recorded by an earlier delivery (spec R6): answered with Start + End `duplicate_delivery`.
+            Seen::Duplicate => {
+                respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+            }
             Seen::Failed => {
                 respond(
                     &sink,
@@ -1300,8 +1553,8 @@ async fn handle_inbound_body(
                     &conversation_ref,
                     &bound,
                     Reply::Error {
-                        code: SETUP_FAILED_CODE,
-                        message: DEDUPE_FAILED_MESSAGE,
+                        code: IDENTITY_UNAVAILABLE_CODE,
+                        message: IDENTITY_UNAVAILABLE_MESSAGE,
                     },
                 )
                 .await;
@@ -1322,6 +1575,7 @@ async fn handle_inbound_body(
             }
         },
         Entered::Queued(waiter) => {
+            sink.mark_queued(&turn_id);
             accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
             drop(slot);
             // DEQUEUE: wait for the slot (FIFO).
@@ -1394,7 +1648,13 @@ async fn handle_inbound_body(
                         .await;
                     }
                     Seen::Failed => {
-                        end_coded(&sink, &turn_id, SETUP_FAILED_CODE, DEDUPE_FAILED_MESSAGE).await;
+                        end_coded(
+                            &sink,
+                            &turn_id,
+                            IDENTITY_UNAVAILABLE_CODE,
+                            IDENTITY_UNAVAILABLE_MESSAGE,
+                        )
+                        .await;
                     }
                 },
                 Err(Denied::Cancelled(by)) => {
@@ -1481,11 +1741,49 @@ async fn run_accepted(
         channel_instance: instance_id.to_string(),
         conversation_ref,
         turn_id: TurnId(turn_id.to_string()),
+        native_identity: storable_native_identity(m.native_identity),
     };
     if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
         // `run_turn` only returns Err if its own terminal `send_end` failed to send.
         tracing::error!(error = %e, "run_turn's own terminal delivery failed");
     }
+}
+
+/// The verifier for `instance_id`: its own `oidc` override when it has one
+/// (cached per issuer/audience/jwks_url), else the install-wide verifier. A
+/// malformed stored override fails closed; it never falls back to install-wide.
+async fn oidc_verifier_for_instance(
+    deps: &TurnDeps,
+    instance_id: &str,
+) -> anyhow::Result<Arc<crate::auth::OidcVerifier>> {
+    if let Some(o) =
+        kubeclaw_store::registry::channel_instance_oidc(&deps.pool, instance_id).await?
+    {
+        let field = |k: &str| {
+            o.get(k)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("the instance's oidc override lacks {k}"))
+        };
+        let audience = field("audience")?;
+        // The PUT refuses this too; a row stored before the admin audience was configured must fail closed
+        // here rather than make a channel ID token a valid admin login.
+        if deps.admin_oidc_audience.as_deref() == Some(audience) {
+            tracing::warn!(
+                instance_id = %instance_id,
+                "the instance's oidc override audience equals KUBECLAW_ADMIN_OIDC_AUDIENCE: refusing to verify against it"
+            );
+            anyhow::bail!("the instance's oidc override audience equals the admin OIDC audience");
+        }
+        return Ok(crate::auth::shared_verifier(
+            field("issuer")?,
+            audience,
+            field("jwks_url")?,
+        ));
+    }
+    deps.oidc
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))
 }
 
 /// Verifies `signed_payload` as an OIDC ID token and resolves it to a
@@ -1503,18 +1801,37 @@ async fn run_accepted(
 /// never be logged.
 async fn verify_and_resolve_oidc_principal(
     deps: &TurnDeps,
+    instance_id: &str,
     signed_payload: &[u8],
-) -> anyhow::Result<kubeclaw_store::PrincipalId> {
+) -> Result<kubeclaw_store::PrincipalId, (VerifyError, anyhow::Error)> {
+    let invalid = |m: &str| {
+        (
+            VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),
+            anyhow::anyhow!("{m}"),
+        )
+    };
+    let unavailable = |m: &str, e: &dyn std::fmt::Display| {
+        (VerifyError::Unavailable, anyhow::anyhow!("{m}: {e}"))
+    };
     if signed_payload.is_empty() {
-        anyhow::bail!("no signed_payload was presented");
+        return Err(invalid("no signed_payload was presented"));
     }
-    let verifier = deps
-        .oidc
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))?;
-    let token = std::str::from_utf8(signed_payload)
-        .map_err(|e| anyhow::anyhow!("signed_payload is not valid UTF-8: {e}"))?;
-    let claims = verifier.verify(token).await?;
+    // A malformed/unreadable stored override (or no verifier at all) is an
+    // operator-side fault: identity_unavailable, never a fallback to the
+    // install-wide verifier.
+    let verifier = oidc_verifier_for_instance(deps, instance_id)
+        .await
+        .map_err(|e| unavailable("selecting the OIDC verifier", &e))?;
+    let token = std::str::from_utf8(signed_payload).map_err(|e| {
+        (
+            VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),
+            anyhow::anyhow!("signed_payload is not valid UTF-8: {e}"),
+        )
+    })?;
+    let claims = verifier.verify(token).await.map_err(|e| {
+        let cause = anyhow::anyhow!("{e}");
+        (VerifyError::from(e), cause)
+    })?;
 
     // Field names deliberately align (`auth::oidc::OidcClaims`'s doc
     // comment) -- claims feed straight into `VerifiedOidcIdentity`, never
@@ -1527,22 +1844,21 @@ async fn verify_and_resolve_oidc_principal(
     };
     let principal = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
         .await
-        .map_err(|e| anyhow::anyhow!("resolving/provisioning the verified OIDC subject: {e}"))?;
+        .map_err(|e| unavailable("resolving/provisioning the verified OIDC subject", &e))?;
 
     // S3-T4: refuse a disabled account here too, not only via
-    // `run_turn_body`'s own chokepoint check -- the caller (`handle_inbound_
-    // body`) maps any `Err` from this function to the same generic
-    // "verified identity ... not available" rejection every other
-    // verification failure on this path uses, so this never reaches the
-    // model either way, but failing here is cheaper (skips the group
-    // reconciliation write below for an account that cannot act anyway).
+    // `run_turn_body`'s own chokepoint check -- failing here is cheaper (skips the
+    // group reconciliation write below for an account that cannot act anyway).
+    // Disabled is reported as `identity_invalid`, like any refused identity, so the
+    // wire never reveals account status.
     let active: Option<bool> =
         sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
             .bind(principal.0)
             .fetch_optional(&deps.pool)
-            .await?;
+            .await
+            .map_err(|e| unavailable("checking the account status", &e))?;
     if active != Some(true) {
-        anyhow::bail!("resolved principal is disabled");
+        return Err(invalid("resolved principal is disabled"));
     }
 
     // Reconciled against the verified issuer, never a wire field -- a claim
@@ -1555,7 +1871,7 @@ async fn verify_and_resolve_oidc_principal(
         &claims.groups,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("reconciling groups for the verified OIDC subject: {e}"))?;
+    .map_err(|e| unavailable("reconciling groups for the verified OIDC subject", &e))?;
 
     Ok(principal)
 }
@@ -1998,6 +2314,7 @@ mod prepare_admit_tests {
             live_turns: Default::default(),
             turn_control: Default::default(),
             oidc: None,
+            admin_oidc_audience: None,
             matrix: None,
             signed_webhook: None,
             health: crate::capability::health::CapabilityHealth::disabled(),
@@ -2191,5 +2508,133 @@ mod control_tests {
                 "kind {raw} must not be DIRECT (fail closed)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod registered_tests {
+    use super::*;
+
+    #[test]
+    fn registered_echoes_features_and_reports_the_constant_limits() {
+        let features = kubeclaw_proto::channel::Features {
+            streaming: true,
+            max_message_bytes: 7,
+            ..Default::default()
+        };
+        let msg = build_registered("i1", "oidc_jwt", features, &serde_json::json!({"a": 1}));
+        let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload
+        else {
+            panic!("expected Registered");
+        };
+        assert_eq!(r.instance_id, "i1");
+        assert_eq!(r.verification, "oidc_jwt");
+        assert_eq!(r.effective_features, Some(features));
+        let l = r.limits.unwrap();
+        assert_eq!(
+            l.max_attachment_bytes as usize,
+            crate::blob::MAX_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            l.outbound_buffer_frames as usize,
+            registry::MAX_PENDING_PER_INSTANCE
+        );
+        assert_eq!(r.config_json, r#"{"a":1}"#);
+        assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
+    }
+}
+
+#[cfg(test)]
+mod verify_error_tests {
+    use super::*;
+    use crate::auth::signed_webhook::SignedWebhookReject as R;
+    use crate::auth::{MatrixVerifyError as M, OidcVerifyError as O};
+
+    #[test]
+    fn each_class_maps_to_its_decision_18_code() {
+        assert_eq!(VerifyError::Expired.code(), "identity_expired");
+        assert_eq!(VerifyError::Invalid("x").code(), "identity_invalid");
+        assert_eq!(VerifyError::Unavailable.code(), "identity_unavailable");
+        assert_eq!(
+            VerifyError::Unavailable.message(),
+            "identity verification is temporarily unavailable; try again later"
+        );
+    }
+
+    #[test]
+    fn oidc_errors_keep_expired_distinct_from_invalid_and_unavailable() {
+        assert_eq!(
+            VerifyError::from(O::Expired("e".into())),
+            VerifyError::Expired
+        );
+        assert_eq!(
+            VerifyError::from(O::Invalid("e".into())).code(),
+            IDENTITY_INVALID_CODE
+        );
+        assert_eq!(
+            VerifyError::from(O::Unavailable("e".into())),
+            VerifyError::Unavailable
+        );
+    }
+
+    #[test]
+    fn matrix_errors_map_by_who_is_at_fault() {
+        assert_eq!(
+            VerifyError::from(M::Invalid("e".into())).code(),
+            IDENTITY_INVALID_CODE
+        );
+        assert_eq!(
+            VerifyError::from(M::Unavailable("e".into())),
+            VerifyError::Unavailable
+        );
+    }
+
+    #[test]
+    fn signed_webhook_operator_side_rejects_are_unavailable_the_rest_invalid() {
+        for r in [
+            R::ConfigInvalid("x".into()),
+            R::BrokerVerifyFailed("x".into()),
+        ] {
+            assert_eq!(VerifyError::from(&r), VerifyError::Unavailable, "{r:?}");
+        }
+        for r in [
+            R::SignatureInvalid,
+            R::Skew,
+            R::NotJson,
+            R::ConversationMismatch,
+        ] {
+            assert_eq!(VerifyError::from(&r).code(), IDENTITY_INVALID_CODE, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn no_identity_wire_message_mentions_account_status() {
+        for e in [
+            VerifyError::Expired,
+            VerifyError::Invalid(IDENTITY_INVALID_MESSAGE),
+            VerifyError::Unavailable,
+        ] {
+            assert!(!e.message().to_lowercase().contains("disabled"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod storable_native_identity_tests {
+    use super::storable_native_identity;
+
+    #[test]
+    fn only_a_bounded_control_free_identity_is_stored() {
+        assert_eq!(
+            storable_native_identity("alice".into()).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            storable_native_identity("a".repeat(256)).map(|s| s.len()),
+            Some(256)
+        );
+        assert_eq!(storable_native_identity(String::new()), None);
+        assert_eq!(storable_native_identity("a".repeat(257)), None);
+        assert_eq!(storable_native_identity("a\nb".into()), None);
     }
 }

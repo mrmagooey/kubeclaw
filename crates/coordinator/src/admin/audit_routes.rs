@@ -17,19 +17,22 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::audit;
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
+use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:audit";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 #[derive(Deserialize)]
@@ -38,13 +41,12 @@ pub(crate) struct ListAuditQuery {
     verdict: Option<String>,
     resource: Option<String>,
     since: Option<String>,
-    limit: Option<i64>,
-    before_id: Option<i64>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct AuditRowResponse {
     id: i64,
+    user_id: Option<String>,
     username: Option<String>,
     resource: String,
     verb: String,
@@ -59,6 +61,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
     fn from(row: audit::AuditRow) -> Self {
         AuditRowResponse {
             id: row.id,
+            user_id: row.principal.map(|p| p.to_string()),
             username: row.principal_username,
             resource: row.resource,
             verb: row.verb,
@@ -72,29 +75,28 @@ impl From<audit::AuditRow> for AuditRowResponse {
 }
 
 /// `GET /admin/audit/authz[?user=&verdict=&resource=&since=&limit=&
-/// before_id=]` (S3-T3). Order: auth, grant, request-shape validation
-/// (`verdict` enum, `limit` bounds, `since` parses as RFC3339 -- all 400 on
+/// cursor=]` (S3-T3). Order: auth, grant, request-shape validation
+/// (`verdict` enum, `limit`/`cursor`, `since` parses as RFC3339 -- all 400 on
 /// failure, before any DB round trip beyond the grant check itself), `user`
 /// resolution (404 if unknown, same pattern as `quota_routes::
 /// resolve_subject`), then the query itself. Results newest-first
-/// (`ORDER BY id DESC`), keyset-paginated via `before_id` -- no offset.
+/// (`ORDER BY id DESC`), keyset-paginated: the cursor holds the last id -- no offset.
 pub async fn list_authz_audit_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListAuditQuery>,
-) -> Result<Json<Vec<AuditRowResponse>>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+    AdminQuery(q): AdminQuery<ListAuditQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<AuditRowResponse>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
-    let limit = validation::audit_limit(q.limit)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    let page = page.resolve()?;
+    let before_id = exactly::<1>(&page.after)?
+        .map(|[id]| id.parse::<i64>().map_err(|_| invalid_cursor()))
+        .transpose()?;
     let since = q
         .since
         .as_deref()
@@ -111,7 +113,9 @@ pub async fn list_authz_audit_route(
                     .fetch_optional(&state.pool)
                     .await
                     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-            Some(id.ok_or_else(|| no_body(StatusCode::NOT_FOUND))?)
+            Some(id.ok_or_else(|| {
+                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            })?)
         }
         None => None,
     };
@@ -122,11 +126,14 @@ pub async fn list_authz_audit_route(
         q.verdict.as_deref(),
         q.resource.as_deref(),
         since,
-        q.before_id,
-        limit,
+        before_id,
+        page.limit + 1,
     )
     .await
     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    Ok(Json(rows.into_iter().map(AuditRowResponse::from).collect()))
+    let rows: Vec<AuditRowResponse> = rows.into_iter().map(AuditRowResponse::from).collect();
+    Ok(Json(Page::from_probe(rows, page.limit, |r| {
+        vec![r.id.to_string()]
+    })))
 }

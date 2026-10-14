@@ -107,9 +107,16 @@ async fn a_referenced_blob_survives_the_sweep_and_an_unreferenced_one_past_grace
         .await
         .unwrap();
     let content = serde_json::json!([{"type": "kubeclaw_attachment", "sha256": SHA_A, "mime": "image/png", "size": 3}]);
-    append_user_message_with_attachments(&pool, conv, &content, "chan-sweep", &[SHA_A.to_string()])
-        .await
-        .unwrap();
+    append_user_message_with_attachments(
+        &pool,
+        conv,
+        &content,
+        "chan-sweep",
+        &[SHA_A.to_string()],
+        None,
+    )
+    .await
+    .unwrap();
     // Backdate created_at past the 1h grace so the sweep's age check
     // alone doesn't hide the reference check under test.
     sqlx::query("UPDATE blob SET created_at = now() - interval '2 hours' WHERE sha256 = $1")

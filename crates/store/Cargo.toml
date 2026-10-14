@@ -29,6 +29,7 @@ argon2 = "0.5"
 # is sufficient and is the ONE hashing primitive this crate adds.
 sha2 = "0.10"
 rand = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", features = ["clock"] }
 # The `cron` crate's expression format is 6 fields (seconds first), e.g.

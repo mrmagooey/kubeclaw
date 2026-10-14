@@ -190,6 +190,8 @@ pub struct AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/keys", get(keys_handler))
+        // Unauthenticated liveness/readiness probe target (deploy/base/broker.yaml).
+        .route("/healthz", get(|| async { "ok" }))
         .route("/verify/:entry_id", post(verify_handler))
         .fallback(proxy_handler)
         .with_state(state)

@@ -10,7 +10,13 @@ below are in `docs/PROJECT-STATE.md` §4.
 **Worked example:** `reference/channel-http/src/main.rs` is a complete adapter
 (Register, inbound upload, streaming, attachments, links, reconnect, idempotency).
 It is a vehicle for the core interfaces, not a production adapter; copy its
-protocol handling, not its HTTP surface.
+protocol handling, not its HTTP surface. In particular it **trusts the `user` field in request bodies**: anyone who can reach it
+can claim any identity, and its whole HTTP surface (including `/history` and `/unsolicited`) is an unauthenticated test vehicle.
+Never expose it to untrusted peers.
+
+New here: section 17 says how to get the proto and the conformance harness, section 18 lists the environment variables and
+stdout line the reference adapters share, and `docs/INSTALL.md` (step 12) is the operator side: creating your instance and giving its
+users tool access.
 
 ## Security checklist (read this first)
 
@@ -52,23 +58,36 @@ metadata), sends `Register` first, then `Inbound` frames, and renders
 is: send `native_identity` un-namespaced (the coordinator applies
 `channel:<instance_id>`). The coordinator never dials an adapter.
 
+**Two secrets, do not mix them up.** The *session credential* above is minted once, when the operator creates your channel
+instance (`kubeclaw-admin channel-instance put`; printed or written to a file once, replaced with `channel-instance
+rotate-credential`). It authenticates you to the coordinator (gRPC 9000, `History`, blob 9001), and it never expires. If your adapter also
+reaches a third-party system through the broker, the operator separately mints a *tunnel/broker token* (`kubeclaw-admin
+channel-token mint`), which does expire and which you renew yourself with the session credential (section 16). A token is never a
+substitute for the credential, or the other way round. Both are secrets: see the checklist. INSTALL step 12 has the operator commands.
+
 Minimal sequence:
 
 1. Dial `Session` with the credential metadata.
 2. Send `Register{instance_id, channel_type, version, features}` as the first
-   frame.
-3. For each user message send `Inbound{conversation_ref, native_identity, text,
+   frame. `channel_type` must equal the instance's registered type; `version` is free
+   text (logged). Anything other than `Register` as the first frame ends the stream with
+   `INVALID_ARGUMENT`; a `channel_type` mismatch ends it with `FAILED_PRECONDITION`
+   naming both types. Neither is a clean close, so do not hot-loop.
+3. Receive `Registered` (the first frame back; see section 3), then, for each user message send `Inbound{conversation_ref, native_identity, text,
    attachments, idempotency_key, ...}`.
-4. Receive `OutboundStart` (carries `conversation_ref`), zero or more
-   `OutboundChunk`, then one `OutboundEnd`; render them.
-5. Send `Ack{turn_id, native_message_id}` once rendered (optional today; see
-   section 3).
+4. Receive `OutboundStart` (carries `conversation_ref`, and for a reply the
+   `idempotency_key` of the `Inbound` it answers; section 3), zero or more
+   `OutboundChunk`, then one `OutboundEnd`; render them. Bind each reply to its
+   message by that `idempotency_key`, never by arrival order.
+
+`Ack`, `Error` and `Presence` are reserved: the coordinator discards what you send and sends nothing
+of its own, so they are not part of the sequence (section 3).
 
 Credential rejection: a missing, wrong, rotated or revoked credential makes the
 coordinator end the stream with gRPC `UNAUTHENTICATED` (not a clean close).
 Back off, re-read the credential (it may have been rotated) and retry; do not
-hot-loop. The conformance check `missing_credential_rejected` covers the
-missing case.
+hot-loop. (The conformance harness enforces the missing-credential case on its own
+listener; that is a unit test of the harness, not a check on your adapter.)
 
 ## 2. Register and Features
 
@@ -88,12 +107,36 @@ ignore any it receives anyway.
 
 An old adapter that never heard of field 6 simply does not declare it.
 
+`Register` is authoritative. The channel manifest's own `features` object
+(set by the operator at `registry put channel`) is optional and informational;
+if present it accepts the same flags (including `consulted_links` and
+`redaction`), every field optional, and `max_message_bytes: 0` means no limit.
+The manifest's `image` is optional too. A channel instance's `config` is
+optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
+`Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
+the secret backends, for anything sensitive). An instance may carry an optional
+`ceiling_role` naming the role that caps it instead of the install-wide
+`unverified-ceiling` / `attested-ceiling` (see `docs/INSTALL.md`).
+
 ## 3. A turn on the wire
 
+- `Registered` is the first frame the coordinator sends, once, right after a good `Register` and
+  before anything else (including frames buffered while you were disconnected). It carries
+  `instance_id`, `verification` (the instance's scheme: `none`, `oidc_jwt`, `adapter_attested`,
+  `signed_webhook` or `matrix_event`), `effective_features` (the features the coordinator will use
+  for this session: what you declared, unclamped today), `limits` (`max_attachment_bytes`,
+  `max_pending_per_conversation`, `outbound_buffer_frames`), `server_version`, and `config_json`
+  (the instance's operator-supplied `config` object serialized as JSON; `{}` when none was set).
+  An adapter that predates it can ignore the frame: match the variants you know and skip the rest.
 - `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,
-  which can be long before its turn runs (section 10).
-- `OutboundStart` is always sent, even when `streaming=false`; it carries
-  `conversation_ref`.
+  which can be long before its turn runs (section 10). It is not a "running" signal.
+- `OutboundStart` is always sent, even when `streaming=false`. Its fields: `turn_id`;
+  `conversation_ref`; `idempotency_key` and `native_message_id`, the originating `Inbound`'s values
+  verbatim (empty when that `Inbound` carried none); `origin`, `ORIGIN_REPLY` for a reply to an
+  `Inbound` you sent or `ORIGIN_UNSOLICITED` for a turn nobody here asked for (a task follow-up or
+  scheduled turn: key and native id are empty); and `queued`, true when the message was accepted but
+  is waiting behind a running turn on the same conversation. `ORIGIN_UNSPECIFIED` (0) is what a
+  coordinator that predates these fields sends: fall back to arrival order only then.
 - `OutboundChunk` frames are sent only if `Features.streaming` was declared at
   `Register`.
 - `OutboundEnd.text` always carries the full reply text, whether or not you
@@ -105,12 +148,41 @@ An old adapter that never heard of field 6 simply does not declare it.
   no attachments or links are present. Show the user the error message, EXCEPT for the codes
   section 10's table marks as not rendered (`duplicate_delivery`, and `unsupported_control`, which
   is a bug in your adapter to fix, not to show).
-- `Presence` exists in the proto (typing indicator) but the coordinator does
-  not send it today; ignoring it is correct.
-- `Ack` and `Error` frames from the adapter are read and discarded by the
-  coordinator today; sending `Ack` is harmless and forward-compatible.
-- Inbound `reply_to` and `ts` are carried on the wire but are not used by the
-  coordinator today; fill them if your surface has them.
+- `Ack`, `Error` (as an adapter-sent frame) and `Presence` are RESERVED, with no effect today: the
+  coordinator reads and discards `Ack` and `Error`, and never sends `Presence`. Their semantics
+  (rendered vs durable, repeated, redelivered) are undefined, so do not build on them; sending an
+  `Ack` is harmless, and ignoring `Presence` is correct. (The `Error` inside `OutboundEnd` is a
+  different thing and is honoured, section 10.)
+- Inbound `reply_to` is carried on the wire but not used by the coordinator today. `Inbound.ts` is
+  Unix epoch MILLISECONDS on the adapter's clock; the coordinator does not read it today. Fill both
+  if your surface has them.
+
+Liveness and attachment (the adapter's job; the coordinator will not notice a half-open path for you):
+
+- Enable client-side HTTP/2 keepalive on the coordinator connection. Reference values: ping every
+  15 s, 10 s ping timeout, pings sent while idle (`keep_alive_while_idle`), TCP keepalive 60 s,
+  10 s connect timeout (tonic: `http2_keep_alive_interval(15s)`, `keep_alive_timeout(10s)`,
+  `keep_alive_while_idle(true)`, `tcp_keepalive(Some(60s))`, `connect_timeout(10s)`). Without it, a
+  silently dropped network path (NAT timeout, killed route) leaves the stream looking open forever
+  and replies are lost without any error on your side.
+- The coordinator never closes an idle, healthy stream on its own: the only things that end a
+  session are a failed keepalive, a dead peer, a rejected credential or an operator action. Its
+  own server keepalive is 30 s interval / 20 s timeout, which protects only its side.
+- A rejected credential is reported as `UNAUTHENTICATED` on the response stream AFTER the first
+  frame (`Register`) is read: the `Session` call itself returns successfully and the error arrives
+  from the first read. Handle it there; do not treat a successful `Session` as "attached". It can also arrive mid-session, on any later read, if the credential is revoked or rotated
+  while you are attached: treat it like any other drop and reconnect (re-reading the credential).
+- Attachment is confirmed by `Registered`, nothing earlier. Report "connected" (readiness, logs,
+  metrics) only after you have received it, and reset your backoff only then, otherwise an
+  adapter with a bad credential flaps between "connected" and "down" on every attempt.
+
+Transport security: the coordinator's gRPC listener (9000) is plaintext by default, and so are the reference
+adapters' connections to it. The coordinator can serve TLS on 9000 (`KUBECLAW_LISTENER_TLS_CERT_FILE` +
+`KUBECLAW_LISTENER_TLS_KEY_FILE`, docs/INSTALL.md "Network exposure and listener TLS"); an adapter of your own then
+dials `https://` with a gRPC client that trusts the serving CA. The reference adapters do not yet accept `https://`
+addresses or a CA file: run them behind a service mesh or a TLS-terminating sidecar if you turn listener TLS on.
+The coordinator answers the standard `grpc.health.v1.Health/Check` on 9000, which an adapter may use as a readiness
+check before it opens a `Session`.
 
 Reconnect (the adapter's job; the coordinator never dials you): when the stream
 drops, reconnect and send `Register` again (features may change). Backoff is
@@ -202,7 +274,10 @@ same features.
 ## 8. Verification and trust
 
 `signed_payload` / `signed_request` (OIDC JWT, Matrix event id, signed webhook)
-are presented raw; the coordinator verifies. A channel whose verification is
+are presented raw; the coordinator verifies. An `oidc_jwt` token is checked against the
+instance's own `oidc` override (`issuer`, `audience`, `jwks_url`, set when the operator registers
+the instance) when it has one, else the install-wide OIDC settings; the admin API's OIDC login uses a
+different audience, so a channel's token is never an admin login. A channel whose verification is
 `none` is capped by the unverified ceiling
 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
 coordinator honours a CANCEL from you: `none` and `adapter_attested` do (section 10, "Where it works").
@@ -215,17 +290,76 @@ new cap starts empty. Section 13 is the contract for such an adapter.
 
 ## 9. Conformance
 
-`kubeclaw-conformance-channel` (`run_channel_suite`) runs nine checks:
-`register_first`, `native_identity_unnamespaced`, `feature_negotiation_honoured`,
-`idempotency_dedup`, `reconnect_after_drop`, `max_message_bytes_respected`,
-`missing_credential_rejected`, `attachments_feature_honoured`,
-`consulted_links_feature_honoured`. It is passive (the last two only prove your
-adapter survived a reply carrying an attachment ref / a consulted link, not that
-it rendered them): it proves protocol survival
-(for the feature checks, only that the harness's reply could still be sent), not
-rendering. The rendering proof for your own surface is yours to write; see
-`conformance/channel/tests/reference_adapter.rs` for how the reference adapter
-does it.
+`kubeclaw-conformance-channel` is a fake coordinator: your adapter dials it instead of a real one, and it
+reports what your adapter did. It is a workspace crate: build and run it with
+
+```
+cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000 --scheme none
+```
+
+(binary `kubeclaw-conformance-channel`; the bind address defaults to `127.0.0.1:9000`). Point your adapter's
+`KUBECLAW_COORDINATOR_ADDR` at `http://127.0.0.1:9000` and give it any non-empty channel credential. The exit
+code is 0 when every check passed, 1 when one failed, 2 when none failed but one could not be decided. From Rust,
+the library entry point is `run_channel_suite_with(listener, scheme, trigger)`; `run_channel_suite` and
+`run_channel_suite_on` are thin wrappers for an adapter that sends its own messages. A test of your own adapter
+looks like `conformance/channel/tests/reference_adapter.rs`, which runs the `reference/channel-http` adapter.
+
+**What the harness does to your adapter, in order.** It answers `Register` with `Registered`. The FIRST
+`Inbound` your adapter sends is cut off on purpose (the harness replies with `OutboundStart` only and closes the
+stream, like a coordinator crash). Your adapter must reconnect, re-`Register` on the same instance within 5
+seconds, and **resend that same message with the same `idempotency_key`, exactly once** (section 3: replay your
+unacknowledged messages). Then it needs a **second, different message** (a fresh key), which gets a normal
+reply. So a run needs two real messages from your adapter; the first one is never answered. The harness never
+sends anything your adapter did not declare in `Register`.
+
+**Idle rule.** The only idle cut is the 5 second wait for `Register` on a new connection. Once registered, a
+session idles until the run ends: you may take as long as you like between messages, up to the overall bound
+(30 seconds when driven by a trigger, 2 minutes in the CLI). The run ends as soon as every check is decided,
+not after a fixed window.
+
+**Driving it.** Library: `trigger` is an async callback `FnMut(TriggerStep) -> Future<Output = bool>` that the
+harness calls, as often as needed, to make your adapter send something: `FirstMessage` (it will be cut off),
+`ResendForcedDrop` (only if your adapter did not resend by itself within a few seconds: send the first message
+again with the same key), `SecondMessage`, and `Oversize { min_bytes }` (hand your adapter a message longer than
+its declared limit; return `true` only if you really did). CLI: it prints `ACTION: ...` lines on stderr telling
+you what to send, and cannot do the oversize step. Consequently `max_message_bytes_respected` is printed as
+`NOT-EXERCISABLE` in the CLI, in its own list with its `needs:` message, and does not affect the exit code: exit
+0 means nothing failed and every check the CLI can exercise was decided. Exit 2 means a check the CLI can exercise
+stayed undecided. For a full verdict that includes the size limit, use the library with a trigger (where an
+undecided check stays undecided).
+
+**Scheme.** `--scheme <none|adapter_attested|oidc_jwt|signed_webhook|matrix_event>` (library: `Scheme`)
+declares which verification scheme your channel type has (default `none`); it selects the scheme check and
+decides which advisories apply. `oidc_jwt`: every `Inbound` must carry the OIDC ID token in `signed_payload`
+(`oidc_jwt_signed_payload_present`). `signed_webhook`: every `Inbound` must carry `signed_request`
+(`signed_webhook_signed_request_present`). `matrix_event`: every `Inbound` must carry the event id, UTF-8, in
+`signed_payload` (`matrix_event_id_present`). `none` and `adapter_attested` add no scheme check; the
+`attested_fingerprint_present` advisory is reported only for those two (the coordinator ignores the field on the
+others).
+
+**The checks** (eight, plus the scheme check). Each is passed, failed or UNDECIDED; an undecided check is not a
+pass, and the report names what it needs:
+
+| check | decided by | needs, if undecided |
+|---|---|---|
+| `register_first` | the first frame of every connection is `Register` | your adapter connecting and sending `Register` |
+| `native_identity_unnamespaced` | no `Inbound.native_identity` starts with `channel:` | at least one `Inbound` |
+| `feature_negotiation_honoured` | the harness could still deliver its reply (streaming per your `Features`) | a message after the forced drop |
+| `attachments_feature_honoured`, `consulted_links_feature_honoured` | the same reply carried an attachment ref / consulted link, only if you declared the feature | a message after the forced drop |
+| `idempotency_dedup` | the first message came back with the same key exactly once; a second copy of it, or a repeated fresh key, fails; FAILS at the end of the run if it was never resent | the first message, then its resend |
+| `reconnect_after_drop` | a `Register` on the same instance within 5 s of the drop | the first message, then a reconnect |
+| `max_message_bytes_respected` | fails if an `Inbound` over your declared limit arrives; passes only after the harness offered an oversize message and none arrived | a declared `Register.features.max_message_bytes` above 0 and an oversize offer (library trigger only; the CLI lists it as not exercisable) |
+
+The three feature checks are passive about rendering: they prove protocol survival (the harness's reply could
+still be sent), not that your adapter rendered it. The rendering proof for your own surface is yours to write;
+see `conformance/channel/tests/reference_adapter.rs` for how the reference adapter does it.
+
+**Known limits of the harness.** It does not exercise unsolicited turns (`OutboundStart.origin =
+ORIGIN_UNSOLICITED`, section 11: a task follow-up or scheduled turn that answers no message of yours) or the
+`Redact` frame (section 14), so an adapter's handling of either is yours to test. The one resend it does
+exercise it answers the way a real coordinator does: the forced-drop message's resend gets `OutboundStart` (its
+key, `ORIGIN_REPLY`) followed by an `OutboundEnd` with error `duplicate_delivery`, which an adapter must not
+render as the reply (it keeps waiting for the original turn's reply).
 
 The suite also has one OPTIONAL check, `cancel_control_wellformed`, decided only if your adapter sends a
 control `Inbound` (a CANCEL, section 10): it must be `control = CONTROL_CANCEL` and carry no attachments.
@@ -233,9 +367,10 @@ An adapter that never sends one is conformant.
 
 Three more OPTIONAL advisories (section 13) are reported as warnings and never fail an adapter:
 `native_identity_is_stable_account_id` (a phone-number-shaped `native_identity` was sent),
-`attested_fingerprint_present` (no Inbound carried `attested_fingerprint`) and `conversation_kind_set`
-(an Inbound left `conversation_kind` UNSPECIFIED). The CLI prints them as `WARN <check> — <detail>`;
-the exit code depends only on failures. An adapter that sent no message is not warned about.
+`attested_fingerprint_present` (no Inbound carried `attested_fingerprint`; `none`/`adapter_attested` only) and
+`conversation_kind_set` (an Inbound left `conversation_kind` UNSPECIFIED). The CLI prints them as
+`WARN <check> — <detail>`; the exit code depends only on failures and undecided checks. An adapter that sent no
+message is not warned about.
 
 ## 10. Ordering, cancel and the turn deadline
 
@@ -256,25 +391,32 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 
 - **`OutboundStart` means "accepted", not "running".** It is sent when a message is accepted,
   in the order you sent your messages, so a queued message's Start can arrive long before its
-  first chunk. Bind each reply to its message by arrival order (as the reference adapter's
-  `TurnBinder` does) and by `turn_id` afterwards. Do not start a typing indicator at Start and
-  assume it is short.
-- **Every Inbound you send gets a Start and exactly one End**, including refusals and cancels.
-  The exception is a message the coordinator already knows (see Delivery below): it is dropped
-  with no Start, no End.
+  first chunk (`queued = true` tells you it is waiting). Bind each reply to its message by the
+  Start's `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
+  does, and by `turn_id` afterwards. Do not bind by arrival order, and do not start a typing
+  indicator at Start and assume it is short. A queued message can still end without running
+  (`turn_cancelled`, `duplicate_delivery`, `session_revoked`); there is no separate "discard"
+  frame, so un-render it on those Ends.
+- **Every Inbound you send gets a Start and exactly one End**, including refusals, cancels and
+  replays the coordinator drops (see Delivery below). A message with an empty `idempotency_key`
+  is correlated by `turn_id` only once its Start has told you the `turn_id`: send a key whenever
+  you need to bind replies concurrently.
 - **Error codes** on `OutboundEnd.error.code`:
 
   | code | meaning | render |
   |---|---|---|
   | `turn_error` | the turn failed (message is user-safe) | yes |
-  | `turn_setup_failed` | verification, dedupe store or conversation failed | yes |
+  | `turn_setup_failed` | the conversation store failed, or setting up the turn took too long (30 s) | yes |
+  | `identity_expired` | the identity token's `exp` has passed. Ask the user to sign in again, then resend | yes |
+  | `identity_invalid` | the identity was refused: bad signature, wrong issuer or audience, missing claims, unknown key, a rejected signed webhook or Matrix event, an unknown or unlinked account, or a disabled account (deliberately not distinguished, so account status never leaks). Do not retry the same credential; signing in again may help | yes |
+  | `identity_unavailable` | the operator side could not verify: no verifier configured for this channel's scheme, the key set or verify endpoint was unreachable or timed out, or the identity/dedupe store failed. The user did nothing wrong: retry later; do **not** force a re-login | yes |
   | `conversation_busy` | the conversation's queue is full (8 waiting) or you already have 4 waiting; try again shortly (one user-facing text for both reasons) | yes |
   | `turn_cancelled` | this message's turn was cancelled (running or queued) | yes |
   | `turn_timed_out` | the turn exceeded the install's time limit and was stopped | yes |
   | `nothing_to_cancel` | your CANCEL found nothing of yours running or queued | yes |
   | `cancel_not_supported` | CANCEL is not available on this channel (see below) | yes |
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
-  | `duplicate_delivery` | a queued message turned out to be a replay already handled | **no** |
+  | `duplicate_delivery` | this message is a replay of one already handled (a replay the coordinator dropped, or a queued message that turned out to be one) | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
 
@@ -282,7 +424,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
 `native_identity` and `conversation_ref` are as for a message. CANCEL is only honoured on `none`
 channels, and there `signed_payload` MUST stay empty: a `none` channel refuses any message carrying
-one (`turn_setup_failed`), a CANCEL included. Old adapters never set the field and behave exactly as before.
+one (`identity_invalid`), a CANCEL included. Old adapters never set the field and behave exactly as before.
 Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
 not ignored.
 
@@ -316,9 +458,8 @@ not ignored.
 
   On the refused schemes only the operator can cancel: `kubeclaw-admin turn cancel` (INSTALL,
   "Operating turn control (G5a)"). What to do about it as an adapter author:
-  - **Learn your scheme from your own configuration.** The coordinator does not tell you at `Register`.
-    The operator chose the channel's `verification` when creating the instance, so give your adapter a
-    setting for it (the reference `channel-http` is a `none` channel and always offers cancel).
+  - **Learn your scheme from `Registered.verification`.** The coordinator reports it in the `Registered`
+    frame right after `Register` (the reference `channel-http` is a `none` channel and always offers cancel).
   - **Do not offer cancel on `oidc_jwt`, `matrix_event` or `signed_webhook` channels**: hide or disable the
     control rather than sending a CANCEL you know will be refused.
   - **If you send one anyway** (or the operator changed the scheme), the reply is an End with
@@ -334,12 +475,16 @@ not ignored.
 `idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
 messages with the same keys: a message that had not started runs (at-least-once before start); one
 whose turn had started is dropped (at-most-once after start; a crash mid-turn loses that turn). How a
-replay looks on the wire depends on where the message was:
-- one that gets the conversation immediately and whose key is already recorded is dropped silently:
-  no Start, no End;
+replay looks on the wire depends on where the message was, but it is never silent:
+- a replay the coordinator drops on arrival (its key is already recorded, or already running or
+  queued, including a replay on a NEW session after you reconnected) is answered with an
+  `OutboundStart` carrying the replay's `idempotency_key` (`origin = ORIGIN_REPLY`), immediately
+  followed by an `OutboundEnd` on that `turn_id` with `error { code: "duplicate_delivery" }`. The End
+  has no key field of its own, so the Start is what lets you tie it to the message you re-sent. No
+  turn runs. Do not render it;
 - one that was QUEUED (you had already seen its Start) and then turns out to be a replay of a recorded
-  key ends with an `OutboundEnd` `duplicate_delivery` after its Start (do not render it), and the next
-  queued message starts.
+  key ends with the same `duplicate_delivery` End after its original Start (do not render it), and the
+  next queued message starts.
 
 A message the user explicitly cancelled while queued is recorded and will not run again. A message
 refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued
@@ -363,20 +508,21 @@ What the stream carries (text-proto form of the `CoordinatorMsg` frames; the `tu
 `Inbound` you sent matches it, and `conversation_ref` is the one you gave in the original `Inbound`):
 
 ```
-CoordinatorMsg { outbound_start { turn_id: "7d3c9a52-...-b1", conversation_ref: "thread-42" } }
+CoordinatorMsg { outbound_start { turn_id: "7d3c9a52-...-b1", conversation_ref: "thread-42", origin: ORIGIN_UNSOLICITED } }
 CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "The scan finished and " } }   # only if you declared streaming
 CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "found three issues." } }
 CoordinatorMsg { outbound_end   { turn_id: "7d3c9a52-...-b1", text: "The scan finished and found three issues." } }
 ```
 
-Nothing else marks it as a follow-up: there is no flag. The only thing that tells you it was not asked for is
-that no `Inbound` you sent produced this `turn_id`. The undeliverable notice below has the same three-frame shape
-(Start, then one End with `error { code: "task_undeliverable" ... }`, no chunks).
+The Start of a follow-up has `origin = ORIGIN_UNSOLICITED` and an empty `idempotency_key` and
+`native_message_id`; a reply to one of your messages has `origin = ORIGIN_REPLY` and that message's key.
+The undeliverable notice below has the same three-frame shape (Start, then one End with
+`error { code: "task_undeliverable" ... }`, no chunks).
 
-- **Do not bind it to a waiting message.** An adapter that binds each reply to the oldest waiting message by
-  arrival order (the reference `channel-http` `TurnBinder`) must not let an unsolicited turn claim a message
-  the user just sent: decide by the `turn_id` you have already seen. The reference adapter exposes the Ends
-  it had no waiter for at `GET /unsolicited` (an unauthenticated test vehicle: never expose it).
+- **Do not bind it to a waiting message.** Bind replies to waiting messages by `idempotency_key`, so an
+  `ORIGIN_UNSOLICITED` Start never claims a message the user just sent (the reference `channel-http`
+  `TurnBinder` does this). The reference adapter exposes the Ends it had no waiter for at
+  `GET /unsolicited` (an unauthenticated test vehicle: never expose it).
 - **Route it by `conversation_ref`** (from the Start) to the conversation that started the task, in the
   adapter's own terms (the same Slack thread, the same chat).
 - **Order against user messages.** A follow-up never runs while the conversation has a running turn or a
@@ -507,3 +653,140 @@ user. You do not implement the command; you only have to make these things true:
 The reference implementation is `reference/channel-matrix` (an `m.room.redaction` through the `matrix-client` broker entry; the
 bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
+
+## 15. Transcript ownership and `History`
+
+**The coordinator owns the transcript.** The conversation the model sees (its user and assistant messages, tool calls and
+results, summaries) lives in the coordinator's database, keyed by `(instance, conversation_ref)`. An adapter may cache what it
+relays (a UI needs to render fast), but its copy is a cache: when they differ, `History` is the source of truth. An adapter
+that keeps nothing durable (a pod with no volume) loses nothing by restarting; it re-reads `History`.
+
+`rpc History(HistoryRequest) returns (HistoryResponse)` is a unary call on the same `ChannelService`:
+
+- **Auth.** Two metadata headers, both required: `x-kubeclaw-channel-credential` (the instance's credential, as for `Session`) and
+  `x-kubeclaw-channel-instance` (the instance id the credential belongs to; a credential only means something for its own instance).
+  Either missing, or a credential that does not match that instance, is `UNAUTHENTICATED`.
+- **Scope.** Only that instance's conversations. `conversation_ref` is the value you send on `Inbound`. A conversation that does not
+  exist for your instance and one that belongs to another instance both answer `NOT_FOUND` with the same text, so existence of
+  other instances' conversations cannot be probed.
+- **Content.** User and assistant messages only (`role` is `"user"` or `"assistant"`). Tool calls and results, summaries and
+  assistant steps that only called tools are never returned. `text` is what the user sent or was shown; `ts` is Unix milliseconds on
+  the coordinator's clock; `attachments` are the user's `AttachmentRef`s (fetch bytes from the blob listener as for any
+  attachment). `native_identity` is the sender's `Inbound.native_identity` exactly as you supplied it (empty for assistant messages,
+  for turns no user message started, such as schedules, and for messages stored before this field existed). It is adapter-supplied
+  and on an unverified channel not a proof of who wrote it.
+  A `user` row with an empty `native_identity` is not necessarily typed by a user: it is a scheduler- or system-originated prompt
+  the model saw, or a row stored before this field existed.
+- **Order and paging.** Within a page messages are oldest first; pages walk backwards. The first call leaves `before` empty and
+  returns the newest `limit` messages. If older messages remain, `next_before` is an opaque cursor: pass it as `before` to get the
+  next older page. `next_before` is empty when there are no older messages. Do not parse a cursor. A page may hold fewer than `limit` messages
+  because tool-only rows are skipped, so page on `next_before`, never on the message count.
+- **Limit.** `limit` 0 means 50; more than 200 is clamped to 200 (never an error). A `before` this service did not issue is
+  `INVALID_ARGUMENT`.
+
+Deletion of a conversation or message is not supported yet: there is no rpc and no admin route for it today, and `History` will keep
+returning what was stored. If your platform promises users that deleting a chat deletes their data, do not make that promise on
+the coordinator's behalf.
+
+The reference `channel-http` adapter exposes `GET /history?conversation=<ref>&before=&limit=` as a **test vehicle** for the e2e
+suite. It is unauthenticated (it answers any caller with the instance's transcripts); do not expose it to untrusted peers and do
+not copy it.
+
+## 16. Renewing the tunnel token
+
+An adapter that reaches a third-party system through the broker's CONNECT tunnel (`credential_mode: local`) or holds a
+broker token (`brokered`) is given a token that expires: at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default 24 h) after
+it was minted. Do not ask the operator to re-mint it; renew it yourself with the credential you already hold.
+
+```
+POST http://<coordinator>:9001/v1/channel-token
+x-kubeclaw-channel-credential: <your channel credential>
+x-kubeclaw-channel-instance:   <your instance id>
+Content-Type: application/json            (body optional)
+
+{"ttl_secs": 3600, "entries": ["..."]}    (both optional; ttl 1 to the maximum, default the maximum;
+                                           entries a non-empty subset of allowed_entries, default all of them)
+```
+
+`200 {"token": "...", "expires_at": <unix seconds>}`. The token is for your instance only, with the entries you ask for in
+`entries` (a subset of your channel type's `allowed_entries`) or, if you omit it, all of them. Renewal does not remember
+how the original was minted: if yours was minted narrow, pass the same `entries` every time. A wrong or missing credential is `401`; a `ttl_secs` above the maximum is `400` naming
+`ttl_secs`. Renew at about 80% of the lifetime (`expires_at` minus now, times 0.8), swap the token in memory or in the
+file your adapter reads, and let connections already open finish: a token is checked when a tunnel is opened, so an
+established tunnel is not cut when its token expires. On a `401`, do not retry in a tight loop: the credential was
+rotated or the instance deleted. The reference IRC adapter (tunnel token) re-reads its token file on every connection attempt and the reference web
+adapter (a broker token, `KUBECLAW_BROKER_TOKEN_FILE`) re-reads its file on every request, so neither needs a restart:
+something that holds the channel credential (a sidecar or CronJob) calls this route and updates the Secret the file is
+mounted from. The reference adapters do not renew by themselves; a production adapter should.
+
+## 17. Consuming the contract
+
+The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.proto` (package `kubeclaw.channel.v1`, no imports),
+and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
+published to crates.io and there are no release tags yet, so pin an exact commit. Two ways to consume it:
+
+**A. Git dependency on `crates/proto`** (Rust adapters; the repository is public at `https://github.com/mrmagooey/kubeclaw.git`, and a fork or mirror substitutes its own URL):
+
+```toml
+[dependencies]
+kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", rev = "<commit sha>", default-features = false }
+```
+
+`default-features = false` drops the `schemas` feature (the `jsonschema`, `serde_json` and `once_cell` dependencies and the
+manifest validators), which an adapter does not need. Cargo finds the crate inside the workspace by its package name. The crate
+re-exports the exact versions its generated code was built against, so use them rather than adding your own and risking a version
+mismatch:
+
+```rust
+use kubeclaw_proto::channel::{channel_service_client::ChannelServiceClient, ChannelMsg, CoordinatorMsg};
+use kubeclaw_proto::{prost, tonic};
+```
+
+The generated code is for `tonic` **0.12** and `prost` **0.13** (`crates/proto/Cargo.toml`); anything else you depend on that
+names `tonic` or `prost` types must use the same minor versions. If `cargo` cannot fetch the git dependency with its built-in git client (an
+SSH-only or authenticated remote, a credential helper it does not know), set `CARGO_NET_GIT_FETCH_WITH_CLI=true` so cargo shells out
+to your `git`, which already has your credentials.
+
+**B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
+`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit and generate a client with your own
+toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
+it when you move to a newer commit, and read the diff: the contract changes only additively (new fields and messages, never a reused
+tag), so an older adapter keeps working against a newer coordinator, and you must ignore frames and `oneof` payloads you do
+not recognise.
+
+**Running the conformance harness.** It is the crate `conformance/channel` (`kubeclaw-conformance-channel`, in the same repository). From a
+checkout at the commit you pinned, or with `cargo install --git https://github.com/mrmagooey/kubeclaw.git --rev <commit sha> kubeclaw-conformance-channel`:
+
+```bash
+cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000     # a fake coordinator on that address
+# in another shell: your adapter, with its coordinator address pointed at http://127.0.0.1:9000
+```
+
+It prints `PASS`, `FAIL` and `WARN` lines and exits non-zero only on a failure. What each check proves, what is advisory, and the scheme
+options are in section 9. A Rust adapter can also call `run_channel_suite` from its own tests (the crate is a library too; see
+`conformance/channel/tests/reference_adapter.rs`).
+
+## 18. Reference adapter conventions (recommended, not required)
+
+The reference adapters in `reference/` share a few conventions. Nothing in the coordinator depends on them: a production adapter may
+configure itself any way it likes. Following them means the e2e harness, the conformance tests and the INSTALL walkthrough
+work with your adapter unchanged.
+
+| Name | Meaning | Required | Read by |
+|---|---|---|---|
+| `KUBECLAW_COORDINATOR_ADDR` | gRPC address of the coordinator's channel listener, e.g. `http://coordinator:9000` (plaintext unless the operator enabled listener TLS; see INSTALL "Network exposure and listener TLS") | yes | all |
+| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and as `x-kubeclaw-channel-instance` | yes | all |
+| `KUBECLAW_CHANNEL_CREDENTIAL_FILE` | path to a file holding the session credential (mounted from a Secret; re-read on every connection attempt, so a rotation needs no rebuild) | yes | all |
+| `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
+| `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
+| `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |
+| `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
+| `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
+
+The adapter-specific variables (`KUBECLAW_IRC_*`, `MATRIX_*`, `KUBECLAW_OIDC_*`, ...) are documented in each adapter's `main.rs`.
+
+**The `KUBECLAW_HTTP_BOUND=` line.** Once its HTTP listener is bound and before it serves, an adapter prints one line to stdout:
+`KUBECLAW_HTTP_BOUND=127.0.0.1:41873` (the real address). With `KUBECLAW_HTTP_BIND=127.0.0.1:0` the port is chosen by the OS, and this line is
+the only race-free way for a parent process (a test, a supervisor, the conformance runner) to learn it: the alternative is
+binding a port, closing it and hoping nobody takes it before you rebind. Print it as the first stdout line and nothing else on stdout
+before it; send logs to stderr.

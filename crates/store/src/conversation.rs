@@ -138,6 +138,8 @@ pub async fn load_conversation(
     Ok(id.map(ConversationId))
 }
 
+/// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.
+///
 /// See `crate::text`'s module doc for why every one of these binds a
 /// scrubbed value: PostgreSQL rejects a NUL byte (U+0000) outright at
 /// INSERT time, in both this function's jsonb `content` and
@@ -155,6 +157,18 @@ pub async fn append_message(
     content: &serde_json::Value,
     prompt_tokens: Option<i32>,
 ) -> anyhow::Result<i64> {
+    append_message_from(pool, conv, role, content, prompt_tokens, None).await
+}
+
+/// `append_message`, recording the sender's adapter-supplied `Inbound.native_identity` on the row (what `History` returns).
+pub async fn append_message_from(
+    pool: &PgPool,
+    conv: ConversationId,
+    role: &str,
+    content: &serde_json::Value,
+    prompt_tokens: Option<i32>,
+    native_identity: Option<&str>,
+) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(content) {
         let mut owned = content.clone();
@@ -165,13 +179,14 @@ pub async fn append_message(
         content
     };
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
-         VALUES ($1, $2, $3, $4) RETURNING id",
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(conv.0)
     .bind(role)
     .bind(content)
     .bind(prompt_tokens)
+    .bind(native_identity)
     .fetch_one(pool)
     .await?;
     Ok(id)
@@ -194,6 +209,7 @@ pub async fn append_user_message_with_attachments(
     content: &serde_json::Value,
     channel_instance_id: &str,
     attachment_shas: &[String],
+    native_identity: Option<&str>,
 ) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(content) {
@@ -206,11 +222,12 @@ pub async fn append_user_message_with_attachments(
     };
     let mut tx = pool.begin().await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
-         VALUES ($1, 'user', $2, NULL) RETURNING id",
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity) \
+         VALUES ($1, 'user', $2, NULL, $3) RETURNING id",
     )
     .bind(conv.0)
     .bind(content)
+    .bind(native_identity)
     .fetch_one(&mut *tx)
     .await?;
     crate::attachment::bind_attachments(&mut tx, id, channel_instance_id, attachment_shas).await?;
@@ -383,4 +400,57 @@ pub async fn insert_summary_if_newer(
         == 1;
     tx.commit().await?;
     Ok(inserted)
+}
+
+/// One `History` row: a user or assistant message in the store's own shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRow {
+    pub id: i64,
+    pub role: String,
+    pub content: serde_json::Value,
+    pub ts_ms: i64,
+    pub native_identity: Option<String>,
+}
+
+/// A page of user/assistant rows of the conversation `(channel_instance, conversation_ref)`, NEWEST first, strictly older than
+/// `before` (a message id) when given. `None` = no such conversation FOR THIS INSTANCE (another instance's conversation with the
+/// same ref is indistinguishable from a missing one). Returns at most `limit` rows plus whether older ones remain. Tool rows are
+/// never returned, nor are assistant rows with no text (a tool-call-only turn step).
+pub async fn history_page(
+    pool: &PgPool,
+    channel_instance: &str,
+    conversation_ref: &str,
+    before: Option<i64>,
+    limit: u32,
+) -> anyhow::Result<Option<(Vec<HistoryRow>, bool)>> {
+    let Some(conv) = load_conversation(pool, channel_instance, conversation_ref).await? else {
+        return Ok(None);
+    };
+    let rows: Vec<(i64, String, serde_json::Value, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, role, content, (extract(epoch FROM created_at) * 1000)::bigint, native_identity \
+         FROM message \
+         WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2) \
+           AND (role = 'user' \
+                OR (role = 'assistant' AND (jsonb_typeof(content) = 'string' \
+                                            OR content @> '[{\"type\": \"text\"}]'::jsonb))) \
+         ORDER BY id DESC LIMIT $3",
+    )
+    .bind(conv.0)
+    .bind(before)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(pool)
+    .await?;
+    let more = rows.len() > limit as usize;
+    let out = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|(id, role, content, ts_ms, native_identity)| HistoryRow {
+            id,
+            role,
+            content,
+            ts_ms,
+            native_identity,
+        })
+        .collect();
+    Ok(Some((out, more)))
 }

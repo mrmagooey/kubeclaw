@@ -1,4 +1,4 @@
-//! `POST|GET /admin/groups`, `DELETE /admin/groups/:name`, `GET /admin/
+//! `POST|GET /admin/groups`, `GET|DELETE /admin/groups/:name`, `GET /admin/
 //! groups/:name/members`, `PUT|DELETE /admin/groups/:name/members/
 //! :username` (S3-T2, docs/PROJECT-STATE.md A22 "local group membership
 //! management"). Grant kind `admin:groups`, same per-kind-grant mechanism
@@ -27,13 +27,16 @@ use kubeclaw_store::identity::{self, AddMemberOutcome, CreateGroupOutcome};
 use kubeclaw_store::rbac::Permission;
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::escalation::{self, NotDominated};
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:groups";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// Builds the `check` closure `add_group_member_route` passes to
@@ -66,13 +69,9 @@ pub async fn create_group_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<CreateGroupRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<GroupResponse>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     match identity::create_group(&state.pool, &body.name).await {
         Ok(CreateGroupOutcome::Created(_)) => {
@@ -81,14 +80,18 @@ pub async fn create_group_route(
             // here -- unlike a username, a group name can never carry an
             // OIDC-provisioned, unrestricted value.
             tracing::info!(admin = %principal.0, kind = "group", name = %body.name, action = "create", "admin group create");
-            Ok(StatusCode::CREATED)
+            Ok((
+                StatusCode::CREATED,
+                Json(load_group(&state, &body.name).await?),
+            ))
         }
         Ok(CreateGroupOutcome::NameTaken) => Err((
             StatusCode::CONFLICT,
             format!("group {:?} already exists", body.name),
-        )),
+        )
+            .into()),
         Err(e) if e.downcast_ref::<identity::InvalidGroupName>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -111,23 +114,47 @@ impl From<identity::GroupSummary> for GroupResponse {
     }
 }
 
+async fn load_group(state: &AdminState, name: &str) -> Result<GroupResponse, AdminError> {
+    identity::list_groups(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .find(|g| g.name == name)
+        .map(GroupResponse::from)
+        .ok_or_else(|| AdminError::not_found(format!("no group named `{name}`")))
+}
+
+/// `GET /admin/groups/:name`: one group with its member counts. 404 unknown.
+pub async fn get_group_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<GroupResponse>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    Ok(Json(load_group(&state, &name).await?))
+}
+
 /// `GET /admin/groups`: every group, with local/IdP member counts. No
 /// escalation guard -- a read carries no escalation risk, same reasoning
 /// as `list_roles_route`/`list_quota_route`.
 pub async fn list_groups_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<GroupResponse>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<GroupResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
-    Ok(Json(
-        identity::list_groups(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .into_iter()
-            .map(GroupResponse::from)
-            .collect(),
-    ))
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
+    let groups = identity::list_groups(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(GroupResponse::from)
+        .collect();
+    Ok(Json(Page::from_all(groups, &page, |g| {
+        vec![g.name.clone()]
+    })))
 }
 
 /// `DELETE /admin/groups/:name`: 204, 404 unknown, 409 while any role is
@@ -136,23 +163,19 @@ pub async fn delete_group_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     match identity::delete_group(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Ok(false) => Err(AdminError::not_found(format!("no group named `{name}`"))),
         Err(e) if e.downcast_ref::<identity::GroupBoundByRoles>().is_some() => {
             let err = e.downcast_ref::<identity::GroupBoundByRoles>().unwrap();
-            Err((StatusCode::CONFLICT, err.to_string()))
+            Err((StatusCode::CONFLICT, err.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -173,20 +196,28 @@ impl From<identity::GroupMemberRow> for GroupMemberResponse {
     }
 }
 
-/// `GET /admin/groups/:name/members`: `[{username, source}]`. 404 unknown
+/// `GET /admin/groups/:name/members`: a page of `{username, source}`. 404 unknown
 /// group. No escalation guard -- a read.
 pub async fn list_group_members_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<Vec<GroupMemberResponse>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<GroupMemberResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
     identity::get_group_members(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map(|members| Json(members.into_iter().map(GroupMemberResponse::from).collect()))
-        .ok_or(StatusCode::NOT_FOUND)
+        .map_err(|_| AdminError::internal())?
+        .map(|members| {
+            let members = members.into_iter().map(GroupMemberResponse::from).collect();
+            // (username, source): a username can appear once per source.
+            Json(Page::from_all(members, &page, |m| {
+                vec![m.username.clone(), m.source.clone()]
+            }))
+        })
+        .ok_or_else(|| AdminError::not_found(format!("no group named `{name}`")))
 }
 
 /// `PUT /admin/groups/:name/members/:username` (S3-T2, security-critical):
@@ -200,13 +231,9 @@ pub async fn add_group_member_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path((name, username)): Path<(String, String)>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<GroupMemberResponse>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -214,6 +241,10 @@ pub async fn add_group_member_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
+    let member = GroupMemberResponse {
+        username: username.clone(),
+        source: "local".to_string(),
+    };
     let result =
         identity::add_member(&state.pool, &name, &username, dominance_check(actor_grants)).await;
 
@@ -230,26 +261,29 @@ pub async fn add_group_member_route(
                 username = ?username, action = "add", outcome = "added",
                 "admin group member add"
             );
-            Ok(StatusCode::CREATED)
+            Ok((StatusCode::CREATED, Json(member)))
         }
-        Ok(AddMemberOutcome::AlreadyMember) => Ok(StatusCode::OK),
+        Ok(AddMemberOutcome::AlreadyMember) => Ok((StatusCode::OK, Json(member))),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");
             escalation::log_refusal(principal, "group_member", &target, "add", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e) if e.downcast_ref::<identity::UnknownGroup>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()))
+            Err((StatusCode::NOT_FOUND, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()))
+            Err((StatusCode::NOT_FOUND, e.to_string()).into())
         }
         Err(e)
             if e.downcast_ref::<kubeclaw_store::rbac::ServicePrincipalRefused>()
                 .is_some() =>
         {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -274,13 +308,9 @@ pub async fn remove_group_member_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path((name, username)): Path<(String, String)>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -299,12 +329,17 @@ pub async fn remove_group_member_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Ok(false) => Err(AdminError::not_found(format!(
+            "`{username}` is not a member of group `{name}`"
+        ))),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");
             escalation::log_refusal(principal, "group_member", &target, "remove", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e)
             if e.downcast_ref::<identity::GroupMemberManagedByIdp>()
@@ -313,7 +348,7 @@ pub async fn remove_group_member_route(
             let err = e
                 .downcast_ref::<identity::GroupMemberManagedByIdp>()
                 .unwrap();
-            Err((StatusCode::CONFLICT, err.to_string()))
+            Err((StatusCode::CONFLICT, err.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }

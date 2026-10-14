@@ -1,4 +1,4 @@
-//! `GET|POST /admin/secrets`, `PUT|DELETE /admin/secrets/:name` (spec 5.5). Operator-managed SHARED secrets only: a value is
+//! `GET|POST /admin/secrets`, `GET|PUT|DELETE /admin/secrets/:name` (spec 5.5). Operator-managed SHARED secrets only: a value is
 //! written through the broker (`SecretWriter`), its metadata through `secret_meta`; no route ever returns a value (P9). Like
 //! `quota_routes.rs` there is no escalation guard: a secret grants no permission, `admin:secrets` is the whole story. Order on every
 //! route: auth, grant, request shape, then store/writer. Delete order is backend first, then Postgres (spec 5.6).
@@ -18,24 +18,29 @@ use zeroize::Zeroizing;
 use crate::secrets::check_external_ref;
 use crate::secrets::writer::SecretWriteError;
 
+use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:secrets";
 /// The 1..=8192 byte bound of a secret value (spec 5.2 uses the same bound for pasted keys).
 pub const MAX_SECRET_VALUE_BYTES: usize = 8192;
 pub const BACKEND_READ_ONLY: &str = "backend_read_only";
+/// The message of the `backend_read_only` 409: says which setting to change.
+pub const BACKEND_READ_ONLY_MSG: &str = "this deployment's secret backend is read-only (KUBECLAW_SECRET_BACKEND=file); set KUBECLAW_SECRET_BACKEND to kubernetes or vault to store secret values, or register an external reference instead";
 pub const SECRET_STORE_UNAVAILABLE: &str = "secret_store_unavailable";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
-fn internal() -> (StatusCode, String) {
+fn internal() -> AdminError {
     no_body(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// A store error becomes a bare 500 on the wire and an error line in the log (what failed and for which name; never a value).
-fn db_err<E: std::fmt::Display>(what: &'static str, name: &str, e: E) -> (StatusCode, String) {
+fn db_err<E: std::fmt::Display>(what: &'static str, name: &str, e: E) -> AdminError {
     tracing::error!(error = %e, name = %name, "admin secret route: {what} failed");
     internal()
 }
@@ -49,9 +54,13 @@ pub const RACED_BODY: &str = "a service started using this secret while it was b
 
 pub const STRANDED_BODY: &str = "stored, but metadata was not recorded; retry the same request";
 
-fn stranded<E: std::fmt::Display>(name: &str, version: u64, e: E) -> (StatusCode, String) {
+fn stranded<E: std::fmt::Display>(name: &str, version: u64, e: E) -> AdminError {
     tracing::error!(error = %e, name = %name, version, "admin secret put: the backend accepted the value but recording its metadata failed");
-    (StatusCode::INTERNAL_SERVER_ERROR, STRANDED_BODY.to_string())
+    AdminError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "metadata_not_recorded",
+        STRANDED_BODY,
+    )
 }
 
 /// `^[a-z0-9][a-z0-9_-]{0,62}$`: safe as a Kubernetes object-name component, a Vault path segment and a metadata key.
@@ -70,21 +79,25 @@ pub(crate) fn secret_name_error(name: &str) -> Option<&'static str> {
 }
 
 /// Maps a writer failure to a status and a FIXED body; detail goes to the log, never the wire (and never a value).
-fn write_error(e: &SecretWriteError) -> (StatusCode, String) {
+fn write_error(e: &SecretWriteError) -> AdminError {
     match e {
-        SecretWriteError::ReadOnlyBackend => (StatusCode::CONFLICT, BACKEND_READ_ONLY.to_string()),
+        SecretWriteError::ReadOnlyBackend => {
+            AdminError::conflict(BACKEND_READ_ONLY, BACKEND_READ_ONLY_MSG)
+        }
         SecretWriteError::Unavailable(detail) => {
             tracing::error!(detail = %detail, "admin secret write failed: the secret store is unavailable");
-            (
+            AdminError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                SECRET_STORE_UNAVAILABLE.to_string(),
+                SECRET_STORE_UNAVAILABLE,
+                "the secret store is unavailable; try again shortly",
             )
         }
         SecretWriteError::Refused(detail) => {
             tracing::warn!(detail = %detail, "admin secret write refused by the broker");
-            (
+            AdminError::new(
                 StatusCode::BAD_GATEWAY,
-                "the broker refused the secret write".to_string(),
+                "broker_refused",
+                "the broker refused the secret write",
             )
         }
     }
@@ -115,12 +128,6 @@ pub(crate) struct PutSecretRequest {
     value: Zeroizing<String>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct SecretWritten {
-    name: String,
-    version: i64,
-}
-
 /// `PUT /admin/secrets/:name` `{value}` -> a managed shared secret. 409 when the name is an external pointer, `backend_read_only` on
 /// the `file` backend, 503 `secret_store_unavailable` when the store cannot be reached. Metadata is written only after the backend
 /// accepted the value, so a failed write changes nothing.
@@ -129,27 +136,24 @@ pub async fn put_secret_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutSecretRequest>,
-) -> Result<Json<SecretWritten>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<SharedSecretView>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&name) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
     if body.value.is_empty() || body.value.len() > MAX_SECRET_VALUE_BYTES {
-        return Err((
-            StatusCode::BAD_REQUEST,
+        return Err(AdminError::bad_request(
+            "invalid_value",
             format!("a secret value must be 1..={MAX_SECRET_VALUE_BYTES} bytes"),
-        ));
+        )
+        .with_field("value"));
     }
     let existing = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?;
     if matches!(&existing, Some(m) if matches!(m.mode, SecretMode::External)) {
-        return Err((StatusCode::CONFLICT, EXTERNAL_NAME_MSG.to_string()));
+        return Err(AdminError::conflict("external_name", EXTERNAL_NAME_MSG));
     }
     let version = state
         .secret_writer
@@ -159,6 +163,7 @@ pub async fn put_secret_route(
     // From here the backend holds the new value: any failure must say so (and be retryable), not be a bare 500.
     let version_i = i64::try_from(version).map_err(|e| stranded(&name, version, e))?;
     // The conditional upsert is the race backstop for the pre-check above: it writes only over a managed row or a new name.
+    let updated_at = chrono::Utc::now();
     let recorded = secret_meta::upsert_managed_secret_meta(
         &state.pool,
         &SecretMetaRow {
@@ -167,7 +172,7 @@ pub async fn put_secret_route(
             mode: SecretMode::Managed,
             external_ref: None,
             version: version_i,
-            updated_at: chrono::Utc::now(),
+            updated_at,
             updated_by: format!("admin:{}", principal.0),
         },
     )
@@ -175,7 +180,7 @@ pub async fn put_secret_route(
     .map_err(|e| stranded(&name, version, e))?;
     if !recorded {
         tracing::warn!(name = %name, "admin secret put: the name was registered as an external reference while the write was in flight; the managed backend value may now be orphaned");
-        return Err((StatusCode::CONFLICT, EXTERNAL_NAME_MSG.to_string()));
+        return Err(AdminError::conflict("external_name", EXTERNAL_NAME_MSG));
     }
     tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "put", version = version_i, "admin secret put");
     audit(
@@ -185,9 +190,14 @@ pub async fn put_secret_route(
         &format!("put version={version_i}"),
     )
     .await;
-    Ok(Json(SecretWritten {
+    Ok(Json(SharedSecretView {
+        kind: "shared",
         name,
+        mode: "managed",
+        external_ref: None,
         version: version_i,
+        updated_at: updated_at.to_rfc3339(),
+        updated_by: format!("admin:{}", principal.0),
     }))
 }
 
@@ -204,18 +214,15 @@ pub async fn register_secret_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<RegisterSecretRequest>,
-) -> Result<(StatusCode, Json<SecretWritten>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<SharedSecretView>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&body.name) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
-    check_external_ref(&state.secrets, &body.external_ref)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    check_external_ref(&state.secrets, &body.external_ref).map_err(|msg| {
+        AdminError::bad_request("invalid_external_ref", msg).with_field("external_ref")
+    })?;
     // One atomic statement: a new name or an existing external pointer is written; a managed secret owns the name -> 409.
     let Some((created, version)) = secret_meta::upsert_external_secret_meta(
         &state.pool,
@@ -226,9 +233,9 @@ pub async fn register_secret_route(
     .await
     .map_err(|e| db_err("recording the external pointer", &body.name, e))?
     else {
-        return Err((
-            StatusCode::CONFLICT,
-            "this name is a managed secret; delete it first".to_string(),
+        return Err(AdminError::conflict(
+            "managed_name",
+            "this name is a managed secret; delete it first",
         ));
     };
     tracing::info!(admin = %principal.0, kind = "secret", name = %body.name, action = "register", version, "admin secret register");
@@ -246,17 +253,22 @@ pub async fn register_secret_route(
     };
     Ok((
         status,
-        Json(SecretWritten {
+        Json(SharedSecretView {
+            kind: "shared",
             name: body.name,
+            mode: "external",
+            external_ref: Some(body.external_ref),
             version,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            updated_by: format!("admin:{}", principal.0),
         }),
     ))
 }
 
-fn referenced_conflict(ids: &[Uuid]) -> (StatusCode, String) {
+fn referenced_conflict(ids: &[Uuid]) -> AdminError {
     let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-    (
-        StatusCode::CONFLICT,
+    AdminError::conflict(
+        "secret_referenced",
         format!("referenced by service(s): {}", ids.join(", ")),
     )
 }
@@ -267,18 +279,14 @@ pub async fn delete_secret_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
     else {
-        return Err(no_body(StatusCode::NOT_FOUND));
+        return Err(AdminError::not_found(format!("no secret named `{name}`")));
     };
     // Lock the secret's row (FOR UPDATE) so a concurrent `service add --secret` either lands first (and is seen here) or fails
     // with "unknown shared secret"; one short single-connection transaction, nothing held across the backend call below.
@@ -303,7 +311,7 @@ pub async fn delete_secret_route(
         .map_err(|e| db_err("deleting secret metadata", &name, e))?;
     if !referencing.is_empty() {
         tracing::warn!(name = %name, "admin secret delete: a service started referencing the secret while its backend value was being deleted; metadata kept, re-put the value");
-        return Err((StatusCode::CONFLICT, RACED_BODY.to_string()));
+        return Err(AdminError::conflict("raced_with_service", RACED_BODY));
     }
     tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "delete", "admin secret delete");
     audit(&state, principal, &name, "delete").await;
@@ -311,7 +319,8 @@ pub async fn delete_secret_route(
 }
 
 #[derive(Serialize)]
-struct SharedSecretView {
+pub(crate) struct SharedSecretView {
+    kind: &'static str,
     name: String,
     mode: &'static str,
     external_ref: Option<String>,
@@ -321,26 +330,72 @@ struct SharedSecretView {
 }
 
 #[derive(Serialize)]
-struct UserSecretCount {
-    owner: Uuid,
+pub(crate) struct UserSecretCount {
+    kind: &'static str,
+    user_id: Uuid,
     username: Option<String>,
     count: usize,
 }
 
+/// One list entry: a shared secret (`kind: "shared"`) or one owner's secret count (`kind: "per_user"`).
 #[derive(Serialize)]
-pub(crate) struct SecretsListing {
-    shared: Vec<SharedSecretView>,
-    per_user: Vec<UserSecretCount>,
+#[serde(untagged)]
+pub(crate) enum SecretEntry {
+    Shared(SharedSecretView),
+    PerUser(UserSecretCount),
 }
 
-/// `GET /admin/secrets`: metadata only. Shared secrets by name; per-user secrets only as a count per owner (the admin does not see
-/// which services a user keyed beyond the count).
+impl SecretEntry {
+    fn key(&self) -> Vec<String> {
+        match self {
+            SecretEntry::Shared(s) => vec!["shared".into(), s.name.clone()],
+            SecretEntry::PerUser(u) => vec!["user".into(), u.user_id.to_string()],
+        }
+    }
+}
+
+/// `GET /admin/secrets/:name`: one shared secret's metadata (never its value). 404 unknown. Per-user keys have no item URL: the
+/// admin sees only a per-owner count in the list (the keys belong to the user).
+pub async fn get_secret_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<SharedSecretView>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let row = secret_meta::get_secret_meta(&state.pool, None, &name)
+        .await
+        .map_err(|e| db_err("reading secret metadata", &name, e))?
+        .ok_or_else(|| AdminError::not_found(format!("no secret named `{name}`")))?;
+    Ok(Json(shared_view(row)))
+}
+
+fn shared_view(row: SecretMetaRow) -> SharedSecretView {
+    SharedSecretView {
+        kind: "shared",
+        name: row.key,
+        mode: match row.mode {
+            SecretMode::Managed => "managed",
+            SecretMode::External => "external",
+        },
+        external_ref: row.external_ref,
+        version: row.version,
+        updated_at: row.updated_at.to_rfc3339(),
+        updated_by: row.updated_by,
+    }
+}
+
+/// `GET /admin/secrets`: metadata only. Shared secrets by name (`kind: "shared"`); per-user secrets only as a count per
+/// owner (`kind: "per_user"`; the admin does not see which services a user keyed beyond the count). Shared entries sort
+/// first.
 pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<SecretsListing>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<SecretEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
         .await
         .map_err(|e| {
@@ -351,21 +406,10 @@ pub async fn list_secrets_route(
     let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
     for row in rows {
         match row.owner_user_id {
-            None => shared.push(SharedSecretView {
-                name: row.key,
-                mode: match row.mode {
-                    SecretMode::Managed => "managed",
-                    SecretMode::External => "external",
-                },
-                external_ref: row.external_ref,
-                version: row.version,
-                updated_at: row.updated_at.to_rfc3339(),
-                updated_by: row.updated_by,
-            }),
+            None => shared.push(shared_view(row)),
             Some(owner) => *counts.entry(owner).or_default() += 1,
         }
     }
-    shared.sort_by(|a, b| a.name.cmp(&b.name));
     let owners: Vec<Uuid> = counts.keys().copied().collect();
     let names: Vec<(Uuid, String)> =
         sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
@@ -379,15 +423,21 @@ pub async fn list_secrets_route(
     let per_user = counts
         .into_iter()
         .map(|(owner, count)| UserSecretCount {
-            owner,
+            kind: "per_user",
+            user_id: owner,
             username: names
                 .iter()
                 .find(|(id, _)| *id == owner)
                 .map(|(_, u)| u.clone()),
             count,
         })
+        .collect::<Vec<_>>();
+    let entries: Vec<SecretEntry> = shared
+        .into_iter()
+        .map(SecretEntry::Shared)
+        .chain(per_user.into_iter().map(SecretEntry::PerUser))
         .collect();
-    Ok(Json(SecretsListing { shared, per_user }))
+    Ok(Json(Page::from_all(entries, &page, SecretEntry::key)))
 }
 
 #[cfg(test)]

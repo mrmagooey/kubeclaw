@@ -33,7 +33,7 @@ Signal cannot be proven in-cluster (real phone number, live Signal traffic). IRC
 | I13 | Features: `streaming`, `attachments`, `threads`, `reactions` all `false`; `max_message_bytes: 4096`. |
 | I14 | Scope: the adapter, e2e and docs. No Helm packaging (no v2 channel has it yet). |
 | I15 | Token expiry: the token file is re-read on every reconnect, so an operator re-mints and updates the Secret without a restart. On a CONNECT 401/403 the adapter logs a distinct actionable error, `tunnel token rejected — re-mint with kubeclaw-admin channel-token mint`, and retries at a capped slow rate (not a tight loop). Automatic re-minting needs an in-cluster admin credential — a cross-channel design (matrix lacks it too); accepted risk and next-milestone candidate. |
-| I16 | The adapter's coordinator credential is minted once by `kubeclaw-admin channel-instance create`, stored in a Secret, mounted at `KUBECLAW_CHANNEL_CREDENTIAL_FILE` and sent as `x-kubeclaw-channel-credential`. It is separate from the tunnel token. |
+| I16 | The adapter's coordinator credential is minted once by `kubeclaw-admin channel-instance put`, stored in a Secret, mounted at `KUBECLAW_CHANNEL_CREDENTIAL_FILE` and sent as `x-kubeclaw-channel-credential`. It is separate from the tunnel token. |
 | I17 | The `irc` channel type is registered through the admin API (`kubeclaw-admin registry put channel`) with every field populated. Its `image` is a synthetic, well-formed digest string that Kubernetes never pulls (as `registry_authz_dod.rs` does for `http-dod-type`); the real Deployment uses `kubeclaw-channel-irc:e2e` with `imagePullPolicy: Never` from a static e2e manifest. |
 
 ## 3. Testing
