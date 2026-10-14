@@ -284,8 +284,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-dod-admin'"#)?;
-    seed_local_admin(&database_url, "e2e-dod-admin", "dod-correct-horse-battery")
+    seed_local_admin_if_missing(&database_url, "e2e-dod-admin", "dod-correct-horse-battery")
         .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
 
     // Idempotent re-run: a prior run of THIS suite may have left
@@ -296,6 +295,8 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // user_id -> "user"(id) ON DELETE CASCADE), so this suite can always
     // start from a clean slate under its own names without touching any
     // other suite's fixture.
+    // A fresh row is needed here: dod-alice is a test-created user (not the admin) whose
+    // create-only link/bindings must start clean; the delete cascades them.
     psql_scalar(r#"DELETE FROM "user" WHERE username = 'dod-alice'"#)?;
     psql_scalar("DELETE FROM role WHERE name IN ('dod-user', 'dod-ceiling')")?;
     psql_scalar("DELETE FROM channel_instance WHERE id = 'dod-http'")?;

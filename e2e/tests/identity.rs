@@ -56,14 +56,9 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
         pg_pf.local_port
     );
 
-    // Idempotent re-seed, same reasoning as `seed-e2e-fixture`'s own doc
-    // comment: `kubeclaw-store seed` refuses to reset an existing admin's
-    // password (by design -- re-seeding must never silently rotate a real
-    // admin's credential), so a second consecutive run of this test must
-    // clear the row a prior run left behind, or `seed` itself would fail.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-local-admin'"#)?;
-
-    seed_local_admin(
+    // Idempotent re-seed: `--if-missing` leaves a prior run's admin (same fixed
+    // password) in place.
+    seed_local_admin_if_missing(
         &database_url,
         "e2e-local-admin",
         "correct-horse-battery-staple",
@@ -190,12 +185,8 @@ fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
         pg_pf.local_port
     );
 
-    // Same idempotent re-seed reasoning as test 1's comment: `kubeclaw-store
-    // seed` refuses to reset an existing admin's password, so a second
-    // consecutive suite run must clear this row first.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-admin-cli-user'"#)?;
-
-    seed_local_admin(
+    // Same idempotent re-seed as test 1: `--if-missing`, fixed password.
+    seed_local_admin_if_missing(
         &database_url,
         "e2e-admin-cli-user",
         "cli-correct-horse-battery",

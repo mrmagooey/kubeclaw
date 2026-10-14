@@ -105,8 +105,7 @@ fn a_turn_dispatches_a_job_pinned_to_the_api_registered_image_and_the_api_refuse
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-registry-admin'"#)?;
-    seed_local_admin(
+    seed_local_admin_if_missing(
         &database_url,
         "e2e-registry-admin",
         "registry-correct-horse",

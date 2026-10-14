@@ -122,10 +122,7 @@ fn admin_session() -> Result<AdminSession> {
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    let _ = psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{ADMIN_USERNAME}'"#
-    ));
-    seed_local_admin(&database_url, ADMIN_USERNAME, ADMIN_PASSWORD)
+    seed_local_admin_if_missing(&database_url, ADMIN_USERNAME, ADMIN_PASSWORD)
         .context("seeding the local admin via kubeclaw-store seed")?;
 
     let (ok, token, stderr) = run_admin_cli(
@@ -272,6 +269,7 @@ fn put_channel_instance(admin: &AdminSession) -> Result<String> {
 }
 
 fn create_local_user(admin: &AdminSession) -> Result<()> {
+    // A fresh row is needed: `user create` below is not idempotent (not an admin seed).
     let _ = psql_scalar(&format!(
         r#"DELETE FROM "user" WHERE username = '{LOCAL_USERNAME}'"#
     ));

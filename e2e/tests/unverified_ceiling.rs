@@ -330,8 +330,7 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
     // exists (its own doc comment: "re-seeding never silently resets an
     // existing admin's password"), same reasoning as
     // `registry_authz_dod.rs`'s own pre-delete of `e2e-dod-admin`.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-d4-admin'"#)?;
-    seed_local_admin(&database_url, "e2e-d4-admin", "d4-correct-horse-battery")
+    seed_local_admin_if_missing(&database_url, "e2e-d4-admin", "d4-correct-horse-battery")
         .context("seeding the local admin via kubeclaw-store seed")?;
 
     let (ok, token, stderr) = run_admin_cli(

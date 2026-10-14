@@ -70,12 +70,8 @@ async fn a_second_seed_exits_3_and_if_missing_exits_0_and_neither_changes_the_pa
 
 #[tokio::test(flavor = "multi_thread")]
 async fn other_errors_still_exit_1() {
-    // Unreachable database: not "already exists", so exit 1.
-    let out = seed(
-        "postgres://nobody@127.0.0.1:1/none",
-        "root",
-        "pw-pw-pw-pw-12",
-        true,
-    );
+    // A connection string that cannot even be parsed: not "already exists", so exit 1
+    // (an unreachable host would wait out the 30 s pool acquire timeout).
+    let out = seed("not a url", "root", "pw-pw-pw-pw-12", true);
     assert_eq!(out.status.code(), Some(1));
 }
