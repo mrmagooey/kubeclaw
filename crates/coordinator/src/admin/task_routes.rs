@@ -6,34 +6,34 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
-use super::validation;
+use super::error::AdminError;
+use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:tasks";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// A store failure becomes a bodiless 500; the cause is logged, never sent to the client.
-fn internal(e: impl std::fmt::Display) -> (StatusCode, String) {
+fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %e, "admin task route failed");
     no_body(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ListTasksQuery {
-    principal: Option<String>,
+    user: Option<String>,
     status: Option<String>,
-    limit: Option<i64>,
-    offset: Option<i64>,
 }
 
 /// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained.
@@ -43,7 +43,7 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "source": row.source,
         "capability": row.capability,
         "external_id": row.external_id,
-        "principal": row.principal.0.to_string(),
+        "user_id": row.principal.0.to_string(),
         "username": row.username,
         "channel_instance": row.channel_instance,
         "conversation_ref": row.conversation_ref,
@@ -64,31 +64,25 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
     })
 }
 
-fn parse_id(id: &str) -> Result<TaskId, (StatusCode, String)> {
+fn parse_id(id: &str) -> Result<TaskId, AdminError> {
     uuid::Uuid::parse_str(id).map(TaskId).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "task id must be a UUID".to_string(),
-        )
+        AdminError::bad_request("invalid_id", "task id must be a UUID").with_field("id")
     })
 }
 
-/// Order, as every admin route: auth, grant, input validation (400), `principal` resolution (404 for an
-/// unknown username), then the query. Fetches `limit + 1` to compute `has_more`.
+/// Order, as every admin route: auth, grant, input validation (400), `user` resolution (404 for an
+/// unknown username), then the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_tasks_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListTasksQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+    AdminQuery(q): AdminQuery<ListTasksQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
-    let (limit, offset) = validation::schedule_page(q.limit, q.offset)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    let page = page.resolve()?;
+    let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(
@@ -96,7 +90,7 @@ pub async fn list_tasks_route(
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown status".to_string()))?,
         ),
     };
-    let filter = match &q.principal {
+    let filter = match &q.user {
         Some(username) => {
             let id: Option<uuid::Uuid> =
                 sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
@@ -104,41 +98,31 @@ pub async fn list_tasks_route(
                     .fetch_optional(&state.pool)
                     .await
                     .map_err(internal)?;
-            Some(PrincipalId(
-                id.ok_or_else(|| no_body(StatusCode::NOT_FOUND))?,
-            ))
+            Some(PrincipalId(id.ok_or_else(|| {
+                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            })?))
         }
         None => None,
     };
-    let mut rows = task::list_tasks_admin(&state.pool, filter, status, limit + 1, offset)
+    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after)
         .await
         .map_err(internal)?;
-    let has_more = rows.len() as i64 > limit;
-    rows.truncate(limit as usize);
-    Ok(Json(serde_json::json!({
-        "tasks": rows.iter().map(task_json).collect::<Vec<_>>(),
-        "limit": limit,
-        "offset": offset,
-        "has_more": has_more,
-    })))
+    let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
+    Ok(Json(page.map(|r| task_json(&r))))
 }
 
 pub async fn get_task_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     let row = task::get_task(&state.pool, id)
         .await
         .map_err(internal)?
-        .ok_or_else(|| no_body(StatusCode::NOT_FOUND))?;
+        .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
     let username: Option<String> =
         sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
             .bind(row.principal.0)
@@ -163,13 +147,9 @@ pub async fn cancel_task_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await
@@ -188,7 +168,9 @@ pub async fn cancel_task_route(
             ("cancelled", false)
         }
         CancelTaskOutcome::AlreadyFinished(s) => (s.as_str(), true),
-        CancelTaskOutcome::NotFound => return Err(no_body(StatusCode::NOT_FOUND)),
+        CancelTaskOutcome::NotFound => {
+            return Err(AdminError::not_found(format!("no task with id `{}`", id.0)))
+        }
     };
     tracing::info!(
         admin = %principal.0, kind = "task", name = %id.0, action = "cancel",

@@ -79,7 +79,7 @@ fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration)
         Duration::from_millis(300),
         || {
             let listed = admin.json(&["turn", "list"])?;
-            let queued = listed["turns"]
+            let queued = listed
                 .as_array()
                 .map(|ts| {
                     ts.iter()
@@ -247,9 +247,9 @@ fn another_identitys_cancel_is_refused_the_running_turn_survives_and_then_the_ow
     );
     // The turn survived: the coordinator still lists it running and NOT cancelling.
     let listed = admin.json(&["turn", "list"])?;
-    let row = listed["turns"]
+    let row = listed
         .as_array()
-        .context("turn list has no turns array")?
+        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| {
@@ -280,9 +280,9 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-op"));
     wait_for_new_job(&before, Duration::from_secs(90))?;
     let listed = admin.json(&["turn", "list"])?;
-    let row = listed["turns"]
+    let row = listed
         .as_array()
-        .context("turn list has no turns array")?
+        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| format!("the running turn is not listed: {listed}"))?;

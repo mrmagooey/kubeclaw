@@ -265,16 +265,10 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
 
     // Operator verbs.
     let admin = admin_session("sched-life-admin", "correct-horse-battery-sched-life")?;
-    let all = admin.json(&[
-        "schedule",
-        "list",
-        "--principal",
-        USER,
-        "--include-cancelled",
-    ])?;
-    let all_rows = all["schedules"]
+    let all = admin.json(&["schedule", "list", "--user", USER, "--include-cancelled"])?;
+    let all_rows = all
         .as_array()
-        .with_context(|| format!("admin list has no schedules array: {all}"))?;
+        .with_context(|| format!("admin list is not an array: {all}"))?;
     let status_of = |id: &str| -> Result<String> {
         let row = all_rows
             .iter()
@@ -288,11 +282,11 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     assert_eq!(status_of(&a)?, "cancelled");
     assert_eq!(status_of(&b)?, "active");
     assert_eq!(status_of(&c)?, "active");
-    let live = admin.json(&["schedule", "list", "--principal", USER])?;
+    let live = admin.json(&["schedule", "list", "--user", USER])?;
     assert!(
-        !live["schedules"]
+        !live
             .as_array()
-            .with_context(|| format!("admin list has no schedules array: {live}"))?
+            .with_context(|| format!("admin list is not an array: {live}"))?
             .iter()
             .any(|s| s["id"] == a.as_str()),
         "cancelled hidden by default"

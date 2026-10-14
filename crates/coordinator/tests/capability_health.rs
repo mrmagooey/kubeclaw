@@ -1496,7 +1496,7 @@ async fn admin_get_and_list_show_health_with_the_manifest_members_unchanged() {
     // The list carries one health object per entry, joined by name.
     let (s, list) = a.get("").await;
     assert_eq!(s, 200);
-    let by_name: HashMap<&str, &Value> = list
+    let by_name: HashMap<&str, &Value> = list["items"]
         .as_array()
         .unwrap()
         .iter()

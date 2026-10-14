@@ -886,7 +886,7 @@ async fn the_follow_up_turn_is_cancellable_by_an_operator_through_admin_turns() 
         .json()
         .await
         .unwrap();
-    let turn = listed["turns"]
+    let turn = listed["items"]
         .as_array()
         .unwrap()
         .iter()

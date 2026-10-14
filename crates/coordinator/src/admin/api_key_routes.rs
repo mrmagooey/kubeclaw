@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use kubeclaw_store::api_key::{self, ApiKeyRow, CreateOutcome};
+use kubeclaw_policy::Verb;
 use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -58,8 +59,7 @@ async fn authorize(
 ) -> Result<Target, Response> {
     let caller = match authenticated_principal(state, headers).await {
         Ok(p) => p,
-        Err(StatusCode::UNAUTHORIZED) => return Err(unauthorized()),
-        Err(_) => return Err(internal()),
+        Err(e) => return Err(e.into_response()),
     };
     let target: Option<(Uuid, String)> =
         sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
@@ -69,10 +69,10 @@ async fn authorize(
             .map_err(|_| internal())?;
     let is_self = target.as_ref().is_some_and(|(id, _)| *id == caller.0);
     if !is_self {
-        match require_admin_grant(state.policy.as_ref(), caller, GRANT).await {
+        match require_admin_grant(state.policy.as_ref(), caller, GRANT, Verb::Admin).await {
             Ok(()) => {}
-            Err(StatusCode::FORBIDDEN) => return Err(forbidden()),
-            Err(_) => return Err(internal()),
+            Err(e) if e.status == StatusCode::FORBIDDEN => return Err(forbidden()),
+            Err(e) => return Err(e.into_response()),
         }
     }
     match target {

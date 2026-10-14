@@ -210,8 +210,8 @@ async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added(
         "an ungranted principal must not be able to list users"
     );
     assert_eq!(
-        before.stderr,
-        "not authorized: this account lacks the required admin grant"
+        before.stderr, "not authorized: this operation requires the `read admin:users` permission",
+        "the refusal prints the server's message, which names the missing grant"
     );
 
     // The single variable: add the grant. Nothing else changes -- not the
@@ -589,6 +589,20 @@ async fn seed_channel_manifest(
     .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
     .bind(credential_mode)
     .bind(allowed_entries)
+    .execute(pool)
+    .await
+    .unwrap();
+    // `channel-token mint --workload` must name an existing channel instance; the mint tests below use these two ids.
+    let instance = if credential_mode == "local" {
+        "channel-local-1"
+    } else {
+        "channel-brokered-1"
+    };
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ($1, $2, '{}'::jsonb) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(instance)
+    .bind(type_)
     .execute(pool)
     .await
     .unwrap();
@@ -1101,7 +1115,7 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
 ) {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "tunnel-echo-2"]).await;
     seed_channel_manifest(&pool, "matrix", "brokered", &["anthropic"]).await;
 
@@ -1811,21 +1825,14 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
 
     let list = run_cli(
         &[
-            "--url",
-            &url,
-            "schedule",
-            "list",
-            "--principal",
-            "alice",
-            "--token",
-            &token,
+            "--url", &url, "schedule", "list", "--user", "alice", "--token", &token,
         ],
         None,
     );
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    assert_eq!(v["schedules"][0]["id"], id.0.to_string());
-    assert_eq!(v["schedules"][0]["status"], "active");
+    assert_eq!(v[0]["id"], id.0.to_string());
+    assert_eq!(v[0]["status"], "active");
 
     let cancel = run_cli(
         &[
@@ -1866,12 +1873,11 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         &["--url", &url, "schedule", "list", "--token", &token],
         None,
     );
-    assert!(
-        serde_json::from_str::<serde_json::Value>(&live.stdout).unwrap()["schedules"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(serde_json::from_str::<serde_json::Value>(&live.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
     let all = run_cli(
         &[
             "--url",
@@ -1885,7 +1891,7 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&all.stdout).unwrap()["schedules"][0]["status"],
+        serde_json::from_str::<serde_json::Value>(&all.stdout).unwrap()[0]["status"],
         "cancelled"
     );
 
@@ -1903,7 +1909,11 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert!(!unknown.status_ok);
-    assert_eq!(unknown.stderr, "not found");
+    assert!(
+        unknown.stderr.starts_with("no schedule with id `"),
+        "{}",
+        unknown.stderr
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1946,9 +1956,9 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     let list = run_cli(&["--url", &url, "turn", "list", "--token", &token], None);
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    assert_eq!(v["turns"][0]["turn_id"], turn_id);
-    assert_eq!(v["turns"][0]["state"], "running");
-    assert_eq!(v["turns"][0]["username"], "alice");
+    assert_eq!(v[0]["turn_id"], turn_id);
+    assert_eq!(v[0]["state"], "running");
+    assert_eq!(v[0]["username"], "alice");
 
     let cancel = run_cli(
         &["--url", &url, "turn", "cancel", &turn_id, "--token", &token],
@@ -1990,7 +2000,7 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     assert!(
         denied
             .stderr
-            .contains("not authorized: this account lacks the required admin grant"),
+            .contains("not authorized: this operation requires the `read admin:"),
         "the refusal names the missing grant: {}",
         denied.stderr
     );
@@ -2038,10 +2048,7 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
     assert_eq!(
-        (
-            v["tasks"][0]["id"].as_str(),
-            v["tasks"][0]["username"].as_str()
-        ),
+        (v[0]["id"].as_str(), v[0]["username"].as_str()),
         (Some(t.id.0.to_string().as_str()), Some("alice"))
     );
     let id = t.id.0.to_string();
@@ -2078,7 +2085,11 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert!(!unknown.status_ok);
-    assert_eq!(unknown.stderr, "not found");
+    assert!(
+        unknown.stderr.starts_with("no task with id `"),
+        "{}",
+        unknown.stderr
+    );
     // A grantless user is refused clearly (the granted admin's list above is the positive control).
     let _nobody = seed_local_user(&pool, "nobody", "nobody password 123").await;
     let login2 = run_cli(
@@ -2225,6 +2236,10 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             .await
             .unwrap();
     }
+    // A healthy link: listed without the filter, absent with it.
+    kubeclaw_store::identity::link_identity(&pool, "channel:dev", "aci-ok", "alice")
+        .await
+        .unwrap();
     let addr = spawn_admin_server(pool.clone()).await;
     let url = format!("http://{addr}");
     let login = run_cli(
@@ -2261,13 +2276,16 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
         "{}",
         list.stdout
     );
+    assert!(!list.stdout.contains("aci-ok"), "{}", list.stdout);
     let no_flag = run_cli(
         &["--url", &url, "identity", "list", "--token", &token],
         None,
     );
+    assert!(no_flag.status_ok, "{}", no_flag.stderr);
     assert!(
-        !no_flag.status_ok,
-        "without --needs-relink the CLI refuses (control for the success above)"
+        no_flag.stdout.contains("aci-1") && no_flag.stdout.contains("aci-ok"),
+        "without --needs-relink every link is listed: {}",
+        no_flag.stdout
     );
     let clear = run_cli(
         &[
@@ -2347,4 +2365,71 @@ async fn logout_revokes_the_session_token_end_to_end_through_the_cli() {
         after.stderr
     );
     assert!(!run_cli(&["--url", &url, "logout", "--token", &token], None).status_ok);
+}
+
+/// Forgejo #22: the CLI prints the server's JSON `message` on failure, not a generic status text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_command_prints_the_servers_message() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "root",
+            "--password",
+            "root password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let missing = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "get",
+            "ghost-role",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(!missing.status_ok);
+    assert_eq!(missing.stderr, "no role named `ghost-role`");
+
+    let path = std::env::temp_dir().join(format!("kc-errors-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{"permissions":[{"verb":"frobnicate","resource":"tool:y"}]}"#,
+    )
+    .unwrap();
+    let bad = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "put",
+            "bad-verb-role",
+            "--file",
+            path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(!bad.status_ok);
+    assert!(
+        bad.stderr.starts_with("rejected: ") && bad.stderr.contains("not a valid verb"),
+        "{}",
+        bad.stderr
+    );
 }

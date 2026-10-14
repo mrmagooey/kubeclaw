@@ -15,13 +15,16 @@ use kubeclaw_store::rbac::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::escalation::{self, NotDominated};
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:roles";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 #[derive(Deserialize)]
@@ -67,16 +70,15 @@ pub async fn put_role_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutRoleRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<RoleResponse>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     if rbac::is_protected_role_name(&name) {
-        return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
+        return Err(AdminError::conflict(
+            "protected_role",
+            format!("role {name:?} is protected"),
+        ));
     }
     // C3 (review follow-up): validate the role name itself here, BEFORE
     // computing effective grants and running the dominance check --
@@ -88,12 +90,13 @@ pub async fn put_role_route(
     // check stays as defence in depth -- this is a fast-path, not a
     // replacement for it.
     if !rbac::valid_role_name(&name) {
-        return Err((
-            StatusCode::BAD_REQUEST,
+        return Err(AdminError::bad_request(
+            "invalid_role_name",
             format!(
                 "{name:?} is not a valid role name (must be 1-64 characters, lowercase alphanumeric, '_' or '-' only)"
             ),
-        ));
+        )
+        .with_field("name"));
     }
     let permissions: Vec<Permission> = body
         .permissions
@@ -103,18 +106,29 @@ pub async fn put_role_route(
             resource: p.resource,
         })
         .collect();
-    for p in &permissions {
+    for (i, p) in permissions.iter().enumerate() {
         if !rbac::valid_verb(&p.verb) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("{:?} is not a valid verb", p.verb),
-            ));
+            return Err(AdminError::bad_request(
+                "invalid_verb",
+                format!(
+                    "{:?} is not a valid verb (expected invoke, read or admin)",
+                    p.verb
+                ),
+            )
+            .with_field(format!("permissions[{i}].verb")));
         }
         if !rbac::valid_resource_string(&p.resource) {
-            return Err((
-                StatusCode::BAD_REQUEST,
+            return Err(AdminError::bad_request(
+                "invalid_resource",
                 format!("{:?} is not a valid resource string", p.resource),
-            ));
+            )
+            .with_field(format!("permissions[{i}].resource")));
+        }
+        if matches!(p.verb.as_str(), "admin" | "read") {
+            if let Err(message) = super::grants::check_admin_resource(&p.resource) {
+                return Err(AdminError::bad_request("unknown_admin_resource", message)
+                    .with_field(format!("permissions[{i}].resource")));
+            }
         }
     }
 
@@ -126,7 +140,10 @@ pub async fn put_role_route(
     let target = escalation::to_permission_set(&permissions);
     if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
         escalation::log_refusal(principal, "role", &name, "put", &err);
-        return Err((StatusCode::FORBIDDEN, err.to_string()));
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
     }
 
     match rbac::put_role(&state.pool, &name, &permissions).await {
@@ -136,19 +153,24 @@ pub async fn put_role_route(
                 RolePutOutcome::Updated { .. } => StatusCode::OK,
             };
             log_role_put(&principal, &name, &outcome, &permissions);
-            Ok(status)
+            let stored = rbac::get_role(&state.pool, &name)
+                .await
+                .map_err(|_| AdminError::internal())?
+                .ok_or_else(AdminError::internal)?;
+            Ok((status, Json(stored.into())))
         }
-        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))
-        }
+        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(AdminError::conflict(
+            "protected_role",
+            format!("role {name:?} is protected"),
+        )),
         Err(e) if e.downcast_ref::<InvalidPermission>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<InvalidRoleName>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -180,30 +202,31 @@ pub async fn get_role_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<RoleResponse>, StatusCode> {
+) -> Result<Json<RoleResponse>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     rbac::get_role(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(|r| Json(r.into()))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AdminError::not_found(format!("no role named `{name}`")))
 }
 
 pub async fn list_roles_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<RoleResponse>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<RoleResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
-    Ok(Json(
-        rbac::list_roles(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .into_iter()
-            .map(RoleResponse::from)
-            .collect(),
-    ))
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
+    let roles = rbac::list_roles(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(RoleResponse::from)
+        .collect();
+    Ok(Json(Page::from_all(roles, &page, |r| vec![r.name.clone()])))
 }
 
 /// A9 fix round 2 (controller ruling): DELETE is guarded by the same
@@ -232,16 +255,15 @@ pub async fn delete_role_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     if rbac::is_bind_or_delete_protected_role_name(&name) {
-        return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
+        return Err(AdminError::conflict(
+            "protected_role",
+            format!("role {name:?} is protected"),
+        ));
     }
 
     let actor_grants = state
@@ -264,21 +286,25 @@ pub async fn delete_role_route(
             tracing::info!(admin = %principal.0, kind = "role", name = %name, action = "delete", "admin rbac delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Ok(false) => Err(AdminError::not_found(format!("no role named `{name}`"))),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             escalation::log_refusal(principal, "role", &name, "delete", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e)
             if e.downcast_ref::<kubeclaw_store::rbac::RoleInUse>()
                 .is_some() =>
         {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err(AdminError::conflict("role_in_use", e.to_string()))
         }
-        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))
-        }
+        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(AdminError::conflict(
+            "protected_role",
+            format!("role {name:?} is protected"),
+        )),
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }

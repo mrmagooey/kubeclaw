@@ -118,9 +118,9 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
         users.status()
     );
     let users_body: serde_json::Value = users.json()?;
-    let usernames: Vec<&str> = users_body
+    let usernames: Vec<&str> = users_body["items"]
         .as_array()
-        .unwrap_or_else(|| panic!("GET /admin/users did not return an array: {users_body:?}"))
+        .unwrap_or_else(|| panic!("GET /admin/users did not return an items array: {users_body:?}"))
         .iter()
         .filter_map(|u| u["username"].as_str())
         .collect();

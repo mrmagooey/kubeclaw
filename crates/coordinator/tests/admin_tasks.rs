@@ -141,22 +141,15 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
     };
     let (s, v) = get("/admin/tasks".into()).await;
     assert_eq!(s, 200);
-    assert_eq!(v["tasks"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        (
-            v["limit"].clone(),
-            v["offset"].clone(),
-            v["has_more"].clone()
-        ),
-        (json!(100), json!(0), json!(false))
-    );
-    let first = &v["tasks"][0];
+    assert_eq!(v["items"].as_array().unwrap().len(), 3);
+    assert!(v["next_cursor"].is_null());
+    let first = &v["items"][0];
     for k in [
         "id",
         "source",
         "capability",
         "external_id",
-        "principal",
+        "user_id",
         "username",
         "channel_instance",
         "conversation_ref",
@@ -181,26 +174,24 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         "the list never carries raw content"
     );
     // Filters.
-    let (_, v) = get("/admin/tasks?principal=bob".into()).await;
-    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(v["tasks"][0]["id"], b1.id.0.to_string());
-    assert_eq!(v["tasks"][0]["username"], "bob");
+    let (_, v) = get("/admin/tasks?user=bob".into()).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["id"], b1.id.0.to_string());
+    assert_eq!(v["items"][0]["username"], "bob");
     let (_, v) = get("/admin/tasks?status=completed".into()).await;
-    assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(v["tasks"][0]["result_preview"], "the result");
-    assert_eq!(get("/admin/tasks?principal=nobody".into()).await.0, 404);
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["result_preview"], "the result");
+    assert_eq!(get("/admin/tasks?user=nobody".into()).await.0, 404);
     assert_eq!(get("/admin/tasks?status=bogus".into()).await.0, 400);
     assert_eq!(get("/admin/tasks?limit=0".into()).await.0, 400);
     assert_eq!(get("/admin/tasks?limit=501".into()).await.0, 400);
-    assert_eq!(get("/admin/tasks?offset=-1".into()).await.0, 400);
+    assert_eq!(get("/admin/tasks?cursor=%21%21".into()).await.0, 400);
     let (_, v) = get("/admin/tasks?limit=2".into()).await;
-    assert_eq!(
-        (v["tasks"].as_array().unwrap().len(), v["has_more"].clone()),
-        (2, json!(true))
-    );
-    // Ordering (newest first) and offset paging: created a1, a2, b1 => b1, a2, a1; offset 1 limit 1 => a2.
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    assert!(v["next_cursor"].is_string());
+    // Ordering (newest first): created a1, a2, b1 => b1, a2, a1; keyset paging follows below.
     let (_, v) = get("/admin/tasks".into()).await;
-    let order: Vec<&str> = v["tasks"]
+    let order: Vec<&str> = v["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -214,20 +205,25 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
             a1.id.0.to_string()
         ]
     );
-    let (_, v) = get("/admin/tasks?limit=1&offset=1".into()).await;
+    // Keyset paging, one row per page: every row exactly once, newest first, a null cursor at the end.
+    let mut seen = Vec::new();
+    let mut path = "/admin/tasks?limit=1".to_string();
+    loop {
+        let (st, v) = get(path.clone()).await;
+        assert_eq!(st, 200);
+        seen.push(v["items"][0]["id"].as_str().unwrap().to_string());
+        match v["next_cursor"].as_str() {
+            Some(c) => path = format!("/admin/tasks?limit=1&cursor={c}"),
+            None => break,
+        }
+    }
     assert_eq!(
-        (
-            v["tasks"].as_array().unwrap().len(),
-            v["tasks"][0]["id"].clone(),
-            v["offset"].clone(),
-            v["has_more"].clone()
-        ),
-        (1, json!(a2.id.0.to_string()), json!(1), json!(true))
-    );
-    let (_, v) = get("/admin/tasks?limit=1&offset=2".into()).await;
-    assert_eq!(
-        (v["tasks"][0]["id"].clone(), v["has_more"].clone()),
-        (json!(a1.id.0.to_string()), json!(false))
+        seen,
+        vec![
+            b1.id.0.to_string(),
+            a2.id.0.to_string(),
+            a1.id.0.to_string()
+        ]
     );
     // GET by id: the raw content while retained; 400 for a non-UUID; 404 empty for an unknown id.
     let (s, v) = get(format!("/admin/tasks/{}", a2.id.0)).await;

@@ -1,0 +1,530 @@
+# KubeClaw admin REST API reference
+
+The coordinator serves its operator API on port 9002 (`KUBECLAW_ADMIN_BIND`). `kubeclaw-admin` is a thin client over
+it. This page lists every route: method, path, the grant and verb it needs, the request and response, and the errors.
+The blob listener (port 9001) is documented last because it takes channel credentials, not admin sessions.
+`crates/coordinator/tests/docs_admin_api.rs` fails if a route registered in the router is missing from this page.
+
+Paths use the router's own `:param` spelling. Percent-encode every path segment; a subject such as the Matrix id
+`@alice:example.org`, or one containing `/`, must be encoded.
+
+## Conventions
+
+### Authentication
+
+Log in with `POST /authenticate`, then send the returned token on every request as `Authorization: Bearer <token>`.
+
+- **Session bearer token.** Obtained from `/authenticate` with a local username and password, or an OIDC `id_token`.
+  A session lasts **one hour** from login (3600 s, fixed, not extended by use). Sessions live in the coordinator's
+  memory: a coordinator restart ends them all, and an expired or unknown token is a `401`. Log in again.
+- **API keys.** Non-interactive clients will use long-lived API keys instead of a session. This section is filled in
+  when API keys land: see `POST /admin/users/:username/api-keys` (not part of this page yet).
+- A disabled user's sessions stop working at once, and re-enabling the user does not revive a session issued before.
+
+### Authorization: grants and verbs
+
+Every route except `POST /authenticate` and `GET /admin/whoami` needs one `admin:<resource>` grant. `GET` routes need
+the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
+`admin:*` covers every resource. The canonical resources are `admin:audit`, `admin:capabilities`,
+`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:roles`,
+`admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
+(underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
+
+Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
+who would gain or confer more than they hold: `403` with code `escalation_refused`.
+
+### Errors
+
+Every admin route answers failures with one JSON body, except the deliberate bare `401` of `POST /authenticate`:
+
+```json
+{"code": "invalid_ttl", "message": "ttl_secs must be between 1 and 86400 inclusive, got 0",
+ "field": "ttl_secs"}
+```
+
+`code` is a stable `snake_case` string for programs; `message` is for people. `field` names the request field (or
+query parameter) the error is about, when there is one. A `403` for a missing grant adds `required_permission`
+(`admin:<x>`) and `required_verb` (`read` or `admin`).
+
+| Status | Typical `code` | Meaning |
+| --- | --- | --- |
+| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref` | the request is malformed or names something that does not exist |
+| 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause) |
+| 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
+| 404 | `not_found` | no such resource |
+| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only` | the request conflicts with current state |
+| 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
+
+A body that is not valid JSON, lacks `Content-Type: application/json`, or has an unknown or mistyped field is a `400`.
+Every request has a 30 second whole-request timeout.
+
+### Pagination
+
+Every list answers `{"items": [...], "next_cursor": <string|null>}` and takes `limit` (default 100, 1 to 500) and
+`cursor`. `next_cursor` is `null` on the last page; otherwise pass it back as `cursor` with the same filters. The
+cursor is opaque (keyset position, never an offset). A `limit` outside 1..=500 is a `400` naming `limit`; a cursor the
+server did not issue is a `400` naming `cursor`.
+
+### Filters, identifiers and mutations
+
+- Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`.
+- Rows about a user carry both `user_id` (UUID) and `username`. Write routes take the username.
+- Every resource has an item URL with `GET`. `DELETE` never takes a body.
+- Mutations return the resource they changed.
+
+### No CORS: use a same-origin proxy
+
+The admin listener sets no CORS headers, on purpose: a browser page on another origin cannot call it. A browser
+admin UI must be served from, or reverse-proxied through, the same origin as the API (a same-origin proxy that
+forwards `/admin/*` and `/authenticate` to port 9002). Never open the API to other origins with a permissive proxy
+rule: the bearer token is all that protects it. The listener is plaintext HTTP unless listener TLS is configured; see
+INSTALL.md.
+
+### `external_ref` syntax
+
+`POST /admin/secrets` registers a pointer to a secret that lives outside KubeClaw. `external_ref` is a string whose
+prefix names the backend, and it must match the configured secret backend:
+
+- `k8s:<secret-name>#<key>`: a key of a Kubernetes Secret in the coordinator namespace (backend `kubernetes`).
+- `vault:<mount>/<path>#<field>`: a field of a Vault KV v2 secret (backend `vault`). It may not point into the
+  managed area (`<mount>/<prefix>/...`), where KubeClaw keeps secrets it writes itself.
+
+The `file` backend cannot hold managed secrets or services. A malformed value is a `400` with `field: "external_ref"`.
+
+## Session
+
+### POST /authenticate
+
+No grant. Body, local user: `{"type": "local", "username": "...", "password": "..."}`; OIDC (needs the admin OIDC
+verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"token": "<bearer>"}`. Any failure is a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart.
+
+### GET /admin/whoami
+
+No grant (any valid session). Response `{"user_id": "<uuid>", "username": "..."}`.
+
+## Users
+
+Grant `admin:users`.
+
+### GET /admin/users
+
+Read. List of `{user_id, username, status}`, ordered by username. `status` is `active` or `disabled`.
+
+### POST /admin/users
+
+Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a user with none cannot log in locally).
+`201` with the user. `409` when the username exists.
+
+### GET /admin/users/:username
+
+Read. The user, or `404`.
+
+### POST /admin/users/:username/password
+
+Admin. Body `{"password": "..."}`. Sets the password. `403 escalation_refused` unless the caller dominates the target's
+grants. `404` for an unknown user.
+
+### POST /admin/users/:username/disable
+
+Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
+administrator or the caller themself; `403 escalation_refused` as above. Returns the user.
+
+### POST /admin/users/:username/enable
+
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user.
+
+## Identities
+
+Grant `admin:users`. An identity links a `(provider, subject)` pair, such as a chat-channel sender, to a user.
+
+### GET /admin/identities
+
+Read. List of identity rows (`provider`, `subject`, `user_id`, `username`, `needs_relink`, ...), ordered by
+`(provider, subject)`. Filters: `needs_relink=true|false`, `instance=<channel instance id>`. All rows are listed
+unless filtered.
+
+### POST /admin/identities
+
+Admin. Body `{"provider": "channel:<instance>", "subject": "...", "username": "...", "fingerprint": "..."}`
+(`fingerprint` optional: pins the sender's key). `201` with the identity row. `409 already_linked` if it exists;
+`404` for an unknown username (`field: "username"`); `400 invalid_identity`; `403 escalation_refused` unless the
+caller dominates the target user.
+
+### GET /admin/identities/:provider/:subject
+
+Read. One identity row, or `404`.
+
+### DELETE /admin/identities/:provider/:subject
+
+Admin. Unlinks. `204`; `404` when not linked; `403 escalation_refused` as for linking.
+
+### POST /admin/identities/clear-relink
+
+Admin. Body `{"instance": "<channel instance id>", "native_identity": "..."}` (`native_identity` optional: omit it to
+clear a whole instance). Clears `needs_relink`, keeps fingerprints, writes one audit row.
+
+## Registry (tools, capabilities, channel types)
+
+Manifests are JSON documents validated against the manifest schemas; their fields are described in
+`docs/tool-author-guide.md`, `docs/capability-author-guide.md` and `docs/channel-adapter-guide.md`. `PUT` is an upsert: `201` when created, `200` when
+updated; the body may carry `warnings` (advisories that do not block the write). `DELETE` is `204`, or `409` while
+something still references the resource. Reads need `read`, writes `admin`, on the grant shown.
+
+### GET /admin/registry/tools
+
+Grant `admin:tools`, read. List of tool manifests.
+
+### PUT /admin/registry/tools/:name
+
+Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest.
+
+### GET /admin/registry/tools/:name
+
+Grant `admin:tools`, read. The manifest, or `404`.
+
+### DELETE /admin/registry/tools/:name
+
+Grant `admin:tools`, admin. `204`.
+
+### GET /admin/registry/capabilities
+
+Grant `admin:capabilities`, read. List of capability manifests, each with a `health` view.
+
+### PUT /admin/registry/capabilities/:name
+
+Grant `admin:capabilities`, admin. Body: the capability manifest. Refused when a capability declares a
+`workload.namespace` equal to the coordinator's own namespace.
+
+### GET /admin/registry/capabilities/:name
+
+Grant `admin:capabilities`, read. The manifest and its health, or `404`.
+
+### DELETE /admin/registry/capabilities/:name
+
+Grant `admin:capabilities`, admin. `204`.
+
+### GET /admin/registry/channels
+
+Grant `admin:channels`, read. List of channel type manifests.
+
+### PUT /admin/registry/channels/:name
+
+Grant `admin:channels`, admin. Body: the channel manifest (`type` equals `:name`; `credential_mode` is `local` or
+`brokered`; `allowed_entries` is the catalog entries instances of the type may be issued tokens for).
+
+### GET /admin/registry/channels/:name
+
+Grant `admin:channels`, read. The manifest, or `404`.
+
+### DELETE /admin/registry/channels/:name
+
+Grant `admin:channels`, admin. `204`; `409` while an instance of the type exists.
+
+## Channel instances
+
+Grant `admin:channel_instances`.
+
+### GET /admin/channel-instances
+
+Read. List of instances `{id, type, config, ...}`.
+
+### PUT /admin/channel-instances/:id
+
+Admin. Body: `{"id": "<:id>", "type": "<channel type>", "config": {...}}` plus optional `verification_credential` and
+`verification_namespace` (signed-webhook channels). `201` on create, with a one-time `credential` (the adapter's
+bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
+`id` that differs from the URL, or a signing secret another instance already uses.
+
+### GET /admin/channel-instances/:id
+
+Read. The instance, or `404`.
+
+### DELETE /admin/channel-instances/:id
+
+Admin. `204`; `409` while a schedule still targets it. A live session of the instance is ended.
+
+### POST /admin/channel-instances/:id/credential
+
+Admin. No body. Rotates the credential: the response carries the new one-time `credential`; the old one stops working
+at once, including for an adapter that is connected (it is disconnected and must reconnect).
+
+## Roles, bindings, groups, quota
+
+### GET /admin/roles
+
+Grant `admin:roles`, read. List of `{name, permissions: [{verb, resource}]}`.
+
+### PUT /admin/roles/:name
+
+Grant `admin:roles`, admin. Body `{"permissions": [{"verb": "invoke|read|admin", "resource": "..."}]}`. `201` on
+create, `200` on update. `400` for an `admin:<x>` resource that is not canonical (the message lists them) and for a
+protected role name; `403 escalation_refused` unless the caller dominates the new permission set.
+
+### GET /admin/roles/:name
+
+Grant `admin:roles`, read. The role, or `404`.
+
+### DELETE /admin/roles/:name
+
+Grant `admin:roles`, admin. `204`; same dominance guard as `PUT`; protected roles are refused.
+
+### POST /admin/bindings
+
+Grant `admin:roles`, admin. Body `{"role": "...", "subject_kind": "user|group|channel_instance", "subject": "..."}`
+where `subject` is a username, a group name or a channel instance id. `201` with the binding
+`{role, subject_kind, subject, user_id?}` and, for a channel instance whose trust cap narrows the role, `warnings`
+and `ceiling`. `403 escalation_refused` unless the caller dominates the role.
+
+### GET /admin/bindings
+
+Grant `admin:roles`, read. List of bindings. Filters: `role=`, `subject=`.
+
+### GET /admin/bindings/:role/:subject_kind/:subject
+
+Grant `admin:roles`, read. One binding, or `404`.
+
+### DELETE /admin/bindings/:role/:subject_kind/:subject
+
+Grant `admin:roles`, admin. `204`. Same dominance guard as `POST`, plus a guard against removing the last
+administrator binding.
+
+### GET /admin/groups
+
+Grant `admin:groups`, read. List of groups with local and IdP member counts.
+
+### POST /admin/groups
+
+Grant `admin:groups`, admin. Body `{"name": "..."}`. `201` with the group; `409` if it exists.
+
+### GET /admin/groups/:name
+
+Grant `admin:groups`, read. The group, or `404`.
+
+### DELETE /admin/groups/:name
+
+Grant `admin:groups`, admin. `204`; `409` while a role is bound to it (the message names the roles).
+
+### GET /admin/groups/:name/members
+
+Grant `admin:groups`, read. List of `{username, source}` (`source` is `local` or an IdP issuer).
+
+### PUT /admin/groups/:name/members/:username
+
+Grant `admin:groups`, admin. No body. Adds a local member; `201` the first time, `200` if already a member. `404` for
+an unknown group or user; `403 escalation_refused` unless the caller dominates every role bound to the group.
+
+### DELETE /admin/groups/:name/members/:username
+
+Grant `admin:groups`, admin. Removes the local membership. `204`; `404` when not a member; `409` when the only
+membership is IdP-sourced (the message names the issuer); same dominance guard as `PUT`.
+
+### GET /admin/quota
+
+Grant `admin:quota`, read. List of buckets `{subject: {user}|{channel_instance}, kind, capacity, refill_per_second,
+tokens}`.
+
+### PUT /admin/quota
+
+Grant `admin:quota`, admin. Body `{"subject": {"user": "<username>"} | {"channel_instance": "<id>"}, "kind": "...",
+"capacity": <number > 0>, "refill_per_second": <number >= 0>}`. `201` on create, `200` on update, with the bucket.
+`400` for both or neither subject, an unknown kind or a bad number; `404` for an unknown subject.
+
+### GET /admin/quota/:subject_kind/:subject/:kind
+
+Grant `admin:quota`, read. One bucket. `subject_kind` is `user` or `channel_instance`. `400` for an unknown subject
+kind or quota kind; `404` when there is no bucket.
+
+### DELETE /admin/quota/:subject_kind/:subject/:kind
+
+Grant `admin:quota`, admin. `204`. Removing a named subject's bucket makes that kind unlimited again; removing the
+anonymous user's bucket makes it denied.
+
+## Tokens
+
+### POST /admin/channel-tokens
+
+Grant `admin:channel_tokens`, admin. Mints a tunnel token (channel type `credential_mode: local`) or a broker token
+(`brokered`) for a channel adapter. Body:
+
+| Field | Meaning |
+| --- | --- |
+| `channel_type` | a registered channel type |
+| `entries` | optional non-empty, duplicate-free subset (at most 64) of the type's `allowed_entries`; omitted means all of them |
+| `workload` | the id of an **existing channel instance**; the token is bound to it (`400`, `field: "workload"`, otherwise) |
+| `principal` | a free-form label of 1 to 128 printable characters. It becomes the token's `sub` claim and is what the broker logs as `principal=` in its tunnel audit lines. It grants nothing and is not looked up anywhere; pick something that identifies the adapter in logs (`400`, `field: "principal"`, otherwise) |
+| `ttl_secs` | optional lifetime, 1 to the configured maximum; omitted means the maximum |
+
+The maximum is `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default 86400, minimum 60; an invalid value stops the
+coordinator at startup). A larger `ttl_secs` is refused, not clamped: `400`, `code: "invalid_ttl"`,
+`field: "ttl_secs"`. Response `{"token": "...", "expires_at": <unix seconds>}`. Entries unknown to the live catalog or
+of the wrong kind for the type's `credential_mode` are a `400`. The mint writes an `authz_audit` row
+(`resource = channel-token:<workload>`); the token itself is never logged or stored.
+
+A running adapter renews its own token without an admin: see `POST /v1/channel-token` below.
+
+### POST /admin/registry/capabilities/:name/service-token
+
+Grant `admin:capabilities`, admin. Body (optional, may be empty): `{"ttl_secs": n}` (default 30 days, maximum 90).
+Response `{"token": "..."}`. `404` for an unknown capability; `409` for a capability that declares `workload` (it
+obtains tokens by exchange) or whose service principal is disabled.
+
+### POST /admin/registry/capabilities/:name/service-token/rotate
+
+Grant `admin:capabilities`, admin. Same body. Rotates the capability's token epoch, which invalidates every earlier
+token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets the new epoch and no token.
+
+## Secrets and services
+
+### GET /admin/secrets
+
+Grant `admin:secrets`, read. Metadata only, never a value: shared secrets (`kind: "shared"`, with `name`,
+`updated_at`, `updated_by`, and the external pointer if any) first, then one entry per user who holds per-user keys
+(`kind: "per_user"`, `user_id`, `username`, `count`).
+
+### POST /admin/secrets
+
+Grant `admin:secrets`, admin. Body `{"name": "...", "external_ref": "..."}`. Registers (or updates) a pointer to a
+secret held elsewhere; KubeClaw never writes or deletes it. `name` matches `^[a-z0-9][a-z0-9_-]{0,62}$`. See
+`external_ref` syntax above. `201` when new, `200` when updated; `409 external_name` when the name is a managed secret.
+
+### GET /admin/secrets/:name
+
+Grant `admin:secrets`, read. One shared secret's metadata, or `404`.
+
+### PUT /admin/secrets/:name
+
+Grant `admin:secrets`, admin. Body `{"value": "..."}` (1 to 8192 bytes). Stores a managed secret in the backend.
+`409 external_name` if the name is an external pointer, `409 backend_read_only` on the `file` backend, `503
+secret_store_unavailable` when the store is unreachable. The value is never returned or logged.
+
+### DELETE /admin/secrets/:name
+
+Grant `admin:secrets`, admin. `204`. `404` unknown; `409` while a service references the secret.
+
+### GET /admin/services
+
+Grant `admin:services`, read. List of services. Filters: `user=<username>` or `operator=true` (not both),
+`status=pending|active|disabled|rejected`. Each row has `id`, `name`, `username`, `user_id`, `scope`, `url`,
+`status`, `shared_secret`, `keys` (count of user keys), `created_by`, `created_at`.
+
+### POST /admin/services
+
+Grant `admin:services`, admin. Body `{"name": "...", "url": "https://...", "auth": "bearer|header:<Name>|basic:<user>|body:<field>",
+"secret": "<shared secret name>", "per_user": false}`. Creates an operator service, active at once. The URL must be
+https with a DNS host. `201` with the service; `400` for a bad URL, `auth` or an unknown secret; `409` for a
+duplicate name.
+
+### GET /admin/services/:id
+
+Grant `admin:services`, read. The service, or `404`.
+
+### DELETE /admin/services/:id
+
+Grant `admin:services`, admin. `204` when deleted; `202 {"status": "deleting"}` when a backend failure left it for
+the reaper to retry (calling again also retries); `404` unknown.
+
+### POST /admin/services/:id/approve
+
+Grant `admin:services`, admin. `pending` or `disabled` to `active`. Returns the service; `409` from any other state.
+
+### POST /admin/services/:id/reject
+
+Grant `admin:services`, admin. `pending` to `rejected`. `409` from any other state.
+
+### POST /admin/services/:id/disable
+
+Grant `admin:services`, admin. `pending` or `active` to `disabled`. `409` from any other state.
+
+## Schedules, tasks and turns
+
+Cancels are soft and idempotent, and are recorded in the audit log with the operator.
+
+### GET /admin/schedules
+
+Grant `admin:schedules`, read. List of schedules (`trigger` is `{cron}` or `{at}`). Filters: `user=<username>`,
+`include_cancelled=true`.
+
+### GET /admin/schedules/:id
+
+Grant `admin:schedules`, read. One schedule (cancelled ones included). `400` for a non-UUID id; `404`.
+
+### DELETE /admin/schedules/:id
+
+Grant `admin:schedules`, admin. Cancels the schedule.
+
+### GET /admin/tasks
+
+Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`.
+
+### GET /admin/tasks/:id
+
+Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id.
+
+### DELETE /admin/tasks/:id
+
+Grant `admin:tasks`, admin. Cancels a running task; any other status is reported unchanged.
+
+### GET /admin/turns
+
+Grant `admin:turns`, read. List of live turns (running or queued). Filter: `user=<username>`.
+
+### GET /admin/turns/:turn_id
+
+Grant `admin:turns`, read. One live turn; `404` when unknown or already ended.
+
+### DELETE /admin/turns/:turn_id
+
+Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `404` for an unknown or ending turn.
+
+## Audit
+
+### GET /admin/audit/authz
+
+Grant `admin:audit`, read. The authorization audit log, newest first (`id`, `user_id`, `username`, `resource`, `verb`,
+`verdict`, `reason`, `created_at`). Filters: `user=<username>`, `verdict=allow|deny`, `resource=`, `since=<RFC 3339>`.
+The cursor is keyset (the last id), so paging stays correct while new rows arrive.
+
+## Blob listener (port 9001)
+
+The blob listener is for channel adapters and is authenticated by a channel instance's own credential, not an admin
+session. It is reachable only from channel pods. Its errors use the same JSON body as above, except the two blob
+routes' plain-text refusals.
+
+### POST /v1/blobs
+
+Channel credential. Uploads an attachment: `Authorization: Bearer <channel credential>`, `x-kubeclaw-instance:
+<instance id>`, `Content-Type` an allowed image or `audio/*` type, raw bytes (at most 5 MiB) as the body. See
+`docs/channel-adapter-guide.md`.
+
+### GET /v1/blobs/:sha256
+
+Channel credential. Fetches a stored attachment by the SHA-256 hex digest the upload returned.
+
+### POST /v1/channel-token
+
+Renews a channel adapter's own tunnel (or broker) token, so a long-running adapter never needs an admin credential.
+
+Headers (the same credential check as the gRPC `Session`):
+
+- `x-kubeclaw-channel-credential: <the instance's channel credential>`
+- `x-kubeclaw-channel-instance: <the instance id>`
+
+Body (optional): `{"ttl_secs": n, "entries": ["..."]}`. `ttl_secs` is 1 to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`; omitted
+means the maximum. `entries` is a non-empty, duplicate-free subset of the channel type's `allowed_entries`; omitted means
+all of them. An entry outside the set is `400 invalid_entries` with `field: "entries"`. Renewal does not remember how the
+original token was minted: an adapter whose token was minted narrow must pass the same `entries` when it renews, or the
+renewed token names every allowed entry.
+
+Response `200 {"token": "...", "expires_at": <unix seconds>}`. The token is for **that instance only**
+(`workload` and `principal` are the instance id) and names the entries in its channel type's `allowed_entries`; the
+credential mode decides the token kind exactly as for the admin mint. A missing, wrong or foreign credential, or an
+unknown instance, is `401 unauthorized` and mints nothing. `400 invalid_ttl` (`field: "ttl_secs"`) when `ttl_secs` is
+above the maximum. Every renewal writes an `authz_audit` row (`resource = channel-token:<instance>`,
+`via = channel:<instance>`). There is no extra rate limit.
+
+An adapter should renew before expiry (for example at 80% of the token's lifetime) and re-read its token file or
+reload the token in memory; the old token stays valid until its own expiry, and a tunnel already open is not cut
+when its token expires (a token is checked when a tunnel is opened). The reference adapters re-read their token files
+(IRC on every connection, web on every request) but do not renew by themselves: see the channel adapter guide,
+section 15.

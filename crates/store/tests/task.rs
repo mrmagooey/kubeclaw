@@ -973,19 +973,66 @@ async fn list_orders_running_first_and_is_conversation_scoped() {
         Some(w.principal),
         Some(TaskStatus::Running),
         100,
-        0,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(admin.len(), 3, "a, c and the elsewhere task");
     assert!(admin.iter().all(|r| r.username.as_deref() == Some("alice")));
+    // Exact keyset order, newest first: elsewhere, c, b, a.
+    let elsewhere_id = task::list_tasks_admin(&w.pool, None, None, 100, None)
+        .await
+        .unwrap()
+        .iter()
+        .find(|r| r.external_id == "elsewhere")
+        .unwrap()
+        .id;
+    let expected = vec![elsewhere_id, c.id, b.id, a.id];
+    let all: Vec<_> = task::list_tasks_admin(&w.pool, None, None, 100, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(all, expected);
+    let first = task::list_tasks_admin(&w.pool, None, None, 2, None)
+        .await
+        .unwrap();
     assert_eq!(
-        task::list_tasks_admin(&w.pool, None, None, 2, 2)
+        first.iter().map(|r| r.id).collect::<Vec<_>>(),
+        expected[..2]
+    );
+    let rest = task::list_tasks_admin(
+        &w.pool,
+        None,
+        None,
+        100,
+        Some((first[1].created_at, first[1].id.0)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest.iter().map(|r| r.id).collect::<Vec<_>>(), expected[2..]);
+
+    // Tie-break: with identical `created_at` the id decides, and paging by 1 still yields each row once.
+    sqlx::query("UPDATE task SET created_at = '2026-01-01T00:00:00Z', deadline_at = '2026-01-01T01:00:00Z'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut tied = expected.clone();
+    tied.sort_by_key(|id| std::cmp::Reverse(id.0));
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = task::list_tasks_admin(&w.pool, None, None, 1, after)
             .await
-            .unwrap()
-            .len(),
-        2,
-        "offset pages"
+            .unwrap();
+        let Some(row) = page.first() else { break };
+        after = Some((row.created_at, row.id.0));
+        seen.push(row.id);
+    }
+    assert_eq!(
+        seen, tied,
+        "equal timestamps: each row once, ordered by id descending"
     );
 }
 

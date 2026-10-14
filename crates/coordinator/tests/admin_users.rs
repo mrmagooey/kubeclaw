@@ -251,7 +251,7 @@ async fn set_password_target_guard_refuses_reset_of_a_more_privileged_admin() {
         .send()
         .await
         .unwrap();
-    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
 }
 
 /// User CREATE needs no guard (A10): a brand-new user has zero grants, so
@@ -357,10 +357,11 @@ async fn set_password_on_an_unknown_username_is_404() {
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "not_found");
     assert_eq!(
-        resp.text().await.unwrap(),
-        "",
-        "a 404 for an unknown username must reveal nothing else"
+        body["message"], "no user named `does-not-exist`",
+        "a 404 for an unknown username says only what the caller already sent"
     );
 }
 
@@ -532,9 +533,11 @@ async fn unlink_identity_target_guard_refuses_unlink_from_a_more_privileged_user
     let weak_token = login(&client, addr, "weak-unlinker", "correct-horse-battery-39").await;
 
     let refused = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-2", "some-subject-id"],
+        ))
         .bearer_auth(&weak_token)
-        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id"}))
         .send()
         .await
         .unwrap();
@@ -542,9 +545,11 @@ async fn unlink_identity_target_guard_refuses_unlink_from_a_more_privileged_user
 
     // Positive control: the dominating actor itself can unlink it.
     let allowed = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-2", "some-subject-id"],
+        ))
         .bearer_auth(&target_token)
-        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id"}))
         .send()
         .await
         .unwrap();
@@ -660,7 +665,7 @@ async fn each_user_route_requires_admin_users_not_a_different_kind() {
         .unwrap();
     assert_eq!(
         sp_right.status(),
-        204,
+        200,
         "SET-PASSWORD: admin:users must authorize"
     );
 
@@ -688,9 +693,11 @@ async fn each_user_route_requires_admin_users_not_a_different_kind() {
 
     // 5. DELETE /admin/identities (UNLINK) -- last, consumes the link.
     let unlink_wrong = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-3", "cross-kind-subject"],
+        ))
         .bearer_auth(&wrong_token)
-        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject"}))
         .send()
         .await
         .unwrap();
@@ -700,9 +707,11 @@ async fn each_user_route_requires_admin_users_not_a_different_kind() {
         "UNLINK: admin:roles alone must not authorize"
     );
     let unlink_right = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-3", "cross-kind-subject"],
+        ))
         .bearer_auth(&right_token)
-        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject"}))
         .send()
         .await
         .unwrap();
@@ -869,7 +878,7 @@ async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
         .send()
         .await
         .unwrap();
-    assert_eq!(set.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(set.status(), reqwest::StatusCode::OK);
     let set_body = set.text().await.unwrap();
     assert!(
         !set_body.contains(SET_PW),
@@ -957,11 +966,9 @@ async fn the_a10_guard_still_applies_to_unlinking_a_needs_relink_row() {
         "correct-horse-battery-41",
     )
     .await;
-    let body = json!({"provider": "channel:dev-9", "subject": "aci-9"});
     let refused = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(addr, &["identities", "channel:dev-9", "aci-9"]))
         .bearer_auth(&weak_token)
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -971,9 +978,8 @@ async fn the_a10_guard_still_applies_to_unlinking_a_needs_relink_row() {
         "a needs_relink row must still be guarded"
     );
     let allowed = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(addr, &["identities", "channel:dev-9", "aci-9"]))
         .bearer_auth(&strong_token)
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -1078,6 +1084,14 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
             .unwrap();
         mark_needs_relink(&pool, p, s).await.unwrap();
     }
+    // A healthy (not flagged) link: only the unfiltered listing shows it.
+    sqlx::query(r#"INSERT INTO "user" (username) VALUES ('u-healthy')"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    link_identity(&pool, "channel:dev-a", "ok", "u-healthy")
+        .await
+        .unwrap();
     let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
     let client = reqwest::Client::new();
     let t = login(&client, addr, "relink-admin", "correct-horse-battery-43").await;
@@ -1090,7 +1104,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .await
         .unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
-    let all: Vec<Value> = client
+    let all: Value = client
         .get(format!("http://{addr}/admin/identities?needs_relink=true"))
         .bearer_auth(&t)
         .send()
@@ -1099,8 +1113,9 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .json()
         .await
         .unwrap();
-    assert_eq!(all.len(), 3);
-    let a: Vec<Value> = client
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    assert!(all["next_cursor"].is_null());
+    let a: Value = client
         .get(format!(
             "http://{addr}/admin/identities?needs_relink=true&instance=dev-a"
         ))
@@ -1111,17 +1126,56 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .json()
         .await
         .unwrap();
-    assert_eq!(a.len(), 2, "filtered to one instance");
     assert_eq!(
-        client
-            .get(format!("http://{addr}/admin/identities"))
+        a["items"].as_array().unwrap().len(),
+        2,
+        "filtered to one instance"
+    );
+    // No filter: every link, the healthy one included (#34).
+    let unfiltered: Value = client
+        .get(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = unfiltered["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items
+        .iter()
+        .any(|i| i["subject"] == "ok" && i["needs_relink"] == false));
+    // Pages of 3 rows walk through every link exactly once.
+    let mut seen = Vec::new();
+    let mut url = format!("http://{addr}/admin/identities?limit=3");
+    loop {
+        let page: Value = client
+            .get(&url)
             .bearer_auth(&t)
             .send()
             .await
             .unwrap()
-            .status(),
-        reqwest::StatusCode::BAD_REQUEST
-    );
+            .json()
+            .await
+            .unwrap();
+        seen.extend(page["items"].as_array().unwrap().iter().cloned());
+        match page["next_cursor"].as_str() {
+            Some(c) => url = format!("http://{addr}/admin/identities?limit=3&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, *items, "paged rows equal the unpaged listing");
+    // Bad input is a JSON error body, not a bare status.
+    let bad = client
+        .get(format!("http://{addr}/admin/identities?needs_relink=maybe"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad: Value = bad.json().await.unwrap();
+    assert_eq!(bad["code"], "invalid_query");
     // per-identity clear, then bulk clear: counts, audit, fingerprints kept
     let c1: Value = client
         .post(format!("http://{addr}/admin/identities/clear-relink"))
@@ -1145,7 +1199,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .await
         .unwrap();
     assert_eq!(c2["cleared"], 1, "only the rest of dev-a; dev-b untouched");
-    let left: Vec<Value> = client
+    let left: Value = client
         .get(format!("http://{addr}/admin/identities?needs_relink=true"))
         .bearer_auth(&t)
         .send()
@@ -1154,7 +1208,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .json()
         .await
         .unwrap();
-    assert_eq!(left.len(), 1);
+    assert_eq!(left["items"].as_array().unwrap().len(), 1);
     let audited: Vec<String> = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'identity:key' AND reason LIKE 'needs_relink_cleared%' ORDER BY id").fetch_all(&pool).await.unwrap();
     assert_eq!(
         audited,
@@ -1203,4 +1257,11 @@ async fn link_identity_accepts_a_fingerprint_and_refuses_an_invalid_one_with_400
         .unwrap()
         .unwrap();
     assert_eq!(row.fingerprint.as_deref(), Some("fp-1"));
+}
+
+/// Item URL: each segment is one percent-encoded path segment (body-less DELETE/GET item routes).
+fn item_url(addr: std::net::SocketAddr, segments: &[&str]) -> String {
+    let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+    u.path_segments_mut().unwrap().extend(segments);
+    u.to_string()
 }

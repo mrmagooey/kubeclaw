@@ -150,13 +150,22 @@ async fn delete_quota(
     token: &str,
     body: &Value,
 ) -> reqwest::Response {
-    client
-        .delete(format!("http://{addr}/admin/quota"))
-        .bearer_auth(token)
-        .json(body)
-        .send()
-        .await
+    // The body-less item route: `/admin/quota/:subject_kind/:subject/:kind`. The callers' bodies (`{subject, kind}`) name the item.
+    let (subject_kind, subject) = match (
+        body["subject"]["user"].as_str(),
+        body["subject"]["channel_instance"].as_str(),
+    ) {
+        (Some(u), _) => ("user", u),
+        (None, Some(c)) => ("channel_instance", c),
+        // Malformed on purpose in some callers: an unknown subject kind is the route's own 400.
+        (None, None) => ("neither", "x"),
+    };
+    let kind = body["kind"].as_str().unwrap_or("none");
+    let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+    u.path_segments_mut()
         .unwrap()
+        .extend(["quota", subject_kind, subject, kind]);
+    client.delete(u).bearer_auth(token).send().await.unwrap()
 }
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
@@ -241,7 +250,7 @@ async fn quota_set_list_update_delete_round_trips_through_the_route() {
         .unwrap();
     assert_eq!(list.status(), reqwest::StatusCode::OK);
     let buckets: Value = list.json().await.unwrap();
-    let buckets = buckets.as_array().unwrap();
+    let buckets = buckets["items"].as_array().unwrap();
     assert_eq!(buckets.len(), 1, "expected exactly one bucket: {buckets:?}");
     assert_eq!(buckets[0]["subject"]["user"], "quota-target-1");
     assert_eq!(buckets[0]["kind"], "llm_turn");
@@ -272,7 +281,7 @@ async fn quota_set_list_update_delete_round_trips_through_the_route() {
         .await
         .unwrap();
     let buckets2: Value = list2.json().await.unwrap();
-    let buckets2 = buckets2.as_array().unwrap();
+    let buckets2 = buckets2["items"].as_array().unwrap();
     assert_eq!(buckets2.len(), 1, "an update must not create a second row");
     assert_eq!(buckets2[0]["capacity"], 20.0);
     assert_eq!(buckets2[0]["refill_per_second"], 2.0);
@@ -295,7 +304,7 @@ async fn quota_set_list_update_delete_round_trips_through_the_route() {
         .unwrap();
     let buckets3: Value = list3.json().await.unwrap();
     assert_eq!(
-        buckets3.as_array().unwrap().len(),
+        buckets3["items"].as_array().unwrap().len(),
         0,
         "the deleted bucket must be gone"
     );
@@ -345,7 +354,7 @@ async fn quota_set_and_delete_round_trips_for_a_channel_instance_subject() {
         .await
         .unwrap();
     let buckets: Value = list.json().await.unwrap();
-    let buckets = buckets.as_array().unwrap();
+    let buckets = buckets["items"].as_array().unwrap();
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0]["subject"]["channel_instance"], "quota-chan-1");
     assert!(buckets[0]["subject"].get("user").is_none());
@@ -416,7 +425,7 @@ async fn a_capacity_decrease_clamps_tokens_down_but_an_increase_leaves_them_unto
         .await
         .unwrap();
     let buckets: Value = list.json().await.unwrap();
-    let buckets = buckets.as_array().unwrap();
+    let buckets = buckets["items"].as_array().unwrap();
     assert_eq!(
         buckets[0]["tokens"], 10.0,
         "shrinking capacity below the current token count must clamp tokens down: {buckets:?}"
@@ -444,7 +453,7 @@ async fn a_capacity_decrease_clamps_tokens_down_but_an_increase_leaves_them_unto
         .await
         .unwrap();
     let buckets2: Value = list2.json().await.unwrap();
-    let buckets2 = buckets2.as_array().unwrap();
+    let buckets2 = buckets2["items"].as_array().unwrap();
     assert_eq!(
         buckets2[0]["tokens"], 10.0,
         "growing capacity must not silently top the bucket back up: {buckets2:?}"

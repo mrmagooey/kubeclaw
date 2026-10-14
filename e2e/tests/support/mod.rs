@@ -1775,6 +1775,21 @@ pub struct MintedChannelToken {
     _pg_pf: PortForward,
 }
 
+/// `POST /admin/channel-tokens` requires `workload` to be an existing channel instance. Makes sure a bare instance row
+/// exists for the duration of a mint (it is only checked at mint time) and removes it afterwards if this call created it,
+/// so a type delete or a fixture teardown is never blocked by a leftover instance. Returns whether it created one.
+pub fn ensure_channel_instance_row(id: &str, channel_type: &str) -> Result<bool> {
+    let n = psql_scalar(&format!(
+        "WITH ins AS (INSERT INTO channel_instance (id, type, config) VALUES ('{id}', '{channel_type}', '{{}}'::jsonb) \
+         ON CONFLICT (id) DO NOTHING RETURNING id) SELECT count(*) FROM ins"
+    ))?;
+    Ok(n.trim() == "1")
+}
+
+pub fn drop_channel_instance_row(id: &str) {
+    let _ = psql_scalar(&format!("DELETE FROM channel_instance WHERE id = '{id}'"));
+}
+
 /// Mints a channel adapter's workload token through the real admin surface
 /// end to end -- port-forward to postgres, idempotent reseed of a local
 /// admin (`admin_username`/`admin_password`), port-forward to the
@@ -1827,7 +1842,8 @@ pub fn mint_channel_token_via_cli(
         "kubeclaw-e2e-channel-token-{workload}-{}",
         std::process::id()
     ));
-    let (ok, _out, stderr) = run_admin_cli(
+    let created_instance = ensure_channel_instance_row(workload, channel_type)?;
+    let mint_result = run_admin_cli(
         &admin_binary,
         &admin_addr,
         &[
@@ -1847,7 +1863,11 @@ pub fn mint_channel_token_via_cli(
             out_path.to_str().unwrap(),
         ],
         None,
-    )?;
+    );
+    if created_instance {
+        drop_channel_instance_row(workload);
+    }
+    let (ok, _out, stderr) = mint_result?;
     if !ok {
         let _ = std::fs::remove_file(&out_path);
         bail!("minting {workload:?}'s token via channel-token mint failed: {stderr}");

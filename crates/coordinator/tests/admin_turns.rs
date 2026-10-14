@@ -106,7 +106,7 @@ async fn list_shows_running_then_queued_with_usernames_and_is_empty_when_idle() 
     };
 
     assert_eq!(
-        list().await["turns"].as_array().unwrap().len(),
+        list().await["items"].as_array().unwrap().len(),
         0,
         "idle: an empty list"
     );
@@ -115,12 +115,12 @@ async fn list_shows_running_then_queued_with_usernames_and_is_empty_when_idle() 
     let _run = running(&turns, &key, "t-run", PrincipalId(alice));
     let _wait = queued(&turns, &key, "t-wait", PrincipalId(bob));
     let body = list().await;
-    let rows = body["turns"].as_array().unwrap();
+    let rows = body["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["turn_id"], "t-run");
     assert_eq!(rows[0]["state"], "running");
     assert_eq!(rows[0]["username"], "alice");
-    assert_eq!(rows[0]["principal"], alice.to_string());
+    assert_eq!(rows[0]["user_id"], alice.to_string());
     assert_eq!(rows[0]["channel_instance"], "chan-a");
     assert_eq!(rows[0]["conversation_ref"], "conv-1");
     assert_eq!(rows[0]["cancelling"], false);
@@ -181,13 +181,16 @@ async fn delete_cancels_a_running_turn_a_queued_turn_reports_repeats_and_rejects
     }
     drop(run);
 
-    // Unknown (a well-formed id): 404, empty body. Malformed: 400 with the fixed text.
+    // Unknown (a well-formed id): 404 JSON. Malformed: 400 with the fixed text.
     let unknown = del(uuid::Uuid::new_v4().to_string()).await;
     assert_eq!(unknown.status(), 404);
-    assert!(unknown.text().await.unwrap().is_empty());
+    assert_eq!(common::admin_error(unknown).await["code"], "not_found");
     let bad = del("nope".to_string()).await;
     assert_eq!(bad.status(), 400);
-    assert_eq!(bad.text().await.unwrap(), "turn id must be a UUID");
+    assert_eq!(
+        common::admin_error_message(bad).await,
+        "turn id must be a UUID"
+    );
 
     // The audit line names the operator and the turn.
     let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();

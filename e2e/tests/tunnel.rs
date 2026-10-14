@@ -455,7 +455,9 @@ fn mint_tunnel_token(
         "kubeclaw-e2e-tunnel-token-{workload}-{}",
         std::process::id()
     ));
-    let (ok, _out, stderr) = run_admin_cli(
+    // The route requires `workload` to be an existing channel instance (a bare row is enough, and only for the mint).
+    let created_instance = ensure_channel_instance_row(workload, channel_type)?;
+    let minted = run_admin_cli(
         &admin.admin_binary,
         &admin.admin_addr,
         &[
@@ -475,7 +477,11 @@ fn mint_tunnel_token(
             out_path.to_str().unwrap(),
         ],
         None,
-    )?;
+    );
+    if created_instance {
+        drop_channel_instance_row(workload);
+    }
+    let (ok, _out, stderr) = minted?;
     if !ok {
         let _ = std::fs::remove_file(&out_path);
         bail!("minting a channel token failed: {stderr}");
@@ -902,7 +908,8 @@ fn minting_an_entry_outside_the_channel_types_allowed_entries_is_refused_control
         "kubeclaw-e2e-tunnel-outside-allowlist-{}",
         std::process::id()
     ));
-    let (ok, _out, stderr) = run_admin_cli(
+    let created_instance = ensure_channel_instance_row("outside-allowlist-probe", restricted_type)?;
+    let refused = run_admin_cli(
         &admin.admin_binary,
         &admin.admin_addr,
         &[
@@ -922,7 +929,11 @@ fn minting_an_entry_outside_the_channel_types_allowed_entries_is_refused_control
             out_path.to_str().unwrap(),
         ],
         None,
-    )?;
+    );
+    if created_instance {
+        drop_channel_instance_row("outside-allowlist-probe");
+    }
+    let (ok, _out, stderr) = refused?;
     let _ = std::fs::remove_file(&out_path);
     assert!(
         !ok,
@@ -945,5 +956,120 @@ fn minting_an_entry_outside_the_channel_types_allowed_entries_is_refused_control
         !control_token.is_empty(),
         "control: an allowed entry must mint successfully"
     );
+    Ok(())
+}
+
+/// Deletes the channel instance it names when dropped (declare it AFTER the `ChannelTypeGuard`, so it drops first: a
+/// channel type with an instance cannot be deleted).
+struct ChannelInstanceGuard {
+    admin_binary: std::path::PathBuf,
+    admin_addr: String,
+    token: String,
+    id: String,
+}
+
+impl Drop for ChannelInstanceGuard {
+    fn drop(&mut self) {
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &["channel-instance", "delete", &self.id, "--token", &self.token],
+            None,
+        );
+    }
+}
+
+/// Creates a channel instance through the admin CLI and returns its one-time channel credential.
+fn put_channel_instance(
+    admin: &AdminSession,
+    id: &str,
+    channel_type: &str,
+) -> Result<(ChannelInstanceGuard, String)> {
+    let file = write_json_file(
+        id,
+        &serde_json::json!({"id": id, "type": channel_type, "config": {}}),
+    );
+    let out_path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-tunnel-instance-credential-{id}-{}",
+        std::process::id()
+    ));
+    let result = run_admin_cli(
+        &admin.admin_binary,
+        &admin.admin_addr,
+        &[
+            "channel-instance",
+            "put",
+            "--file",
+            file.to_str().unwrap(),
+            "--token",
+            &admin.token,
+            "--credential-out",
+            out_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    let _ = std::fs::remove_file(&file);
+    let (ok, _out, stderr) = result?;
+    if !ok {
+        let _ = std::fs::remove_file(&out_path);
+        bail!("PUT channel-instance {id:?} failed: {stderr}");
+    }
+    let credential = std::fs::read_to_string(&out_path)
+        .context("reading the channel credential from --credential-out")?;
+    let _ = std::fs::remove_file(&out_path);
+    let guard = ChannelInstanceGuard {
+        admin_binary: admin.admin_binary.clone(),
+        admin_addr: admin.admin_addr.clone(),
+        token: admin.token.clone(),
+        id: id.to_string(),
+    };
+    Ok((guard, credential.trim().to_string()))
+}
+
+/// #8: an adapter renews its own tunnel token on the blob listener (9001) with nothing but its channel credential,
+/// and the renewed token opens a real tunnel through the broker (the audit line names the instance, which is the
+/// renewed token's `workload` and `principal`). A wrong credential is refused and mints nothing.
+#[test]
+fn a_tunnel_token_renewed_through_the_blob_route_opens_a_tunnel() -> Result<()> {
+    let _ring = keyring();
+    let admin = admin_session()?;
+    let channel_type = "tunnel-e2e-renew";
+    let instance = "tunnel-renew-instance";
+    let _type_guard = register_local_channel_type(&admin, channel_type, &[CATALOG_ENTRY])?;
+    let (_instance_guard, credential) = put_channel_instance(&admin, instance, channel_type)?;
+
+    let blob_pf = PortForward::start("coordinator", 9001)?;
+    let url = format!("http://127.0.0.1:{}/v1/channel-token", blob_pf.local_port);
+    let client = reqwest::blocking::Client::new();
+
+    let refused = client
+        .post(&url)
+        .header("x-kubeclaw-channel-instance", instance)
+        .header("x-kubeclaw-channel-credential", "not-the-credential")
+        .send()?;
+    assert_eq!(refused.status().as_u16(), 401, "a wrong credential must not renew");
+
+    let resp = client
+        .post(&url)
+        .header("x-kubeclaw-channel-instance", instance)
+        .header("x-kubeclaw-channel-credential", &credential)
+        .json(&serde_json::json!({"ttl_secs": 600}))
+        .send()?;
+    assert_eq!(resp.status().as_u16(), 200, "renewal with the instance's own credential");
+    let body: serde_json::Value = resp.json()?;
+    let renewed = body["token"].as_str().context("renewal response carried no token")?.to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let expires_at = body["expires_at"].as_i64().context("no expires_at")?;
+    assert!((expires_at - (now + 600)).abs() <= 30, "expires_at {expires_at} not ~now+600");
+
+    let logs = run_tunnel_probe_job("tunnel-probe-renewed", &renewed, TUNNEL_TARGET)?;
+    assert!(
+        logs.contains("TUNNEL_OK: kubeclaw-tunnel-probe"),
+        "the renewed token must open a tunnel to tcp-echo -- got: {logs}"
+    );
+    wait_for_audit_line("connect", CATALOG_ENTRY, instance, "allowed", Duration::from_secs(20))
+        .context("expected a tunnel_audit ESTABLISHMENT line naming the renewed token's instance")?;
     Ok(())
 }

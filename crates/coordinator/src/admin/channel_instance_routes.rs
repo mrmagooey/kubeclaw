@@ -19,12 +19,15 @@ use kubeclaw_store::registry::{
     self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
 };
 
+use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:channel_instances";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// Validates the PUT body against the rewritten schema (Task 11, A2) and
@@ -155,18 +158,32 @@ fn is_duplicate_verification_credential(e: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
+/// The stored instance (as GET returns it); on create and on rotation also the one-time `credential`, which is never stored in
+/// the clear and never returned again.
+async fn stored_with_credential(
+    state: &AdminState,
+    id: &str,
+    credential: Option<String>,
+) -> Result<serde_json::Value, AdminError> {
+    let instance = registry::get_channel_instance(&state.pool, id)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    let mut body = serde_json::to_value(&instance).map_err(|_| AdminError::internal())?;
+    if let (Some(credential), Some(obj)) = (credential, body.as_object_mut()) {
+        obj.insert("credential".to_string(), serde_json::json!(credential));
+    }
+    Ok(body)
+}
+
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<Response, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let (type_, config, ceiling_role, verification_credential, verification_namespace, oidc) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -185,7 +202,8 @@ pub async fn put_channel_instance_route(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!("unknown ceiling_role {role:?}: no such role"),
-                ))
+                )
+                    .into())
             }
             Err(_) => return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
         }
@@ -221,7 +239,8 @@ pub async fn put_channel_instance_route(
                 "channel type uses signed_webhook verification; both verification_credential \
                  and verification_namespace are required"
                     .to_string(),
-            ));
+            )
+                .into());
         }
     }
 
@@ -245,7 +264,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::CREATED,
-                Json(serde_json::json!({ "credential": credential })),
+                Json(stored_with_credential(&state, &id, Some(credential)).await?),
             )
                 .into_response())
         }
@@ -255,16 +274,22 @@ pub async fn put_channel_instance_route(
                 outcome = "updated", channel_type = %type_,
                 "admin registry put"
             );
-            Ok(StatusCode::OK.into_response())
+            Ok((
+                StatusCode::OK,
+                Json(stored_with_credential(&state, &id, None).await?),
+            )
+                .into_response())
         }
         Err(e) if e.downcast_ref::<TypeChanged>().is_some() => Err((
             StatusCode::CONFLICT,
             "cannot change an existing channel instance's type".to_string(),
-        )),
+        )
+            .into()),
         Err(e) if is_unknown_type(&e) => Err((
             StatusCode::BAD_REQUEST,
             format!("unknown channel type {type_:?}: no channel_manifest row"),
-        )),
+        )
+            .into()),
         Err(e) if is_duplicate_verification_credential(&e) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, channel_type = %type_,
@@ -276,7 +301,8 @@ pub async fn put_channel_instance_route(
                 StatusCode::CONFLICT,
                 "verification_credential is already bound to a different channel instance"
                     .to_string(),
-            ))
+            )
+                .into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -286,27 +312,30 @@ pub async fn get_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<ChannelInstance>, StatusCode> {
+) -> Result<Json<ChannelInstance>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     registry::get_channel_instance(&state.pool, &id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AdminError::not_found(format!("no channel instance `{id}`")))
 }
 
 pub async fn list_channel_instances_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ChannelInstance>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ChannelInstance>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
-    Ok(Json(
-        registry::list_channel_instances(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    ))
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
+    let instances = registry::list_channel_instances(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(instances, &page, |i| {
+        vec![i.id.clone()]
+    })))
 }
 
 /// A4-shaped mapping (same pattern as `registry_routes::delete_channel_route`'s
@@ -318,13 +347,13 @@ pub async fn delete_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(|inst| inst.type_)
         .unwrap_or_default();
 
@@ -344,9 +373,12 @@ pub async fn delete_channel_instance_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(StatusCode::NOT_FOUND),
-        Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(StatusCode::CONFLICT),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(false) => Err(AdminError::not_found(format!("no channel instance `{id}`"))),
+        Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(AdminError::conflict(
+            "in_use",
+            format!("channel instance `{id}` still has schedules; cancel them first"),
+        )),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
     }
 }
 
@@ -362,19 +394,19 @@ pub async fn rotate_channel_instance_credential_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(|inst| inst.type_)
         .unwrap_or_default();
 
     let rotated = registry::rotate_channel_instance_credential(&state.pool, &id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     match rotated {
         Some(credential) => {
             // Only after the new hash commits (A4: "the old one is invalid
@@ -394,9 +426,11 @@ pub async fn rotate_channel_instance_credential_route(
                 channel_type = %type_for_log,
                 "admin registry rotate -- credential minted, never logged"
             );
-            Ok(Json(serde_json::json!({ "credential": credential })))
+            Ok(Json(
+                stored_with_credential(&state, &id, Some(credential)).await?,
+            ))
         }
-        None => Err(StatusCode::NOT_FOUND),
+        None => Err(AdminError::not_found(format!("no channel instance `{id}`"))),
     }
 }
 

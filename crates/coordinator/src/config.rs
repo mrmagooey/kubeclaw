@@ -126,6 +126,9 @@ pub struct CoordinatorConfig {
     /// listeners (`KUBECLAW_LISTENER_TLS_CERT_FILE` + `_KEY_FILE`). `None` =
     /// plaintext, the default (docs/INSTALL.md lists the mitigations).
     pub listener_tls: Option<ListenerTlsFiles>,
+    /// `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`: the longest TTL a channel tunnel/broker token may be minted or
+    /// renewed with (default 86400, minimum 60).
+    pub channel_token_max_ttl_secs: u64,
 }
 
 /// Paths of the PEM certificate chain and private key for listener TLS.
@@ -292,6 +295,9 @@ impl CoordinatorConfig {
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
+        let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
+            std::env::var_os("KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS").as_deref(),
+        )?;
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -315,6 +321,7 @@ impl CoordinatorConfig {
             broker_verify_base_url,
             background,
             listener_tls,
+            channel_token_max_ttl_secs,
         })
     }
 }
@@ -371,6 +378,21 @@ impl AdminOidcConfig {
             jwks_url,
         }))
     }
+}
+
+/// Default for `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h).
+pub const DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS: u64 = 86_400;
+
+/// Parses `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`: unset = 86400; otherwise digits only and at least 60
+/// (a shorter ceiling could never be renewed in time). Invalid is a startup error.
+pub fn parse_channel_token_max_ttl(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u64> {
+    parse_bounded_seconds(
+        "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
+        raw,
+        DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
+        60,
+        u64::from(u32::MAX),
+    )
 }
 
 pub const BACKGROUND_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -497,6 +519,7 @@ mod tests {
     const ALL_VARS: &[&str] = &[
         "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
+        "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
         "KUBECLAW_BLOB_BIND",
@@ -672,6 +695,7 @@ mod tests {
             broker_verify_base_url: None,
             background: BackgroundConfig::default(),
             listener_tls: None,
+            channel_token_max_ttl_secs: DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -1246,5 +1270,27 @@ mod tests {
         let err = CoordinatorConfig::from_env().unwrap_err().to_string();
         assert!(err.contains("KUBECLAW_BACKGROUND_JOBS_MAX"), "{err}");
         clear_all();
+    }
+
+    #[test]
+    fn channel_token_max_ttl_defaults_to_a_day_and_rejects_nonsense() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_channel_token_max_ttl(None).unwrap(), 86_400);
+        assert_eq!(
+            parse_channel_token_max_ttl(Some(OsStr::new("60"))).unwrap(),
+            60
+        );
+        assert_eq!(
+            parse_channel_token_max_ttl(Some(OsStr::new("3600"))).unwrap(),
+            3600
+        );
+        for bad in ["59", "0", "", "-5", "1h", " 90", "99999999999999"] {
+            let err = parse_channel_token_max_ttl(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

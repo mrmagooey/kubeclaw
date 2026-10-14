@@ -428,7 +428,7 @@ async fn admin_routes_map_service_principal_refusals_to_400_and_quota_accepts_sv
             .send()
     };
     assert_eq!(pw("svc:rag").await.unwrap().status(), 400);
-    assert_eq!(pw("hank").await.unwrap().status(), 204, "positive control");
+    assert_eq!(pw("hank").await.unwrap().status(), 200, "positive control");
 
     // identity link
     let link = |u: &str, subj: &str| {

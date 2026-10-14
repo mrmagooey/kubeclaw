@@ -355,6 +355,11 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
         .await
         .unwrap();
     let old_credential = create["credential"].as_str().unwrap().to_string();
+    assert_eq!(
+        (create["id"].as_str(), create["type"].as_str()),
+        (Some("inst-revoke"), Some("http")),
+        "a PUT returns the stored instance alongside the one-time credential: {create}"
+    );
 
     // Positive control: connect with credential A and prove the session is
     // live and routable BEFORE any rotation.
@@ -396,6 +401,10 @@ async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_ne
         .await
         .unwrap();
     let new_credential = rotate["credential"].as_str().unwrap().to_string();
+    assert_eq!(
+        rotate["id"], "inst-revoke",
+        "a rotation returns the instance too: {rotate}"
+    );
     assert_ne!(new_credential, old_credential);
 
     // The old session's stream must end -- an error or a clean EOF, either
@@ -1079,7 +1088,7 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
         .json()
         .await
         .unwrap();
-    let list = list_body.as_array().unwrap();
+    let list = list_body["items"].as_array().unwrap();
     assert!(!list.is_empty());
     for entry in list {
         let keys: std::collections::BTreeSet<&str> = entry

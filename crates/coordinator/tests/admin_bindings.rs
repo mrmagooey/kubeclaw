@@ -410,9 +410,16 @@ async fn deleting_a_binding_requires_dominating_the_role_the_same_as_creating_on
     let strong_token = login(&client, addr, "strong-deleter", "correct-horse-battery-46").await;
 
     let refused = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &[
+                "bindings",
+                "narrow-target-role",
+                "user",
+                "delete-target-user",
+            ],
+        ))
         .bearer_auth(&weak_token)
-        .json(&json!({"role": "narrow-target-role", "subject_kind": "user", "subject": "delete-target-user"}))
         .send()
         .await
         .unwrap();
@@ -423,9 +430,16 @@ async fn deleting_a_binding_requires_dominating_the_role_the_same_as_creating_on
     );
 
     let allowed = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &[
+                "bindings",
+                "narrow-target-role",
+                "user",
+                "delete-target-user",
+            ],
+        ))
         .bearer_auth(&strong_token)
-        .json(&json!({"role": "narrow-target-role", "subject_kind": "user", "subject": "delete-target-user"}))
         .send()
         .await
         .unwrap();
@@ -495,9 +509,16 @@ async fn deleting_a_group_binding_requires_dominating_the_role_the_same_as_creat
     .await;
 
     let refused = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &[
+                "bindings",
+                "narrow-target-role-group",
+                "group",
+                "delete-target-group",
+            ],
+        ))
         .bearer_auth(&weak_token)
-        .json(&json!({"role": "narrow-target-role-group", "subject_kind": "group", "subject": "delete-target-group"}))
         .send()
         .await
         .unwrap();
@@ -508,9 +529,16 @@ async fn deleting_a_group_binding_requires_dominating_the_role_the_same_as_creat
     );
 
     let allowed = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &[
+                "bindings",
+                "narrow-target-role-group",
+                "group",
+                "delete-target-group",
+            ],
+        ))
         .bearer_auth(&strong_token)
-        .json(&json!({"role": "narrow-target-role-group", "subject_kind": "group", "subject": "delete-target-group"}))
         .send()
         .await
         .unwrap();
@@ -574,9 +602,16 @@ async fn deleting_a_channel_instance_binding_requires_dominating_the_role_the_sa
     .await;
 
     let refused = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &[
+                "bindings",
+                "narrow-target-role-chan",
+                "channel_instance",
+                "delete-target-inst",
+            ],
+        ))
         .bearer_auth(&weak_token)
-        .json(&json!({"role": "narrow-target-role-chan", "subject_kind": "channel_instance", "subject": "delete-target-inst"}))
         .send()
         .await
         .unwrap();
@@ -587,9 +622,16 @@ async fn deleting_a_channel_instance_binding_requires_dominating_the_role_the_sa
     );
 
     let allowed = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &[
+                "bindings",
+                "narrow-target-role-chan",
+                "channel_instance",
+                "delete-target-inst",
+            ],
+        ))
         .bearer_auth(&strong_token)
-        .json(&json!({"role": "narrow-target-role-chan", "subject_kind": "channel_instance", "subject": "delete-target-inst"}))
         .send()
         .await
         .unwrap();
@@ -648,9 +690,11 @@ async fn deleting_a_binding_to_the_admin_role_requires_a_superuser() {
     let super_token = login(&client, addr, "super-unbinder", "correct-horse-battery-50").await;
 
     let refused = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "admin", "user", "unbind-target-1"],
+        ))
         .bearer_auth(&weak_token)
-        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "unbind-target-1"}))
         .send()
         .await
         .unwrap();
@@ -661,9 +705,11 @@ async fn deleting_a_binding_to_the_admin_role_requires_a_superuser() {
     );
 
     let allowed = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "admin", "user", "unbind-target-1"],
+        ))
         .bearer_auth(&super_token)
-        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "unbind-target-1"}))
         .send()
         .await
         .unwrap();
@@ -745,9 +791,11 @@ async fn deleting_the_last_admin_binding_returns_409_through_the_route() {
     .unwrap();
 
     let resp = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "admin", "user", "sole-admin-http"],
+        ))
         .bearer_auth(&token)
-        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "sole-admin-http"}))
         .send()
         .await
         .unwrap();
@@ -779,9 +827,11 @@ async fn deleting_a_binding_with_an_invalid_subject_kind_returns_400_through_the
     put_role(&client, addr, &token, "kind-check-role", json!([])).await;
 
     let bad_kind = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "kind-check-role", "robot", "whatever"],
+        ))
         .bearer_auth(&token)
-        .json(&json!({"role": "kind-check-role", "subject_kind": "robot", "subject": "whatever"}))
         .send()
         .await
         .unwrap();
@@ -794,9 +844,11 @@ async fn deleting_a_binding_with_an_invalid_subject_kind_returns_400_through_the
     // Positive control: a VALID subject_kind with no matching binding is a
     // plain 404, not 400 -- the new guard must not reject everything.
     let no_such_binding = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "kind-check-role", "user", "nobody-here"],
+        ))
         .bearer_auth(&token)
-        .json(&json!({"role": "kind-check-role", "subject_kind": "user", "subject": "nobody-here"}))
         .send()
         .await
         .unwrap();
@@ -888,9 +940,11 @@ async fn each_of_the_three_binding_routes_requires_admin_roles_not_a_different_k
 
     // 3. DELETE /admin/bindings -- last, consumes the row.
     let delete_wrong = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "cross-kind-role", "user", "cross-kind-target"],
+        ))
         .bearer_auth(&wrong_token)
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -900,9 +954,11 @@ async fn each_of_the_three_binding_routes_requires_admin_roles_not_a_different_k
         "DELETE: admin:channel_instances alone must not authorize"
     );
     let delete_right = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "cross-kind-role", "user", "cross-kind-target"],
+        ))
         .bearer_auth(&right_token)
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -1003,9 +1059,16 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_post_and_de
     );
 
     let delete_resp = client
-        .delete(format!("http://{broken_addr}/admin/bindings"))
+        .delete(item_url(
+            broken_addr,
+            &[
+                "bindings",
+                "pre-existing-bind-role",
+                "user",
+                "pre-existing-bind-target",
+            ],
+        ))
         .bearer_auth(&broken_token)
-        .json(&json!({"role": "pre-existing-bind-role", "subject_kind": "user", "subject": "pre-existing-bind-target"}))
         .send()
         .await
         .unwrap();
@@ -1064,9 +1127,11 @@ async fn binding_create_and_delete_emit_structured_log_lines_with_the_triple_and
 
     let start2 = log_buf.lock().unwrap().len();
     let delete = client
-        .delete(format!("http://{addr}/admin/bindings"))
+        .delete(item_url(
+            addr,
+            &["bindings", "log-role", "user", "log-target"],
+        ))
         .bearer_auth(&token)
-        .json(&json!({"role": "log-role", "subject_kind": "user", "subject": "log-target"}))
         .send()
         .await
         .unwrap();
@@ -1400,9 +1465,11 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
 
                 let allowed_start = log_buf.lock().unwrap().len();
                 let allowed = client
-                    .delete(format!("http://{addr}/admin/bindings"))
+                    .delete(item_url(
+                        addr,
+                        &["bindings", &format!("{tag}-allowed"), "user", "fu-e5-root"],
+                    ))
                     .bearer_auth(&token)
-                    .json(&json!({"role": format!("{tag}-allowed"), "subject_kind": "user", "subject": "fu-e5-root"}))
                     .send()
                     .await
                     .unwrap();
@@ -1415,9 +1482,16 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
 
                 let refused_start = log_buf.lock().unwrap().len();
                 let refused = client
-                    .delete(format!("http://{addr}/admin/bindings"))
+                    .delete(item_url(
+                        addr,
+                        &[
+                            "bindings",
+                            &format!("{tag}-ceiling"),
+                            "user",
+                            &format!("{tag}-nonexistent"),
+                        ],
+                    ))
                     .bearer_auth(&token)
-                    .json(&json!({"role": format!("{tag}-ceiling"), "subject_kind": "user", "subject": format!("{tag}-nonexistent")}))
                     .send()
                     .await
                     .unwrap();
@@ -1463,7 +1537,7 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+                assert_eq!(allowed.status(), reqwest::StatusCode::OK);
                 assert_eq!(
                     count_refusal_lines(&log_buf, allowed_start, "user", "set_password", &tag),
                     0,
@@ -1589,9 +1663,15 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
 
                 let allowed_start = log_buf.lock().unwrap().len();
                 let allowed = client
-                    .delete(format!("http://{addr}/admin/identities"))
+                    .delete(item_url(
+                        addr,
+                        &[
+                            "identities",
+                            &format!("channel:{tag}-self"),
+                            &format!("{tag}-self-subj"),
+                        ],
+                    ))
                     .bearer_auth(&token)
-                    .json(&json!({"provider": format!("channel:{tag}-self"), "subject": format!("{tag}-self-subj")}))
                     .send()
                     .await
                     .unwrap();
@@ -1611,9 +1691,15 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
 
                 let refused_start = log_buf.lock().unwrap().len();
                 let refused = client
-                    .delete(format!("http://{addr}/admin/identities"))
+                    .delete(item_url(
+                        addr,
+                        &[
+                            "identities",
+                            &format!("channel:{tag}-priv"),
+                            &format!("{tag}-priv-subj"),
+                        ],
+                    ))
                     .bearer_auth(&token)
-                    .json(&json!({"provider": format!("channel:{tag}-priv"), "subject": format!("{tag}-priv-subj")}))
                     .send()
                     .await
                     .unwrap();
@@ -1952,4 +2038,11 @@ async fn binding_create_warns_against_the_instance_ceiling_role_override() {
         .unwrap();
     assert_eq!(body["ceiling"], "ovr-cap", "{body}");
     assert_eq!(body["warnings"], json!(["invoke tool:uncovered"]), "{body}");
+}
+
+/// Item URL: each segment is one percent-encoded path segment (body-less DELETE/GET item routes).
+fn item_url(addr: std::net::SocketAddr, segments: &[&str]) -> String {
+    let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+    u.path_segments_mut().unwrap().extend(segments);
+    u.to_string()
 }

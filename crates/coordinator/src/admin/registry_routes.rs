@@ -21,26 +21,33 @@ use kubeclaw_store::PrincipalId;
 
 use crate::capability::health::HealthView;
 
+use super::error::AdminError;
 use super::escalation;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 /// Shared tail of every PUT handler once a `(kind, name)` conflict or an
 /// unauthorized/DB-error `StatusCode` needs a body-less error -- mirrors
 /// `(StatusCode, String)`'s empty-body convention used throughout this file
 /// for anything that isn't a validation message.
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
-/// Spec §4.6: an empty body when there is nothing to say (existing callers see no
-/// change), `{"warnings": [...]}` otherwise.
-fn put_response(status: StatusCode, warnings: Vec<String>) -> Response {
-    if warnings.is_empty() {
-        status.into_response()
-    } else {
-        (status, Json(serde_json::json!({ "warnings": warnings }))).into_response()
+/// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, omitted
+/// when there are none.
+fn put_response<T: serde::Serialize>(
+    status: StatusCode,
+    resource: &T,
+    warnings: Vec<String>,
+) -> Result<Response, AdminError> {
+    let mut body = serde_json::to_value(resource).map_err(|_| AdminError::internal())?;
+    if let (false, Some(obj)) = (warnings.is_empty(), body.as_object_mut()) {
+        obj.insert("warnings".to_string(), serde_json::json!(warnings));
     }
+    Ok((status, Json(body)).into_response())
 }
 
 /// Spec §4.6: one `info` audit line when the new declaration is wider than the old.
@@ -70,7 +77,7 @@ fn log_identity_claims_widening(
 async fn refuse_unregistered_uses(
     pool: &sqlx::PgPool,
     uses: &kubeclaw_store::registry::Uses,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), AdminError> {
     if uses.capabilities.is_empty() {
         return Ok(());
     }
@@ -94,7 +101,8 @@ async fn refuse_unregistered_uses(
         Err((
             StatusCode::BAD_REQUEST,
             format!("uses.capabilities names unregistered capabilities: {missing:?}"),
-        ))
+        )
+            .into())
     }
 }
 
@@ -102,7 +110,7 @@ async fn refuse_unregistered_uses(
 /// user's own service is never a valid manifest credential.
 async fn operator_service_names(
     pool: &sqlx::PgPool,
-) -> Result<std::collections::HashSet<String>, (StatusCode, String)> {
+) -> Result<std::collections::HashSet<String>, AdminError> {
     let names: Vec<String> =
         sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
             .fetch_all(pool)
@@ -218,13 +226,9 @@ pub async fn put_tool_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<Response, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools")
-        .await
-        .map_err(no_body)?;
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
 
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
@@ -236,7 +240,8 @@ pub async fn put_tool_route(
                 "URL name {name:?} does not match manifest name {:?}",
                 manifest.name
             ),
-        ));
+        )
+            .into());
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
@@ -254,51 +259,56 @@ pub async fn put_tool_route(
         manifest.background.as_ref(),
         state.background_max_seconds,
     ));
-    Ok(put_response(status, warnings))
+    let stored = registry::get_tool(&state.pool, &manifest.name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    put_response(status, &stored, warnings)
 }
 
 pub async fn get_tool_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<ToolManifest>, StatusCode> {
+) -> Result<Json<ToolManifest>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
     registry::get_tool(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AdminError::not_found(format!("no tool named `{name}`")))
 }
 
 pub async fn list_tools_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ToolManifest>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ToolManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
-    Ok(Json(
-        registry::list_tools(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    ))
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
+    let page = page.resolve()?;
+    let tools = registry::list_tools(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(tools, &page, |t| vec![t.name.clone()])))
 }
 
 pub async fn delete_tool_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
     let deleted = registry::delete_tool(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(AdminError::not_found(format!("no tool named `{name}`")))
     }
 }
 
@@ -419,7 +429,7 @@ async fn guard_workload_change(
     state: &AdminState,
     actor: PrincipalId,
     manifest: &CapabilityManifest,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), AdminError> {
     let Some(new) = &manifest.workload else {
         return Ok(());
     };
@@ -452,7 +462,10 @@ async fn guard_workload_change(
         .map_err(internal)?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(actor, "capability", &manifest.name, "set_workload", &err);
-        return Err((StatusCode::FORBIDDEN, err.to_string()));
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
     }
     Ok(())
 }
@@ -462,13 +475,15 @@ pub async fn put_capability_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<Response, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities")
-        .await
-        .map_err(no_body)?;
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Admin,
+    )
+    .await?;
 
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_capability_manifest(
@@ -485,7 +500,8 @@ pub async fn put_capability_route(
                 "URL name {name:?} does not match manifest name {:?}",
                 manifest.name
             ),
-        ));
+        )
+            .into());
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
@@ -496,7 +512,7 @@ pub async fn put_capability_route(
         match registry::put_capability_with_principal(&state.pool, &manifest).await {
             Ok(o) => o,
             Err(e) if e.downcast_ref::<registry::WorkloadTaken>().is_some() => {
-                return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()));
+                return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()).into());
             }
             Err(e) => {
                 tracing::error!(error = ?e, capability = ?manifest.name, "capability put failed");
@@ -550,7 +566,14 @@ pub async fn put_capability_route(
             }
         }
     }
-    Ok(put_response(status, warnings))
+    let stored = registry::get_capability(&state.pool, &manifest.name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    let row = kubeclaw_store::capability_health::get(&state.pool, &manifest.name)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    put_response(status, &view_of(stored, row.as_ref()), warnings)
 }
 
 /// A capability manifest plus its health (G6c, spec section 12): the manifest members are flattened, byte-for-byte as before.
@@ -574,49 +597,72 @@ pub async fn get_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<CapabilityView>, StatusCode> {
+) -> Result<Json<CapabilityView>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Read,
+    )
+    .await?;
     let manifest = registry::get_capability(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(|| AdminError::not_found(format!("no capability named `{name}`")))?;
     let row = kubeclaw_store::capability_health::get(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     Ok(Json(view_of(manifest, row.as_ref())))
 }
 
 pub async fn list_capabilities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<CapabilityView>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<CapabilityView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Read,
+    )
+    .await?;
+    let page = page.resolve()?;
     let manifests = registry::list_capabilities(&state.pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     let rows = kubeclaw_store::capability_health::list_by_name(&state.pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(
-        manifests
+        .map_err(|_| AdminError::internal())?;
+    let manifests = Page::from_all(manifests, &page, |m| vec![m.name.clone()]);
+    Ok(Json(Page {
+        items: manifests
+            .items
             .into_iter()
             .map(|m| {
                 let row = rows.get(&m.name);
                 view_of(m, row)
             })
             .collect(),
-    ))
+        next_cursor: manifests.next_cursor,
+    }))
 }
 
 pub async fn delete_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Admin,
+    )
+    .await?;
     // Retire FIRST (idempotent; over-retiring is safe). If it fails, the
     // manifest stays in place and the operator can retry the delete -- a
     // retry after a manifest-only delete would 404 and never retire.
@@ -629,18 +675,20 @@ pub async fn delete_capability_route(
                 .is_some() => {}
         Err(e) => {
             tracing::error!(error = ?e, capability = ?name, "retiring the service principal before capability delete failed");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
     }
     let deleted = registry::delete_capability(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     if deleted {
         state.health.forget(&name);
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(AdminError::not_found(format!(
+            "no capability named `{name}`"
+        )))
     }
 }
 
@@ -793,13 +841,15 @@ pub async fn put_channel_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<(StatusCode, Json<PutChannelResponse>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels")
-        .await
-        .map_err(no_body)?;
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Admin,
+    )
+    .await?;
 
     let manifest = validate_channel_manifest(&body, &state.catalog)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -810,7 +860,8 @@ pub async fn put_channel_route(
                 "URL name {name:?} does not match manifest type {:?}",
                 manifest.type_
             ),
-        ));
+        )
+            .into());
     }
 
     let outcome = registry::put_channel(&state.pool, &manifest)
@@ -865,14 +916,11 @@ pub async fn put_channel_route(
             manifest.type_
         ));
     }
-    Ok((status, Json(PutChannelResponse { warnings })))
-}
-
-/// Body of `PUT /admin/registry/channels/:type`: `{}` or `{"warnings": [...]}`.
-#[derive(serde::Serialize)]
-pub struct PutChannelResponse {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
+    let stored = registry::get_channel(&state.pool, &manifest.type_)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    put_response(status, &stored, warnings)
 }
 
 /// Best-effort (a failed read only traces): every role bound to an instance of `type_` that the (now attested) ceiling
@@ -914,27 +962,42 @@ pub async fn get_channel_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<ChannelManifest>, StatusCode> {
+) -> Result<Json<ChannelManifest>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Read,
+    )
+    .await?;
     registry::get_channel(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AdminError::not_found(format!("no channel named `{name}`")))
 }
 
 pub async fn list_channels_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ChannelManifest>>, StatusCode> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ChannelManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
-    Ok(Json(
-        registry::list_channels(&state.pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    ))
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Read,
+    )
+    .await?;
+    let page = page.resolve()?;
+    let channels = registry::list_channels(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(channels, &page, |c| {
+        vec![c.type_.clone()]
+    })))
 }
 
 /// R7: `registry::delete_channel` returns `Err(InUse(_))` when a
@@ -945,17 +1008,26 @@ pub async fn delete_channel_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Admin,
+    )
+    .await?;
     match registry::delete_channel(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(StatusCode::NOT_FOUND),
-        Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(StatusCode::CONFLICT),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(false) => Err(AdminError::not_found(format!("no channel named `{name}`"))),
+        Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(AdminError::conflict(
+            "in_use",
+            format!("channel `{name}` is still used by a channel instance"),
+        )),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
     }
 }
 
@@ -1018,5 +1090,39 @@ mod validate_basestring_template_tests {
     fn a_template_with_an_unbalanced_brace_count_is_caught_as_an_unknown_placeholder() {
         let err = validate_basestring_template("v0:{timestamp:{body}").unwrap_err();
         assert!(err.contains("unknown placeholder"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod put_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn put_response_carries_the_resource_and_adds_warnings_only_when_there_are_some() {
+        let body_of = |r: Response| async move {
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        };
+        let res = serde_json::json!({"name": "t"});
+        let (s, v) = body_of(put_response(StatusCode::CREATED, &res, vec![]).unwrap()).await;
+        assert_eq!(
+            (s, v),
+            (StatusCode::CREATED, serde_json::json!({"name": "t"}))
+        );
+        let (s, v) =
+            body_of(put_response(StatusCode::OK, &res, vec!["careful".into()]).unwrap()).await;
+        assert_eq!(
+            (s, v),
+            (
+                StatusCode::OK,
+                serde_json::json!({"name": "t", "warnings": ["careful"]})
+            )
+        );
     }
 }

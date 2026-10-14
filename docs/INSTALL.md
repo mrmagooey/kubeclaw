@@ -466,7 +466,7 @@ independent: widening one never widens the other.
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
   (trust on first use, risk 234).
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
-  fingerprint changed; the user re-links with a fresh code, or
+  fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
   (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
   device may really have been recycled; clear only after you have confirmed with the user out of band.
@@ -566,7 +566,7 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
-`admin:{tools,capabilities,channels}` grant).
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
 
 Per credentialled capability, mint its workload token offline against the
 keyring file (this subcommand opens no database connection):
@@ -603,6 +603,20 @@ kubeclaw-admin channel-token mint \
 (Omit `--entry` entirely to mint every entry the type's `allowed_entries`
 names.) Seed the token into the Secret that channel instance's manifest
 expects, the same way as `broker-signing-key`.
+
+**Lifetime and renewal.** A channel token lasts at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default `86400`, 24 h;
+minimum `60`; anything else stops the coordinator at startup). `--ttl-secs` defaults to that maximum and a larger value is
+refused with a `400` naming `ttl_secs`, never clamped. `--workload` must be the id of an existing channel instance, and
+`--principal` is only a label (1 to 128 printable characters) that the broker logs as `principal=` in its tunnel audit lines.
+
+A running adapter renews its own token, so nobody re-mints by hand every day: it POSTs to the blob listener (port 9001)
+`/v1/channel-token` with its channel credential (`x-kubeclaw-channel-credential`, `x-kubeclaw-channel-instance`) and gets
+`{"token", "expires_at"}` for that instance only (see `docs/ADMIN-API.md` and the channel adapter guide). Renew at about 80% of the
+lifetime. Raise the maximum with the coordinator's environment (for example `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS=604800`); it is
+read at startup. Every mint and renewal writes an `authz_audit` row (`resource = channel-token:<instance>`).
+
+The admin REST API (every route, grant, body and error, the session lifetime, and why a browser needs a same-origin proxy)
+is documented in `docs/ADMIN-API.md`.
 
 > **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use. Diagnose refusals with the author guide section 7 and `kubeclaw-admin audit authz`.
 
@@ -1231,7 +1245,8 @@ already covers it; for a narrower role bind
 `{"verb":"admin","resource":"admin:schedules"}` with `kubeclaw-admin role put`).
 
 ```bash
-kubeclaw-admin schedule list [--principal <username>] [--include-cancelled] [--limit 100] [--offset 0]
+kubeclaw-admin schedule list [--user <username>] [--include-cancelled] [--limit N]
+kubeclaw-admin schedule get <schedule-id>
 kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 ```
 
@@ -1239,9 +1254,9 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   first. `status` is `active`, `failed` (with `failed_reason`) or `cancelled`;
   cancelled wins over failed. `next_fire_at: null` means a one-shot that has
   already run. Cancelled schedules are hidden unless `--include-cancelled`.
-  `--limit` is 1 to 500 (default 100), `--offset` is 0 or more (a bad value is
-  rejected with 400). Pagination: `has_more` in the body. An unknown
-  `--principal` username, or an unknown schedule id on `cancel`, prints
+  The REST list is paginated (see "Admin API list responses"); the CLI follows
+  every page unless `--limit` caps the rows. An unknown
+  `--user` username, or an unknown schedule id on `get`/`cancel`, prints
   `not found` on stderr (HTTP 404) and exits non-zero.
 - `cancel` is a **soft delete** and idempotent (`already_cancelled: true` in the
   body when it was already cancelled). It deletes the schedule's two invoke
@@ -1251,10 +1266,10 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   leave one allow row in the audit log; no further occurrence fires.
 - **This is the only way to cancel a schedule whose conversation or channel no
   longer exists** (the model can cancel only schedules of its own conversation).
-- **Deleting a channel instance.** The server returns 409 Conflict (no body; the
-  CLI prints its generic `conflict`). Active and *failed* schedules block the
+- **Deleting a channel instance.** The server returns 409 Conflict with
+  code `in_use` (the CLI prints `conflict: channel instance ... still has schedules`). Active and *failed* schedules block the
   delete; cancelled ones do not. To unblock it:
-  1. `kubeclaw-admin schedule list --principal <username>` and find the
+  1. `kubeclaw-admin schedule list --user <username>` and find the
      schedules of that instance;
   2. cancel each with `kubeclaw-admin schedule cancel <id>`;
   3. retry the delete.
@@ -1316,7 +1331,7 @@ kubeclaw-admin turn list                  # running and queued turns, oldest fir
 kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 ```
 
-- `list` shows `turn_id`, channel instance, conversation, principal and username, `state`
+- `list` (optionally `--user <username>`) and `get <turn-id>` show `turn_id`, channel instance, conversation, `user_id` and `username`, `state`
   (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
 - `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
   conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
@@ -1419,7 +1434,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
   `{"verb":"admin","resource":"admin:tasks"}`):
 
 ```bash
-kubeclaw-admin task list [--principal <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N] [--offset N]
+kubeclaw-admin task list [--user <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
 kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
 kubeclaw-admin task cancel <task-id>   # idempotent
 ```
@@ -2000,12 +2015,14 @@ printf %s "$VALUE" | kubeclaw-admin secret set github-shared --from-stdin
 kubeclaw-admin secret set github-shared --from-file ./token.txt             # rotate = set again (the version rises)
 kubeclaw-admin secret register github --ref 'k8s:github-token#token'        # external pointer; never written or deleted by KubeClaw
 kubeclaw-admin secret ls                                                     # metadata only
+kubeclaw-admin secret get github-shared                                      # one secret's metadata, never the value
 kubeclaw-admin secret rm github-shared                                       # 409 while a service references it
 
 # an operator service: shared (one credential for everyone) or a per-user template (the host is fixed, each user supplies a key)
 kubeclaw-admin service add github --url https://api.github.com --auth bearer --secret github-shared
 kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
-kubeclaw-admin service ls --status pending                                   # also --owner <username>, --operator
+kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
+kubeclaw-admin service get <id>
 kubeclaw-admin service approve <id>                                          # also reject | disable
 kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
 ```
@@ -2024,6 +2041,110 @@ auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and
 * **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
   dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.
 * `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys." On `file` the services that need a managed key are refused up front with "this deployment cannot store keys": the `service_add` tool, `service add --per-user` and `service add --secret`. Deleting a service there needs no backend call.
+
+### Admin API error bodies
+
+Every failure from the admin REST API (port 9002) carries one JSON body, whatever the route:
+
+```json
+{"code": "forbidden", "message": "this operation requires the `admin admin:roles` permission", "required_permission": "admin:roles", "required_verb": "admin"}
+```
+
+`code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
+request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
+`backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
+`invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
+
+### Admin API list responses
+
+Every admin `GET` that returns a collection (users, identities, roles, groups and group members, bindings, quota, secrets, services,
+schedules, tasks, turns, audit rows, registry tools, capabilities and channels, channel instances) answers one envelope:
+
+```json
+{"items": [ ... ], "next_cursor": "eyJ..." }
+```
+
+`next_cursor` is `null` on the last page. Pass it back as `?cursor=<value>` to get the next page; it is opaque (base64url of the
+position of the last row returned); it carries no filter, so keep the same filters for every page of a walk. `?limit=N` sets the page size: 1 to 500, default 100; `0`, more than
+500 or a non-number is a 400 with `"field": "limit"`, and a cursor that is not one the server issued is a 400 with `"field": "cursor"`.
+Pages are keyset-paginated on a stable order (username, name, id or `(created_at, id)` per list), so a row that is neither added nor
+removed while you page appears exactly once. `GET /admin/secrets` lists shared secrets (`"kind": "shared"`) and one count per owner
+(`"kind": "per_user"`) in the same `items`, shared first. The `kubeclaw-admin` list commands fetch every page and print the
+concatenated `items` array; the global `--limit N` stops after N rows. `GET /admin/identities` lists every link (`needs_relink` is an
+optional `true`/`false` filter, `instance` an optional channel-instance filter). `POST .../service-token` and
+`.../service-token/rotate` take an optional JSON body: with no body (or an empty one) they use the defaults.
+
+### Admin API resources, keys and item URLs
+
+Every admin resource has an item URL that answers `GET` (the same body a list row has, or for a POST/PUT the body it returned).
+`DELETE` never takes a body: the whole key is in the path, and each path segment is percent-encoded (a Matrix id
+`@alice:example.org` or a subject containing `/` must be encoded; `kubeclaw-admin` does it for you). The old body-carrying
+`DELETE /admin/bindings`, `DELETE /admin/identities` and `DELETE /admin/quota` are gone (they answer `405`).
+
+| Resource | Key (the field a row carries) | Item URL |
+|---|---|---|
+| user | `username` (`user_id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
+| group | `name` | `/admin/groups/:name` (members: `/admin/groups/:name/members[/:username]`) |
+| role | `name` | `/admin/roles/:name` |
+| binding | `role` + `subject_kind` + `subject` (no id of its own) | `/admin/bindings/:role/:subject_kind/:subject` |
+| identity link | `provider` + `subject` | `/admin/identities/:provider/:subject` |
+| quota bucket | `subject` (`user` or `channel_instance`) + `kind` | `/admin/quota/:subject_kind/:subject/:kind`, `subject_kind` being `user` or `channel_instance` |
+| shared secret | `name` | `/admin/secrets/:name` (metadata only, never the value) |
+| service | `id` (UUID) | `/admin/services/:id` |
+| schedule | `id` (UUID) | `/admin/schedules/:id` |
+| task | `id` (UUID) | `/admin/tasks/:id` |
+| turn | `turn_id` (UUID) | `/admin/turns/:turn_id` |
+| registry tool, capability | `name` | `/admin/registry/tools/:name`, `/admin/registry/capabilities/:name` |
+| registry channel | `type` | `/admin/registry/channels/:type` |
+| channel instance | `id` | `/admin/channel-instances/:id` |
+
+Per-user secrets have no admin item URL: a user's keys belong to that user, and the admin sees only a count per owner in
+`GET /admin/secrets` (`"kind": "per_user"`, with `user_id` and `username`). A user binding's `subject` is the **username** (a list row
+also carries `user_id`), so a row's `subject` feeds straight back into the item path.
+
+One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
+username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
+`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answers `user_id` and `username`.
+
+Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
+the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`
+the role, `POST /admin/bindings` the binding (plus its `warnings`/`ceiling` advisories when there are any), `POST /admin/identities` the link,
+`PUT /admin/quota` the bucket, `PUT`/`POST /admin/secrets` the secret's metadata, `PUT /admin/registry/...` the stored manifest (with `warnings`
+as an extra field only when there are any), `PUT /admin/channel-instances/:id` and its credential rotation the instance (plus the one-time
+`credential`). `DELETE /admin/services/:id` answers `204` when done and `202` with `{"status":"deleting"}` while the secret backend is
+unavailable and the reaper finishes it. Token mints (`channel-tokens`, `service-token`) answer the token itself.
+
+### Admin permissions
+
+Admin routes are authorised by a grant `<verb> admin:<resource>`. Every `GET` route needs `read`; every route that changes state needs `admin`,
+and `admin` on a resource implies `read` on it (not the other way round, and only for the same resource). A read-only operator therefore holds
+`read admin:roles` and can list and inspect roles but not change them. `admin:*` (the bootstrap admin's grant) covers every resource.
+
+Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` that is not in the table is refused with a 400
+(`unknown_admin_resource`) whose message lists the names below, so a typo can no longer silently grant nothing.
+
+| Resource | Covers |
+|---|---|
+| `admin:audit` | the authorization audit log (`audit authz`) |
+| `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |
+| `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
+| `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
+| `admin:channels` | channel manifests in the registry |
+| `admin:groups` | groups and their membership |
+| `admin:quota` | quota buckets |
+| `admin:roles` | roles and role bindings |
+| `admin:schedules` | listing and cancelling schedules |
+| `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
+| `admin:services` | dynamic services: add, list, approve, reject, delete |
+| `admin:tasks` | background tasks: list, show, cancel |
+| `admin:tools` | tool registry entries |
+| `admin:turns` | listing and cancelling running/queued turns |
+| `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
+
+Upgrade note: `admin:channel-tokens` was renamed `admin:channel_tokens`. Migration `0039_admin_grant_names.sql` rewrites stored grants
+automatically; any role file you keep outside the database must use the new spelling.
 
 ### Letting users add their own services: the boundary policy and modes A, B, C
 

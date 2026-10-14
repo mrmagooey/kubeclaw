@@ -12,7 +12,7 @@
 //!
 //! No escalation/dominance check: same ruling as piece A's tunnel route
 //! (this route names no target principal to dominate), gated purely by
-//! `require_admin_grant(.., "admin:channel-tokens")`.
+//! `require_admin_grant(.., "admin:channel_tokens")`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,18 +25,16 @@ use kubeclaw_broker::CredentialId;
 use kubeclaw_store::registry;
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
-/// ponytail: fixed ceilings, not configurable per install -- same reasoning
-/// and same upgrade path piece A's tunnel route recorded for these two
-/// constants.
-const MAX_CHANNEL_TOKEN_TTL_SECS: u64 = 86_400;
+/// ponytail: fixed ceiling, not configurable per install.
 const MAX_CHANNEL_TOKEN_ENTRIES: usize = 64;
 
-fn default_ttl_secs() -> u64 {
-    MAX_CHANNEL_TOKEN_TTL_SECS
-}
+/// Longest `principal` label accepted at mint.
+const MAX_PRINCIPAL_LEN: usize = 128;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct MintChannelTokenRequest {
@@ -46,43 +44,175 @@ pub(crate) struct MintChannelTokenRequest {
     #[serde(default)]
     entries: Option<Vec<String>>,
     workload: String,
+    /// A free-form label (1-128 printable characters): the token's `sub` claim, which the broker records as
+    /// `principal=` in its `tunnel_audit` log lines. It grants nothing and is not resolved against any table.
     principal: String,
-    #[serde(default = "default_ttl_secs")]
-    ttl_secs: u64,
+    /// Omitted means the configured maximum (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
+    #[serde(default)]
+    ttl_secs: Option<u64>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct MintChannelTokenResponse {
     token: String,
+    expires_at: i64,
+}
+
+/// A TTL is valid when it is between 1 and `max` seconds. The refusal names `ttl_secs`.
+pub(crate) fn check_ttl(ttl_secs: u64, max: u64) -> Result<Duration, AdminError> {
+    if ttl_secs == 0 || ttl_secs > max {
+        return Err(AdminError::bad_request(
+            "invalid_ttl",
+            format!("ttl_secs must be between 1 and {max} inclusive, got {ttl_secs}"),
+        )
+        .with_field("ttl_secs"));
+    }
+    Ok(Duration::from_secs(ttl_secs))
+}
+
+/// Unix seconds `ttl` from now (the token's own `exp` is computed the same way, whole seconds).
+pub(crate) fn expires_at(ttl: Duration) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    i64::try_from(now + ttl.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// The shared tail of every channel-token mint (the admin route and the blob listener's renewal): re-checks
+/// `requested` against the live catalog (B9), then signs a `TYP_TUNNEL` (credential_mode `local`) or `TYP_BROKER`
+/// (`brokered`) token. Anything else fails closed.
+pub(crate) fn mint_for_entries(
+    keyring: &kubeclaw_broker::KeyRing,
+    catalog: &kubeclaw_broker::Catalog,
+    manifest: &kubeclaw_store::registry::ChannelManifest,
+    requested: &[String],
+    workload: &str,
+    principal: &str,
+    ttl: Duration,
+) -> Result<String, AdminError> {
+    let unknown = validation::unknown_allowed_entries(requested, catalog);
+    if !unknown.is_empty() {
+        tracing::info!(
+            channel_type = ?manifest.type_, unknown = ?unknown,
+            "channel-token mint refused: entries unknown to the current catalog"
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("entries unknown to the current catalog: {unknown:?}"),
+        )
+            .into());
+    }
+    let mismatched =
+        validation::mode_mismatched_allowed_entries(requested, &manifest.credential_mode, catalog);
+    if !mismatched.is_empty() {
+        tracing::info!(
+            channel_type = ?manifest.type_, mismatched = ?mismatched,
+            "channel-token mint refused: entries mismatched against credential_mode in the current catalog"
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "entries mismatched against credential_mode in the current catalog: {mismatched:?}"
+            ),
+        )
+            .into());
+    }
+    let creds: Vec<CredentialId> = requested
+        .iter()
+        .map(|id| CredentialId(id.clone()))
+        .collect();
+    // Explicit three-arm match, not `"local" => mint_tunnel, _ => mint`: this match's own fail-closed behaviour must
+    // not depend on the mismatch check above running first.
+    match manifest.credential_mode.as_str() {
+        "brokered" => keyring.mint(workload, principal, &creds, ttl),
+        "local" => keyring.mint_tunnel(workload, principal, &creds, ttl),
+        other => {
+            tracing::info!(
+                channel_type = ?manifest.type_, credential_mode = ?other,
+                "channel-token mint refused: unrecognized credential_mode"
+            );
+            return Err(AdminError::internal());
+        }
+    }
+    .map_err(|_| AdminError::internal())
+}
+
+/// Writes the `authz_audit` row for a mint or renewal. `principal` is the admin for a mint and `None` for a
+/// renewal, whose `via` names the channel instance. Never records the token. A failed write is logged, not fatal.
+pub(crate) async fn audit_mint(
+    pool: &sqlx::PgPool,
+    principal: Option<uuid::Uuid>,
+    instance_id: &str,
+    reason: &str,
+    via: Option<&str>,
+) {
+    if let Err(e) = kubeclaw_store::audit::insert_identity_audit(
+        pool,
+        principal,
+        &format!("channel-token:{instance_id}"),
+        "allow",
+        reason,
+        via,
+    )
+    .await
+    {
+        tracing::error!(error = %e, instance_id = ?instance_id, "writing the channel-token audit row failed");
+    }
 }
 
 pub async fn mint_channel_token_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<MintChannelTokenRequest>,
-) -> Result<Json<MintChannelTokenResponse>, (StatusCode, String)> {
-    let admin = authenticated_principal(&state, &headers)
-        .await
-        .map_err(|s| (s, String::new()))?;
-    require_admin_grant(state.policy.as_ref(), admin, "admin:channel-tokens")
-        .await
-        .map_err(|s| (s, String::new()))?;
+) -> Result<Json<MintChannelTokenResponse>, AdminError> {
+    let admin = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        admin,
+        "admin:channel_tokens",
+        Verb::Admin,
+    )
+    .await?;
 
     // Bound the request shape before touching the database or the keyring
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are
     // both attacker-controlled and must never reach the keyring unbounded.
-    if body.ttl_secs == 0 || body.ttl_secs > MAX_CHANNEL_TOKEN_TTL_SECS {
-        tracing::info!(
-            admin = %admin.0, channel_type = ?body.channel_type, ttl_secs = ?body.ttl_secs,
-            "admin channel-token mint refused: ttl_secs out of bounds"
-        );
-        return Err((
-            StatusCode::BAD_REQUEST,
+    let ttl_secs = body.ttl_secs.unwrap_or(state.channel_token_max_ttl_secs);
+    let ttl = match check_ttl(ttl_secs, state.channel_token_max_ttl_secs) {
+        Ok(ttl) => ttl,
+        Err(e) => {
+            tracing::info!(
+                admin = %admin.0, channel_type = ?body.channel_type, ttl_secs = ?ttl_secs,
+                "admin channel-token mint refused: ttl_secs out of bounds"
+            );
+            return Err(e);
+        }
+    };
+    let principal_ok = !body.principal.is_empty()
+        && body.principal.chars().count() <= MAX_PRINCIPAL_LEN
+        && !body.principal.chars().any(char::is_control);
+    if !principal_ok {
+        tracing::info!(admin = %admin.0, "admin channel-token mint refused: principal is not a 1-128 character printable label");
+        return Err(AdminError::bad_request(
+            "invalid_principal",
+            format!("principal must be a label of 1 to {MAX_PRINCIPAL_LEN} printable characters"),
+        )
+        .with_field("principal"));
+    }
+    let instance = registry::get_channel_instance(&state.pool, &body.workload)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    if instance.is_none() {
+        tracing::info!(admin = %admin.0, workload = ?body.workload, "admin channel-token mint refused: workload is not a channel instance");
+        return Err(AdminError::bad_request(
+            "unknown_workload",
             format!(
-                "ttl_secs must be between 1 and {MAX_CHANNEL_TOKEN_TTL_SECS} inclusive, got {}",
-                body.ttl_secs
+                "workload must be the id of an existing channel instance, got {:?}",
+                body.workload
             ),
-        ));
+        )
+        .with_field("workload"));
     }
     if let Some(entries) = &body.entries {
         if entries.is_empty() {
@@ -93,7 +223,7 @@ pub async fn mint_channel_token_route(
             return Err((
                 StatusCode::BAD_REQUEST,
                 "entries must not be an empty list -- omit the field entirely to mint the whole allow-list".to_string(),
-            ));
+            ).into());
         }
         if entries.len() > MAX_CHANNEL_TOKEN_ENTRIES {
             tracing::info!(
@@ -106,7 +236,8 @@ pub async fn mint_channel_token_route(
                     "entries: at most {MAX_CHANNEL_TOKEN_ENTRIES} allowed, got {}",
                     entries.len()
                 ),
-            ));
+            )
+                .into());
         }
         // Duplicates are rejected, not silently deduped: an operator naming
         // the same entry id twice almost certainly made a mistake, and a
@@ -122,7 +253,8 @@ pub async fn mint_channel_token_route(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!("entries must not contain a duplicate id: {id:?}"),
-                ));
+                )
+                    .into());
             }
         }
     }
@@ -162,7 +294,8 @@ pub async fn mint_channel_token_route(
                         "entries naming an id outside {:?}'s allowed_entries: {outside:?}",
                         body.channel_type
                     ),
-                ));
+                )
+                    .into());
             }
             entries
         }
@@ -179,80 +312,39 @@ pub async fn mint_channel_token_route(
                 "channel type {:?} has an empty allowed_entries -- nothing to mint (re-PUT it with a real allow-list first)",
                 body.channel_type
             ),
-        ));
+        ).into());
     }
 
-    // B9: re-check the effective entry list against the CURRENT catalog --
-    // it may have drifted since this manifest was registered. Reuses the
-    // SAME two validators B4's registration gate runs (Controller ruling:
-    // no second, route-local copy of the kind-vs-mode check). Each of the
-    // two validators gets its own refusal branch (and its own info-level
-    // log line, piece-A parity) rather than one combined message, so a
-    // "known but wrong-kind" refusal reads distinctly from an "unknown to
-    // the catalog" one; either refuses the whole request, never a partial
-    // mint.
-    let unknown = validation::unknown_allowed_entries(&requested, &state.catalog);
-    if !unknown.is_empty() {
-        tracing::info!(
-            admin = %admin.0, channel_type = ?body.channel_type, unknown = ?unknown,
-            "admin channel-token mint refused: entries unknown to the current catalog"
-        );
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("entries unknown to the current catalog: {unknown:?}"),
-        ));
-    }
-    let mismatched = validation::mode_mismatched_allowed_entries(
-        &requested,
-        &manifest.credential_mode,
+    // B9: re-check the effective entry list against the CURRENT catalog -- it may have drifted since this manifest
+    // was registered (see `mint_for_entries`, shared with the blob listener's renewal).
+    let token = mint_for_entries(
+        &state.keyring,
         &state.catalog,
-    );
-    if !mismatched.is_empty() {
-        tracing::info!(
-            admin = %admin.0, channel_type = ?body.channel_type, mismatched = ?mismatched,
-            "admin channel-token mint refused: entries mismatched against credential_mode in the current catalog"
-        );
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "entries mismatched against credential_mode in the current catalog: {mismatched:?}"
-            ),
-        ));
-    }
-
-    let creds: Vec<CredentialId> = requested
-        .iter()
-        .map(|id| CredentialId(id.clone()))
-        .collect();
-    let ttl = Duration::from_secs(body.ttl_secs);
-    // Explicit three-arm match, not `"local" => mint_tunnel, _ => mint`:
-    // B9's mode_mismatched_allowed_entries re-check above already refuses an
-    // unknown credential_mode before this point, but this match's own
-    // fail-closed behaviour must not depend on that check running first (or
-    // running at all, if this route is ever refactored) -- an unrecognized
-    // mode is refused right here too, not silently treated as "brokered".
-    let token = match manifest.credential_mode.as_str() {
-        "brokered" => state
-            .keyring
-            .mint(&body.workload, &body.principal, &creds, ttl)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new())),
-        "local" => state
-            .keyring
-            .mint_tunnel(&body.workload, &body.principal, &creds, ttl)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new())),
-        other => {
-            tracing::info!(
-                admin = %admin.0, channel_type = ?body.channel_type, credential_mode = ?other,
-                "admin channel-token mint refused: unrecognized credential_mode"
-            );
-            Err((StatusCode::INTERNAL_SERVER_ERROR, String::new()))
-        }
-    }?;
+        &manifest,
+        &requested,
+        &body.workload,
+        &body.principal,
+        ttl,
+    )?;
 
     // (never log `token` itself -- it is a bearer credential.)
     tracing::info!(
         admin = %admin.0, channel_type = ?body.channel_type, entries = ?requested,
         workload = ?body.workload, "admin channel-token minted"
     );
-    Ok(Json(MintChannelTokenResponse { token }))
+    audit_mint(
+        &state.pool,
+        Some(admin.0),
+        &body.workload,
+        &format!(
+            "minted by admin for channel type {}, ttl {ttl_secs}s",
+            body.channel_type
+        ),
+        None,
+    )
+    .await;
+    Ok(Json(MintChannelTokenResponse {
+        token,
+        expires_at: expires_at(ttl),
+    }))
 }

@@ -270,16 +270,31 @@ pub async fn list_services(
     owner: Option<Option<Uuid>>,
     status: Option<ServiceStatus>,
 ) -> anyhow::Result<Vec<ServiceRow>> {
+    list_services_page(pool, owner, status, i64::MAX, None).await
+}
+
+/// [`list_services`], keyset-paginated: oldest first, `after` = `(created_at, id)` of the previous page's last row.
+pub async fn list_services_page(
+    pool: &PgPool,
+    owner: Option<Option<Uuid>>,
+    status: Option<ServiceStatus>,
+    limit: i64,
+    after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+) -> anyhow::Result<Vec<ServiceRow>> {
     let sql = format!(
         "SELECT {COLS} FROM service \
          WHERE ($1::bool = false OR owner_user_id IS NOT DISTINCT FROM $2::uuid) \
            AND ($3::text IS NULL OR status = $3::text) \
-         ORDER BY created_at, id"
+           AND ($4::timestamptz IS NULL OR (created_at, id) > ($4, $5::uuid)) \
+         ORDER BY created_at, id LIMIT $6"
     );
     let rows = sqlx::query(&sql)
         .bind(owner.is_some())
         .bind(owner.flatten())
         .bind(status.map(ServiceStatus::as_str))
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1))
+        .bind(limit)
         .fetch_all(pool)
         .await?;
     rows.iter()
