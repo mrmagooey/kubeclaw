@@ -328,6 +328,7 @@ pub fn ensure_control_plane() -> Result<()> {
     use std::sync::OnceLock;
     static DONE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     DONE.get_or_init(|| {
+        // A failed probe must fail the ensure with its real cause, never read as "not ready".
         let ready = kubectl(&[
             "-n",
             NAMESPACE,
@@ -337,8 +338,9 @@ pub fn ensure_control_plane() -> Result<()> {
             "-o",
             "jsonpath={.status.readyReplicas}",
         ])
-        .unwrap_or_default();
-        if ready.trim() == "1" {
+        .map_err(|e| format!("could not read the coordinator's readyReplicas: {e:#}"))?;
+        // An empty value is kubectl's real answer for zero ready replicas; >= 1 tolerates a surge rollout.
+        if ready.trim().parse::<u32>().unwrap_or(0) >= 1 {
             return Ok(());
         }
         bring_up_broker_and_coordinator()
