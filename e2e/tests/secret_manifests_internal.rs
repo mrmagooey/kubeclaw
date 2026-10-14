@@ -62,21 +62,13 @@ fn the_broker_exposes_8444_next_to_8443() {
     for overlay in OVERLAYS {
         let r = kustomize(overlay);
         let svc = doc(&r, "Service", "broker");
+        assert!(svc.contains("port: 8443") && svc.contains("targetPort: 8443"), "{overlay}:\n{svc}");
         assert!(
-            svc.contains("port: 8443") && svc.contains("targetPort: 8443"),
-            "{overlay}:\n{svc}"
-        );
-        assert!(
-            svc.contains("name: internal")
-                && svc.contains("port: 8444")
-                && svc.contains("targetPort: 8444"),
+            svc.contains("name: internal") && svc.contains("port: 8444") && svc.contains("targetPort: 8444"),
             "{overlay}:\n{svc}"
         );
         let dep = doc(&r, "Deployment", "broker");
-        assert!(
-            dep.contains("containerPort: 8443") && dep.contains("containerPort: 8444"),
-            "{overlay}:\n{dep}"
-        );
+        assert!(dep.contains("containerPort: 8443") && dep.contains("containerPort: 8444"), "{overlay}:\n{dep}");
         // The readiness/liveness probes still target 8443 only: a down internal listener must
         // not be what takes the broker out of rotation for every workload.
         assert!(!dep.contains("port: 8444\n"), "no probe on 8444: {overlay}");
@@ -88,21 +80,12 @@ fn broker_ingress_leaves_8443_open_and_restricts_8444_to_the_coordinator() {
     for overlay in OVERLAYS {
         let r = kustomize(overlay);
         let policy = doc(&r, "NetworkPolicy", "broker-ingress");
-        assert!(
-            policy.contains("\n  - Ingress\n") && !policy.contains("\n  - Egress\n"),
-            "{policy}"
-        );
+        assert!(policy.contains("\n  - Ingress\n") && !policy.contains("\n  - Egress\n"), "{policy}");
         assert!(policy.contains("app: broker"), "{policy}");
         let rules = ingress_rules(&policy);
         assert_eq!(rules.len(), 2, "{overlay}: exactly two rules:\n{policy}");
         // Rule 1: 8443, any source (no `from`), nothing else.
-        assert!(
-            rules[0].contains("port: 8443")
-                && !rules[0].contains("from:")
-                && !rules[0].contains("8444"),
-            "{}",
-            rules[0]
-        );
+        assert!(rules[0].contains("port: 8443") && !rules[0].contains("from:") && !rules[0].contains("8444"), "{}", rules[0]);
         // Rule 2: 8444, from the coordinator pods only, nothing else.
         assert!(
             rules[1].contains("from:")
@@ -122,24 +105,14 @@ fn p7_the_coordinator_may_dial_8444_and_no_other_policy_names_it() {
     for overlay in OVERLAYS {
         let r = kustomize(overlay);
         let egress = doc(&r, "NetworkPolicy", "coordinator-egress");
-        assert_eq!(
-            egress.matches("port: 8444").count(),
-            1,
-            "{overlay}:\n{egress}"
-        );
+        assert_eq!(egress.matches("port: 8444").count(), 1, "{overlay}:\n{egress}");
         // The 8444 line sits in the same rule as the broker podSelector (kustomize sorts keys,
         // so `ports` precedes `to` inside the rule: look at the whole rule).
         let at = egress.find("port: 8444").unwrap();
         let rule_start = egress[..at].rfind("\n  - ").expect("start of the rule");
-        let rule_end = egress[at..]
-            .find("\n  - ")
-            .map(|i| at + i)
-            .unwrap_or(egress.len());
+        let rule_end = egress[at..].find("\n  - ").map(|i| at + i).unwrap_or(egress.len());
         let rule = &egress[rule_start..rule_end];
-        assert!(
-            rule.contains("app: broker") && rule.contains("port: 8443"),
-            "{overlay}:\n{rule}"
-        );
+        assert!(rule.contains("app: broker") && rule.contains("port: 8443"), "{overlay}:\n{rule}");
 
         // Every NetworkPolicy that mentions 8444 at all is exactly one of those two.
         let mut mentioning: Vec<String> = docs(&r)
@@ -154,24 +127,14 @@ fn p7_the_coordinator_may_dial_8444_and_no_other_policy_names_it() {
             })
             .collect();
         mentioning.sort();
-        assert_eq!(
-            mentioning,
-            vec!["broker-ingress", "coordinator-egress"],
-            "{overlay}"
-        );
+        assert_eq!(mentioning, vec!["broker-ingress", "coordinator-egress"], "{overlay}");
 
         // Spell out the workload side: a tool pod's egress reaches the broker on 8443 only.
         for name in ["kubeclaw-workload-egress", "kubeclaw-workload-t1-egress"] {
             let p = doc(&r, "NetworkPolicy", name);
-            assert!(
-                !p.contains("8444"),
-                "{name} must not open the internal port:\n{p}"
-            );
+            assert!(!p.contains("8444"), "{name} must not open the internal port:\n{p}");
         }
         let workload = doc(&r, "NetworkPolicy", "kubeclaw-workload-egress");
-        assert!(
-            workload.contains("port: 8443"),
-            "positive control:\n{workload}"
-        );
+        assert!(workload.contains("port: 8443"), "positive control:\n{workload}");
     }
 }

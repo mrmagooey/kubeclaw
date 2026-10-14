@@ -897,6 +897,12 @@ impl Admit {
     }
 }
 
+/// What `History` may report as a sender: `Inbound.native_identity` is adapter-supplied and otherwise unbounded, so only a value that
+/// passes the one native-identity rule (non-empty, <= 256 chars, no control character) is stored; anything else is stored as absent.
+fn storable_native_identity(native: String) -> Option<String> {
+    device::valid_native(&native).then_some(native)
+}
+
 /// The turn origin an admitted Inbound produces: DIRECT only when the adapter declared the conversation DIRECT (spec 5.1; the same
 /// fail-closed rule `device::conversation_is_direct` applies for `dm_only`).
 pub(crate) fn origin_for_conversation_kind(raw_kind: i32) -> crate::secrets::resolve::TurnOrigin {
@@ -1733,7 +1739,7 @@ async fn run_accepted(
         channel_instance: instance_id.to_string(),
         conversation_ref,
         turn_id: TurnId(turn_id.to_string()),
-        native_identity: Some(m.native_identity),
+        native_identity: storable_native_identity(m.native_identity),
     };
     if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
         // `run_turn` only returns Err if its own terminal `send_end` failed to send.
@@ -2569,5 +2575,25 @@ mod verify_error_tests {
         ] {
             assert!(!e.message().to_lowercase().contains("disabled"));
         }
+    }
+}
+
+#[cfg(test)]
+mod storable_native_identity_tests {
+    use super::storable_native_identity;
+
+    #[test]
+    fn only_a_bounded_control_free_identity_is_stored() {
+        assert_eq!(
+            storable_native_identity("alice".into()).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            storable_native_identity("a".repeat(256)).map(|s| s.len()),
+            Some(256)
+        );
+        assert_eq!(storable_native_identity(String::new()), None);
+        assert_eq!(storable_native_identity("a".repeat(257)), None);
+        assert_eq!(storable_native_identity("a\nb".into()), None);
     }
 }

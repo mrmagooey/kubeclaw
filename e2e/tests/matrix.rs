@@ -387,32 +387,15 @@ fn allow_member_redaction(
         "{base}/_matrix/client/v3/rooms/{}/state/m.room.power_levels/",
         percent_encode_segment(room_id)
     );
-    let resp = client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .context("GET power_levels")?;
+    let resp = client.get(&url).bearer_auth(token).send().context("GET power_levels")?;
     if !resp.status().is_success() {
-        bail!(
-            "reading power_levels failed: {} / {}",
-            resp.status(),
-            resp.text().unwrap_or_default()
-        );
+        bail!("reading power_levels failed: {} / {}", resp.status(), resp.text().unwrap_or_default());
     }
     let mut levels: serde_json::Value = resp.json().context("parsing power_levels")?;
     levels["redact"] = serde_json::json!(0);
-    let put = client
-        .put(&url)
-        .bearer_auth(token)
-        .json(&levels)
-        .send()
-        .context("PUT power_levels")?;
+    let put = client.put(&url).bearer_auth(token).json(&levels).send().context("PUT power_levels")?;
     if !put.status().is_success() {
-        bail!(
-            "lowering the redact power level failed: {} / {}",
-            put.status(),
-            put.text().unwrap_or_default()
-        );
+        bail!("lowering the redact power level failed: {} / {}", put.status(), put.text().unwrap_or_default());
     }
     Ok(())
 }
@@ -429,17 +412,9 @@ fn get_event(
         percent_encode_segment(room_id),
         percent_encode_segment(event_id)
     );
-    let resp = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .context("GET event")?;
+    let resp = client.get(url).bearer_auth(token).send().context("GET event")?;
     if !resp.status().is_success() {
-        bail!(
-            "reading event {event_id} failed: {} / {}",
-            resp.status(),
-            resp.text().unwrap_or_default()
-        );
+        bail!("reading event {event_id} failed: {} / {}", resp.status(), resp.text().unwrap_or_default());
     }
     resp.json().context("parsing event")
 }
@@ -889,17 +864,9 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
 
     // Positive control for the redaction check: an ordinary event of the same room still reads back WITH its body through the same
     // call, so a missing body below is the redaction, not something get_event does to every event.
-    let control = get_event(
-        &client,
-        &conduit_base,
-        &alice_token,
-        &room_id,
-        &hello_event_id,
-    )?;
+    let control = get_event(&client, &conduit_base, &alice_token, &room_id, &hello_event_id)?;
     assert!(
-        control["content"]["body"]
-            .as_str()
-            .is_some_and(|b| !b.is_empty()),
+        control["content"]["body"].as_str().is_some_and(|b| !b.is_empty()),
         "control: an unredacted event must keep its body: {control}"
     );
     wait_until(
@@ -907,13 +874,7 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         Duration::from_secs(60),
         Duration::from_secs(1),
         || {
-            let ev = get_event(
-                &client,
-                &conduit_base,
-                &alice_token,
-                &room_id,
-                &secret_event_id,
-            )?;
+            let ev = get_event(&client, &conduit_base, &alice_token, &room_id, &secret_event_id)?;
             Ok(ev["content"].get("body").is_none().then_some(()))
         },
         || "the event still carries its body".to_string(),
@@ -929,3 +890,4 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
 
     Ok(())
 }
+

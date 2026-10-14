@@ -65,7 +65,10 @@ fn full_turn_calls_fake_llm_and_a_real_tool_job_then_renders_the_reply() -> Resu
 
     // The coordinator answers a good Register with `Registered`; the reference adapter logs the instance id.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while !adapter.log().contains("registered with the coordinator") {
+    while !adapter
+        .log()
+        .contains("registered with the coordinator")
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "the reference adapter never logged the Registered frame: {}",

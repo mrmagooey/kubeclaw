@@ -39,10 +39,7 @@ fn manifest() -> Value {
 }
 
 fn tmp_json(name: &str, v: &Value) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-ch-{name}-{}.json",
-        std::process::id()
-    ));
+    let p = std::env::temp_dir().join(format!("kubeclaw-e2e-ch-{name}-{}.json", std::process::id()));
     std::fs::write(&p, v.to_string()).expect("write temp json");
     p
 }
@@ -66,35 +63,15 @@ fn health_ready() -> Result<()> {
     READY
         .get_or_init(|| {
             (|| -> Result<()> {
-                let _ = kubectl(&[
-                    "delete",
-                    "namespace",
-                    NS,
-                    "--ignore-not-found",
-                    "--wait=true",
-                    "--timeout=120s",
-                ]);
+                let _ = kubectl(&["delete", "namespace", NS, "--ignore-not-found", "--wait=true", "--timeout=120s"]);
                 kubectl(&["create", "namespace", NS])?;
-                kubectl(&[
-                    "label",
-                    "namespace",
-                    NS,
-                    "kubeclaw.io/capability-namespace=true",
-                ])?;
+                kubectl(&["label", "namespace", NS, "kubeclaw.io/capability-namespace=true"])?;
                 kubectl_apply_in(NS, &vehicle_yaml()?)?;
-                let policy =
-                    include_str!("../../deploy/reference/capability-namespace-networkpolicy.yaml")
-                        .replace("KUBECLAW_NS", NAMESPACE)
-                        .replace("CAPABILITY_PORT", "8080");
+                let policy = include_str!("../../deploy/reference/capability-namespace-networkpolicy.yaml")
+                    .replace("KUBECLAW_NS", NAMESPACE)
+                    .replace("CAPABILITY_PORT", "8080");
                 kubectl_apply_in(NS, &policy)?;
-                kubectl(&[
-                    "-n",
-                    NS,
-                    "rollout",
-                    "status",
-                    "deployment/capability-external",
-                    "--timeout=240s",
-                ])?;
+                kubectl(&["-n", NS, "rollout", "status", "deployment/capability-external", "--timeout=240s"])?;
                 Ok(())
             })()
             .map_err(|e| format!("{e:#}"))
@@ -156,16 +133,7 @@ fn env() -> Result<Env> {
     // A PUT is a full replace and RESETS health to `unknown` (decision 8): every test starts from a clean state.
     snapshot_echo_registration(&admin);
     let file = tmp_json("manifest", &manifest());
-    let put = cli(
-        &admin,
-        &[
-            "registry",
-            "put",
-            "capability",
-            "--file",
-            file.to_str().unwrap(),
-        ],
-    );
+    let put = cli(&admin, &["registry", "put", "capability", "--file", file.to_str().unwrap()]);
     let _ = std::fs::remove_file(&file);
     put?;
     capability_health_configured(&admin)?;
@@ -185,13 +153,7 @@ fn env() -> Result<Env> {
         CHANNEL,
         &credential_file,
     )?;
-    Ok(Env {
-        adapter,
-        _coord_pf: coord_pf,
-        admin,
-        _restore: ScaleUpOnDrop,
-        _serial: serial,
-    })
+    Ok(Env { adapter, _coord_pf: coord_pf, admin, _restore: ScaleUpOnDrop, _serial: serial })
 }
 
 /// The shared `echo` registration as it was before this file touched it (`None`: it was not registered). The fixture seed
@@ -200,42 +162,25 @@ static ECHO_ORIGINAL: OnceLock<Option<Value>> = OnceLock::new();
 
 fn snapshot_echo_registration(admin: &AdminSession) {
     ECHO_ORIGINAL.get_or_init(|| {
-        admin
-            .json(&["registry", "get", "capability", "--name", "echo"])
-            .ok()
-            .map(|mut v| {
-                if let Some(o) = v.as_object_mut() {
-                    o.remove("health"); // served, not part of the manifest
-                }
-                v
-            })
+        admin.json(&["registry", "get", "capability", "--name", "echo"]).ok().map(|mut v| {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("health"); // served, not part of the manifest
+            }
+            v
+        })
     });
 }
 
 fn restore_echo_registration(admin: &AdminSession) {
-    let Some(original) = ECHO_ORIGINAL.get() else {
-        return;
-    };
+    let Some(original) = ECHO_ORIGINAL.get() else { return };
     let result = match original {
         Some(manifest) => {
             let file = tmp_json("echo", manifest);
-            let r = cli(
-                admin,
-                &[
-                    "registry",
-                    "put",
-                    "capability",
-                    "--file",
-                    file.to_str().unwrap(),
-                ],
-            );
+            let r = cli(admin, &["registry", "put", "capability", "--file", file.to_str().unwrap()]);
             let _ = std::fs::remove_file(&file);
             r
         }
-        None => cli(
-            admin,
-            &["registry", "delete", "capability", "--name", "echo"],
-        ),
+        None => cli(admin, &["registry", "delete", "capability", "--name", "echo"]),
     };
     if let Err(e) = result {
         eprintln!("WARNING: could not restore the echo registration: {e:#}");
@@ -243,9 +188,7 @@ fn restore_echo_registration(admin: &AdminSession) {
 }
 
 fn health(env: &Env) -> Result<Value> {
-    let v = env
-        .admin
-        .json(&["registry", "get", "capability", "--name", CAP])?;
+    let v = env.admin.json(&["registry", "get", "capability", "--name", CAP])?;
     ensure!(v.get("health").is_some(), "no `health` member in {v}");
     Ok(v["health"].clone())
 }
@@ -264,22 +207,9 @@ fn wait_status(env: &Env, want: &str, budget: Duration) -> Result<Value> {
 }
 
 fn scale(replicas: u32) -> Result<()> {
-    kubectl(&[
-        "-n",
-        NS,
-        "scale",
-        "deployment/capability-external",
-        &format!("--replicas={replicas}"),
-    ])?;
+    kubectl(&["-n", NS, "scale", "deployment/capability-external", &format!("--replicas={replicas}")])?;
     if replicas > 0 {
-        kubectl(&[
-            "-n",
-            NS,
-            "rollout",
-            "status",
-            "deployment/capability-external",
-            "--timeout=240s",
-        ])?;
+        kubectl(&["-n", NS, "rollout", "status", "deployment/capability-external", "--timeout=240s"])?;
     }
     Ok(())
 }
@@ -287,9 +217,7 @@ fn scale(replicas: u32) -> Result<()> {
 /// One turn through the channel: the final text and how long the whole turn took.
 fn turn(env: &Env, text: &str) -> Result<(String, Duration)> {
     let started = Instant::now();
-    let out = env
-        .adapter
-        .say(NATIVE_USER, &unique("conv-health"), text, &unique("hk"))?;
+    let out = env.adapter.say(NATIVE_USER, &unique("conv-health"), text, &unique("hk"))?;
     Ok((out, started.elapsed()))
 }
 
@@ -305,10 +233,7 @@ fn healthy_within_two_ticks() -> Result<()> {
     scale(1)?;
     let h = wait_status(&env, "healthy", Duration::from_secs(90))?;
     ensure!(h["consecutive_failures"] == 0, "{h}");
-    ensure!(
-        h["last_checked_at"].is_string() && h["last_ok_at"].is_string(),
-        "timestamps are set: {h}"
-    );
+    ensure!(h["last_checked_at"].is_string() && h["last_ok_at"].is_string(), "timestamps are set: {h}");
     Ok(())
 }
 
@@ -321,10 +246,7 @@ fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     wait_status(&env, "healthy", Duration::from_secs(90))?;
     // Positive control: while healthy, a turn reaches the capability's tool end to end.
     let (text, _) = turn(&env, &call_tool_text())?;
-    ensure!(
-        text.contains("reset_cache ok"),
-        "the healthy capability's tool must work first: {text}"
-    );
+    ensure!(text.contains("reset_cache ok"), "the healthy capability's tool must work first: {text}");
 
     let is_failed_dial = |l: &str| l.contains("while listing tools") && l.contains(CAP);
     let logged_before_outage = count_matching_log_lines("coordinator", is_failed_dial)?;
@@ -345,40 +267,22 @@ fn scaled_to_zero_becomes_unreachable_and_turns_stay_fast() -> Result<()> {
     // 3 failures at ~30 s plus slack (opportunistic failures from turns would only make it sooner).
     let h = wait_status(&env, "unreachable", Duration::from_secs(240))?;
     let err = h["last_error"].as_str().context("last_error is set")?;
-    ensure!(
-        ["connect_refused", "timeout", "connection"].contains(&err),
-        "unexpected last_error {err:?}: {h}"
-    );
+    ensure!(["connect_refused", "timeout", "connection"].contains(&err), "unexpected last_error {err:?}: {h}");
     let shown = h.to_string();
-    ensure!(
-        !shown.contains(NS) && !shown.contains("svc.cluster.local"),
-        "the served health must not leak the endpoint: {shown}"
-    );
+    ensure!(!shown.contains(NS) && !shown.contains("svc.cluster.local"), "the served health must not leak the endpoint: {shown}");
 
     // The breaker: the capability is not dialled, so the turn is not stalled by it (the listing budget is 10 s).
     let dials_before = count_matching_log_lines("coordinator", is_failed_dial)?;
     let (reply, took) = turn(&env, "hello")?;
     ensure!(!reply.is_empty(), "the turn completed");
-    ensure!(
-        took < Duration::from_secs(8),
-        "an unreachable capability must not stall the turn: took {took:?}"
-    );
+    ensure!(took < Duration::from_secs(8), "an unreachable capability must not stall the turn: took {took:?}");
     let (tool_reply, _) = turn(&env, &call_tool_text())?;
-    ensure!(
-        !tool_reply.contains("reset_cache ok"),
-        "its tool is not offered while it is unreachable: {tool_reply}"
-    );
+    ensure!(!tool_reply.contains("reset_cache ok"), "its tool is not offered while it is unreachable: {tool_reply}");
     // Positive control for that absence: the sibling's tool is still offered and works in the same state.
     let (sibling, _) = turn(&env, "CALL_TOOL:echo__echo:{\"text\":\"sibling-ctl\"}")?;
-    ensure!(
-        sibling.contains("sibling-ctl"),
-        "the sibling capability's tool must still be offered: {sibling}"
-    );
+    ensure!(sibling.contains("sibling-ctl"), "the sibling capability's tool must still be offered: {sibling}");
     let dials_after = count_matching_log_lines("coordinator", is_failed_dial)?;
-    ensure!(
-        dials_after == dials_before,
-        "the listing path logged a failed dial of {CAP}: the breaker did not skip it"
-    );
+    ensure!(dials_after == dials_before, "the listing path logged a failed dial of {CAP}: the breaker did not skip it");
     Ok(())
 }
 
@@ -394,10 +298,7 @@ fn scaled_back_becomes_healthy_and_tools_return() -> Result<()> {
     let h = wait_status(&env, "healthy", Duration::from_secs(90))?;
     ensure!(h["consecutive_failures"] == 0, "{h}");
     let (text, _) = turn(&env, &call_tool_text())?;
-    ensure!(
-        text.contains("reset_cache ok"),
-        "its tool returns after recovery: {text}"
-    );
+    ensure!(text.contains("reset_cache ok"), "its tool returns after recovery: {text}");
     Ok(())
 }
 
@@ -409,13 +310,6 @@ fn zz_teardown_deletes_the_capability_and_the_namespace() -> Result<()> {
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     let _ = cli(&admin, &["registry", "delete", "capability", "--name", CAP]);
     restore_echo_registration(&admin);
-    kubectl(&[
-        "delete",
-        "namespace",
-        NS,
-        "--ignore-not-found",
-        "--wait=true",
-        "--timeout=120s",
-    ])?;
+    kubectl(&["delete", "namespace", NS, "--ignore-not-found", "--wait=true", "--timeout=120s"])?;
     Ok(())
 }

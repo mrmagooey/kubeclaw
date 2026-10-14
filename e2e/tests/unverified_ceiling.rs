@@ -300,13 +300,7 @@ impl Drop for Cleanup {
         let _ = run_admin_cli(
             &self.admin_binary,
             &self.admin_addr,
-            &[
-                "role",
-                "delete",
-                &self.override_role,
-                "--token",
-                &self.token,
-            ],
+            &["role", "delete", &self.override_role, "--token", &self.token],
             None,
         );
         // No `user delete` CLI subcommand exists (see this file's own
@@ -744,10 +738,7 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
             None,
         )?;
         let _ = std::fs::remove_file(&file);
-        assert!(
-            ok,
-            "PUT channel-instance ceiling_role must succeed, stderr: {stderr}"
-        );
+        assert!(ok, "PUT channel-instance ceiling_role must succeed, stderr: {stderr}");
         Ok(())
     };
     let say = |conv: &str, key: &str, tool: &str| -> Result<String> {

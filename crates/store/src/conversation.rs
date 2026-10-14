@@ -138,6 +138,8 @@ pub async fn load_conversation(
     Ok(id.map(ConversationId))
 }
 
+/// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.
+///
 /// See `crate::text`'s module doc for why every one of these binds a
 /// scrubbed value: PostgreSQL rejects a NUL byte (U+0000) outright at
 /// INSERT time, in both this function's jsonb `content` and
@@ -148,7 +150,6 @@ pub async fn load_conversation(
 /// `contains_nul` is a non-allocating scan, so paying for `content`'s
 /// owned clone only in the rare case that actually needs one avoids
 /// deep-cloning every message this function ever persists.
-/// `append_message_from` for rows with no inbound sender (assistant, tool, scheduled and injected rows).
 pub async fn append_message(
     pool: &PgPool,
     conv: ConversationId,

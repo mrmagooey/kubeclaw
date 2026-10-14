@@ -749,6 +749,34 @@ async fn p1_secret_never_reaches_model_history_audit_or_logs() {
     // A normal message after it (positive control for the log capture) is logged and answered.
     let ok = h.say(NATIVE, "c1", "k3", "hello").await;
     assert_eq!(ok.text, "ok");
+
+    // The `History` rpc is a new read path over the same transcript: the consumed /secret messages are not in it, only the
+    // ordinary exchange is (control).
+    let mut req = tonic::Request::new(kubeclaw_proto::channel::HistoryRequest {
+        conversation_ref: "c1".into(),
+        before: String::new(),
+        limit: 0,
+    });
+    req.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from(format!("cred-{}", h.instance)).unwrap(),
+    );
+    req.metadata_mut().insert(
+        kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
+        MetadataValue::try_from(h.instance.as_str()).unwrap(),
+    );
+    let hist = kubeclaw_coordinator::channel::history::history(&h.pool, req)
+        .await
+        .unwrap()
+        .into_inner();
+    let texts: Vec<&str> = hist.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["hello", "ok"],
+        "History holds only the ordinary exchange"
+    );
+    assert!(!format!("{hist:?}").contains(VALUE));
+
     let lines = kubeclaw_log_lines();
     assert!(!lines.is_empty(), "control: KubeClaw events were captured");
     assert!(
