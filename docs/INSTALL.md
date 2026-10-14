@@ -426,6 +426,20 @@ kubeclaw-admin channel-token mint \
 names.) Seed the token into the Secret that channel instance's manifest
 expects, the same way as `broker-signing-key`.
 
+**Lifetime and renewal.** A channel token lasts at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default `86400`, 24 h;
+minimum `60`; anything else stops the coordinator at startup). `--ttl-secs` defaults to that maximum and a larger value is
+refused with a `400` naming `ttl_secs`, never clamped. `--workload` must be the id of an existing channel instance, and
+`--principal` is only a label (1 to 128 printable characters) that the broker logs as `principal=` in its tunnel audit lines.
+
+A running adapter renews its own token, so nobody re-mints by hand every day: it POSTs to the blob listener (port 9001)
+`/v1/channel-token` with its channel credential (`x-kubeclaw-channel-credential`, `x-kubeclaw-channel-instance`) and gets
+`{"token", "expires_at"}` for that instance only (see `docs/ADMIN-API.md` and the channel adapter guide). Renew at about 80% of the
+lifetime. Raise the maximum with the coordinator's environment (for example `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS=604800`); it is
+read at startup. Every mint and renewal writes an `authz_audit` row (`resource = channel-token:<instance>`).
+
+The admin REST API (every route, grant, body and error, the session lifetime, and why a browser needs a same-origin proxy)
+is documented in `docs/ADMIN-API.md`.
+
 > **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use. Diagnose refusals with the author guide section 7 and `kubeclaw-admin audit authz`.
 
 ## 13. Verify

@@ -179,6 +179,16 @@ async fn seed_channel_manifest(
     .execute(pool)
     .await
     .unwrap();
+    // The `workload` every mint body below names must be a real channel instance (B5/#8). The first manifest
+    // seeded owns it; later calls (re-seeds, a second type) leave it alone.
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('channel-local-1', $1, '{}'::jsonb) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(type_)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 fn tunnel_entry(id: &str) -> CatalogEntry {
@@ -1088,4 +1098,404 @@ async fn migrated_channel_tokens_grant_still_authorises_mint() {
     let token = login(&client, addr, "admin", "admin password 123").await;
     let resp = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(resp.status(), 200);
+}
+
+// ---------- B5 (#8): configurable max TTL, validated workload/principal, renewal ----------
+
+async fn spawn_admin_server_with_max_ttl(
+    pool: PgPool,
+    catalog: Catalog,
+    keyring: KeyRing,
+    max_ttl_secs: u64,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(catalog),
+            Arc::new(ConnectionRegistry::new()),
+            keyring,
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_channel_token_max_ttl_secs(max_ttl_secs),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// The blob listener (9001) with `POST /v1/channel-token` enabled.
+async fn spawn_blob_server_with_minting(
+    pool: PgPool,
+    catalog: Catalog,
+    keyring: KeyRing,
+    max_ttl_secs: u64,
+) -> String {
+    let state = Arc::new(
+        kubeclaw_coordinator::BlobState::new(pool).with_channel_token_minting(
+            keyring,
+            Arc::new(catalog),
+            max_ttl_secs,
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = kubeclaw_coordinator::blob_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn set_instance_credential(pool: &PgPool, id: &str, credential: &str) {
+    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
+        .bind(id)
+        .bind(kubeclaw_store::registry::hash_credential(credential))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[tokio::test]
+async fn mint_ttl_above_the_configured_max_is_400_naming_ttl_secs_and_the_max_itself_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    let keyring = KeyRing::generate("k1");
+    let addr = spawn_admin_server_with_max_ttl(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        keyring.clone(),
+        3600,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    // 86_400 is no longer legal once the operator lowered the ceiling.
+    let over = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 3601).await;
+    assert_eq!(over.status(), 400);
+    let body: serde_json::Value = over.json().await.unwrap();
+    assert_eq!(body["field"], "ttl_secs", "{body}");
+    assert!(body["message"].as_str().unwrap().contains("3600"), "{body}");
+
+    let ok = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 3600).await;
+    assert_eq!(ok.status(), 200);
+    let body: serde_json::Value = ok.json().await.unwrap();
+    let exp = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap()
+        .exp;
+    assert!((exp - (now_secs() + 3600)).abs() <= 5);
+    assert_eq!(body["expires_at"].as_i64().unwrap(), exp, "{body}");
+
+    // Omitting ttl_secs means the configured max, not a hard-coded day.
+    let default = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    let body: serde_json::Value = default.json().await.unwrap();
+    let exp = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap()
+        .exp;
+    assert!(
+        (exp - (now_secs() + 3600)).abs() <= 5,
+        "default TTL must follow the max"
+    );
+}
+
+#[tokio::test]
+async fn mint_refuses_an_unknown_workload_and_a_bad_principal_naming_the_field() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let post = |workload: &str, principal: &str| {
+        let body = serde_json::json!({
+            "channel_type": "signal", "entries": ["tunnel-echo"],
+            "workload": workload, "principal": principal,
+        });
+        let req = client
+            .post(format!("http://{addr}/admin/channel-tokens"))
+            .bearer_auth(&token)
+            .json(&body);
+        async move { req.send().await.unwrap() }
+    };
+
+    let r = post("no-such-instance", "p").await;
+    assert_eq!(r.status(), 400);
+    let b: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(b["field"], "workload", "{b}");
+    assert_eq!(b["code"], "unknown_workload", "{b}");
+
+    for bad in ["", "line\nbreak", &"x".repeat(129)] {
+        let r = post("channel-local-1", bad).await;
+        assert_eq!(r.status(), 400, "principal {bad:?}");
+        let b: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(b["field"], "principal", "{b}");
+    }
+    // Control: both valid.
+    assert_eq!(
+        post("channel-local-1", "channel:signal-1").await.status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn mint_writes_an_audit_row_that_never_contains_the_token() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let resp = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    let minted = resp.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rows: Vec<(Option<uuid::Uuid>, String, String)> = sqlx::query_as(
+        "SELECT principal, reason, verdict FROM authz_audit WHERE resource = 'channel-token:channel-local-1'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, Some(admin.0));
+    assert_eq!(rows[0].2, "allow");
+    assert!(!rows[0].1.contains(&minted));
+}
+
+async fn renew(
+    client: &reqwest::Client,
+    base: &str,
+    instance: Option<&str>,
+    credential: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> reqwest::Response {
+    let mut req = client.post(format!("{base}/v1/channel-token"));
+    if let Some(i) = instance {
+        req = req.header("x-kubeclaw-channel-instance", i);
+    }
+    if let Some(c) = credential {
+        req = req.header("x-kubeclaw-channel-credential", c);
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    req.send().await.unwrap()
+}
+
+#[tokio::test]
+async fn renewal_with_a_valid_credential_mints_a_token_for_that_instance_only() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    sqlx::query("INSERT INTO channel_instance (id, type, config) VALUES ('other-inst', 'signal', '{}'::jsonb)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_instance_credential(&pool, "channel-local-1", "cred-one").await;
+    set_instance_credential(&pool, "other-inst", "cred-two").await;
+    let keyring = KeyRing::generate("k1");
+    let base = spawn_blob_server_with_minting(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        keyring.clone(),
+        7200,
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // No body: TTL defaults to the max.
+    let r = renew(
+        &client,
+        &base,
+        Some("channel-local-1"),
+        Some("cred-one"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    let claims = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        claims.workload, "channel-local-1",
+        "renewal is for THAT instance only"
+    );
+    assert_eq!(claims.creds, vec!["tunnel-echo".to_string()]);
+    assert_eq!(claims.typ, kubeclaw_broker::TYP_TUNNEL);
+    assert!((claims.exp - (now_secs() + 7200)).abs() <= 5);
+    assert_eq!(body["expires_at"].as_i64().unwrap(), claims.exp);
+
+    // Explicit shorter TTL.
+    let r = renew(
+        &client,
+        &base,
+        Some("other-inst"),
+        Some("cred-two"),
+        Some(serde_json::json!({"ttl_secs": 120})),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    let claims = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(claims.workload, "other-inst");
+    assert!((claims.exp - (now_secs() + 120)).abs() <= 5);
+
+    // Audit: one renewal row, via the instance, no admin principal.
+    let rows: Vec<(Option<uuid::Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT principal, via FROM authz_audit WHERE resource = 'channel-token:other-inst'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![(None, Some("channel:other-inst".to_string()))]);
+}
+
+#[tokio::test]
+async fn renewal_refuses_bad_missing_or_foreign_credentials_with_401_and_never_mints() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    sqlx::query("INSERT INTO channel_instance (id, type, config) VALUES ('other-inst', 'signal', '{}'::jsonb)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_instance_credential(&pool, "channel-local-1", "cred-one").await;
+    set_instance_credential(&pool, "other-inst", "cred-two").await;
+    let base = spawn_blob_server_with_minting(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+        3600,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    for (inst, cred) in [
+        (Some("channel-local-1"), Some("wrong")),
+        (Some("channel-local-1"), None),
+        (None, Some("cred-one")),
+        (None, None),
+        (Some("no-such-instance"), Some("cred-one")),
+        // instance B's credential does not renew instance A.
+        (Some("channel-local-1"), Some("cred-two")),
+    ] {
+        let r = renew(&client, &base, inst, cred, None).await;
+        assert_eq!(r.status(), 401, "{inst:?} {cred:?}");
+        let b: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(b["code"], "unauthorized", "{b}");
+        assert!(b.get("token").is_none());
+    }
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE resource LIKE 'channel-token:%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 0, "a refused renewal must not look like a mint");
+}
+
+#[tokio::test]
+async fn renewal_refuses_ttl_over_max_and_junk_bodies_and_is_503_when_minting_is_not_configured() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    set_instance_credential(&pool, "channel-local-1", "cred-one").await;
+    let base = spawn_blob_server_with_minting(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+        3600,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    for ttl in [0u64, 3601] {
+        let r = renew(
+            &client,
+            &base,
+            Some("channel-local-1"),
+            Some("cred-one"),
+            Some(serde_json::json!({"ttl_secs": ttl})),
+        )
+        .await;
+        assert_eq!(r.status(), 400, "ttl {ttl}");
+        let b: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(b["field"], "ttl_secs", "{b}");
+    }
+    let r = renew(
+        &client,
+        &base,
+        Some("channel-local-1"),
+        Some("cred-one"),
+        Some(serde_json::json!({"ttl_secs": "soon"})),
+    )
+    .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        renew(
+            &client,
+            &base,
+            Some("channel-local-1"),
+            Some("cred-one"),
+            Some(serde_json::json!({"ttl_secs": 3600}))
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // A blob server built without keyring/catalog never mints.
+    let state = Arc::new(kubeclaw_coordinator::BlobState::new(pool.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = kubeclaw_coordinator::blob_router(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let r = renew(
+        &client,
+        &format!("http://{addr}"),
+        Some("channel-local-1"),
+        Some("cred-one"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status(), 503);
 }

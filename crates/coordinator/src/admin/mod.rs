@@ -28,6 +28,10 @@ mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
+pub(crate) use channel_token_routes::{
+    audit_mint as audit_channel_token_mint, check_ttl, expires_at as channel_token_expires_at,
+    mint_for_entries,
+};
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
@@ -323,6 +327,8 @@ pub struct AdminState {
     pub secret_writer: Arc<dyn crate::secrets::writer::SecretWriter>,
     /// The coordinator's secret-backend view (backend kind, managed Vault area).
     pub secrets: Arc<crate::secrets::SecretsConfig>,
+    /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
+    pub channel_token_max_ttl_secs: u64,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -355,7 +361,14 @@ impl AdminState {
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
+            channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
         }
+    }
+
+    /// Sets the longest TTL a channel token may be minted with (`main` passes the configured value).
+    pub fn with_channel_token_max_ttl_secs(mut self, secs: u64) -> Self {
+        self.channel_token_max_ttl_secs = secs;
+        self
     }
 
     /// G6c: the live capability health handle (`main` passes the one the turn loop and the prober share).

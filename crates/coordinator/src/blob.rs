@@ -71,6 +71,17 @@ pub struct BlobState {
     pub request_timeout: Duration,
     /// See `DEFAULT_MAX_CONCURRENT_UPLOADS`.
     pub max_concurrent_uploads: usize,
+    /// What `POST /v1/channel-token` needs to sign a renewal. `None` (tests that only exercise blobs) means the
+    /// route answers 503: it never mints without them.
+    pub token_minting: Option<TokenMinting>,
+}
+
+/// The signing half of `POST /v1/channel-token`: the same keyring and live catalog the admin mint route uses, and
+/// the same configured maximum TTL (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
+pub struct TokenMinting {
+    pub keyring: kubeclaw_broker::KeyRing,
+    pub catalog: Arc<kubeclaw_broker::Catalog>,
+    pub max_ttl_secs: u64,
 }
 
 impl BlobState {
@@ -79,7 +90,23 @@ impl BlobState {
             pool,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS,
+            token_minting: None,
         }
+    }
+
+    /// Enables `POST /v1/channel-token` (production `main` always does).
+    pub fn with_channel_token_minting(
+        mut self,
+        keyring: kubeclaw_broker::KeyRing,
+        catalog: Arc<kubeclaw_broker::Catalog>,
+        max_ttl_secs: u64,
+    ) -> Self {
+        self.token_minting = Some(TokenMinting {
+            keyring,
+            catalog,
+            max_ttl_secs,
+        });
+        self
     }
 
     /// Test-only override -- production always constructs via `new` and
@@ -381,12 +408,120 @@ async fn concurrency_limit_layer(
     }
 }
 
+const CHANNEL_CREDENTIAL_HEADER: &str = crate::channel::auth::CRED_HEADER;
+const CHANNEL_INSTANCE_HEADER: &str = "x-kubeclaw-channel-instance";
+/// A renewal body is at most `{"ttl_secs": <u64>}`; anything bigger is refused before it is parsed.
+const MAX_RENEW_BODY_BYTES: usize = 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewRequest {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+/// `POST /v1/channel-token`: a channel adapter renews its own tunnel/broker token. Authenticated exactly like the
+/// gRPC `Session` (`x-kubeclaw-channel-credential`, checked by `verify_channel_credential`) plus the instance it
+/// claims (`x-kubeclaw-channel-instance`); mints for THAT instance only, with the entries its channel type's
+/// `allowed_entries` names. Body (optional): `{"ttl_secs": n}`, 1..=max, default the max. Response:
+/// `{"token", "expires_at"}`.
+async fn renew_channel_token(
+    State(state): State<Arc<BlobState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Value>, crate::admin::AdminError> {
+    use crate::admin::AdminError;
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let (Some(instance_id), Some(credential)) = (
+        header(CHANNEL_INSTANCE_HEADER),
+        header(CHANNEL_CREDENTIAL_HEADER),
+    ) else {
+        return Err(AdminError::unauthorized_channel());
+    };
+    match crate::channel::auth::verify_channel_credential(&state.pool, instance_id, credential)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(instance_id = ?instance_id, "rejecting channel-token renewal: credential did not match this channel instance");
+            return Err(AdminError::unauthorized_channel());
+        }
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "channel-token renewal credential verification failed");
+            return Err(AdminError::internal());
+        }
+    }
+    let Some(minting) = &state.token_minting else {
+        return Err(AdminError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "token renewal is not enabled on this listener",
+        ));
+    };
+    let raw = axum::body::to_bytes(body, MAX_RENEW_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            AdminError::bad_request("invalid_body", "request body too large or unreadable")
+        })?;
+    let req: RenewRequest = if raw.iter().all(u8::is_ascii_whitespace) {
+        RenewRequest { ttl_secs: None }
+    } else {
+        serde_json::from_slice(&raw).map_err(|_| {
+            AdminError::bad_request(
+                "invalid_body",
+                "body must be {\"ttl_secs\": <integer>} or empty",
+            )
+        })?
+    };
+    let ttl_secs = req.ttl_secs.unwrap_or(minting.max_ttl_secs);
+    let ttl = crate::admin::check_ttl(ttl_secs, minting.max_ttl_secs)?;
+
+    let instance = kubeclaw_store::registry::get_channel_instance(&state.pool, instance_id)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::unauthorized_channel)?;
+    let manifest = kubeclaw_store::registry::get_channel(&state.pool, &instance.type_)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    if manifest.allowed_entries.is_empty() {
+        return Err(AdminError::bad_request(
+            "no_allowed_entries",
+            "this channel type has an empty allowed_entries -- nothing to mint",
+        ));
+    }
+    // Principal label: the instance id (the adapter holds no admin identity; the audit row's `via` names it too).
+    let token = crate::admin::mint_for_entries(
+        &minting.keyring,
+        &minting.catalog,
+        &manifest,
+        &manifest.allowed_entries,
+        instance_id,
+        instance_id,
+        ttl,
+    )?;
+    let via = format!("channel:{instance_id}");
+    crate::admin::audit_channel_token_mint(
+        &state.pool,
+        None,
+        instance_id,
+        &format!("renewed by the channel instance, ttl {ttl_secs}s"),
+        Some(&via),
+    )
+    .await;
+    Ok(Json(json!({
+        "token": token,
+        "expires_at": crate::admin::channel_token_expires_at(ttl),
+    })))
+}
+
 pub fn router(state: Arc<BlobState>) -> Router {
     let request_timeout = state.request_timeout;
     let permits = Arc::new(Semaphore::new(state.max_concurrent_uploads));
     Router::new()
         .route("/v1/blobs", post(upload_blob))
         .route("/v1/blobs/:sha256", get(fetch_blob))
+        .route("/v1/channel-token", post(renew_channel_token))
         // Outermost first: the concurrency gate runs before the
         // per-request timer starts, so a 503 never counts against
         // `request_timeout`'s budget.

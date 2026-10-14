@@ -507,3 +507,28 @@ user. You do not implement the command; you only have to make these things true:
 The reference implementation is `reference/channel-matrix` (an `m.room.redaction` through the `matrix-client` broker entry; the
 bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
+
+## 15. Renewing the tunnel token
+
+An adapter that reaches a third-party system through the broker's CONNECT tunnel (`credential_mode: local`) or holds a
+broker token (`brokered`) is given a token that expires: at most `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default 24 h) after
+it was minted. Do not ask the operator to re-mint it; renew it yourself with the credential you already hold.
+
+```
+POST http://<coordinator>:9001/v1/channel-token
+x-kubeclaw-channel-credential: <your channel credential>
+x-kubeclaw-channel-instance:   <your instance id>
+Content-Type: application/json            (body optional)
+
+{"ttl_secs": 3600}                        (optional; 1 to the maximum, default the maximum)
+```
+
+`200 {"token": "...", "expires_at": <unix seconds>}`. The token is for your instance only, with the entries your channel
+type's `allowed_entries` names. A wrong or missing credential is `401`; a `ttl_secs` above the maximum is `400` naming
+`ttl_secs`. Renew at about 80% of the lifetime (`expires_at` minus now, times 0.8), swap the token in memory or in the
+file your adapter reads, and let connections already open finish: a token is checked when a tunnel is opened, so an
+established tunnel is not cut when its token expires. On a `401`, do not retry in a tight loop: the credential was
+rotated or the instance deleted. The reference IRC adapter (tunnel token) re-reads its token file on every connection attempt and the reference web
+adapter (a broker token, `KUBECLAW_BROKER_TOKEN_FILE`) re-reads its file on every request, so neither needs a restart:
+something that holds the channel credential (a sidecar or CronJob) calls this route and updates the Secret the file is
+mounted from. The reference adapters do not renew by themselves; a production adapter should.

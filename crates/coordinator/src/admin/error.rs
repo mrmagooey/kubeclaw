@@ -79,6 +79,15 @@ impl AdminError {
         )
     }
 
+    /// 401 for a channel adapter's credential (missing headers, unknown instance or wrong credential alike).
+    pub fn unauthorized_channel() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid channel credential",
+        )
+    }
+
     /// 403 for a missing grant; names the grant (the caller already knows
     /// the endpoint and the grant strings are static, so this leaks nothing).
     pub fn forbidden(required_permission: impl Into<String>, verb: Verb) -> Self {

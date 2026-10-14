@@ -459,8 +459,10 @@ enum ChannelTokenAction {
         workload: String,
         #[arg(long)]
         principal: String,
-        #[arg(long, default_value_t = 86400)]
-        ttl_secs: u64,
+        /// Token lifetime in seconds; omitted means the coordinator's maximum
+        /// (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`, default 86400). A value above it is refused.
+        #[arg(long)]
+        ttl_secs: Option<u64>,
         #[command(flatten)]
         token: TokenArg,
         #[command(flatten)]
@@ -2174,13 +2176,8 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
                 credential_out,
             } => {
-                let request = channel_token_request(
-                    &channel_type,
-                    &workload,
-                    &principal,
-                    &entries,
-                    Some(ttl_secs),
-                );
+                let request =
+                    channel_token_request(&channel_type, &workload, &principal, &entries, ttl_secs);
                 let resp = client
                     .post(admin_url(&cli.url, &["channel-tokens"])?)
                     .bearer_auth(&token)

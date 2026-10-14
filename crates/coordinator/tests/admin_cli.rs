@@ -592,6 +592,20 @@ async fn seed_channel_manifest(
     .execute(pool)
     .await
     .unwrap();
+    // `channel-token mint --workload` must name an existing channel instance; the mint tests below use these two ids.
+    let instance = if credential_mode == "local" {
+        "channel-local-1"
+    } else {
+        "channel-brokered-1"
+    };
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ($1, $2, '{}'::jsonb) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(instance)
+    .bind(type_)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// Task 16's own mini-flow (A18), driven end to end through the real

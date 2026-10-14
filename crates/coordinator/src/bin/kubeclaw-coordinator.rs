@@ -836,6 +836,7 @@ async fn run_server_inner(
             turn_control.clone(),
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
+        .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(config.namespace.clone())
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone()),
@@ -852,7 +853,11 @@ async fn run_server_inner(
     // alongside admin REST above and gRPC ChannelService below, on the
     // bind address `CoordinatorConfig::blob_bind` has declared since M2a
     // with nothing behind it until now.
-    let blob_state = Arc::new(BlobState::new(pool.clone()));
+    let blob_state = Arc::new(BlobState::new(pool.clone()).with_channel_token_minting(
+        keyring.clone(),
+        Arc::new(catalog.clone()),
+        config.channel_token_max_ttl_secs,
+    ));
     let blob_bind = config.blob_bind;
     let blob_shutdown = shutdown.clone();
     let blob_task = tokio::spawn(async move {
