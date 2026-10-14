@@ -24,6 +24,7 @@ message HistoryRequest {
 
 message HistoryResponse {
   // Oldest first within the page. Pages walk backwards in time via `before`.
+  // A page may hold fewer than `limit` messages (tool-only rows are skipped): page on `next_before`, never on the count.
   repeated HistoryMessage messages = 1;
   // Pass as `before` for the next older page; empty when there are no older messages.
   string next_before = 2;
@@ -32,7 +33,8 @@ message HistoryResponse {
 message HistoryMessage {
   // Stable per message; opaque to the adapter.
   string id = 1;
-  // "user" or "assistant".
+  // "user" or "assistant". A "user" row with an empty `native_identity` is NOT necessarily typed by a user: it is a scheduler- or
+  // system-originated prompt the model saw, or a row stored before this field existed.
   string role = 2;
   string text = 3;
   // Unix epoch milliseconds, on the coordinator's clock.

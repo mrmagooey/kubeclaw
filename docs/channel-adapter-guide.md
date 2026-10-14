@@ -570,9 +570,12 @@ that keeps nothing durable (a pod with no volume) loses nothing by restarting; i
   attachment). `native_identity` is the sender's `Inbound.native_identity` exactly as you supplied it (empty for assistant messages,
   for turns no user message started, such as schedules, and for messages stored before this field existed). It is adapter-supplied
   and on an unverified channel not a proof of who wrote it.
+  A `user` row with an empty `native_identity` is not necessarily typed by a user: it is a scheduler- or system-originated prompt
+  the model saw, or a row stored before this field existed.
 - **Order and paging.** Within a page messages are oldest first; pages walk backwards. The first call leaves `before` empty and
   returns the newest `limit` messages. If older messages remain, `next_before` is an opaque cursor: pass it as `before` to get the
-  next older page. `next_before` is empty when there are no older messages. Do not parse a cursor.
+  next older page. `next_before` is empty when there are no older messages. Do not parse a cursor. A page may hold fewer than `limit` messages
+  because tool-only rows are skipped, so page on `next_before`, never on the message count.
 - **Limit.** `limit` 0 means 50; more than 200 is clamped to 200 (never an error). A `before` this service did not issue is
   `INVALID_ARGUMENT`.
 
