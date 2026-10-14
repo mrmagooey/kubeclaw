@@ -29,14 +29,67 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `KUBECLAW_[A-Z0-9_]*` token in the non-test, non-comment part of `src`. A token ending in `_` is a prefix of a
+/// Net brace depth change of one line of Rust, ignoring braces inside string/char literals and `//` comments. Good
+/// enough to find the end of a test module; raw strings holding unbalanced braces would defeat it, and the scanner
+/// sanity checks below would then notice the missing variables.
+fn brace_delta(line: &str) -> i32 {
+    let (mut d, mut in_str) = (0, false);
+    let cs: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        match c {
+            '\\' if in_str => i += 1,
+            '"' => in_str = !in_str,
+            '/' if !in_str && cs.get(i + 1) == Some(&'/') => break,
+            '\'' if !in_str && cs.get(i + 2) == Some(&'\'') => i += 2,
+            '{' if !in_str => d += 1,
+            '}' if !in_str => d -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    d
+}
+
+/// Every `KUBECLAW_[A-Z0-9_]*` token in `src` outside `#[cfg(test)] mod ... { }` blocks and comment lines. A
+/// `#[cfg(test)]` on anything else (a helper fn, an import) hides nothing. A token ending in `_` is a prefix of a
 /// formatted name (`KUBECLAW_SERVICE_{}_URL`), not a variable.
 fn vars_in(src: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    for line in src.lines() {
+    let lines: Vec<&str> = src.lines().collect();
+    let (mut i, mut skip_depth) = (0, None::<i32>);
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if let Some(depth) = skip_depth.as_mut() {
+            *depth += brace_delta(line);
+            if *depth <= 0 {
+                skip_depth = None;
+            }
+            continue;
+        }
         let t = line.trim_start();
         if t.starts_with("#[cfg(test)]") {
-            break; // everything after the first test module is test code
+            let next = lines[i..]
+                .iter()
+                .map(|l| l.trim_start())
+                .find(|l| !l.starts_with("#[") && !l.starts_with("//"));
+            if next.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ")) {
+                // the `mod x {` line itself opens the block: fold it into the depth below
+                let mod_line = lines[i..]
+                    .iter()
+                    .position(|l| {
+                        let l = l.trim_start();
+                        l.starts_with("mod ") || l.starts_with("pub mod ")
+                    })
+                    .unwrap();
+                i += mod_line;
+                let d = brace_delta(lines[i]);
+                i += 1;
+                skip_depth = if d > 0 { Some(d) } else { None };
+            }
+            continue;
         }
         if t.starts_with("//") {
             continue;
@@ -134,14 +187,22 @@ fn every_admin_cli_variable_has_a_row() {
     let src =
         std::fs::read_to_string(repo_root().join("crates/coordinator/src/bin/kubeclaw-admin.rs"))
             .unwrap();
-    let vars = vars_in(&src);
-    assert!(vars.contains("KUBECLAW_ADMIN_URL"), "scanner missed it");
-    // kubeclaw-admin only names variables it reads itself or mentions in messages about the coordinator; only its own
-    // two must be in its table.
-    let own: BTreeSet<_> = vars
+    // The variables kubeclaw-admin itself reads (clap `env =`); every other name in the file is a message about the
+    // coordinator. Each must still appear in the source, so a removed or renamed read fails here.
+    let own: BTreeSet<String> = ["KUBECLAW_ADMIN_URL", "KUBECLAW_ADMIN_TOKEN"]
         .into_iter()
-        .filter(|v| v.starts_with("KUBECLAW_ADMIN_"))
+        .map(String::from)
         .collect();
+    for v in &own {
+        assert!(
+            src.contains(&format!("env = \"{v}\"")),
+            "kubeclaw-admin no longer reads {v} via clap env"
+        );
+    }
+    assert!(
+        src.matches("env = \"KUBECLAW_").count() == own.len(),
+        "kubeclaw-admin reads another KUBECLAW_* env var: add it to this list and the Operator CLI table"
+    );
     assert_documented(own, "Operator CLI");
 }
 
@@ -158,6 +219,7 @@ fn the_outside_kubernetes_recipe_uses_the_variables_it_needs() {
         "init-keyring",
         "fake-llm",
         "KUBECLAW_BROKER_ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic",
+        "-p 127.0.0.1:5432:5432",
         "kubeclaw-channel-http",
         "does **not** work",
         "not permitted: this identity has no access",

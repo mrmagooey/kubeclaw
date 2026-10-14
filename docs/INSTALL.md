@@ -908,7 +908,7 @@ Conversations, the admin API, users, roles, bindings, channel instances, schedul
 
 ```bash
 # 1. Postgres (any 14+ instance; this one is disposable)
-docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 5432:5432 postgres:16
+docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 127.0.0.1:5432:5432 postgres:16
 export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
 # a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
 until docker exec kc-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done
