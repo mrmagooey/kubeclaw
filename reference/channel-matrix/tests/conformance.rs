@@ -152,6 +152,7 @@ impl ChannelService for FakeCoordinator {
                     payload: Some(CoordinatorPayload::OutboundStart(OutboundStart {
                         turn_id: TURN_ID.to_string(),
                         conversation_ref: ROOM_ID.to_string(),
+                        ..Default::default()
                     })),
                 }))
                 .await;

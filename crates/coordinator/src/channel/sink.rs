@@ -13,15 +13,49 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
-    Error as WireError, OutboundChunk, OutboundEnd, OutboundStart, Redact,
+    Error as WireError, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
 };
 
 use super::registry::{ConnectionRegistry, RouteOutcome};
 use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
 
+/// The correlation fields of one turn's `OutboundStart` (everything but turn id and conversation ref).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartMeta {
+    pub idempotency_key: String,
+    pub native_message_id: String,
+    pub origin: OutboundOrigin,
+    pub queued: bool,
+}
+
+impl StartMeta {
+    /// A reply to an Inbound: echoes that Inbound's key and native id verbatim.
+    pub fn reply(idempotency_key: &str, native_message_id: &str) -> Self {
+        StartMeta {
+            idempotency_key: idempotency_key.to_string(),
+            native_message_id: native_message_id.to_string(),
+            origin: OutboundOrigin::OriginReply,
+            queued: false,
+        }
+    }
+
+    /// Not a reply to any Inbound (scheduled or background follow-up, task delivery): empty key and native id.
+    pub fn unsolicited() -> Self {
+        StartMeta {
+            idempotency_key: String::new(),
+            native_message_id: String::new(),
+            origin: OutboundOrigin::OriginUnsolicited,
+            queued: false,
+        }
+    }
+}
+
 pub struct RegistryOutboundSink {
     registry: Arc<ConnectionRegistry>,
     turn_instances: Mutex<HashMap<String, String>>,
+    /// Per-turn Start correlation fields, set by the Inbound path before its Start. A turn with none
+    /// recorded (a scheduled or background one) starts UNSOLICITED.
+    start_meta: Mutex<HashMap<String, StartMeta>>,
 }
 
 impl RegistryOutboundSink {
@@ -29,7 +63,29 @@ impl RegistryOutboundSink {
         RegistryOutboundSink {
             registry,
             turn_instances: Mutex::new(HashMap::new()),
+            start_meta: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Records how `turn_id`'s Start is to be correlated; read (not consumed) by `send_start`, so a repeated Start
+    /// from the turn loop carries the same fields. Released by `finish` or `forget_turn`.
+    pub fn set_start_meta(&self, turn_id: &str, meta: StartMeta) {
+        self.start_meta
+            .lock()
+            .unwrap()
+            .insert(turn_id.to_string(), meta);
+    }
+
+    /// Marks the turn's Start `queued` (accepted, waiting behind a running turn on its conversation).
+    pub fn mark_queued(&self, turn_id: &str) {
+        if let Some(m) = self.start_meta.lock().unwrap().get_mut(turn_id) {
+            m.queued = true;
+        }
+    }
+
+    /// Drops a turn's recorded Start fields; for turns that ended without a terminal message through the sink.
+    pub fn forget_turn(&self, turn_id: &str) {
+        self.start_meta.lock().unwrap().remove(turn_id);
     }
 
     fn instance_for(&self, turn_id: &str) -> Option<String> {
@@ -83,11 +139,22 @@ impl OutboundSink for RegistryOutboundSink {
 
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
         if let Some(instance_id) = self.instance_for(turn_id) {
+            let meta = self
+                .start_meta
+                .lock()
+                .unwrap()
+                .get(turn_id)
+                .cloned()
+                .unwrap_or_else(StartMeta::unsolicited);
             self.registry.route_start(
                 &instance_id,
                 OutboundStart {
                     turn_id: turn_id.to_string(),
                     conversation_ref: conversation_ref.to_string(),
+                    idempotency_key: meta.idempotency_key,
+                    native_message_id: meta.native_message_id,
+                    origin: meta.origin as i32,
+                    queued: meta.queued,
                 },
             );
         }
@@ -186,6 +253,7 @@ impl RegistryOutboundSink {
         // `turn_id` to route after it -- leaving the entry behind would
         // leak one map entry per turn for the life of the process.
         let instance_id = self.turn_instances.lock().unwrap().remove(turn_id);
+        self.forget_turn(turn_id);
         let Some(instance_id) = instance_id else {
             // Never bound (e.g. `bind_turn` was never called for this
             // `turn_id`) -- there is no instance to route to, which is the
@@ -288,6 +356,65 @@ mod tests {
             }
         }
         assert_eq!(kinds, vec!["start", "chunk", "end"]);
+    }
+
+    fn first_start(
+        rx: &mut mpsc::Receiver<Result<kubeclaw_proto::channel::CoordinatorMsg, tonic::Status>>,
+    ) -> OutboundStart {
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::OutboundStart(s)) => s,
+            other => panic!("expected a Start, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_recorded_meta_starts_as_a_reply_and_one_without_starts_unsolicited() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".to_string(), features(), tx, "h".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+
+        sink.bind_turn("t-reply", "chan-1");
+        sink.set_start_meta("t-reply", StartMeta::reply("key-1", "$evt"));
+        sink.mark_queued("t-reply");
+        sink.send_start("t-reply", "conv").await.unwrap();
+        let s = first_start(&mut rx);
+        assert_eq!(
+            (
+                s.idempotency_key.as_str(),
+                s.native_message_id.as_str(),
+                s.queued
+            ),
+            ("key-1", "$evt", true)
+        );
+        assert_eq!(s.origin, OutboundOrigin::OriginReply as i32);
+
+        sink.bind_turn("t-follow", "chan-1");
+        sink.send_start("t-follow", "conv").await.unwrap();
+        let s = first_start(&mut rx);
+        assert_eq!(s.origin, OutboundOrigin::OriginUnsolicited as i32);
+        assert_eq!(
+            (
+                s.idempotency_key.as_str(),
+                s.native_message_id.as_str(),
+                s.queued
+            ),
+            ("", "", false)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_terminal_end_releases_the_recorded_start_meta() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, _rx) = mpsc::channel(8);
+        registry.attach("chan-1".to_string(), features(), tx, "h".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan-1");
+        sink.set_start_meta("t", StartMeta::reply("k", ""));
+        sink.send_end("t", "x", None, OutboundRich::default())
+            .await
+            .unwrap();
+        assert!(sink.start_meta.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

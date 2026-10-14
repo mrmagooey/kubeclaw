@@ -1167,6 +1167,7 @@ mod tests {
                 kubeclaw_proto::channel::OutboundStart {
                     turn_id: turn_id.to_string(),
                     conversation_ref: conversation_ref.to_string(),
+                    ..Default::default()
                 },
             )),
         }

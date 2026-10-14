@@ -62,10 +62,13 @@ Minimal sequence:
    naming both types. Neither is a clean close, so do not hot-loop.
 3. Receive `Registered` (the first frame back; see section 3), then, for each user message send `Inbound{conversation_ref, native_identity, text,
    attachments, idempotency_key, ...}`.
-4. Receive `OutboundStart` (carries `conversation_ref`), zero or more
-   `OutboundChunk`, then one `OutboundEnd`; render them.
-5. Send `Ack{turn_id, native_message_id}` once rendered (optional today; see
-   section 3).
+4. Receive `OutboundStart` (carries `conversation_ref`, and for a reply the
+   `idempotency_key` of the `Inbound` it answers; section 3), zero or more
+   `OutboundChunk`, then one `OutboundEnd`; render them. Bind each reply to its
+   message by that `idempotency_key`, never by arrival order.
+
+`Ack`, `Error` and `Presence` are reserved: the coordinator discards what you send and sends nothing
+of its own, so they are not part of the sequence (section 3).
 
 Credential rejection: a missing, wrong, rotated or revoked credential makes the
 coordinator end the stream with gRPC `UNAUTHENTICATED` (not a clean close).
@@ -111,9 +114,14 @@ optional (stored as `{}`), and an instance may carry an optional
   (the instance's operator-supplied `config` object serialized as JSON; `{}` when none was set).
   An adapter that predates it can ignore the frame: match the variants you know and skip the rest.
 - `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,
-  which can be long before its turn runs (section 10).
-- `OutboundStart` is always sent, even when `streaming=false`; it carries
-  `conversation_ref`.
+  which can be long before its turn runs (section 10). It is not a "running" signal.
+- `OutboundStart` is always sent, even when `streaming=false`. Its fields: `turn_id`;
+  `conversation_ref`; `idempotency_key` and `native_message_id`, the originating `Inbound`'s values
+  verbatim (empty when that `Inbound` carried none); `origin`, `ORIGIN_REPLY` for a reply to an
+  `Inbound` you sent or `ORIGIN_UNSOLICITED` for a turn nobody here asked for (a task follow-up or
+  scheduled turn: key and native id are empty); and `queued`, true when the message was accepted but
+  is waiting behind a running turn on the same conversation. `ORIGIN_UNSPECIFIED` (0) is what a
+  coordinator that predates these fields sends: fall back to arrival order only then.
 - `OutboundChunk` frames are sent only if `Features.streaming` was declared at
   `Register`.
 - `OutboundEnd.text` always carries the full reply text, whether or not you
@@ -125,12 +133,14 @@ optional (stored as `{}`), and an instance may carry an optional
   no attachments or links are present. Show the user the error message, EXCEPT for the codes
   section 10's table marks as not rendered (`duplicate_delivery`, and `unsupported_control`, which
   is a bug in your adapter to fix, not to show).
-- `Presence` exists in the proto (typing indicator) but the coordinator does
-  not send it today; ignoring it is correct.
-- `Ack` and `Error` frames from the adapter are read and discarded by the
-  coordinator today; sending `Ack` is harmless and forward-compatible.
-- Inbound `reply_to` and `ts` are carried on the wire but are not used by the
-  coordinator today; fill them if your surface has them.
+- `Ack`, `Error` (as an adapter-sent frame) and `Presence` are RESERVED, with no effect today: the
+  coordinator reads and discards `Ack` and `Error`, and never sends `Presence`. Their semantics
+  (rendered vs durable, repeated, redelivered) are undefined, so do not build on them; sending an
+  `Ack` is harmless, and ignoring `Presence` is correct. (The `Error` inside `OutboundEnd` is a
+  different thing and is honoured, section 10.)
+- Inbound `reply_to` is carried on the wire but not used by the coordinator today. `Inbound.ts` is
+  Unix epoch MILLISECONDS on the adapter's clock; the coordinator does not read it today. Fill both
+  if your surface has them.
 
 Reconnect (the adapter's job; the coordinator never dials you): when the stream
 drops, reconnect and send `Register` again (features may change). Backoff is
@@ -276,12 +286,16 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 
 - **`OutboundStart` means "accepted", not "running".** It is sent when a message is accepted,
   in the order you sent your messages, so a queued message's Start can arrive long before its
-  first chunk. Bind each reply to its message by arrival order (as the reference adapter's
-  `TurnBinder` does) and by `turn_id` afterwards. Do not start a typing indicator at Start and
-  assume it is short.
-- **Every Inbound you send gets a Start and exactly one End**, including refusals and cancels.
-  The exception is a message the coordinator already knows (see Delivery below): it is dropped
-  with no Start, no End.
+  first chunk (`queued = true` tells you it is waiting). Bind each reply to its message by the
+  Start's `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
+  does, and by `turn_id` afterwards. Do not bind by arrival order, and do not start a typing
+  indicator at Start and assume it is short. A queued message can still end without running
+  (`turn_cancelled`, `duplicate_delivery`, `session_revoked`); there is no separate "discard"
+  frame, so un-render it on those Ends.
+- **Every Inbound you send gets a Start and exactly one End**, including refusals, cancels and
+  replays the coordinator drops (see Delivery below). A message with an empty `idempotency_key`
+  is correlated by `turn_id` only once its Start has told you the `turn_id`: send a key whenever
+  you need to bind replies concurrently.
 - **Error codes** on `OutboundEnd.error.code`:
 
   | code | meaning | render |
@@ -294,7 +308,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `nothing_to_cancel` | your CANCEL found nothing of yours running or queued | yes |
   | `cancel_not_supported` | CANCEL is not available on this channel (see below) | yes |
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
-  | `duplicate_delivery` | a queued message turned out to be a replay already handled | **no** |
+  | `duplicate_delivery` | this message is a replay of one already handled (a replay the coordinator dropped, or a queued message that turned out to be one) | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
 
@@ -353,12 +367,16 @@ not ignored.
 `idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
 messages with the same keys: a message that had not started runs (at-least-once before start); one
 whose turn had started is dropped (at-most-once after start; a crash mid-turn loses that turn). How a
-replay looks on the wire depends on where the message was:
-- one that gets the conversation immediately and whose key is already recorded is dropped silently:
-  no Start, no End;
+replay looks on the wire depends on where the message was, but it is never silent:
+- a replay the coordinator drops on arrival (its key is already recorded, or already running or
+  queued, including a replay on a NEW session after you reconnected) is answered with an
+  `OutboundStart` carrying the replay's `idempotency_key` (`origin = ORIGIN_REPLY`), immediately
+  followed by an `OutboundEnd` on that `turn_id` with `error { code: "duplicate_delivery" }`. The End
+  has no key field of its own, so the Start is what lets you tie it to the message you re-sent. No
+  turn runs. Do not render it;
 - one that was QUEUED (you had already seen its Start) and then turns out to be a replay of a recorded
-  key ends with an `OutboundEnd` `duplicate_delivery` after its Start (do not render it), and the next
-  queued message starts.
+  key ends with the same `duplicate_delivery` End after its original Start (do not render it), and the
+  next queued message starts.
 
 A message the user explicitly cancelled while queued is recorded and will not run again. A message
 refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued
@@ -382,20 +400,21 @@ What the stream carries (text-proto form of the `CoordinatorMsg` frames; the `tu
 `Inbound` you sent matches it, and `conversation_ref` is the one you gave in the original `Inbound`):
 
 ```
-CoordinatorMsg { outbound_start { turn_id: "7d3c9a52-...-b1", conversation_ref: "thread-42" } }
+CoordinatorMsg { outbound_start { turn_id: "7d3c9a52-...-b1", conversation_ref: "thread-42", origin: ORIGIN_UNSOLICITED } }
 CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "The scan finished and " } }   # only if you declared streaming
 CoordinatorMsg { outbound_chunk { turn_id: "7d3c9a52-...-b1", text_delta: "found three issues." } }
 CoordinatorMsg { outbound_end   { turn_id: "7d3c9a52-...-b1", text: "The scan finished and found three issues." } }
 ```
 
-Nothing else marks it as a follow-up: there is no flag. The only thing that tells you it was not asked for is
-that no `Inbound` you sent produced this `turn_id`. The undeliverable notice below has the same three-frame shape
-(Start, then one End with `error { code: "task_undeliverable" ... }`, no chunks).
+The Start of a follow-up has `origin = ORIGIN_UNSOLICITED` and an empty `idempotency_key` and
+`native_message_id`; a reply to one of your messages has `origin = ORIGIN_REPLY` and that message's key.
+The undeliverable notice below has the same three-frame shape (Start, then one End with
+`error { code: "task_undeliverable" ... }`, no chunks).
 
-- **Do not bind it to a waiting message.** An adapter that binds each reply to the oldest waiting message by
-  arrival order (the reference `channel-http` `TurnBinder`) must not let an unsolicited turn claim a message
-  the user just sent: decide by the `turn_id` you have already seen. The reference adapter exposes the Ends
-  it had no waiter for at `GET /unsolicited` (an unauthenticated test vehicle: never expose it).
+- **Do not bind it to a waiting message.** Bind replies to waiting messages by `idempotency_key`, so an
+  `ORIGIN_UNSOLICITED` Start never claims a message the user just sent (the reference `channel-http`
+  `TurnBinder` does this). The reference adapter exposes the Ends it had no waiter for at
+  `GET /unsolicited` (an unauthenticated test vehicle: never expose it).
 - **Route it by `conversation_ref`** (from the Start) to the conversation that started the task, in the
   adapter's own terms (the same Slack thread, the same chat).
 - **Order against user messages.** A follow-up never runs while the conversation has a running turn or a

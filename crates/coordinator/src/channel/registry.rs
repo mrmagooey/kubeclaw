@@ -652,6 +652,7 @@ mod tests {
             OutboundStart {
                 turn_id: "t1".to_string(),
                 conversation_ref: "conv-1".to_string(),
+                ..Default::default()
             },
         );
         assert_eq!(start_outcome, RouteOutcome::Delivered);

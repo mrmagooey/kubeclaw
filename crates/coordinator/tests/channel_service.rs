@@ -24,7 +24,7 @@ use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, Control, CoordinatorMsg, Features, Inbound,
-    OutboundEnd, OutboundStart, Register, SignedRequest,
+    OutboundEnd, OutboundOrigin, OutboundStart, Register, SignedRequest,
 };
 use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
@@ -1706,6 +1706,21 @@ async fn no_further_message_arrives(
     tokio::time::timeout(dur, stream.message()).await.is_err()
 }
 
+/// The explicit answer to a dropped replay (#14): a Start echoing the replay's own key (origin REPLY, not
+/// queued), then an End with `duplicate_delivery` on that Start's turn id.
+async fn expect_duplicate_pair(stream: &mut tonic::Streaming<CoordinatorMsg>, key: &str) {
+    let start = recv_start(stream).await;
+    assert_eq!(
+        start.idempotency_key, key,
+        "the Start echoes the replay's key"
+    );
+    assert_eq!(start.origin, OutboundOrigin::OriginReply as i32);
+    assert!(!start.queued);
+    let end = recv_end(stream).await;
+    assert_eq!(end.turn_id, start.turn_id, "the End is on the Start's turn");
+    assert_eq!(end.error.expect("coded").code, DUPLICATE_DELIVERY_CODE);
+}
+
 /// Row: the same `idempotency_key` delivered twice on a `none` channel
 /// starts exactly one turn -- the second delivery is acked by doing nothing
 /// further (M7). Control: two distinct keys each start their own turn, so
@@ -1754,9 +1769,10 @@ async fn the_same_idempotency_key_delivered_twice_starts_exactly_one_turn() {
     })
     .await
     .unwrap();
+    expect_duplicate_pair(&mut stream, "same-key").await;
     assert!(
         no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
-        "a duplicate delivery must be acked by doing nothing further -- no reject, no turn"
+        "a duplicate delivery gets exactly Start + End `duplicate_delivery` -- no turn, nothing more"
     );
     assert_eq!(
         user_message_count(&pool, "chan-dedupe", "conv-dup").await,
@@ -1886,30 +1902,26 @@ async fn two_concurrent_identical_deliveries_start_exactly_one_turn() {
         .unwrap();
     }
 
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let msg = stream
-                .message()
-                .await
-                .expect("stream must not error")
-                .expect("stream must not end before OutboundEnd");
-            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
-                return e;
-            }
-        }
-    })
-    .await
-    .expect("must receive a terminal message instead of hanging");
+    // The loser is answered Start + End `duplicate_delivery`; the winner runs. Their Ends may arrive in either order.
+    let (starts, ends) = collect(&mut stream, 2, 2).await;
+    assert!(starts.iter().all(|s| s.idempotency_key == "race-key"));
+    let (dup, won): (Vec<_>, Vec<_>) = ends.into_iter().partition(|e| {
+        e.error
+            .as_ref()
+            .is_some_and(|x| x.code == DUPLICATE_DELIVERY_CODE)
+    });
+    assert_eq!((dup.len(), won.len()), (1, 1));
     assert!(
-        first.error.is_none(),
+        won[0].error.is_none(),
         "the winner must succeed: {:?}",
-        first.error
+        won[0].error
     );
-    assert_eq!(first.text, "won the race");
+    assert_eq!(won[0].text, "won the race");
+    assert_ne!(dup[0].turn_id, won[0].turn_id);
 
     assert!(
         no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
-        "the loser of the race must be acked by doing nothing further, not a second reply"
+        "the loser gets only Start + End `duplicate_delivery`, not a second reply"
     );
     assert_eq!(
         user_message_count(&pool, "chan-race", "conv-race").await,
@@ -2140,6 +2152,7 @@ async fn a_turn_that_errors_never_releases_its_dedupe_key() {
     })
     .await
     .unwrap();
+    expect_duplicate_pair(&mut stream, "turn-err-key").await;
     assert!(
         no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
         "a redelivery of a key whose turn already started (and errored) must still be \
@@ -2464,7 +2477,7 @@ async fn the_per_owner_cap_and_the_key_cap_refuse_with_conversation_busy_and_rec
 }
 
 #[tokio::test]
-async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_terminal_end() {
+async fn duplicates_get_start_and_duplicate_end_and_never_hold_a_slot() {
     let (pool, _g) = test_pool().await;
     insert_channel(&pool, "chan-dup", "cred").await;
     link_identity_with_grants(&pool, "chan-dup", "alice-native", &[]).await;
@@ -2477,11 +2490,13 @@ async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_termin
         .await
         .unwrap();
 
-    // (1) An idle conversation + a recorded key: silent, no Start; the marker that follows
-    // IS the first message we see start.
+    // (1) An idle conversation + a recorded key: Start (the replay's key) + End `duplicate_delivery`;
+    // the marker that follows is the first turn that starts.
     send_in(&tx, dedupe_test_inbound("conv-1", "k-db", vec![])).await;
     send_in(&tx, dedupe_test_inbound("conv-1", "marker", vec![])).await;
+    expect_duplicate_pair(&mut stream, "k-db").await;
     let marker_start = recv_start(&mut stream).await;
+    assert_eq!(marker_start.idempotency_key, "marker");
     let snap = deps.turn_control.snapshot();
     assert_eq!(snap.len(), 1, "the DB duplicate never held a slot");
     assert_eq!(snap[0].turn_id, marker_start.turn_id);
@@ -2489,26 +2504,45 @@ async fn duplicates_are_silent_in_memory_and_a_queued_db_duplicate_gets_a_termin
     release.add_permits(1);
     assert!(recv_end(&mut stream).await.error.is_none());
 
-    // (2) In-memory duplicate of a RUNNING and of a QUEUED key: dropped silently.
+    // (2) In-memory duplicate of a RUNNING and of a QUEUED key: each answered Start + End.
     send_in(&tx, dedupe_test_inbound("conv-2", "r1", vec![])).await;
     send_in(&tx, dedupe_test_inbound("conv-2", "q1", vec![])).await;
     send_in(&tx, dedupe_test_inbound("conv-2", "r1", vec![])).await; // dup of running
     send_in(&tx, dedupe_test_inbound("conv-2", "q1", vec![])).await; // dup of queued
     send_in(&tx, dedupe_test_inbound("conv-2", "q2", vec![])).await; // positive control
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        ids.push(recv_start(&mut stream).await.turn_id);
-    }
+    let (starts, ends) = collect(&mut stream, 5, 2).await;
     let live: Vec<String> = deps
         .turn_control
         .snapshot()
         .into_iter()
         .map(|t| t.turn_id)
         .collect();
-    assert_eq!(live.len(), 3);
-    assert!(
-        ids.iter().all(|id| live.contains(id)),
-        "every Start that was sent belongs to an admitted turn: a duplicate emitted none"
+    assert_eq!(
+        live.len(),
+        3,
+        "r1, q1, q2 only: the duplicates hold no slot"
+    );
+    for e in &ends {
+        assert_eq!(
+            e.error.as_ref().expect("coded").code,
+            DUPLICATE_DELIVERY_CODE
+        );
+        assert!(!live.contains(&e.turn_id));
+        let s = starts
+            .iter()
+            .find(|s| s.turn_id == e.turn_id)
+            .expect("a Start per End");
+        assert!(s.idempotency_key == "r1" || s.idempotency_key == "q1");
+    }
+    let queued: Vec<&str> = starts
+        .iter()
+        .filter(|s| s.queued)
+        .map(|s| s.idempotency_key.as_str())
+        .collect();
+    assert_eq!(
+        queued,
+        vec!["q1", "q2"],
+        "behind the running r1, q1 and q2 are queued; r1 is not"
     );
     started.recv().await; // r1 (call #2)
 
@@ -2562,6 +2596,7 @@ async fn a_queued_message_is_not_recorded_seen_so_a_replay_after_a_restart_runs_
     let (tx2, mut stream2) = connect_and_register(addr2, "chan-restart", "cred").await;
     send_in(&tx2, dedupe_test_inbound("conv", "k1", vec![])).await; // started before: deduplicated
     send_in(&tx2, dedupe_test_inbound("conv", "k2", vec![])).await; // never started: runs
+    expect_duplicate_pair(&mut stream2, "k1").await;
     let end = recv_end(&mut stream2).await;
     assert_eq!(end.text, "replayed", "the replayed k2 ran");
     assert_eq!(
@@ -2865,6 +2900,7 @@ async fn cancel_ends_only_the_owners_turns_a_stranger_gets_nothing_to_cancel_and
     // (5) Positive control: alice's conversation works afterwards, and her replayed m2 is dropped.
     send_in(&tx, inbound_from("alice-native", "conv", "m2")).await; // a replay of a cancelled key
     send_in(&tx, inbound_from("alice-native", "conv", "after")).await;
+    expect_duplicate_pair(&mut stream, "m2").await;
     let after_start = recv_start(&mut stream).await;
     assert_eq!(started.recv().await, Some(3));
     release.add_permits(1);
@@ -3310,10 +3346,12 @@ async fn open_session_with(
 async fn a_good_register_is_answered_first_with_registered_carrying_the_session_terms() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-reg", "cred").await;
-    sqlx::query("UPDATE channel_instance SET config = '{\"room\":\"ops\"}'::jsonb WHERE id = 'chan-reg'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE channel_instance SET config = '{\"room\":\"ops\"}'::jsonb WHERE id = 'chan-reg'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let (_registry, addr) =
         spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
@@ -3415,7 +3453,144 @@ async fn a_client_loop_ignoring_unknown_variants_still_completes_a_turn() {
     ]]);
     let (_registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
     let (tx, mut stream) = open_session_with(addr, register_msg("chan-old"), "cred").await;
-    let end = send_inbound_and_await_end(&tx, &mut stream, test_inbound("alice-native", Vec::new()))
-        .await;
+    let end =
+        send_inbound_and_await_end(&tx, &mut stream, test_inbound("alice-native", Vec::new()))
+            .await;
     assert_eq!(end.text, "still works");
+}
+
+// ---------- OutboundStart correlation, dropped-replay End (#14, #29, #30, #44) ----------
+
+fn one_reply(text: &str) -> FakeLlm {
+    FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta(text.to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]])
+}
+
+#[tokio::test]
+async fn a_replys_start_echoes_the_inbounds_key_and_native_id_with_origin_reply() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-corr", "cred").await;
+    link_identity_with_grants(&pool, "chan-corr", "alice-native", &[]).await;
+    let (_registry, addr) = spawn_server(pool, one_reply("hi"), HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-corr", "cred").await;
+
+    let mut inbound = dedupe_test_inbound("conv-corr", "k-corr", vec![]);
+    inbound.native_message_id = "$evt-1".to_string();
+    send_in(&tx, inbound).await;
+    let start = recv_start(&mut stream).await;
+    assert_eq!(start.idempotency_key, "k-corr");
+    assert_eq!(start.native_message_id, "$evt-1");
+    assert_eq!(start.origin, OutboundOrigin::OriginReply as i32);
+    assert!(
+        !start.queued,
+        "an idle conversation runs at once: not queued"
+    );
+    assert_eq!(start.conversation_ref, "conv-corr");
+    let end = recv_end(&mut stream).await;
+    assert_eq!(end.turn_id, start.turn_id);
+    assert!(end.error.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_inbounds_start_still_carries_its_key_so_the_error_binds_to_it() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-refk", "cred").await;
+    // No identity link needed: a signed payload on a `none` channel is refused.
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-refk", "cred").await;
+    send_in(
+        &tx,
+        dedupe_test_inbound("conv-refk", "k-refused", b"unexpected".to_vec()),
+    )
+    .await;
+    let start = recv_start(&mut stream).await;
+    assert_eq!(start.idempotency_key, "k-refused");
+    assert_eq!(start.origin, OutboundOrigin::OriginReply as i32);
+    assert!(recv_end(&mut stream).await.error.is_some());
+}
+
+#[tokio::test]
+async fn a_message_waiting_behind_a_running_turn_gets_a_queued_start() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-q", "cred").await;
+    link_identity_with_grants(&pool, "chan-q", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (_deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-q", "cred").await;
+
+    send_in(&tx, dedupe_test_inbound("conv-q", "q-first", vec![])).await;
+    let first = recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1), "the first turn is running");
+    send_in(&tx, dedupe_test_inbound("conv-q", "q-second", vec![])).await;
+    let second = recv_start(&mut stream).await;
+
+    assert_eq!(
+        (first.idempotency_key.as_str(), first.queued),
+        ("q-first", false)
+    );
+    assert_eq!(
+        (second.idempotency_key.as_str(), second.queued),
+        ("q-second", true)
+    );
+    assert_eq!(second.origin, OutboundOrigin::OriginReply as i32);
+    release.add_permits(2);
+    recv_end(&mut stream).await;
+    recv_end(&mut stream).await;
+}
+
+/// A turn nobody sent an Inbound for (a scheduled or background follow-up) starts UNSOLICITED with an empty
+/// key and native id, so an adapter never binds it to a waiting request.
+#[tokio::test]
+async fn an_unsolicited_start_has_origin_unsolicited_and_empty_correlation_fields() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-unsol", "cred").await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (_tx, mut stream) = connect_and_register(addr, "chan-unsol", "cred").await;
+
+    let sink = kubeclaw_coordinator::channel::sink::RegistryOutboundSink::new(registry);
+    use kubeclaw_coordinator::turn::OutboundSink;
+    sink.bind_turn("turn-followup", "chan-unsol");
+    sink.send_start("turn-followup", "conv-x").await.unwrap();
+
+    let start = recv_start(&mut stream).await;
+    assert_eq!(start.turn_id, "turn-followup");
+    assert_eq!(start.origin, OutboundOrigin::OriginUnsolicited as i32);
+    assert_eq!(start.idempotency_key, "");
+    assert_eq!(start.native_message_id, "");
+    assert!(!start.queued);
+}
+
+/// Review Focus 5: a replay arriving on a NEW session for a key the coordinator already completed gets the
+/// Start + End `duplicate_delivery` pair (never silence), and the turn is not run again.
+#[tokio::test]
+async fn a_replay_on_a_new_session_of_a_completed_key_gets_the_pair_and_does_not_rerun() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-reconn", "cred").await;
+    link_identity_with_grants(&pool, "chan-reconn", "alice-native", &[]).await;
+    // One scripted reply: a re-run would exhaust the script and surface as an error End.
+    let (_registry, addr) =
+        spawn_server(pool.clone(), one_reply("once"), HashMap::new(), None).await;
+
+    let (tx1, mut stream1) = connect_and_register(addr, "chan-reconn", "cred").await;
+    send_in(&tx1, dedupe_test_inbound("conv-r", "k-reconn", vec![])).await;
+    let s1 = recv_start(&mut stream1).await;
+    let e1 = recv_end(&mut stream1).await;
+    assert_eq!(
+        (s1.idempotency_key.as_str(), e1.text.as_str()),
+        ("k-reconn", "once")
+    );
+    drop(tx1);
+    drop(stream1);
+
+    let (tx2, mut stream2) = connect_and_register(addr, "chan-reconn", "cred").await;
+    send_in(&tx2, dedupe_test_inbound("conv-r", "k-reconn", vec![])).await;
+    expect_duplicate_pair(&mut stream2, "k-reconn").await;
+    assert!(no_further_message_arrives(&mut stream2, Duration::from_secs(2)).await);
+    assert_eq!(user_message_count(&pool, "chan-reconn", "conv-r").await, 1);
 }

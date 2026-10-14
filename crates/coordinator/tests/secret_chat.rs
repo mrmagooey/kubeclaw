@@ -684,7 +684,12 @@ async fn a_duplicate_delivery_stores_once() {
     assert!(first.error.is_none());
     h.send(H::inb(NATIVE, "c1", "dup", "/secret acme sk-1"))
         .await;
-    // The duplicate is dropped in silence (like any dedupe); a following normal message is answered.
+    // The duplicate gets Start + End `duplicate_delivery` (and stores nothing); a following normal message is answered.
+    let (_, dup) = h.next().await;
+    assert_eq!(
+        dup.error.as_ref().expect("coded").code,
+        "duplicate_delivery"
+    );
     let next = h.say(NATIVE, "c1", "k9", "hello").await;
     assert_eq!(next.text, "ok");
     assert_eq!(h.writer.calls.lock().unwrap().len(), 1);

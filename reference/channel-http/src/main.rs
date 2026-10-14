@@ -7,7 +7,7 @@ use axum::{
 };
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -71,7 +71,8 @@ impl Config {
                 .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
             instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
                 .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
-            channel_type: std::env::var("KUBECLAW_CHANNEL_TYPE").unwrap_or_else(|_| "http".to_string()),
+            channel_type: std::env::var("KUBECLAW_CHANNEL_TYPE")
+                .unwrap_or_else(|_| "http".to_string()),
             credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
                 .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
@@ -457,18 +458,18 @@ impl From<&Config> for Declared {
     }
 }
 
-/// Binds a coordinator turn_id to the HTTP request that triggered it. The
-/// coordinator may answer with OutboundStart -> N x OutboundChunk ->
-/// OutboundEnd, or with a bare OutboundEnd (S6.1: a non-streaming reply is
-/// one buffered OutboundEnd). Either way the *first* message carrying a given
-/// turn_id claims the oldest still-unbound waiter.
-// ponytail: single global FIFO queue assumes the coordinator answers turns
-// in the order Inbound was sent -- true for one bidi stream serving one
-// channel instance. Upgrade to conversation_ref-keyed binding if the
-// coordinator ever pipelines turns out of order.
+/// Binds a coordinator turn_id to the HTTP request that triggered it. The coordinator answers each Inbound with an
+/// OutboundStart (echoing the Inbound's `idempotency_key`, origin REPLY) -> N x OutboundChunk -> OutboundEnd, so a
+/// reply is bound to its waiting request BY KEY, never by arrival order. A Start with origin UNSOLICITED (a task
+/// follow-up, a scheduled turn) never claims a waiter: its turn is remembered as unclaimed and its End is recorded.
+/// Only a Start with origin UNSPECIFIED (a coordinator that predates the field) or a message for a turn whose Start
+/// was never seen falls back to the legacy rule of claiming the oldest waiter.
 #[derive(Default)]
 struct TurnBinder {
-    waiting: Mutex<VecDeque<mpsc::Sender<TurnEvent>>>,
+    /// Requests awaiting their reply, oldest first, with the idempotency_key each sent.
+    waiting: Mutex<VecDeque<(String, mpsc::Sender<TurnEvent>)>>,
+    /// Turns whose Start was seen but matched no waiter (UNSOLICITED, or a REPLY whose request is gone).
+    unclaimed: Mutex<HashSet<String>>,
     bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
     unsolicited: Mutex<VecDeque<Unsolicited>>,
 }
@@ -487,18 +488,64 @@ struct Unsolicited {
 }
 
 impl TurnBinder {
-    fn register_waiter(&self, tx: mpsc::Sender<TurnEvent>) {
-        self.waiting.lock().unwrap().push_back(tx);
+    fn register_waiter(&self, idempotency_key: &str, tx: mpsc::Sender<TurnEvent>) {
+        self.waiting
+            .lock()
+            .unwrap()
+            .push_back((idempotency_key.to_string(), tx));
     }
 
+    /// Handles an `OutboundStart`: a REPLY binds `turn_id` to the waiter that sent `idempotency_key`; an
+    /// UNSOLICITED one (or a REPLY matching no waiter) binds nothing and marks the turn unclaimed.
+    fn on_start(&self, turn_id: &str, idempotency_key: &str, origin: i32) {
+        use kubeclaw_proto::channel::OutboundOrigin;
+        if origin == OutboundOrigin::OriginUnspecified as i32 {
+            // Legacy coordinator: no correlation fields, arrival order is all there is.
+            self.resolve(turn_id);
+            return;
+        }
+        let mut bound = self.bound.lock().unwrap();
+        if bound.contains_key(turn_id) {
+            return;
+        }
+        let claimed = if origin == OutboundOrigin::OriginReply as i32 && !idempotency_key.is_empty()
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting
+                .iter()
+                .position(|(k, _)| k == idempotency_key)
+                .and_then(|i| waiting.remove(i))
+        } else {
+            None
+        };
+        match claimed {
+            Some((_, tx)) => {
+                bound.insert(turn_id.to_string(), tx);
+            }
+            None => {
+                self.unclaimed.lock().unwrap().insert(turn_id.to_string());
+            }
+        }
+    }
+
+    /// The waiter bound to `turn_id`. An unclaimed turn resolves to nothing. A turn never announced by a Start
+    /// (a coordinator that sends a bare End) falls back to claiming the oldest waiter.
     fn resolve(&self, turn_id: &str) -> Option<mpsc::Sender<TurnEvent>> {
         let mut bound = self.bound.lock().unwrap();
         if let Some(tx) = bound.get(turn_id) {
             return Some(tx.clone());
         }
-        let tx = self.waiting.lock().unwrap().pop_front()?;
+        if self.unclaimed.lock().unwrap().contains(turn_id) {
+            return None;
+        }
+        let (_, tx) = self.waiting.lock().unwrap().pop_front()?;
         bound.insert(turn_id.to_string(), tx.clone());
         Some(tx)
+    }
+
+    /// Forgets an unclaimed turn once its End has been handled.
+    fn forget_unclaimed(&self, turn_id: &str) {
+        self.unclaimed.lock().unwrap().remove(turn_id);
     }
 
     fn record_unsolicited(&self, turn_id: String, text: String, error: Option<String>) {
@@ -524,7 +571,10 @@ impl TurnBinder {
     /// Removes a waiter that will never be served (a `POST /cancel` that timed out), so a stale
     /// entry cannot claim a LATER turn's first message from the FIFO.
     fn forget_waiter(&self, tx: &mpsc::Sender<TurnEvent>) {
-        self.waiting.lock().unwrap().retain(|w| !w.same_channel(tx));
+        self.waiting
+            .lock()
+            .unwrap()
+            .retain(|(_, w)| !w.same_channel(tx));
     }
 }
 
@@ -568,13 +618,13 @@ async fn post_cancel(
     Json(req): Json<CancelRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
-    state.turns.register_waiter(tx.clone());
+    let cancel = build_cancel(&req.conversation, &req.user);
+    state
+        .turns
+        .register_waiter(&cancel.idempotency_key, tx.clone());
     state
         .outbox_tx
-        .send(Outbox::Inbound(Box::new(build_cancel(
-            &req.conversation,
-            &req.user,
-        ))))
+        .send(Outbox::Inbound(Box::new(cancel)))
         .await
         .map_err(|_| {
             state.turns.forget_waiter(&tx);
@@ -735,7 +785,7 @@ async fn post_message(
     }
 
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
-    state.turns.register_waiter(tx);
+    state.turns.register_waiter(&req.idempotency_key, tx);
 
     let inbound = build_inbound(
         &req.conversation,
@@ -844,7 +894,7 @@ async fn post_message(
 async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
-            turns.resolve(&s.turn_id);
+            turns.on_start(&s.turn_id, &s.idempotency_key, s.origin);
         }
         Some(coordinator_msg::Payload::OutboundChunk(c)) => {
             if let Some(tx) = turns.resolve(&c.turn_id) {
@@ -874,6 +924,7 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                     })
                     .await;
             } else {
+                turns.forget_unclaimed(&e.turn_id);
                 turns.record_unsolicited(e.turn_id, e.text, error);
             }
         }
@@ -1062,13 +1113,13 @@ mod tests {
         let (tx2, _rx2) = mpsc::channel::<TurnEvent>(1);
         // Positive control: without forgetting, the FIFO head claims the first message.
         let kept = TurnBinder::default();
-        kept.register_waiter(tx1.clone());
-        kept.register_waiter(tx2.clone());
+        kept.register_waiter("k1", tx1.clone());
+        kept.register_waiter("k2", tx2.clone());
         assert!(kept.resolve("t").unwrap().same_channel(&tx1));
         // A waiter that will never be served (a cancel that timed out) is removed.
         let binder = TurnBinder::default();
-        binder.register_waiter(tx1.clone());
-        binder.register_waiter(tx2.clone());
+        binder.register_waiter("k1", tx1.clone());
+        binder.register_waiter("k2", tx2.clone());
         binder.forget_waiter(&tx1);
         assert!(binder.resolve("t").unwrap().same_channel(&tx2));
     }
@@ -1662,7 +1713,7 @@ mod tests {
     fn turn_binder_binds_on_first_sight_regardless_of_message_kind() {
         let binder = TurnBinder::default();
         let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
-        binder.register_waiter(tx);
+        binder.register_waiter("k", tx);
         // Simulates a coordinator that skips OutboundStart and sends only
         // OutboundEnd: the first sighting of "turn-9" must still claim the
         // sole registered waiter.
@@ -1777,7 +1828,7 @@ mod tests {
         ] {
             let binder = TurnBinder::default();
             let (tx, mut rx) = mpsc::channel(4);
-            binder.register_waiter(tx);
+            binder.register_waiter("k", tx);
             dispatch(end(), &binder, &declared).await;
             match rx.recv().await {
                 Some(TurnEvent::Done {
@@ -1870,7 +1921,7 @@ mod tests {
         );
         // Positive control: with a waiter registered the End goes to the waiter and is NOT recorded.
         let (tx, mut rx) = mpsc::channel(4);
-        binder.register_waiter(tx);
+        binder.register_waiter("k", tx);
         dispatch(end_msg("t-asked", "answer"), &binder, &declared).await;
         assert!(matches!(rx.recv().await, Some(TurnEvent::Done { .. })));
         assert_eq!(
@@ -1915,6 +1966,140 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({"ends": [{"turn_id": "t-1", "text": "hello", "error": "boom"}]})
+        );
+    }
+
+    // ---- #14: bind replies by idempotency_key, never by arrival order ----
+
+    fn start_msg(
+        turn: &str,
+        key: &str,
+        origin: kubeclaw_proto::channel::OutboundOrigin,
+    ) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundStart(
+                kubeclaw_proto::channel::OutboundStart {
+                    turn_id: turn.into(),
+                    conversation_ref: "c".into(),
+                    idempotency_key: key.into(),
+                    origin: origin as i32,
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn replies_bind_to_the_request_with_their_key_even_when_they_arrive_out_of_order() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        binder.register_waiter("key-a", tx_a);
+        binder.register_waiter("key-b", tx_b);
+        // B's turn is announced first: arrival order would hand it to A.
+        dispatch(start_msg("t-b", "key-b", OriginReply), &binder, &declared).await;
+        dispatch(start_msg("t-a", "key-a", OriginReply), &binder, &declared).await;
+        dispatch(end_msg("t-b", "for b"), &binder, &declared).await;
+        dispatch(end_msg("t-a", "for a"), &binder, &declared).await;
+        match rx_a.recv().await {
+            Some(TurnEvent::Done { text, .. }) => assert_eq!(text, "for a"),
+            _ => panic!("A expected its own reply"),
+        }
+        match rx_b.recv().await {
+            Some(TurnEvent::Done { text, .. }) => assert_eq!(text, "for b"),
+            _ => panic!("B expected its own reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsolicited_start_never_claims_a_waiting_request() {
+        use kubeclaw_proto::channel::OutboundOrigin::{OriginReply, OriginUnsolicited};
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        binder.register_waiter("key-a", tx);
+        // A follow-up arrives while A's request is still waiting: it must not steal A's slot.
+        dispatch(
+            start_msg("t-followup", "", OriginUnsolicited),
+            &binder,
+            &declared,
+        )
+        .await;
+        dispatch(
+            end_msg("t-followup", "background result"),
+            &binder,
+            &declared,
+        )
+        .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the waiter was not given the follow-up"
+        );
+        let seen = binder.unsolicited_snapshot();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].text, "background result");
+        // The waiter is still there for its real reply.
+        dispatch(start_msg("t-a", "key-a", OriginReply), &binder, &declared).await;
+        dispatch(end_msg("t-a", "answer"), &binder, &declared).await;
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Done { text, .. }) if text == "answer"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_replays_start_and_end_reach_the_request_that_sent_that_key() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        binder.register_waiter("replayed", tx);
+        dispatch(
+            start_msg("t-dup", "replayed", OriginReply),
+            &binder,
+            &declared,
+        )
+        .await;
+        let end = CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: "t-dup".into(),
+                    error: Some(kubeclaw_proto::channel::Error {
+                        code: "duplicate_delivery".into(),
+                        message: "duplicate delivery ignored".into(),
+                    }),
+                    ..Default::default()
+                },
+            )),
+        };
+        dispatch(end, &binder, &declared).await;
+        match rx.recv().await {
+            Some(TurnEvent::Done { error, .. }) => {
+                assert!(error.expect("error").contains("duplicate_delivery"))
+            }
+            _ => panic!("expected Done"),
+        }
+    }
+
+    #[test]
+    fn a_reply_start_with_no_matching_waiter_claims_nobody_elses() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel::<TurnEvent>(1);
+        binder.register_waiter("key-a", tx);
+        binder.on_start("t-x", "key-other", OriginReply as i32);
+        assert!(binder.resolve("t-x").is_none());
+        assert!(
+            binder.resolve("t-y").is_some(),
+            "key-a's waiter is untouched (legacy bare-End fallback)"
         );
     }
 }

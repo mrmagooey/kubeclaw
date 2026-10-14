@@ -314,3 +314,43 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
     )?;
     Ok(())
 }
+
+/// #14: replies are bound to their requests by `idempotency_key` (OutboundStart echoes it), so two users'
+/// concurrent requests each get their own reply even though they finish out of order: B's quick reply arrives
+/// while A's long tool turn is still running, and neither body carries the other's text.
+#[test]
+fn two_concurrent_users_replies_are_delivered_to_the_right_requests() -> Result<()> {
+    let _ring = shared_ring();
+    let env = env()?;
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    turn_control_configured(&admin)?;
+    let conv_a = unique("conv-corr-a");
+    let conv_b = unique("conv-corr-b");
+    let before = job_names()?;
+
+    let a = env
+        .adapter
+        .say_in_background(NATIVE_USER, &conv_a, LONG_TOOL, &unique("k-ca"));
+    wait_for_new_job(&before, Duration::from_secs(90))?; // A is running, blocked in its tool
+    let b_text = unique("beta");
+    let b = env.adapter.say(
+        STRANGER,
+        &conv_b,
+        &format!("hello {b_text}"),
+        &unique("k-cb"),
+    )?;
+    assert!(
+        !a.is_finished(),
+        "A's 10 s tool was still running when B finished (if not, the cluster is too slow for this test)"
+    );
+    assert!(
+        b.contains(&b_text),
+        "B's reply must answer B's own message, not A's: {b}"
+    );
+    assert!(!b.contains("tool result"), "B received A's reply: {b}");
+
+    let a_text = join_text(a)?;
+    assert!(a_text.contains("tool result"), "{a_text}");
+    assert!(!a_text.contains(&b_text), "A received B's reply: {a_text}");
+    Ok(())
+}

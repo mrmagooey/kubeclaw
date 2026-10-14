@@ -195,6 +195,7 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
         .send(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
             turn_id: "turn-1".to_string(),
             conversation_ref: inbound1.conversation_ref.clone(),
+            ..Default::default()
         })))
         .await
         .unwrap();
@@ -233,6 +234,7 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
         .send(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
             turn_id: "turn-2".to_string(),
             conversation_ref: inbound2.conversation_ref.clone(),
+            ..Default::default()
         })))
         .await
         .unwrap();

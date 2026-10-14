@@ -277,8 +277,8 @@ fn build_registered(
     config: &serde_json::Value,
 ) -> CoordinatorMsg {
     CoordinatorMsg {
-        payload: Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(
-            Registered {
+        payload: Some(
+            kubeclaw_proto::channel::coordinator_msg::Payload::Registered(Registered {
                 instance_id: instance_id.to_string(),
                 verification: verification.to_string(),
                 effective_features: Some(features),
@@ -289,8 +289,8 @@ fn build_registered(
                 }),
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 config_json: config.to_string(),
-            },
-        )),
+            }),
+        ),
     }
 }
 
@@ -354,16 +354,20 @@ async fn handle_connection_body(
             let features = register.features.unwrap_or_default();
             // Checked only AFTER the credential matched, so an unauthenticated
             // caller cannot probe an instance's type or config.
-            let registered =
-                match registered_frame(&deps.pool, &register.instance_id, &register.channel_type, features)
-                    .await
-                {
-                    Ok(frame) => frame,
-                    Err(status) => {
-                        let _ = tx.send(Err(status)).await;
-                        return;
-                    }
-                };
+            let registered = match registered_frame(
+                &deps.pool,
+                &register.instance_id,
+                &register.channel_type,
+                features,
+            )
+            .await
+            {
+                Ok(frame) => frame,
+                Err(status) => {
+                    let _ = tx.send(Err(status)).await;
+                    return;
+                }
+            };
             tracing::info!(
                 instance_id = %register.instance_id,
                 version = %register.version,
@@ -387,7 +391,9 @@ async fn handle_connection_body(
             // status, which reconnect loops treat as "retry immediately" (see above).
             tracing::warn!("rejecting Session: first frame was not Register");
             let _ = tx
-                .send(Err(Status::invalid_argument("first frame must be Register")))
+                .send(Err(Status::invalid_argument(
+                    "first frame must be Register",
+                )))
                 .await;
             return;
         }
@@ -1052,6 +1058,30 @@ async fn respond(
     }
 }
 
+/// The explicit answer to a replayed delivery the coordinator drops: a Start carrying the replay's own
+/// `idempotency_key` (origin REPLY), then an End with `duplicate_delivery`. `OutboundEnd` has no key field, so the
+/// Start is what lets the adapter tie the End to the message it re-sent. The turn is never run.
+async fn respond_duplicate(
+    sink: &RegistryOutboundSink,
+    instance_id: &str,
+    turn_id: &str,
+    conversation_ref: &str,
+    bound: &AtomicBool,
+) {
+    respond(
+        sink,
+        instance_id,
+        turn_id,
+        conversation_ref,
+        bound,
+        Reply::Error {
+            code: DUPLICATE_DELIVERY_CODE,
+            message: DUPLICATE_DELIVERY_MESSAGE,
+        },
+    )
+    .await;
+}
+
 /// Spec R6 step: records the dedupe key as seen. `Proceed` also when there is no key.
 enum Seen {
     Proceed,
@@ -1098,6 +1128,12 @@ async fn handle_inbound(
     let instance_id = origin.instance_id.clone();
     let turn_id = uuid::Uuid::new_v4().to_string();
     let bound = Arc::new(AtomicBool::new(false));
+    // Every Start this Inbound's turn emits echoes the Inbound's own key and native id (set before `prepare`, which
+    // may scrub the Inbound), so the adapter can bind a reply by key instead of by arrival order.
+    sink.set_start_meta(
+        &turn_id,
+        sink::StartMeta::reply(&inbound.idempotency_key, &inbound.native_message_id),
+    );
 
     let result = AssertUnwindSafe(handle_inbound_body(
         deps,
@@ -1132,6 +1168,7 @@ async fn handle_inbound(
                 .await;
         }
     }
+    sink.forget_turn(&turn_id);
 }
 
 async fn handle_inbound_body(
@@ -1231,9 +1268,13 @@ async fn handle_inbound_body(
             return;
         }
         Admit::LinkCode(attempt) => {
-            // Sequenced, after record_seen on the message's own idempotency key (a duplicate delivery gets the usual silence).
+            // Sequenced, after record_seen on the message's own idempotency key (a duplicate delivery gets Start + End `duplicate_delivery`).
             match record_seen(&deps, &instance_id, &attempt.idem).await {
-                Seen::Duplicate => return,
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
+                        .await;
+                    return;
+                }
                 Seen::Failed => {
                     respond(
                         &sink,
@@ -1279,9 +1320,13 @@ async fn handle_inbound_body(
             return;
         }
         Admit::Secret(attempt) => {
-            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets the usual silence).
+            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets Start + End `duplicate_delivery`).
             match record_seen(&deps, &instance_id, &attempt.idem).await {
-                Seen::Duplicate => return,
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
+                        .await;
+                    return;
+                }
                 Seen::Failed => {
                     respond(
                         &sink,
@@ -1350,13 +1395,14 @@ async fn handle_inbound_body(
         idempotency_key: m.idem.clone(),
     };
     match deps.turn_control.enter(key, admission) {
-        // Dropped before any Start exists: silent, exactly like a DB duplicate (spec D3).
+        // Dropped before any turn exists (spec D3), but answered: Start (with the replay's key) + End `duplicate_delivery`.
         Entered::Duplicate => {
             tracing::debug!(
                 instance_id = %instance_id,
                 conversation_ref = ?conversation_ref,
                 "dropping an inbound whose idempotency key is already running or queued"
             );
+            respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
         }
         Entered::Shutdown => {
             // The coordinator is shutting down: nothing new is admitted (generic wire text).
@@ -1395,8 +1441,10 @@ async fn handle_inbound_body(
             .await;
         }
         Entered::Running(guard) => match record_seen(&deps, &instance_id, &m.idem).await {
-            // The key was recorded by an earlier delivery: silent, no Start (spec R6).
-            Seen::Duplicate => {}
+            // The key was recorded by an earlier delivery (spec R6): answered with Start + End `duplicate_delivery`.
+            Seen::Duplicate => {
+                respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+            }
             Seen::Failed => {
                 respond(
                     &sink,
@@ -1427,6 +1475,7 @@ async fn handle_inbound_body(
             }
         },
         Entered::Queued(waiter) => {
+            sink.mark_queued(&turn_id);
             accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
             drop(slot);
             // DEQUEUE: wait for the slot (FIFO).
@@ -2319,8 +2368,14 @@ mod registered_tests {
         assert_eq!(r.verification, "oidc_jwt");
         assert_eq!(r.effective_features, Some(features));
         let l = r.limits.unwrap();
-        assert_eq!(l.max_attachment_bytes as usize, crate::blob::MAX_ATTACHMENT_BYTES);
-        assert_eq!(l.outbound_buffer_frames as usize, registry::MAX_PENDING_PER_INSTANCE);
+        assert_eq!(
+            l.max_attachment_bytes as usize,
+            crate::blob::MAX_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            l.outbound_buffer_frames as usize,
+            registry::MAX_PENDING_PER_INSTANCE
+        );
         assert_eq!(r.config_json, r#"{"a":1}"#);
         assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
     }

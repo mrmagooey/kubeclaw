@@ -240,6 +240,34 @@ impl H {
         .expect("no OutboundEnd within 10 s")
     }
 
+    /// A replay the coordinator drops is answered with Start (origin REPLY) + End `duplicate_delivery` on its turn, and
+    /// nothing more: no turn ran, no other reply.
+    pub async fn expect_duplicate(&mut self, d: Duration) {
+        let start = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let m = self
+                    .stream
+                    .message()
+                    .await
+                    .expect("stream must not error")
+                    .expect("stream must not end");
+                if let Some(coordinator_msg::Payload::OutboundStart(s)) = m.payload {
+                    return s;
+                }
+            }
+        })
+        .await
+        .expect("no OutboundStart for the replay within 10 s");
+        assert_eq!(
+            start.origin,
+            kubeclaw_proto::channel::OutboundOrigin::OriginReply as i32
+        );
+        let end = self.end().await;
+        assert_eq!(end.turn_id, start.turn_id);
+        assert_eq!(end.error.expect("coded").code, "duplicate_delivery");
+        self.expect_silence(d).await;
+    }
+
     /// Proves ABSENCE: nothing at all (no Start, no End) arrives within `d`. Callers pair it with a positive control.
     pub async fn expect_silence(&mut self, d: Duration) {
         match tokio::time::timeout(d, self.stream.message()).await {
@@ -360,7 +388,10 @@ async fn connect(
     let mut stream = client.session(req).await.unwrap().into_inner();
     // A good Register is answered with `Registered` first; consume it so callers see only turn frames.
     let first = stream.message().await.unwrap().expect("Registered");
-    assert!(matches!(first.payload, Some(coordinator_msg::Payload::Registered(_))));
+    assert!(matches!(
+        first.payload,
+        Some(coordinator_msg::Payload::Registered(_))
+    ));
     (tx, stream)
 }
 
@@ -434,7 +465,7 @@ async fn a_duplicate_delivery_on_an_attested_channel_starts_exactly_one_turn() {
     h.send(H::inb(ACI_A, "c-dup", "same", "hi")).await;
     assert!(h.end().await.error.is_none());
     h.send(H::inb(ACI_A, "c-dup", "same", "hi")).await;
-    h.expect_silence(Duration::from_millis(800)).await;
+    h.expect_duplicate(Duration::from_millis(800)).await;
     assert_eq!(
         h.user_messages("c-dup").await,
         1,
@@ -1067,11 +1098,11 @@ async fn redelivery_of_the_code_and_of_yes_produces_no_second_reply() {
     h.send(dm(ACI_A, "dm-1", "same-code", &code)).await;
     assert!(h.end().await.text.starts_with("This will link"));
     h.send(dm(ACI_A, "dm-1", "same-code", &code)).await; // at-least-once redelivery, same idempotency key
-    h.expect_silence(Duration::from_millis(600)).await;
+    h.expect_duplicate(Duration::from_millis(600)).await;
     h.send(dm(ACI_A, "dm-1", "same-yes", "YES")).await;
     assert_eq!(h.end().await.text, "This account is now linked.");
     h.send(dm(ACI_A, "dm-1", "same-yes", "YES")).await;
-    h.expect_silence(Duration::from_millis(600)).await; // no spurious link_code_refused after a success
+    h.expect_duplicate(Duration::from_millis(600)).await; // no spurious link_code_refused after a success
     assert_eq!(link_count(&h).await, 1);
 }
 
