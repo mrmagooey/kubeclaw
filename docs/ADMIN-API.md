@@ -510,7 +510,11 @@ Headers (the same credential check as the gRPC `Session`):
 - `x-kubeclaw-channel-credential: <the instance's channel credential>`
 - `x-kubeclaw-channel-instance: <the instance id>`
 
-Body (optional): `{"ttl_secs": n}`, 1 to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`; omitted or empty means the maximum.
+Body (optional): `{"ttl_secs": n, "entries": ["..."]}`. `ttl_secs` is 1 to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`; omitted
+means the maximum. `entries` is a non-empty, duplicate-free subset of the channel type's `allowed_entries`; omitted means
+all of them. An entry outside the set is `400 invalid_entries` with `field: "entries"`. Renewal does not remember how the
+original token was minted: an adapter whose token was minted narrow must pass the same `entries` when it renews, or the
+renewed token names every allowed entry.
 
 Response `200 {"token": "...", "expires_at": <unix seconds>}`. The token is for **that instance only**
 (`workload` and `principal` are the instance id) and names the entries in its channel type's `allowed_entries`; the

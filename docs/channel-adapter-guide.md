@@ -520,11 +520,13 @@ x-kubeclaw-channel-credential: <your channel credential>
 x-kubeclaw-channel-instance:   <your instance id>
 Content-Type: application/json            (body optional)
 
-{"ttl_secs": 3600}                        (optional; 1 to the maximum, default the maximum)
+{"ttl_secs": 3600, "entries": ["..."]}    (both optional; ttl 1 to the maximum, default the maximum;
+                                           entries a non-empty subset of allowed_entries, default all of them)
 ```
 
-`200 {"token": "...", "expires_at": <unix seconds>}`. The token is for your instance only, with the entries your channel
-type's `allowed_entries` names. A wrong or missing credential is `401`; a `ttl_secs` above the maximum is `400` naming
+`200 {"token": "...", "expires_at": <unix seconds>}`. The token is for your instance only, with the entries you ask for in
+`entries` (a subset of your channel type's `allowed_entries`) or, if you omit it, all of them. Renewal does not remember
+how the original was minted: if yours was minted narrow, pass the same `entries` every time. A wrong or missing credential is `401`; a `ttl_secs` above the maximum is `400` naming
 `ttl_secs`. Renew at about 80% of the lifetime (`expires_at` minus now, times 0.8), swap the token in memory or in the
 file your adapter reads, and let connections already open finish: a token is checked when a tunnel is opened, so an
 established tunnel is not cut when its token expires. On a `401`, do not retry in a tight loop: the credential was

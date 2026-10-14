@@ -1499,3 +1499,72 @@ async fn renewal_refuses_ttl_over_max_and_junk_bodies_and_is_503_when_minting_is
     .await;
     assert_eq!(r.status(), 503);
 }
+
+#[tokio::test]
+async fn renewal_honours_an_entries_subset_and_refuses_anything_outside_the_allowed_set() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "tunnel-echo-2"]).await;
+    set_instance_credential(&pool, "channel-local-1", "cred-one").await;
+    let keyring = KeyRing::generate("k1");
+    let base = spawn_blob_server_with_minting(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo"), tunnel_entry("tunnel-echo-2")],
+        },
+        keyring.clone(),
+        3600,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let go = |body: serde_json::Value| {
+        renew(
+            &client,
+            &base,
+            Some("channel-local-1"),
+            Some("cred-one"),
+            Some(body),
+        )
+    };
+
+    let r = go(serde_json::json!({"entries": ["tunnel-echo-2"]})).await;
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    let claims = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        claims.creds,
+        vec!["tunnel-echo-2".to_string()],
+        "the subset, not the full set"
+    );
+
+    // Control: no entries means every allowed entry.
+    let r = renew(
+        &client,
+        &base,
+        Some("channel-local-1"),
+        Some("cred-one"),
+        None,
+    )
+    .await;
+    let body: serde_json::Value = r.json().await.unwrap();
+    let claims = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        claims.creds,
+        vec!["tunnel-echo".to_string(), "tunnel-echo-2".to_string()]
+    );
+
+    for bad in [
+        serde_json::json!({"entries": ["tunnel-echo", "not-allowed"]}),
+        serde_json::json!({"entries": ["not-allowed"]}),
+        serde_json::json!({"entries": []}),
+        serde_json::json!({"entries": ["tunnel-echo", "tunnel-echo"]}),
+    ] {
+        let r = go(bad.clone()).await;
+        assert_eq!(r.status(), 400, "{bad}");
+        let b: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(b["field"], "entries", "{b}");
+    }
+}

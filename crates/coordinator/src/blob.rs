@@ -418,12 +418,15 @@ const MAX_RENEW_BODY_BYTES: usize = 1024;
 struct RenewRequest {
     #[serde(default)]
     ttl_secs: Option<u64>,
+    /// A narrower token: a non-empty, duplicate-free subset of the channel type's `allowed_entries`. Absent means all.
+    #[serde(default)]
+    entries: Option<Vec<String>>,
 }
 
 /// `POST /v1/channel-token`: a channel adapter renews its own tunnel/broker token. Authenticated exactly like the
 /// gRPC `Session` (`x-kubeclaw-channel-credential`, checked by `verify_channel_credential`) plus the instance it
 /// claims (`x-kubeclaw-channel-instance`); mints for THAT instance only, with the entries its channel type's
-/// `allowed_entries` names. Body (optional): `{"ttl_secs": n}`, 1..=max, default the max. Response:
+/// `allowed_entries` names. Body (optional): `{"ttl_secs": n, "entries": [..]}`: ttl 1..=max (default the max); entries a non-empty subset of allowed_entries (default all). Response:
 /// `{"token", "expires_at"}`.
 async fn renew_channel_token(
     State(state): State<Arc<BlobState>>,
@@ -464,7 +467,10 @@ async fn renew_channel_token(
             AdminError::bad_request("invalid_body", "request body too large or unreadable")
         })?;
     let req: RenewRequest = if raw.iter().all(u8::is_ascii_whitespace) {
-        RenewRequest { ttl_secs: None }
+        RenewRequest {
+            ttl_secs: None,
+            entries: None,
+        }
     } else {
         serde_json::from_slice(&raw).map_err(|_| {
             AdminError::bad_request(
@@ -490,12 +496,41 @@ async fn renew_channel_token(
             "this channel type has an empty allowed_entries -- nothing to mint",
         ));
     }
+    let requested: Vec<String> = match req.entries {
+        None => manifest.allowed_entries.clone(),
+        Some(entries) => {
+            let bad =
+                |msg: String| AdminError::bad_request("invalid_entries", msg).with_field("entries");
+            if entries.is_empty() {
+                return Err(bad(
+                    "entries must not be an empty list -- omit it to renew every allowed entry"
+                        .into(),
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            if let Some(dup) = entries.iter().find(|e| !seen.insert(e.as_str())) {
+                return Err(bad(format!(
+                    "entries must not contain a duplicate id: {dup:?}"
+                )));
+            }
+            let outside: Vec<&String> = entries
+                .iter()
+                .filter(|e| !manifest.allowed_entries.contains(e))
+                .collect();
+            if !outside.is_empty() {
+                return Err(bad(format!(
+                    "entries outside this channel type's allowed_entries: {outside:?}"
+                )));
+            }
+            entries
+        }
+    };
     // Principal label: the instance id (the adapter holds no admin identity; the audit row's `via` names it too).
     let token = crate::admin::mint_for_entries(
         &minting.keyring,
         &minting.catalog,
         &manifest,
-        &manifest.allowed_entries,
+        &requested,
         instance_id,
         instance_id,
         ttl,
