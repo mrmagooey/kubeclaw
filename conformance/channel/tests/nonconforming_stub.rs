@@ -9,7 +9,9 @@
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
-use kubeclaw_conformance_channel::{run_channel_suite_on, CANCEL_CONTROL, NATIVE_IDENTITY};
+use kubeclaw_conformance_channel::{
+    run_channel_suite_with, Scheme, CANCEL_CONTROL, NATIVE_IDENTITY,
+};
 use tokio::process::Command;
 
 /// Runs the real harness against the stub in `mode` (None = the default message violation).
@@ -21,7 +23,12 @@ async fn run_stub(mode: Option<&str>) -> kubeclaw_conformance_channel::Conforman
     let harness_addr = harness_listener
         .local_addr()
         .expect("listener has a local addr");
-    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+    let suite = tokio::spawn(run_channel_suite_with(
+        harness_listener,
+        Scheme::None,
+        // The stub sends its own messages; there is nothing for the harness to trigger.
+        |_step| async { false },
+    ));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut cmd = Command::new(&stub_bin);
     cmd.arg(format!("http://{harness_addr}"));
@@ -36,8 +43,8 @@ async fn run_stub(mode: Option<&str>) -> kubeclaw_conformance_channel::Conforman
         .expect("spawn non-conforming stub");
     let report = suite
         .await
-        .expect("run_channel_suite_on panicked")
-        .expect("run_channel_suite_on returned an error");
+        .expect("run_channel_suite_with panicked")
+        .expect("run_channel_suite_with returned an error");
     let _ = stub.kill().await;
     report
 }
@@ -79,12 +86,16 @@ async fn nonconforming_native_identity_is_reported() {
         .local_addr()
         .expect("listener has a local addr");
 
-    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+    let suite = tokio::spawn(run_channel_suite_with(
+        harness_listener,
+        Scheme::None,
+        // The stub sends its own messages; there is nothing for the harness to trigger.
+        |_step| async { false },
+    ));
 
-    // Give the harness a moment to bind before the stub dials it. The
-    // harness's own SESSION_TIMEOUT dominates this test's runtime regardless
-    // (run_channel_suite_on always runs its full fixed window), so this is not
-    // a race against a tight deadline.
+    // Give the harness a moment to bind before the stub dials it. The stub never
+    // reconnects, so the run ends when the harness gives up waiting for the
+    // re-Register (a few seconds), not after a fixed window.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut stub = Command::new(&stub_bin)
@@ -97,8 +108,8 @@ async fn nonconforming_native_identity_is_reported() {
 
     let report = suite
         .await
-        .expect("run_channel_suite_on panicked")
-        .expect("run_channel_suite_on returned an error");
+        .expect("run_channel_suite_with panicked")
+        .expect("run_channel_suite_with returned an error");
 
     let _ = stub.kill().await;
 

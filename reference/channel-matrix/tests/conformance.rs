@@ -5,12 +5,13 @@
 //! Two tiers, per fix round 1's controller ruling:
 //!
 //! - `channel_matrix_conforms_to_the_shared_protocol_suite` drives
-//!   `conformance/channel`'s own generic `run_channel_suite_on` harness --
+//!   `conformance/channel`'s own generic `run_channel_suite_with` harness --
 //!   the same one `channel-http` (via
 //!   `conformance/channel/tests/reference_adapter.rs`), `channel-irc` and
 //!   `channel-web` (each via their own `tests/conformance.rs`) are each
 //!   independently checked against -- and asserts `report.failed.is_empty()`
-//!   across all 7 checks. This only
+//!   across all 8 checks (plus the `matrix_event` scheme check; `max_message_bytes_respected` stays undecided
+//!   because this adapter declares no limit). This only
 //!   became possible once `conformance/channel`'s
 //!   `native_identity_unnamespaced` check was narrowed (fix round 1, item
 //!   2) to reject only a pre-applied `channel:` prefix rather than any `:`
@@ -43,7 +44,7 @@
 
 use std::{path::PathBuf, pin::Pin, process::Stdio, time::Duration};
 
-use kubeclaw_conformance_channel::run_channel_suite_on;
+use kubeclaw_conformance_channel::{run_channel_suite_with, Scheme, TriggerStep};
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload,
     channel_service_server::{ChannelService, ChannelServiceServer},
@@ -331,7 +332,7 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
 
     // Bound once, here, and served directly from this same listener (never
     // closed and rebound by a discovered port number) -- matches
-    // conformance/channel's own `run_channel_suite_on` pattern, and removes
+    // conformance/channel's own `run_channel_suite_with` pattern, and removes
     // the bind-then-rebind race a `bind-to-learn-the-port, then
     // Server::serve(addr)` approach would have, so there is no "is it
     // listening yet" window to sleep through at all.
@@ -452,97 +453,44 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     let _ = adapter.kill().await;
 }
 
-/// Feeds `/sync` two distinct real messages, spaced out in wall-clock time,
-/// and nothing else -- everything the shared suite's 7 checks need:
+/// Feeds `/sync` whatever events the harness's trigger queued, and nothing else: each `/sync` call
+/// drains the queue into one response (an empty one when nothing is queued). The trigger API decides
+/// what the shared suite's 8 checks plus the `matrix_event` scheme check need and when:
 ///
-/// - Call 1 (always the adapter's very first `/sync`, whatever its
-///   `timeout` query param) returns message A. This is also the harness's
-///   own `IDEMPOTENCY_DEDUP`/`RECONNECT_AFTER_DROP` trigger: `handle_inbound`
-///   force-drops the connection after the very first `Inbound` any session
-///   ever sees, replying with `OutboundStart` only, no `OutboundEnd` --
-///   this adapter has no way to know that turn was never really finished
-///   and does not (cannot) resend it, so neither check is decided by
-///   message A alone.
-/// - Once at least [`SECOND_MESSAGE_DELAY`] has elapsed (comfortably past
-///   the adapter's reconnect/re-register, which is a fixed ~500ms backoff),
-///   the next call delivers message B, exactly once. This is a fresh,
-///   never-before-seen `idempotency_key`, which is what actually decides
-///   `IDEMPOTENCY_DEDUP` (first sight of a new key -> pass), and its
-///   surrounding round trip is what decides `RECONNECT_AFTER_DROP` (the
-///   adapter must have reconnected and re-registered by the time this
-///   message's Inbound arrives, or there is no live connection to receive
-///   it on).
-/// - Every other call returns an empty, no-op sync response.
-struct TwoMessagesThenEmpty {
-    start: std::time::Instant,
-    first_call_done: std::sync::atomic::AtomicBool,
-    second_delivered: std::sync::atomic::AtomicBool,
+/// - `FirstMessage` queues message A (`$shared-a`); the harness force-drops the connection after the
+///   first `Inbound` any session ever sees, replying with `OutboundStart` only.
+/// - `ResendForcedDrop` queues the SAME event again: the adapter's idempotency key is the Matrix
+///   event id, so a redelivered event is the resend that decides `IDEMPOTENCY_DEDUP`.
+/// - `SecondMessage` queues message B (`$shared-b`), a fresh key.
+struct QueuedEvents {
+    queue: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>>>,
 }
 
-// This wall-clock gate genuinely can't be made event-driven: it stands in
-// for "the adapter has reconnected and re-registered", a fact about the
-// *adapter's* internal gRPC connection state that this `Respond` impl --
-// which only ever sees `/sync` HTTP requests against the broker, a
-// completely different connection -- has no way to observe or poll for.
-// `run_channel_suite_on`'s own report isn't available until the whole 30s
-// session ends, so there's no mid-session signal to wait on either. 1500ms
-// is comfortably above the adapter's fixed ~500ms reconnect backoff
-// (`MIN_BACKOFF` in `src/main.rs`), which is the only other source of
-// truth for "how long is enough" available here.
-const SECOND_MESSAGE_DELAY: Duration = Duration::from_millis(1500);
-
-impl Respond for TwoMessagesThenEmpty {
+impl Respond for QueuedEvents {
     fn respond(&self, _request: &WireRequest) -> ResponseTemplate {
-        use std::sync::atomic::Ordering;
-
-        if !self.first_call_done.swap(true, Ordering::SeqCst) {
-            return ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "next_batch": "s1",
-                "rooms": {
-                    "join": {
-                        "!shared-suite-room-a:server": {
-                            "state": { "events": [] },
-                            "timeline": {
-                                "events": [{
-                                    "event_id": "$shared-a",
-                                    "sender": SENDER,
-                                    "origin_server_ts": ORIGIN_SERVER_TS,
-                                    "type": "m.room.message",
-                                    "content": { "msgtype": "m.text", "body": "message A" },
-                                }]
-                            }
-                        }
-                    }
-                }
-            }));
+        let queued: Vec<_> = std::mem::take(&mut *self.queue.lock().unwrap());
+        if queued.is_empty() {
+            return ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"next_batch": "s1", "rooms": {}}));
         }
-
-        if self.start.elapsed() >= SECOND_MESSAGE_DELAY
-            && !self.second_delivered.swap(true, Ordering::SeqCst)
-        {
-            return ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "next_batch": "s1",
-                "rooms": {
-                    "join": {
-                        "!shared-suite-room-b:server": {
-                            "state": { "events": [] },
-                            "timeline": {
-                                "events": [{
-                                    "event_id": "$shared-b",
-                                    "sender": SENDER,
-                                    "origin_server_ts": ORIGIN_SERVER_TS,
-                                    "type": "m.room.message",
-                                    "content": { "msgtype": "m.text", "body": "message B" },
-                                }]
-                            }
-                        }
-                    }
-                }
-            }));
+        let mut join = serde_json::Map::new();
+        for (room, event_id, body) in queued {
+            let entry = join.entry(room.to_string()).or_insert_with(
+                || serde_json::json!({"state": {"events": []}, "timeline": {"events": []}}),
+            );
+            entry["timeline"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "event_id": event_id,
+                    "sender": SENDER,
+                    "origin_server_ts": ORIGIN_SERVER_TS,
+                    "type": "m.room.message",
+                    "content": { "msgtype": "m.text", "body": body },
+                }));
         }
-
         ResponseTemplate::new(200)
-            .set_body_json(serde_json::json!({"next_batch": "s1", "rooms": {}}))
+            .set_body_json(serde_json::json!({"next_batch": "s1", "rooms": {"join": join}}))
     }
 }
 
@@ -554,6 +502,8 @@ impl Respond for TwoMessagesThenEmpty {
 async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
     let adapter_bin = channel_matrix_binary();
 
+    let queue: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>>> =
+        Default::default();
     let broker = MockServer::start().await;
     // Same reasoning as the other test above: the adapter's startup identity
     // check (fix round 3, item 2) needs a whoami mock or it never reaches
@@ -567,10 +517,8 @@ async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
         .await;
     Mock::given(method("GET"))
         .and(path("/matrix-client/_matrix/client/v3/sync"))
-        .respond_with(TwoMessagesThenEmpty {
-            start: std::time::Instant::now(),
-            first_call_done: std::sync::atomic::AtomicBool::new(false),
-            second_delivered: std::sync::atomic::AtomicBool::new(false),
+        .respond_with(QueuedEvents {
+            queue: queue.clone(),
         })
         .mount(&broker)
         .await;
@@ -596,7 +544,29 @@ async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
     let harness_addr = harness_listener
         .local_addr()
         .expect("listener has a local addr");
-    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+    let trigger_queue = queue.clone();
+    let suite = tokio::spawn(run_channel_suite_with(
+        harness_listener,
+        Scheme::MatrixEvent,
+        move |step| {
+            let queue = trigger_queue.clone();
+            async move {
+                let event = match step {
+                    TriggerStep::FirstMessage | TriggerStep::ResendForcedDrop => {
+                        ("!shared-suite-room-a:server", "$shared-a", "message A")
+                    }
+                    TriggerStep::SecondMessage => {
+                        ("!shared-suite-room-b:server", "$shared-b", "message B")
+                    }
+                    // This adapter declares no max_message_bytes, so the harness never asks;
+                    // were it asked, there is nothing a Matrix event could do to exercise it.
+                    TriggerStep::Oversize { .. } => return false,
+                };
+                queue.lock().unwrap().push(event);
+                true
+            }
+        },
+    ));
 
     let cred_dir = tempfile::tempdir().expect("tempdir");
     let credential_path = cred_dir.path().join("credential");
@@ -624,12 +594,11 @@ async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
         .spawn()
         .expect("spawn channel-matrix adapter");
 
-    // run_channel_suite_on always runs its full fixed ~30s session window
-    // regardless of how quickly its checks are decided.
+    // The run ends as soon as every check is decided.
     let report = suite
         .await
-        .expect("run_channel_suite_on panicked")
-        .expect("run_channel_suite_on returned an error");
+        .expect("run_channel_suite_with panicked")
+        .expect("run_channel_suite_with returned an error");
 
     let _ = adapter.kill().await;
 
@@ -637,6 +606,20 @@ async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
         report.failed.is_empty(),
         "shared conformance suite findings: {:#?}",
         report.failed
+    );
+    assert!(
+        report.passed.iter().any(|p| p == "matrix_event_id_present"),
+        "every Inbound must carry the event id: {report:#?}"
+    );
+    // The adapter declares no limit, so that one check has nothing to test; everything else is decided.
+    assert_eq!(
+        report
+            .undecided
+            .iter()
+            .map(|f| f.check.as_str())
+            .collect::<Vec<_>>(),
+        ["max_message_bytes_respected"],
+        "{report:#?}"
     );
 }
 

@@ -473,6 +473,9 @@ struct TurnBinder {
     unclaimed: Mutex<HashSet<String>>,
     bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
     unsolicited: Mutex<VecDeque<Unsolicited>>,
+    /// Messages sent but not yet answered by an `OutboundEnd`, with the sender's channel: replayed with the SAME
+    /// idempotency_key after a reconnect (guide section 3), so a coordinator that dropped mid-turn still sees them.
+    inflight: Mutex<HashMap<String, (Inbound, mpsc::Sender<TurnEvent>)>>,
 }
 
 /// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
@@ -489,6 +492,32 @@ struct Unsolicited {
 }
 
 impl TurnBinder {
+    fn track_inflight(&self, idempotency_key: &str, inbound: Inbound, tx: mpsc::Sender<TurnEvent>) {
+        self.inflight
+            .lock()
+            .unwrap()
+            .insert(idempotency_key.to_string(), (inbound, tx));
+    }
+
+    fn untrack_inflight(&self, idempotency_key: &str) {
+        self.inflight.lock().unwrap().remove(idempotency_key);
+    }
+
+    /// The unanswered messages to resend on a new session, each with its waiter re-registered so the replay's
+    /// reply (a new turn id) reaches the original request.
+    fn replay_inflight(&self) -> Vec<Inbound> {
+        let inflight = self.inflight.lock().unwrap();
+        let mut waiting = self.waiting.lock().unwrap();
+        inflight
+            .iter()
+            .map(|(key, (inbound, tx))| {
+                waiting.retain(|(k, _)| k != key);
+                waiting.push_back((key.clone(), tx.clone()));
+                inbound.clone()
+            })
+            .collect()
+    }
+
     fn register_waiter(&self, idempotency_key: &str, tx: mpsc::Sender<TurnEvent>) {
         self.waiting
             .lock()
@@ -870,7 +899,9 @@ async fn post_message(
     }
 
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
-    state.turns.register_waiter(&req.idempotency_key, tx);
+    state
+        .turns
+        .register_waiter(&req.idempotency_key, tx.clone());
 
     let inbound = build_inbound(
         &req.conversation,
@@ -880,10 +911,14 @@ async fn post_message(
         attachment_refs,
     );
     state
+        .turns
+        .track_inflight(&req.idempotency_key, inbound.clone(), tx);
+    state
         .outbox_tx
         .send(Outbox::Inbound(Box::new(inbound)))
         .await
         .map_err(|_| {
+            state.turns.untrack_inflight(&req.idempotency_key);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "coordinator link down".to_string(),
@@ -936,6 +971,7 @@ async fn post_message(
                         },
                     );
                     turns.release(&turn_id);
+                    turns.untrack_inflight(&idem);
                     let _ = outbox_tx
                         .send(Outbox::Ack(Ack {
                             turn_id: turn_id.clone(),
@@ -1192,11 +1228,16 @@ async fn connect_once(
     let mut client = ChannelServiceClient::new(channel);
 
     let register = cfg.register();
+    let replay_turns = turns.clone();
     let outbound = async_stream::stream! {
         // Register MUST be the first message on every (re)connect, before
         // any Inbound -- it's the only way the coordinator learns our
         // instance_id, channel_type and declared Features.
         yield ChannelMsg { payload: Some(channel_msg::Payload::Register(register)) };
+        // Replay what the previous session never got a reply for, with the same idempotency_keys.
+        for inbound in replay_turns.replay_inflight() {
+            yield ChannelMsg { payload: Some(channel_msg::Payload::Inbound(inbound)) };
+        }
         let mut rx = outbox_rx.lock().await;
         while let Some(item) = rx.recv().await {
             yield match item {
@@ -1989,6 +2030,35 @@ mod tests {
             );
         });
         assert_eq!(await_pending(pending).await.text, "done later");
+    }
+
+    #[test]
+    fn an_unanswered_message_is_replayed_with_its_key_and_its_replay_reply_reaches_the_original_waiter(
+    ) {
+        use kubeclaw_proto::channel::OutboundOrigin;
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel(4);
+        binder.register_waiter("k1", tx.clone());
+        let inbound = Inbound {
+            idempotency_key: "k1".into(),
+            text: "hi".into(),
+            ..Default::default()
+        };
+        binder.track_inflight("k1", inbound.clone(), tx.clone());
+        // The first session: a Start binds the waiter to a turn that never ends.
+        binder.on_start("cut-off", "k1", OutboundOrigin::OriginReply as i32);
+        assert!(binder.resolve("cut-off").is_some());
+        // After the reconnect the message is replayed, unchanged, and its waiter is back.
+        let replay = binder.replay_inflight();
+        assert_eq!(replay, vec![inbound]);
+        binder.on_start("replayed", "k1", OutboundOrigin::OriginReply as i32);
+        assert!(
+            binder.resolve("replayed").unwrap().same_channel(&tx),
+            "the replay's reply reaches the original request"
+        );
+        // Once answered it is not replayed again.
+        binder.untrack_inflight("k1");
+        assert!(binder.replay_inflight().is_empty());
     }
 
     #[test]

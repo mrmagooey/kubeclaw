@@ -12,9 +12,17 @@
 //! negotiation) are exercised against a real adapter rather than only the
 //! streaming half.
 
-use std::{net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use kubeclaw_conformance_channel::{run_channel_suite_on, HARNESS_ATTACHMENT_SHA256};
+use kubeclaw_conformance_channel::{
+    run_channel_suite_with, Scheme, TriggerStep, HARNESS_ATTACHMENT_SHA256,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -98,6 +106,18 @@ async fn wait_for_healthy(client: &reqwest::Client, url: &str) {
     panic!("reference adapter never became healthy at {url}");
 }
 
+/// What the trigger observed from the adapter's own HTTP surface; asserted after the suite returns
+/// (a panic inside the harness's driver task would be lost).
+#[derive(Default)]
+struct Seen {
+    turn2_status: Option<reqwest::StatusCode>,
+    turn2_body: Option<String>,
+    dup_statuses: Vec<reqwest::StatusCode>,
+    oversize_status: Option<reqwest::StatusCode>,
+    cancel_status: Option<reqwest::StatusCode>,
+    cancel_json: Option<serde_json::Value>,
+}
+
 /// Runs the full conformance suite against one freshly spawned instance of
 /// the reference adapter, configured with the given
 /// `KUBECLAW_CHANNEL_DECLARE_STREAMING` value. Called once per value from the
@@ -121,7 +141,133 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
     let cred_path = cred_dir.path().join("credential");
     std::fs::write(&cred_path, "conformance-test-credential").unwrap();
 
-    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+    let suite_started = Instant::now();
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let (port_tx, port_rx) = tokio::sync::watch::channel(None::<u16>);
+    let trigger_client = reqwest::Client::new();
+    let trigger_seen = seen.clone();
+    let suite = tokio::spawn(run_channel_suite_with(
+        harness_listener,
+        Scheme::None,
+        move |step| {
+            let client = trigger_client.clone();
+            let seen = trigger_seen.clone();
+            let mut port_rx = port_rx.clone();
+            async move {
+                let port = (*port_rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .expect("adapter port published"))
+                .expect("port set");
+                let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+                match step {
+                    // The first message is cut off on purpose by the harness; the response is discarded.
+                    TriggerStep::FirstMessage => {
+                        let _ = client
+                            .post(url("/message"))
+                            .json(&serde_json::json!({
+                                "user": "U-drop", "conversation": "C-drop",
+                                "text": "trigger the mid-turn drop", "idempotency_key": "drop-1",
+                            }))
+                            .timeout(Duration::from_secs(2))
+                            .send()
+                            .await;
+                        true
+                    }
+                    // The HTTP adapter has no outbox of its own: the caller's retry of the same
+                    // request IS the resend, and it must carry the same idempotency_key.
+                    TriggerStep::ResendForcedDrop => {
+                        let _ = client
+                            .post(url("/message"))
+                            .json(&serde_json::json!({
+                                "user": "U-drop", "conversation": "C-drop",
+                                "text": "trigger the mid-turn drop", "idempotency_key": "drop-1",
+                            }))
+                            .timeout(Duration::from_secs(5))
+                            .send()
+                            .await;
+                        true
+                    }
+                    TriggerStep::SecondMessage => {
+                        // Turn 2: exercises native_identity namespacing (check 2) and feature
+                        // negotiation (check 3) on the now-reconnected, stable connection.
+                        //
+                        // The harness's own `feature_negotiation_honoured` check only proves it
+                        // could still send its reply on the gRPC stream -- it says nothing about
+                        // whether the adapter actually received, parsed, or rendered any of it.
+                        // So the real HTTP response body is captured here and its exact rendered
+                        // shape asserted below, for both feature-negotiation branches.
+                        let resp = client
+                            .post(url("/message"))
+                            .json(&serde_json::json!({
+                                "user": "U123", "conversation": "C1",
+                                "text": "hello", "idempotency_key": "k1",
+                            }))
+                            .timeout(Duration::from_secs(5))
+                            .send()
+                            .await
+                            .expect("turn 2 request");
+                        let status = resp.status();
+                        let body = resp.text().await.expect("turn 2 response body");
+                        {
+                            let mut s = seen.lock().unwrap();
+                            s.turn2_status = Some(status);
+                            s.turn2_body = Some(body);
+                        }
+                        // Turns 3 and 4: the identical idempotency_key sent twice in a row must
+                        // reach the coordinator as a single Inbound (check 4).
+                        let dup_body = serde_json::json!({
+                            "user": "U124", "conversation": "C2",
+                            "text": "dup", "idempotency_key": "dup-1",
+                        });
+                        for _ in 0..2 {
+                            let resp = client
+                                .post(url("/message"))
+                                .json(&dup_body)
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                                .await
+                                .expect("duplicate-key request");
+                            seen.lock().unwrap().dup_statuses.push(resp.status());
+                        }
+                        // Turn 6 (G5a): `POST /cancel` makes the adapter send a CANCEL. The fake
+                        // coordinator answers like a coordinator with nothing to cancel, and the
+                        // adapter must report exactly that.
+                        let resp = client
+                            .post(url("/cancel"))
+                            .json(&serde_json::json!({"user": "U126", "conversation": "C4"}))
+                            .timeout(Duration::from_secs(15))
+                            .send()
+                            .await
+                            .expect("cancel request");
+                        let status = resp.status();
+                        let json = resp.json().await.ok();
+                        let mut s = seen.lock().unwrap();
+                        s.cancel_status = Some(status);
+                        s.cancel_json = json;
+                        true
+                    }
+                    // Turn 5: an over-long body must be rejected by the adapter itself (HTTP 413)
+                    // and must never reach the coordinator as an Inbound (check 6).
+                    TriggerStep::Oversize { min_bytes } => {
+                        let resp = client
+                            .post(url("/message"))
+                            .json(&serde_json::json!({
+                                "user": "U125", "conversation": "C3",
+                                "text": "x".repeat(min_bytes), "idempotency_key": "big-1",
+                            }))
+                            .timeout(Duration::from_secs(5))
+                            .send()
+                            .await
+                            .expect("oversized request");
+                        let status = resp.status();
+                        seen.lock().unwrap().oversize_status = Some(status);
+                        status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    }
+                }
+            }
+        },
+    ));
 
     // The adapter binds its own ephemeral port (KUBECLAW_HTTP_BIND=...:0)
     // and reports the real address on stdout -- the only way a *child
@@ -148,64 +294,31 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         .expect("spawn reference adapter");
 
     let http_addr = read_bound_addr(&mut adapter).await;
-    let http_port = http_addr.port();
-
-    let client = reqwest::Client::new();
     let health_url = format!("http://{http_addr}/healthz");
-    wait_for_healthy(&client, &health_url).await;
+    wait_for_healthy(&reqwest::Client::new(), &health_url).await;
+    port_tx.send(Some(http_addr.port())).unwrap();
 
-    // Turn 1: fire-and-forget. The fake coordinator deliberately drops the
-    // gRPC stream mid-turn (after OutboundStart, before OutboundEnd) on the
-    // very first Inbound it ever sees, to exercise check 5 (reconnect).
-    // Check 5 only requires the adapter to reconnect and re-register, not
-    // that this particular turn ever completes, so the response is discarded.
-    let _ = client
-        .post(format!("http://127.0.0.1:{http_port}/message"))
-        .json(&serde_json::json!({
-            "user": "U-drop", "conversation": "C-drop",
-            "text": "trigger the mid-turn drop", "idempotency_key": "drop-1",
-        }))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await;
-
-    // Give the adapter time to notice the drop and reconnect/re-register.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    wait_for_healthy(&client, &health_url).await;
-
-    // Turn 2: exercises native_identity namespacing (check 2) and feature
-    // negotiation (check 3) on the now-reconnected, stable connection.
-    //
-    // The harness's own `feature_negotiation_honoured` check only proves it
-    // could still send its reply on the gRPC stream -- it says nothing about
-    // whether the adapter actually received, parsed, or rendered any of it
-    // (an adapter that silently drops every OutboundChunk would still pass
-    // that check). So this test reads and parses the real HTTP response
-    // body -- something only this test can do, since it alone knows this
-    // adapter's concrete HTTP contract -- and asserts its exact rendered
-    // shape against Task 13's contract for both feature-negotiation
-    // branches: `streaming: true` must render one-or-more `delta` events
-    // whose concatenation equals the final text, followed by exactly one
-    // `done` event; `streaming: false` must render *only* the `done` event,
-    // with no `delta` events at all (that absence is exactly the half of
-    // check 3 that would otherwise never be distinguished from "the adapter
-    // never tried").
-    let resp = client
-        .post(format!("http://127.0.0.1:{http_port}/message"))
-        .json(&serde_json::json!({
-            "user": "U123", "conversation": "C1",
-            "text": "hello", "idempotency_key": "k1",
-        }))
-        .timeout(Duration::from_secs(5))
-        .send()
+    let report = suite
         .await
-        .expect("turn 2 request");
+        .expect("run_channel_suite_with panicked")
+        .expect("run_channel_suite_with returned an error");
+    let elapsed = suite_started.elapsed();
+    let _ = adapter.kill().await;
+
+    // The trigger-driven run returns as soon as every check is decided: well under the old fixed
+    // 30 s window.
     assert!(
-        resp.status().is_success(),
-        "turn 2 should succeed: {}",
-        resp.status()
+        elapsed < Duration::from_secs(20),
+        "the run must finish as soon as every check is decided, took {elapsed:?}"
     );
-    let body = resp.text().await.expect("turn 2 response body");
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.turn2_status.expect("turn 2 ran").is_success(),
+        "turn 2 should succeed: {:?}",
+        seen.turn2_status
+    );
+    let body = seen.turn2_body.clone().expect("turn 2 response body");
     let events = parse_sse_events(&body);
     let streaming = declare_streaming == "true";
     const EXPECTED_FINAL_TEXT: &str = "echo: hello";
@@ -289,54 +402,17 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         );
     }
 
-    // Turns 3 and 4: the identical idempotency_key sent twice in a row must
-    // reach the coordinator as a single Inbound (check 4).
-    let dup_body = serde_json::json!({
-        "user": "U124", "conversation": "C2",
-        "text": "dup", "idempotency_key": "dup-1",
-    });
-    for _ in 0..2 {
-        let resp = client
-            .post(format!("http://127.0.0.1:{http_port}/message"))
-            .json(&dup_body)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .expect("duplicate-key request");
-        assert!(resp.status().is_success());
-    }
-
-    // Turn 5: an over-long body must be rejected by the adapter itself
-    // (HTTP 413) and must never reach the coordinator as an Inbound
-    // (check 6).
-    let oversized = "x".repeat(70_000);
-    let resp = client
-        .post(format!("http://127.0.0.1:{http_port}/message"))
-        .json(&serde_json::json!({
-            "user": "U125", "conversation": "C3",
-            "text": oversized, "idempotency_key": "big-1",
-        }))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .expect("oversized request");
-    assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
-
-    // Turn 6 (G5a): `POST /cancel` makes the adapter send a CANCEL. The fake coordinator answers
-    // like a coordinator with nothing to cancel, and the adapter must report exactly that.
-    let resp = client
-        .post(format!("http://127.0.0.1:{http_port}/cancel"))
-        .json(&serde_json::json!({"user": "U126", "conversation": "C4"}))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .expect("cancel request");
     assert!(
-        resp.status().is_success(),
-        "cancel should be answered: {}",
-        resp.status()
+        seen.dup_statuses.len() == 2 && seen.dup_statuses.iter().all(|s| s.is_success()),
+        "{:?}",
+        seen.dup_statuses
     );
-    let v: serde_json::Value = resp.json().await.expect("cancel reply is JSON");
+    assert_eq!(
+        seen.oversize_status,
+        Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert!(seen.cancel_status.expect("cancel ran").is_success());
+    let v = seen.cancel_json.clone().expect("cancel reply is JSON");
     assert_eq!(
         v["cancelled"], false,
         "the harness answered nothing_to_cancel: {v}"
@@ -349,17 +425,11 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
         "the adapter must surface the coordinator's coded error: {v}"
     );
 
-    let _ = adapter.kill().await;
-
-    let report = suite
-        .await
-        .expect("run_channel_suite_on panicked")
-        .expect("run_channel_suite_on returned an error");
-
     assert!(
-        report.failed.is_empty(),
-        "conformance findings (KUBECLAW_CHANNEL_DECLARE_STREAMING={declare_streaming}): {:#?}",
-        report.failed
+        report.failed.is_empty() && report.undecided.is_empty(),
+        "conformance findings (KUBECLAW_CHANNEL_DECLARE_STREAMING={declare_streaming}): failed={:#?} undecided={:#?}",
+        report.failed,
+        report.undecided
     );
     assert!(
         report
@@ -368,6 +438,16 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
             .any(|p| p == kubeclaw_conformance_channel::CANCEL_CONTROL),
         "the adapter's CANCEL must have been observed and judged well-formed: {report:#?}"
     );
+    for check in [
+        "idempotency_dedup",
+        "max_message_bytes_respected",
+        "reconnect_after_drop",
+    ] {
+        assert!(
+            report.passed.iter().any(|p| p == check),
+            "{check} must pass: {report:#?}"
+        );
+    }
 }
 
 /// Check 3, streaming half: the adapter declares `streaming: true`, so the
