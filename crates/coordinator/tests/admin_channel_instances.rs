@@ -1519,3 +1519,103 @@ async fn put_create_logs_kind_id_action_and_type_but_never_the_credential() {
         "the minted credential must never appear in a log line: {log_text}"
     );
 }
+
+/// Forgejo #21: an instance PUT without `config` succeeds and is stored/read
+/// back as `{}` (C2 will deliver it to adapters as JSON).
+#[tokio::test]
+async fn put_without_config_stores_an_empty_object() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-noconf", "correct-horse-battery-30").await;
+    seed_channel_manifest(&pool, "http").await;
+    let create = client
+        .put(format!("http://{addr}/admin/channel-instances/inst-noconf"))
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-noconf", "type": "http"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    let stored: Value =
+        sqlx::query_scalar("SELECT config FROM channel_instance WHERE id = 'inst-noconf'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, json!({}));
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/inst-noconf"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["config"], json!({}));
+    assert!(got.get("ceiling_role").is_none());
+}
+
+/// Forgejo #5: `ceiling_role` must name an existing role (unknown -> 400,
+/// nothing stored); a known one is stored, returned by GET, and a later PUT
+/// without it clears it.
+#[tokio::test]
+async fn ceiling_role_must_name_an_existing_role_and_round_trips() {
+    let (pool, addr, client, token, _c) = setup("ci-admin-cap", "correct-horse-battery-31").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/inst-cap");
+
+    let bad = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-cap", "type": "http", "ceiling_role": "no-such-role"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_instance WHERE id = 'inst-cap'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused PUT must store nothing");
+
+    sqlx::query("INSERT INTO role (id, name) VALUES (gen_random_uuid(), 'chan-cap')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ok = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-cap", "type": "http", "ceiling_role": "chan-cap"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["ceiling_role"], "chan-cap");
+
+    let cleared = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-cap", "type": "http"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got.get("ceiling_role").is_none(), "{got}");
+}

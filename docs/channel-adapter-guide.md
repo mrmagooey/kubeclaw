@@ -88,6 +88,15 @@ ignore any it receives anyway.
 
 An old adapter that never heard of field 6 simply does not declare it.
 
+`Register` is authoritative. The channel manifest's own `features` object
+(set by the operator at `registry put channel`) is optional and informational;
+if present it accepts the same flags (including `consulted_links` and
+`redaction`), every field optional, and `max_message_bytes: 0` means no limit.
+The manifest's `image` is optional too. A channel instance's `config` is
+optional (stored as `{}`), and an instance may carry an optional
+`ceiling_role` naming the role that caps it instead of the install-wide
+`unverified-ceiling` / `attested-ceiling` (see `docs/INSTALL.md`).
+
 ## 3. A turn on the wire
 
 - `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,

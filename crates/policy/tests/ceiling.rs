@@ -961,3 +961,78 @@ async fn a_corrupt_verification_value_is_capped_by_unverified_ceiling_not_attest
         Decision::Allow => panic!("an unknown scheme must never be read as Attested (or Verified)"),
     }
 }
+
+/// Forgejo #5: an instance's `ceiling_role` override replaces the
+/// install-wide `unverified-ceiling` for that instance only; an instance
+/// without one still falls back to it; the override never applies to a
+/// verified channel.
+#[tokio::test]
+async fn a_per_instance_ceiling_role_overrides_the_install_wide_cap_for_that_instance_only() {
+    let (pool, _c) = test_pool().await;
+    let gina = insert_user(&pool, "gina").await;
+    grant_role(&pool, "user", &gina.0.to_string(), "invoke", "tool:*").await;
+    for ch in ["irc-override", "irc-default", "web-verified-ovr"] {
+        insert_channel(
+            &pool,
+            ch,
+            if ch.starts_with("web") {
+                "oidc_jwt"
+            } else {
+                "none"
+            },
+        )
+        .await;
+        grant_role(&pool, "channel_instance", ch, "invoke", "tool:*").await;
+    }
+    // Install-wide cap allows only tool:a; the custom role allows only tool:b.
+    widen_unverified_ceiling(&pool, "tool:a").await;
+    sqlx::query("INSERT INTO role (id, name) VALUES (gen_random_uuid(), 'custom-cap')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) \
+         SELECT id, 'invoke', 'tool:b' FROM role WHERE name = 'custom-cap'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for ch in ["irc-override", "web-verified-ovr"] {
+        sqlx::query("UPDATE channel_instance SET ceiling_role = 'custom-cap' WHERE id = $1")
+            .bind(ch)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let mut check = |ch: &'static str, res: &'static str| {
+        let engine = &engine;
+        let p = PrincipalId(gina.0);
+        async move {
+            engine
+                .authorize(&AuthzRequest {
+                    principal: p,
+                    verb: Verb::Invoke,
+                    resource: ResourceRef(res.to_string()),
+                    channel: Some(ChannelInstanceId(ch.to_string())),
+                    via: None,
+                })
+                .await
+                .expect("authorize")
+        }
+    };
+    assert_eq!(check("irc-override", "tool:b").await, Decision::Allow);
+    match check("irc-override", "tool:a").await {
+        Decision::Deny { reason } => assert!(reason.contains("custom-cap"), "{reason}"),
+        Decision::Allow => panic!("the override replaces the install-wide cap"),
+    }
+    // No override: install-wide role.
+    assert_eq!(check("irc-default", "tool:a").await, Decision::Allow);
+    assert!(matches!(
+        check("irc-default", "tool:b").await,
+        Decision::Deny { .. }
+    ));
+    // Verified channel: never capped, override ignored.
+    assert_eq!(check("web-verified-ovr", "tool:a").await, Decision::Allow);
+}

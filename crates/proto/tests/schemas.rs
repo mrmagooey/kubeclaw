@@ -281,28 +281,78 @@ fn accepts_a_channel_instance_with_an_empty_config_object() {
     assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
 }
 
-/// A2, the property under test: the rewritten schema is `{id, type,
-/// config}` only -- the stale shape's `credential_ref` (a k8s Secret-ref
-/// object) and `ceiling_role` (a name string) are both now unrecognized
-/// properties under `additionalProperties: false`, not merely
-/// wrong-shaped values for fields that no longer exist. Mutation that
-/// must make this fail: drop `additionalProperties: false` from the
-/// rewritten schema.
+/// A2, the property under test: `credential_ref` (a k8s Secret-ref object)
+/// is still an unrecognized property under `additionalProperties: false`.
+/// Mutation that must make this fail: drop `additionalProperties: false`
+/// from the schema.
 #[test]
-fn rejects_the_stale_credential_ref_and_ceiling_role_fields() {
+fn rejects_the_stale_credential_ref_field() {
     let v = json!({
         "id": "http-stale", "type": "http", "config": {},
-        "credential_ref": {"kind": "Secret", "name": "x", "key": "y"},
-        "ceiling_role": "some-role"
+        "credential_ref": {"kind": "Secret", "name": "x", "key": "y"}
     });
     let err = validate(SchemaKind::ManifestChannelInstance, &v).unwrap_err();
     assert!(
-        err.message.contains("additional")
-            || err.message.contains("credential_ref")
-            || err.message.contains("ceiling_role"),
+        err.message.contains("additional") || err.message.contains("credential_ref"),
         "got: {}",
         err.message
     );
+}
+
+/// Forgejo #21: `config` is optional.
+#[test]
+fn accepts_a_channel_instance_without_config() {
+    let v = json!({"id":"http-noconf","type":"http"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
+}
+
+/// Forgejo #5: `ceiling_role` is an optional non-empty role name.
+#[test]
+fn accepts_a_channel_instance_ceiling_role_and_rejects_an_empty_one() {
+    let ok = json!({"id":"http-c","type":"http","ceiling_role":"some-role"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &ok).is_ok());
+    let empty = json!({"id":"http-c","type":"http","ceiling_role":""});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &empty).is_err());
+    let non_string = json!({"id":"http-c","type":"http","ceiling_role":7});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
+}
+
+/// Forgejo #18/#20: a channel manifest needs neither `features` nor `image`.
+#[test]
+fn accepts_a_channel_manifest_without_features_or_image() {
+    let v = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                   "allowed_entries":[]});
+    assert!(validate(SchemaKind::ManifestChannel, &v).is_ok());
+}
+
+/// Forgejo #18/#19: all feature fields optional, `max_message_bytes: 0`
+/// ("no limit") accepted, `consulted_links`/`redaction` expressible.
+#[test]
+fn accepts_partial_features_with_zero_max_message_bytes_and_the_newer_flags() {
+    let v = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                   "allowed_entries":[],
+                   "features":{"max_message_bytes":0,"consulted_links":true,"redaction":false}});
+    assert!(validate(SchemaKind::ManifestChannel, &v).is_ok());
+    let empty = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                       "allowed_entries":[],"features":{}});
+    assert!(validate(SchemaKind::ManifestChannel, &empty).is_ok());
+    let negative = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                          "allowed_entries":[],"features":{"max_message_bytes":-1}});
+    assert!(validate(SchemaKind::ManifestChannel, &negative).is_err());
+    let unknown = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                         "allowed_entries":[],"features":{"telepathy":true}});
+    assert!(validate(SchemaKind::ManifestChannel, &unknown).is_err());
+}
+
+/// Forgejo #20: when `image` IS present its digest-pin shape is still enforced.
+#[test]
+fn a_channel_manifest_image_present_must_still_be_digest_pinned() {
+    let bad = json!({"type":"slack","image":"ghcr.io/x:latest","credential_mode":"brokered",
+                     "verification":"none","allowed_entries":[]});
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+    let good = json!({"type":"slack","image":"ghcr.io/x@sha256:".to_string() + &"0".repeat(64),
+                      "credential_mode":"brokered","verification":"none","allowed_entries":[]});
+    assert!(validate(SchemaKind::ManifestChannel, &good).is_ok());
 }
 
 #[test]

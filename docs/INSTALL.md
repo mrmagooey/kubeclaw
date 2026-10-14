@@ -43,8 +43,8 @@ docker push REGISTRY/kubeclaw-coordinator:VERSION
 
 Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s.rs`
 — spawns as a Job) must be **digest-pinned registry references**. The
-store's schema enforces this: `tool_manifest.image` (and `capability_
-manifest.image`/`channel_manifest.image`) carry a `CHECK` constraint
+store's schema enforces this: `tool_manifest.image` and `capability_
+manifest.image` carry a `CHECK` constraint
 requiring `^[^\s]+@sha256:[a-f0-9]{64}$` (`crates/store/migrations/0018_
 tighten_manifest_image_checks.sql`) — PROJECT-STATE risk 44. A local
 `:tag`-only reference is accepted only in the e2e database seeded by the
@@ -53,6 +53,15 @@ anything other than a `repo@sha256:...` reference is rejected at insert
 time. Push each tool image and record its digest (`docker push` prints it,
 or `docker inspect --format '{{index .RepoDigests 0}}'`) before registering
 it via `kubeclaw-admin registry` (step 12).
+
+A **channel** manifest's `image` is different: nothing in the coordinator
+spawns a channel image (channel adapters run wherever you run them and
+connect over gRPC), so `image` is optional and purely informational. When
+you do set it, the same digest-pin shape check still applies
+(`channel_manifest.image` is `NULL` or `repo@sha256:...`; migration `0040`).
+A channel manifest's `features` is likewise optional and informational: the
+adapter's `Register` frame is authoritative for what it renders
+(`max_message_bytes: 0` means no limit).
 
 ## 2. Set the image refs
 
@@ -327,6 +336,25 @@ permission you want to keep in the new file, or you will silently narrow
 everything else back out. `unverified-ceiling` cannot itself be deleted
 or bound to a user/group/channel instance — it only ever acts as this
 one structural cap.
+
+### Per-instance ceiling role (`ceiling_role`)
+
+By default every `none` channel instance is capped by the install-wide
+`unverified-ceiling` role and every `adapter_attested` one by
+`attested-ceiling`. To give a single instance a different cap, put the name
+of an existing role in the instance's optional `ceiling_role`:
+
+```
+{"id": "irc-public", "type": "irc", "ceiling_role": "irc-public-cap"}
+```
+
+That role replaces the install-wide cap **for that instance only** (an
+unknown role name is refused with 400, and a role that an instance still
+names cannot be deleted). Absent, the instance uses the install-wide role.
+The override applies only where the install-wide cap does: it is ignored for
+verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`), which are
+never capped. A PUT is a full replace, so omitting `ceiling_role` on a later
+PUT clears it. An instance's `config` is optional too (stored as `{}`).
 
 ## 11a. Device-bound channels: size `attested-ceiling` (G7)
 

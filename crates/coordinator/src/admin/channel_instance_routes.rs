@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, SchemaKind};
+use kubeclaw_store::rbac;
 use kubeclaw_store::registry::{
     self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
 };
@@ -38,10 +39,15 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 /// mistake that leaves a stray space in the field must be caught here, at
 /// PUT time, rather than sailing through as "present" only to fail three
 /// layers later (a catalog-drift warning or a verify-time refusal).
-fn validate_put_body(
-    url_id: &str,
-    body: &serde_json::Value,
-) -> Result<(String, serde_json::Value, Option<String>, Option<String>), String> {
+type PutBody = (
+    String,
+    serde_json::Value,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
     let body_id = body["id"]
         .as_str()
@@ -55,12 +61,18 @@ fn validate_put_body(
         .as_str()
         .ok_or_else(|| "missing type".to_string())?
         .to_string();
-    let config = body["config"].clone();
+    // `config` is optional (migration-free: stored as `{}` when absent).
+    let config = body
+        .get("config")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let ceiling_role = body["ceiling_role"].as_str().map(str::to_string);
     let verification_credential = non_blank(body["verification_credential"].as_str());
     let verification_namespace = non_blank(body["verification_namespace"].as_str());
     Ok((
         type_,
         config,
+        ceiling_role,
         verification_credential,
         verification_namespace,
     ))
@@ -131,8 +143,24 @@ pub async fn put_channel_instance_route(
         .await
         .map_err(no_body)?;
 
-    let (type_, config, verification_credential, verification_namespace) =
+    let (type_, config, ceiling_role, verification_credential, verification_namespace) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+    // The override must name an existing role. Checked here (not left to
+    // the FK) so the refusal is a clear 400, and a lookup failure fails
+    // closed as a 500.
+    if let Some(role) = &ceiling_role {
+        match rbac::get_role(&state.pool, role).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown ceiling_role {role:?}: no such role"),
+                ))
+            }
+            Err(_) => return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        }
+    }
 
     // V15: whenever this instance's TYPE declares signed_webhook
     // verification, both new fields are mandatory -- the schema cannot
@@ -173,6 +201,7 @@ pub async fn put_channel_instance_route(
         &id,
         &type_,
         &config,
+        ceiling_role.as_deref(),
         verification_credential.as_deref(),
         verification_namespace.as_deref(),
     )
