@@ -437,6 +437,10 @@ network, so no external exposure is needed):
 kubectl port-forward -n kubeclaw svc/coordinator 9002:9002 &
 ```
 
+(Port-forward is not subject to NetworkPolicy, so it works whatever the admin-port policy says. An in-cluster admin
+client, such as a CI job or an operator pod, must carry the label `kubeclaw.io/admin-client: "true"`; see "Network
+exposure and listener TLS".)
+
 Log in once and export the session token (or pass `--token` per command):
 
 ```bash
@@ -603,6 +607,65 @@ cluster-internal names). If the external lookup instead succeeds, treat it
 as a hard failure: it means a workload pod has an exfiltration path this
 milestone's entire DNS-tier design exists to close.
 
+## Network exposure and listener TLS
+
+**The coordinator's listeners are plaintext by default.** 9000 (gRPC channel sessions), 9001 (blob upload and channel-token
+renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
+tokens. Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
+
+1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 from
+   any pod, **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from
+   the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+   (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
+
+   ```yaml
+   metadata:
+     labels:
+       kubeclaw.io/admin-client: "true"
+   ```
+
+   The shipped policies need no matching egress rule: the egress policies select only `kubeclaw.io/workload` pods (and
+   the coordinator, broker and database), so an admin client pod that carries none of those labels has unrestricted
+   egress. If your own namespace has a default-deny egress policy, give the admin-client pods an egress rule to
+   `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
+   subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
+   so keep pod-create permission in this namespace narrow.
+2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
+3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
+   yourself, readable by uid 65532):
+
+   | Variable | Meaning |
+   |---|---|
+   | `KUBECLAW_LISTENER_TLS_CERT_FILE` | PEM certificate chain served on 9000, 9001 and 9002 |
+   | `KUBECLAW_LISTENER_TLS_KEY_FILE` | PEM private key for it |
+
+   **Both or neither**: setting only one stops the coordinator at startup with an error, as does an unreadable file, a
+   file without a certificate or key, or a key that does not match the certificate. Unset (the default) the listeners
+   stay plaintext and the startup log says so. With TLS on, plaintext clients are refused (the handshake fails). The
+   gateway listener (9003) is not covered: it carries only broker-to-coordinator traffic inside the namespace.
+   Clients then use `https://` for the admin API (`KUBECLAW_ADMIN_URL=https://...`); `kubeclaw-admin` trusts the
+   built-in web roots, and a private CA is added with `KUBECLAW_ADMIN_CA_FILE=/path/ca.pem` (or `--ca-file`). **The reference channel adapters dial the coordinator in plaintext
+   (`http://` addresses only) and cannot yet trust a private CA**, so with listener TLS on, run adapters behind a mesh
+   or a TLS-terminating sidecar, or use an adapter of your own built on a gRPC client with TLS; adding `https://` and
+   a CA-file option to the reference adapters is tracked as follow-up work.
+
+   If you enable listener TLS, point the probes accordingly: the shipped `grpc` readiness probe on 9000 cannot speak
+   TLS, so replace it with an `httpGet` probe on 9001 or 9002 with `scheme: HTTPS` (`path: /healthz`).
+
+### Health endpoints
+
+| Where | Probe |
+|---|---|
+| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
+| Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
+| Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
+
+`deploy/base` now uses them: the coordinator's readiness probe is `grpc` on 9000 (needs Kubernetes 1.24 or newer; on an
+older cluster replace it with `httpGet` `/healthz` on 9002) and its liveness probe is `httpGet` `/healthz` on 9002; the
+broker's are `httpGet` `/healthz` on 8443. The endpoints report that the process is serving, not the state of Postgres or
+the broker.
+
 ## Upgrading to capability composition (migration 0025)
 
 Capabilities and tool Jobs can now call the LLM (and, in cycle 2, other
@@ -689,8 +752,9 @@ call cannot connect (the rest of the install is unaffected).
    `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
 5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
    The coordinator previously had no ingress policy; adding any ingress policy
-   default-denies everything unlisted, so the policy restates 9000/9001/9002
-   (any source, unchanged) and admits 9003 only from `app: broker`.
+   default-denies everything unlisted, so the policy restates 9000/9001
+   (any source, unchanged) and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
+   labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS").
 
 ### After you upgrade
 

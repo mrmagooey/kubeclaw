@@ -28,6 +28,11 @@ struct Cli {
     #[arg(long, env = "KUBECLAW_ADMIN_URL")]
     url: String,
 
+    /// PEM file of an extra CA to trust for an https:// admin URL (the coordinator's optional
+    /// listener TLS with a private CA). Without it the built-in web roots apply.
+    #[arg(long, env = "KUBECLAW_ADMIN_CA_FILE")]
+    ca_file: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -1555,10 +1560,15 @@ async fn main() {
 
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("reqwest client with only a timeout set cannot fail to build");
+    let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+    if let Some(path) = &cli.ca_file {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .with_context(|| format!("{} is not a PEM certificate", path.display()))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().context("building the HTTP client")?;
 
     match cli.command {
         Command::Login { username, password } => {

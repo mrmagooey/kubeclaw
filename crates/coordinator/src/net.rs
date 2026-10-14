@@ -19,6 +19,12 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use kubeclaw_broker::shutdown::Shutdown;
 
+/// `GET /healthz`: 200 "ok", no auth, no state. Merged OUTSIDE each router's
+/// timeout/concurrency layers so a saturated upload gate never fails a probe.
+pub fn healthz_router() -> Router {
+    Router::new().route("/healthz", axum::routing::get(|| async { "ok" }))
+}
+
 /// A whole-request timeout: any handler that hasn't produced a response
 /// within `timeout` has its future dropped (cancelling whatever read it
 /// was blocked on -- e.g. a stalled upload body) and a synthetic 408 is
@@ -164,7 +170,111 @@ pub async fn serve_with_header_timeout(
     header_read_timeout: Duration,
     shutdown: Shutdown,
 ) -> std::io::Result<()> {
-    accept_loop(listener, router, header_read_timeout, shutdown).await
+    accept_loop(listener, router, header_read_timeout, shutdown, None).await
+}
+
+/// `serve_with_header_timeout`, optionally terminating TLS first. With
+/// `tls: Some(..)` every accepted connection must complete a TLS handshake
+/// (bounded by `header_read_timeout`) before hyper sees a byte; a plaintext
+/// client fails the handshake and is dropped. `ConnectInfo<SocketAddr>` is
+/// injected on both paths (the TCP peer, not the TLS layer).
+pub async fn serve_maybe_tls(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    header_read_timeout: Duration,
+    shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> std::io::Result<()> {
+    accept_loop(listener, router, header_read_timeout, shutdown, tls).await
+}
+
+/// Listener TLS material (`KUBECLAW_LISTENER_TLS_CERT_FILE` / `_KEY_FILE`),
+/// loaded once at startup and shared by the gRPC (tonic) and HTTP (axum)
+/// listeners so all of them present the same identity.
+#[derive(Clone)]
+pub struct ListenerTls {
+    pub acceptor: tokio_rustls::TlsAcceptor,
+    pub grpc: tonic::transport::ServerTlsConfig,
+}
+
+impl ListenerTls {
+    /// Reads and validates the PEM files. Any problem (unreadable file, no
+    /// certificate, no key, key not matching the certificate) is an error so
+    /// the coordinator refuses to start rather than silently serving plaintext.
+    pub fn load(cert_file: &std::path::Path, key_file: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use rustls::pki_types::pem::PemObject;
+        let cert_pem = std::fs::read(cert_file).with_context(|| {
+            format!(
+                "reading KUBECLAW_LISTENER_TLS_CERT_FILE {}",
+                cert_file.display()
+            )
+        })?;
+        let key_pem = std::fs::read(key_file).with_context(|| {
+            format!(
+                "reading KUBECLAW_LISTENER_TLS_KEY_FILE {}",
+                key_file.display()
+            )
+        })?;
+        let certs = rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .context("parsing KUBECLAW_LISTENER_TLS_CERT_FILE as PEM certificates")?;
+        anyhow::ensure!(
+            !certs.is_empty(),
+            "KUBECLAW_LISTENER_TLS_CERT_FILE contains no certificate"
+        );
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
+            .context("parsing KUBECLAW_LISTENER_TLS_KEY_FILE as a PEM private key")?;
+        // Explicit ring provider: never the ambiguous process-default lookup
+        // (see tests/rustls_crypto_provider_unification.rs).
+        let mut cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .context("selecting TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("KUBECLAW_LISTENER_TLS_CERT_FILE / _KEY_FILE do not form a valid identity")?;
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(Self {
+            acceptor: tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg)),
+            grpc: tonic::transport::ServerTlsConfig::new()
+                .identity(tonic::transport::Identity::from_pem(cert_pem, key_pem)),
+        })
+    }
+}
+
+/// Serves one connection (plaintext or already-TLS) until it ends or shutdown fires.
+async fn serve_conn<I>(
+    io: I,
+    router: Router,
+    remote_addr: std::net::SocketAddr,
+    header_read_timeout: Duration,
+    conn_shutdown: Shutdown,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = hyper_util::rt::TokioIo::new(io);
+    let hyper_service =
+        hyper_util::service::TowerToHyperService::new(RouterService(router, remote_addr));
+    let mut builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    // A connection-level error here (client disconnected mid
+    // request, reset, etc.) isn't worth logging per-connection --
+    // axum::serve's own accept loop makes the same call.
+    let conn = builder.serve_connection_with_upgrades(io, hyper_service);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = conn_shutdown.wait() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
 }
 
 async fn accept_loop<A: AcceptSource>(
@@ -172,6 +282,7 @@ async fn accept_loop<A: AcceptSource>(
     router: Router,
     header_read_timeout: Duration,
     shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> std::io::Result<()> {
     // Every connection task holds a clone of `drained_tx`; `drained_rx.recv()`
     // returns once the last one is dropped, i.e. the drain is complete.
@@ -185,30 +296,43 @@ async fn accept_loop<A: AcceptSource>(
         let Some((stream, remote_addr)) = accepted else {
             continue;
         };
-        let io = hyper_util::rt::TokioIo::new(stream);
         let router = router.clone();
         let conn_shutdown = shutdown.clone();
         let drain_guard = drained_tx.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let _drain_guard = drain_guard;
-            let hyper_service =
-                hyper_util::service::TowerToHyperService::new(RouterService(router, remote_addr));
-            let mut builder =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-            builder
-                .http1()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(header_read_timeout);
-            // A connection-level error here (client disconnected mid
-            // request, reset, etc.) isn't worth logging per-connection --
-            // axum::serve's own accept loop makes the same call.
-            let conn = builder.serve_connection_with_upgrades(io, hyper_service);
-            tokio::pin!(conn);
-            tokio::select! {
-                _ = conn.as_mut() => {}
-                _ = conn_shutdown.wait() => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
+            match tls {
+                None => {
+                    serve_conn(
+                        stream,
+                        router,
+                        remote_addr,
+                        header_read_timeout,
+                        conn_shutdown,
+                    )
+                    .await
+                }
+                Some(acceptor) => {
+                    // A plaintext or stalled client fails/times out here and is dropped.
+                    match tokio::time::timeout(header_read_timeout, acceptor.accept(stream)).await {
+                        Ok(Ok(tls_stream)) => {
+                            serve_conn(
+                                tls_stream,
+                                router,
+                                remote_addr,
+                                header_read_timeout,
+                                conn_shutdown,
+                            )
+                            .await
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(%remote_addr, error = %e, "TLS handshake failed on coordinator HTTP listener")
+                        }
+                        Err(_) => {
+                            tracing::debug!(%remote_addr, "TLS handshake timed out on coordinator HTTP listener")
+                        }
+                    }
                 }
             }
         });
@@ -307,7 +431,7 @@ mod tests {
         let router = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
         let (_trigger, shutdown) = Shutdown::channel();
         tokio::spawn(async move {
-            let _ = accept_loop(source, router, Duration::from_secs(30), shutdown).await;
+            let _ = accept_loop(source, router, Duration::from_secs(30), shutdown, None).await;
         });
 
         let resp = tokio::time::timeout(

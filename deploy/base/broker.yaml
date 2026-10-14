@@ -110,13 +110,16 @@ spec:
               mountPath: /etc/kubeclaw/keyring.json
               subPath: keyring.json
               readOnly: true
+          # #11: the broker's unauthenticated GET /healthz (served ahead of the proxy fallback).
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /healthz
               port: 8443
             initialDelaySeconds: 2
             periodSeconds: 3
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /healthz
               port: 8443
             initialDelaySeconds: 5
             periodSeconds: 10

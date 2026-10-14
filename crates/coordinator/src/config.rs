@@ -118,6 +118,36 @@ pub struct CoordinatorConfig {
     pub broker_verify_base_url: Option<String>,
     /// G5c background-job knobs (`KUBECLAW_BACKGROUND_*`).
     pub background: BackgroundConfig,
+    /// Optional TLS on the gRPC (9000), blob (9001) and admin (9002)
+    /// listeners (`KUBECLAW_LISTENER_TLS_CERT_FILE` + `_KEY_FILE`). `None` =
+    /// plaintext, the default (docs/INSTALL.md lists the mitigations).
+    pub listener_tls: Option<ListenerTlsFiles>,
+}
+
+/// Paths of the PEM certificate chain and private key for listener TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerTlsFiles {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
+impl ListenerTlsFiles {
+    /// Both variables or neither: one alone is a startup error (a half
+    /// configured TLS listener must never silently fall back to plaintext).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let cert = lookup("KUBECLAW_LISTENER_TLS_CERT_FILE").filter(|v| !v.is_empty());
+        let key = lookup("KUBECLAW_LISTENER_TLS_KEY_FILE").filter(|v| !v.is_empty());
+        match (cert, key) {
+            (None, None) => Ok(None),
+            (Some(c), Some(k)) => Ok(Some(Self {
+                cert_file: c.into(),
+                key_file: k.into(),
+            })),
+            _ => anyhow::bail!(
+                "KUBECLAW_LISTENER_TLS_CERT_FILE and KUBECLAW_LISTENER_TLS_KEY_FILE must be set together (or both unset for plaintext)"
+            ),
+        }
+    }
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -147,6 +177,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("broker_matrix_verify_url", &self.broker_matrix_verify_url)
             .field("broker_verify_base_url", &self.broker_verify_base_url)
             .field("background", &self.background)
+            .field("listener_tls", &self.listener_tls)
             .finish()
     }
 }
@@ -208,6 +239,7 @@ impl CoordinatorConfig {
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
+        let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -229,6 +261,7 @@ impl CoordinatorConfig {
             broker_matrix_verify_url,
             broker_verify_base_url,
             background,
+            listener_tls,
         })
     }
 }
@@ -583,6 +616,7 @@ mod tests {
             broker_matrix_verify_url: None,
             broker_verify_base_url: None,
             background: BackgroundConfig::default(),
+            listener_tls: None,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -673,6 +707,39 @@ mod tests {
                 .find(|(n, _)| *n == k)
                 .map(|(_, v)| v.to_string())
         }
+    }
+
+    #[test]
+    fn listener_tls_is_both_or_neither() {
+        let get = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(ListenerTlsFiles::from_lookup(get(&[])).unwrap(), None);
+        let both = ListenerTlsFiles::from_lookup(get(&[
+            ("KUBECLAW_LISTENER_TLS_CERT_FILE", "/c.pem"),
+            ("KUBECLAW_LISTENER_TLS_KEY_FILE", "/k.pem"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(both.cert_file, PathBuf::from("/c.pem"));
+        assert_eq!(both.key_file, PathBuf::from("/k.pem"));
+        let only_cert =
+            ListenerTlsFiles::from_lookup(get(&[("KUBECLAW_LISTENER_TLS_CERT_FILE", "/c.pem")]));
+        assert!(only_cert.unwrap_err().to_string().contains("together"));
+        let only_key =
+            ListenerTlsFiles::from_lookup(get(&[("KUBECLAW_LISTENER_TLS_KEY_FILE", "/k.pem")]));
+        assert!(only_key.is_err());
+        // An empty value counts as unset.
+        let empty = ListenerTlsFiles::from_lookup(get(&[
+            ("KUBECLAW_LISTENER_TLS_CERT_FILE", ""),
+            ("KUBECLAW_LISTENER_TLS_KEY_FILE", ""),
+        ]));
+        assert_eq!(empty.unwrap(), None);
     }
 
     #[test]

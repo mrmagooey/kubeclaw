@@ -343,6 +343,7 @@ pub fn router(state: Arc<AdminState>) -> Router {
             crate::net::request_timeout_layer,
         ))
         .with_state(state)
+        .merge(crate::net::healthz_router())
 }
 
 fn router_routes() -> Router<Arc<AdminState>> {

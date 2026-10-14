@@ -191,14 +191,21 @@ spec:
             - name: service-policy
               mountPath: /etc/kubeclaw/service-policy
               readOnly: true
+          # #11: real health endpoints instead of a bare TCP connect. The admin listener's unauthenticated
+          # GET /healthz is the probe for the process; the gRPC listener answers grpc.health.v1 (kubelet
+          # `grpc` probe, Kubernetes >= 1.24). Both probes work unchanged when listener TLS is off (the
+          # default); with KUBECLAW_LISTENER_TLS_* set, an httpGet probe on the TLS ports would need
+          # `scheme: HTTPS` and the grpc probe cannot do TLS -- probe the plaintext gateway port instead
+          # (docs/INSTALL.md "Listener TLS").
           readinessProbe:
-            tcpSocket:
+            grpc:
               port: 9000
             initialDelaySeconds: 3
             periodSeconds: 3
           livenessProbe:
-            tcpSocket:
-              port: 9000
+            httpGet:
+              path: /healthz
+              port: 9002
             initialDelaySeconds: 10
             periodSeconds: 10
       volumes:
@@ -342,11 +349,16 @@ spec:
         - kube-apiserver
 ---
 # Spec §4.5 / R4: the coordinator had NO ingress policy, so adding any ingress
-# policy default-denies everything not listed. Rule 1 deliberately RESTATES
-# today's behaviour (any source) for 9000/9001/9002 -- unchanged, not widened;
-# only the new gateway port is source-restricted, to the broker. Workload
-# egress is unchanged (broker + DNS only), so a T2/T3 pod cannot name 9003 at
-# all except through the broker's `kubeclaw-gateway` passthrough route.
+# policy default-denies everything not listed. Rule 1 keeps today's behaviour
+# (any source) for 9000/9001 -- unchanged, not widened. 9002 (the admin REST API,
+# #7) is source-restricted to pods labelled `kubeclaw.io/admin-client: "true"` IN
+# THIS NAMESPACE (a bare podSelector never matches other namespaces); `kubectl
+# port-forward` is not subject to NetworkPolicy and keeps working. The gateway
+# port 9003 is restricted to the broker. Workload egress is unchanged (broker +
+# DNS only), so a T2/T3 pod cannot name 9002 or 9003 at all (and the T1 egress
+# policy names only 9000/9001). Nothing here needs a matching egress policy: an
+# admin-client pod carries none of the `kubeclaw.io/workload` labels the egress
+# policies select, so its egress is not restricted by this install.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -358,6 +370,8 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}, {protocol: TCP, port: 9002}]
+    - ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
+    - from: [{podSelector: {matchLabels: {kubeclaw.io/admin-client: "true"}}}]
+      ports: [{protocol: TCP, port: 9002}]
     - from: [{podSelector: {matchLabels: {app: broker}}}]
       ports: [{protocol: TCP, port: 9003}]

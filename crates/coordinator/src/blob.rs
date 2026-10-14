@@ -399,6 +399,7 @@ pub fn router(state: Arc<BlobState>) -> Router {
             concurrency_limit_layer,
         ))
         .with_state(state)
+        .merge(crate::net::healthz_router())
 }
 
 #[cfg(test)]

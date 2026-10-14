@@ -1160,7 +1160,7 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
 
     let plain = format!(
         "curl -s -o /dev/null -w 'NONBROKER_9003_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
-         curl -s -o /dev/null -w 'NONBROKER_9002_CODE=%{{http_code}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
+         curl -s -o /dev/null -w 'NONBROKER_9002_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
          true\n"
     );
     let logs = run_probe("comp-probe-plain", false, &plain, None)?;
@@ -1170,9 +1170,9 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
         "9003 admits only the broker: {logs}"
     );
     assert_eq!(
-        kv(&logs, "NONBROKER_9002_CODE").as_deref(),
-        Some("401"),
-        "control: the admin port is reachable as before (401 = reached, unauthenticated): {logs}"
+        kv(&logs, "NONBROKER_9002_EXIT").as_deref(),
+        Some("28"),
+        "9002 (admin) admits only pods labelled kubeclaw.io/admin-client (#7; see admin_port_policy.rs): {logs}"
     );
     Ok(())
 }
