@@ -441,6 +441,7 @@ type SharedInboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Inbound>>>;
 struct LinkTuning {
     keep_alive_interval: Duration,
     keep_alive_timeout: Duration,
+    keep_alive_while_idle: bool,
     tcp_keepalive: Duration,
     connect_timeout: Duration,
 }
@@ -448,6 +449,7 @@ struct LinkTuning {
 const LINK_TUNING: LinkTuning = LinkTuning {
     keep_alive_interval: Duration::from_secs(15),
     keep_alive_timeout: Duration::from_secs(10),
+    keep_alive_while_idle: true,
     tcp_keepalive: Duration::from_secs(60),
     connect_timeout: Duration::from_secs(10),
 };
@@ -457,7 +459,7 @@ fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic:
     Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
         .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
         .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
-        .keep_alive_while_idle(true)
+        .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
         .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
         .connect_timeout(LINK_TUNING.connect_timeout))
 }
@@ -470,6 +472,7 @@ mod link_tuning_tests {
     fn tuning_values_are_the_documented_ones() {
         assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
         assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
+        assert!(LINK_TUNING.keep_alive_while_idle);
         assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
         assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
     }
@@ -478,6 +481,98 @@ mod link_tuning_tests {
     fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
         assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
         assert!(coordinator_endpoint("not a uri").is_err());
+    }
+}
+
+/// "Connected" is reported only once the coordinator's `Registered` frame has
+/// arrived: a rejected credential surfaces as UNAUTHENTICATED on the first
+/// read, after `session()` already returned Ok, so stream-open proves nothing.
+/// `registered` additionally remembers that the session got that far, so the
+/// reconnect loop can reset its backoff even when the session later dies on a
+/// keepalive failure (an `Err`).
+#[derive(Default)]
+struct LinkState {
+    connected: std::sync::atomic::AtomicBool,
+    registered: std::sync::atomic::AtomicBool,
+}
+
+impl LinkState {
+    const fn new() -> Self {
+        Self {
+            connected: std::sync::atomic::AtomicBool::new(false),
+            registered: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn observe(&self, msg: &CoordinatorMsg) {
+        if matches!(msg.payload, Some(coordinator_msg::Payload::Registered(_))) {
+            self.connected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.registered
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!("connected to the coordinator");
+        }
+    }
+    fn closed(&self) {
+        self.connected
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether the session that just ended saw `Registered`; clears the mark.
+    fn take_registered(&self) -> bool {
+        self.registered
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+static LINK: LinkState = LinkState::new();
+
+/// Clears `LINK`'s connected flag when the session future ends or is dropped.
+struct ClosedOnDrop;
+
+impl Drop for ClosedOnDrop {
+    fn drop(&mut self) {
+        LINK.closed();
+    }
+}
+
+#[cfg(test)]
+mod link_state_tests {
+    use super::*;
+
+    fn registered() -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::Registered(Default::default())),
+        }
+    }
+
+    #[test]
+    fn connected_only_after_registered() {
+        let s = LinkState::default();
+        assert!(!s.is_connected());
+        s.observe(&CoordinatorMsg { payload: None });
+        assert!(
+            !s.is_connected(),
+            "stream open / other frames are not Registered"
+        );
+        assert!(!s.take_registered());
+        s.observe(&registered());
+        assert!(s.is_connected());
+        s.closed();
+        assert!(!s.is_connected());
+        assert!(s.take_registered(), "closing must not forget Registered");
+        assert!(!s.take_registered(), "take clears the mark");
+    }
+
+    #[test]
+    fn dropping_the_guard_clears_connected() {
+        LINK.observe(&registered());
+        assert!(LINK.is_connected());
+        drop(ClosedOnDrop);
+        assert!(!LINK.is_connected());
+        LINK.take_registered();
     }
 }
 
@@ -507,7 +602,9 @@ async fn connect_once(
         .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
 
     let mut inbound = client.session(req).await?.into_inner();
+    let _closed = ClosedOnDrop;
     while let Some(msg) = inbound.message().await? {
+        LINK.observe(&msg);
         dispatch(msg, &turns, &outgoing_tx).await;
     }
     Ok(())
@@ -521,8 +618,12 @@ const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(2);
 fn backoff_step(
     outcome: &Result<(), Box<dyn std::error::Error + Send + Sync>>,
     backoff: Duration,
+    registered: bool,
 ) -> (Duration, Duration) {
     let delay = match outcome {
+        // A session that got as far as `Registered` was healthy, however it
+        // ended (clean close or keepalive failure): start over from the floor.
+        _ if registered => MIN_BACKOFF,
         Ok(()) => MIN_BACKOFF,
         Err(e)
             if e.downcast_ref::<tonic::Status>()
@@ -549,7 +650,8 @@ async fn run_channel_link(
         if let Err(e) = &outcome {
             tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
         }
-        let (delay, next) = backoff_step(&outcome, backoff);
+        let registered = LINK.take_registered();
+        let (delay, next) = backoff_step(&outcome, backoff, registered);
         tokio::time::sleep(delay).await;
         backoff = next;
     }
@@ -790,18 +892,34 @@ mod tests {
     fn a_rejected_credential_waits_at_most_the_short_ceiling_not_the_generic_one() {
         let long = Duration::from_secs(16);
         assert_eq!(
-            backoff_step(&failed(tonic::Status::unavailable("x")), long).0,
+            backoff_step(&failed(tonic::Status::unavailable("x")), long, false).0,
             long
         );
         assert_eq!(
-            backoff_step(&failed(tonic::Status::unauthenticated("x")), long).0,
+            backoff_step(&failed(tonic::Status::unauthenticated("x")), long, false).0,
             MAX_AUTH_BACKOFF
         );
     }
 
     #[test]
     fn a_clean_close_resets_the_backoff() {
-        assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF).0, MIN_BACKOFF);
+        assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF, false).0, MIN_BACKOFF);
+    }
+
+    #[test]
+    fn a_session_that_registered_resets_the_backoff_even_if_it_then_errored() {
+        let (delay, next) = backoff_step(
+            &failed(tonic::Status::unavailable("keepalive")),
+            MAX_BACKOFF,
+            true,
+        );
+        assert_eq!(delay, MIN_BACKOFF);
+        assert_eq!(next, MIN_BACKOFF * 2);
+        // Control: the same error without Registered keeps growing.
+        assert_eq!(
+            backoff_step(&failed(tonic::Status::unavailable("x")), MAX_BACKOFF, false).0,
+            MAX_BACKOFF
+        );
     }
 
     #[test]
@@ -809,7 +927,8 @@ mod tests {
         let mut backoff = MIN_BACKOFF;
         let mut delays = Vec::new();
         for _ in 0..8 {
-            let (delay, next) = backoff_step(&failed(tonic::Status::unavailable("x")), backoff);
+            let (delay, next) =
+                backoff_step(&failed(tonic::Status::unavailable("x")), backoff, false);
             delays.push(delay.as_millis() as u64);
             backoff = next;
         }

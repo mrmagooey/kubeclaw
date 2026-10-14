@@ -155,7 +155,8 @@ Liveness and attachment (the adapter's job; the coordinator will not notice a ha
   own server keepalive is 30 s interval / 20 s timeout, which protects only its side.
 - A rejected credential is reported as `UNAUTHENTICATED` on the response stream AFTER the first
   frame (`Register`) is read: the `Session` call itself returns successfully and the error arrives
-  from the first read. Handle it there; do not treat a successful `Session` as "attached".
+  from the first read. Handle it there; do not treat a successful `Session` as "attached". It can also arrive mid-session, on any later read, if the credential is revoked or rotated
+  while you are attached: treat it like any other drop and reconnect (re-reading the credential).
 - Attachment is confirmed by `Registered`, nothing earlier. Report "connected" (readiness, logs,
   metrics) only after you have received it, and reset your backoff only then, otherwise an
   adapter with a bad credential flaps between "connected" and "down" on every attempt.

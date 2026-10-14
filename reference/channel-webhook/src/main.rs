@@ -189,6 +189,7 @@ async fn dispatch(msg: kubeclaw_proto::channel::CoordinatorMsg) {
 struct LinkTuning {
     keep_alive_interval: Duration,
     keep_alive_timeout: Duration,
+    keep_alive_while_idle: bool,
     tcp_keepalive: Duration,
     connect_timeout: Duration,
 }
@@ -196,6 +197,7 @@ struct LinkTuning {
 const LINK_TUNING: LinkTuning = LinkTuning {
     keep_alive_interval: Duration::from_secs(15),
     keep_alive_timeout: Duration::from_secs(10),
+    keep_alive_while_idle: true,
     tcp_keepalive: Duration::from_secs(60),
     connect_timeout: Duration::from_secs(10),
 };
@@ -205,7 +207,7 @@ fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic:
     Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
         .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
         .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
-        .keep_alive_while_idle(true)
+        .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
         .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
         .connect_timeout(LINK_TUNING.connect_timeout))
 }
@@ -218,6 +220,7 @@ mod link_tuning_tests {
     fn tuning_values_are_the_documented_ones() {
         assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
         assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
+        assert!(LINK_TUNING.keep_alive_while_idle);
         assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
         assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
     }
