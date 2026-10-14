@@ -370,6 +370,63 @@ async fn cancelling_a_turn_stalled_in_the_llm_persists_nothing_for_that_call_and
     assert_eq!(sink2.last_end().text, "done");
 }
 
+/// #49: the REAL provider against the REAL fake-llm, held open by a `DELAY_MS` directive (no
+/// cluster tool Job needed). A cancel during the delay ends the turn promptly, far inside the
+/// delay, with the cancelled End and nothing persisted for the interrupted call.
+#[tokio::test]
+async fn cancelling_a_turn_held_open_by_fake_llm_delay_ms_ends_it() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, ctx) = setup(&pool, "conv-1").await;
+    let conversation = ctx.conversation;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fake_llm::app()).await.unwrap() });
+    let llm = Arc::new(
+        kubeclaw_coordinator::llm::AnthropicProvider::new(url)
+            .with_keyring(kubeclaw_broker::KeyRing::generate("k1")),
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let deps = Arc::new(rich_deps(
+        pool.clone(),
+        llm,
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink.clone(),
+    ));
+    let guard = admit(&deps, &ctx, alice);
+    let d = deps.clone();
+    let started = std::time::Instant::now();
+    let run = tokio::spawn(async move {
+        let _slot = guard;
+        run_turn(&d, ctx, Some("DELAY_MS:600000 hold".into()), vec![]).await
+    });
+    // Let the request reach the fake and start its delay (the turn has no other signal to await).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let key = SlotKey::new(CHAN, "conv-1");
+    assert!(
+        deps.turn_control
+            .cancel_for_owner(&key, &owner(alice), Canceller::Principal(alice))
+            .running,
+        "positive control: the turn is still live (held by the delay) when cancelled"
+    );
+    tokio::time::timeout(HANG_GUARD, run)
+        .await
+        .expect("the cancel did not end the delayed turn")
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < HANG_GUARD);
+    let ends = sink.ends();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].code.as_deref(), Some(TURN_CANCELLED_CODE));
+    let roles: Vec<Role> = load_context(&pool, conversation)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| m.role)
+        .collect();
+    assert_eq!(roles, vec![Role::User]);
+}
+
 #[tokio::test]
 async fn a_turn_that_exceeds_the_deadline_ends_turn_timed_out_and_a_turn_under_a_long_deadline_does_not(
 ) {

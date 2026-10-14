@@ -234,3 +234,44 @@ async fn malformed_tool_directive_is_rejected_with_400() {
         "a malformed CALL_TOOL directive must fail loudly, not silently echo"
     );
 }
+
+fn plain_request(text: &str) -> Request<Body> {
+    let body = serde_json::json!({
+        "stream": false,
+        "messages": [{"role": "user", "content": text}]
+    });
+    Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn delay_ms_holds_the_response_then_replies_normally() {
+    let started = std::time::Instant::now();
+    let resp = app()
+        .oneshot(plain_request("DELAY_MS:500 hello"))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(500),
+        "responded after only {:?}",
+        started.elapsed()
+    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("echo: DELAY_MS:500 hello"));
+}
+
+#[tokio::test]
+async fn a_dropped_request_stops_the_delay() {
+    // Dropping the in-flight future (what axum does on client disconnect)
+    // must end the wait at once, not after the 10 minute cap.
+    let fut = app().oneshot(plain_request("DELAY_MS:600000"));
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_millis(200), fut).await;
+    assert!(r.is_err(), "should still be waiting");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

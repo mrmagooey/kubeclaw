@@ -169,8 +169,10 @@ IfNotPresent` and PVC-instead-of-`emptyDir` patches applied and the
 
 The coordinator runs its own Postgres migrations on boot
 (`run_migrations`, called from `kubeclaw-coordinator`'s normal server-mode
-`main` before it starts serving) — there is no separate `kubeclaw-store
-migrate` step to run by hand. Broker and coordinator Pods sit
+`main` before it starts serving) — no separate migrate step is needed in
+this flow. (`kubeclaw-store migrate` does exist for flows where the
+coordinator has not run yet, and `kubeclaw-store seed` runs the same
+migrations first, so seeding an unmigrated database works.) Broker and coordinator Pods sit
 `Pending`/`ContainerCreating` until steps 5-6's three Secrets
 (`postgres-credentials`, `broker-credentials`, `broker-signing-key`) all
 exist.
@@ -296,6 +298,23 @@ Do this first, before step 12's `kubeclaw-admin login` — there is no admin
 account (and no way to authenticate to the admin surface at all) until this
 runs. There is no default credential; skipping this step leaves the
 install with no way to administer it.
+
+`seed` applies any pending migrations first (idempotent), so it also works
+on a brand-new database before the coordinator has ever started. It never
+changes an existing admin's password. Exit codes:
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Admin created, or (with `--if-missing`) the admin already existed and was left unchanged |
+| 3 | The admin username already exists; nothing was changed (stderr: `admin user '<name>' already exists; not changed`) |
+| 1 | Any other error (unreachable database, bad arguments, migration failure) |
+
+Pass `--if-missing` in init Jobs and compose entrypoints that run on every
+start, so a re-run is a no-op instead of a failure:
+
+```bash
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
+```
 
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 
