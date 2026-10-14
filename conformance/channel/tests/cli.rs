@@ -1,0 +1,113 @@
+//! The CLI path end to end: a conformant adapter (the reference channel-http, which replays its
+//! unanswered message after the forced drop) run through the real `kubeclaw-conformance-channel`
+//! binary exits 0, and `max_message_bytes_respected` is listed as not exercisable, not as a failure.
+
+use std::{path::PathBuf, process::Stdio, time::Duration};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+fn adapter_binary() -> PathBuf {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["build", "-p", "kubeclaw-channel-http"])
+        .status()
+        .expect("cargo build");
+    assert!(status.success());
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.pop();
+    path.pop();
+    path.push("target/debug/kubeclaw-channel-http");
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conformant_adapter_exits_zero_through_the_cli_with_the_size_check_not_exercisable() {
+    let adapter_bin = adapter_binary();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_kubeclaw-conformance-channel"))
+        .arg(format!("127.0.0.1:{port}"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn cli");
+    let mut cli_err = BufReader::new(cli.stderr.take().unwrap()).lines();
+    // Wait for the listener announcement before dialling.
+    let first = cli_err.next_line().await.unwrap().unwrap();
+    assert!(first.contains("listening"), "{first}");
+    let cred_dir = tempfile::tempdir().unwrap();
+    let cred = cred_dir.path().join("credential");
+    std::fs::write(&cred, "c").unwrap();
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "http-cli")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &cred)
+        .env("KUBECLAW_HTTP_BIND", "127.0.0.1:0")
+        .env("KUBECLAW_BLOB_BASE_URL", "http://127.0.0.1:1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn adapter");
+    let mut out = BufReader::new(adapter.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(10), out.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let http = line
+        .strip_prefix("KUBECLAW_HTTP_BOUND=")
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Do what the CLI's ACTION lines ask, like the person it is written for.
+    let client = reqwest::Client::new();
+    let post = |conv: &'static str, text: &'static str, key: &'static str| {
+        let (client, http) = (client.clone(), http.clone());
+        tokio::spawn(async move {
+            let _ = client
+                .post(format!("http://{http}/message"))
+                .json(&serde_json::json!({"user":"U1","conversation":conv,"text":text,"idempotency_key":key}))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
+        });
+    };
+    let drive = async {
+        while let Ok(Some(l)) = cli_err.next_line().await {
+            if l.contains("send a message through your adapter now") {
+                post("C-drop", "first", "drop-1");
+            } else if l.contains("send a second") {
+                post("C1", "second", "k1");
+            }
+        }
+    };
+    let status = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(drive, cli.wait()).1
+    })
+    .await
+    .expect("cli finished within 60s")
+    .unwrap();
+    let mut stdout = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut cli.stdout.take().unwrap(), &mut stdout)
+        .await
+        .unwrap();
+    let _ = adapter.kill().await;
+    assert!(
+        stdout.contains("NOT-EXERCISABLE max_message_bytes_respected"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("PASS idempotency_dedup"), "{stdout}");
+    assert!(
+        !stdout.contains("FAIL ") && !stdout.contains("UNDECIDED "),
+        "{stdout}"
+    );
+    assert_eq!(status.code(), Some(0), "{stdout}");
+}

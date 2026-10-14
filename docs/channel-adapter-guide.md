@@ -287,7 +287,7 @@ cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000 --scheme none
 code is 0 when every check passed, 1 when one failed, 2 when none failed but one could not be decided. From Rust,
 the library entry point is `run_channel_suite_with(listener, scheme, trigger)`; `run_channel_suite` and
 `run_channel_suite_on` are thin wrappers for an adapter that sends its own messages. A test of your own adapter
-looks like `reference/channel-http`'s `conformance/channel/tests/reference_adapter.rs`.
+looks like `conformance/channel/tests/reference_adapter.rs`, which runs the `reference/channel-http` adapter.
 
 **What the harness does to your adapter, in order.** It answers `Register` with `Registered`. The FIRST
 `Inbound` your adapter sends is cut off on purpose (the harness replies with `OutboundStart` only and closes the
@@ -307,7 +307,11 @@ harness calls, as often as needed, to make your adapter send something: `FirstMe
 `ResendForcedDrop` (only if your adapter did not resend by itself within a few seconds: send the first message
 again with the same key), `SecondMessage`, and `Oversize { min_bytes }` (hand your adapter a message longer than
 its declared limit; return `true` only if you really did). CLI: it prints `ACTION: ...` lines on stderr telling
-you what to send, and cannot do the oversize step.
+you what to send, and cannot do the oversize step. Consequently `max_message_bytes_respected` is printed as
+`NOT-EXERCISABLE` in the CLI, in its own list with its `needs:` message, and does not affect the exit code: exit
+0 means nothing failed and every check the CLI can exercise was decided. Exit 2 means a check the CLI can exercise
+stayed undecided. For a full verdict that includes the size limit, use the library with a trigger (where an
+undecided check stays undecided).
 
 **Scheme.** `--scheme <none|adapter_attested|oidc_jwt|signed_webhook|matrix_event>` (library: `Scheme`)
 declares which verification scheme your channel type has (default `none`); it selects the scheme check and
@@ -329,7 +333,7 @@ pass, and the report names what it needs:
 | `attachments_feature_honoured`, `consulted_links_feature_honoured` | the same reply carried an attachment ref / consulted link, only if you declared the feature | a message after the forced drop |
 | `idempotency_dedup` | the first message came back with the same key exactly once; a second copy of it, or a repeated fresh key, fails; FAILS at the end of the run if it was never resent | the first message, then its resend |
 | `reconnect_after_drop` | a `Register` on the same instance within 5 s of the drop | the first message, then a reconnect |
-| `max_message_bytes_respected` | fails if an `Inbound` over your declared limit arrives; passes only after the harness offered an oversize message and none arrived | a declared `Register.features.max_message_bytes` above 0 and an oversize offer (library trigger only; the CLI leaves it undecided) |
+| `max_message_bytes_respected` | fails if an `Inbound` over your declared limit arrives; passes only after the harness offered an oversize message and none arrived | a declared `Register.features.max_message_bytes` above 0 and an oversize offer (library trigger only; the CLI lists it as not exercisable) |
 
 The three feature checks are passive about rendering: they prove protocol survival (the harness's reply could
 still be sent), not that your adapter rendered it. The rendering proof for your own surface is yours to write;

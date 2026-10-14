@@ -5,13 +5,35 @@
 //!
 //! Usage: `kubeclaw-conformance-channel [BIND_ADDR] [--scheme <none|adapter_attested|oidc_jwt|signed_webhook|matrix_event>]`
 //! (default `127.0.0.1:9000`, scheme `none`). Exit code: 0 all checks passed, 1 a check failed,
-//! 2 nothing failed but a check could not be decided.
+//! 2 nothing failed but a check the CLI can exercise could not be decided. Checks that need a library
+//! trigger step the CLI cannot perform (`max_message_bytes_respected`: it needs an oversize message
+//! offered to the adapter) are listed as NOT-EXERCISABLE and do not affect the exit code.
 
 use std::net::SocketAddr;
 
-use kubeclaw_conformance_channel::{run_channel_suite_interactive, Scheme, TriggerStep};
+use kubeclaw_conformance_channel::{
+    run_channel_suite_interactive, ConformanceReport, Finding, Scheme, TriggerStep,
+    MAX_MESSAGE_BYTES,
+};
 
 const USAGE: &str = "usage: kubeclaw-conformance-channel [BIND_ADDR] [--scheme <none|adapter_attested|oidc_jwt|signed_webhook|matrix_event>]";
+
+/// Splits the undecided checks into (exercisable from the CLI, not exercisable from the CLI) and
+/// derives the exit code. Pure, so a test pins the rule.
+fn cli_verdict(report: &ConformanceReport) -> (Vec<&Finding>, Vec<&Finding>, i32) {
+    let (not_exercisable, undecided): (Vec<_>, Vec<_>) = report
+        .undecided
+        .iter()
+        .partition(|f| f.check == MAX_MESSAGE_BYTES);
+    let code = if !report.failed.is_empty() {
+        1
+    } else if !undecided.is_empty() {
+        2
+    } else {
+        0
+    };
+    (undecided, not_exercisable, code)
+}
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<(SocketAddr, Scheme), String> {
     let mut bind = None;
@@ -81,18 +103,19 @@ async fn main() -> anyhow::Result<()> {
     for finding in &report.failed {
         println!("FAIL {} — {}", finding.check, finding.detail);
     }
-    for u in &report.undecided {
+    let (undecided, not_exercisable, code) = cli_verdict(&report);
+    for u in &undecided {
         println!("UNDECIDED {} — {}", u.check, u.detail);
+    }
+    for n in &not_exercisable {
+        println!("NOT-EXERCISABLE {} — {}", n.check, n.detail);
     }
     for w in &report.warnings {
         println!("WARN {} — {}", w.check, w.detail);
     }
 
-    if !report.failed.is_empty() {
-        std::process::exit(1);
-    }
-    if !report.undecided.is_empty() {
-        std::process::exit(2);
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }
@@ -103,6 +126,30 @@ mod tests {
 
     fn p(a: &[&str]) -> Result<(SocketAddr, Scheme), String> {
         parse_args(a.iter().map(|s| s.to_string()))
+    }
+
+    fn f(check: &str) -> Finding {
+        Finding {
+            check: check.into(),
+            detail: "needs: x".into(),
+        }
+    }
+
+    #[test]
+    fn a_trigger_only_check_never_changes_the_cli_exit_code() {
+        let mut r = ConformanceReport::default();
+        r.undecided.push(f(MAX_MESSAGE_BYTES));
+        let (u, n, code) = cli_verdict(&r);
+        assert!(u.is_empty() && n.len() == 1);
+        assert_eq!(code, 0);
+        r.undecided.push(f("idempotency_dedup"));
+        assert_eq!(
+            cli_verdict(&r).2,
+            2,
+            "an exercisable undecided check is exit 2"
+        );
+        r.failed.push(f("register_first"));
+        assert_eq!(cli_verdict(&r).2, 1, "a failure is exit 1");
     }
 
     #[test]
