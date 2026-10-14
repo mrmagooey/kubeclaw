@@ -17,13 +17,17 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 - **Session bearer token.** Obtained from `/authenticate` with a local username and password, or an OIDC `id_token`.
   A session lasts **one hour** from login (3600 s, fixed, not extended by use). Sessions live in the coordinator's
   memory: a coordinator restart ends them all, and an expired or unknown token is a `401`. Log in again.
-- **API keys.** Non-interactive clients will use long-lived API keys instead of a session. This section is filled in
-  when API keys land: see `POST /admin/users/:username/api-keys` (not part of this page yet).
+- **API keys.** Non-interactive clients use a long-lived, revocable API key instead of a session: send
+  `Authorization: Bearer kcak_...`. A key authenticates as its owning user with exactly that user's grants, and stops
+  working when it is revoked, expires, or its owner is disabled (all answered with the same `401`). Keys are created
+  and managed with the `/admin/users/:username/api-keys` routes (see [API keys](#api-keys)); the plaintext is shown
+  once, at creation. A key cannot create keys, and `POST /admin/logout` does not apply to it. `kubeclaw-admin` takes a
+  key with `--api-key` or `KUBECLAW_ADMIN_API_KEY`.
 - A disabled user's sessions stop working at once, and re-enabling the user does not revive a session issued before.
 
 ### Authorization: grants and verbs
 
-Every route except `POST /authenticate` and `GET /admin/whoami` needs one `admin:<resource>` grant. `GET` routes need
+Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami` and `GET /healthz` needs one `admin:<resource>` grant. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:roles`,
@@ -99,6 +103,27 @@ No grant. Body, local user: `{"type": "local", "username": "...", "password": ".
 verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"token": "<bearer>"}`. Any failure is a bare
 `401` with no body, so an unknown user and a wrong password cannot be told apart.
 
+Too many failed logins are throttled: while the attempted username, or the TCP peer address, is backed off, the
+request is refused before any password is checked with `429` and code `login_throttled`, plus a `Retry-After` header
+(whole seconds). `X-Forwarded-For` is not consulted. The first four failures are free; from the fifth the backoff starts at one second and doubles with each further failure,
+capped at 15 minutes. A successful login clears it. Refusals and failures are audited (never the password).
+
+```json
+{"code": "login_throttled", "message": "too many failed login attempts; retry later"}
+```
+
+### POST /admin/logout
+
+No grant (any valid session token). No body. Revokes the bearer session token at once: `204`, and the same token is
+then a `401` everywhere. A missing, unknown or already-revoked token is `401 unauthorized`. An API key is not a session:
+`400 not_a_session` (revoke a key with `DELETE /admin/users/:username/api-keys/:id`).
+
+### GET /healthz
+
+No grant, no authentication, no body requirement. `200 ok` while the process serves requests. Answered on the admin
+listener (and on the blob listener) outside the request timeout and concurrency limits, so a busy server still answers
+probes. Use it for liveness and readiness checks.
+
 ### GET /admin/whoami
 
 No grant (any valid session). Response `{"user_id": "<uuid>", "username": "..."}`.
@@ -133,6 +158,39 @@ administrator or the caller themself; `403 escalation_refused` as above. Returns
 ### POST /admin/users/:username/enable
 
 Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user.
+
+## API keys
+
+Admin API keys (`kcak_` followed by 43 base64url characters). Authorization is per target user: the user themself may
+manage their own keys (session or key), anyone else needs `admin:users` (`read` for the `GET` routes, `admin` to create
+or revoke). The caller's right is decided before the target's existence is revealed, so a caller without it gets `403`
+for a user that does not exist too. Only human users have keys (`400 api_key_unsupported_user` otherwise).
+
+A key row is `{id, name, prefix, created_at, expires_at, last_used_at, revoked_at}`: `prefix` is the first 8
+characters of the random part, for recognising a key; the plaintext and its hash are never returned again.
+`last_used_at` is recorded at most once a minute.
+
+### POST /admin/users/:username/api-keys
+
+Admin. Body `{"name": "...", "expires_in_secs": 3600}`: `name` is 1 to 64 characters without control characters (unique
+per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
+expiry. `201 {id, name, prefix, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
+`400 invalid_name` / `invalid_expiry` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
+an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
+the caller lacks, `404 user_not_found`.
+
+### GET /admin/users/:username/api-keys
+
+Read. A page of key rows ordered by `(created_at, id)`; takes `limit` and `cursor` as every list does.
+
+### GET /admin/users/:username/api-keys/:id
+
+Read. One key row, or `404 api_key_not_found` (also for a key id that belongs to another user).
+
+### DELETE /admin/users/:username/api-keys/:id
+
+Admin (or the owner). Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
+existing key; `404 api_key_not_found` otherwise. Creation and revocation are audited without the key.
 
 ## Identities
 
