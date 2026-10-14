@@ -7,16 +7,26 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+/// The adapter is another package's binary, so `CARGO_BIN_EXE_*` does not cover it: build it explicitly,
+/// the same pattern as `device_adapter.rs` (honours `CARGO_TARGET_DIR`). The CLI under test is this
+/// package's own binary and uses `CARGO_BIN_EXE_kubeclaw-conformance-channel`.
 fn adapter_binary() -> PathBuf {
     let status = std::process::Command::new(env!("CARGO"))
         .args(["build", "-p", "kubeclaw-channel-http"])
         .status()
         .expect("cargo build");
     assert!(status.success());
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.pop();
-    path.pop();
-    path.push("target/debug/kubeclaw-channel-http");
+    let mut path = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            root.pop();
+            root.pop();
+            root.join("target")
+        }
+    };
+    path.push("debug/kubeclaw-channel-http");
+    assert!(path.exists(), "expected the adapter binary at {path:?}");
     path
 }
 

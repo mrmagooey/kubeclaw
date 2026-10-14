@@ -463,19 +463,47 @@ struct TurnBinder {
     bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
     /// Messages sent but not yet answered by an `OutboundEnd`, with the sender's channel: replayed with the SAME
     /// idempotency_key after a reconnect (guide section 3), so a coordinator that dropped mid-turn still sees them.
-    inflight: Mutex<HashMap<String, (Inbound, mpsc::Sender<TurnEvent>)>>,
+    inflight: Mutex<HashMap<String, (Inbound, mpsc::Sender<TurnEvent>, std::time::Instant)>>,
 }
+
+/// Replay buffer bounds (see `TurnBinder::track_inflight` / `expire_inflight`).
+const INFLIGHT_CAP: usize = 256;
+const INFLIGHT_TTL: Duration = Duration::from_secs(5 * 60);
 
 impl TurnBinder {
     fn register_waiter(&self, tx: mpsc::Sender<TurnEvent>) {
         self.waiting.lock().unwrap().push_back(tx);
     }
 
+    /// Bounded: at `INFLIGHT_CAP` entries the oldest is evicted (and logged), so an adapter whose coordinator
+    /// never answers cannot grow this without limit.
     fn track_inflight(&self, idempotency_key: &str, inbound: Inbound, tx: mpsc::Sender<TurnEvent>) {
-        self.inflight
-            .lock()
-            .unwrap()
-            .insert(idempotency_key.to_string(), (inbound, tx));
+        let mut inflight = self.inflight.lock().unwrap();
+        if inflight.len() >= INFLIGHT_CAP && !inflight.contains_key(idempotency_key) {
+            let oldest = inflight
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                tracing::warn!(idempotency_key = %k, "in-flight replay buffer full: evicting the oldest unanswered message");
+                inflight.remove(&k);
+            }
+        }
+        inflight.insert(
+            idempotency_key.to_string(),
+            (inbound, tx, std::time::Instant::now()),
+        );
+    }
+
+    /// Drops unanswered messages older than `max_age` (they are no longer replayed).
+    fn expire_inflight(&self, max_age: Duration) {
+        self.inflight.lock().unwrap().retain(|k, (_, _, at)| {
+            let keep = at.elapsed() <= max_age;
+            if !keep {
+                tracing::warn!(idempotency_key = %k, "dropping an unanswered message from the replay buffer: too old");
+            }
+            keep
+        });
     }
 
     fn untrack_inflight(&self, idempotency_key: &str) {
@@ -485,11 +513,12 @@ impl TurnBinder {
     /// The unanswered messages to resend on a new session, each with its waiter back in the queue so the
     /// replay's reply (a new turn id) reaches the original request.
     fn replay_inflight(&self) -> Vec<Inbound> {
+        self.expire_inflight(INFLIGHT_TTL);
         let inflight = self.inflight.lock().unwrap();
         let mut waiting = self.waiting.lock().unwrap();
         inflight
             .values()
-            .map(|(inbound, tx)| {
+            .map(|(inbound, tx, _)| {
                 if !waiting.iter().any(|w| w.same_channel(tx)) {
                     waiting.push_back(tx.clone());
                 }
@@ -1487,6 +1516,27 @@ mod tests {
         assert!(binder.resolve("turn-9").is_some());
         assert!(binder.resolve("turn-9").is_some());
         assert!(binder.resolve("turn-unrelated").is_none());
+    }
+
+    #[test]
+    fn the_replay_buffer_is_capped_and_expires_old_entries() {
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
+        for i in 0..=INFLIGHT_CAP {
+            binder.track_inflight(&format!("k{i}"), Inbound::default(), tx.clone());
+        }
+        {
+            let inflight = binder.inflight.lock().unwrap();
+            assert_eq!(inflight.len(), INFLIGHT_CAP);
+            assert!(!inflight.contains_key("k0"), "the oldest entry was evicted");
+            assert!(inflight.contains_key(&format!("k{INFLIGHT_CAP}")));
+        }
+        binder.expire_inflight(Duration::ZERO);
+        assert!(
+            binder.inflight.lock().unwrap().is_empty(),
+            "expired entries are gone"
+        );
+        assert!(binder.replay_inflight().is_empty());
     }
 
     #[test]

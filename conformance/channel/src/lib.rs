@@ -852,6 +852,14 @@ pub fn needs_message(check: &str, scheme: Scheme, max_bytes: u32, registered: bo
     n
 }
 
+/// Passes `max_message_bytes_respected` once an oversize message was offered and (the grace having
+/// elapsed) none arrived; an arrival earlier already failed it, and a later one still will.
+fn decide_oversize(s: &mut SessionState) {
+    if s.oversize_offered && s.max_bytes > 0 && !s.report.is_decided(MAX_MESSAGE_BYTES) {
+        s.report.pass(MAX_MESSAGE_BYTES);
+    }
+}
+
 /// Produces the final report from what the session observed: decides the checks that are decided by
 /// the ABSENCE of an event (resend, reconnect), computes the advisories, and lists the rest as
 /// undecided with a `needs:` message.
@@ -1083,6 +1091,8 @@ async fn drive_steps(state: &Shared, mut trigger: Trigger, pacing: Pacing) {
     {
         state.lock().unwrap().oversize_offered = true;
         tokio::time::sleep(OVERSIZE_GRACE).await;
+        // The grace has elapsed with no oversize Inbound: decide now, so the run can end early.
+        decide_oversize(&mut state.lock().unwrap());
     }
 }
 
@@ -1566,7 +1576,10 @@ mod tests {
         s.report.pass(CONSULTED_LINKS_NEGOTIATION);
         s.report.pass(RECONNECT_AFTER_DROP);
         assert!(!all_decided(&s), "max_message_bytes is still open");
-        s.report.pass(MAX_MESSAGE_BYTES);
+        // The driver's own step decides it once the oversize grace has elapsed.
+        s.oversize_offered = true;
+        decide_oversize(&mut s);
+        assert!(passed(&s.report, MAX_MESSAGE_BYTES));
         assert!(all_decided(&s));
         // A scheme check joins the set for its scheme.
         s.scheme = Scheme::OidcJwt;

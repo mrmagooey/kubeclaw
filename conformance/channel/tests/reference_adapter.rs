@@ -308,7 +308,7 @@ async fn run_reference_adapter_conformance(declare_streaming: &str, declare_rich
     // The trigger-driven run returns as soon as every check is decided: well under the old fixed
     // 30 s window.
     assert!(
-        elapsed < Duration::from_secs(20),
+        elapsed < Duration::from_secs(15),
         "the run must finish as soon as every check is decided, took {elapsed:?}"
     );
 
