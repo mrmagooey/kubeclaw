@@ -322,6 +322,10 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
 fn two_concurrent_users_replies_are_delivered_to_the_right_requests() -> Result<()> {
     let _ring = shared_ring();
     let env = env()?;
+    // B (STRANGER) is an unlinked identity -> the anonymous principal, which quota fails closed for unless the
+    // channel has a funded anonymous llm_turn bucket (same seeding as support/device.rs).
+    psql_scalar("DELETE FROM quota_bucket WHERE channel_instance_id = 'turn-ctl-http' AND principal IS NULL")?;
+    psql_scalar("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES (NULL, 'turn-ctl-http', 'llm_turn', 1000.0, 1000.0, 10.0, now())")?;
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     turn_control_configured(&admin)?;
     let conv_a = unique("conv-corr-a");

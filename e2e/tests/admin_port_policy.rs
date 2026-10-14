@@ -10,7 +10,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use support::{kubectl, kubectl_apply, kubectl_cmd};
+use support::{ensure_control_plane, kubectl, kubectl_apply, kubectl_cmd};
 
 const NAMESPACE: &str = "kubeclaw-e2e";
 
@@ -106,6 +106,7 @@ fn result_for(logs: &str, port: u16) -> Result<(String, i32)> {
 
 #[test]
 fn coordinator_and_broker_are_ready_through_their_health_probes() -> Result<()> {
+    ensure_control_plane()?;
     for (dep, kind) in [("coordinator", "httpGet"), ("broker", "httpGet")] {
         let probe = kubectl(&[
             "-n",
@@ -144,6 +145,7 @@ fn coordinator_and_broker_are_ready_through_their_health_probes() -> Result<()> 
 
 #[test]
 fn only_admin_client_pods_reach_the_admin_port() -> Result<()> {
+    ensure_control_plane()?;
     let labelled = run_probe("admin-port-labelled", true)?;
     let plain = run_probe("admin-port-plain", false)?;
 

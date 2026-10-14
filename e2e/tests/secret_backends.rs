@@ -705,8 +705,16 @@ fn mode_b_is_pending_until_approved_then_notified_and_usable() -> Result<()> {
 
     s.add_service(WHO_A, &conv, "rejectedsvc", &acme_url(), "bearer")?;
     let rid = s.service_id(s.a(), "rejectedsvc")?;
+    let rseq = s.dev.vehicle.last_seq()?;
     admin_ok(&["service", "reject", &rid])?;
     ensure!(service_status(&rid)? == "rejected", "reject is terminal");
+    // The rejection notice is delivered asynchronously; drain it first so it cannot be mistaken for the call's own reply.
+    let rnotice = s.dev.vehicle.wait_reply(&conv, rseq, Duration::from_secs(90))?;
+    ensure!(
+        rnotice.text.contains("rejectedsvc") && rnotice.text.to_lowercase().contains("rejected"),
+        "the origin conversation gets the rejection notice: {}",
+        scrub(&rnotice.text)
+    );
     let r = s.call(WHO_A, &conv, "rejectedsvc", json!({"path": "/headers"}))?;
     ensure!(r.contains("not available"), "a rejected service is not available: {r}");
     Ok(())

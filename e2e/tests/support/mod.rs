@@ -317,6 +317,38 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     Ok(keyring)
 }
 
+/// Makes sure the coordinator is listening, for tests that only need it up and
+/// never called `bring_up_broker_and_coordinator` themselves. `cluster-up.sh`
+/// deliberately does not wait for the coordinator/broker (the broker-signing-key
+/// Secret does not exist until that helper creates it), so a binary that runs
+/// first after cluster-up would otherwise hit a coordinator that never binds.
+/// Idempotent per process, and a no-op when the coordinator is already Ready so
+/// it never restarts a control plane another test brought up.
+pub fn ensure_control_plane() -> Result<()> {
+    use std::sync::OnceLock;
+    static DONE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let ready = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "deployment",
+            "coordinator",
+            "-o",
+            "jsonpath={.status.readyReplicas}",
+        ])
+        .unwrap_or_default();
+        if ready.trim() == "1" {
+            return Ok(());
+        }
+        bring_up_broker_and_coordinator()
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+    })
+    .clone()
+    .map_err(|e| anyhow::anyhow!("failed to bring up broker + coordinator: {e}"))
+}
+
 /// Waits for `deployment/<name>`'s rollout to report success AND for
 /// exactly one pod matching `label_selector` to remain -- `rollout status`
 /// alone only guarantees the NEW ReplicaSet is available, not that the OLD
@@ -1375,7 +1407,9 @@ impl PortForward {
             if Instant::now() >= deadline {
                 bail!(
                     "HARNESS_BROKEN: kubectl port-forward to {namespace}/svc/{service}:{remote_port} never \
-                     accepted a local connection on 127.0.0.1:{local_port}"
+                     accepted a local connection on 127.0.0.1:{local_port} (if this is the \
+                     coordinator, it may not be up: call support::ensure_control_plane() or \
+                     bring_up_broker_and_coordinator() first)"
                 );
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -2802,6 +2836,7 @@ pub struct AdminSession {
 }
 
 pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
+    ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",

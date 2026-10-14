@@ -18,6 +18,7 @@ fn cli_created_api_key_lists_roles_over_raw_http_and_revoke_makes_it_401() -> Re
     let pid = std::process::id();
     let username = format!("apikey-e2e-{pid}");
     let password = "correct-horse-battery-apikey-e2e";
+    ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",

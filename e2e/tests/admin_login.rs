@@ -39,6 +39,7 @@ fn logout_via_the_cli_then_the_token_is_401() -> Result<()> {
     let pid = std::process::id();
     let username = format!("login-e2e-logout-{pid}");
     let password = "correct-horse-battery-logout-e2e";
+    ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
@@ -73,6 +74,7 @@ fn six_bad_passwords_are_throttled_audited_and_recover_after_the_backoff() -> Re
     let pid = std::process::id();
     let username = format!("login-e2e-throttle-{pid}");
     let password = "correct-horse-battery-throttle-e2e";
+    ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
