@@ -975,6 +975,8 @@ async fn chat_completions(
 pub fn app() -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
+        // The coordinator's `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` ends in `/anthropic`; this lets it point straight here.
+        .route("/anthropic/v1/messages", post(messages))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/healthz", get(healthz))
@@ -1034,6 +1036,27 @@ mod tests {
         assert_eq!(v["calls"][0]["path"], "/v1/messages");
         assert_eq!(v["calls"][0]["headers"]["x-api-key"], "first");
         assert_eq!(v["calls"][1]["headers"]["x-api-key"], "second");
+    }
+
+    #[tokio::test]
+    async fn the_anthropic_prefixed_messages_route_is_an_alias_of_v1_messages() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        for (path, want) in [("/anthropic/v1/messages", 200), ("/anthropic/v1/nope", 404)] {
+            let resp = app()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want, "{path}");
+        }
     }
 
     fn msg(role: &str, content: Value) -> WireMessage {

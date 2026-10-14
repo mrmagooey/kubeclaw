@@ -766,6 +766,24 @@ none` channels is denied by default.
 
 Third-party authors: see `docs/capability-author-guide.md`.
 
+## Coordinator job runner and Anthropic base URL
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. |
+| `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | none: **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must parse as an `http`/`https` URL whose path ends in `/anthropic` (a trailing slash is tolerated); otherwise the coordinator aborts startup. The broker needs an `anthropic` catalog entry for this path to reach the model. |
+
+`kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
+`KUBECLAW_NAMESPACE`, `KUBECLAW_RESTRICTED_DNS_IP` and `KUBECLAW_WORKSPACE_INIT_IMAGE` are required.
+
+`none` is for clusterless development (for example running the coordinator under Docker Compose). The coordinator builds
+no Kubernetes client and needs no kubeconfig. The three variables above become optional. Every tool call is refused with
+the tool error `tool execution is disabled: KUBECLAW_JOB_RUNNER=none`, which the model sees as an ordinary failed tool
+result, so conversations still work. The workload-identity exchange fails closed (every TokenReview is refused), so
+capabilities and tools cannot authenticate to the gateway. Postgres, the catalog and keyring files, and an Anthropic-shaped
+upstream at the base URL are still required. `reference/fake-llm` serves `/anthropic/v1/messages`, so a coordinator can
+point straight at it.
+
 ## Operating schedules (migration 0027)
 
 A schedule is a deferred or recurring turn in one conversation, created by the

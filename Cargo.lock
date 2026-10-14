@@ -2082,6 +2082,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "fake-llm",
  "futures",
  "hex",
  "hmac",

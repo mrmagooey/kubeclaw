@@ -1,0 +1,295 @@
+//! `KUBECLAW_JOB_RUNNER=none` (forgejo #10) and `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` validation (forgejo #27), driven
+//! through the REAL binary. Needs Postgres (shared fixture) but no cluster and no kubeconfig: the binary builds no
+//! Kubernetes client in `none` mode. The LLM upstream is the reference fake-llm served in-process.
+//!
+//! Hard dependencies that remain even in `none` mode (none stubbed here): Postgres, a catalog JSON file and a keyring
+//! file on disk, and an Anthropic-shaped upstream at `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`.
+
+use std::net::TcpStream;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use kubeclaw_coordinator::channel::auth::CRED_HEADER;
+use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
+use kubeclaw_proto::channel::{
+    channel_msg, coordinator_msg, ChannelMsg, Features, Inbound, Register,
+};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
+use tonic::Request;
+
+/// The test database relaxes nothing: the image reference needs a digest.
+const IMAGE: &str =
+    "tool-echo@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+fn free_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+}
+
+struct Coordinator {
+    child: Child,
+    grpc: String,
+    stderr_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The coordinator with the minimum environment for `none` mode: no namespace, DNS IP, init image or kubeconfig, and an
+/// empty HOME so no `~/.kube/config` can be found either.
+fn spawn_none(db_url: &str, llm_addr: &str) -> Coordinator {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
+    let keyring = dir.path().join("keyring.json");
+    std::fs::write(
+        &keyring,
+        kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap(),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let (grpc, blob, admin, gateway) = (free_addr(), free_addr(), free_addr(), free_addr());
+    let stderr_path = dir.path().join("coordinator.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("KUBECLAW_JOB_RUNNER", "none")
+        .env("KUBECLAW_DATABASE_URL", db_url)
+        .env("KUBECLAW_CATALOG_PATH", &catalog)
+        .env("KUBECLAW_KEYRING_PATH", &keyring)
+        .env(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            format!("http://{llm_addr}/anthropic"),
+        )
+        .env("KUBECLAW_GRPC_BIND", &grpc)
+        .env("KUBECLAW_BLOB_BIND", &blob)
+        .env("KUBECLAW_ADMIN_BIND", &admin)
+        .env("KUBECLAW_GATEWAY_BIND", &gateway)
+        .stdout(stderr_file.try_clone().unwrap())
+        .stderr(stderr_file)
+        .spawn()
+        .expect("spawn kubeclaw-coordinator");
+    let mut c = Coordinator {
+        child,
+        grpc,
+        stderr_path,
+        _dir: dir,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(&c.grpc).is_err() {
+        if let Some(st) = c.child.try_wait().unwrap() {
+            let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
+            panic!("coordinator exited during startup: {st}\n{log}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "coordinator never started serving"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c
+}
+
+fn seed(db_url: &str) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
+        .env("KUBECLAW_ALLOW_SEED_FIXTURE", "1")
+        .args([
+            "seed-e2e-fixture",
+            "--database-url",
+            db_url,
+            "--channel-instance-id",
+            "none-chan",
+            "--channel-type",
+            "http",
+            "--principal-username",
+            "none-user",
+            "--register-tool",
+            &format!("echo_tool:{IMAGE}:"),
+            "--grant-tool",
+            "echo_tool",
+        ])
+        .output()
+        .expect("spawn seed-e2e-fixture");
+    assert!(
+        out.status.success(),
+        "seed failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .expect("seed prints CHANNEL_CREDENTIAL")
+        .to_string()
+}
+
+async fn serve_fake_llm() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, fake_llm::app()).await.unwrap();
+    });
+    addr
+}
+
+/// One turn over a real gRPC channel session: sends `text`, returns the terminal `OutboundEnd`.
+async fn turn(
+    grpc: &str,
+    credential: &str,
+    key: &str,
+    text: &str,
+) -> kubeclaw_proto::channel::OutboundEnd {
+    let mut client = ChannelServiceClient::connect(format!("http://{grpc}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Register(Register {
+            instance_id: "none-chan".into(),
+            channel_type: "http".into(),
+            version: "0.0.0".into(),
+            features: Some(Features::default()),
+        })),
+    })
+    .await
+    .unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-none".into(),
+            native_identity: "e2e-user".into(),
+            text: text.into(),
+            idempotency_key: key.into(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let msg = stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream ended before OutboundEnd");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("OutboundEnd within 30s")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_runner_none_serves_a_turn_with_no_kubeconfig_and_a_tool_call_is_a_clear_tool_error() {
+    let (db_url, _guard) = kubeclaw_test_support::fresh_db_url().await;
+    let llm = serve_fake_llm().await;
+    let credential = seed(&db_url);
+    let url = db_url.clone();
+    let coordinator = tokio::task::spawn_blocking(move || spawn_none(&url, &llm))
+        .await
+        .unwrap();
+    let log = || std::fs::read_to_string(&coordinator.stderr_path).unwrap_or_default();
+
+    // A plain turn completes against the fake LLM, reached through `<base>/anthropic/v1/messages`.
+    let end = turn(&coordinator.grpc, &credential, "k-plain", "hello").await;
+    assert!(
+        end.error.is_none(),
+        "plain turn failed: {:?}\n{}",
+        end.error,
+        log()
+    );
+    assert_eq!(end.text, "echo: hello");
+
+    // A scripted tool call is refused as a TOOL error: the turn itself still completes with no error, and the
+    // tool_result stored for the model carries the reason.
+    let end = turn(
+        &coordinator.grpc,
+        &credential,
+        "k-tool",
+        "CALL_TOOL:echo_tool:{}",
+    )
+    .await;
+    assert!(
+        end.error.is_none(),
+        "tool call ended the turn: {:?}\n{}",
+        end.error,
+        log()
+    );
+    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+    let stored: Vec<String> = sqlx::query_scalar("SELECT content::text FROM message")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(
+        stored
+            .iter()
+            .any(|c| c.contains("tool execution is disabled: KUBECLAW_JOB_RUNNER=none")),
+        "no stored tool_result carries the refusal: {stored:?}"
+    );
+    assert!(
+        log().contains("KUBECLAW_JOB_RUNNER=none"),
+        "startup must warn that tools are disabled"
+    );
+}
+
+/// Startup errors: nothing here reaches the database (config is read first).
+fn run_with(env: &[(&str, &str)]) -> (bool, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"));
+    cmd.env_clear()
+        .env("KUBECLAW_DATABASE_URL", "postgres://u:p@127.0.0.1:1/k")
+        .env("KUBECLAW_CATALOG_PATH", "/nonexistent/catalog.json")
+        .env("KUBECLAW_KEYRING_PATH", "/nonexistent/keyring.json")
+        .env(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://broker.invalid/anthropic",
+        );
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn kubeclaw-coordinator");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn bad_job_runner_and_bad_base_url_stop_startup_naming_the_fix() {
+    let (ok, err) = run_with(&[("KUBECLAW_JOB_RUNNER", "fake")]);
+    assert!(
+        !ok && err.contains("kubernetes") && err.contains("none"),
+        "{err}"
+    );
+    let (ok, err) = run_with(&[
+        ("KUBECLAW_JOB_RUNNER", "none"),
+        ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://broker:8443"),
+    ]);
+    assert!(
+        !ok && err.contains("/anthropic") && err.contains("http://broker:8443/anthropic"),
+        "{err}"
+    );
+    // Positive control: the same env with a valid URL gets PAST config and dies at the database connect.
+    let (ok, err) = run_with(&[("KUBECLAW_JOB_RUNNER", "none")]);
+    assert!(
+        !ok && !err.contains("KUBECLAW_JOB_RUNNER") && !err.contains("/anthropic"),
+        "{err}"
+    );
+    // kubernetes (the default) still requires the namespace.
+    let (ok, err) = run_with(&[]);
+    assert!(!ok && err.contains("KUBECLAW_NAMESPACE"), "{err}");
+}

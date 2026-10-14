@@ -24,9 +24,11 @@ pub const RESERVED_DELEGATION_ENVS: &[&str] = &[
     "KUBECLAW_CHAT_BASE_URL",
 ];
 
+pub mod disabled;
 pub mod fake;
 pub mod k8s;
 
+pub use disabled::DisabledJobRunner;
 pub use fake::FakeJobRunner;
 pub use k8s::K8sJobRunner;
 
