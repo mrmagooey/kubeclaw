@@ -521,7 +521,9 @@ async fn verify_inbound(
             }
         }
         kubeclaw_store::Verification::OidcJwt => {
-            match verify_and_resolve_oidc_principal(deps, &inbound.signed_payload).await {
+            match verify_and_resolve_oidc_principal(deps, instance_id, &inbound.signed_payload)
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     // A failed verification never downgrades to anonymous --
@@ -1501,17 +1503,42 @@ async fn run_accepted(
 /// `signed_payload` is only ever a byte slice in error messages and log
 /// fields elsewhere in this module -- never the token itself, which must
 /// never be logged.
+/// The verifier for `instance_id`: its own `oidc` override when it has one
+/// (cached per issuer/audience/jwks_url), else the install-wide verifier. A
+/// malformed stored override fails closed; it never falls back to install-wide.
+async fn oidc_verifier_for_instance(
+    deps: &TurnDeps,
+    instance_id: &str,
+) -> anyhow::Result<Arc<crate::auth::OidcVerifier>> {
+    if let Some(o) =
+        kubeclaw_store::registry::channel_instance_oidc(&deps.pool, instance_id).await?
+    {
+        let field = |k: &str| {
+            o.get(k)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("the instance's oidc override lacks {k}"))
+        };
+        return Ok(crate::auth::shared_verifier(
+            field("issuer")?,
+            field("audience")?,
+            field("jwks_url")?,
+        ));
+    }
+    deps.oidc
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))
+}
+
 async fn verify_and_resolve_oidc_principal(
     deps: &TurnDeps,
+    instance_id: &str,
     signed_payload: &[u8],
 ) -> anyhow::Result<kubeclaw_store::PrincipalId> {
     if signed_payload.is_empty() {
         anyhow::bail!("no signed_payload was presented");
     }
-    let verifier = deps
-        .oidc
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))?;
+    let verifier = oidc_verifier_for_instance(deps, instance_id).await?;
     let token = std::str::from_utf8(signed_payload)
         .map_err(|e| anyhow::anyhow!("signed_payload is not valid UTF-8: {e}"))?;
     let claims = verifier.verify(token).await?;

@@ -593,8 +593,24 @@ async fn run_server_inner(
     //
     // `oidc` is `None` on an install with no IdP configured, and a
     // `Credentials::Oidc` then fails closed rather than falling back.
+    //
+    // The admin surface has its OWN verifier (#12): built from the admin
+    // audience, never from `oidc`, so a channel ID token is not an admin login.
+    let admin_oidc = config.admin_oidc.as_ref().map(|c| {
+        Arc::new(kubeclaw_coordinator::OidcVerifier::new(
+            c.issuer.clone(),
+            c.audience.clone(),
+            c.jwks_url.clone(),
+        ))
+    });
+    if admin_oidc.is_none() {
+        tracing::info!(
+            "admin OIDC login is disabled: KUBECLAW_ADMIN_OIDC_AUDIENCE is not set \
+             (channel OIDC audiences are never accepted for admin login)"
+        );
+    }
     let oidc_authenticator: Option<Arc<dyn kubeclaw_coordinator::auth::Authenticator>> =
-        oidc.as_ref().map(|verifier| {
+        admin_oidc.as_ref().map(|verifier| {
             Arc::new(kubeclaw_coordinator::auth::OidcAuthenticator::new(
                 verifier.clone(),
                 pool.clone(),

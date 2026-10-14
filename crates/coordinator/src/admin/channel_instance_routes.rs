@@ -27,7 +27,7 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 }
 
 /// Validates the PUT body against the rewritten schema (Task 11, A2) and
-/// checks the URL id matches the body's own `id`. Returns the five fields
+/// checks the URL id matches the body's own `id`. Returns the six fields
 /// `put_channel_instance` needs -- as of risk 97 gap-closure that includes
 /// the two new, optional `verification_credential`/`verification_namespace`
 /// strings (schema: both `minLength: 1` when present, so an empty string
@@ -38,10 +38,15 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 /// mistake that leaves a stray space in the field must be caught here, at
 /// PUT time, rather than sailing through as "present" only to fail three
 /// layers later (a catalog-drift warning or a verify-time refusal).
-fn validate_put_body(
-    url_id: &str,
-    body: &serde_json::Value,
-) -> Result<(String, serde_json::Value, Option<String>, Option<String>), String> {
+type PutBody = (
+    String,
+    serde_json::Value,
+    Option<String>,
+    Option<String>,
+    Option<serde_json::Value>,
+);
+
+fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
     let body_id = body["id"]
         .as_str()
@@ -58,11 +63,13 @@ fn validate_put_body(
     let config = body["config"].clone();
     let verification_credential = non_blank(body["verification_credential"].as_str());
     let verification_namespace = non_blank(body["verification_namespace"].as_str());
+    let oidc = body.get("oidc").cloned();
     Ok((
         type_,
         config,
         verification_credential,
         verification_namespace,
+        oidc,
     ))
 }
 
@@ -131,7 +138,7 @@ pub async fn put_channel_instance_route(
         .await
         .map_err(no_body)?;
 
-    let (type_, config, verification_credential, verification_namespace) =
+    let (type_, config, verification_credential, verification_namespace, oidc) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
     // V15: whenever this instance's TYPE declares signed_webhook
@@ -175,6 +182,7 @@ pub async fn put_channel_instance_route(
         &config,
         verification_credential.as_deref(),
         verification_namespace.as_deref(),
+        oidc.as_ref(),
     )
     .await
     {

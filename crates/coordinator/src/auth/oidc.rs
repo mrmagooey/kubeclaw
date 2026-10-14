@@ -36,12 +36,6 @@ use tokio::sync::RwLock;
 /// `verify` forever.
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Clock-skew leeway applied to `exp` comparisons: 60 seconds, enough to
-/// absorb ordinary NTP drift between the coordinator and an external IdP's
-/// clock without meaningfully widening the window an expired token stays
-/// usable. This is `jsonwebtoken::Validation`'s own default value, set
-/// explicitly here so it is a documented decision rather than an inherited
-/// default that could silently change under a dependency bump.
 /// Minimum spacing between JWKS refetches forced by kidless tokens. A kidless
 /// token resolves against the cached sole key; after an IdP key rotation that
 /// key is stale, so a signature failure triggers one refetch-and-retry, but
@@ -49,6 +43,12 @@ const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// force a broker round trip per request).
 const KEYLESS_REFETCH_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Clock-skew leeway applied to `exp` comparisons: 60 seconds, enough to
+/// absorb ordinary NTP drift between the coordinator and an external IdP's
+/// clock without meaningfully widening the window an expired token stays
+/// usable. This is `jsonwebtoken::Validation`'s own default value, set
+/// explicitly here so it is a documented decision rather than an inherited
+/// default that could silently change under a dependency bump.
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
 /// A verified OIDC ID token's claims, in this system's own vocabulary.
@@ -81,9 +81,10 @@ struct IdTokenClaims {
 /// Verifies OIDC ID tokens for one issuer/audience pair.
 ///
 /// The JWKS cache is per-verifier, which is per-issuer: a deployment
-/// speaking to several IdPs holds one `OidcVerifier` per issuer rather than
-/// a `HashMap<issuer, JwkSet>` inside a single one -- nothing in this
-/// milestone needs more than one issuer, and the map would be speculative.
+/// speaking to several IdPs holds one `OidcVerifier` per
+/// (issuer, audience, jwks_url), see `shared_verifier`. The admin surface and
+/// each channel-instance override get their own verifier, so a token
+/// minted for one audience is never accepted by another.
 pub struct OidcVerifier {
     issuer: String,
     audience: String,
@@ -92,6 +93,35 @@ pub struct OidcVerifier {
     jwks: RwLock<Option<JwkSet>>,
     /// When a kidless token last forced a JWKS refetch (see `verify`).
     last_keyless_refetch: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Per-instance verifiers, cached by (issuer, audience, jwks_url) so instances
+/// that share an IdP share one JWKS cache.
+static SHARED_VERIFIERS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String, String), std::sync::Arc<OidcVerifier>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// The cached verifier for this (issuer, audience, jwks_url), built on first use.
+pub fn shared_verifier(
+    issuer: &str,
+    audience: &str,
+    jwks_url: &str,
+) -> std::sync::Arc<OidcVerifier> {
+    let mut map = SHARED_VERIFIERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.entry((issuer.into(), audience.into(), jwks_url.into()))
+        .or_insert_with(|| {
+            std::sync::Arc::new(OidcVerifier::new(
+                issuer.into(),
+                audience.into(),
+                jwks_url.into(),
+            ))
+        })
+        .clone()
 }
 
 impl OidcVerifier {
@@ -314,6 +344,26 @@ mod tests {
     use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
     use rsa::traits::PublicKeyParts;
     use rsa::RsaPrivateKey;
+
+    #[test]
+    fn shared_verifier_is_cached_per_issuer_audience_and_jwks_url() {
+        let a = shared_verifier("https://i", "aud-1", "http://j/unit-cache");
+        let b = shared_verifier("https://i", "aud-1", "http://j/unit-cache");
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "same triple shares one verifier"
+        );
+        let c = shared_verifier("https://i", "aud-2", "http://j/unit-cache");
+        assert!(
+            !std::sync::Arc::ptr_eq(&a, &c),
+            "a different audience is a different verifier"
+        );
+        let d = shared_verifier("https://i", "aud-1", "http://j/unit-cache-2");
+        assert!(
+            !std::sync::Arc::ptr_eq(&a, &d),
+            "a different jwks_url is a different verifier"
+        );
+    }
 
     const ISS: &str = "https://idp.example.com";
     const AUD: &str = "kubeclaw-web";

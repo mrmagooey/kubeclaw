@@ -842,3 +842,129 @@ async fn unlinking_an_oidc_provider_is_400_and_the_row_survives() {
         "the row must survive a rejected unlink"
     );
 }
+
+// ---------- #12: the admin surface has its own OIDC verifier ----------
+
+const OIDC_ISSUER: &str = "https://idp.example.com";
+const CHANNEL_AUDIENCE: &str = "kubeclaw-web";
+const ADMIN_AUDIENCE: &str = "kubeclaw-admin";
+
+fn oidc_token(private: &rsa::RsaPrivateKey, audience: &str, subject: &str) -> String {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    let pem = private.to_pkcs1_pem(LineEnding::LF).expect("pem");
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("key");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("kid-a".into());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    jsonwebtoken::encode(
+        &header,
+        &serde_json::json!({"iss": OIDC_ISSUER, "sub": subject, "aud": audience, "exp": exp}),
+        &key,
+    )
+    .expect("sign")
+}
+
+/// Admin REST server wired exactly like the binary: the OIDC authenticator
+/// is built from the ADMIN audience's verifier, one JWKS serving both.
+/// `mutation_use_channel_verifier` wires it to the channel audience's
+/// verifier instead (the #12 bug) -- used only by the mutation check.
+async fn spawn_oidc_admin_server(
+    pool: PgPool,
+    jwks_url: String,
+    mutation_use_channel_verifier: bool,
+) -> std::net::SocketAddr {
+    use kubeclaw_coordinator::auth::{CompositeAuthenticator, OidcAuthenticator};
+    let audience = if mutation_use_channel_verifier {
+        CHANNEL_AUDIENCE
+    } else {
+        ADMIN_AUDIENCE
+    };
+    let admin_verifier = Arc::new(kubeclaw_coordinator::OidcVerifier::new(
+        OIDC_ISSUER.to_string(),
+        audience.to_string(),
+        jwks_url,
+    ));
+    let oidc: Arc<dyn Authenticator> =
+        Arc::new(OidcAuthenticator::new(admin_verifier, pool.clone()));
+    let auth = Arc::new(CompositeAuthenticator::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Some(oidc),
+    ));
+    let state = Arc::new(AdminState::new(
+        auth,
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+        Arc::new(Catalog::default()),
+        Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = admin_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+async fn jwks_server(public: &rsa::RsaPublicKey) -> (wiremock::MockServer, String) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use rsa::traits::PublicKeyParts;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/jwks.json"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{"kty":"RSA","use":"sig","alg":"RS256","kid":"kid-a",
+                    "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
+                    "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be())}]
+            })),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/jwks.json", server.uri());
+    (server, url)
+}
+
+async fn oidc_authenticate(addr: std::net::SocketAddr, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/authenticate"))
+        .json(&serde_json::json!({"type": "oidc", "id_token": token}))
+        .send()
+        .await
+        .expect("send /authenticate")
+}
+
+/// #12 regression: an ID token minted for the channel audience is NOT an
+/// admin login; one for the admin audience is. Must fail under the mutation
+/// "admin uses the channel verifier" (`mutation_use_channel_verifier`).
+#[tokio::test]
+async fn a_channel_audience_id_token_is_refused_at_admin_login_but_the_admin_audience_is_accepted()
+{
+    let (pool, _c) = test_pool().await;
+    let (private, public) = {
+        let p = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let q = p.to_public_key();
+        (p, q)
+    };
+    let (_server, jwks_url) = jwks_server(&public).await;
+    let addr = spawn_oidc_admin_server(pool.clone(), jwks_url, false).await;
+
+    // Positive control: the admin-audience token logs in.
+    let ok = oidc_authenticate(addr, &oidc_token(&private, ADMIN_AUDIENCE, "root")).await;
+    assert_eq!(ok.status(), 200, "an admin-audience token must log in");
+    assert!(ok.json::<serde_json::Value>().await.unwrap()["token"].is_string());
+
+    // The bug: the same IdP's token for a channel adapter must be refused.
+    let refused = oidc_authenticate(addr, &oidc_token(&private, CHANNEL_AUDIENCE, "root")).await;
+    assert_eq!(
+        refused.status(),
+        401,
+        "a token minted for the channel audience must not be an admin login"
+    );
+}

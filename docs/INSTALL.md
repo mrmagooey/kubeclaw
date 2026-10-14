@@ -9,6 +9,8 @@ operator CLI step, not a Job or a hook.
 
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
 
+**Upgrading an install that uses OIDC admin login? Admin OIDC login stops working until you set `KUBECLAW_ADMIN_OIDC_AUDIENCE`** (see [Admin OIDC login](#admin-oidc-login-and-per-channel-oidc) below). The coordinator logs once at startup, at info level, that admin OIDC login is disabled when it is unset.
+
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
@@ -259,6 +261,36 @@ spec-compliant IdP — the default (`openid` alone, backward compatible) never
 requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
 without `openid` in it.
 
+### Admin OIDC login and per-channel OIDC
+
+The admin surface (`POST /authenticate` with `{"type":"oidc",...}`) has its **own
+verifier**, separate from the one `oidc_jwt` channels use. Before this change one
+verifier served both, so an ID token handed to a channel adapter was also a valid
+admin login. Now:
+
+| Variable | Meaning |
+| --- | --- |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | **Required to enable admin OIDC login.** The `aud` an admin ID token must carry. Register a separate client at your IdP for it. Unset: admin OIDC login is refused (fail closed; there is no fallback to the channel verifier). |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | Optional; defaults to `KUBECLAW_OIDC_ISSUER`. |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | Optional; defaults to `KUBECLAW_BROKER_OIDC_JWKS_URL`. |
+
+The coordinator refuses to start if `KUBECLAW_ADMIN_OIDC_AUDIENCE` equals
+`KUBECLAW_OIDC_AUDIENCE`. `deploy/base/coordinator.yaml` sets it to
+`kubeclaw-admin`.
+
+**Upgrade note.** An existing install that logs in to the admin API with an OIDC
+ID token loses that ability on upgrade until `KUBECLAW_ADMIN_OIDC_AUDIENCE` is set
+and the IdP issues tokens with that audience. Local-account login is unaffected.
+
+**Per-channel-instance override.** A channel instance (`PUT /admin/channel-instances/<id>`)
+may carry `"oidc": {"issuer": ..., "audience": ..., "jwks_url": ...}` (all three
+required). That instance's `oidc_jwt` tokens are then verified against it and
+install-wide-audience tokens are refused; an instance without `oidc` uses the
+install-wide `KUBECLAW_OIDC_*` verifier. Instances that share an issuer, audience
+and JWKS URL share one JWKS cache. The `jwks_url` must be reachable by the
+coordinator, i.e. a broker-fronted passthrough catalog entry, like
+`KUBECLAW_BROKER_OIDC_JWKS_URL`. The override is stored in migration 0038.
+
 ### OIDC requirements
 
 What your IdP's ID tokens and JWKS must look like for the coordinator to
@@ -279,7 +311,9 @@ accept them (`crates/coordinator/src/auth/oidc.rs`):
   30 seconds). The JWKS is refetched (through the broker) only when the
   cached set cannot resolve the token's key.
 - **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
-  `KUBECLAW_OIDC_ISSUER` and `aud` must contain `KUBECLAW_OIDC_AUDIENCE`.
+  the verifier's issuer and `aud` must contain its audience: `KUBECLAW_OIDC_ISSUER` /
+  `KUBECLAW_OIDC_AUDIENCE` for channels, the admin or per-instance values above
+  where those apply.
 - **Clock skew:** `exp` is checked with 60 seconds of leeway.
 - **Optional claims:** `email` and `groups` (the latter only appears if your
   client requests the `groups` scope, see above).

@@ -129,6 +129,12 @@ spec:
               value: "kubeclaw-web"
             - name: KUBECLAW_BROKER_OIDC_JWKS_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/keys"
+            # Admin OIDC login has its own audience (#12): an ID token minted
+            # for a channel (KUBECLAW_OIDC_AUDIENCE above) is NOT an admin
+            # login. Unset = admin OIDC login disabled. Issuer and JWKS URL
+            # default to the install-wide ones above.
+            - name: KUBECLAW_ADMIN_OIDC_AUDIENCE
+              value: "kubeclaw-admin"
             # M2d Task 7: wires `MatrixVerifier` (crates/coordinator/src/
             # auth/matrix.rs) against the broker's `matrix-verify` catalog
             # entry (broker.yaml), which fronts the real in-cluster Conduit
