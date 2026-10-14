@@ -39,7 +39,6 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_channel_irc::{
@@ -436,6 +435,52 @@ async fn dispatch(
 
 type SharedInboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Inbound>>>;
 
+/// Client-side liveness settings for the coordinator link (guide section 3).
+/// The coordinator never closes a healthy idle stream itself; a half-open path
+/// (NAT drop, killed route) is only ever detected by these client pings.
+struct LinkTuning {
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
+    tcp_keepalive: Duration,
+    connect_timeout: Duration,
+}
+
+const LINK_TUNING: LinkTuning = LinkTuning {
+    keep_alive_interval: Duration::from_secs(15),
+    keep_alive_timeout: Duration::from_secs(10),
+    tcp_keepalive: Duration::from_secs(60),
+    connect_timeout: Duration::from_secs(10),
+};
+
+/// The ONLY place a coordinator endpoint is built.
+fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
+    Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
+        .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
+        .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
+        .keep_alive_while_idle(true)
+        .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
+        .connect_timeout(LINK_TUNING.connect_timeout))
+}
+
+#[cfg(test)]
+mod link_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_values_are_the_documented_ones() {
+        assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
+        assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
+        assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
+        assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
+        assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
+        assert!(coordinator_endpoint("not a uri").is_err());
+    }
+}
+
 async fn connect_once(
     cfg: &Config,
     inbox_rx: SharedInboxRx,
@@ -443,7 +488,7 @@ async fn connect_once(
     outgoing_tx: mpsc::Sender<Vec<IrcLine>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let credential = read_secret_file(&cfg.credential_file, "channel credential")?;
-    let channel = TonicChannel::from_shared(cfg.coordinator_addr.clone())?
+    let channel = coordinator_endpoint(&cfg.coordinator_addr)?
         .connect()
         .await?;
     let mut client = ChannelServiceClient::new(channel);

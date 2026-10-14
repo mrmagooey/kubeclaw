@@ -142,6 +142,24 @@ optional (stored as `{}`), and an instance may carry an optional
   Unix epoch MILLISECONDS on the adapter's clock; the coordinator does not read it today. Fill both
   if your surface has them.
 
+Liveness and attachment (the adapter's job; the coordinator will not notice a half-open path for you):
+
+- Enable client-side HTTP/2 keepalive on the coordinator connection. Reference values: ping every
+  15 s, 10 s ping timeout, pings sent while idle (`keep_alive_while_idle`), TCP keepalive 60 s,
+  10 s connect timeout (tonic: `http2_keep_alive_interval(15s)`, `keep_alive_timeout(10s)`,
+  `keep_alive_while_idle(true)`, `tcp_keepalive(Some(60s))`, `connect_timeout(10s)`). Without it, a
+  silently dropped network path (NAT timeout, killed route) leaves the stream looking open forever
+  and replies are lost without any error on your side.
+- The coordinator never closes an idle, healthy stream on its own: the only things that end a
+  session are a failed keepalive, a dead peer, a rejected credential or an operator action. Its
+  own server keepalive is 30 s interval / 20 s timeout, which protects only its side.
+- A rejected credential is reported as `UNAUTHENTICATED` on the response stream AFTER the first
+  frame (`Register`) is read: the `Session` call itself returns successfully and the error arrives
+  from the first read. Handle it there; do not treat a successful `Session` as "attached".
+- Attachment is confirmed by `Registered`, nothing earlier. Report "connected" (readiness, logs,
+  metrics) only after you have received it, and reset your backoff only then, otherwise an
+  adapter with a bad credential flaps between "connected" and "down" on every attempt.
+
 Reconnect (the adapter's job; the coordinator never dials you): when the stream
 drops, reconnect and send `Register` again (features may change). Backoff is
 your choice; the reference adapter starts at 500 ms, doubles to 30 s, and caps

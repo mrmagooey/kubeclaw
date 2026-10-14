@@ -45,7 +45,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_proto::channel::{
@@ -745,6 +744,98 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
 
 type SharedOutboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Outbox>>>;
 
+/// Client-side liveness settings for the coordinator link (guide section 3).
+/// The coordinator never closes a healthy idle stream itself; a half-open path
+/// (NAT drop, killed route) is only ever detected by these client pings.
+struct LinkTuning {
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
+    tcp_keepalive: Duration,
+    connect_timeout: Duration,
+}
+
+const LINK_TUNING: LinkTuning = LinkTuning {
+    keep_alive_interval: Duration::from_secs(15),
+    keep_alive_timeout: Duration::from_secs(10),
+    tcp_keepalive: Duration::from_secs(60),
+    connect_timeout: Duration::from_secs(10),
+};
+
+/// The ONLY place a coordinator endpoint is built.
+fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
+    Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
+        .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
+        .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
+        .keep_alive_while_idle(true)
+        .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
+        .connect_timeout(LINK_TUNING.connect_timeout))
+}
+
+#[cfg(test)]
+mod link_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_values_are_the_documented_ones() {
+        assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
+        assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
+        assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
+        assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
+        assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
+        assert!(coordinator_endpoint("not a uri").is_err());
+    }
+}
+
+/// "Connected" is reported only once the coordinator's `Registered` frame has
+/// arrived: a rejected credential surfaces as UNAUTHENTICATED on the first
+/// read, after `session()` already returned Ok, so stream-open proves nothing.
+#[derive(Default)]
+struct LinkState(std::sync::atomic::AtomicBool);
+
+impl LinkState {
+    fn observe(&self, msg: &CoordinatorMsg) {
+        if matches!(msg.payload, Some(coordinator_msg::Payload::Registered(_))) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::info!("connected to the coordinator");
+        }
+    }
+    fn closed(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    fn is_connected(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+static LINK: LinkState = LinkState(std::sync::atomic::AtomicBool::new(false));
+
+#[cfg(test)]
+mod link_state_tests {
+    use super::*;
+
+    #[test]
+    fn connected_only_after_registered() {
+        let s = LinkState::default();
+        assert!(!s.is_connected());
+        s.observe(&CoordinatorMsg { payload: None });
+        assert!(
+            !s.is_connected(),
+            "stream open / other frames are not Registered"
+        );
+        s.observe(&CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::Registered(Default::default())),
+        });
+        assert!(s.is_connected());
+        s.closed();
+        assert!(!s.is_connected());
+    }
+}
+
 async fn connect_once(
     cfg: &Config,
     outbox_rx: SharedOutboxRx,
@@ -754,7 +845,7 @@ async fn connect_once(
         .trim()
         .to_string();
 
-    let channel = TonicChannel::from_shared(cfg.coordinator_addr.clone())?
+    let channel = coordinator_endpoint(&cfg.coordinator_addr)?
         .connect()
         .await?;
     let mut client = ChannelServiceClient::new(channel);
@@ -776,9 +867,18 @@ async fn connect_once(
         .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
 
     let mut inbound = client.session(req).await?.into_inner();
-    while let Some(msg) = inbound.message().await? {
-        dispatch(msg, &turns).await;
+    // `Session` returning Ok proves nothing: a rejected credential arrives
+    // as UNAUTHENTICATED from the first read. Connected = `Registered` seen.
+    let result: Result<(), tonic::Status> = async {
+        while let Some(msg) = inbound.message().await? {
+            LINK.observe(&msg);
+            dispatch(msg, &turns).await;
+        }
+        Ok(())
     }
+    .await;
+    LINK.closed();
+    result?;
     Ok(())
 }
 
