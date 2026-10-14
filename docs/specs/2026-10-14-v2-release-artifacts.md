@@ -243,3 +243,10 @@ cluster is needed or touched.
 - R6 If the §6 gate is "both fail", the headline of the issue (a usable tagged git dependency) is not
   achievable by documentation alone; the spec's fallback is the vendoring/binary path.
 - R7 x86_64 only; the image will not run on arm64 hosts without emulation. Documented, not solved.
+
+### 6.1 Gate result (2026-10-14, `scripts/verify-consumer.sh --rev a565685a`)
+
+    builtin-git: PASS
+    git-cli: PASS
+
+Row of the §6 table that applies: 2. Guide §17 wording therefore: the `git-fetch-with-cli` setting is not needed for the public forge (cargo's built-in git client fetched it anonymously), so keep one sentence recommending it only for private mirrors and authenticated remotes.
