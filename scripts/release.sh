@@ -112,7 +112,7 @@ build() {
   docker cp "$cid:/usr/local/bin/kubeclaw-conformance-channel" "$DIST/$BIN_NAME"
   docker rm "$cid" >/dev/null
   chmod +x "$DIST/$BIN_NAME"
-  ldd "$DIST/$BIN_NAME" 2>&1 | grep -q 'not a dynamic executable' || die "$BIN_NAME is not statically linked"
+  ldd "$DIST/$BIN_NAME" 2>&1 | grep -Eq 'not a dynamic executable|statically linked' || die "$BIN_NAME is not statically linked"
   (cd "$DIST" && sha256sum "$BIN_NAME" > "$BIN_NAME.sha256")
   awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > "$DIST/RELEASE_NOTES-$TAG.md"
   grep -q '[^[:space:]]' "$DIST/RELEASE_NOTES-$TAG.md" || die "the CHANGELOG section for $VERSION is empty"
