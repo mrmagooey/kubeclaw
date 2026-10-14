@@ -210,8 +210,8 @@ async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added(
         "an ungranted principal must not be able to list users"
     );
     assert_eq!(
-        before.stderr,
-        "not authorized: this account lacks the required admin grant"
+        before.stderr, "not authorized: this operation requires the `admin:users` permission",
+        "the refusal prints the server's message, which names the missing grant"
     );
 
     // The single variable: add the grant. Nothing else changes -- not the
@@ -1903,7 +1903,11 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert!(!unknown.status_ok);
-    assert_eq!(unknown.stderr, "not found");
+    assert!(
+        unknown.stderr.starts_with("no schedule with id `"),
+        "{}",
+        unknown.stderr
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1990,7 +1994,7 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     assert!(
         denied
             .stderr
-            .contains("not authorized: this account lacks the required admin grant"),
+            .contains("not authorized: this operation requires the `admin:"),
         "the refusal names the missing grant: {}",
         denied.stderr
     );
@@ -2078,7 +2082,11 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert!(!unknown.status_ok);
-    assert_eq!(unknown.stderr, "not found");
+    assert!(
+        unknown.stderr.starts_with("no task with id `"),
+        "{}",
+        unknown.stderr
+    );
     // A grantless user is refused clearly (the granted admin's list above is the positive control).
     let _nobody = seed_local_user(&pool, "nobody", "nobody password 123").await;
     let login2 = run_cli(
@@ -2309,5 +2317,72 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
         after.status_ok && !after.stdout.contains("aci-1"),
         "{}",
         after.stdout
+    );
+}
+
+/// Forgejo #22: the CLI prints the server's JSON `message` on failure, not a generic status text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_command_prints_the_servers_message() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "root",
+            "--password",
+            "root password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let missing = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "get",
+            "ghost-role",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(!missing.status_ok);
+    assert_eq!(missing.stderr, "no role named `ghost-role`");
+
+    let path = std::env::temp_dir().join(format!("kc-errors-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{"permissions":[{"verb":"frobnicate","resource":"tool:y"}]}"#,
+    )
+    .unwrap();
+    let bad = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "put",
+            "bad-verb-role",
+            "--file",
+            path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(!bad.status_ok);
+    assert!(
+        bad.stderr.starts_with("rejected: ") && bad.stderr.contains("not a valid verb"),
+        "{}",
+        bad.stderr
     );
 }

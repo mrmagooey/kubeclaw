@@ -23,13 +23,14 @@ use axum::Json;
 use kubeclaw_store::audit;
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
 
 const GRANT: &str = "admin:audit";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 #[derive(Deserialize)]
@@ -82,16 +83,12 @@ pub async fn list_authz_audit_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Query(q): Query<ListAuditQuery>,
-) -> Result<Json<Vec<AuditRowResponse>>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<Vec<AuditRowResponse>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
     let limit = validation::audit_limit(q.limit)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
@@ -111,7 +108,9 @@ pub async fn list_authz_audit_route(
                     .fetch_optional(&state.pool)
                     .await
                     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-            Some(id.ok_or_else(|| no_body(StatusCode::NOT_FOUND))?)
+            Some(id.ok_or_else(|| {
+                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            })?)
         }
         None => None,
     };

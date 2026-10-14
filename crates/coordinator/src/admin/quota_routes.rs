@@ -33,13 +33,14 @@ use sqlx::PgPool;
 
 use crate::quota::{self, BucketSubject, PutBucketOutcome, QuotaKind};
 
+use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:quota";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// The wire shape of a quota bucket's subject: exactly one of `user`
@@ -63,15 +64,17 @@ pub(crate) struct QuotaSubjectWire {
 async fn resolve_subject(
     pool: &PgPool,
     wire: &QuotaSubjectWire,
-) -> Result<BucketSubject, StatusCode> {
+) -> Result<BucketSubject, AdminError> {
     if let Some(username) = &wire.user {
         let id: Option<uuid::Uuid> =
             sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
                 .bind(username)
                 .fetch_optional(pool)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let id = id.ok_or(StatusCode::NOT_FOUND)?;
+                .map_err(|_| AdminError::internal())?;
+        let id = id.ok_or_else(|| {
+            AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+        })?;
         Ok(BucketSubject::Principal(id))
     } else {
         let channel_instance = wire
@@ -80,8 +83,11 @@ async fn resolve_subject(
             .expect("quota_subject_error already proved exactly one field is Some");
         registry::get_channel_instance(pool, channel_instance)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?;
+            .map_err(|_| AdminError::internal())?
+            .ok_or_else(|| {
+                AdminError::not_found(format!("no channel instance `{channel_instance}`"))
+                    .with_field("channel_instance")
+            })?;
         Ok(BucketSubject::Channel(channel_instance.clone()))
     }
 }
@@ -104,19 +110,15 @@ pub async fn put_quota_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<PutQuotaRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),
         body.subject.channel_instance.as_deref(),
     ) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
     let kind = QuotaKind::parse(&body.kind).ok_or_else(|| {
         (
@@ -125,15 +127,13 @@ pub async fn put_quota_route(
         )
     })?;
     if let Some(msg) = validation::quota_capacity_error(body.capacity) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
     if let Some(msg) = validation::quota_refill_error(body.refill_per_second) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
 
-    let subject = resolve_subject(&state.pool, &body.subject)
-        .await
-        .map_err(no_body)?;
+    let subject = resolve_subject(&state.pool, &body.subject).await?;
 
     match quota::put_bucket(
         &state.pool,
@@ -189,13 +189,13 @@ impl From<quota::QuotaBucketRow> for QuotaBucketResponse {
 pub async fn list_quota_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<QuotaBucketResponse>>, StatusCode> {
+) -> Result<Json<Vec<QuotaBucketResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     Ok(Json(
         quota::list_buckets(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| AdminError::internal())?
             .into_iter()
             .map(QuotaBucketResponse::from)
             .collect(),
@@ -221,19 +221,15 @@ pub async fn delete_quota_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<DeleteQuotaRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),
         body.subject.channel_instance.as_deref(),
     ) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
     let kind = QuotaKind::parse(&body.kind).ok_or_else(|| {
         (
@@ -242,9 +238,7 @@ pub async fn delete_quota_route(
         )
     })?;
 
-    let subject = resolve_subject(&state.pool, &body.subject)
-        .await
-        .map_err(no_body)?;
+    let subject = resolve_subject(&state.pool, &body.subject).await?;
 
     match quota::delete_bucket(&state.pool, &subject, kind).await {
         Ok(true) => {
@@ -254,7 +248,7 @@ pub async fn delete_quota_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Ok(false) => Err(AdminError::not_found("no such quota bucket")),
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }

@@ -357,10 +357,11 @@ async fn set_password_on_an_unknown_username_is_404() {
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "not_found");
     assert_eq!(
-        resp.text().await.unwrap(),
-        "",
-        "a 404 for an unknown username must reveal nothing else"
+        body["message"], "no user named `does-not-exist`",
+        "a 404 for an unknown username says only what the caller already sent"
     );
 }
 

@@ -229,7 +229,15 @@ async fn the_file_backend_answers_backend_read_only_and_writes_no_metadata() {
     let w = world_with(FakeSecretWriter::read_only(), cfg(BackendKind::File)).await;
     let r = w.put("acme-key", SENTINEL).await;
     assert_eq!(r.status(), 409);
-    assert_eq!(r.text().await.unwrap(), "backend_read_only");
+    let e = common::admin_error(r).await;
+    assert_eq!(e["code"], "backend_read_only");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("KUBECLAW_SECRET_BACKEND"),
+        "the message names the setting to change: {e}"
+    );
     assert_eq!(w.meta_rows().await, 0);
 }
 
@@ -241,7 +249,10 @@ async fn an_unavailable_store_is_503_and_changes_nothing() {
         .set_failure(Some(SecretWriteError::Unavailable("vault down".into())));
     let r = w.put("keep", "v2").await;
     assert_eq!(r.status(), 503);
-    assert_eq!(r.text().await.unwrap(), "secret_store_unavailable");
+    assert_eq!(
+        common::admin_error(r).await["code"],
+        "secret_store_unavailable"
+    );
     let listed = w.list().await;
     assert_eq!(
         listed["shared"][0]["version"], 1,
@@ -268,7 +279,7 @@ async fn a_refusing_broker_is_a_502_with_a_fixed_body() {
         .set_failure(Some(SecretWriteError::Refused(DETAIL.to_string())));
     let r = w.put("k", "v").await;
     assert_eq!(r.status(), 502);
-    let body = r.text().await.unwrap();
+    let body = common::admin_error(r).await.to_string();
     assert!(
         !body.contains(DETAIL),
         "the broker's detail text stays in the log: {body}"
@@ -317,7 +328,7 @@ async fn p5_vault_ref_into_managed_area_refused_at_register() {
         let r = w.register("stolen", bad).await;
         assert_eq!(r.status(), 400, "{bad}");
         assert_eq!(
-            r.text().await.unwrap(),
+            common::admin_error_message(r).await,
             "external reference points into the managed secret area"
         );
     }
@@ -337,8 +348,21 @@ async fn a_reference_the_active_backend_cannot_read_is_refused() {
     let r = w.register("x", "vault:secret/team/acme#token").await;
     assert_eq!(r.status(), 400);
     assert_eq!(
-        r.text().await.unwrap(),
+        common::admin_error_message(r).await,
         "external reference kind does not match the configured secret backend"
+    );
+    // A malformed reference carries the parser's text, which names the expected syntax.
+    let r = w.register("x", "k8s:no-key-separator").await;
+    assert_eq!(r.status(), 400);
+    let e = common::admin_error(r).await;
+    assert_eq!(e["code"], "invalid_external_ref");
+    assert_eq!(e["field"], "external_ref");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected k8s:<name>#<key>"),
+        "{e}"
     );
     assert_eq!(w.register("x", "garbage").await.status(), 400);
 }
@@ -489,7 +513,8 @@ async fn a_metadata_failure_after_a_successful_put_is_distinct_logged_and_retrya
     .unwrap();
     let r = w.put("stranded-key", SENTINEL).await;
     assert_eq!(r.status(), 500);
-    let body = r.text().await.unwrap();
+    let e = common::admin_error(r).await;
+    let body = e["message"].as_str().unwrap().to_string();
     assert_eq!(body, kubeclaw_coordinator::admin::STRANDED_BODY);
     assert!(!body.contains(SENTINEL));
     assert!(
@@ -570,7 +595,9 @@ async fn a_put_losing_the_race_to_an_external_register_is_a_409_and_logged_and_l
         .await
         .unwrap();
     assert_eq!(r.status(), 409);
-    assert!(r.text().await.unwrap().contains("external reference"));
+    assert!(common::admin_error_message(r)
+        .await
+        .contains("external reference"));
     assert!(
         writer.inner.contains(None, "raced-name"),
         "positive control: the backend write already happened before the conflict was detected"

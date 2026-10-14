@@ -181,13 +181,16 @@ async fn delete_cancels_a_running_turn_a_queued_turn_reports_repeats_and_rejects
     }
     drop(run);
 
-    // Unknown (a well-formed id): 404, empty body. Malformed: 400 with the fixed text.
+    // Unknown (a well-formed id): 404 JSON. Malformed: 400 with the fixed text.
     let unknown = del(uuid::Uuid::new_v4().to_string()).await;
     assert_eq!(unknown.status(), 404);
-    assert!(unknown.text().await.unwrap().is_empty());
+    assert_eq!(common::admin_error(unknown).await["code"], "not_found");
     let bad = del("nope".to_string()).await;
     assert_eq!(bad.status(), 400);
-    assert_eq!(bad.text().await.unwrap(), "turn id must be a UUID");
+    assert_eq!(
+        common::admin_error_message(bad).await,
+        "turn id must be a UUID"
+    );
 
     // The audit line names the operator and the turn.
     let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();

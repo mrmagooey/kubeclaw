@@ -13,13 +13,14 @@ use kubeclaw_store::rbac::{self, CreateUserOutcome, InvalidUserInput};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
+use super::error::AdminError;
 use super::escalation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:users";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 #[derive(Deserialize)]
@@ -34,13 +35,9 @@ pub async fn create_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<CreateUserRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     match rbac::create_user(&state.pool, &body.username, body.password.as_deref()).await {
         Ok(CreateUserOutcome::Created(_)) => {
@@ -50,9 +47,10 @@ pub async fn create_user_route(
         Ok(CreateUserOutcome::UsernameTaken) => Err((
             StatusCode::CONFLICT,
             format!("username {:?} is taken", body.username),
-        )),
+        )
+            .into()),
         Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -79,13 +77,9 @@ pub async fn set_password_route(
     headers: HeaderMap,
     Path(username): Path<String>,
     AdminJson(body): AdminJson<SetPasswordRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let target_id: Option<uuid::Uuid> =
         sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
@@ -94,7 +88,9 @@ pub async fn set_password_route(
             .await
             .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let Some(target_id) = target_id else {
-        return Err((StatusCode::NOT_FOUND, String::new()));
+        return Err(AdminError::not_found(format!("no user named `{username}`"))
+            .with_field("username")
+            .into());
     };
 
     let actor_grants = state
@@ -109,7 +105,10 @@ pub async fn set_password_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(principal, "user", &username, "set_password", &err);
-        return Err((StatusCode::FORBIDDEN, err.to_string()));
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
     }
 
     match rbac::set_password(&state.pool, &username, &body.password).await {
@@ -123,18 +122,20 @@ pub async fn set_password_route(
             tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = "set_password", "admin rbac set-password");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err((StatusCode::NOT_FOUND, String::new())),
+        Ok(false) => Err(AdminError::not_found(format!("no user named `{username}`"))
+            .with_field("username")
+            .into()),
         Err(e)
             if e.downcast_ref::<rbac::AnonymousPrincipalProtected>()
                 .is_some() =>
         {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<rbac::ServicePrincipalRefused>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -159,13 +160,9 @@ async fn set_user_status_route(
     username: String,
     to_active: bool,
     action: &'static str,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let target_id: Option<uuid::Uuid> =
         sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
@@ -174,7 +171,9 @@ async fn set_user_status_route(
             .await
             .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let Some(target_id) = target_id else {
-        return Err((StatusCode::NOT_FOUND, String::new()));
+        return Err(AdminError::not_found(format!("no user named `{username}`"))
+            .with_field("username")
+            .into());
     };
 
     // (a) An actor can never act on their own account through this route --
@@ -190,7 +189,8 @@ async fn set_user_status_route(
         return Err((
             StatusCode::CONFLICT,
             format!("cannot {action} your own account"),
-        ));
+        )
+            .into());
     }
 
     // (b) A10: the target-user escalation guard, identical in shape to
@@ -215,7 +215,10 @@ async fn set_user_status_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(principal, "user", &username, action, &err);
-        return Err((StatusCode::FORBIDDEN, err.to_string()));
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
     }
 
     match rbac::set_user_status(&state.pool, &username, to_active).await {
@@ -230,9 +233,11 @@ async fn set_user_status_route(
             tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action, outcome = outcome_str, "admin rbac set-status");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(None) => Err((StatusCode::NOT_FOUND, String::new())),
+        Ok(None) => Err(AdminError::not_found(format!("no user named `{username}`"))
+            .with_field("username")
+            .into()),
         Err(e) if e.downcast_ref::<rbac::LastActiveAdminLockout>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -242,7 +247,7 @@ pub async fn disable_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, AdminError> {
     set_user_status_route(state, headers, username, false, "disable").await
 }
 
@@ -250,6 +255,6 @@ pub async fn enable_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, AdminError> {
     set_user_status_route(state, headers, username, true, "enable").await
 }

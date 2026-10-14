@@ -16,13 +16,14 @@ use kubeclaw_store::schedule::{self, CancelOutcome, ScheduleId, ScheduleSummary,
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
+use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
 
 const GRANT: &str = "admin:schedules";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 #[derive(Deserialize)]
@@ -63,13 +64,9 @@ pub async fn list_schedules_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Query(q): Query<ListSchedulesQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let (limit, offset) = validation::schedule_page(q.limit, q.offset)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
@@ -82,9 +79,9 @@ pub async fn list_schedules_route(
                     .fetch_optional(&state.pool)
                     .await
                     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-            Some(PrincipalId(
-                id.ok_or_else(|| no_body(StatusCode::NOT_FOUND))?,
-            ))
+            Some(PrincipalId(id.ok_or_else(|| {
+                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            })?))
         }
         None => None,
     };
@@ -117,13 +114,9 @@ pub async fn cancel_schedule_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let id = uuid::Uuid::parse_str(&id).map(ScheduleId).map_err(|_| {
         (
@@ -138,7 +131,12 @@ pub async fn cancel_schedule_route(
     let (already_cancelled, outcome_str) = match outcome {
         CancelOutcome::Cancelled => (false, "cancelled"),
         CancelOutcome::AlreadyCancelled => (true, "already_cancelled"),
-        CancelOutcome::NotFound => return Err(no_body(StatusCode::NOT_FOUND)),
+        CancelOutcome::NotFound => {
+            return Err(AdminError::not_found(format!(
+                "no schedule with id `{}`",
+                id.0
+            )))
+        }
     };
     tracing::info!(
         admin = %principal.0, kind = "schedule", name = %id.0, action = "cancel",

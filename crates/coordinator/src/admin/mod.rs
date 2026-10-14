@@ -28,6 +28,8 @@ mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
+pub(crate) mod error;
+pub use error::AdminError;
 pub(crate) mod escalation;
 mod group_routes;
 mod identity_routes;
@@ -56,8 +58,9 @@ mod validation;
 /// 12345678901234}` -- a number where a string was expected -- produces a
 /// body containing `12345678901234`). Fine for a debugging tool, not fine
 /// for a surface whose bodies can carry a password. This maps ANY
-/// `JsonRejection` to a flat 400 with a fixed, generic body instead, and is
-/// used in place of `Json<T>` in every admin route that takes one.
+/// `JsonRejection` to a 400 `AdminError` with fixed message text instead (naming
+/// the offending field when serde reports one, never its value), and is used
+/// in place of `Json<T>` in every admin route that takes one.
 pub(crate) struct AdminJson<T>(pub(crate) T);
 
 #[async_trait::async_trait]
@@ -66,7 +69,7 @@ where
     T: serde::de::DeserializeOwned,
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, String);
+    type Rejection = AdminError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
@@ -92,10 +95,70 @@ where
                     _ => "unknown",
                 };
                 tracing::debug!(kind, "admin json body rejected");
-                Err((StatusCode::BAD_REQUEST, "invalid JSON body".to_string()))
+                Err(json_rejection_error(&rejection))
             }
         }
     }
+}
+
+/// Maps a body rejection to the admin error shape. The message is fixed text
+/// (never serde's, which can echo a rejected value); only the NAME of the
+/// offending field is surfaced, and only when serde reports one: a
+/// `serde_path_to_error` path prefix (`name: invalid type ...`), or a
+/// `missing field `x`` / `unknown field `x``.
+fn json_rejection_error(rejection: &axum::extract::rejection::JsonRejection) -> AdminError {
+    use axum::extract::rejection::JsonRejection as R;
+    match rejection {
+        R::JsonDataError(_) => {
+            let field = field_from_serde_text(&rejection.body_text());
+            match field {
+                Some(f) => AdminError::bad_request(
+                    "invalid_body",
+                    format!("the request body has a missing or invalid `{f}` field"),
+                )
+                .with_field(f),
+                None => AdminError::bad_request(
+                    "invalid_body",
+                    "the request body does not match the expected shape",
+                ),
+            }
+        }
+        R::JsonSyntaxError(_) => {
+            AdminError::bad_request("invalid_json", "the request body is not valid JSON")
+        }
+        R::MissingJsonContentType(_) => AdminError::bad_request(
+            "invalid_content_type",
+            "the request needs a `Content-Type: application/json` header",
+        ),
+        _ => AdminError::bad_request("invalid_body", "the request body could not be read"),
+    }
+}
+
+/// Extracts a field NAME from axum's `JsonDataError` text, which looks like
+/// `Failed to deserialize the JSON body into the target type: <path>: <serde msg>` or, with
+/// an empty path, `...: missing field `x` at line 1 column 2`.
+fn field_from_serde_text(text: &str) -> Option<String> {
+    let rest = text.split_once("target type: ").map(|(_, r)| r)?;
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-'))
+    };
+    for marker in ["missing field `", "unknown field `"] {
+        if let Some((_, after)) = rest.split_once(marker) {
+            if let Some((name, _)) = after.split_once('`') {
+                if ident(name) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    if let Some((path, _)) = rest.split_once(": ") {
+        if ident(path) && path != "." {
+            return Some(path.to_string());
+        }
+    }
+    None
 }
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
@@ -524,13 +587,13 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 async fn authenticated_principal(
     state: &AdminState,
     headers: &HeaderMap,
-) -> Result<PrincipalId, StatusCode> {
-    let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+) -> Result<PrincipalId, AdminError> {
+    let token = bearer_token(headers).ok_or_else(AdminError::unauthorized)?;
     let (principal, issued_at) = state
         .sessions
         .lookup(token)
         .await
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(AdminError::unauthorized)?;
 
     // S3-T4: a session issued before its principal was disabled must stop
     // working immediately, not merely lose every grant on the next
@@ -557,10 +620,10 @@ async fn authenticated_principal(
             .bind(principal.0)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
     match row {
         Some((true, status_changed_at)) if issued_at >= status_changed_at => Ok(principal),
-        _ => Err(StatusCode::UNAUTHORIZED),
+        _ => Err(AdminError::unauthorized()),
     }
 }
 
@@ -573,7 +636,7 @@ async fn require_admin_grant(
     policy: &dyn PolicyEngine,
     principal: PrincipalId,
     resource: &str,
-) -> Result<(), StatusCode> {
+) -> Result<(), AdminError> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
@@ -583,10 +646,10 @@ async fn require_admin_grant(
             via: None,
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     match decision {
         Decision::Allow => Ok(()),
-        Decision::Deny { .. } => Err(StatusCode::FORBIDDEN),
+        Decision::Deny { .. } => Err(AdminError::forbidden(resource)),
     }
 }
 
@@ -600,7 +663,7 @@ struct UserSummary {
 async fn list_users(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<UserSummary>>, StatusCode> {
+) -> Result<Json<Vec<UserSummary>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
@@ -608,7 +671,7 @@ async fn list_users(
         sqlx::query_as(r#"SELECT id, username, status FROM "user" ORDER BY username"#)
             .fetch_all(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
 
     Ok(Json(
         rows.into_iter()
@@ -633,14 +696,14 @@ struct WhoamiResponse {
 async fn whoami(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<WhoamiResponse>, StatusCode> {
+) -> Result<Json<WhoamiResponse>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
 
     let username: String = sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
         .bind(principal.0)
         .fetch_one(&state.pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
 
     Ok(Json(WhoamiResponse {
         id: principal.0.to_string(),
@@ -677,7 +740,7 @@ async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(req): AdminJson<LinkIdentityRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
@@ -691,21 +754,24 @@ async fn link_identity_route(
             .bind(&req.username)
             .fetch_optional(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
     if let Some(target_id) = target_id {
         let actor_grants = state
             .policy
             .effective_grants(principal)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         let target_grants = state
             .policy
             .effective_grants(PrincipalId(target_id))
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
             escalation::log_refusal(principal, "user", &req.username, "link_identity", &err);
-            return Err(StatusCode::FORBIDDEN);
+            return Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ));
         }
     }
 
@@ -747,20 +813,29 @@ async fn link_identity_route(
             );
             match outcome {
                 identity::LinkOutcome::Linked => Ok(StatusCode::CREATED),
-                identity::LinkOutcome::AlreadyLinked => Err(StatusCode::CONFLICT),
+                identity::LinkOutcome::AlreadyLinked => Err(AdminError::conflict(
+                    "already_linked",
+                    "this identity is already linked",
+                )),
             }
         }
-        Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
-            Err(StatusCode::NOT_FOUND)
+        Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => Err(
+            AdminError::not_found(format!("no user named `{}`", req.username))
+                .with_field("username"),
+        ),
+        Err(e) if is_bad_request(&e) => {
+            Err(AdminError::bad_request("invalid_identity", e.to_string()))
         }
-        Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
         Err(e)
             if e.downcast_ref::<kubeclaw_store::rbac::ServicePrincipalRefused>()
                 .is_some() =>
         {
-            Err(StatusCode::BAD_REQUEST)
+            Err(AdminError::bad_request(
+                "service_principal_refused",
+                "identities cannot be linked to a service principal",
+            ))
         }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -775,7 +850,7 @@ async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(req): AdminJson<UnlinkIdentityRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
@@ -788,19 +863,19 @@ async fn unlink_identity_route(
     // actor who does not dominate that user could unlink them.
     if let Some(target_id) = identity::get_row(&state.pool, &req.provider, &req.subject)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(|r| PrincipalId(r.user_id))
     {
         let actor_grants = state
             .policy
             .effective_grants(principal)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         let target_grants = state
             .policy
             .effective_grants(target_id)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
             escalation::log_refusal(
                 principal,
@@ -809,7 +884,10 @@ async fn unlink_identity_route(
                 "unlink_identity",
                 &err,
             );
-            return Err(StatusCode::FORBIDDEN);
+            return Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ));
         }
     }
 
@@ -826,9 +904,11 @@ async fn unlink_identity_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(StatusCode::NOT_FOUND),
-        Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(false) => Err(AdminError::not_found("no such identity link")),
+        Err(e) if is_bad_request(&e) => {
+            Err(AdminError::bad_request("invalid_identity", e.to_string()))
+        }
+        Err(_) => Err(AdminError::internal()),
     }
 }
 

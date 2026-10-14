@@ -1191,9 +1191,27 @@ fn read_secret_value(source: &SecretValueSource) -> anyhow::Result<zeroize::Zero
     secret_value_from(text)
 }
 
+/// The `message` of the server's JSON error body (`{"code","message",...}`, forgejo #22), made safe to print: control
+/// characters are dropped so a hostile answer cannot smuggle terminal escapes, and the length is capped. `None` for a body
+/// that is not that shape (an older coordinator, a proxy's HTML), a 401 (the CLI's own text tells the operator to log in
+/// again), or an empty message. The callers keep their status prefixes (`rejected: `, `conflict: `, `not authorized: `).
+fn server_error(status: reqwest::StatusCode, body: &str) -> Option<String> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let raw = v.get("message")?.as_str()?;
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(500).collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 /// Explains the two answers specific to the secret routes; everything else is `rbac_error_message`. A body is never echoed
 /// verbatim for these codes, so a hostile coordinator answer cannot smuggle text into the operator's terminal.
 fn secret_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(message) = server_error(status, body) {
+        return message;
+    }
     if status == reqwest::StatusCode::CONFLICT && body.trim() == "backend_read_only" {
         "the configured secret backend is read-only (KUBECLAW_SECRET_BACKEND=file): use `secret register` for an external reference, or switch the backend".to_string()
     } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -1238,6 +1256,8 @@ struct WhoamiResponse {
 fn login_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::UNAUTHORIZED {
         "authentication failed".to_string()
+    } else if let Some(message) = server_error(status, body) {
+        message
     } else if status.is_server_error() {
         format!("{status}: {body}")
     } else {
@@ -1248,6 +1268,13 @@ fn login_error_message(status: reqwest::StatusCode, body: &str) -> String {
 /// Maps an authenticated command's (non-2xx) response status to an exit
 /// message that reveals nothing the server didn't.
 fn authenticated_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(message) = server_error(status, body) {
+        return if status == reqwest::StatusCode::FORBIDDEN {
+            format!("not authorized: {message}")
+        } else {
+            message
+        };
+    }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         "not authenticated: token missing, invalid or expired".to_string()
     } else if status == reqwest::StatusCode::FORBIDDEN {
@@ -1273,6 +1300,9 @@ const INVALID_IDENTITY_REQUEST_MESSAGE: &str =
 /// user -- create-only, never an upsert), 404 (no such username), and 400
 /// (an invalid provider or an empty subject/username).
 fn link_identity_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(message) = server_error(status, body) {
+        return message;
+    }
     if status == reqwest::StatusCode::CONFLICT {
         "already linked: this identity is already linked to a user; unlink it first".to_string()
     } else if status == reqwest::StatusCode::NOT_FOUND {
@@ -1288,6 +1318,9 @@ fn link_identity_error_message(status: reqwest::StatusCode, body: &str) -> Strin
 /// message, extending `authenticated_error_message` with 404 (nothing to
 /// unlink) and 400 (an invalid provider or an empty subject).
 fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(message) = server_error(status, body) {
+        return message;
+    }
     if status == reqwest::StatusCode::NOT_FOUND {
         "no such link".to_string()
     } else if status == reqwest::StatusCode::BAD_REQUEST {
@@ -1302,6 +1335,14 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
 /// naming exactly what was wrong with the manifest), unlike every other
 /// mapped message in this file, which is deliberately generic.
 fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(message) = server_error(status, body) {
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            return format!("manifest rejected: {message}");
+        }
+        if status != reqwest::StatusCode::FORBIDDEN {
+            return message;
+        }
+    }
     if status == reqwest::StatusCode::BAD_REQUEST {
         format!("manifest rejected: {body}")
     } else if status == reqwest::StatusCode::CONFLICT && !body.trim().is_empty() {
@@ -1386,6 +1427,14 @@ fn output_credential(credential: &str, out: &CredentialOutArg) -> anyhow::Result
 /// when it is empty, surfaces the escalation reason to the operator without
 /// inventing text the server never sent.
 fn rbac_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Some(message) = server_error(status, body) {
+        return match status {
+            reqwest::StatusCode::BAD_REQUEST => format!("rejected: {message}"),
+            reqwest::StatusCode::FORBIDDEN => format!("not authorized: {message}"),
+            reqwest::StatusCode::CONFLICT => format!("conflict: {message}"),
+            _ => message,
+        };
+    }
     if status == reqwest::StatusCode::BAD_REQUEST {
         if body.is_empty() {
             "rejected".to_string()
@@ -3961,6 +4010,52 @@ mod tests {
         assert_eq!(
             tmpl,
             serde_json::json!({ "name": "crm", "url": "https://c.acme.test", "auth": "header:X-Api-Key", "per_user": true })
+        );
+    }
+    #[test]
+    fn server_error_prints_the_json_message_and_ignores_other_shapes() {
+        use reqwest::StatusCode as S;
+        let body = r#"{"code":"not_found","message":"no role named `ops`"}"#;
+        assert_eq!(
+            server_error(S::NOT_FOUND, body).unwrap(),
+            "no role named `ops`"
+        );
+        assert_eq!(
+            rbac_error_message(S::NOT_FOUND, body),
+            "no role named `ops`",
+            "the server's message replaces the CLI's generic text"
+        );
+        let bad = r#"{"code":"invalid_verb","message":"\"x\" is not a valid verb"}"#;
+        assert_eq!(
+            rbac_error_message(S::BAD_REQUEST, bad),
+            "rejected: \"x\" is not a valid verb"
+        );
+        assert_eq!(
+            registry_error_message(S::BAD_REQUEST, bad),
+            "manifest rejected: \"x\" is not a valid verb"
+        );
+        assert_eq!(
+            rbac_error_message(S::CONFLICT, r#"{"code":"c","message":"taken"}"#),
+            "conflict: taken"
+        );
+        let forbidden = r#"{"code":"forbidden","message":"requires `admin:roles`","required_permission":"admin:roles"}"#;
+        assert_eq!(
+            authenticated_error_message(S::FORBIDDEN, forbidden),
+            "not authorized: requires `admin:roles`"
+        );
+        assert_eq!(
+            rbac_error_message(S::FORBIDDEN, forbidden),
+            "not authorized: requires `admin:roles`"
+        );
+        // 401 keeps the CLI's own re-login hint; non-JSON bodies fall through to the old text.
+        assert_eq!(server_error(S::UNAUTHORIZED, body), None);
+        assert_eq!(server_error(S::NOT_FOUND, "plain text"), None);
+        assert_eq!(rbac_error_message(S::NOT_FOUND, ""), "not found");
+        // Control characters never reach the terminal.
+        let hostile = "{\"message\":\"bad\\u001b[2Jthing\"}";
+        assert_eq!(
+            server_error(S::BAD_REQUEST, hostile).unwrap(),
+            "bad[2Jthing"
         );
     }
 }

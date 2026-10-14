@@ -12,26 +12,23 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 
+use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use crate::turn::control::{Canceller, TurnCancel, TurnState};
 
 const GRANT: &str = "admin:turns";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// Order, as every admin route: auth, grant, input validation, work.
 pub async fn list_turns_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let turns = state.turns.snapshot();
     let ids: Vec<uuid::Uuid> = turns.iter().map(|t| t.principal.0).collect();
@@ -73,13 +70,9 @@ pub async fn cancel_turn_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(turn_id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     // The coordinator mints turn ids as UUIDs; anything else is a client error and is never
     // looked up.
@@ -87,7 +80,8 @@ pub async fn cancel_turn_route(
         return Err((
             StatusCode::BAD_REQUEST,
             "turn id must be a UUID".to_string(),
-        ));
+        )
+            .into());
     }
     let (was, already_cancelling) = match state
         .turns
@@ -96,7 +90,11 @@ pub async fn cancel_turn_route(
         TurnCancel::Running => ("running", false),
         TurnCancel::AlreadyCancelling => ("running", true),
         TurnCancel::Queued => ("queued", false),
-        TurnCancel::NotFound => return Err(no_body(StatusCode::NOT_FOUND)),
+        TurnCancel::NotFound => {
+            return Err(AdminError::not_found(format!(
+                "no turn with id `{turn_id}`"
+            )))
+        }
     };
     tracing::info!(
         admin = %principal.0, kind = "turn", name = %turn_id, action = "cancel",

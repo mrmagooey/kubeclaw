@@ -12,6 +12,7 @@ use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::error::AdminError;
 use super::escalation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
@@ -28,11 +29,15 @@ pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Query(q): Query<ListIdentitiesQuery>,
-) -> Result<Json<Vec<RelinkEntry>>, StatusCode> {
+) -> Result<Json<Vec<RelinkEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     if q.needs_relink != Some(true) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AdminError::bad_request(
+            "missing_filter",
+            "the `needs_relink=true` query parameter is required",
+        )
+        .with_field("needs_relink"));
     }
     let provider = q.instance.map(|i| format!("channel:{i}"));
     identity::list_needs_relink(&state.pool, provider.as_deref())
@@ -40,7 +45,7 @@ pub async fn list_identities_route(
         .map(Json)
         .map_err(|e| {
             tracing::error!(error = %e, "listing needs_relink identities failed");
-            StatusCode::INTERNAL_SERVER_ERROR
+            AdminError::internal()
         })
 }
 
@@ -55,7 +60,7 @@ pub async fn clear_relink_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(req): AdminJson<ClearRelinkRequest>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     let provider = format!("channel:{}", req.instance);
@@ -64,26 +69,26 @@ pub async fn clear_relink_route(
     let owners: Vec<uuid::Uuid> = match req.native_identity.as_deref() {
         Some(subject) => identity::get_row(&state.pool, &provider, subject)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| AdminError::internal())?
             .map(|r| r.user_id)
             .into_iter()
             .collect(),
         None => identity::needs_relink_owners(&state.pool, &provider)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            .map_err(|_| AdminError::internal())?,
     };
     if !owners.is_empty() {
         let actor_grants = state
             .policy
             .effective_grants(principal)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| AdminError::internal())?;
         for &owner in &owners {
             let target_grants = state
                 .policy
                 .effective_grants(PrincipalId(owner))
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|_| AdminError::internal())?;
             if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
                 escalation::log_refusal(
                     principal,
@@ -92,7 +97,10 @@ pub async fn clear_relink_route(
                     "clear_relink",
                     &err,
                 );
-                return Err(StatusCode::FORBIDDEN);
+                return Err(AdminError::forbidden_because(
+                    "escalation_refused",
+                    err.to_string(),
+                ));
             }
         }
     }

@@ -800,8 +800,8 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   leave one allow row in the audit log; no further occurrence fires.
 - **This is the only way to cancel a schedule whose conversation or channel no
   longer exists** (the model can cancel only schedules of its own conversation).
-- **Deleting a channel instance.** The server returns 409 Conflict (no body; the
-  CLI prints its generic `conflict`). Active and *failed* schedules block the
+- **Deleting a channel instance.** The server returns 409 Conflict with
+  code `in_use` (the CLI prints `conflict: channel instance ... still has schedules`). Active and *failed* schedules block the
   delete; cancelled ones do not. To unblock it:
   1. `kubeclaw-admin schedule list --principal <username>` and find the
      schedules of that instance;
@@ -1573,6 +1573,21 @@ auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and
 * **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
   dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.
 * `file` cannot hold managed secrets: `secret set` answers `backend_read_only` and a user's `/secret <name> <key>` is refused with "Not stored. This deployment cannot store keys." On `file` the services that need a managed key are refused up front with "this deployment cannot store keys": the `service_add` tool, `service add --per-user` and `service add --secret`. Deleting a service there needs no backend call.
+
+### Admin API error bodies
+
+Every failure from the admin REST API (port 9002) carries one JSON body, whatever the route:
+
+```json
+{"code": "forbidden", "message": "this operation requires the `admin:roles` permission", "required_permission": "admin:roles"}
+```
+
+`code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
+request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
+`required_permission` appears on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
+`backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
+`invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
 
 ### Letting users add their own services: the boundary policy and modes A, B, C
 

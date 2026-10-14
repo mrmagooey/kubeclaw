@@ -21,6 +21,7 @@ use kubeclaw_store::PrincipalId;
 
 use crate::capability::health::HealthView;
 
+use super::error::AdminError;
 use super::escalation;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
@@ -29,8 +30,8 @@ use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState}
 /// unauthorized/DB-error `StatusCode` needs a body-less error -- mirrors
 /// `(StatusCode, String)`'s empty-body convention used throughout this file
 /// for anything that isn't a validation message.
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// Spec §4.6: an empty body when there is nothing to say (existing callers see no
@@ -70,7 +71,7 @@ fn log_identity_claims_widening(
 async fn refuse_unregistered_uses(
     pool: &sqlx::PgPool,
     uses: &kubeclaw_store::registry::Uses,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), AdminError> {
     if uses.capabilities.is_empty() {
         return Ok(());
     }
@@ -94,7 +95,8 @@ async fn refuse_unregistered_uses(
         Err((
             StatusCode::BAD_REQUEST,
             format!("uses.capabilities names unregistered capabilities: {missing:?}"),
-        ))
+        )
+            .into())
     }
 }
 
@@ -102,7 +104,7 @@ async fn refuse_unregistered_uses(
 /// user's own service is never a valid manifest credential.
 async fn operator_service_names(
     pool: &sqlx::PgPool,
-) -> Result<std::collections::HashSet<String>, (StatusCode, String)> {
+) -> Result<std::collections::HashSet<String>, AdminError> {
     let names: Vec<String> =
         sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
             .fetch_all(pool)
@@ -218,13 +220,9 @@ pub async fn put_tool_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<Response, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools")
-        .await
-        .map_err(no_body)?;
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
 
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
@@ -236,7 +234,8 @@ pub async fn put_tool_route(
                 "URL name {name:?} does not match manifest name {:?}",
                 manifest.name
             ),
-        ));
+        )
+            .into());
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
@@ -261,26 +260,26 @@ pub async fn get_tool_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<ToolManifest>, StatusCode> {
+) -> Result<Json<ToolManifest>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
     registry::get_tool(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AdminError::not_found(format!("no tool named `{name}`")))
 }
 
 pub async fn list_tools_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ToolManifest>>, StatusCode> {
+) -> Result<Json<Vec<ToolManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
     Ok(Json(
         registry::list_tools(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            .map_err(|_| AdminError::internal())?,
     ))
 }
 
@@ -288,17 +287,17 @@ pub async fn delete_tool_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
     let deleted = registry::delete_tool(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(AdminError::not_found(format!("no tool named `{name}`")))
     }
 }
 
@@ -419,7 +418,7 @@ async fn guard_workload_change(
     state: &AdminState,
     actor: PrincipalId,
     manifest: &CapabilityManifest,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), AdminError> {
     let Some(new) = &manifest.workload else {
         return Ok(());
     };
@@ -452,7 +451,10 @@ async fn guard_workload_change(
         .map_err(internal)?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(actor, "capability", &manifest.name, "set_workload", &err);
-        return Err((StatusCode::FORBIDDEN, err.to_string()));
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
     }
     Ok(())
 }
@@ -462,13 +464,9 @@ pub async fn put_capability_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<Response, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities")
-        .await
-        .map_err(no_body)?;
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
 
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_capability_manifest(
@@ -485,7 +483,8 @@ pub async fn put_capability_route(
                 "URL name {name:?} does not match manifest name {:?}",
                 manifest.name
             ),
-        ));
+        )
+            .into());
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
@@ -496,7 +495,7 @@ pub async fn put_capability_route(
         match registry::put_capability_with_principal(&state.pool, &manifest).await {
             Ok(o) => o,
             Err(e) if e.downcast_ref::<registry::WorkloadTaken>().is_some() => {
-                return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()));
+                return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()).into());
             }
             Err(e) => {
                 tracing::error!(error = ?e, capability = ?manifest.name, "capability put failed");
@@ -574,31 +573,31 @@ pub async fn get_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<CapabilityView>, StatusCode> {
+) -> Result<Json<CapabilityView>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
     let manifest = registry::get_capability(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(|| AdminError::not_found(format!("no capability named `{name}`")))?;
     let row = kubeclaw_store::capability_health::get(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     Ok(Json(view_of(manifest, row.as_ref())))
 }
 
 pub async fn list_capabilities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<CapabilityView>>, StatusCode> {
+) -> Result<Json<Vec<CapabilityView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
     let manifests = registry::list_capabilities(&state.pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     let rows = kubeclaw_store::capability_health::list_by_name(&state.pool)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     Ok(Json(
         manifests
             .into_iter()
@@ -614,7 +613,7 @@ pub async fn delete_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
     // Retire FIRST (idempotent; over-retiring is safe). If it fails, the
@@ -629,18 +628,20 @@ pub async fn delete_capability_route(
                 .is_some() => {}
         Err(e) => {
             tracing::error!(error = ?e, capability = ?name, "retiring the service principal before capability delete failed");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
         }
     }
     let deleted = registry::delete_capability(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| AdminError::internal())?;
     if deleted {
         state.health.forget(&name);
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(AdminError::not_found(format!(
+            "no capability named `{name}`"
+        )))
     }
 }
 
@@ -793,13 +794,9 @@ pub async fn put_channel_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<(StatusCode, Json<PutChannelResponse>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels")
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<PutChannelResponse>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
 
     let manifest = validate_channel_manifest(&body, &state.catalog)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -810,7 +807,8 @@ pub async fn put_channel_route(
                 "URL name {name:?} does not match manifest type {:?}",
                 manifest.type_
             ),
-        ));
+        )
+            .into());
     }
 
     let outcome = registry::put_channel(&state.pool, &manifest)
@@ -914,26 +912,26 @@ pub async fn get_channel_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<ChannelManifest>, StatusCode> {
+) -> Result<Json<ChannelManifest>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
     registry::get_channel(&state.pool, &name)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AdminError::not_found(format!("no channel named `{name}`")))
 }
 
 pub async fn list_channels_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ChannelManifest>>, StatusCode> {
+) -> Result<Json<Vec<ChannelManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
     Ok(Json(
         registry::list_channels(&state.pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            .map_err(|_| AdminError::internal())?,
     ))
 }
 
@@ -945,7 +943,7 @@ pub async fn delete_channel_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
     match registry::delete_channel(&state.pool, &name).await {
@@ -953,9 +951,12 @@ pub async fn delete_channel_route(
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(StatusCode::NOT_FOUND),
-        Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(StatusCode::CONFLICT),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(false) => Err(AdminError::not_found(format!("no channel named `{name}`"))),
+        Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(AdminError::conflict(
+            "in_use",
+            format!("channel `{name}` is still used by a channel instance"),
+        )),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
     }
 }
 

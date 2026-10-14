@@ -40,13 +40,14 @@ use kubeclaw_store::rbac::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:roles";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
 /// Builds the `check` closure both routes pass to `rbac::create_binding`/
@@ -159,13 +160,9 @@ pub async fn create_binding_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<BindingRequest>,
-) -> Result<(StatusCode, Json<CreateBindingResponse>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<CreateBindingResponse>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let actor_grants = state
         .policy
@@ -223,32 +220,36 @@ pub async fn create_binding_route(
                 Json(CreateBindingResponse { warnings, ceiling }),
             ))
         }
-        Ok(CreateBindingOutcome::AlreadyExists) => {
-            Err((StatusCode::CONFLICT, "binding already exists".to_string()))
-        }
+        Ok(CreateBindingOutcome::AlreadyExists) => Err(AdminError::conflict(
+            "binding_exists",
+            "binding already exists",
+        )),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
             escalation::log_refusal(principal, "binding", &target, "create", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e) if e.downcast_ref::<UnknownRole>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()))
+            Err((StatusCode::NOT_FOUND, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<UnknownSubject>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()))
+            Err((StatusCode::NOT_FOUND, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<AnonymousBindingRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -266,13 +267,9 @@ pub async fn delete_binding_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<BindingRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
 
     let actor_grants = state
         .policy
@@ -301,21 +298,24 @@ pub async fn delete_binding_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Ok(false) => Err(AdminError::not_found("no such binding")),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
             escalation::log_refusal(principal, "binding", &target, "delete", err);
-            Err((StatusCode::FORBIDDEN, err.to_string()))
+            Err(AdminError::forbidden_because(
+                "escalation_refused",
+                err.to_string(),
+            ))
         }
         Err(e) if e.downcast_ref::<AdminLockout>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err((StatusCode::CONFLICT, e.to_string()).into())
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -350,13 +350,13 @@ pub async fn list_bindings_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Query(q): Query<ListBindingsQuery>,
-) -> Result<Json<Vec<BindingResponse>>, StatusCode> {
+) -> Result<Json<Vec<BindingResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     Ok(Json(
         rbac::list_bindings(&state.pool, q.role.as_deref(), q.subject.as_deref())
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| AdminError::internal())?
             .into_iter()
             .map(BindingResponse::from)
             .collect(),

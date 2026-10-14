@@ -1152,3 +1152,26 @@ pub fn sa_claims(
         "sub": format!("system:serviceaccount:{namespace}:{service_account}"),
     })
 }
+
+/// The admin API's JSON error body (`{"code","message",...}`, forgejo #22). Panics on a body that is not that shape, so a
+/// route that regresses to plain text fails the test loudly.
+pub async fn admin_error(resp: reqwest::Response) -> serde_json::Value {
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{status} body is not JSON ({e}): {text:?}"));
+    assert!(v["code"].is_string(), "{status} body lacks a code: {text}");
+    assert!(
+        v["message"].is_string(),
+        "{status} body lacks a message: {text}"
+    );
+    v
+}
+
+/// Just the `message` of [`admin_error`].
+pub async fn admin_error_message(resp: reqwest::Response) -> String {
+    admin_error(resp).await["message"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}

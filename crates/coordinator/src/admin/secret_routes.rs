@@ -18,24 +18,27 @@ use zeroize::Zeroizing;
 use crate::secrets::check_external_ref;
 use crate::secrets::writer::SecretWriteError;
 
+use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:secrets";
 /// The 1..=8192 byte bound of a secret value (spec 5.2 uses the same bound for pasted keys).
 pub const MAX_SECRET_VALUE_BYTES: usize = 8192;
 pub const BACKEND_READ_ONLY: &str = "backend_read_only";
+/// The message of the `backend_read_only` 409: says which setting to change.
+pub const BACKEND_READ_ONLY_MSG: &str = "this deployment's secret backend is read-only (KUBECLAW_SECRET_BACKEND=file); set KUBECLAW_SECRET_BACKEND to kubernetes or vault to store secret values, or register an external reference instead";
 pub const SECRET_STORE_UNAVAILABLE: &str = "secret_store_unavailable";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
-fn internal() -> (StatusCode, String) {
+fn internal() -> AdminError {
     no_body(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// A store error becomes a bare 500 on the wire and an error line in the log (what failed and for which name; never a value).
-fn db_err<E: std::fmt::Display>(what: &'static str, name: &str, e: E) -> (StatusCode, String) {
+fn db_err<E: std::fmt::Display>(what: &'static str, name: &str, e: E) -> AdminError {
     tracing::error!(error = %e, name = %name, "admin secret route: {what} failed");
     internal()
 }
@@ -49,9 +52,13 @@ pub const RACED_BODY: &str = "a service started using this secret while it was b
 
 pub const STRANDED_BODY: &str = "stored, but metadata was not recorded; retry the same request";
 
-fn stranded<E: std::fmt::Display>(name: &str, version: u64, e: E) -> (StatusCode, String) {
+fn stranded<E: std::fmt::Display>(name: &str, version: u64, e: E) -> AdminError {
     tracing::error!(error = %e, name = %name, version, "admin secret put: the backend accepted the value but recording its metadata failed");
-    (StatusCode::INTERNAL_SERVER_ERROR, STRANDED_BODY.to_string())
+    AdminError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "metadata_not_recorded",
+        STRANDED_BODY,
+    )
 }
 
 /// `^[a-z0-9][a-z0-9_-]{0,62}$`: safe as a Kubernetes object-name component, a Vault path segment and a metadata key.
@@ -70,21 +77,25 @@ pub(crate) fn secret_name_error(name: &str) -> Option<&'static str> {
 }
 
 /// Maps a writer failure to a status and a FIXED body; detail goes to the log, never the wire (and never a value).
-fn write_error(e: &SecretWriteError) -> (StatusCode, String) {
+fn write_error(e: &SecretWriteError) -> AdminError {
     match e {
-        SecretWriteError::ReadOnlyBackend => (StatusCode::CONFLICT, BACKEND_READ_ONLY.to_string()),
+        SecretWriteError::ReadOnlyBackend => {
+            AdminError::conflict(BACKEND_READ_ONLY, BACKEND_READ_ONLY_MSG)
+        }
         SecretWriteError::Unavailable(detail) => {
             tracing::error!(detail = %detail, "admin secret write failed: the secret store is unavailable");
-            (
+            AdminError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                SECRET_STORE_UNAVAILABLE.to_string(),
+                SECRET_STORE_UNAVAILABLE,
+                "the secret store is unavailable; try again shortly",
             )
         }
         SecretWriteError::Refused(detail) => {
             tracing::warn!(detail = %detail, "admin secret write refused by the broker");
-            (
+            AdminError::new(
                 StatusCode::BAD_GATEWAY,
-                "the broker refused the secret write".to_string(),
+                "broker_refused",
+                "the broker refused the secret write",
             )
         }
     }
@@ -129,27 +140,24 @@ pub async fn put_secret_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutSecretRequest>,
-) -> Result<Json<SecretWritten>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<SecretWritten>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     if let Some(msg) = secret_name_error(&name) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
     if body.value.is_empty() || body.value.len() > MAX_SECRET_VALUE_BYTES {
-        return Err((
-            StatusCode::BAD_REQUEST,
+        return Err(AdminError::bad_request(
+            "invalid_value",
             format!("a secret value must be 1..={MAX_SECRET_VALUE_BYTES} bytes"),
-        ));
+        )
+        .with_field("value"));
     }
     let existing = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?;
     if matches!(&existing, Some(m) if matches!(m.mode, SecretMode::External)) {
-        return Err((StatusCode::CONFLICT, EXTERNAL_NAME_MSG.to_string()));
+        return Err(AdminError::conflict("external_name", EXTERNAL_NAME_MSG));
     }
     let version = state
         .secret_writer
@@ -175,7 +183,7 @@ pub async fn put_secret_route(
     .map_err(|e| stranded(&name, version, e))?;
     if !recorded {
         tracing::warn!(name = %name, "admin secret put: the name was registered as an external reference while the write was in flight; the managed backend value may now be orphaned");
-        return Err((StatusCode::CONFLICT, EXTERNAL_NAME_MSG.to_string()));
+        return Err(AdminError::conflict("external_name", EXTERNAL_NAME_MSG));
     }
     tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "put", version = version_i, "admin secret put");
     audit(
@@ -204,18 +212,15 @@ pub async fn register_secret_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<RegisterSecretRequest>,
-) -> Result<(StatusCode, Json<SecretWritten>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<SecretWritten>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     if let Some(msg) = secret_name_error(&body.name) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
-    check_external_ref(&state.secrets, &body.external_ref)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    check_external_ref(&state.secrets, &body.external_ref).map_err(|msg| {
+        AdminError::bad_request("invalid_external_ref", msg).with_field("external_ref")
+    })?;
     // One atomic statement: a new name or an existing external pointer is written; a managed secret owns the name -> 409.
     let Some((created, version)) = secret_meta::upsert_external_secret_meta(
         &state.pool,
@@ -226,9 +231,9 @@ pub async fn register_secret_route(
     .await
     .map_err(|e| db_err("recording the external pointer", &body.name, e))?
     else {
-        return Err((
-            StatusCode::CONFLICT,
-            "this name is a managed secret; delete it first".to_string(),
+        return Err(AdminError::conflict(
+            "managed_name",
+            "this name is a managed secret; delete it first",
         ));
     };
     tracing::info!(admin = %principal.0, kind = "secret", name = %body.name, action = "register", version, "admin secret register");
@@ -253,10 +258,10 @@ pub async fn register_secret_route(
     ))
 }
 
-fn referenced_conflict(ids: &[Uuid]) -> (StatusCode, String) {
+fn referenced_conflict(ids: &[Uuid]) -> AdminError {
     let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-    (
-        StatusCode::CONFLICT,
+    AdminError::conflict(
+        "secret_referenced",
         format!("referenced by service(s): {}", ids.join(", ")),
     )
 }
@@ -267,18 +272,14 @@ pub async fn delete_secret_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
     else {
-        return Err(no_body(StatusCode::NOT_FOUND));
+        return Err(AdminError::not_found(format!("no secret named `{name}`")));
     };
     // Lock the secret's row (FOR UPDATE) so a concurrent `service add --secret` either lands first (and is seen here) or fails
     // with "unknown shared secret"; one short single-connection transaction, nothing held across the backend call below.
@@ -303,7 +304,7 @@ pub async fn delete_secret_route(
         .map_err(|e| db_err("deleting secret metadata", &name, e))?;
     if !referencing.is_empty() {
         tracing::warn!(name = %name, "admin secret delete: a service started referencing the secret while its backend value was being deleted; metadata kept, re-put the value");
-        return Err((StatusCode::CONFLICT, RACED_BODY.to_string()));
+        return Err(AdminError::conflict("raced_with_service", RACED_BODY));
     }
     tracing::info!(admin = %principal.0, kind = "secret", name = %name, action = "delete", "admin secret delete");
     audit(&state, principal, &name, "delete").await;
@@ -338,7 +339,7 @@ pub(crate) struct SecretsListing {
 pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<SecretsListing>, StatusCode> {
+) -> Result<Json<SecretsListing>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)

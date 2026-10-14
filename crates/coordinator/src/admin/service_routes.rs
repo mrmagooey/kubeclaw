@@ -22,16 +22,17 @@ use crate::secrets::service_spec::{
     parse_auth, parse_service_url, parse_status, scope_str, status_str,
 };
 
+use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:services";
 const UNKNOWN_SECRET: &str = "unknown shared secret";
 
-fn no_body(status: StatusCode) -> (StatusCode, String) {
-    (status, String::new())
+fn no_body(status: StatusCode) -> AdminError {
+    AdminError::from(status)
 }
 
-fn internal() -> (StatusCode, String) {
+fn internal() -> AdminError {
     no_body(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -66,7 +67,7 @@ fn render_url(host: &str, port: i32, path_prefix: &str) -> String {
     }
 }
 
-async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceView>, StatusCode> {
+async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceView>, AdminError> {
     let fail = |_| StatusCode::INTERNAL_SERVER_ERROR;
     let owners: Vec<Uuid> = rows.iter().filter_map(|r| r.owner_user_id).collect();
     let names: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
@@ -147,31 +148,31 @@ pub async fn create_service_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<CreateServiceRequest>,
-) -> Result<(StatusCode, Json<ServiceView>), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, Json<ServiceView>), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     if body.secret.is_some() == body.per_user {
         return Err((
             StatusCode::BAD_REQUEST,
             "exactly one of secret or per_user is required".to_string(),
-        ));
+        )
+            .into());
     }
     // Both shapes need a managed key (a template's per-user keys, a shared service's named secret); the file backend stores none.
     if state.secrets.backend == crate::secrets::BackendKind::File {
-        return Err((
-            StatusCode::CONFLICT,
-            crate::secrets::user_services::CANNOT_STORE_KEYS.to_string(),
+        return Err(AdminError::conflict(
+            "backend_cannot_store_keys",
+            format!(
+                "{}: KUBECLAW_SECRET_BACKEND is `file` (the default); set it to kubernetes or vault",
+                crate::secrets::user_services::CANNOT_STORE_KEYS
+            ),
         ));
     }
     if let Some(refusal) = names::operator_name_refusal(&state.pool, &state.catalog, &body.name)
         .await
         .map_err(|_| internal())?
     {
-        return Err((refusal.status(), refusal.message().to_string()));
+        return Err((refusal.status(), refusal.message().to_string()).into());
     }
     let target =
         parse_service_url(&body.url).map_err(|m| (StatusCode::BAD_REQUEST, m.to_string()))?;
@@ -179,7 +180,7 @@ pub async fn create_service_route(
     // The DB does not enforce the key shape; a name that is not a legal secret key can never have a secret_meta row.
     if let Some(secret) = &body.secret {
         if !kubeclaw_broker::secrets::is_valid_secret_key(secret) {
-            return Err((StatusCode::BAD_REQUEST, UNKNOWN_SECRET.to_string()));
+            return Err((StatusCode::BAD_REQUEST, UNKNOWN_SECRET.to_string()).into());
         }
     }
     let scope = if body.per_user {
@@ -204,13 +205,14 @@ pub async fn create_service_route(
     let row = match service::insert_service_locking_secret(&state.pool, &new).await {
         Ok(row) => row,
         Err(StoreError::UnknownSecret) => {
-            return Err((StatusCode::BAD_REQUEST, UNKNOWN_SECRET.to_string()))
+            return Err((StatusCode::BAD_REQUEST, UNKNOWN_SECRET.to_string()).into())
         }
         Err(StoreError::Conflict) => {
             return Err((
                 StatusCode::CONFLICT,
                 NameRefusal::Taken.message().to_string(),
-            ))
+            )
+                .into())
         }
         Err(e) => {
             tracing::error!(error = %e, "inserting an operator service failed");
@@ -219,8 +221,7 @@ pub async fn create_service_route(
     };
     let id = row.id;
     let view = views_of(&state.pool, vec![row])
-        .await
-        .map_err(no_body)?
+        .await?
         .pop()
         .ok_or_else(internal)?;
     tracing::info!(admin = %principal.0, kind = "service", service = %id, name = %body.name, scope = scope_str(scope), action = "create", "admin service create");
@@ -248,18 +249,15 @@ pub async fn list_services_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Query(q): Query<ListServicesQuery>,
-) -> Result<Json<Vec<ServiceView>>, (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<Vec<ServiceView>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     if q.operator && q.owner.is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
             "owner and operator are mutually exclusive".to_string(),
-        ));
+        )
+            .into());
     }
     let status = match &q.status {
         None => None,
@@ -278,14 +276,16 @@ pub async fn list_services_route(
             .fetch_optional(&state.pool)
             .await
             .map_err(|_| internal())?;
-        Some(Some(id.ok_or_else(|| no_body(StatusCode::NOT_FOUND))?))
+        Some(Some(id.ok_or_else(|| {
+            AdminError::not_found(format!("no user named `{username}`")).with_field("owner")
+        })?))
     } else {
         None
     };
     let rows = service::list_services(&state.pool, owner_filter, status)
         .await
         .map_err(|_| internal())?;
-    Ok(Json(views_of(&state.pool, rows).await.map_err(no_body)?))
+    Ok(Json(views_of(&state.pool, rows).await?))
 }
 
 /// `DELETE /admin/services/:id`: backend keys first, then the row. 204 done, 404 unknown, 202 when a backend failure left the row
@@ -294,13 +294,9 @@ pub async fn delete_service_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<(StatusCode, String), (StatusCode, String)> {
-    let principal = authenticated_principal(&state, &headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<(StatusCode, String), AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     let deps = LifecycleDeps {
         pool: state.pool.clone(),
         writer: state.secret_writer.clone(),
@@ -311,7 +307,9 @@ pub async fn delete_service_route(
             audit(&state, principal, id, "delete").await;
             Ok((StatusCode::NO_CONTENT, String::new()))
         }
-        Err(LifecycleError::NotFound) => Err(no_body(StatusCode::NOT_FOUND)),
+        Err(LifecycleError::NotFound) => {
+            Err(AdminError::not_found(format!("no service with id `{id}`")))
+        }
         Err(e @ LifecycleError::Backend(_)) | Err(e @ LifecycleError::Incomplete(_)) => {
             // The row is `deleting` (never minted); the reaper keeps retrying, and calling again retries too.
             tracing::warn!(admin = %principal.0, service = %id, error = %e, "admin service delete incomplete; the reaper will retry");
@@ -338,18 +336,14 @@ async fn transition(
     from: &[ServiceStatus],
     to: ServiceStatus,
     action: &'static str,
-) -> Result<Json<ServiceView>, (StatusCode, String)> {
-    let principal = authenticated_principal(state, headers)
-        .await
-        .map_err(no_body)?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT)
-        .await
-        .map_err(no_body)?;
+) -> Result<Json<ServiceView>, AdminError> {
+    let principal = authenticated_principal(state, headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
     let Some(before) = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
     else {
-        return Err(no_body(StatusCode::NOT_FOUND));
+        return Err(AdminError::not_found(format!("no service with id `{id}`")));
     };
     // Try `pending` on its own first, so "was this a decision on a pending request?" is answered by the conditional update itself and
     // not by the earlier read (another admin could move the row in between).
@@ -380,15 +374,15 @@ async fn transition(
                 "cannot {action}: the service is {}",
                 status_str(before.status)
             ),
-        ));
+        )
+            .into());
     }
     let row = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
-        .ok_or_else(|| no_body(StatusCode::NOT_FOUND))?;
+        .ok_or_else(|| AdminError::not_found(format!("no service with id `{id}`")))?;
     let view = views_of(&state.pool, vec![row])
-        .await
-        .map_err(no_body)?
+        .await?
         .pop()
         .ok_or_else(internal)?;
     // Spec 5.6: a decision on a PENDING request (approve or reject) is told to the user, in the conversation they asked in. Re-enabling
@@ -424,7 +418,7 @@ pub async fn approve_service_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<ServiceView>, (StatusCode, String)> {
+) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
         &headers,
@@ -441,7 +435,7 @@ pub async fn reject_service_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<ServiceView>, (StatusCode, String)> {
+) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
         &headers,
@@ -458,7 +452,7 @@ pub async fn disable_service_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<ServiceView>, (StatusCode, String)> {
+) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
         &headers,

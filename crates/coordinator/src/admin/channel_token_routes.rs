@@ -25,6 +25,7 @@ use kubeclaw_broker::CredentialId;
 use kubeclaw_store::registry;
 use serde::{Deserialize, Serialize};
 
+use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
@@ -60,13 +61,9 @@ pub async fn mint_channel_token_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<MintChannelTokenRequest>,
-) -> Result<Json<MintChannelTokenResponse>, (StatusCode, String)> {
-    let admin = authenticated_principal(&state, &headers)
-        .await
-        .map_err(|s| (s, String::new()))?;
-    require_admin_grant(state.policy.as_ref(), admin, "admin:channel-tokens")
-        .await
-        .map_err(|s| (s, String::new()))?;
+) -> Result<Json<MintChannelTokenResponse>, AdminError> {
+    let admin = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), admin, "admin:channel-tokens").await?;
 
     // Bound the request shape before touching the database or the keyring
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are
@@ -82,7 +79,8 @@ pub async fn mint_channel_token_route(
                 "ttl_secs must be between 1 and {MAX_CHANNEL_TOKEN_TTL_SECS} inclusive, got {}",
                 body.ttl_secs
             ),
-        ));
+        )
+            .into());
     }
     if let Some(entries) = &body.entries {
         if entries.is_empty() {
@@ -93,7 +91,7 @@ pub async fn mint_channel_token_route(
             return Err((
                 StatusCode::BAD_REQUEST,
                 "entries must not be an empty list -- omit the field entirely to mint the whole allow-list".to_string(),
-            ));
+            ).into());
         }
         if entries.len() > MAX_CHANNEL_TOKEN_ENTRIES {
             tracing::info!(
@@ -106,7 +104,8 @@ pub async fn mint_channel_token_route(
                     "entries: at most {MAX_CHANNEL_TOKEN_ENTRIES} allowed, got {}",
                     entries.len()
                 ),
-            ));
+            )
+                .into());
         }
         // Duplicates are rejected, not silently deduped: an operator naming
         // the same entry id twice almost certainly made a mistake, and a
@@ -122,7 +121,8 @@ pub async fn mint_channel_token_route(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!("entries must not contain a duplicate id: {id:?}"),
-                ));
+                )
+                    .into());
             }
         }
     }
@@ -162,7 +162,8 @@ pub async fn mint_channel_token_route(
                         "entries naming an id outside {:?}'s allowed_entries: {outside:?}",
                         body.channel_type
                     ),
-                ));
+                )
+                    .into());
             }
             entries
         }
@@ -179,7 +180,7 @@ pub async fn mint_channel_token_route(
                 "channel type {:?} has an empty allowed_entries -- nothing to mint (re-PUT it with a real allow-list first)",
                 body.channel_type
             ),
-        ));
+        ).into());
     }
 
     // B9: re-check the effective entry list against the CURRENT catalog --
@@ -200,7 +201,8 @@ pub async fn mint_channel_token_route(
         return Err((
             StatusCode::BAD_REQUEST,
             format!("entries unknown to the current catalog: {unknown:?}"),
-        ));
+        )
+            .into());
     }
     let mismatched = validation::mode_mismatched_allowed_entries(
         &requested,
@@ -217,7 +219,8 @@ pub async fn mint_channel_token_route(
             format!(
                 "entries mismatched against credential_mode in the current catalog: {mismatched:?}"
             ),
-        ));
+        )
+            .into());
     }
 
     let creds: Vec<CredentialId> = requested
@@ -245,7 +248,7 @@ pub async fn mint_channel_token_route(
                 admin = %admin.0, channel_type = ?body.channel_type, credential_mode = ?other,
                 "admin channel-token mint refused: unrecognized credential_mode"
             );
-            Err((StatusCode::INTERNAL_SERVER_ERROR, String::new()))
+            Err((StatusCode::INTERNAL_SERVER_ERROR, String::new()).into())
         }
     }?;
 
