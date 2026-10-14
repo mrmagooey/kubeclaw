@@ -1128,7 +1128,8 @@ fn kv(logs: &str, key: &str) -> Option<String> {
 /// A T3 pod (workload-labelled: egress = broker + DNS only) cannot name `coordinator:9003` (curl exit 28 =
 /// Cilium's silent drop), while the SAME request through `broker/kubeclaw-gateway/…` with a valid token
 /// succeeds (positive control). A plain pod WITHOUT egress restrictions is refused at 9003 by the new
-/// ingress policy but still reaches 9002 as before -- the policy narrowed ONLY the new port.
+/// ingress policy AND, since #7, refused at 9002 too (admin port: only `kubeclaw.io/admin-client` pods; see
+/// admin_port_policy.rs).
 ///
 /// Mutation 15's live counterpart: widening `coordinator-gateway-ingress` to any source turns
 /// `NONBROKER_9003_EXIT` from 28 into 0.

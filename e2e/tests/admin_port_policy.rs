@@ -1,6 +1,6 @@
 //! #7/#11 e2e: the admin port (9002) is reachable only from pods labelled `kubeclaw.io/admin-client: "true"`
 //! (deploy/base/coordinator.yaml `coordinator-gateway-ingress`), while 9001 stays open to any pod; the coordinator and
-//! broker are Ready through their real health probes (grpc / httpGet), and `/healthz` answers on 9001 and 9002.
+//! broker are Ready through their real health probes (httpGet), and `/healthz` answers on 9001 and 9002.
 //!
 //! Probe pods are plain Jobs running curl in the install namespace, the same pattern as `egress.rs`'s probe Jobs. The
 //! control (a labelled pod reaching 9002 and any pod reaching 9001) is what makes the denial meaningful: a probe that
@@ -106,7 +106,7 @@ fn result_for(logs: &str, port: u16) -> Result<(String, i32)> {
 
 #[test]
 fn coordinator_and_broker_are_ready_through_their_health_probes() -> Result<()> {
-    for (dep, kind) in [("coordinator", "grpc"), ("broker", "httpGet")] {
+    for (dep, kind) in [("coordinator", "httpGet"), ("broker", "httpGet")] {
         let probe = kubectl(&[
             "-n",
             NAMESPACE,

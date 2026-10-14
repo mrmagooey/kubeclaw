@@ -191,21 +191,20 @@ spec:
             - name: service-policy
               mountPath: /etc/kubeclaw/service-policy
               readOnly: true
-          # #11: real health endpoints instead of a bare TCP connect. The admin listener's unauthenticated
-          # GET /healthz is the probe for the process; the gRPC listener answers grpc.health.v1 (kubelet
-          # `grpc` probe, Kubernetes >= 1.24). Both probes work unchanged when listener TLS is off (the
-          # default); with KUBECLAW_LISTENER_TLS_* set, an httpGet probe on the TLS ports would need
-          # `scheme: HTTPS` and the grpc probe cannot do TLS -- probe the plaintext gateway port instead
-          # (docs/INSTALL.md "Listener TLS").
+          # #11: real health endpoints instead of a bare TCP connect. The blob listener's unauthenticated
+          # GET /healthz (9001) is the probe for both; httpGet needs no Kubernetes beyond 1.22. With
+          # KUBECLAW_LISTENER_TLS_* set, add `scheme: HTTPS` to both probes (docs/INSTALL.md). The gRPC
+          # listener also answers grpc.health.v1 for clients that want it.
           readinessProbe:
-            grpc:
-              port: 9000
+            httpGet:
+              path: /healthz
+              port: 9001
             initialDelaySeconds: 3
             periodSeconds: 3
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 9002
+              port: 9001
             initialDelaySeconds: 10
             periodSeconds: 10
       volumes:

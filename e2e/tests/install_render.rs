@@ -986,16 +986,15 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
             !coord.contains("tcpSocket"),
             "{path}: coordinator probes must not be tcpSocket"
         );
-        assert!(
-            coord.contains("readinessProbe:\n          grpc:\n            port: 9000\n"),
-            "{path}: coordinator readiness is the grpc health probe on 9000:\n{coord}"
-        );
-        assert!(
-            coord.contains(
-                "livenessProbe:\n          httpGet:\n            path: /healthz\n            port: 9002\n"
-            ),
-            "{path}: coordinator liveness is GET /healthz on 9002"
-        );
+        for kind in ["readinessProbe", "livenessProbe"] {
+            assert!(
+                coord.contains(&format!(
+                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9001\n"
+                )),
+                "{path}: coordinator {kind} is GET /healthz on 9001:\n{coord}"
+            );
+        }
+        assert!(!coord.contains("grpc:"), "{path}: no grpc probe (k8s minimum stays 1.22)");
         let broker = deployment_doc(&rendered, "broker");
         assert!(
             !broker.contains("tcpSocket"),

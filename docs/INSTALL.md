@@ -649,8 +649,14 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
    or a TLS-terminating sidecar, or use an adapter of your own built on a gRPC client with TLS; adding `https://` and
    a CA-file option to the reference adapters is tracked as follow-up work.
 
-   If you enable listener TLS, point the probes accordingly: the shipped `grpc` readiness probe on 9000 cannot speak
-   TLS, so replace it with an `httpGet` probe on 9001 or 9002 with `scheme: HTTPS` (`path: /healthz`).
+   If you enable listener TLS, the only probe change is `scheme: HTTPS` on both coordinator probes (kubelet does not
+   verify the serving certificate). Patch, for example:
+
+   ```bash
+   kubectl -n kubeclaw patch deployment coordinator --type json -p '[
+     {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/scheme","value":"HTTPS"},
+     {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/scheme","value":"HTTPS"}]'
+   ```
 
 ### Health endpoints
 
@@ -661,9 +667,9 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
 | Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
 | Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
 
-`deploy/base` now uses them: the coordinator's readiness probe is `grpc` on 9000 (needs Kubernetes 1.24 or newer; on an
-older cluster replace it with `httpGet` `/healthz` on 9002) and its liveness probe is `httpGet` `/healthz` on 9002; the
-broker's are `httpGet` `/healthz` on 8443. The endpoints report that the process is serving, not the state of Postgres or
+`deploy/base` now uses them: both coordinator probes are `httpGet` `/healthz` on 9001 and the broker's are `httpGet`
+`/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
+The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
 the broker.
 
 ## Upgrading to capability composition (migration 0025)
