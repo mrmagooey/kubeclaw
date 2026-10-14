@@ -150,6 +150,10 @@ async fn a_token_signed_by_an_unknown_kid_is_rejected() {
         .await
         .expect_err("a kid absent from the JWKS must be rejected");
     assert!(err.to_string().contains("unknown signing key id"));
+    assert!(
+        !err.to_string().contains("kid-b"),
+        "attacker kid must not be echoed"
+    );
 
     // Positive control: the same verifier, same JWKS, accepts a token
     // signed with the kid it DOES publish.
@@ -387,6 +391,48 @@ async fn a_token_without_kid_verifies_only_against_a_single_key_jwks() {
     assert!(
         double.verify(&sign_es256(Some("ec-1"))).await.is_ok(),
         "control: the same JWKS verifies a token that names its kid"
+    );
+}
+
+#[tokio::test]
+async fn a_kidless_token_verifies_after_the_idp_rotates_its_sole_key() {
+    let (private_old, public_old) = rsa_keypair();
+    let (server, verifier) = verifier_with_jwks(vec![jwk_json("old", &public_old)]).await;
+    let mut old_header = Header::new(Algorithm::RS256);
+    old_header.kid = None;
+    let pem = |k: &RsaPrivateKey| {
+        EncodingKey::from_rsa_pem(k.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes()).unwrap()
+    };
+    let old_token = jsonwebtoken::encode(&old_header, &good_claims(), &pem(&private_old)).unwrap();
+    assert!(
+        verifier.verify(&old_token).await.is_ok(),
+        "control: pre-rotation kidless token"
+    );
+
+    // The IdP rotates to a single new key; the coordinator's cache is stale.
+    let (private_new, public_new) = rsa_keypair();
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(JWKS_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "keys": [jwk_json("new", &public_new)] })),
+        )
+        .mount(&server)
+        .await;
+    let new_token = jsonwebtoken::encode(&old_header, &good_claims(), &pem(&private_new)).unwrap();
+    assert!(
+        verifier.verify(&new_token).await.is_ok(),
+        "a kidless token signed by the rotated key must verify after one refetch"
+    );
+    // Throttle: a bad kidless token right after must not refetch again.
+    let before = server.received_requests().await.unwrap().len();
+    let bad = jsonwebtoken::encode(&old_header, &good_claims(), &pem(&private_old)).unwrap();
+    assert!(verifier.verify(&bad).await.is_err());
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        before,
+        "refetch is rate-limited"
     );
 }
 

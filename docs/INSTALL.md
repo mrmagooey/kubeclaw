@@ -268,11 +268,15 @@ accept them (`crates/coordinator/src/auth/oidc.rs`):
   signing key in your JWKS (its `alg`, or if absent derived from `kty`/`crv`:
   `RSA` is RS256, `EC` with `P-256` is ES256), never from the token header. A
   token whose header `alg` differs from its key's is refused, as are
-  `HS*`, `none`, RS384/RS512 and any other algorithm.
+  `HS*`, `none`, RS384/RS512 and any other algorithm. An RSA key with no
+  `alg` is treated as RS256, so an IdP that signs with **PS256 must publish
+  `"alg": "PS256"`** on its JWK or its tokens are refused.
 - **`kid`:** a token that names a `kid` must match a key in the JWKS with that
   `kid`. A token with **no** `kid` is accepted only when the JWKS holds exactly
   one signing key (keys marked `"use": "enc"` are not counted); with two or more
-  it is refused. The JWKS is refetched (through the broker) only when the
+  it is refused. If the IdP rotates its sole key, a keyless token that fails
+  against the cached key triggers one JWKS refetch and retry (at most one per
+  30 seconds). The JWKS is refetched (through the broker) only when the
   cached set cannot resolve the token's key.
 - **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
   `KUBECLAW_OIDC_ISSUER` and `aud` must contain `KUBECLAW_OIDC_AUDIENCE`.

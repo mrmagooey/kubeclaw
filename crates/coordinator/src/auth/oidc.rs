@@ -42,6 +42,13 @@ const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// usable. This is `jsonwebtoken::Validation`'s own default value, set
 /// explicitly here so it is a documented decision rather than an inherited
 /// default that could silently change under a dependency bump.
+/// Minimum spacing between JWKS refetches forced by kidless tokens. A kidless
+/// token resolves against the cached sole key; after an IdP key rotation that
+/// key is stale, so a signature failure triggers one refetch-and-retry, but
+/// never more often than this (an unauthenticated caller must not be able to
+/// force a broker round trip per request).
+const KEYLESS_REFETCH_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
 /// A verified OIDC ID token's claims, in this system's own vocabulary.
@@ -83,6 +90,8 @@ pub struct OidcVerifier {
     broker_jwks_url: String,
     http: reqwest::Client,
     jwks: RwLock<Option<JwkSet>>,
+    /// When a kidless token last forced a JWKS refetch (see `verify`).
+    last_keyless_refetch: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl OidcVerifier {
@@ -99,6 +108,7 @@ impl OidcVerifier {
                 .build()
                 .expect("reqwest client with only a timeout set cannot fail to build"),
             jwks: RwLock::new(None),
+            last_keyless_refetch: std::sync::Mutex::new(None),
         }
     }
 
@@ -110,8 +120,36 @@ impl OidcVerifier {
     pub async fn verify(&self, id_token: &str) -> anyhow::Result<OidcClaims> {
         let header = jsonwebtoken::decode_header(id_token)
             .map_err(|e| anyhow::anyhow!("decoding token header: {e}"))?;
-        let jwk = self.key_for(header.kid.as_deref()).await?;
-        validate_token(id_token, &jwk, &self.issuer, &self.audience)
+        let kid = header.kid.as_deref();
+        let (jwk, from_cache) = self.key_for(kid).await?;
+        match validate_token(id_token, &jwk, &self.issuer, &self.audience) {
+            // The JWKS has no TTL, and a kidless token cannot signal "unknown
+            // key" the way an unknown kid does, so after an IdP key rotation
+            // it would fail against the stale cached sole key forever. Refetch
+            // once (rate-limited) and retry once.
+            Err(first) if kid.is_none() && from_cache => match self.refetch_for_keyless().await {
+                Some(fresh) => validate_token(id_token, &fresh, &self.issuer, &self.audience),
+                None => Err(first),
+            },
+            other => other,
+        }
+    }
+
+    /// Refetches the JWKS for a kidless token, at most once per
+    /// `KEYLESS_REFETCH_MIN_INTERVAL`; `None` when throttled or when the
+    /// fresh set still has no unambiguous signing key.
+    async fn refetch_for_keyless(&self) -> Option<Jwk> {
+        {
+            let mut last = self.last_keyless_refetch.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < KEYLESS_REFETCH_MIN_INTERVAL) {
+                return None;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let fresh = self.fetch_jwks().await.ok()?;
+        let found = select_jwk(&fresh, None).cloned().ok();
+        *self.jwks.write().await = Some(fresh);
+        found
     }
 
     /// Resolves the token's `kid` (or, absent one, the JWKS's sole signing
@@ -122,12 +160,12 @@ impl OidcVerifier {
     /// is exactly the drift a M2b capability shipped and review caught: it
     /// would let a caller holding a bad-but-known-kid token force a broker
     /// round trip on every single attempt.
-    async fn key_for(&self, kid: Option<&str>) -> anyhow::Result<Jwk> {
+    async fn key_for(&self, kid: Option<&str>) -> anyhow::Result<(Jwk, bool)> {
         {
             let cached = self.jwks.read().await;
             if let Some(set) = cached.as_ref() {
                 if let Ok(jwk) = select_jwk(set, kid) {
-                    return Ok(jwk.clone());
+                    return Ok((jwk.clone(), true));
                 }
             }
         }
@@ -135,7 +173,7 @@ impl OidcVerifier {
         let fresh = self.fetch_jwks().await?;
         let found = select_jwk(&fresh, kid).cloned();
         *self.jwks.write().await = Some(fresh);
-        found
+        found.map(|j| (j, false))
     }
 
     async fn fetch_jwks(&self) -> anyhow::Result<JwkSet> {
@@ -152,6 +190,10 @@ impl OidcVerifier {
     }
 }
 
+fn is_encryption_key(k: &Jwk) -> bool {
+    matches!(k.common.public_key_use, Some(PublicKeyUse::Encryption))
+}
+
 /// Picks the verification key: the one whose `kid` matches, or -- for a
 /// token with no `kid` -- the JWKS's only signing key. A keyless token
 /// against a multi-key set is refused rather than tried key by key: which
@@ -160,12 +202,11 @@ fn select_jwk<'a>(set: &'a JwkSet, kid: Option<&str>) -> anyhow::Result<&'a Jwk>
     match kid {
         Some(kid) => set
             .find(kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}")),
+            .filter(|k| !is_encryption_key(k))
+            // The kid is attacker-supplied: not echoed into the error.
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id")),
         None => {
-            let mut signing = set
-                .keys
-                .iter()
-                .filter(|k| !matches!(k.common.public_key_use, Some(PublicKeyUse::Encryption)));
+            let mut signing = set.keys.iter().filter(|k| !is_encryption_key(k));
             match (signing.next(), signing.next()) {
                 (Some(only), None) => Ok(only),
                 (None, _) => Err(anyhow::anyhow!(
@@ -453,6 +494,33 @@ mod tests {
         assert!(err.contains("more than one"), "{err}");
         // Positive control: with a kid the same set resolves.
         assert!(select_jwk(&set, Some("b")).is_ok());
+    }
+
+    #[test]
+    fn kid_naming_an_encryption_key_is_not_a_signing_key() {
+        let enc: Jwk = serde_json::from_value(serde_json::json!({
+            "kty":"EC","crv":"P-256","x":EC1_X,"y":EC1_Y,"use":"enc","kid":"e"
+        }))
+        .unwrap();
+        let set = JwkSet { keys: vec![enc] };
+        let err = select_jwk(&set, Some("e")).unwrap_err().to_string();
+        assert_eq!(err, "unknown signing key id", "kid must not be echoed");
+    }
+
+    #[test]
+    fn p384_ec_key_is_rejected() {
+        let jwk: Jwk = serde_json::from_value(serde_json::json!({
+            "kty":"EC","crv":"P-384","alg":"ES256",
+            "x":"iA7lWQRwLXYjK4Y3Y8C8nQF2kqz3q0kU8o4c5dQ1b0gk2vK3y1k8q1Zs9vJp2m0d",
+            "y":"iA7lWQRwLXYjK4Y3Y8C8nQF2kqz3q0kU8o4c5dQ1b0gk2vK3y1k8q1Zs9vJp2m0d"
+        }))
+        .unwrap();
+        assert!(jwk_algorithm(&jwk).is_err());
+        let no_alg: Jwk = serde_json::from_value(serde_json::json!({
+            "kty":"EC","crv":"P-384","x":"AA","y":"AA"
+        }))
+        .unwrap();
+        assert!(jwk_algorithm(&no_alg).is_err());
     }
 
     #[test]
