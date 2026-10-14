@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
-    ChannelServiceImpl, IDENTITY_NEEDS_RELINK_CODE, NOTHING_TO_CANCEL_CODE, SETUP_FAILED_CODE,
+    ChannelServiceImpl, IDENTITY_NEEDS_RELINK_CODE, NOTHING_TO_CANCEL_CODE,
 };
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, FakeLlm, RegistryOutboundSink};
@@ -431,7 +431,7 @@ async fn a_signed_payload_on_an_attested_channel_is_rejected_and_the_same_messag
     let e = h.end().await;
     assert_eq!(
         e.error.as_ref().map(|x| x.code.as_str()),
-        Some(SETUP_FAILED_CODE)
+        Some("identity_invalid")
     );
     assert!(e
         .error
@@ -616,7 +616,7 @@ async fn an_over_long_or_malformed_fingerprint_is_refused_not_truncated() {
         .await;
         assert_eq!(
             h.end().await.error.map(|e| e.code),
-            Some(SETUP_FAILED_CODE.to_string()),
+            Some("identity_invalid".to_string()),
             "{n}"
         );
         assert_eq!(

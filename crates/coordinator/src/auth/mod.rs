@@ -9,8 +9,8 @@ pub mod oidc;
 pub mod signed_webhook;
 
 pub use local::LocalAuthenticator;
-pub use matrix::MatrixVerifier;
-pub use oidc::{OidcClaims, OidcVerifier};
+pub use matrix::{MatrixVerifier, MatrixVerifyError};
+pub use oidc::{OidcClaims, OidcVerifier, OidcVerifyError};
 pub use signed_webhook::SignedWebhookVerifier;
 
 use kubeclaw_store::PrincipalId;

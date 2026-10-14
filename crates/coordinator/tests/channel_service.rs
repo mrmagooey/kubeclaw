@@ -12,8 +12,8 @@ use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
     ChannelServiceImpl, CANCEL_ACK_TEXT, CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE,
     CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE, DUPLICATE_DELIVERY_CODE,
-    NOTHING_TO_CANCEL_CODE, NOTHING_TO_CANCEL_MESSAGE, SETUP_FAILED_CODE, UNSUPPORTED_CONTROL_CODE,
-    UNSUPPORTED_CONTROL_MESSAGE,
+    IDENTITY_UNAVAILABLE_CODE, NOTHING_TO_CANCEL_CODE, NOTHING_TO_CANCEL_MESSAGE,
+    UNSUPPORTED_CONTROL_CODE, UNSUPPORTED_CONTROL_MESSAGE,
 };
 use kubeclaw_coordinator::turn::control::{Canceller, TurnCancel, TurnState};
 use kubeclaw_coordinator::turn::{TurnDeps, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE};
@@ -1231,10 +1231,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
         let err = end.error.expect(
             "an absent signed_payload on a channel demanding oidc_jwt verification must be refused",
         );
-        assert!(
-            err.message.contains("verified identity"),
-            "the refusal should name the reason: {err:?}"
-        );
+        assert_eq!(err.code, "identity_invalid", "{err:?}");
         assert!(
             end.text.is_empty(),
             "the turn must never have run: {:?}",
@@ -1263,10 +1260,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
         let err = end
             .error
             .expect("an invalid signed_payload on a channel demanding verified identity must be refused, never fall back to anonymous");
-        assert!(
-            err.message.contains("verified identity"),
-            "the refusal should name the reason: {err:?}"
-        );
+        assert_eq!(err.code, "identity_invalid", "{err:?}");
         assert!(
             end.text.is_empty(),
             "the turn must never have run: {:?}",
@@ -1460,7 +1454,10 @@ async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() 
     ]]);
     let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
-    for signed_payload in [vec![], b"some-matrix-event-id".to_vec()] {
+    for (signed_payload, code) in [
+        (vec![], "identity_invalid"),
+        (b"some-matrix-event-id".to_vec(), "identity_unavailable"),
+    ] {
         let (tx, mut stream) = connect_and_register(addr, "chan-matrix", "cred").await;
         let end =
             send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", signed_payload))
@@ -1468,10 +1465,7 @@ async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() 
         let err = end
             .error
             .expect("a matrix_event channel with no MatrixVerifier configured must be refused");
-        assert!(
-            err.message.contains("verified identity"),
-            "the refusal should name the reason: {err:?}"
-        );
+        assert_eq!(err.code, code, "{err:?}");
         assert!(
             end.text.is_empty(),
             "the turn must never have run: {:?}",
@@ -2993,7 +2987,7 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
 
     // matrix_event and signed_webhook: refused as well, decided from the scheme alone. For EACH,
     // the positive control is the same Inbound with `control = NONE`: it is not refused as a cancel,
-    // it reaches verification and fails closed there (`turn_setup_failed`: no matrix verifier is
+    // it reaches verification and fails closed there (`identity_unavailable`: no matrix verifier is
     // configured; a signed_webhook delivery without a verifiable request is refused), which is what
     // proves the cancel refusal came from the scheme and not from a broken channel.
     //
@@ -3006,9 +3000,19 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
             ("x-timestamp".to_string(), "1700000000".to_string()),
         ]),
     };
-    for (instance, payload, signed_request) in [
-        ("chan-mx-c", b"$event".to_vec(), None),
-        ("chan-sw-c", vec![], Some(captured)),
+    for (instance, payload, signed_request, verify_code) in [
+        (
+            "chan-mx-c",
+            b"$event".to_vec(),
+            None,
+            IDENTITY_UNAVAILABLE_CODE,
+        ),
+        (
+            "chan-sw-c",
+            vec![],
+            Some(captured),
+            IDENTITY_UNAVAILABLE_CODE,
+        ),
     ] {
         let (tx2, mut stream2) = connect_and_register(addr, instance, "cred").await;
         let as_message = Inbound {
@@ -3019,7 +3023,7 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
         let control_none = collect(&mut stream2, 1, 1).await.1.remove(0);
         assert_eq!(
             coded(&control_none).0,
-            SETUP_FAILED_CODE,
+            verify_code,
             "{instance}: positive control, the message reaches verification"
         );
         let flipped = Inbound {
@@ -3316,7 +3320,7 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
     let e2 = recv_end(&mut stream).await;
     assert_eq!(
         coded(&e2).0,
-        "turn_setup_failed",
+        "identity_invalid",
         "the next message of the session was sequenced after the cut-off, not held forever"
     );
     assert_ne!(e1.turn_id, e2.turn_id);
@@ -3593,4 +3597,131 @@ async fn a_replay_on_a_new_session_of_a_completed_key_gets_the_pair_and_does_not
     expect_duplicate_pair(&mut stream2, "k-reconn").await;
     assert!(no_further_message_arrives(&mut stream2, Duration::from_secs(2)).await);
     assert_eq!(user_message_count(&pool, "chan-reconn", "conv-r").await, 1);
+}
+
+// ---------- Typed identity refusal codes (#25, Decision 18) ----------
+
+/// Sends `token` on a fresh session of the oidc_jwt channel `chan` and returns the refusal code, asserting the turn never ran.
+async fn oidc_refusal_code(addr: SocketAddr, chan: &str, token: Vec<u8>) -> (String, String) {
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", token)).await;
+    assert!(
+        end.text.is_empty(),
+        "the turn must never have run: {:?}",
+        end.text
+    );
+    let err = end.error.expect("the identity must be refused");
+    (err.code, err.message)
+}
+
+#[tokio::test]
+async fn identity_refusals_carry_the_expired_invalid_and_unavailable_codes() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-id-codes", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (other_private, _) = oidc_rsa_keypair();
+    let (_jwks_server, verifier) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("ok".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (_registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+
+    // Expired: validly signed, exp well past the 60 s leeway.
+    let mut expired = oidc_good_claims("expired-subject");
+    expired.exp = oidc_now() - 3600;
+    let (code, message) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&private, "kid-a", &expired).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_expired");
+    assert!(!message.contains("expired-subject"), "{message}");
+
+    // Invalid: signed by a key the JWKS does not hold, under the published kid.
+    let (code, _) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&other_private, "kid-a", &oidc_good_claims("forged")).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_invalid", "bad signature");
+
+    // Invalid: wrong audience.
+    let mut wrong_aud = oidc_good_claims("wrong-aud");
+    wrong_aud.aud = "someone-else".to_string();
+    let (code, _) = oidc_refusal_code(
+        addr,
+        "chan-id-codes",
+        oidc_sign(&private, "kid-a", &wrong_aud).into_bytes(),
+    )
+    .await;
+    assert_eq!(code, "identity_invalid", "wrong audience");
+
+    // Disabled user: a valid token for an account an admin disabled is the same code as any other refused identity.
+    let good = oidc_sign(&private, "kid-a", &oidc_good_claims("soon-disabled"));
+    let (tx, mut stream) = connect_and_register(addr, "chan-id-codes", "cred").await;
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        test_inbound("native", good.clone().into_bytes()),
+    )
+    .await;
+    assert!(
+        end.error.is_none(),
+        "control: the active account is accepted: {:?}",
+        end.error
+    );
+    drop(tx);
+    sqlx::query(
+        r#"UPDATE "user" SET status = 'disabled'
+           WHERE id = (SELECT user_id FROM identity WHERE subject = 'soon-disabled')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (code, message) = oidc_refusal_code(addr, "chan-id-codes", good.into_bytes()).await;
+    assert_eq!(code, "identity_invalid", "disabled folds into invalid");
+    assert!(
+        !message.contains("disabled"),
+        "status must not leak: {message}"
+    );
+}
+
+#[tokio::test]
+async fn identity_unavailable_when_no_verifier_is_configured_or_the_jwks_is_unreachable() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-id-unavail", "cred").await;
+    let (private, _public) = oidc_rsa_keypair();
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("subject")).into_bytes();
+
+    // No OIDC verifier configured at all.
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![]),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    let (code, message) = oidc_refusal_code(addr, "chan-id-unavail", token.clone()).await;
+    assert_eq!(code, "identity_unavailable", "no verifier");
+    assert_eq!(
+        message,
+        "identity verification is temporarily unavailable; try again later"
+    );
+
+    // A verifier whose JWKS endpoint refuses connections.
+    let dead = Arc::new(OidcVerifier::new(
+        OIDC_ISSUER.to_string(),
+        OIDC_AUDIENCE.to_string(),
+        "http://127.0.0.1:1/jwks.json".to_string(),
+    ));
+    let (_r2, addr2) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), Some(dead)).await;
+    let (code, _) = oidc_refusal_code(addr2, "chan-id-unavail", token).await;
+    assert_eq!(code, "identity_unavailable", "JWKS unreachable");
 }

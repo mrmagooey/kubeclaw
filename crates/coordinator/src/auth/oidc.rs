@@ -42,6 +42,30 @@ const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// default that could silently change under a dependency bump.
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
+/// Why `OidcVerifier::verify` refused (issue #25). The class decides the wire code the
+/// adapter sees; the text is operator-log detail only and never contains the token.
+#[derive(Debug)]
+pub enum OidcVerifyError {
+    /// The token was well formed and signed correctly but `exp` has passed.
+    Expired(String),
+    /// The token itself is bad: malformed, no/unknown `kid`, bad signature, wrong
+    /// `iss`/`aud`, missing required claims.
+    Invalid(String),
+    /// Verification could not be attempted or finished: the JWKS fetch failed or timed out,
+    /// or the key set held an unusable key. Not the token holder's fault.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for OidcVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Expired(m) | Self::Invalid(m) | Self::Unavailable(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for OidcVerifyError {}
+
 /// A verified OIDC ID token's claims, in this system's own vocabulary.
 /// Field names deliberately match
 /// `kubeclaw_store::identity::VerifiedOidcIdentity` (`issuer`, `subject`,
@@ -104,16 +128,17 @@ impl OidcVerifier {
     /// signature, expiry, wrong issuer, wrong audience. Every error below
     /// describes *why* verification failed -- never the token itself, which
     /// must never be logged.
-    pub async fn verify(&self, id_token: &str) -> anyhow::Result<OidcClaims> {
+    pub async fn verify(&self, id_token: &str) -> Result<OidcClaims, OidcVerifyError> {
         let header = jsonwebtoken::decode_header(id_token)
-            .map_err(|e| anyhow::anyhow!("decoding token header: {e}"))?;
+            .map_err(|e| OidcVerifyError::Invalid(format!("decoding token header: {e}")))?;
         let kid = header
             .kid
-            .ok_or_else(|| anyhow::anyhow!("token header carries no kid"))?;
+            .ok_or_else(|| OidcVerifyError::Invalid("token header carries no kid".to_string()))?;
 
         let jwk = self.key_for(&kid).await?;
-        let decoding_key = DecodingKey::from_jwk(&jwk)
-            .map_err(|e| anyhow::anyhow!("building a decoding key for kid {kid}: {e}"))?;
+        let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|e| {
+            OidcVerifyError::Unavailable(format!("building a decoding key for kid {kid}: {e}"))
+        })?;
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
@@ -127,7 +152,15 @@ impl OidcVerifier {
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
 
         let data = jsonwebtoken::decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
-            .map_err(|e| anyhow::anyhow!("token verification failed: {e}"))?;
+            .map_err(|e| {
+                let msg = format!("token verification failed: {e}");
+                match e.kind() {
+                    jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
+                        OidcVerifyError::Expired(msg)
+                    }
+                    _ => OidcVerifyError::Invalid(msg),
+                }
+            })?;
 
         Ok(OidcClaims {
             issuer: data.claims.iss,
@@ -144,7 +177,7 @@ impl OidcVerifier {
     /// on every failure is exactly the drift a M2b capability shipped and
     /// review caught: it would let a caller holding a bad-but-known-kid
     /// token force a broker round trip on every single attempt.
-    async fn key_for(&self, kid: &str) -> anyhow::Result<Jwk> {
+    async fn key_for(&self, kid: &str) -> Result<Jwk, OidcVerifyError> {
         {
             let cached = self.jwks.read().await;
             if let Some(set) = cached.as_ref() {
@@ -157,19 +190,23 @@ impl OidcVerifier {
         let fresh = self.fetch_jwks().await?;
         let found = fresh.find(kid).cloned();
         *self.jwks.write().await = Some(fresh);
-        found.ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))
+        found.ok_or_else(|| OidcVerifyError::Invalid(format!("unknown signing key id: {kid}")))
     }
 
-    async fn fetch_jwks(&self) -> anyhow::Result<JwkSet> {
+    async fn fetch_jwks(&self) -> Result<JwkSet, OidcVerifyError> {
         self.http
             .get(&self.broker_jwks_url)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("fetching JWKS through the broker: {e}"))?
+            .map_err(|e| {
+                OidcVerifyError::Unavailable(format!("fetching JWKS through the broker: {e}"))
+            })?
             .error_for_status()
-            .map_err(|e| anyhow::anyhow!("broker rejected the JWKS fetch: {e}"))?
+            .map_err(|e| {
+                OidcVerifyError::Unavailable(format!("broker rejected the JWKS fetch: {e}"))
+            })?
             .json::<JwkSet>()
             .await
-            .map_err(|e| anyhow::anyhow!("parsing JWKS response: {e}"))
+            .map_err(|e| OidcVerifyError::Unavailable(format!("parsing JWKS response: {e}")))
     }
 }

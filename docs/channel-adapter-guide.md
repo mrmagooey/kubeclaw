@@ -301,7 +301,10 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | code | meaning | render |
   |---|---|---|
   | `turn_error` | the turn failed (message is user-safe) | yes |
-  | `turn_setup_failed` | verification, dedupe store or conversation failed | yes |
+  | `turn_setup_failed` | the conversation store failed, or setting up the turn took too long (30 s) | yes |
+  | `identity_expired` | the identity token's `exp` has passed. Ask the user to sign in again, then resend | yes |
+  | `identity_invalid` | the identity was refused: bad signature, wrong issuer or audience, missing claims, unknown key, a rejected signed webhook or Matrix event, an unknown or unlinked account, or a disabled account (deliberately not distinguished, so account status never leaks). Do not retry the same credential; signing in again may help | yes |
+  | `identity_unavailable` | the operator side could not verify: no verifier configured for this channel's scheme, the key set or verify endpoint was unreachable or timed out, or the identity/dedupe store failed. The user did nothing wrong: retry later; do **not** force a re-login | yes |
   | `conversation_busy` | the conversation's queue is full (8 waiting) or you already have 4 waiting; try again shortly (one user-facing text for both reasons) | yes |
   | `turn_cancelled` | this message's turn was cancelled (running or queued) | yes |
   | `turn_timed_out` | the turn exceeded the install's time limit and was stopped | yes |
@@ -316,7 +319,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
 `native_identity` and `conversation_ref` are as for a message. CANCEL is only honoured on `none`
 channels, and there `signed_payload` MUST stay empty: a `none` channel refuses any message carrying
-one (`turn_setup_failed`), a CANCEL included. Old adapters never set the field and behave exactly as before.
+one (`identity_invalid`), a CANCEL included. Old adapters never set the field and behave exactly as before.
 Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
 not ignored.
 

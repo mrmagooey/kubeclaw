@@ -470,7 +470,7 @@ async fn a_mismatching_homeserver_event_is_rejected_with_no_turn_and_no_dedupe_r
             .error
             .unwrap_or_else(|| panic!("{label}: a mismatching event must be refused"));
         assert_eq!(
-            err.message, "verification failed",
+            err.message, "identity could not be verified",
             "{label}: the refusal should name a verification failure"
         );
         assert!(
@@ -520,7 +520,7 @@ async fn a_404_event_fetch_is_rejected() {
     let err = end
         .error
         .expect("a 404 event fetch must be refused, not silently pass");
-    assert_eq!(err.message, "verification failed");
+    assert_eq!(err.message, "identity could not be verified");
     assert!(end.text.is_empty(), "the turn must never have run");
 
     let seen = dedupe_row_count(&pool, chan, event_id).await;
@@ -565,7 +565,7 @@ async fn an_inbound_with_a_dot_dot_conversation_ref_is_rejected_with_no_turn() {
     let err = end
         .error
         .expect("a dot-segment conversation_ref must be refused");
-    assert_eq!(err.message, "verification failed");
+    assert_eq!(err.message, "identity could not be verified");
     assert!(end.text.is_empty(), "the turn must never have run");
 
     assert_eq!(
@@ -623,7 +623,7 @@ async fn forged_then_genuine_delivery_of_the_same_event_still_runs_the_genuine_t
             send_inbound_and_await_end(&tx, &mut stream, matrix_inbound(event_id, "k-forged"))
                 .await;
         let err = end.error.expect("the forged delivery must be refused");
-        assert_eq!(err.message, "verification failed");
+        assert_eq!(err.message, "identity could not be verified");
         assert!(end.text.is_empty());
         drop(tx);
     }
@@ -795,8 +795,9 @@ async fn a_matrix_event_channel_with_no_verifier_configured_is_rejected() {
     let err = end
         .error
         .expect("a matrix_event channel with no verifier configured must be refused");
+    assert_eq!(err.code, "identity_unavailable", "{err:?}");
     assert!(
-        err.message.contains("verified identity"),
+        err.message.contains("temporarily unavailable"),
         "the refusal should name the reason: {err:?}"
     );
     assert!(end.text.is_empty(), "the turn must never have run");
