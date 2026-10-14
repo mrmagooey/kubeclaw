@@ -3448,13 +3448,19 @@ async fn an_instance_override_jwks_redirect_is_not_followed() {
         .respond_with(ResponseTemplate::new(302).insert_header("location", real.as_str()))
         .mount(&redirector)
         .await;
-    set_instance_oidc(
-        &pool,
-        "chan-redir",
-        &format!("{}/redir.json", redirector.uri()),
-    )
-    .await;
-    set_instance_oidc(&pool, "chan-direct", &real).await;
+    // A unique audience keeps this test's cached verifiers distinct from other tests': the
+    // process-wide cache is keyed by (issuer, audience, jwks_url) and mock ports get reused.
+    for (id, url) in [
+        ("chan-redir", format!("{}/redir.json", redirector.uri())),
+        ("chan-direct", real.clone()),
+    ] {
+        sqlx::query("UPDATE channel_instance SET oidc = $2 WHERE id = $1")
+            .bind(id)
+            .bind(serde_json::json!({"issuer": OIDC_ISSUER, "audience": "tenant-redir", "jwks_url": url}))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let script = || {
         vec![
             kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
