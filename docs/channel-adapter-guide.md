@@ -548,3 +548,38 @@ user. You do not implement the command; you only have to make these things true:
 The reference implementation is `reference/channel-matrix` (an `m.room.redaction` through the `matrix-client` broker entry; the
 bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
+
+## 15. Transcript ownership and `History`
+
+**The coordinator owns the transcript.** The conversation the model sees (its user and assistant messages, tool calls and
+results, summaries) lives in the coordinator's database, keyed by `(instance, conversation_ref)`. An adapter may cache what it
+relays (a UI needs to render fast), but its copy is a cache: when they differ, `History` is the source of truth. An adapter
+that keeps nothing durable (a pod with no volume) loses nothing by restarting; it re-reads `History`.
+
+`rpc History(HistoryRequest) returns (HistoryResponse)` is a unary call on the same `ChannelService`:
+
+- **Auth.** Two metadata headers, both required: `x-kubeclaw-channel-credential` (the instance's credential, as for `Session`) and
+  `x-kubeclaw-channel-instance` (the instance id the credential belongs to; a credential only means something for its own instance).
+  Either missing, or a credential that does not match that instance, is `UNAUTHENTICATED`.
+- **Scope.** Only that instance's conversations. `conversation_ref` is the value you send on `Inbound`. A conversation that does not
+  exist for your instance and one that belongs to another instance both answer `NOT_FOUND` with the same text, so existence of
+  other instances' conversations cannot be probed.
+- **Content.** User and assistant messages only (`role` is `"user"` or `"assistant"`). Tool calls and results, summaries and
+  assistant steps that only called tools are never returned. `text` is what the user sent or was shown; `ts` is Unix milliseconds on
+  the coordinator's clock; `attachments` are the user's `AttachmentRef`s (fetch bytes from the blob listener as for any
+  attachment). `native_identity` is the sender's `Inbound.native_identity` exactly as you supplied it (empty for assistant messages,
+  for turns no user message started, such as schedules, and for messages stored before this field existed). It is adapter-supplied
+  and on an unverified channel not a proof of who wrote it.
+- **Order and paging.** Within a page messages are oldest first; pages walk backwards. The first call leaves `before` empty and
+  returns the newest `limit` messages. If older messages remain, `next_before` is an opaque cursor: pass it as `before` to get the
+  next older page. `next_before` is empty when there are no older messages. Do not parse a cursor.
+- **Limit.** `limit` 0 means 50; more than 200 is clamped to 200 (never an error). A `before` this service did not issue is
+  `INVALID_ARGUMENT`.
+
+Deletion of a conversation or message is not supported yet: there is no rpc and no admin route for it today, and `History` will keep
+returning what was stored. If your platform promises users that deleting a chat deletes their data, do not make that promise on
+the coordinator's behalf.
+
+The reference `channel-http` adapter exposes `GET /history?conversation=<ref>&before=&limit=` as a **test vehicle** for the e2e
+suite. It is unauthenticated (it answers any caller with the instance's transcripts); do not expose it to untrusted peers and do
+not copy it.

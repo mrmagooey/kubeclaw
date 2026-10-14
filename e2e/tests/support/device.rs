@@ -387,8 +387,18 @@ impl DeviceEnv {
     /// Links `aci` to `DEVICE_USER` on the device instance, optionally pinning a fingerprint (operator path).
     pub fn link_aci(&self, aci: &str, fingerprint: Option<&str>) -> Result<()> {
         let provider = format!("channel:{DEVICE_INSTANCE}");
-        let mut args = vec!["link-identity", "--provider", &provider, "--subject", aci, "--username", DEVICE_USER];
-        if let Some(fp) = fingerprint { args.extend(["--fingerprint", fp]); }
+        let mut args = vec![
+            "link-identity",
+            "--provider",
+            &provider,
+            "--subject",
+            aci,
+            "--username",
+            DEVICE_USER,
+        ];
+        if let Some(fp) = fingerprint {
+            args.extend(["--fingerprint", fp]);
+        }
         self.admin_cli(&args).map(|_| ())
     }
     pub fn unlink_aci(&self, aci: &str) {
@@ -396,8 +406,18 @@ impl DeviceEnv {
         let _ = self.admin_cli(&["unlink-identity", "--provider", &provider, "--subject", aci]);
     }
 }
-pub fn fresh_aci() -> String { uuid_like(&unique("aci")) }
-fn uuid_like(seed: &str) -> String { format!("0b1c2d3e-{:04x}-4000-8000-{:012x}", std::process::id() & 0xffff, seed.bytes().fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)) & 0xffff_ffff_ffff) }
+pub fn fresh_aci() -> String {
+    uuid_like(&unique("aci"))
+}
+fn uuid_like(seed: &str) -> String {
+    format!(
+        "0b1c2d3e-{:04x}-4000-8000-{:012x}",
+        std::process::id() & 0xffff,
+        seed.bytes()
+            .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64))
+            & 0xffff_ffff_ffff
+    )
+}
 
 /// Deletes this run's link codes on creation and on drop: `MAX_ISSUED_PER_HOUR` counts RETAINED rows and the OIDC principal and its rows
 /// survive between runs, so a second run within the hour would otherwise get RateLimited (or hit the live-code cap).
@@ -417,7 +437,14 @@ impl Drop for LinkCodeCleanup {
 /// A logged-in OIDC web session whose JIT-provisioned principal holds `grants` (on the user AND the web channel's ceiling).
 pub fn oidc_web_requester(grants: &[&str]) -> Result<(OidcWebSession, String, LinkCodeCleanup)> {
     let cleanup = LinkCodeCleanup::new()?;
-    let web_cred = seed_e2e_fixture_with_capability_and_type("web-e2e", "web", "web-native-unused", &[], &[], &[])?;
+    let web_cred = seed_e2e_fixture_with_capability_and_type(
+        "web-e2e",
+        "web",
+        "web-native-unused",
+        &[],
+        &[],
+        &[],
+    )?;
     psql_scalar("INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']")?;
     let session = start_oidc_web_session(&web_cred, &unique("conv-lc-web"))?;
     session.say("hello", &unique("lc-jit"))?; // JIT-provisions the OIDC principal

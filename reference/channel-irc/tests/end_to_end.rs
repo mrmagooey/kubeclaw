@@ -65,6 +65,15 @@ struct FakeCoordinator {
 impl ChannelService for FakeCoordinator {
     type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
 
+    async fn history(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::HistoryResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "History is not part of this fake",
+        ))
+    }
+
     async fn session(
         &self,
         request: Request<Streaming<ChannelMsg>>,
@@ -328,6 +337,16 @@ async fn a_403_tunnel_rejection_logs_the_remint_message_and_backs_off_slowly() {
     #[tonic::async_trait]
     impl ChannelService for NoopCoordinator {
         type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
+
+        async fn history(
+            &self,
+            _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
+        ) -> Result<tonic::Response<kubeclaw_proto::channel::HistoryResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "History is not part of this fake",
+            ))
+        }
         async fn session(
             &self,
             _request: Request<Streaming<ChannelMsg>>,
@@ -424,6 +443,16 @@ async fn an_untrusted_cert_fails_the_handshake_and_the_adapter_never_reaches_aut
     #[tonic::async_trait]
     impl ChannelService for NoopCoordinator {
         type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
+
+        async fn history(
+            &self,
+            _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
+        ) -> Result<tonic::Response<kubeclaw_proto::channel::HistoryResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "History is not part of this fake",
+            ))
+        }
         async fn session(
             &self,
             _request: Request<Streaming<ChannelMsg>>,

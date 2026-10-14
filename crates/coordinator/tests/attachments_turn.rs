@@ -154,6 +154,7 @@ fn test_ctx(
     turn_id: &str,
 ) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation,
         principal,

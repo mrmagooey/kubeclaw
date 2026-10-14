@@ -3739,3 +3739,330 @@ async fn identity_unavailable_when_no_verifier_is_configured_or_the_jwks_is_unre
     let (code, _) = oidc_refusal_code(addr2, "chan-id-unavail", token).await;
     assert_eq!(code, "identity_unavailable", "JWKS unreachable");
 }
+
+// ---------- History rpc (issue #9) ----------
+
+use kubeclaw_proto::channel::{HistoryRequest, HistoryResponse};
+
+fn history_request(
+    instance: Option<&str>,
+    credential: Option<&str>,
+    conversation: &str,
+    before: &str,
+    limit: u32,
+) -> Request<HistoryRequest> {
+    let mut req = Request::new(HistoryRequest {
+        conversation_ref: conversation.to_string(),
+        before: before.to_string(),
+        limit,
+    });
+    if let Some(i) = instance {
+        req.metadata_mut().insert(
+            kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
+            MetadataValue::try_from(i).unwrap(),
+        );
+    }
+    if let Some(c) = credential {
+        req.metadata_mut()
+            .insert(CRED_HEADER, MetadataValue::try_from(c).unwrap());
+    }
+    req
+}
+
+async fn history_client(addr: SocketAddr) -> ChannelServiceClient<tonic::transport::Channel> {
+    ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
+}
+
+/// Seeds `n` alternating user/assistant rows (user text `u<i>`, assistant text `a<i>`) into `(instance, conv)`.
+async fn seed_transcript(pool: &PgPool, instance: &str, conv: &str, n: usize) {
+    use kubeclaw_store::conversation::{append_message, append_message_from};
+    let id = kubeclaw_store::conversation::load_or_create_conversation(pool, instance, conv)
+        .await
+        .unwrap();
+    for i in 0..n {
+        append_message_from(
+            pool,
+            id,
+            "user",
+            &serde_json::json!(format!("u{i}")),
+            None,
+            Some("alice-native"),
+        )
+        .await
+        .unwrap();
+        append_message(
+            pool,
+            id,
+            "assistant",
+            &serde_json::json!([{"type": "text", "text": format!("a{i}")}]),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn texts(r: &HistoryResponse) -> Vec<&str> {
+    r.messages.iter().map(|m| m.text.as_str()).collect()
+}
+
+#[tokio::test]
+async fn history_returns_the_transcript_oldest_first_and_pages_backwards() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-h", "cred-h").await;
+    seed_transcript(&pool, "chan-h", "conv-h", 3).await; // u0 a0 u1 a1 u2 a2
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+
+    let p1 = client
+        .history(history_request(
+            Some("chan-h"),
+            Some("cred-h"),
+            "conv-h",
+            "",
+            4,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        texts(&p1),
+        ["u1", "a1", "u2", "a2"],
+        "newest page, oldest first within it"
+    );
+    assert!(!p1.next_before.is_empty());
+    assert_eq!(p1.messages[0].role, "user");
+    assert_eq!(p1.messages[0].native_identity, "alice-native");
+    assert_eq!(p1.messages[1].role, "assistant");
+    assert_eq!(p1.messages[1].native_identity, "");
+    assert!(p1.messages[0].ts > 1_600_000_000_000, "ts is Unix ms");
+
+    let p2 = client
+        .history(history_request(
+            Some("chan-h"),
+            Some("cred-h"),
+            "conv-h",
+            &p1.next_before,
+            4,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&p2), ["u0", "a0"]);
+    assert_eq!(p2.next_before, "", "no older messages remain");
+}
+
+#[tokio::test]
+async fn history_excludes_tool_rows_and_tool_call_only_assistant_rows() {
+    use kubeclaw_store::conversation::append_message;
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-x", "cred-x").await;
+    let id = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan-x", "conv-x")
+        .await
+        .unwrap();
+    append_message(&pool, id, "user", &serde_json::json!("question"), None)
+        .await
+        .unwrap();
+    append_message(
+        &pool,
+        id,
+        "assistant",
+        &serde_json::json!([{"type": "tool_use", "id": "t1", "name": "n", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    append_message(
+        &pool,
+        id,
+        "tool",
+        &serde_json::json!([{"type": "tool_result", "tool_use_id": "t1", "content": "SECRET-TOOL-OUTPUT"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    // A tool row whose content happens to be text must still never be returned: the exclusion is by role, not by shape.
+    append_message(
+        &pool,
+        id,
+        "tool",
+        &serde_json::json!("SECRET-TOOL-TEXT"),
+        None,
+    )
+    .await
+    .unwrap();
+    append_message(
+        &pool,
+        id,
+        "assistant",
+        &serde_json::json!([
+            {"type": "text", "text": "answer"},
+            {"type": "tool_use", "id": "t2", "name": "n", "input": {"k": "SECRET-ARGS"}}
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let r = history_client(addr)
+        .await
+        .history(history_request(
+            Some("chan-x"),
+            Some("cred-x"),
+            "conv-x",
+            "",
+            0,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&r), ["question", "answer"]);
+    assert!(!format!("{r:?}").contains("SECRET"));
+}
+
+#[tokio::test]
+async fn history_of_another_instances_or_an_unknown_conversation_is_the_same_not_found() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-a", "cred-a").await;
+    insert_channel(&pool, "chan-b", "cred-b").await;
+    seed_transcript(&pool, "chan-b", "shared-ref", 1).await;
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    let cross = client
+        .history(history_request(
+            Some("chan-a"),
+            Some("cred-a"),
+            "shared-ref",
+            "",
+            0,
+        ))
+        .await
+        .unwrap_err();
+    let unknown = client
+        .history(history_request(
+            Some("chan-a"),
+            Some("cred-a"),
+            "nope",
+            "",
+            0,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(cross.code(), tonic::Code::NotFound);
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    assert_eq!(cross.message(), unknown.message(), "no existence oracle");
+    // Positive control: the owner can read it.
+    let ok = client
+        .history(history_request(
+            Some("chan-b"),
+            Some("cred-b"),
+            "shared-ref",
+            "",
+            0,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&ok), ["u0", "a0"]);
+}
+
+#[tokio::test]
+async fn history_requires_the_instance_and_a_matching_credential() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-a", "cred-a").await;
+    insert_channel(&pool, "chan-b", "cred-b").await;
+    seed_transcript(&pool, "chan-a", "c", 1).await;
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    for (label, req) in [
+        (
+            "wrong credential",
+            history_request(Some("chan-a"), Some("nope"), "c", "", 0),
+        ),
+        // B's valid credential presented for A's instance.
+        (
+            "another instance's credential",
+            history_request(Some("chan-a"), Some("cred-b"), "c", "", 0),
+        ),
+        (
+            "no instance",
+            history_request(None, Some("cred-a"), "c", "", 0),
+        ),
+        (
+            "no credential",
+            history_request(Some("chan-a"), None, "c", "", 0),
+        ),
+        (
+            "unknown instance",
+            history_request(Some("ghost"), Some("cred-a"), "c", "", 0),
+        ),
+    ] {
+        let e = client.history(req).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn history_limit_defaults_to_50_clamps_to_200_and_a_bad_cursor_is_invalid() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-l", "cred-l").await;
+    seed_transcript(&pool, "chan-l", "c", 130).await; // 260 rows
+    let (_r, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    let n = |limit| {
+        let req = history_request(Some("chan-l"), Some("cred-l"), "c", "", limit);
+        let mut c = client.clone();
+        async move { c.history(req).await.unwrap().into_inner().messages.len() }
+    };
+    assert_eq!(n(0).await, 50);
+    assert_eq!(n(7).await, 7);
+    assert_eq!(n(200).await, 200);
+    assert_eq!(n(100_000).await, 200, "clamped, not an error");
+    let e = client
+        .history(history_request(
+            Some("chan-l"),
+            Some("cred-l"),
+            "c",
+            "garbage",
+            0,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn a_real_turn_is_readable_via_history_with_the_senders_native_identity() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-t", "cred-t").await;
+    link_identity_with_grants(&pool, "chan-t", "alice-native", &[]).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello alice".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (_r, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-t", "cred-t").await;
+    let end =
+        send_inbound_and_await_end(&tx, &mut stream, test_inbound("alice-native", vec![])).await;
+    assert_eq!(end.text, "hello alice");
+    let r = history_client(addr)
+        .await
+        .history(history_request(
+            Some("chan-t"),
+            Some("cred-t"),
+            "conv-1",
+            "",
+            0,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(texts(&r), ["hi there", "hello alice"]);
+    assert_eq!(r.messages[0].native_identity, "alice-native");
+    assert_eq!(r.messages[1].native_identity, "");
+    drop(tx);
+}

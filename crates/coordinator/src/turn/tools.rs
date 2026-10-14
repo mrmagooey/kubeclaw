@@ -704,6 +704,7 @@ mod d0_tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            native_identity: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
             principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),

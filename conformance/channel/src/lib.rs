@@ -310,6 +310,15 @@ type SessionStream = Pin<Box<dyn Stream<Item = Result<CoordinatorMsg, Status>> +
 impl ChannelService for FakeCoordinator {
     type SessionStream = SessionStream;
 
+    async fn history(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::HistoryResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "History is not part of this fake",
+        ))
+    }
+
     async fn session(
         &self,
         request: Request<Streaming<ChannelMsg>>,

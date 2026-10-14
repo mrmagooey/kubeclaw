@@ -1357,16 +1357,18 @@ impl PortForward {
         let local_port = free_port();
         let mut cmd = kubectl_cmd();
         cmd.args([
-                "port-forward",
-                "-n",
-                namespace,
-                &format!("svc/{service}"),
-                &format!("{local_port}:{remote_port}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            "port-forward",
+            "-n",
+            namespace,
+            &format!("svc/{service}"),
+            &format!("{local_port}:{remote_port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
         close_inherited_fds_on_exec(&mut cmd);
-        let child = cmd.spawn().context("failed to spawn kubectl port-forward")?;
+        let child = cmd
+            .spawn()
+            .context("failed to spawn kubectl port-forward")?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if std::net::TcpStream::connect(("127.0.0.1", local_port)).is_ok() {
@@ -1393,7 +1395,12 @@ fn close_inherited_fds_on_exec(cmd: &mut Command) {
     // (ENOSYS) is ignored: the child then simply inherits the fds, as before.
     unsafe {
         cmd.pre_exec(|| {
-            libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC);
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
             Ok(())
         });
     }
@@ -2527,7 +2534,14 @@ pub fn turn_control_configured(session: &AdminSession) -> Result<()> {
 /// Fails fast with the instruction when the cluster predates G5c: the coordinator lacks `KUBECLAW_BACKGROUND_JOBS_MAX=4` (the
 /// overlay is applied only at cluster-up), its Role cannot `patch` jobs, or `tool-slow:e2e` was never built.
 pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
-    let env = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[*].name}"])?;
+    let env = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[*].name}",
+    ])?;
     let max = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_BACKGROUND_JOBS_MAX\")].value}"])?;
     ensure!(
         max.trim() == "4",
@@ -2538,13 +2552,30 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
         "PRECONDITION: the coordinator has no KUBECLAW_BACKGROUND_JOBS_MAX: this cluster predates G5c -- rebuild and re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`) (env names seen: {env})"
     );
     // `kubectl auth can-i` exits 1 for "no": an Err here is the same finding.
-    let can = kubectl(&["-n", NAMESPACE, "auth", "can-i", "patch", "jobs.batch", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    let can = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "auth",
+        "can-i",
+        "patch",
+        "jobs.batch",
+        &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator"),
+    ])
+    .unwrap_or_default();
     ensure!(
         can.trim() == "yes",
         "PRECONDITION: the coordinator ServiceAccount cannot patch jobs (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
     );
     let inspect = Command::new("timeout")
-        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
+        .args([
+            "60",
+            "minikube",
+            "-p",
+            "kubeclaw-v2",
+            "ssh",
+            "--",
+            "docker image inspect tool-slow:e2e --format ok",
+        ])
         .output()
         .context("running `minikube ssh` to look for tool-slow:e2e")?;
     ensure!(
@@ -2752,34 +2783,65 @@ impl AdminSession {
 
 /// `POST http://127.0.0.1:<broker_local_port>/kubeclaw-gateway/v1/service-token` with `{"token": <sa_token>}` through a
 /// port-forward to the BROKER (workloads reach the gateway only through its passthrough route). Status and parsed body.
-pub fn exchange_via_broker(broker_local_port: u16, sa_token: &str) -> Result<(u16, serde_json::Value)> {
+pub fn exchange_via_broker(
+    broker_local_port: u16,
+    sa_token: &str,
+) -> Result<(u16, serde_json::Value)> {
     let resp = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{broker_local_port}/kubeclaw-gateway/v1/service-token"))
+        .post(format!(
+            "http://127.0.0.1:{broker_local_port}/kubeclaw-gateway/v1/service-token"
+        ))
         .json(&serde_json::json!({ "token": sa_token }))
         .timeout(Duration::from_secs(30))
         .send()
         .context("POST /v1/service-token through the broker's kubeclaw-gateway route")?;
     let status = resp.status().as_u16();
     let text = resp.text().context("reading the exchange response body")?;
-    Ok((status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)))
+    Ok((
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    ))
 }
 
 /// Fails fast with the instruction when the cluster predates G6a (the overlay and the images are applied only at
 /// cluster-up): the coordinator's `system:auth-delegator` binding, the `coordinator-egress` capability-namespace peer,
 /// the exchange route on the DEPLOYED coordinator image and the `capability-external:e2e` image.
 pub fn workload_identity_configured() -> Result<()> {
-    let can = kubectl(&["auth", "can-i", "create", "tokenreviews.authentication.k8s.io", &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator")]).unwrap_or_default();
+    let can = kubectl(&[
+        "auth",
+        "can-i",
+        "create",
+        "tokenreviews.authentication.k8s.io",
+        &format!("--as=system:serviceaccount:{NAMESPACE}:coordinator"),
+    ])
+    .unwrap_or_default();
     ensure!(
         can.trim() == "yes",
         "PRECONDITION: the coordinator ServiceAccount cannot create tokenreviews (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
     );
-    let egress = kubectl(&["-n", NAMESPACE, "get", "networkpolicy", "coordinator-egress", "-o", "json"])?;
+    let egress = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "networkpolicy",
+        "coordinator-egress",
+        "-o",
+        "json",
+    ])?;
     ensure!(
         egress.contains("kubeclaw.io/capability-namespace"),
         "PRECONDITION: coordinator-egress has no capability-namespace peer: this cluster predates G6a -- `cd e2e && ./cluster-up.sh`"
     );
     let inspect = Command::new("timeout")
-        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect capability-external:e2e --format ok"])
+        .args([
+            "60",
+            "minikube",
+            "-p",
+            "kubeclaw-v2",
+            "ssh",
+            "--",
+            "docker image inspect capability-external:e2e --format ok",
+        ])
         .output()
         .context("running `minikube ssh` to look for capability-external:e2e")?;
     ensure!(
@@ -2788,10 +2850,13 @@ pub fn workload_identity_configured() -> Result<()> {
     );
     // The deployed coordinator serves the route: GET through the broker is the gateway's 405, a stale image's is a 404.
     let pf = PortForward::start("broker", 8443)?;
-    let status = reqwest::blocking::get(format!("http://127.0.0.1:{}/kubeclaw-gateway/v1/service-token", pf.local_port))
-        .context("GET /v1/service-token through the broker")?
-        .status()
-        .as_u16();
+    let status = reqwest::blocking::get(format!(
+        "http://127.0.0.1:{}/kubeclaw-gateway/v1/service-token",
+        pf.local_port
+    ))
+    .context("GET /v1/service-token through the broker")?
+    .status()
+    .as_u16();
     ensure!(
         status == 405,
         "PRECONDITION: GET /kubeclaw-gateway/v1/service-token answered {status}, want 405: the deployed coordinator image predates G6a -- `cd e2e && ./cluster-up.sh`"
@@ -2852,7 +2917,16 @@ pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
         !needle.is_empty() && !needle.contains('\''),
         "the needle must be non-empty and free of single quotes"
     );
-    let pod = kubectl(&["get", "pod", "-n", NAMESPACE, "-l", "app=postgres", "-o", "jsonpath={.items[0].metadata.name}"])?;
+    let pod = kubectl(&[
+        "get",
+        "pod",
+        "-n",
+        NAMESPACE,
+        "-l",
+        "app=postgres",
+        "-o",
+        "jsonpath={.items[0].metadata.name}",
+    ])?;
     let pod = pod.trim().to_string();
     ensure!(!pod.is_empty(), "no postgres pod found in {NAMESPACE}");
     let script = format!(
@@ -2867,8 +2941,14 @@ pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
             .with_context(|| format!("pg_dump probe produced no {name} line: {out:?}"))
     };
     let (size, count) = (field("SIZE=")?, field("COUNT=")?);
-    ensure!(size > 10_000, "the pg_dump is only {size} bytes; the absence check would be vacuous");
-    ensure!(count == 0, "the value occurs {count} time(s) in a pg_dump of the e2e database");
+    ensure!(
+        size > 10_000,
+        "the pg_dump is only {size} bytes; the absence check would be vacuous"
+    );
+    ensure!(
+        count == 0,
+        "the value occurs {count} time(s) in a pg_dump of the e2e database"
+    );
     Ok(())
 }
 
@@ -2876,7 +2956,10 @@ pub fn assert_absent_from_postgres(needle: &str) -> Result<()> {
 pub fn assert_absent_from_logs(needle: &str, deployments: &[&str]) -> Result<()> {
     for d in deployments {
         let logs = deployment_logs(d)?;
-        ensure!(!logs.trim().is_empty(), "deployment/{d} has an empty log; the absence check would be vacuous");
+        ensure!(
+            !logs.trim().is_empty(),
+            "deployment/{d} has an empty log; the absence check would be vacuous"
+        );
         ensure!(!logs.contains(needle), "deployment/{d} logged the value");
     }
     Ok(())

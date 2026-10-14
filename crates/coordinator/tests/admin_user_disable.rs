@@ -747,6 +747,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     let sink = Arc::new(RecordingSink::default());
     let deps = turn_deps(pool.clone(), FakeLlm::scripted(vec![]), sink.clone());
     let ctx = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: conv,
         principal: alice,
@@ -793,6 +794,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     ]]);
     let deps2 = turn_deps(pool.clone(), llm, sink2.clone());
     let ctx2 = TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: conv,
         principal: alice,

@@ -2,6 +2,7 @@ pub mod auth;
 mod device;
 pub(crate) use device::valid_native;
 pub mod gate;
+pub mod history;
 pub mod registry;
 pub mod sink;
 
@@ -13,7 +14,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, AttachmentRef,
-    ChannelMsg, Control, CoordinatorMsg, Inbound, Limits, Registered,
+    ChannelMsg, Control, CoordinatorMsg, HistoryRequest, HistoryResponse, Inbound, Limits,
+    Registered,
 };
 use registry::ConnectionRegistry;
 use sink::RegistryOutboundSink;
@@ -210,6 +212,13 @@ impl ChannelService for ChannelServiceImpl {
             self.secret_chat.clone(),
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn history(
+        &self,
+        request: Request<HistoryRequest>,
+    ) -> Result<Response<HistoryResponse>, Status> {
+        history::history(&self.deps.pool, request).await
     }
 }
 
@@ -875,6 +884,8 @@ struct Accepted {
     weak_sender: Option<String>,
     /// Spec 5.1: the admitting Inbound's conversation was DIRECT as the adapter declared it. Becomes `TurnContext::origin`.
     direct: bool,
+    /// The Inbound's `native_identity` verbatim; becomes `TurnContext::native_identity` (what `History` reports).
+    native_identity: String,
 }
 
 impl Admit {
@@ -1077,6 +1088,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         attachments: inbound.attachments.clone(),
         weak_sender: verified.weak_sender,
         direct: origin_for_conversation_kind(inbound.conversation_kind).direct,
+        native_identity: inbound.native_identity.clone(),
     })
 }
 
@@ -1721,6 +1733,7 @@ async fn run_accepted(
         channel_instance: instance_id.to_string(),
         conversation_ref,
         turn_id: TurnId(turn_id.to_string()),
+        native_identity: Some(m.native_identity),
     };
     if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
         // `run_turn` only returns Err if its own terminal `send_end` failed to send.

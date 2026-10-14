@@ -5,6 +5,42 @@ service ChannelService {
   // Named Session, not Connect: tonic generates a `connect(dst)` client
   // constructor, and an rpc named Connect collides with it (E0592).
   rpc Session(stream ChannelMsg) returns (stream CoordinatorMsg);
+
+  // Reads one of this instance's conversation transcripts (user and assistant messages only). Unary. Metadata:
+  // `x-kubeclaw-channel-credential` AND `x-kubeclaw-channel-instance` (the instance the credential belongs to);
+  // either missing or not matching -> UNAUTHENTICATED. A conversation that does not exist for this instance, or that
+  // belongs to another instance, -> NOT_FOUND (the same status, so existence is not an oracle).
+  rpc History(HistoryRequest) returns (HistoryResponse);
+}
+
+message HistoryRequest {
+  // The adapter's own conversation_ref, as sent on `Inbound`.
+  string conversation_ref = 1;
+  // Opaque cursor: the `next_before` of a previous response. Empty = start from the newest message.
+  string before = 2;
+  // Page size. 0 = 50 (default); above 200 is clamped to 200.
+  uint32 limit = 3;
+}
+
+message HistoryResponse {
+  // Oldest first within the page. Pages walk backwards in time via `before`.
+  repeated HistoryMessage messages = 1;
+  // Pass as `before` for the next older page; empty when there are no older messages.
+  string next_before = 2;
+}
+
+message HistoryMessage {
+  // Stable per message; opaque to the adapter.
+  string id = 1;
+  // "user" or "assistant".
+  string role = 2;
+  string text = 3;
+  // Unix epoch milliseconds, on the coordinator's clock.
+  int64 ts = 4;
+  // User messages: the sender's `Inbound.native_identity` as the adapter supplied it. Empty for assistant messages
+  // (and for user messages stored before this field existed).
+  string native_identity = 5;
+  repeated AttachmentRef attachments = 6;
 }
 
 message AttachmentRef {

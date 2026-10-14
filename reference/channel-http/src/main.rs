@@ -1,5 +1,5 @@
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::StatusCode,
     response::sse::{Event, Sse},
     routing::{get, post},
@@ -23,6 +23,8 @@ use kubeclaw_proto::channel::{
 use kubeclaw_proto::channel::{AttachmentRef, Link};
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
+/// Names the instance whose credential is presented on the unary `History` rpc.
+const INSTANCE_HEADER: &str = "x-kubeclaw-channel-instance";
 
 /// A12 (quality fix round): ceiling for one blob upload leg, sized for a
 /// worst-case 5 MiB attachment (`kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES`)
@@ -718,6 +720,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/cancel", post(post_cancel))
         .route("/healthz", get(healthz))
         .route("/unsolicited", get(get_unsolicited))
+        .route("/history", get(get_history))
         .with_state(state)
 }
 
@@ -733,6 +736,89 @@ async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json:
         .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
         .collect();
     Json(serde_json::json!({ "ends": ends }))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    conversation: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    limit: u32,
+}
+
+/// The HTTP status a `History` rpc failure is reported with.
+fn history_status(code: tonic::Code) -> StatusCode {
+    match code {
+        tonic::Code::NotFound => StatusCode::NOT_FOUND,
+        tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn history_json(r: kubeclaw_proto::channel::HistoryResponse) -> serde_json::Value {
+    let messages: Vec<serde_json::Value> = r
+        .messages
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "role": m.role,
+                "text": m.text,
+                "ts": m.ts,
+                "native_identity": m.native_identity,
+                "attachments": m.attachments.into_iter().map(|a| serde_json::json!({
+                    "uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "messages": messages, "next_before": r.next_before })
+}
+
+/// `GET /history?conversation=<ref>&before=&limit=`: reads the transcript back over the coordinator's `History` rpc, using
+/// this adapter's own credential (re-read from the file each call, like `connect_once`).
+///
+/// UNAUTHENTICATED test vehicle: it returns the full transcript of any conversation of this instance to any caller. It exists so
+/// the e2e suite can observe `History`; never expose this adapter's port to untrusted peers.
+async fn get_history(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let bad_gateway = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, "{what}");
+        (StatusCode::BAD_GATEWAY, what.to_string())
+    };
+    let credential = std::fs::read_to_string(&state.cfg.credential_file)
+        .map_err(|e| bad_gateway("reading the channel credential failed", &e))?
+        .trim()
+        .to_string();
+    let channel = TonicChannel::from_shared(state.cfg.coordinator_addr.clone())
+        .map_err(|e| bad_gateway("coordinator address is invalid", &e))?
+        .connect()
+        .await
+        .map_err(|e| bad_gateway("connecting to the coordinator failed", &e))?;
+    let mut req = Request::new(kubeclaw_proto::channel::HistoryRequest {
+        conversation_ref: q.conversation,
+        before: q.before,
+        limit: q.limit,
+    });
+    let md = req.metadata_mut();
+    md.insert(
+        CRED_HEADER,
+        MetadataValue::try_from(credential.as_str())
+            .map_err(|e| bad_gateway("the channel credential is not valid metadata", &e))?,
+    );
+    md.insert(
+        INSTANCE_HEADER,
+        MetadataValue::try_from(state.cfg.instance_id.as_str())
+            .map_err(|e| bad_gateway("the instance id is not valid metadata", &e))?,
+    );
+    match ChannelServiceClient::new(channel).history(req).await {
+        Ok(r) => Ok(Json(history_json(r.into_inner()))),
+        Err(s) => Err((history_status(s.code()), s.message().to_string())),
+    }
 }
 
 async fn post_message(
@@ -1084,6 +1170,37 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_statuses_and_json_shape() {
+        assert_eq!(history_status(tonic::Code::NotFound), StatusCode::NOT_FOUND);
+        assert_eq!(
+            history_status(tonic::Code::InvalidArgument),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            history_status(tonic::Code::Unauthenticated),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            history_status(tonic::Code::Internal),
+            StatusCode::BAD_GATEWAY
+        );
+        let j = history_json(kubeclaw_proto::channel::HistoryResponse {
+            messages: vec![kubeclaw_proto::channel::HistoryMessage {
+                id: "7".into(),
+                role: "user".into(),
+                text: "hi".into(),
+                ts: 5,
+                native_identity: "U1".into(),
+                attachments: vec![],
+            }],
+            next_before: "m7".into(),
+        });
+        assert_eq!(j["messages"][0]["text"], "hi");
+        assert_eq!(j["messages"][0]["native_identity"], "U1");
+        assert_eq!(j["next_before"], "m7");
+    }
 
     // ---- G5a cancel ----
 

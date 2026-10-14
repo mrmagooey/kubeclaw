@@ -85,7 +85,10 @@ fn pods_info(selector: &str) -> Result<Vec<PodInfo>> {
 fn restart_and_time_old_pod_termination(name: &str, selector: &str) -> Result<Duration> {
     let old = pods_info(selector)?;
     if old.len() != 1 {
-        bail!("expected exactly one {name} pod before the restart, found {} ", old.len());
+        bail!(
+            "expected exactly one {name} pod before the restart, found {} ",
+            old.len()
+        );
     }
     let old_name = old[0].name.clone();
     if old[0].phase != "Running" || old[0].deletion_timestamp.is_some() {

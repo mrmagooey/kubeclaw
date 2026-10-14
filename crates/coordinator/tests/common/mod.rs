@@ -285,6 +285,7 @@ pub async fn turn_ctx(
     conversation_ref: &str,
 ) -> TurnContext {
     TurnContext {
+        native_identity: None,
         origin: Default::default(),
         conversation: load_or_create_conversation(pool, channel, conversation_ref)
             .await
