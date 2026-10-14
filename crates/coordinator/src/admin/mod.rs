@@ -134,8 +134,8 @@ struct Session {
 /// ponytail: tokens live only in this process's memory (lost on restart,
 /// invisible to a second coordinator replica). Expired entries are swept on
 /// every `issue` (and skipped on lookup); `revoke` backs `POST /admin/logout`.
-/// Fine for a single-process
-/// install with a read-mostly, low-traffic admin surface; upgrade path if
+/// Fine for a single-process install with a read-mostly, low-traffic admin
+/// surface; upgrade path if
 /// the coordinator ever runs more than one replica or needs sessions to
 /// survive a restart: persist `(token_hash, principal, expires_at)` in
 /// Postgres instead of this map.
@@ -557,27 +557,33 @@ async fn authenticate(
         Credentials::Local { username, .. } => username.as_str(),
         Credentials::Oidc { .. } => "",
     };
-    if let Some(wait) = state.login_limiter.check(username, &ip) {
-        audit_login_failure(&state, "throttled", username, &ip).await;
-        let mut resp = json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "login_throttled",
-            "too many failed login attempts; retry later",
-        );
-        // Whole seconds, rounded up.
-        let secs = wait.as_millis().div_ceil(1000).max(1);
-        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-            resp.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, v);
+    let reservation = match state.login_limiter.reserve(username, &ip) {
+        Ok(r) => r,
+        Err(refused) => {
+            // One audit row per key per backoff window, not one per request.
+            if refused.audit {
+                audit_login_failure(&state, "throttled", username, &ip).await;
+            }
+            let mut resp = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "login_throttled",
+                "too many failed login attempts; retry later",
+            );
+            // Whole seconds, rounded up.
+            let secs = refused.wait.as_millis().div_ceil(1000).max(1);
+            if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+            return resp;
         }
-        return resp;
-    }
+    };
     let Ok(Principal::User(id)) = state.authenticator.authenticate(&creds).await else {
-        state.login_limiter.record_failure(username, &ip);
+        reservation.failure();
         audit_login_failure(&state, "bad_credentials", username, &ip).await;
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    state.login_limiter.record_success(username, &ip);
+    reservation.success();
     // (fix round 3) Fails closed: a DB error here means no session is
     // created at all, never a session with an unverifiable `issued_at`.
     match state.sessions.issue(&state.pool, id).await {

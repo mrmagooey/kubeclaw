@@ -77,8 +77,16 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
 /// already uses for the gRPC side, so two suites started at the same
 /// instant never race for the same port.
 async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
+    let auth = Arc::new(LocalAuthenticator::new(pool.clone()));
+    spawn_admin_server_with(pool, auth).await
+}
+
+async fn spawn_admin_server_with(
+    pool: PgPool,
+    authenticator: Arc<dyn Authenticator>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
-        Arc::new(LocalAuthenticator::new(pool.clone())),
+        authenticator,
         Arc::new(SqlPolicyEngine::new(pool.clone())),
         pool,
         Arc::new(Catalog::default()),
@@ -1037,12 +1045,13 @@ async fn sixth_bad_password_is_429_with_retry_after_audited_and_never_reaches_th
         .map(|(_, _, r)| r.split(' ').next().unwrap())
         .collect();
     assert_eq!(
-        classes[..7],
+        classes,
         ["bad_credentials"; 5]
             .iter()
             .copied()
-            .chain(["throttled", "throttled"])
-            .collect::<Vec<_>>()[..]
+            .chain(["throttled"]) // the second refusal in the window is not re-audited
+            .chain(["bad_credentials"; 4])
+            .collect::<Vec<_>>()
     );
     for (_, verdict, reason) in &rows {
         assert_eq!(verdict, "deny");
@@ -1150,4 +1159,44 @@ async fn logout_revokes_the_token_and_it_cannot_be_reused() {
         401,
         "no reuse, no double logout"
     );
+}
+
+/// Always rejects, slowly (so every concurrent request is inside the
+/// authenticator at once), counting how many calls got that far.
+struct SlowRejecting(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Authenticator for SlowRejecting {
+    async fn authenticate(
+        &self,
+        _: &Credentials,
+    ) -> anyhow::Result<kubeclaw_coordinator::Principal> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        anyhow::bail!("rejected")
+    }
+}
+
+/// Review I1: the limiter must reserve before the (slow) password check, so a
+/// burst of parallel guesses for one username cannot all pass the check.
+#[tokio::test]
+async fn parallel_bad_logins_for_one_username_reach_the_authenticator_at_most_five_times() {
+    let (pool, _c) = test_pool().await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let addr = spawn_admin_server_with(pool, Arc::new(SlowRejecting(calls.clone()))).await;
+    let client = client_from("127.0.0.1");
+
+    let statuses: Vec<u16> = futures::future::join_all(
+        (0..20).map(|_| authenticate_http(&client, addr, "victim", "guess")),
+    )
+    .await
+    .into_iter()
+    .map(|r| r.status().as_u16())
+    .collect();
+
+    let reached = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(reached <= 5, "{reached} attempts reached the authenticator");
+    assert_eq!(statuses.iter().filter(|s| **s == 401).count(), reached);
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 20 - reached);
+    assert!(reached >= 1, "positive control: some attempts are admitted");
 }
