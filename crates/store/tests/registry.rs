@@ -399,6 +399,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
         &serde_json::json!({"k": "v"}),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -435,6 +436,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
     assert_eq!(
         fetched,
         ChannelInstance {
+            oidc: None,
             id: "inst-1".to_string(),
             type_: "http".to_string(),
             config: serde_json::json!({"k": "v"}),
@@ -455,9 +457,17 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
 
-    let created = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    let created = put_channel_instance(
+        &pool,
+        "inst-2",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let original_hash: String =
         sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-2'")
             .fetch_one(&pool)
@@ -470,6 +480,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         "inst-2",
         "http",
         &serde_json::json!({"new": true}),
+        None,
         None,
         None,
     )
@@ -499,15 +510,24 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
     seed_channel_manifest(&pool, "http").await;
     seed_channel_manifest(&pool, "matrix").await;
 
-    put_channel_instance(&pool, "inst-3", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "inst-3",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let err = put_channel_instance(
         &pool,
         "inst-3",
         "matrix",
         &serde_json::json!({}),
+        None,
         None,
         None,
     )
@@ -531,9 +551,17 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
 ) {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    let created = put_channel_instance(&pool, "inst-4", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    let created = put_channel_instance(
+        &pool,
+        "inst-4",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let ChannelInstancePutOutcome::Created {
         credential: original,
     } = created
@@ -574,9 +602,17 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
 async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    put_channel_instance(&pool, "inst-5", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "inst-5",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let role_id: uuid::Uuid =
         sqlx::query_scalar("INSERT INTO role (name) VALUES ('ceiling-role-1') RETURNING id")
@@ -621,9 +657,17 @@ async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
 async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    put_channel_instance(&pool, "inst-6", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "inst-6",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let role_id: uuid::Uuid =
         sqlx::query_scalar("INSERT INTO role (name) VALUES ('ceiling-role-2') RETURNING id")
@@ -687,6 +731,7 @@ async fn put_channel_instance_persists_verification_credential_and_namespace() {
         &serde_json::json!({}),
         Some("slack-prod-signing-secret"),
         Some("T0123456"),
+        None,
     )
     .await
     .unwrap();
@@ -709,9 +754,17 @@ async fn put_channel_instance_with_no_verification_fields_leaves_them_null() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
 
-    put_channel_instance(&pool, "http-1", "http", &serde_json::json!({}), None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool,
+        "http-1",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let got = get_channel_instance(&pool, "http-1")
         .await
@@ -738,6 +791,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         &serde_json::json!({}),
         Some("shared-secret"),
         Some("T1"),
+        None,
     )
     .await
     .unwrap();
@@ -749,6 +803,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         &serde_json::json!({}),
         Some("shared-secret"),
         Some("T2"),
+        None,
     )
     .await
     .unwrap_err();
@@ -772,7 +827,7 @@ async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
     seed_channel_manifest(&pool, "http").await;
 
     for id in ["http-null-1", "http-null-2", "http-null-3"] {
-        put_channel_instance(&pool, id, "http", &serde_json::json!({}), None, None)
+        put_channel_instance(&pool, id, "http", &serde_json::json!({}), None, None, None)
             .await
             .unwrap();
     }
@@ -1005,4 +1060,45 @@ async fn a_tool_s_background_declaration_round_trips_through_the_column_and_is_o
         deadline_seconds: 604801,
     });
     assert!(put_tool(&pool, &bad).await.is_err());
+}
+
+#[tokio::test]
+async fn channel_instance_oidc_override_round_trips_and_clears() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    let o = serde_json::json!({"issuer":"https://i","audience":"a","jwks_url":"http://j"});
+    put_channel_instance(
+        &pool,
+        "oidc-1",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        Some(&o),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kubeclaw_store::registry::channel_instance_oidc(&pool, "oidc-1")
+            .await
+            .unwrap(),
+        Some(o)
+    );
+    put_channel_instance(
+        &pool,
+        "oidc-1",
+        "http",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kubeclaw_store::registry::channel_instance_oidc(&pool, "oidc-1")
+            .await
+            .unwrap(),
+        None
+    );
 }
