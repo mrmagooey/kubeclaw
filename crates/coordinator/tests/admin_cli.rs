@@ -210,7 +210,7 @@ async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added(
         "an ungranted principal must not be able to list users"
     );
     assert_eq!(
-        before.stderr, "not authorized: this operation requires the `admin:users` permission",
+        before.stderr, "not authorized: this operation requires the `read admin:users` permission",
         "the refusal prints the server's message, which names the missing grant"
     );
 
@@ -1994,7 +1994,7 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     assert!(
         denied
             .stderr
-            .contains("not authorized: this operation requires the `admin:"),
+            .contains("not authorized: this operation requires the `read admin:"),
         "the refusal names the missing grant: {}",
         denied.stderr
     );

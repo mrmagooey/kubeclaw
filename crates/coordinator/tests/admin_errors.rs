@@ -63,7 +63,7 @@ async fn a_missing_grant_is_a_403_that_names_the_required_permission() {
     for (path, perm) in [
         ("/admin/users", "admin:users"),
         ("/admin/roles", "admin:roles"),
-        ("/admin/bindings", "admin:bindings"),
+        ("/admin/bindings", "admin:roles"),
         ("/admin/quota", "admin:quota"),
         ("/admin/secrets", "admin:secrets"),
         ("/admin/services", "admin:services"),
@@ -217,7 +217,7 @@ async fn not_found_and_conflict_answer_json_with_a_human_message() {
     // An unknown username in a filter is a 404 that names the filter field.
     let r = w
         .http
-        .get(w.url("/admin/tasks?user=ghost"))
+        .get(w.url("/admin/tasks?principal=ghost"))
         .bearer_auth(&w.admin)
         .send()
         .await
