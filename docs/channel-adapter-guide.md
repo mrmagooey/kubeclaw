@@ -723,13 +723,14 @@ mounted from. The reference adapters do not renew by themselves; a production ad
 
 The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.proto` (package `kubeclaw.channel.v1`, no imports),
 and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
-published to crates.io and there are no release tags yet, so pin an exact commit. Two ways to consume it:
+published to crates.io. The first release tag is **v0.1.0**; pin a tag. The tag, the harness binary and the image below exist once the
+maintainer has published the release (`scripts/release.sh 0.1.0 --publish`); until then pin a commit with `rev = "<sha>"` instead of `tag`. Two ways to consume it:
 
 **A. Git dependency on `crates/proto`** (Rust adapters; the repository is public at `https://github.com/mrmagooey/kubeclaw.git`, and a fork or mirror substitutes its own URL):
 
 ```toml
 [dependencies]
-kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", rev = "<commit sha>", default-features = false }
+kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", tag = "v0.1.0", default-features = false }
 ```
 
 `default-features = false` drops the `schemas` feature (the `jsonschema`, `serde_json` and `once_cell` dependencies and the
@@ -743,24 +744,39 @@ use kubeclaw_proto::{prost, tonic};
 ```
 
 The generated code is for `tonic` **0.12** and `prost` **0.13** (`crates/proto/Cargo.toml`); anything else you depend on that
-names `tonic` or `prost` types must use the same minor versions. If `cargo` cannot fetch the git dependency with its built-in git client (an
-SSH-only or authenticated remote, a credential helper it does not know), set `CARGO_NET_GIT_FETCH_WITH_CLI=true` so cargo shells out
-to your `git`, which already has your credentials.
+names `tonic` or `prost` types must use the same minor versions. If your environment cannot fetch with cargo's built-in git client
+(a private mirror or authenticated remote, SSH-only access, a credential helper it does not know), set `CARGO_NET_GIT_FETCH_WITH_CLI=true`
+(or `[net] git-fetch-with-cli = true` in `.cargo/config.toml`) so cargo shells out to your `git`, which already has your credentials. The
+repository is public and the fetch was verified anonymously only from the maintainer's LAN, not yet from an external network: if a fetch
+fails with a `401` from yours, set that option and report it.
 
 **B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
 `crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit and generate a client with your own
 toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
-it when you move to a newer commit, and read the diff: the contract changes only additively (new fields and messages, never a reused
-tag), so an older adapter keeps working against a newer coordinator, and you must ignore frames and `oneof` payloads you do
-not recognise.
+it when you move to a newer tag, and read the diff and `CHANGELOG.md`.
 
-**Running the conformance harness.** It is the crate `conformance/channel` (`kubeclaw-conformance-channel`, in the same repository). From a
-checkout at the commit you pinned, or with `cargo install --git https://github.com/mrmagooey/kubeclaw.git --rev <commit sha> kubeclaw-conformance-channel`:
+**Compatibility.** The tag `vX.Y.Z` is the version of both the proto and the harness. Within a `0.MINOR` line the contract changes only
+additively (new fields and messages, never a reused tag number or a changed meaning), so an adapter built against `0.1.x` keeps working against any
+later `0.1.y`; a breaking change bumps the minor and is listed under "Changed" in `CHANGELOG.md`. Optional behaviour is negotiated through
+`Register.features`; ignore frames and `oneof` payloads you do not recognise.
+
+**Running the conformance harness.** Three ways, all the same program (`kubeclaw-conformance-channel`, a fake coordinator on the address you give):
 
 ```bash
-cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000     # a fake coordinator on that address
-# in another shell: your adapter, with its coordinator address pointed at http://127.0.0.1:9000
+# 1. release binary (static, x86_64 Linux): download from the release page, then verify
+sha256sum -c kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl.sha256
+./kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl 127.0.0.1:9000
+
+# 2. container image (default bind 0.0.0.0:9000)
+docker run --rm --network host ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0
+
+# 3. from source
+cargo install --git https://github.com/mrmagooey/kubeclaw.git --tag v0.1.0 kubeclaw-conformance-channel
 ```
+
+Point your adapter's coordinator address at it (`http://127.0.0.1:9000`). With the image on a Linux CI runner, a service container
+works too. Routes 1 and 2 exist only after the release is published; before that, use route 3 with `--rev <sha>` or
+`cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000` from a checkout.
 
 It prints `PASS`, `FAIL` and `WARN` lines and exits non-zero only on a failure. What each check proves, what is advisory, and the scheme
 options are in section 9. A Rust adapter can also call `run_channel_suite` from its own tests (the crate is a library too; see
