@@ -1660,24 +1660,45 @@ pub fn mint_workload_token_via_cli(
 }
 
 /// Runs the real `kubeclaw-store seed` operator CLI locally against
-/// `database_url` to create (or, on a second consecutive e2e run, notice
-/// the pre-existing) local admin account. Callers that need this test to
-/// pass twice in a row without recreating the cluster must delete any
-/// prior row for `username` first -- this function does not do that
-/// itself, matching `seed_admin`'s own refusal to silently reset an
-/// existing admin's password.
+/// `database_url` to create the local admin account. An existing admin makes
+/// it fail (exit 3). Callers whose admin has a fixed password and is not
+/// mutated by the test should use [`seed_local_admin_if_missing`] instead;
+/// only a caller that needs a genuinely fresh row deletes it first.
 pub fn seed_local_admin(database_url: &str, username: &str, password: &str) -> Result<()> {
+    seed_local_admin_with(database_url, username, password, false)
+}
+
+/// As [`seed_local_admin`], but an already-existing admin is left unchanged
+/// (`kubeclaw-store seed --if-missing`) instead of failing with exit 3.
+pub fn seed_local_admin_if_missing(
+    database_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    seed_local_admin_with(database_url, username, password, true)
+}
+
+fn seed_local_admin_with(
+    database_url: &str,
+    username: &str,
+    password: &str,
+    if_missing: bool,
+) -> Result<()> {
     let binary = store_binary()?;
-    let out = Command::new(&binary)
-        .args([
-            "--database-url",
-            database_url,
-            "seed",
-            "--admin-username",
-            username,
-            "--admin-password",
-            password,
-        ])
+    let mut cmd = Command::new(&binary);
+    cmd.args([
+        "--database-url",
+        database_url,
+        "seed",
+        "--admin-username",
+        username,
+        "--admin-password",
+        password,
+    ]);
+    if if_missing {
+        cmd.arg("--if-missing");
+    }
+    let out = cmd
         .output()
         .context("failed to spawn kubeclaw-store seed")?;
     if !out.status.success() {
@@ -1772,13 +1793,9 @@ pub fn mint_channel_token_via_cli(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    // Idempotent re-seed: `kubeclaw-store seed` refuses to reset an existing
-    // admin's password (by design), so a second consecutive run of the
-    // calling test must clear any row a prior run left behind first.
-    psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
-    ))?;
-    seed_local_admin(&database_url, admin_username, admin_password)
+    // Idempotent re-seed: `--if-missing` leaves an admin a prior run created
+    // untouched (same fixed password per caller), so no SQL delete is needed.
+    seed_local_admin_if_missing(&database_url, admin_username, admin_password)
         .context("seeding the local admin used to mint a channel token")?;
 
     let coordinator_pf = PortForward::start("coordinator", 9002)?;
@@ -2758,12 +2775,9 @@ pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    // Same idempotent-rerun convention as the existing copies (tunnel.rs):
-    // a prior run may have left this user behind; a failed DELETE is not fatal.
-    let _ = psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{username}'"#
-    ));
-    seed_local_admin(&database_url, username, password)?;
+    // Idempotent re-run: a prior run may have left this admin behind (fixed
+    // password per caller), so `--if-missing` rather than a SQL delete.
+    seed_local_admin_if_missing(&database_url, username, password)?;
     let admin_pf = PortForward::start("coordinator", 9002)?;
     let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
     let binary = admin_cli_binary()?;

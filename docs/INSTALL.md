@@ -171,8 +171,10 @@ IfNotPresent` and PVC-instead-of-`emptyDir` patches applied and the
 
 The coordinator runs its own Postgres migrations on boot
 (`run_migrations`, called from `kubeclaw-coordinator`'s normal server-mode
-`main` before it starts serving) — there is no separate `kubeclaw-store
-migrate` step to run by hand. Broker and coordinator Pods sit
+`main` before it starts serving) — no separate migrate step is needed in
+this flow. (`kubeclaw-store migrate` does exist for flows where the
+coordinator has not run yet, and `kubeclaw-store seed` runs the same
+migrations first, so seeding an unmigrated database works.) Broker and coordinator Pods sit
 `Pending`/`ContainerCreating` until steps 5-6's three Secrets
 (`postgres-credentials`, `broker-credentials`, `broker-signing-key`) all
 exist.
@@ -355,6 +357,23 @@ Do this first, before step 12's `kubeclaw-admin login` — there is no admin
 account (and no way to authenticate to the admin surface at all) until this
 runs. There is no default credential; skipping this step leaves the
 install with no way to administer it.
+
+`seed` applies any pending migrations first (idempotent), so it also works
+on a brand-new database before the coordinator has ever started. It never
+changes an existing admin's password. Exit codes:
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Admin created, or (with `--if-missing`) the admin already existed and was left unchanged |
+| 3 | The admin username already exists; nothing was changed (stderr: `admin user '<name>' already exists; not changed`) |
+| 1 | Any other error (unreachable database, bad arguments, migration failure) |
+
+Pass `--if-missing` in init Jobs and compose entrypoints that run on every
+start, so a re-run is a no-op instead of a failure:
+
+```bash
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
+```
 
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 
@@ -957,6 +976,213 @@ none` channels is denied by default.
    `docs/capability-author-guide.md`.
 
 Third-party authors: see `docs/capability-author-guide.md`.
+
+## Environment variable reference
+
+Every `KUBECLAW_*` variable the coordinator and the broker read, taken from their parse sites
+(`crates/coordinator/src/config.rs`, `crates/coordinator/src/gateway/mod.rs`, `crates/coordinator/src/secrets/mod.rs`,
+`crates/broker/src/bin/kubeclaw-broker.rs` and the modules they call). A test (`crates/coordinator/tests/docs_env_reference.rs`)
+fails if a variable is read in the source and has no row here. "Mode" says when a variable matters: `all`, or only with
+`KUBECLAW_JOB_RUNNER=kubernetes` (the default) or `none` (see "Job runner modes" below). Values are read once at startup; a
+malformed value stops the process with an error naming the variable (there is no silent fallback to a default) unless the
+row says otherwise. The long-form sections linked from a row hold the semantics.
+
+### Coordinator
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_DATABASE_URL` | **required** | Postgres DSN (it carries the password; it is redacted from debug output). Migrations run at startup. | all |
+| `KUBECLAW_CATALOG_PATH` | **required** | The broker catalog JSON, the same file the broker reads. Used to resolve a tool's credential ids to base-URL envs. | all |
+| `KUBECLAW_KEYRING_PATH` | **required** | The signing keyring JSON shared with the broker (`kubeclaw-broker init-keyring`). The coordinator mints its own workload and delegation tokens with it. | all |
+| `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must be an `http`/`https` URL whose path ends in `/anthropic` (one trailing slash is trimmed; a query or fragment is refused). | all |
+| `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. See "Job runner modes". | all |
+| `KUBECLAW_NAMESPACE` | **required** with `kubernetes`; optional with `none` | The namespace the coordinator runs in and spawns tool Jobs into. | kubernetes |
+| `KUBECLAW_RESTRICTED_DNS_IP` | **required** with `kubernetes`; optional with `none` | ClusterIP of the restricted-DNS Service, pinned into every tool Job's `dnsConfig` (section 3). | kubernetes |
+| `KUBECLAW_WORKSPACE_INIT_IMAGE` | **required** with `kubernetes`; optional with `none` | The coordinator's own image reference, run as the init container that stages attachments for `needs_workspace` tools. | kubernetes |
+| `KUBECLAW_GRPC_BIND` | `0.0.0.0:9000` | Socket address of the channel gRPC service. | all |
+| `KUBECLAW_BLOB_BIND` | `0.0.0.0:9001` | Socket address of the attachment blob server. | all |
+| `KUBECLAW_ADMIN_BIND` | `0.0.0.0:9002` | Socket address of the admin REST API. | all |
+| `KUBECLAW_GATEWAY_BIND` | `0.0.0.0:9003` | Socket address of the workload gateway (reached through the broker's `kubeclaw-gateway` entry). | all |
+| `KUBECLAW_OIDC_ISSUER` | unset | `iss` an OIDC ID token must carry. The three OIDC variables are a group: an OIDC verifier is wired only when `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` are all set; otherwise OIDC credentials are refused (fail closed) and local accounts still work. | all |
+| `KUBECLAW_OIDC_AUDIENCE` | unset | `aud` an OIDC ID token must carry (the web adapter's client id). Part of the OIDC group above. | all |
+| `KUBECLAW_BROKER_OIDC_JWKS_URL` | unset | Full broker-fronted URL of the IdP's JWKS (a passthrough catalog entry; the coordinator has no internet egress). Part of the OIDC group above. | all |
+| `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | unset | Broker-fronted URL of the `matrix-verify` catalog entry. Unset: a channel manifest declaring `matrix_event` verification is refused. | all |
+| `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
+| `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. Set it to your own `broker.<ns>.svc.cluster.local` (see "Operating secret backends and dynamic services"). | all |
+| `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`; set identically on the broker. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_VAULT_KV_MOUNT` | **required** when the backend is `vault` | KV v2 mount name (must match the broker's). | all |
+| `KUBECLAW_VAULT_PREFIX` | **required** when the backend is `vault` | Managed area under the mount (must match the broker's). | all |
+| `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
+| `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
+| `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
+| `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
+| `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | `4096` | Byte budget of one encoded identity token; positive integer. | all |
+| `KUBECLAW_CAPABILITY_CA_BUNDLE` | unset | PEM file of extra CA roots for `https` capability endpoints (built-in roots stay enabled). Unreadable or empty is an error. | all |
+| `KUBECLAW_GATEWAY_ALLOWED_MODELS` | the turn model | Comma list of models the gateway's `/v1/messages` accepts. | all |
+| `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | `8192` | Upper bound on `max_tokens` per gateway call; positive integer. | all |
+| `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | `32` | Nested gateway calls one turn may make. | all |
+| `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` | `256` | Nested gateway calls one background task may make. | all |
+| `KUBECLAW_GATEWAY_MAX_DEPTH` | `3` | Maximum delegation depth. | all |
+| `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset | Catalog id of the chat upstream; unset leaves `/v1/chat/completions` answering `404 operation_not_configured`. Setting any `CHAT_*` variable without it is a startup error. | all |
+| `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` | Upstream path. | all |
+| `KUBECLAW_GATEWAY_CHAT_MODELS` | **required** when the upstream is set | Comma list of models the chat operation allows. | all |
+| `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered chat reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset | Catalog id of the embeddings upstream; unset leaves `/v1/embeddings` answering `404 operation_not_configured`. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Upstream path. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` | **required** when the upstream is set | Comma list of models the embeddings operation allows. | all |
+| `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered embeddings reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
+
+### Broker
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_CATALOG_PATH` | `/etc/kubeclaw/catalog.json` | The catalog JSON (section 8). A missing or malformed file stops the broker. | all |
+| `KUBECLAW_KEYRING_PATH` | `/etc/kubeclaw/keyring.json` | The signing keyring; the broker loads it and never generates one. Overridable so it can run without root-owned paths. | all |
+| `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
+| `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
+| `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
+| `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
+| `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_SECRET_CACHE_SECONDS` | `60` | TTL cache for shared secret values; `0` disables it, more than `3600` is refused. | all |
+| `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
+| `KUBECLAW_DYNAMIC_CA_BUNDLE` | built-in roots | Extra CA file for dynamic services (tests, private PKI). | all |
+| `KUBECLAW_VAULT_ADDR` | **required** when the backend is `vault` | Bare `scheme://host[:port]` of Vault; plain `http` only for loopback and in-cluster names. | all |
+| `KUBECLAW_VAULT_ROLE` | unset | Vault Kubernetes-auth role. Set exactly one of this and `KUBECLAW_VAULT_TOKEN_FILE`. | all |
+| `KUBECLAW_VAULT_TOKEN_FILE` | unset | Token-auth file (for example a Vault Agent sink); re-read on a 403. | all |
+| `KUBECLAW_VAULT_KV_MOUNT` | `secret` | KV v2 mount name. | all |
+| `KUBECLAW_VAULT_PREFIX` | `kubeclaw` | Managed area under the mount. | all |
+| `KUBECLAW_VAULT_CA_BUNDLE` | built-in roots | CA file for an `https` Vault; it pins trust (built-in roots are disabled when set). | all |
+| `KUBECLAW_DRAIN_DEADLINE_SECS` | `20` | Test-only: shortens the shutdown drain deadline. Clamped to at most 20; zero or unparseable falls back to 20. | test only |
+
+### Operator CLI
+
+| Variable | Required / default | Meaning | Mode |
+|---|---|---|---|
+| `KUBECLAW_ADMIN_URL` | **required** (or `--url`) | The coordinator's admin base URL for `kubeclaw-admin`, e.g. `http://127.0.0.1:9002`. | all |
+| `KUBECLAW_ADMIN_TOKEN` | **required** (or `--token`) | Session token from `kubeclaw-admin login`; preferred over the flag, which leaks through `ps`. | all |
+
+### Job runner modes
+
+`kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
+`KUBECLAW_NAMESPACE`, `KUBECLAW_RESTRICTED_DNS_IP` and `KUBECLAW_WORKSPACE_INIT_IMAGE` are required.
+
+`none` is for clusterless development (a laptop, Docker Compose, CI). The coordinator builds no Kubernetes client and
+needs no kubeconfig, and the three variables above become optional. Every tool call is refused with the tool error
+`tool execution is disabled: KUBECLAW_JOB_RUNNER=none`, which the model sees as an ordinary failed tool result, so
+conversations still work. The workload-identity exchange fails closed (every TokenReview is refused), so capabilities and
+tools cannot authenticate to the gateway. Postgres, the catalog and keyring files, and an Anthropic-shaped upstream at
+`KUBECLAW_BROKER_ANTHROPIC_BASE_URL` are still required. `reference/fake-llm` serves `/anthropic/v1/messages`, so a
+coordinator can point straight at it. The recipe below uses this mode.
+
+## Running outside Kubernetes
+
+A development or test stack on one machine: no cluster, no broker, no tools. It exercises the real coordinator, the real
+admin API and channel protocol, and a reference channel adapter against a fake model. Nothing here is a production
+topology.
+
+What does **not** work without Kubernetes (`KUBECLAW_JOB_RUNNER=none`):
+
+- **Tools.** No tool Job ever runs; each tool call returns the tool error above to the model. Registering a tool still works,
+  it just cannot execute. Background tool Jobs (`KUBECLAW_BACKGROUND_*`) are likewise inert.
+- **Workload identity.** `POST /v1/service-token` (the ServiceAccount TokenReview exchange) always fails, so externally
+  deployed capabilities cannot obtain gateway tokens. The workload gateway (9003) still listens, but only a delegation the
+  coordinator mints for its own turns can call it.
+- **The broker's protections.** With the base URL pointed straight at a model server, no catalog policy, credential
+  injection, NetworkPolicy or egress filtering applies. To exercise the broker too, run `kubeclaw-broker` yourself
+  (`KUBECLAW_BROKER_BIND`, `KUBECLAW_CATALOG_PATH`, `KUBECLAW_KEYRING_PATH`, `KUBECLAW_SECRETS_DIR`, with an `anthropic`
+  catalog entry whose host is your upstream) and point `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` at it.
+
+Conversations, the admin API, users, roles, bindings, channel instances, schedules and the turn loop all work.
+
+```bash
+# 1. Postgres (any 14+ instance; this one is disposable)
+docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 127.0.0.1:5432:5432 postgres:16
+export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
+# a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
+until docker exec kc-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done
+
+# 2. The admin account. `seed` applies migrations first, so this works on an empty database;
+#    --if-missing makes a re-run a no-op (step 10 of the runbook has the exit codes).
+kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"dev-password"
+
+# 3. The two files the coordinator insists on. An empty catalog is valid; the keyring is generated
+#    by the broker binary (never by the coordinator) and must not be group/world readable.
+mkdir -p dev && echo '{"entries":[]}' > dev/catalog.json
+kubeclaw-broker init-keyring dev/keyring.json && chmod 0400 dev/keyring.json
+
+# 4. A model. fake-llm answers /anthropic/v1/messages with scripted replies (`DELAY_MS:<n>` in a
+#    user message holds the reply). For a real Anthropic-compatible upstream, run kubeclaw-broker
+#    instead (see above) and use its URL in step 5.
+KUBECLAW_FAKE_LLM_BIND=127.0.0.1:8080 fake-llm &
+
+# 5. The coordinator, with no Kubernetes client
+KUBECLAW_JOB_RUNNER=none \
+KUBECLAW_DATABASE_URL="$DATABASE_URL" \
+KUBECLAW_CATALOG_PATH=$PWD/dev/catalog.json \
+KUBECLAW_KEYRING_PATH=$PWD/dev/keyring.json \
+KUBECLAW_BROKER_ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic \
+KUBECLAW_GRPC_BIND=127.0.0.1:9000 KUBECLAW_BLOB_BIND=127.0.0.1:9001 \
+KUBECLAW_ADMIN_BIND=127.0.0.1:9002 KUBECLAW_GATEWAY_BIND=127.0.0.1:9003 \
+  kubeclaw-coordinator &
+```
+
+The coordinator is serving once port 9000 accepts connections. Then register a channel type and instance, link an identity to a user, and connect the reference HTTP adapter:
+
+```bash
+export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
+kubeclaw-admin login --username admin --password-stdin <<<"dev-password"   # prints the session token
+export KUBECLAW_ADMIN_TOKEN=<token printed above>
+
+# The type must be `http`: that is the channel_type the reference adapter sends in Register. The channel is
+# unverified ("none"); `image` is only shape-checked because no pod is ever started. `features` here mirrors the
+# adapter's defaults; the adapter's own Register is authoritative.
+cat > dev/channel-type.json <<'JSON'
+{"type": "http", "image": "registry.example/channel-http@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+ "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
+ "features": {"streaming": true, "attachments": true, "threads": false, "reactions": false, "max_message_bytes": 65536}}
+JSON
+kubeclaw-admin registry put channel --file dev/channel-type.json
+
+echo '{"id": "http-dev-1", "type": "http", "config": {}}' > dev/instance.json
+kubeclaw-admin channel-instance put --file dev/instance.json --credential-out dev/channel.cred   # printed once
+
+# the user a chat turn runs as, and the channel-side name that maps to it
+kubeclaw-admin user create --username dev-user
+kubeclaw-admin link-identity --provider channel:http-dev-1 --subject me --username dev-user
+
+# the reference adapter (reference/channel-http); it connects to the coordinator over gRPC on 9000
+KUBECLAW_COORDINATOR_ADDR=http://127.0.0.1:9000 \
+KUBECLAW_CHANNEL_INSTANCE_ID=http-dev-1 \
+KUBECLAW_CHANNEL_CREDENTIAL_FILE=$PWD/dev/channel.cred \
+KUBECLAW_BLOB_BASE_URL=http://127.0.0.1:9001 \
+KUBECLAW_HTTP_BIND=127.0.0.1:8081 \
+  kubeclaw-channel-http &
+```
+
+Send a message. `user` is the `--subject` linked above; the reply streams back on the same response:
+
+```bash
+curl -s -X POST 127.0.0.1:8081/message -H 'content-type: application/json' \
+  -d '{"user":"me","conversation":"c1","text":"hello there","idempotency_key":"k1"}'
+# data: {"delta":"echo: hello there"}
+#
+# data: {"done":true,"text":"echo: hello there"}
+```
+
+A plain chat turn needs the registered type, the instance, and a linked identity: no role or binding. A `user` that is not
+linked is refused (`not permitted: this identity has no access on this channel`). Roles and bindings only matter for what a
+turn may call: a tool needs `invoke tool:<name>` bound to the user and, for an unverified channel, also to the channel
+instance as its ceiling; `llm:messages` is the workload gateway's resource, not the turn's own model call. The commands
+for those are in the runbook (step 12) and `e2e/tests/unverified_ceiling.rs`. The adapter's other endpoints are `/cancel`,
+`/unsolicited` and `/healthz`.
+
+To tear down: stop the background processes and `docker rm -f kc-pg`. To run the same stack under Docker Compose, give each
+process above its own service and replace `127.0.0.1` in the bind variables with `0.0.0.0` and in the URLs with the
+service names; the variables are identical.
 
 ## Operating schedules (migration 0027)
 

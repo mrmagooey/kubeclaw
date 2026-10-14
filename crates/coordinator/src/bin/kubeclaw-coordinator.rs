@@ -6,6 +6,7 @@ use clap::Parser;
 use kubeclaw_broker::shutdown::{drain_deadline, Shutdown};
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::{run_inbound_pruner, run_link_code_pruner, ChannelServiceImpl};
+use kubeclaw_coordinator::config::JobRunnerKind;
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
     CancelTaskBuiltin, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
@@ -467,19 +468,41 @@ async fn run_server_inner(
         )
     })?;
 
-    let kube_client = kube::Client::try_default()
-        .await
-        .context("building an in-cluster Kubernetes client")?;
-    // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
-    let review_client = kube_client.clone();
-    let jobs: Arc<dyn JobRunner> = Arc::new(K8sJobRunner::new(
-        kube_client,
-        config.namespace.clone(),
-        keyring.clone(),
-        catalog.clone(),
-        config.restricted_dns_ip.clone(),
-        config.workspace_init_image.clone(),
-    ));
+    // `none` builds no Kubernetes client at all: tool calls are refused and the workload-identity exchange fails closed.
+    let (jobs, token_reviewer): (
+        Arc<dyn JobRunner>,
+        Arc<dyn kubeclaw_coordinator::gateway::token_review::TokenReviewer>,
+    ) = match config.job_runner {
+        JobRunnerKind::Kubernetes => {
+            let kube_client = kube::Client::try_default()
+                .await
+                .context("building a Kubernetes client (reads in-cluster config or KUBECONFIG)")?;
+            // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
+            let review_client = kube_client.clone();
+            (
+                Arc::new(K8sJobRunner::new(
+                    kube_client,
+                    config.namespace.clone(),
+                    keyring.clone(),
+                    catalog.clone(),
+                    config.restricted_dns_ip.clone(),
+                    config.workspace_init_image.clone(),
+                )),
+                Arc::new(
+                    kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
+                        review_client,
+                    ),
+                ),
+            )
+        }
+        JobRunnerKind::None => {
+            tracing::warn!("KUBECLAW_JOB_RUNNER=none: tool execution and workload-identity exchange are disabled");
+            (
+                Arc::new(kubeclaw_coordinator::jobs::DisabledJobRunner),
+                Arc::new(kubeclaw_coordinator::gateway::token_review::DisabledTokenReviewer),
+            )
+        }
+    };
 
     // `AnthropicProvider` hardcodes the `/anthropic/v1/messages` suffix
     // that matches its own `ANTHROPIC_CREDENTIAL` constant ("anthropic"),
@@ -767,9 +790,7 @@ async fn run_server_inner(
         .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(service_ctx.clone())
-        .with_token_reviewer(Arc::new(
-            kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(review_client),
-        )),
+        .with_token_reviewer(token_reviewer),
     );
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
@@ -867,7 +888,11 @@ async fn run_server_inner(
             turn_control.clone(),
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
-        .with_kubeclaw_namespace(config.namespace.clone())
+        .with_kubeclaw_namespace(if config.namespace.is_empty() {
+            kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
+        } else {
+            config.namespace.clone()
+        })
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
@@ -2298,8 +2323,8 @@ mod tests {
         for needle in [
             ".with_token_reviewer(",
             ".with_capabilities(capabilities.clone())",
-            "K8sTokenReviewer::new(review_client)",
-            ".with_kubeclaw_namespace(config.namespace.clone())",
+            "K8sTokenReviewer::new(",
+            ".with_kubeclaw_namespace(",
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }

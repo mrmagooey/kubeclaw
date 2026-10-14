@@ -31,8 +31,11 @@ pub struct CoordinatorConfig {
     pub gateway_bind: SocketAddr,
     /// Workload gateway limits and model allow-list (spec §4.4).
     pub gateway: crate::gateway::GatewayConfig,
+    /// `KUBECLAW_JOB_RUNNER`: `kubernetes` (default) spawns tool Jobs; `none` builds no Kubernetes client and refuses
+    /// every tool call (clusterless development).
+    pub job_runner: JobRunnerKind,
     /// The Kubernetes namespace the coordinator itself runs in and spawns
-    /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument).
+    /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument). Empty only when `job_runner` is `none`.
     pub namespace: String,
     /// Path to the operator-authored broker catalog JSON -- the same
     /// ConfigMap-mounted file the broker itself reads, so the coordinator
@@ -61,6 +64,7 @@ pub struct CoordinatorConfig {
     /// explicit `dnsConfig` can never resolve `TOOL_BASE_URL`'s hostname at
     /// all (Task 10 review fix -- see `build_job_spec`'s `dns_ip` doc
     /// comment).
+    /// Empty only when `job_runner` is `none`.
     pub restricted_dns_ip: String,
     /// A14 (docs/specs/2026-09-30-v2-tool-attachments.md): the
     /// coordinator's own image reference, threaded like
@@ -71,7 +75,7 @@ pub struct CoordinatorConfig {
     /// `e2e/tests/install_render.rs` guard. Required: a deployment
     /// with no value here cannot run any `needs_workspace: true` tool
     /// against an attachment-bearing turn, so it must fail at startup,
-    /// not at first use.
+    /// not at first use. Empty only when `job_runner` is `none`.
     pub workspace_init_image: String,
     /// `KUBECLAW_TURN_MAX_SECONDS` (docs/specs/2026-10-05-v2-turn-control.md §10): the
     /// wall-clock bound of one turn, measured from turn start.
@@ -163,6 +167,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("admin_bind", &self.admin_bind)
             .field("gateway_bind", &self.gateway_bind)
             .field("gateway", &self.gateway)
+            .field("job_runner", &self.job_runner)
             .field("namespace", &self.namespace)
             .field("catalog_path", &self.catalog_path)
             .field("keyring_path", &self.keyring_path)
@@ -180,6 +185,47 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("listener_tls", &self.listener_tls)
             .finish()
     }
+}
+
+/// Where tool Jobs run (`KUBECLAW_JOB_RUNNER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobRunnerKind {
+    Kubernetes,
+    /// No Kubernetes client at all: every tool call is refused and the workload-identity exchange fails closed.
+    None,
+}
+
+impl JobRunnerKind {
+    fn parse(v: Option<&str>) -> anyhow::Result<Self> {
+        match v {
+            None | Some("kubernetes") => Ok(Self::Kubernetes),
+            Some("none") => Ok(Self::None),
+            Some(other) => anyhow::bail!(
+                "KUBECLAW_JOB_RUNNER must be one of: kubernetes, none (got {other:?})"
+            ),
+        }
+    }
+}
+
+/// `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` must be the broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`.
+/// Returns the value normalised to end in exactly `/anthropic` (one trailing slash trimmed), which is what `main`'s
+/// `strip_suffix("/anthropic")` relies on. A query or fragment is refused: it would land mid-path once the suffix is appended.
+fn normalize_anthropic_base_url(v: &str) -> anyhow::Result<String> {
+    let trimmed = v.strip_suffix('/').unwrap_or(v);
+    let ok = reqwest::Url::parse(trimmed)
+        .map(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && u.path().ends_with("/anthropic")
+        })
+        .unwrap_or(false);
+    anyhow::ensure!(
+        ok,
+        "KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be an http(s) URL whose path ends in /anthropic, with no query or fragment, e.g. http://broker:8443/anthropic (got {v:?})"
+    );
+    Ok(trimmed.to_string())
 }
 
 impl CoordinatorConfig {
@@ -203,8 +249,15 @@ impl CoordinatorConfig {
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
         let gateway = crate::gateway::GatewayConfig::from_env()?;
-        let namespace = std::env::var("KUBECLAW_NAMESPACE")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_NAMESPACE must be set"))?;
+        let job_runner =
+            JobRunnerKind::parse(std::env::var("KUBECLAW_JOB_RUNNER").ok().as_deref())?;
+        // These three only matter to `K8sJobRunner`; with no job runner they are optional.
+        let k8s_var = |name: &str| match std::env::var(name) {
+            Ok(v) => Ok(v),
+            Err(_) if job_runner == JobRunnerKind::None => Ok(String::new()),
+            Err(_) => Err(anyhow::anyhow!("{name} must be set")),
+        };
+        let namespace = k8s_var("KUBECLAW_NAMESPACE")?;
         let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_CATALOG_PATH must be set"))?
             .into();
@@ -213,10 +266,9 @@ impl CoordinatorConfig {
             .into();
         let broker_anthropic_base_url = std::env::var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
-        let restricted_dns_ip = std::env::var("KUBECLAW_RESTRICTED_DNS_IP")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_RESTRICTED_DNS_IP must be set"))?;
-        let workspace_init_image = std::env::var("KUBECLAW_WORKSPACE_INIT_IMAGE")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_WORKSPACE_INIT_IMAGE must be set"))?;
+        let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
+        let restricted_dns_ip = k8s_var("KUBECLAW_RESTRICTED_DNS_IP")?;
+        let workspace_init_image = k8s_var("KUBECLAW_WORKSPACE_INIT_IMAGE")?;
         // Optional as a group, matching `Credentials::Oidc` being an
         // optional credential type: a deployment with no OIDC IdP simply
         // never wires an `OidcVerifier`, and must still start.
@@ -247,6 +299,7 @@ impl CoordinatorConfig {
             admin_bind,
             gateway_bind,
             gateway,
+            job_runner,
             namespace,
             catalog_path,
             keyring_path,
@@ -442,6 +495,7 @@ mod tests {
     /// five vars and would otherwise leak state into this one (or vice
     /// versa) depending on test execution order.
     const ALL_VARS: &[&str] = &[
+        "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
@@ -602,6 +656,7 @@ mod tests {
             admin_bind: "0.0.0.0:9002".parse().unwrap(),
             gateway_bind: "0.0.0.0:9003".parse().unwrap(),
             gateway: crate::gateway::GatewayConfig::from_lookup(|_| None).unwrap(),
+            job_runner: JobRunnerKind::Kubernetes,
             namespace: "kubeclaw-e2e-namespace-marker".to_string(),
             catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
@@ -630,6 +685,86 @@ mod tests {
             debug.contains("kubeclaw-e2e-namespace-marker"),
             "an unrelated field must still print normally: {debug}"
         );
+    }
+
+    /// Minimal env for a `none` coordinator: no namespace, DNS IP or init image.
+    fn set_none_mode_env(base_url: &str) {
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", base_url);
+    }
+
+    #[test]
+    fn job_runner_none_needs_no_namespace_dns_or_init_image_and_kubernetes_still_does() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        // default is kubernetes: the three are required
+        let err = CoordinatorConfig::from_env().expect_err("kubernetes needs the namespace");
+        assert!(err.to_string().contains("KUBECLAW_NAMESPACE"));
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "kubernetes");
+        assert!(CoordinatorConfig::from_env().is_err());
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let cfg = CoordinatorConfig::from_env().expect("none needs no cluster settings");
+        assert_eq!(cfg.job_runner, JobRunnerKind::None);
+        assert_eq!(cfg.namespace, "");
+        // values given in none mode are still read
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().namespace, "ns");
+        clear_all();
+    }
+
+    #[test]
+    fn an_unknown_job_runner_is_a_startup_error_naming_the_allowed_values() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "fake");
+        let msg = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(msg.contains("kubernetes") && msg.contains("none"), "{msg}");
+        clear_all();
+    }
+
+    #[test]
+    fn the_anthropic_base_url_must_be_a_url_ending_in_anthropic() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        for bad in [
+            "http://broker:8443/anthropic?q=1",
+            "http://broker:8443/anthropic#f",
+            "http://broker:8443/anthropic/?q=1",
+            "http://broker:8443/anthropicx",
+            "http://broker:8443/anthropic//",
+            "http://broker:8443",
+            "http://broker:8443/",
+            "http://broker:8443/anthropic/v1",
+            "http://broker:8443/notanthropic",
+            "broker:8443/anthropic",
+            "not a url",
+        ] {
+            set_none_mode_env(bad);
+            let msg = CoordinatorConfig::from_env().expect_err(bad).to_string();
+            assert!(
+                msg.contains("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
+                    && msg.contains("http://broker:8443/anthropic"),
+                "{bad}: {msg}"
+            );
+        }
+        for good in [
+            "http://broker:8443/anthropic",
+            "http://broker:8443/anthropic/",
+        ] {
+            set_none_mode_env(good);
+            let cfg = CoordinatorConfig::from_env().expect(good);
+            // normalised: the binary's strip_suffix("/anthropic") must always match
+            assert_eq!(
+                cfg.broker_anthropic_base_url,
+                "http://broker:8443/anthropic"
+            );
+        }
+        clear_all();
     }
 
     #[test]

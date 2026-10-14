@@ -102,6 +102,17 @@ impl TokenReviewer for K8sTokenReviewer {
     }
 }
 
+/// `KUBECLAW_JOB_RUNNER=none`: there is no apiserver to ask, so every review is refused (`Err`, which the handler
+/// turns into `503 token_review_unavailable`). The workload-identity exchange therefore fails closed.
+pub struct DisabledTokenReviewer;
+
+#[async_trait]
+impl TokenReviewer for DisabledTokenReviewer {
+    async fn review(&self, _token: &str) -> anyhow::Result<ReviewOutcome> {
+        anyhow::bail!("token review is disabled: KUBECLAW_JOB_RUNNER=none")
+    }
+}
+
 #[cfg(any(test, feature = "test-fakes"))]
 type Answer = dyn Fn(&str) -> anyhow::Result<ReviewOutcome> + Send + Sync;
 
@@ -184,6 +195,12 @@ mod tests {
     use k8s_openapi::api::authentication::v1::UserInfo;
     use serde_json::{json, Value};
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn the_disabled_reviewer_refuses_every_token() {
+        let err = DisabledTokenReviewer.review("anything").await.unwrap_err();
+        assert!(err.to_string().contains("KUBECLAW_JOB_RUNNER=none"));
+    }
 
     type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
 

@@ -419,12 +419,8 @@ impl Admin {
             format!("comp-admin-{tag}"),
             "correct-horse-battery-comp-e2e",
         );
-        // `kubeclaw-store seed` refuses to reset an existing admin's password; a rerun
-        // clears the prior row first (same as `mint_channel_token_via_cli`).
-        psql_scalar(&format!(
-            r#"DELETE FROM "user" WHERE username = '{username}'"#
-        ))?;
-        seed_local_admin(&database_url, &username, password)
+        // Idempotent rerun: `--if-missing` (fixed password, same as `mint_channel_token_via_cli`).
+        seed_local_admin_if_missing(&database_url, &username, password)
             .context("seeding the composition admin")?;
         let admin_pf = PortForward::start("coordinator", 9002)?;
         let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);

@@ -315,13 +315,8 @@ fn admin_session() -> Result<AdminSession> {
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    // Idempotent re-run, same convention as registry_authz_dod.rs's own
-    // admin bring-up: a prior run of this suite may have left this user
-    // behind (seed_admin's INSERT is not an upsert).
-    let _ = psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{ADMIN_USERNAME}'"#
-    ));
-    seed_local_admin(&database_url, ADMIN_USERNAME, ADMIN_PASSWORD)
+    // Idempotent re-run: a prior run may have left this admin behind (fixed password).
+    seed_local_admin_if_missing(&database_url, ADMIN_USERNAME, ADMIN_PASSWORD)
         .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
 
     let (ok, token, stderr) = run_admin_cli(

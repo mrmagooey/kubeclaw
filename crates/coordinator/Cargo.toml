@@ -148,5 +148,7 @@ rsa = "0.9"
 # pulled in transitively by `kube`/`kube-client` at these exact versions
 # (see Cargo.lock); this only names them so test code can `use` them.
 tower = { version = "0.4", features = ["util"] }
+# tests/startup_modes.rs serves the reference fake LLM in-process as the coordinator's upstream.
+fake-llm = { path = "../../reference/fake-llm" }
 http = "1"
 http-body-util = "0.1"

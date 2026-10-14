@@ -66,6 +66,7 @@ impl Drop for Cleanup {
             "DELETE FROM channel_instance WHERE id = '{}'",
             self.channel_instance_id
         ));
+        // Teardown of the test-created user, not a seed.
         let _ = psql_scalar(&format!(
             r#"DELETE FROM "user" WHERE username = '{}'"#,
             self.username

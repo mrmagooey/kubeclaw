@@ -99,10 +99,7 @@ fn a_capacity_one_quota_bucket_set_via_the_cli_allows_one_turn_then_refuses_the_
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
-    ))?;
-    seed_local_admin(&database_url, admin_username, admin_password)
+    seed_local_admin_if_missing(&database_url, admin_username, admin_password)
         .context("seeding the local admin used to drive kubeclaw-admin quota")?;
 
     let admin_pf = PortForward::start("coordinator", 9002)?;

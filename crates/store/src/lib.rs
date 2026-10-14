@@ -20,7 +20,7 @@ pub mod service_notice;
 pub mod task;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
-pub use seed::seed_admin;
+pub use seed::{seed_admin, AdminAlreadyExists};
 pub use service::StoreError;
 
 use sqlx::PgPool;

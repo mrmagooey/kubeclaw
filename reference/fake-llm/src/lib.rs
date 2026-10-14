@@ -17,6 +17,22 @@
 //! rather than silently scripted around, so a broken test fixture fails
 //! loudly instead of producing a confusing downstream result.
 //!
+//! ## Directives (all of them)
+//!
+//! A directive is plain text inside a user message; no directive means the
+//! normal `echo: <text>` reply.
+//!
+//! - `CALL_TOOL:<name>:<json args>` -- the reply is a `tool_use` block for that
+//!   tool instead of text (needs a real tool Job to answer it).
+//! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
+//!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
+//!   open (e.g. to cancel it) without a cluster tool. The wait is an async
+//!   sleep: if the client disconnects, the handler is dropped and stops.
+//! - `PAD_TOKENS:<n>` -- inflates reported `usage.input_tokens` by `n`.
+//! - `RECALL` (as the last user message) -- replies with the first message's text.
+//! - `RETRY_ONCE_429` -- answers the first request with this text with a bare 429.
+//! - A `system` starting `kubeclaw-summarize-v1` is the summarize call (see below).
+//!
 //! ## Context-window directives (Task 4)
 //!
 //! - `PAD_TOKENS:<digits>` anywhere in a user-role message's text inflates
@@ -102,6 +118,9 @@ pub struct MessagesRequest {
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
+const DELAY_MS_DIRECTIVE: &str = "DELAY_MS:";
+/// Upper bound on `DELAY_MS:<n>` so a typo cannot park a handler for days.
+const DELAY_MS_CAP: u64 = 600_000;
 const RETRY_ONCE_429_TRIGGER: &str = "RETRY_ONCE_429";
 
 /// Implements the `RETRY_ONCE_429` directive documented in this crate's
@@ -124,6 +143,19 @@ fn maybe_retry_once_429(state: &AppState, messages: &[WireMessage]) -> Option<Re
     } else {
         None
     }
+}
+
+/// The delay a `DELAY_MS:<n>` directive in the last user-role message asks
+/// for, capped at `DELAY_MS_CAP`. `None` when absent or `n` is not a number.
+fn requested_delay(messages: &[WireMessage]) -> Option<std::time::Duration> {
+    let text = extract_text(&messages.iter().rev().find(|m| m.role == "user")?.content);
+    let rest = &text[text.find(DELAY_MS_DIRECTIVE)? + DELAY_MS_DIRECTIVE.len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    // An overflowing run of digits is still "a very long delay": cap it.
+    let ms = digits
+        .parse::<u64>()
+        .unwrap_or(if digits.is_empty() { 0 } else { u64::MAX });
+    (!digits.is_empty()).then(|| std::time::Duration::from_millis(ms.min(DELAY_MS_CAP)))
 }
 
 /// The content blocks of a single message, or `&[]` for a bare-string
@@ -746,6 +778,11 @@ async fn messages(
         return (StatusCode::BAD_REQUEST, msg).into_response();
     }
 
+    // Cancellable: axum drops this future on client disconnect.
+    if let Some(delay) = requested_delay(&req.messages) {
+        tokio::time::sleep(delay).await;
+    }
+
     let model = req.model.clone().unwrap_or_else(|| "fake-llm".to_string());
     let input_tokens = reported_input_tokens(&req.messages);
     let reply = match decide_reply(req.system.as_deref(), &req.messages) {
@@ -975,6 +1012,8 @@ async fn chat_completions(
 pub fn app() -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
+        // The coordinator's `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` ends in `/anthropic`; this lets it point straight here.
+        .route("/anthropic/v1/messages", post(messages))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/healthz", get(healthz))
@@ -1034,6 +1073,27 @@ mod tests {
         assert_eq!(v["calls"][0]["path"], "/v1/messages");
         assert_eq!(v["calls"][0]["headers"]["x-api-key"], "first");
         assert_eq!(v["calls"][1]["headers"]["x-api-key"], "second");
+    }
+
+    #[tokio::test]
+    async fn the_anthropic_prefixed_messages_route_is_an_alias_of_v1_messages() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        for (path, want) in [("/anthropic/v1/messages", 200), ("/anthropic/v1/nope", 404)] {
+            let resp = app()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), want, "{path}");
+        }
     }
 
     fn msg(role: &str, content: Value) -> WireMessage {
@@ -1241,6 +1301,35 @@ mod tests {
     fn extract_text_prefers_first_text_block_in_an_array() {
         let content = json!([{"type":"tool_use","id":"x"},{"type":"text","text":"hi"}]);
         assert_eq!(extract_text(&content), "hi");
+    }
+
+    #[test]
+    fn delay_ms_is_parsed_from_the_last_user_message_and_capped() {
+        use std::time::Duration;
+        let d = |msgs: &[WireMessage]| requested_delay(msgs);
+        assert_eq!(
+            d(&[wm("user", json!("hi DELAY_MS:250 there"))]),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(d(&[wm("user", json!("plain"))]), None);
+        assert_eq!(d(&[wm("user", json!("DELAY_MS:abc"))]), None);
+        // Only the LAST user message counts, not history.
+        assert_eq!(
+            d(&[
+                wm("user", json!("DELAY_MS:5")),
+                wm("assistant", json!("x")),
+                wm("user", json!("later"))
+            ]),
+            None
+        );
+        assert_eq!(
+            d(&[wm("user", json!("DELAY_MS:99999999"))]),
+            Some(Duration::from_millis(600_000))
+        );
+        assert_eq!(
+            d(&[wm("user", json!("DELAY_MS:99999999999999999999999"))]),
+            Some(Duration::from_millis(600_000))
+        );
     }
 
     fn wm(role: &str, content: Value) -> WireMessage {
