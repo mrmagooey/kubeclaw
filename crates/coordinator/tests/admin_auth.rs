@@ -470,12 +470,13 @@ async fn delete_admin_identities(
     provider: &str,
     subject: &str,
 ) -> reqwest::Response {
-    let mut req = client
-        .delete(format!("http://{addr}/admin/identities"))
-        .json(&serde_json::json!({
-            "provider": provider,
-            "subject": subject,
-        }));
+    let mut req = client.delete({
+        let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+        u.path_segments_mut()
+            .unwrap()
+            .extend(["identities", provider, subject]);
+        u.to_string()
+    });
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }

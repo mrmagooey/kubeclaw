@@ -280,6 +280,12 @@ enum UserAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Show one user (`GET /admin/users/:username`).
+    Get {
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Disable a local user (S3-T4): denies every authorize() decision for
     /// them (tool/capability/hook/admin/channel-access), refuses local and
     /// OIDC login, kills any admin session already issued to them, and
@@ -340,6 +346,17 @@ struct BindingArgs {
 #[derive(Subcommand)]
 enum BindingAction {
     Create {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        subject_kind: String,
+        #[arg(long)]
+        subject: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one binding (`GET /admin/bindings/:role/:subject_kind/:subject`).
+    Get {
         #[arg(long)]
         role: String,
         #[arg(long)]
@@ -576,6 +593,15 @@ enum QuotaAction {
     },
     /// List every quota bucket.
     List(TokenArg),
+    /// Show one quota bucket (`GET /admin/quota/:subject_kind/:subject/:kind`).
+    Get {
+        #[command(flatten)]
+        subject: QuotaSubjectArg,
+        #[arg(long)]
+        kind: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Remove a quota bucket. WARNING: for a named user this makes that
     /// kind UNRESTRICTED again (a missing bucket is opt-in, not deny); for
     /// the anonymous user ("--user anonymous") this makes that kind DENIED
@@ -635,6 +661,12 @@ enum SecretAction {
     },
     /// List secret metadata (never values).
     Ls(TokenArg),
+    /// Show one shared secret's metadata (never its value).
+    Get {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -676,13 +708,19 @@ enum ServiceAction {
     Ls {
         /// Only this user's services (by username).
         #[arg(long, conflicts_with = "operator")]
-        owner: Option<String>,
+        user: Option<String>,
         /// Only operator services.
         #[arg(long)]
         operator: bool,
         /// pending | active | rejected | disabled | deleting
         #[arg(long)]
         status: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one service.
+    Get {
+        id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -728,6 +766,12 @@ enum GroupAction {
     },
     /// List every group with local/IdP member counts.
     List(TokenArg),
+    /// Show one group with its member counts.
+    Get {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Delete a group. Refused (409) while any role is still bound to it --
     /// unbind first (`kubeclaw-admin binding delete`).
     Delete {
@@ -776,11 +820,17 @@ enum ScheduleAction {
     /// List schedules, newest first. Cancelled ones are hidden unless
     /// `--include-cancelled`.
     List {
-        /// Filter to one principal by username. Unknown username -> 404.
+        /// Filter to one user by username. Unknown username -> 404.
         #[arg(long)]
-        principal: Option<String>,
+        user: Option<String>,
         #[arg(long)]
         include_cancelled: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one schedule by id.
+    Get {
+        id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -806,6 +856,15 @@ enum IdentityAction {
         needs_relink: bool,
         #[arg(long)]
         instance: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one identity link (`GET /admin/identities/:provider/:subject`).
+    Get {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        subject: String,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -851,6 +910,15 @@ struct TurnArgs {
 enum TurnAction {
     /// List running and queued turns, oldest first.
     List {
+        /// Filter to one user by username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one running or queued turn by id.
+    Get {
+        id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -872,9 +940,9 @@ struct TaskArgs {
 enum TaskAction {
     /// List tasks, newest first.
     List {
-        /// Filter to one principal by username. Unknown username -> 404.
+        /// Filter to one user by username. Unknown username -> 404.
         #[arg(long)]
-        principal: Option<String>,
+        user: Option<String>,
         /// running | completed | failed | cancelled | timed_out
         #[arg(long)]
         status: Option<String>,
@@ -1081,6 +1149,33 @@ async fn list_all(
     Ok(serde_json::Value::Array(items))
 }
 
+/// `GET`s one item URL and prints the resource as indented JSON.
+async fn get_item(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+    error_message: fn(reqwest::StatusCode, &str) -> String,
+) -> anyhow::Result<()> {
+    let resp = client.get(url).bearer_auth(token).send().await?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(error_message(status, &body));
+    }
+    println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+    Ok(())
+}
+
+/// The `(subject_kind, subject)` path segments of a quota item URL, from the CLI's `--user`/`--channel-instance` pair.
+fn quota_item_segments(subject: &QuotaSubjectArg, kind: &str) -> [String; 3] {
+    match (&subject.user, &subject.channel_instance) {
+        (Some(u), _) => ["user".to_string(), u.clone(), kind.to_string()],
+        (None, Some(c)) => ["channel_instance".to_string(), c.clone(), kind.to_string()],
+        // clap's group guarantees exactly one is given.
+        (None, None) => [String::new(), String::new(), kind.to_string()],
+    }
+}
+
 /// Renders a `GET /admin/users` response body as one `id\tusername\tstatus`
 /// line per entry, in the order given (the server already sorts by
 /// username -- this must not re-sort). An empty slice renders no lines and
@@ -1088,7 +1183,7 @@ async fn list_all(
 fn render_users(users: &[UserSummary]) -> String {
     users
         .iter()
-        .map(|u| format!("{}\t{}\t{}\n", u.id, u.username, u.status))
+        .map(|u| format!("{}\t{}\t{}\n", u.user_id, u.username, u.status))
         .collect()
 }
 
@@ -1295,14 +1390,14 @@ fn service_add_request(
 
 #[derive(serde::Deserialize)]
 struct UserSummary {
-    id: String,
+    user_id: String,
     username: String,
     status: String,
 }
 
 #[derive(serde::Deserialize)]
 struct WhoamiResponse {
-    id: String,
+    user_id: String,
     username: String,
 }
 
@@ -1593,7 +1688,7 @@ async fn run() -> anyhow::Result<()> {
             // id first, matching `render_users`' `id\tusername\tstatus`.
             // An operator scripting against both commands should not have
             // to remember that the columns swap between them.
-            println!("{}\t{}", who.id, who.username);
+            println!("{}\t{}", who.user_id, who.username);
         }
         Command::Users(TokenArg { token }) => {
             let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
@@ -1636,12 +1731,8 @@ async fn run() -> anyhow::Result<()> {
             token: TokenArg { token },
         }) => {
             let resp = client
-                .delete(join_url(&cli.url, "/admin/identities"))
+                .delete(admin_url(&cli.url, &["identities", &provider, &subject])?)
                 .bearer_auth(&token)
-                .json(&serde_json::json!({
-                    "provider": provider,
-                    "subject": subject,
-                }))
                 .send()
                 .await?;
             let status = resp.status();
@@ -1773,6 +1864,18 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
             }
+            UserAction::Get {
+                username,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["users", &username])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
             UserAction::Disable {
                 username,
                 token: TokenArg { token },
@@ -1902,6 +2005,20 @@ async fn run() -> anyhow::Result<()> {
                     }
                 }
             }
+            BindingAction::Get {
+                role,
+                subject_kind,
+                subject,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["bindings", &role, &subject_kind, &subject])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
             BindingAction::Delete {
                 role,
                 subject_kind,
@@ -1909,11 +2026,11 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["bindings"])?)
+                    .delete(admin_url(
+                        &cli.url,
+                        &["bindings", &role, &subject_kind, &subject],
+                    )?)
                     .bearer_auth(&token)
-                    .json(&serde_json::json!({
-                        "role": role, "subject_kind": subject_kind, "subject": subject
-                    }))
                     .send()
                     .await?;
                 let status = resp.status();
@@ -2163,15 +2280,29 @@ async fn run() -> anyhow::Result<()> {
                 .await?;
                 println!("{}", render_manifest_json(&all));
             }
+            QuotaAction::Get {
+                subject,
+                kind,
+                token: TokenArg { token },
+            } => {
+                let [sk, s, k] = quota_item_segments(&subject, &kind);
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["quota", &sk, &s, &k])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
             QuotaAction::Delete {
                 subject,
                 kind,
                 token: TokenArg { token },
             } => {
+                let [sk, s, k] = quota_item_segments(&subject, &kind);
                 let resp = client
-                    .delete(admin_url(&cli.url, &["quota"])?)
+                    .delete(admin_url(&cli.url, &["quota", &sk, &s, &k])?)
                     .bearer_auth(&token)
-                    .json(&quota_subject_request(&subject, Some(&kind), None, None))
                     .send()
                     .await?;
                 let status = resp.status();
@@ -2237,6 +2368,18 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(secret_error_message(status, &body));
                 }
             }
+            SecretAction::Get {
+                name,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["secrets", &name])?,
+                    &token,
+                    secret_error_message,
+                )
+                .await?;
+            }
             SecretAction::Ls(TokenArg { token }) => {
                 let all = list_all(
                     &client,
@@ -2277,7 +2420,7 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
             ServiceAction::Ls {
-                owner,
+                user,
                 operator,
                 status,
                 token: TokenArg { token },
@@ -2285,8 +2428,8 @@ async fn run() -> anyhow::Result<()> {
                 let mut url = admin_url(&cli.url, &["services"])?;
                 {
                     let mut q = url.query_pairs_mut();
-                    if let Some(o) = &owner {
-                        q.append_pair("owner", o);
+                    if let Some(u) = &user {
+                        q.append_pair("user", u);
                     }
                     if operator {
                         q.append_pair("operator", "true");
@@ -2297,6 +2440,18 @@ async fn run() -> anyhow::Result<()> {
                 }
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
+            }
+            ServiceAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["services", &id.to_string()])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
             }
             ServiceAction::Rm {
                 id,
@@ -2363,6 +2518,18 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
                 println!("{}", render_manifest_json(&all));
+            }
+            GroupAction::Get {
+                name,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["groups", &name])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
             }
             GroupAction::Delete {
                 name,
@@ -2462,15 +2629,15 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Schedule(ScheduleArgs { action }) => match action {
             ScheduleAction::List {
-                principal,
+                user,
                 include_cancelled,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["schedules"])?;
                 {
                     let mut q = url.query_pairs_mut();
-                    if let Some(p) = &principal {
-                        q.append_pair("principal", p);
+                    if let Some(u) = &user {
+                        q.append_pair("user", u);
                     }
                     if include_cancelled {
                         q.append_pair("include_cancelled", "true");
@@ -2478,6 +2645,18 @@ async fn run() -> anyhow::Result<()> {
                 }
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
+            }
+            ScheduleAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["schedules", &id.to_string()])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
             }
             ScheduleAction::Cancel {
                 id,
@@ -2506,6 +2685,19 @@ async fn run() -> anyhow::Result<()> {
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
+            IdentityAction::Get {
+                provider,
+                subject,
+                token: TokenArg { token },
+            } => {
+                get_item(
+                    &client,
+                    admin_url(&cli.url, &["identities", &provider, &subject])?,
+                    &token,
+                    rbac_error_message,
+                )
+                .await?;
+            }
             IdentityAction::ClearRelink {
                 instance,
                 native_identity,
@@ -2532,17 +2724,27 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Turn(TurnArgs { action }) => match action {
-            TurnAction::List {
+            TurnAction::Get {
+                id,
                 token: TokenArg { token },
             } => {
-                let all = list_all(
+                get_item(
                     &client,
-                    admin_url(&cli.url, &["turns"])?,
+                    admin_url(&cli.url, &["turns", &id.to_string()])?,
                     &token,
-                    cli.limit,
                     rbac_error_message,
                 )
                 .await?;
+            }
+            TurnAction::List {
+                user,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["turns"])?;
+                if let Some(u) = &user {
+                    url.query_pairs_mut().append_pair("user", u);
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
             TurnAction::Cancel {
@@ -2564,15 +2766,15 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Task(TaskArgs { action }) => match action {
             TaskAction::List {
-                principal,
+                user,
                 status,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["tasks"])?;
                 {
                     let mut q = url.query_pairs_mut();
-                    if let Some(p) = &principal {
-                        q.append_pair("principal", p);
+                    if let Some(u) = &user {
+                        q.append_pair("user", u);
                     }
                     if let Some(s) = &status {
                         q.append_pair("status", s);
@@ -2780,6 +2982,75 @@ mod tests {
         );
     }
 
+    /// Item URLs: every segment is one percent-encoded path segment, so a Matrix id (`@`, `:`) or a subject containing `/` cannot
+    /// escape its position; the body-less DELETE routes depend on it.
+    #[test]
+    fn item_urls_encode_each_subject_as_one_segment() {
+        let url = admin_url(
+            "http://h",
+            &["identities", "channel:matrix", "@a/b:example.org"],
+        )
+        .unwrap();
+        assert_eq!(
+            url.path(),
+            "/admin/identities/channel:matrix/@a%2Fb:example.org"
+        );
+        let q = quota_item_segments(
+            &QuotaSubjectArg {
+                user: Some("alice".into()),
+                channel_instance: None,
+            },
+            "llm_turn",
+        );
+        assert_eq!(q, ["user", "alice", "llm_turn"]);
+        let q = quota_item_segments(
+            &QuotaSubjectArg {
+                user: None,
+                channel_instance: Some("irc-1".into()),
+            },
+            "llm_turn",
+        );
+        assert_eq!(q, ["channel_instance", "irc-1", "llm_turn"]);
+    }
+
+    #[test]
+    fn get_subcommands_parse() {
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        for args in [
+            vec!["user", "get", "alice"],
+            vec!["group", "get", "ops"],
+            vec!["service", "get", id],
+            vec!["schedule", "get", id],
+            vec!["turn", "get", id],
+            vec!["turn", "list", "--user", "alice"],
+            vec!["secret", "get", "acme"],
+            vec![
+                "binding",
+                "get",
+                "--role",
+                "r",
+                "--subject-kind",
+                "user",
+                "--subject",
+                "alice",
+            ],
+            vec!["quota", "get", "--user", "alice", "--kind", "llm_turn"],
+            vec![
+                "identity",
+                "get",
+                "--provider",
+                "channel:x",
+                "--subject",
+                "s",
+            ],
+        ] {
+            let mut full = vec!["kubeclaw-admin", "--url", "http://x"];
+            full.extend(args.iter());
+            full.extend(["--token", "t"]);
+            assert!(Cli::try_parse_from(full).is_ok(), "{args:?}");
+        }
+    }
+
     #[test]
     fn quota_set_accepts_the_embedding_call_kind() {
         let parsed = Cli::try_parse_from([
@@ -2905,7 +3176,7 @@ mod tests {
             "http://x",
             "schedule",
             "list",
-            "--principal",
+            "--user",
             "alice",
             "--include-cancelled",
             "--limit",
@@ -3012,12 +3283,12 @@ mod tests {
     fn render_users_emits_one_tab_separated_line_per_entry_in_order() {
         let users = vec![
             UserSummary {
-                id: "id-1".into(),
+                user_id: "id-1".into(),
                 username: "alice".into(),
                 status: "active".into(),
             },
             UserSummary {
-                id: "id-2".into(),
+                user_id: "id-2".into(),
                 username: "bob".into(),
                 status: "active".into(),
             },
@@ -3701,16 +3972,8 @@ mod tests {
         for args in [
             vec!["task", "list", "--token", "t"],
             vec![
-                "task",
-                "list",
-                "--principal",
-                "alice",
-                "--status",
-                "running",
-                "--limit",
-                "5",
-                "--token",
-                "t",
+                "task", "list", "--user", "alice", "--status", "running", "--limit", "5",
+                "--token", "t",
             ],
             vec!["task", "get", id, "--token", "t"],
             vec!["task", "cancel", id, "--token", "t"],
@@ -3960,7 +4223,7 @@ mod tests {
             "http://x",
             "service",
             "ls",
-            "--owner",
+            "--user",
             "alice",
             "--status",
             "pending",

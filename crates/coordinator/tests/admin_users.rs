@@ -251,7 +251,7 @@ async fn set_password_target_guard_refuses_reset_of_a_more_privileged_admin() {
         .send()
         .await
         .unwrap();
-    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
 }
 
 /// User CREATE needs no guard (A10): a brand-new user has zero grants, so
@@ -533,9 +533,11 @@ async fn unlink_identity_target_guard_refuses_unlink_from_a_more_privileged_user
     let weak_token = login(&client, addr, "weak-unlinker", "correct-horse-battery-39").await;
 
     let refused = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-2", "some-subject-id"],
+        ))
         .bearer_auth(&weak_token)
-        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id"}))
         .send()
         .await
         .unwrap();
@@ -543,9 +545,11 @@ async fn unlink_identity_target_guard_refuses_unlink_from_a_more_privileged_user
 
     // Positive control: the dominating actor itself can unlink it.
     let allowed = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-2", "some-subject-id"],
+        ))
         .bearer_auth(&target_token)
-        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id"}))
         .send()
         .await
         .unwrap();
@@ -661,7 +665,7 @@ async fn each_user_route_requires_admin_users_not_a_different_kind() {
         .unwrap();
     assert_eq!(
         sp_right.status(),
-        204,
+        200,
         "SET-PASSWORD: admin:users must authorize"
     );
 
@@ -689,9 +693,11 @@ async fn each_user_route_requires_admin_users_not_a_different_kind() {
 
     // 5. DELETE /admin/identities (UNLINK) -- last, consumes the link.
     let unlink_wrong = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-3", "cross-kind-subject"],
+        ))
         .bearer_auth(&wrong_token)
-        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject"}))
         .send()
         .await
         .unwrap();
@@ -701,9 +707,11 @@ async fn each_user_route_requires_admin_users_not_a_different_kind() {
         "UNLINK: admin:roles alone must not authorize"
     );
     let unlink_right = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(
+            addr,
+            &["identities", "channel:matrix-3", "cross-kind-subject"],
+        ))
         .bearer_auth(&right_token)
-        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject"}))
         .send()
         .await
         .unwrap();
@@ -870,7 +878,7 @@ async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
         .send()
         .await
         .unwrap();
-    assert_eq!(set.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(set.status(), reqwest::StatusCode::OK);
     let set_body = set.text().await.unwrap();
     assert!(
         !set_body.contains(SET_PW),
@@ -958,11 +966,9 @@ async fn the_a10_guard_still_applies_to_unlinking_a_needs_relink_row() {
         "correct-horse-battery-41",
     )
     .await;
-    let body = json!({"provider": "channel:dev-9", "subject": "aci-9"});
     let refused = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(addr, &["identities", "channel:dev-9", "aci-9"]))
         .bearer_auth(&weak_token)
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -972,9 +978,8 @@ async fn the_a10_guard_still_applies_to_unlinking_a_needs_relink_row() {
         "a needs_relink row must still be guarded"
     );
     let allowed = client
-        .delete(format!("http://{addr}/admin/identities"))
+        .delete(item_url(addr, &["identities", "channel:dev-9", "aci-9"]))
         .bearer_auth(&strong_token)
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -1252,4 +1257,11 @@ async fn link_identity_accepts_a_fingerprint_and_refuses_an_invalid_one_with_400
         .unwrap()
         .unwrap();
     assert_eq!(row.fingerprint.as_deref(), Some("fp-1"));
+}
+
+/// Item URL: each segment is one percent-encoded path segment (body-less DELETE/GET item routes).
+fn item_url(addr: std::net::SocketAddr, segments: &[&str]) -> String {
+    let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+    u.path_segments_mut().unwrap().extend(segments);
+    u.to_string()
 }

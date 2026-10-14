@@ -696,11 +696,39 @@ pub async fn needs_relink_owners(pool: &PgPool, provider: &str) -> anyhow::Resul
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RelinkEntry {
+    pub user_id: uuid::Uuid,
     pub provider: String,
     pub subject: String,
     pub username: String,
     pub fingerprint_pinned: bool,
     pub needs_relink: bool,
+}
+
+/// One identity link by its unique `(provider, subject)`, in the list's shape; `None` when unlinked.
+pub async fn get_identity(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+) -> anyhow::Result<Option<RelinkEntry>> {
+    let row: Option<(uuid::Uuid, String, String, String, bool, bool)> = sqlx::query_as(
+        r#"SELECT u.id, i.provider, i.subject, u.username, i.fingerprint IS NOT NULL, i.needs_relink
+           FROM identity i JOIN "user" u ON u.id = i.user_id
+           WHERE i.provider = $1 AND i.subject = $2"#,
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(user_id, provider, subject, username, fingerprint_pinned, needs_relink)| RelinkEntry {
+            user_id,
+            provider,
+            subject,
+            username,
+            fingerprint_pinned,
+            needs_relink,
+        },
+    ))
 }
 
 pub async fn list_needs_relink(
@@ -719,8 +747,8 @@ pub async fn list_identities(
     limit: i64,
     after: Option<(String, String)>,
 ) -> anyhow::Result<Vec<RelinkEntry>> {
-    let rows: Vec<(String, String, String, bool, bool)> = sqlx::query_as(
-        r#"SELECT i.provider, i.subject, u.username, i.fingerprint IS NOT NULL, i.needs_relink
+    let rows: Vec<(uuid::Uuid, String, String, String, bool, bool)> = sqlx::query_as(
+        r#"SELECT u.id, i.provider, i.subject, u.username, i.fingerprint IS NOT NULL, i.needs_relink
            FROM identity i JOIN "user" u ON u.id = i.user_id
            WHERE ($1::text IS NULL OR i.provider = $1)
              AND ($2::bool IS NULL OR i.needs_relink = $2)
@@ -737,12 +765,15 @@ pub async fn list_identities(
     Ok(rows
         .into_iter()
         .map(
-            |(provider, subject, username, fingerprint_pinned, needs_relink)| RelinkEntry {
-                provider,
-                subject,
-                username,
-                fingerprint_pinned,
-                needs_relink,
+            |(user_id, provider, subject, username, fingerprint_pinned, needs_relink)| {
+                RelinkEntry {
+                    user_id,
+                    provider,
+                    subject,
+                    username,
+                    fingerprint_pinned,
+                    needs_relink,
+                }
             },
         )
         .collect())

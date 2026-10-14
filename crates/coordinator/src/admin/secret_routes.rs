@@ -1,4 +1,4 @@
-//! `GET|POST /admin/secrets`, `PUT|DELETE /admin/secrets/:name` (spec 5.5). Operator-managed SHARED secrets only: a value is
+//! `GET|POST /admin/secrets`, `GET|PUT|DELETE /admin/secrets/:name` (spec 5.5). Operator-managed SHARED secrets only: a value is
 //! written through the broker (`SecretWriter`), its metadata through `secret_meta`; no route ever returns a value (P9). Like
 //! `quota_routes.rs` there is no escalation guard: a secret grants no permission, `admin:secrets` is the whole story. Order on every
 //! route: auth, grant, request shape, then store/writer. Delete order is backend first, then Postgres (spec 5.6).
@@ -128,12 +128,6 @@ pub(crate) struct PutSecretRequest {
     value: Zeroizing<String>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct SecretWritten {
-    name: String,
-    version: i64,
-}
-
 /// `PUT /admin/secrets/:name` `{value}` -> a managed shared secret. 409 when the name is an external pointer, `backend_read_only` on
 /// the `file` backend, 503 `secret_store_unavailable` when the store cannot be reached. Metadata is written only after the backend
 /// accepted the value, so a failed write changes nothing.
@@ -142,7 +136,7 @@ pub async fn put_secret_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutSecretRequest>,
-) -> Result<Json<SecretWritten>, AdminError> {
+) -> Result<Json<SharedSecretView>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&name) {
@@ -169,6 +163,7 @@ pub async fn put_secret_route(
     // From here the backend holds the new value: any failure must say so (and be retryable), not be a bare 500.
     let version_i = i64::try_from(version).map_err(|e| stranded(&name, version, e))?;
     // The conditional upsert is the race backstop for the pre-check above: it writes only over a managed row or a new name.
+    let updated_at = chrono::Utc::now();
     let recorded = secret_meta::upsert_managed_secret_meta(
         &state.pool,
         &SecretMetaRow {
@@ -177,7 +172,7 @@ pub async fn put_secret_route(
             mode: SecretMode::Managed,
             external_ref: None,
             version: version_i,
-            updated_at: chrono::Utc::now(),
+            updated_at,
             updated_by: format!("admin:{}", principal.0),
         },
     )
@@ -195,9 +190,14 @@ pub async fn put_secret_route(
         &format!("put version={version_i}"),
     )
     .await;
-    Ok(Json(SecretWritten {
+    Ok(Json(SharedSecretView {
+        kind: "shared",
         name,
+        mode: "managed",
+        external_ref: None,
         version: version_i,
+        updated_at: updated_at.to_rfc3339(),
+        updated_by: format!("admin:{}", principal.0),
     }))
 }
 
@@ -214,7 +214,7 @@ pub async fn register_secret_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<RegisterSecretRequest>,
-) -> Result<(StatusCode, Json<SecretWritten>), AdminError> {
+) -> Result<(StatusCode, Json<SharedSecretView>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&body.name) {
@@ -253,9 +253,14 @@ pub async fn register_secret_route(
     };
     Ok((
         status,
-        Json(SecretWritten {
+        Json(SharedSecretView {
+            kind: "shared",
             name: body.name,
+            mode: "external",
+            external_ref: Some(body.external_ref),
             version,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            updated_by: format!("admin:{}", principal.0),
         }),
     ))
 }
@@ -327,7 +332,7 @@ pub(crate) struct SharedSecretView {
 #[derive(Serialize)]
 pub(crate) struct UserSecretCount {
     kind: &'static str,
-    owner: Uuid,
+    user_id: Uuid,
     username: Option<String>,
     count: usize,
 }
@@ -344,8 +349,39 @@ impl SecretEntry {
     fn key(&self) -> Vec<String> {
         match self {
             SecretEntry::Shared(s) => vec!["shared".into(), s.name.clone()],
-            SecretEntry::PerUser(u) => vec!["user".into(), u.owner.to_string()],
+            SecretEntry::PerUser(u) => vec!["user".into(), u.user_id.to_string()],
         }
+    }
+}
+
+/// `GET /admin/secrets/:name`: one shared secret's metadata (never its value). 404 unknown. Per-user keys have no item URL: the
+/// admin sees only a per-owner count in the list (the keys belong to the user).
+pub async fn get_secret_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<SharedSecretView>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let row = secret_meta::get_secret_meta(&state.pool, None, &name)
+        .await
+        .map_err(|e| db_err("reading secret metadata", &name, e))?
+        .ok_or_else(|| AdminError::not_found(format!("no secret named `{name}`")))?;
+    Ok(Json(shared_view(row)))
+}
+
+fn shared_view(row: SecretMetaRow) -> SharedSecretView {
+    SharedSecretView {
+        kind: "shared",
+        name: row.key,
+        mode: match row.mode {
+            SecretMode::Managed => "managed",
+            SecretMode::External => "external",
+        },
+        external_ref: row.external_ref,
+        version: row.version,
+        updated_at: row.updated_at.to_rfc3339(),
+        updated_by: row.updated_by,
     }
 }
 
@@ -370,18 +406,7 @@ pub async fn list_secrets_route(
     let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
     for row in rows {
         match row.owner_user_id {
-            None => shared.push(SharedSecretView {
-                kind: "shared",
-                name: row.key,
-                mode: match row.mode {
-                    SecretMode::Managed => "managed",
-                    SecretMode::External => "external",
-                },
-                external_ref: row.external_ref,
-                version: row.version,
-                updated_at: row.updated_at.to_rfc3339(),
-                updated_by: row.updated_by,
-            }),
+            None => shared.push(shared_view(row)),
             Some(owner) => *counts.entry(owner).or_default() += 1,
         }
     }
@@ -399,7 +424,7 @@ pub async fn list_secrets_route(
         .into_iter()
         .map(|(owner, count)| UserSecretCount {
             kind: "per_user",
-            owner,
+            user_id: owner,
             username: names
                 .iter()
                 .find(|(id, _)| *id == owner)

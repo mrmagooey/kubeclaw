@@ -1,4 +1,4 @@
-//! `POST|GET /admin/groups`, `DELETE /admin/groups/:name`, `GET /admin/
+//! `POST|GET /admin/groups`, `GET|DELETE /admin/groups/:name`, `GET /admin/
 //! groups/:name/members`, `PUT|DELETE /admin/groups/:name/members/
 //! :username` (S3-T2, docs/PROJECT-STATE.md A22 "local group membership
 //! management"). Grant kind `admin:groups`, same per-kind-grant mechanism
@@ -69,7 +69,7 @@ pub async fn create_group_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<CreateGroupRequest>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<(StatusCode, Json<GroupResponse>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -80,7 +80,10 @@ pub async fn create_group_route(
             // here -- unlike a username, a group name can never carry an
             // OIDC-provisioned, unrestricted value.
             tracing::info!(admin = %principal.0, kind = "group", name = %body.name, action = "create", "admin group create");
-            Ok(StatusCode::CREATED)
+            Ok((
+                StatusCode::CREATED,
+                Json(load_group(&state, &body.name).await?),
+            ))
         }
         Ok(CreateGroupOutcome::NameTaken) => Err((
             StatusCode::CONFLICT,
@@ -109,6 +112,27 @@ impl From<identity::GroupSummary> for GroupResponse {
             idp_members: g.idp_members,
         }
     }
+}
+
+async fn load_group(state: &AdminState, name: &str) -> Result<GroupResponse, AdminError> {
+    identity::list_groups(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .find(|g| g.name == name)
+        .map(GroupResponse::from)
+        .ok_or_else(|| AdminError::not_found(format!("no group named `{name}`")))
+}
+
+/// `GET /admin/groups/:name`: one group with its member counts. 404 unknown.
+pub async fn get_group_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<GroupResponse>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    Ok(Json(load_group(&state, &name).await?))
 }
 
 /// `GET /admin/groups`: every group, with local/IdP member counts. No
@@ -207,7 +231,7 @@ pub async fn add_group_member_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path((name, username)): Path<(String, String)>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<(StatusCode, Json<GroupMemberResponse>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -217,6 +241,10 @@ pub async fn add_group_member_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
+    let member = GroupMemberResponse {
+        username: username.clone(),
+        source: "local".to_string(),
+    };
     let result =
         identity::add_member(&state.pool, &name, &username, dominance_check(actor_grants)).await;
 
@@ -233,9 +261,9 @@ pub async fn add_group_member_route(
                 username = ?username, action = "add", outcome = "added",
                 "admin group member add"
             );
-            Ok(StatusCode::CREATED)
+            Ok((StatusCode::CREATED, Json(member)))
         }
-        Ok(AddMemberOutcome::AlreadyMember) => Ok(StatusCode::OK),
+        Ok(AddMemberOutcome::AlreadyMember) => Ok((StatusCode::OK, Json(member))),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");

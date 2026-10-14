@@ -149,7 +149,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         "source",
         "capability",
         "external_id",
-        "principal",
+        "user_id",
         "username",
         "channel_instance",
         "conversation_ref",
@@ -174,14 +174,14 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         "the list never carries raw content"
     );
     // Filters.
-    let (_, v) = get("/admin/tasks?principal=bob".into()).await;
+    let (_, v) = get("/admin/tasks?user=bob".into()).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["id"], b1.id.0.to_string());
     assert_eq!(v["items"][0]["username"], "bob");
     let (_, v) = get("/admin/tasks?status=completed".into()).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["result_preview"], "the result");
-    assert_eq!(get("/admin/tasks?principal=nobody".into()).await.0, 404);
+    assert_eq!(get("/admin/tasks?user=nobody".into()).await.0, 404);
     assert_eq!(get("/admin/tasks?status=bogus".into()).await.0, 400);
     assert_eq!(get("/admin/tasks?limit=0".into()).await.0, 400);
     assert_eq!(get("/admin/tasks?limit=501".into()).await.0, 400);

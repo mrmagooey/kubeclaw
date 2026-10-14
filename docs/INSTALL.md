@@ -780,7 +780,8 @@ already covers it; for a narrower role bind
 `{"verb":"admin","resource":"admin:schedules"}` with `kubeclaw-admin role put`).
 
 ```bash
-kubeclaw-admin schedule list [--principal <username>] [--include-cancelled] [--limit N]
+kubeclaw-admin schedule list [--user <username>] [--include-cancelled] [--limit N]
+kubeclaw-admin schedule get <schedule-id>
 kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 ```
 
@@ -790,7 +791,7 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   already run. Cancelled schedules are hidden unless `--include-cancelled`.
   The REST list is paginated (see "Admin API list responses"); the CLI follows
   every page unless `--limit` caps the rows. An unknown
-  `--principal` username, or an unknown schedule id on `cancel`, prints
+  `--user` username, or an unknown schedule id on `get`/`cancel`, prints
   `not found` on stderr (HTTP 404) and exits non-zero.
 - `cancel` is a **soft delete** and idempotent (`already_cancelled: true` in the
   body when it was already cancelled). It deletes the schedule's two invoke
@@ -803,7 +804,7 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 - **Deleting a channel instance.** The server returns 409 Conflict with
   code `in_use` (the CLI prints `conflict: channel instance ... still has schedules`). Active and *failed* schedules block the
   delete; cancelled ones do not. To unblock it:
-  1. `kubeclaw-admin schedule list --principal <username>` and find the
+  1. `kubeclaw-admin schedule list --user <username>` and find the
      schedules of that instance;
   2. cancel each with `kubeclaw-admin schedule cancel <id>`;
   3. retry the delete.
@@ -865,7 +866,7 @@ kubeclaw-admin turn list                  # running and queued turns, oldest fir
 kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 ```
 
-- `list` shows `turn_id`, channel instance, conversation, principal and username, `state`
+- `list` (optionally `--user <username>`) and `get <turn-id>` show `turn_id`, channel instance, conversation, `user_id` and `username`, `state`
   (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
 - `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
   conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
@@ -968,7 +969,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
   `{"verb":"admin","resource":"admin:tasks"}`):
 
 ```bash
-kubeclaw-admin task list [--principal <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
+kubeclaw-admin task list [--user <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
 kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
 kubeclaw-admin task cancel <task-id>   # idempotent
 ```
@@ -1549,12 +1550,14 @@ printf %s "$VALUE" | kubeclaw-admin secret set github-shared --from-stdin
 kubeclaw-admin secret set github-shared --from-file ./token.txt             # rotate = set again (the version rises)
 kubeclaw-admin secret register github --ref 'k8s:github-token#token'        # external pointer; never written or deleted by KubeClaw
 kubeclaw-admin secret ls                                                     # metadata only
+kubeclaw-admin secret get github-shared                                      # one secret's metadata, never the value
 kubeclaw-admin secret rm github-shared                                       # 409 while a service references it
 
 # an operator service: shared (one credential for everyone) or a per-user template (the host is fixed, each user supplies a key)
 kubeclaw-admin service add github --url https://api.github.com --auth bearer --secret github-shared
 kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
-kubeclaw-admin service ls --status pending                                   # also --owner <username>, --operator
+kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
+kubeclaw-admin service get <id>
 kubeclaw-admin service approve <id>                                          # also reject | disable
 kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
 ```
@@ -1607,6 +1610,46 @@ removed while you page appears exactly once. `GET /admin/secrets` lists shared s
 concatenated `items` array; the global `--limit N` stops after N rows. `GET /admin/identities` lists every link (`needs_relink` is an
 optional `true`/`false` filter, `instance` an optional channel-instance filter). `POST .../service-token` and
 `.../service-token/rotate` take an optional JSON body: with no body (or an empty one) they use the defaults.
+
+### Admin API resources, keys and item URLs
+
+Every admin resource has an item URL that answers `GET` (the same body a list row has, or for a POST/PUT the body it returned).
+`DELETE` never takes a body: the whole key is in the path, and each path segment is percent-encoded (a Matrix id
+`@alice:example.org` or a subject containing `/` must be encoded; `kubeclaw-admin` does it for you). The old body-carrying
+`DELETE /admin/bindings`, `DELETE /admin/identities` and `DELETE /admin/quota` are gone (they answer `405`).
+
+| Resource | Key (the field a row carries) | Item URL |
+|---|---|---|
+| user | `username` (`user_id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
+| group | `name` | `/admin/groups/:name` (members: `/admin/groups/:name/members[/:username]`) |
+| role | `name` | `/admin/roles/:name` |
+| binding | `role` + `subject_kind` + `subject` (no id of its own) | `/admin/bindings/:role/:subject_kind/:subject` |
+| identity link | `provider` + `subject` | `/admin/identities/:provider/:subject` |
+| quota bucket | `subject` (`user` or `channel_instance`) + `kind` | `/admin/quota/:subject_kind/:subject/:kind`, `subject_kind` being `user` or `channel_instance` |
+| shared secret | `name` | `/admin/secrets/:name` (metadata only, never the value) |
+| service | `id` (UUID) | `/admin/services/:id` |
+| schedule | `id` (UUID) | `/admin/schedules/:id` |
+| task | `id` (UUID) | `/admin/tasks/:id` |
+| turn | `turn_id` (UUID) | `/admin/turns/:turn_id` |
+| registry tool, capability | `name` | `/admin/registry/tools/:name`, `/admin/registry/capabilities/:name` |
+| registry channel | `type` | `/admin/registry/channels/:type` |
+| channel instance | `id` | `/admin/channel-instances/:id` |
+
+Per-user secrets have no admin item URL: a user's keys belong to that user, and the admin sees only a count per owner in
+`GET /admin/secrets` (`"kind": "per_user"`, with `user_id` and `username`). A user binding's `subject` is the **username** (a list row
+also carries `user_id`), so a row's `subject` feeds straight back into the item path.
+
+One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
+username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
+`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answers `user_id` and `username`.
+
+Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
+the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`
+the role, `POST /admin/bindings` the binding (plus its `warnings`/`ceiling` advisories when there are any), `POST /admin/identities` the link,
+`PUT /admin/quota` the bucket, `PUT`/`POST /admin/secrets` the secret's metadata, `PUT /admin/registry/...` the stored manifest (with `warnings`
+as an extra field only when there are any), `PUT /admin/channel-instances/:id` and its credential rotation the instance (plus the one-time
+`credential`). `DELETE /admin/services/:id` answers `204` when done and `202` with `{"status":"deleting"}` while the secret backend is
+unavailable and the reaper finishes it. Token mints (`channel-tokens`, `service-token`) answer the token itself.
 
 ### Admin permissions
 

@@ -121,6 +121,24 @@ fn is_duplicate_verification_credential(e: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
+/// The stored instance (as GET returns it); on create and on rotation also the one-time `credential`, which is never stored in
+/// the clear and never returned again.
+async fn stored_with_credential(
+    state: &AdminState,
+    id: &str,
+    credential: Option<String>,
+) -> Result<serde_json::Value, AdminError> {
+    let instance = registry::get_channel_instance(&state.pool, id)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    let mut body = serde_json::to_value(&instance).map_err(|_| AdminError::internal())?;
+    if let (Some(credential), Some(obj)) = (credential, body.as_object_mut()) {
+        obj.insert("credential".to_string(), serde_json::json!(credential));
+    }
+    Ok(body)
+}
+
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -186,7 +204,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::CREATED,
-                Json(serde_json::json!({ "credential": credential })),
+                Json(stored_with_credential(&state, &id, Some(credential)).await?),
             )
                 .into_response())
         }
@@ -196,7 +214,11 @@ pub async fn put_channel_instance_route(
                 outcome = "updated", channel_type = %type_,
                 "admin registry put"
             );
-            Ok(StatusCode::OK.into_response())
+            Ok((
+                StatusCode::OK,
+                Json(stored_with_credential(&state, &id, None).await?),
+            )
+                .into_response())
         }
         Err(e) if e.downcast_ref::<TypeChanged>().is_some() => Err((
             StatusCode::CONFLICT,
@@ -344,7 +366,9 @@ pub async fn rotate_channel_instance_credential_route(
                 channel_type = %type_for_log,
                 "admin registry rotate -- credential minted, never logged"
             );
-            Ok(Json(serde_json::json!({ "credential": credential })))
+            Ok(Json(
+                stored_with_credential(&state, &id, Some(credential)).await?,
+            ))
         }
         None => Err(AdminError::not_found(format!("no channel instance `{id}`"))),
     }

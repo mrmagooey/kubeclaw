@@ -86,6 +86,14 @@ impl World {
             .await
             .unwrap()
     }
+    async fn get(&self, name: &str) -> reqwest::Response {
+        self.http
+            .get(self.url(&format!("/admin/secrets/{name}")))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+    }
     async fn register(&self, name: &str, external_ref: &str) -> reqwest::Response {
         self.http
             .post(self.url("/admin/secrets"))
@@ -141,7 +149,30 @@ async fn put_list_delete_round_trips_and_never_returns_the_value() {
     let put = w.put("acme-key", SENTINEL).await;
     assert_eq!(put.status(), 200);
     let body: Value = put.json().await.unwrap();
-    assert_eq!(body, json!({ "name": "acme-key", "version": 1 }));
+    assert_eq!(
+        (
+            body["name"].clone(),
+            body["version"].clone(),
+            body["mode"].clone(),
+            body["kind"].clone()
+        ),
+        (
+            json!("acme-key"),
+            json!(1),
+            json!("managed"),
+            json!("shared")
+        ),
+        "a PUT returns the stored resource (the same metadata a GET returns)"
+    );
+    assert!(body["updated_by"].is_string());
+    let fetched = w.get("acme-key").await;
+    assert_eq!(fetched.status(), 200);
+    let fetched: Value = fetched.json().await.unwrap();
+    assert_eq!(fetched["version"], 1);
+    assert!(
+        !fetched.to_string().contains(SENTINEL),
+        "GET never returns the value"
+    );
     assert!(w.writer.contains(None, "acme-key"));
     assert_eq!(
         w.writer.held_sha256(None, "acme-key"),

@@ -1811,14 +1811,7 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
 
     let list = run_cli(
         &[
-            "--url",
-            &url,
-            "schedule",
-            "list",
-            "--principal",
-            "alice",
-            "--token",
-            &token,
+            "--url", &url, "schedule", "list", "--user", "alice", "--token", &token,
         ],
         None,
     );

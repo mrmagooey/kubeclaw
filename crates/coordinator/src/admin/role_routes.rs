@@ -70,7 +70,7 @@ pub async fn put_role_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutRoleRequest>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<(StatusCode, Json<RoleResponse>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -153,7 +153,11 @@ pub async fn put_role_route(
                 RolePutOutcome::Updated { .. } => StatusCode::OK,
             };
             log_role_put(&principal, &name, &outcome, &permissions);
-            Ok(status)
+            let stored = rbac::get_role(&state.pool, &name)
+                .await
+                .map_err(|_| AdminError::internal())?
+                .ok_or_else(AdminError::internal)?;
+            Ok((status, Json(stored.into())))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(AdminError::conflict(
             "protected_role",

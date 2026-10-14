@@ -195,7 +195,7 @@ async fn local_login_is_refused_for_a_disabled_account_identically_to_a_wrong_pa
     )
     .await;
     let disabled = disable(&client, addr, &admin_token, "disable-login-target").await;
-    assert_eq!(disabled.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(disabled.status(), reqwest::StatusCode::OK);
 
     let auth_after = client
         .post(format!("http://{addr}/authenticate"))
@@ -247,7 +247,7 @@ async fn an_existing_admin_session_is_rejected_the_instant_its_principal_is_disa
 
     let root_token = login(&client, addr, "session-root", "correct-horse-battery-102").await;
     let disabled = disable(&client, addr, &root_token, "session-victim").await;
-    assert_eq!(disabled.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(disabled.status(), reqwest::StatusCode::OK);
 
     let after = client
         .get(format!("http://{addr}/admin/whoami"))
@@ -317,7 +317,7 @@ async fn reenabling_a_principal_does_not_resurrect_a_session_issued_before_the_d
     );
 
     let d = disable(&client, addr, &root_token, "resurrect-victim").await;
-    assert_eq!(d.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(d.status(), reqwest::StatusCode::OK);
     assert_eq!(
         whoami(old_token.clone()).await.status(),
         reqwest::StatusCode::UNAUTHORIZED,
@@ -325,7 +325,7 @@ async fn reenabling_a_principal_does_not_resurrect_a_session_issued_before_the_d
     );
 
     let e = enable(&client, addr, &root_token, "resurrect-victim").await;
-    assert_eq!(e.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(e.status(), reqwest::StatusCode::OK);
     assert_eq!(
         whoami(old_token.clone()).await.status(),
         reqwest::StatusCode::UNAUTHORIZED,
@@ -418,7 +418,7 @@ async fn disable_route_refuses_a_narrow_admin_disabling_a_broader_one_but_allows
     // Positive control: the same narrow admin CAN disable a dominated
     // (zero-grant) user.
     let allowed = disable(&client, addr, &narrow_token, "escalation-plain-user").await;
-    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
     assert_eq!(status_of(&pool, "escalation-plain-user").await, "disabled");
 }
 
@@ -469,9 +469,9 @@ async fn enable_route_refuses_a_narrow_admin_reenabling_a_broader_disabled_admin
     // Disable both targets via broad2 (a dominating actor), before the
     // narrow admin ever gets involved.
     let d1 = disable(&client, addr, &broad2_token, "reenable-broad-admin").await;
-    assert_eq!(d1.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(d1.status(), reqwest::StatusCode::OK);
     let d2 = disable(&client, addr, &broad2_token, "reenable-plain-user").await;
-    assert_eq!(d2.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(d2.status(), reqwest::StatusCode::OK);
     assert_eq!(status_of(&pool, "reenable-broad-admin").await, "disabled");
     assert_eq!(status_of(&pool, "reenable-plain-user").await, "disabled");
 
@@ -501,7 +501,7 @@ async fn enable_route_refuses_a_narrow_admin_reenabling_a_broader_disabled_admin
     // Positive control: the same narrow admin CAN re-enable a dominated
     // (disabled, zero-grant) target.
     let allowed = enable(&client, addr, &narrow_token, "reenable-plain-user").await;
-    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
     assert_eq!(status_of(&pool, "reenable-plain-user").await, "active");
 }
 
@@ -574,12 +574,12 @@ async fn disable_route_never_trips_the_admin_lockout_guard_for_a_non_admin_targe
     .await;
 
     let resp = disable(&client, addr, &token, "no-admin-star-target").await;
-    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
     assert_eq!(status_of(&pool, "no-admin-star-target").await, "disabled");
 }
 
 /// Idempotency (S3-T4 brief): disabling an already-disabled user, or
-/// enabling an already-active one, is a no-op 204, not an error -- disable/
+/// enabling an already-active one, is a no-op 200, not an error -- disable/
 /// enable are desired-state verbs. Full round trip: disable, disable again
 /// (no-op), enable, enable again (no-op).
 #[tokio::test]
@@ -593,25 +593,25 @@ async fn disable_and_enable_are_idempotent_and_round_trip() {
     let token = login(&client, addr, "roundtrip-root", "correct-horse-battery-111").await;
 
     let d1 = disable(&client, addr, &token, "roundtrip-target").await;
-    assert_eq!(d1.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(d1.status(), reqwest::StatusCode::OK);
     assert_eq!(status_of(&pool, "roundtrip-target").await, "disabled");
 
     let d2 = disable(&client, addr, &token, "roundtrip-target").await;
     assert_eq!(
         d2.status(),
-        reqwest::StatusCode::NO_CONTENT,
+        reqwest::StatusCode::OK,
         "disabling an already-disabled user must be a no-op, not an error"
     );
     assert_eq!(status_of(&pool, "roundtrip-target").await, "disabled");
 
     let e1 = enable(&client, addr, &token, "roundtrip-target").await;
-    assert_eq!(e1.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(e1.status(), reqwest::StatusCode::OK);
     assert_eq!(status_of(&pool, "roundtrip-target").await, "active");
 
     let e2 = enable(&client, addr, &token, "roundtrip-target").await;
     assert_eq!(
         e2.status(),
-        reqwest::StatusCode::NO_CONTENT,
+        reqwest::StatusCode::OK,
         "enabling an already-active user must be a no-op, not an error"
     );
     assert_eq!(status_of(&pool, "roundtrip-target").await, "active");

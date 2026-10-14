@@ -26,6 +26,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AuditRow {
     pub id: i64,
+    /// `None` for a row with no principal (e.g. a refused exchange of an unknown token).
+    pub principal: Option<Uuid>,
     pub principal_username: Option<String>,
     pub resource: String,
     pub verb: String,
@@ -57,7 +59,7 @@ pub async fn list_authz_audit(
     limit: i64,
 ) -> anyhow::Result<Vec<AuditRow>> {
     let rows = sqlx::query_as(
-        r#"SELECT a.id, u.username AS principal_username, a.resource, a.verb,
+        r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal

@@ -36,14 +36,18 @@ fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }
 
-/// Spec §4.6: an empty body when there is nothing to say (existing callers see no
-/// change), `{"warnings": [...]}` otherwise.
-fn put_response(status: StatusCode, warnings: Vec<String>) -> Response {
-    if warnings.is_empty() {
-        status.into_response()
-    } else {
-        (status, Json(serde_json::json!({ "warnings": warnings }))).into_response()
+/// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, omitted
+/// when there are none.
+fn put_response<T: serde::Serialize>(
+    status: StatusCode,
+    resource: &T,
+    warnings: Vec<String>,
+) -> Result<Response, AdminError> {
+    let mut body = serde_json::to_value(resource).map_err(|_| AdminError::internal())?;
+    if let (false, Some(obj)) = (warnings.is_empty(), body.as_object_mut()) {
+        obj.insert("warnings".to_string(), serde_json::json!(warnings));
     }
+    Ok((status, Json(body)).into_response())
 }
 
 /// Spec §4.6: one `info` audit line when the new declaration is wider than the old.
@@ -255,7 +259,11 @@ pub async fn put_tool_route(
         manifest.background.as_ref(),
         state.background_max_seconds,
     ));
-    Ok(put_response(status, warnings))
+    let stored = registry::get_tool(&state.pool, &manifest.name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    put_response(status, &stored, warnings)
 }
 
 pub async fn get_tool_route(
@@ -558,7 +566,14 @@ pub async fn put_capability_route(
             }
         }
     }
-    Ok(put_response(status, warnings))
+    let stored = registry::get_capability(&state.pool, &manifest.name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    let row = kubeclaw_store::capability_health::get(&state.pool, &manifest.name)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    put_response(status, &view_of(stored, row.as_ref()), warnings)
 }
 
 /// A capability manifest plus its health (G6c, spec section 12): the manifest members are flattened, byte-for-byte as before.
@@ -826,7 +841,7 @@ pub async fn put_channel_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<(StatusCode, Json<PutChannelResponse>), AdminError> {
+) -> Result<Response, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(
         state.policy.as_ref(),
@@ -901,14 +916,11 @@ pub async fn put_channel_route(
             manifest.type_
         ));
     }
-    Ok((status, Json(PutChannelResponse { warnings })))
-}
-
-/// Body of `PUT /admin/registry/channels/:type`: `{}` or `{"warnings": [...]}`.
-#[derive(serde::Serialize)]
-pub struct PutChannelResponse {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
+    let stored = registry::get_channel(&state.pool, &manifest.type_)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    put_response(status, &stored, warnings)
 }
 
 /// Best-effort (a failed read only traces): every role bound to an instance of `type_` that the (now attested) ceiling
@@ -1078,5 +1090,39 @@ mod validate_basestring_template_tests {
     fn a_template_with_an_unbalanced_brace_count_is_caught_as_an_unknown_placeholder() {
         let err = validate_basestring_template("v0:{timestamp:{body}").unwrap_err();
         assert!(err.contains("unknown placeholder"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod put_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn put_response_carries_the_resource_and_adds_warnings_only_when_there_are_some() {
+        let body_of = |r: Response| async move {
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        };
+        let res = serde_json::json!({"name": "t"});
+        let (s, v) = body_of(put_response(StatusCode::CREATED, &res, vec![]).unwrap()).await;
+        assert_eq!(
+            (s, v),
+            (StatusCode::CREATED, serde_json::json!({"name": "t"}))
+        );
+        let (s, v) =
+            body_of(put_response(StatusCode::OK, &res, vec!["careful".into()]).unwrap()).await;
+        assert_eq!(
+            (s, v),
+            (
+                StatusCode::OK,
+                serde_json::json!({"name": "t", "warnings": ["careful"]})
+            )
+        );
     }
 }

@@ -118,7 +118,7 @@ async fn list_shape_filters_pagination_and_validation() {
     let first = &rows[0];
     assert_eq!(first["id"], ids[4].0.to_string());
     for key in [
-        "principal",
+        "user_id",
         "username",
         "channel_instance",
         "conversation_ref",
@@ -145,7 +145,7 @@ async fn list_shape_filters_pagination_and_validation() {
     );
 
     // principal filter (username) + pagination with has_more.
-    let bobs: Value = get("?principal=bob").await.json().await.unwrap();
+    let bobs: Value = get("?user=bob").await.json().await.unwrap();
     assert_eq!(bobs["items"].as_array().unwrap().len(), 2);
     assert!(bobs["items"]
         .as_array()
@@ -178,7 +178,7 @@ async fn list_shape_filters_pagination_and_validation() {
     assert_eq!(get("?limit=0").await.status(), 400);
     assert_eq!(get("?limit=501").await.status(), 400);
     assert_eq!(get("?cursor=%21%21").await.status(), 400);
-    assert_eq!(get("?principal=nobody").await.status(), 404);
+    assert_eq!(get("?user=nobody").await.status(), 404);
     assert_eq!(
         get("?limit=500").await.status(),
         200,

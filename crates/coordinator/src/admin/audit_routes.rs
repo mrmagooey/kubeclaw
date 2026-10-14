@@ -46,6 +46,7 @@ pub(crate) struct ListAuditQuery {
 #[derive(Serialize)]
 pub(crate) struct AuditRowResponse {
     id: i64,
+    user_id: Option<String>,
     username: Option<String>,
     resource: String,
     verb: String,
@@ -60,6 +61,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
     fn from(row: audit::AuditRow) -> Self {
         AuditRowResponse {
             id: row.id,
+            user_id: row.principal.map(|p| p.to_string()),
             username: row.principal_username,
             resource: row.resource,
             verb: row.verb,

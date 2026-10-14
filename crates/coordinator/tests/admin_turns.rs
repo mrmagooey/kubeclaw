@@ -120,7 +120,7 @@ async fn list_shows_running_then_queued_with_usernames_and_is_empty_when_idle() 
     assert_eq!(rows[0]["turn_id"], "t-run");
     assert_eq!(rows[0]["state"], "running");
     assert_eq!(rows[0]["username"], "alice");
-    assert_eq!(rows[0]["principal"], alice.to_string());
+    assert_eq!(rows[0]["user_id"], alice.to_string());
     assert_eq!(rows[0]["channel_instance"], "chan-a");
     assert_eq!(rows[0]["conversation_ref"], "conv-1");
     assert_eq!(rows[0]["cancelling"], false);

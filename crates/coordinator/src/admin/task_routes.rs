@@ -32,7 +32,7 @@ fn internal(e: impl std::fmt::Display) -> AdminError {
 
 #[derive(Deserialize)]
 pub(crate) struct ListTasksQuery {
-    principal: Option<String>,
+    user: Option<String>,
     status: Option<String>,
 }
 
@@ -43,7 +43,7 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "source": row.source,
         "capability": row.capability,
         "external_id": row.external_id,
-        "principal": row.principal.0.to_string(),
+        "user_id": row.principal.0.to_string(),
         "username": row.username,
         "channel_instance": row.channel_instance,
         "conversation_ref": row.conversation_ref,
@@ -70,7 +70,7 @@ fn parse_id(id: &str) -> Result<TaskId, AdminError> {
     })
 }
 
-/// Order, as every admin route: auth, grant, input validation (400), `principal` resolution (404 for an
+/// Order, as every admin route: auth, grant, input validation (400), `user` resolution (404 for an
 /// unknown username), then the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_tasks_route(
     State(state): State<Arc<AdminState>>,
@@ -90,7 +90,7 @@ pub async fn list_tasks_route(
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown status".to_string()))?,
         ),
     };
-    let filter = match &q.principal {
+    let filter = match &q.user {
         Some(username) => {
             let id: Option<uuid::Uuid> =
                 sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)

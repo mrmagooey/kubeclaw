@@ -150,13 +150,22 @@ async fn delete_quota(
     token: &str,
     body: &Value,
 ) -> reqwest::Response {
-    client
-        .delete(format!("http://{addr}/admin/quota"))
-        .bearer_auth(token)
-        .json(body)
-        .send()
-        .await
+    // The body-less item route: `/admin/quota/:subject_kind/:subject/:kind`. The callers' bodies (`{subject, kind}`) name the item.
+    let (subject_kind, subject) = match (
+        body["subject"]["user"].as_str(),
+        body["subject"]["channel_instance"].as_str(),
+    ) {
+        (Some(u), _) => ("user", u),
+        (None, Some(c)) => ("channel_instance", c),
+        // Malformed on purpose in some callers: an unknown subject kind is the route's own 400.
+        (None, None) => ("neither", "x"),
+    };
+    let kind = body["kind"].as_str().unwrap_or("none");
+    let mut u = reqwest::Url::parse(&format!("http://{addr}/admin")).unwrap();
+    u.path_segments_mut()
         .unwrap()
+        .extend(["quota", subject_kind, subject, kind]);
+    client.delete(u).bearer_auth(token).send().await.unwrap()
 }
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log

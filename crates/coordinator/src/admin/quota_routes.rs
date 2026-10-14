@@ -1,4 +1,4 @@
-//! `PUT|GET|DELETE /admin/quota` (S3-T1, PROJECT-STATE risk 50 "Anonymous
+//! `PUT|GET /admin/quota`, `GET|DELETE /admin/quota/:subject_kind/:subject/:kind` (S3-T1, PROJECT-STATE risk 50 "Anonymous
 //! quota administration gap" / docs/specs/2026-09-25-v2-registry-authz.md
 //! A22). Same shape as `channel_instance_routes.rs`: per-kind grant check
 //! before any validation or DB access, fail-closed, a structured log line
@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::registry;
@@ -112,7 +112,7 @@ pub async fn put_quota_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<PutQuotaRequest>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<(StatusCode, Json<QuotaBucketResponse>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -156,7 +156,10 @@ pub async fn put_quota_route(
                 capacity = body.capacity, refill_per_second = body.refill_per_second,
                 action = "put", outcome = outcome_str, "admin quota put"
             );
-            Ok(status)
+            Ok((
+                status,
+                Json(load_bucket(&state.pool, &body.subject, kind).await?),
+            ))
         }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
@@ -186,6 +189,63 @@ impl From<quota::QuotaBucketRow> for QuotaBucketResponse {
     }
 }
 
+/// The stored bucket for a validated (subject, kind); 404 when there is none. The table is small and operator-managed, so this
+/// filters the full listing rather than adding a second query shape.
+async fn load_bucket(
+    pool: &PgPool,
+    subject: &QuotaSubjectWire,
+    kind: QuotaKind,
+) -> Result<QuotaBucketResponse, AdminError> {
+    quota::list_buckets(pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .find(|r| {
+            r.kind == kind.as_str()
+                && r.principal_username == subject.user
+                && r.channel_instance_id == subject.channel_instance
+        })
+        .map(QuotaBucketResponse::from)
+        .ok_or_else(|| AdminError::not_found("no such quota bucket"))
+}
+
+/// Maps the item path's `(subject_kind, subject)` onto the wire subject: `user` (a username) or `channel_instance` (an id).
+fn path_subject(subject_kind: &str, subject: String) -> Result<QuotaSubjectWire, AdminError> {
+    match subject_kind {
+        "user" => Ok(QuotaSubjectWire {
+            user: Some(subject),
+            channel_instance: None,
+        }),
+        "channel_instance" => Ok(QuotaSubjectWire {
+            user: None,
+            channel_instance: Some(subject),
+        }),
+        other => Err(AdminError::bad_request(
+            "invalid_subject_kind",
+            format!("{other:?} is not a quota subject kind (user or channel_instance)"),
+        )
+        .with_field("subject_kind")),
+    }
+}
+
+/// `GET /admin/quota/:subject_kind/:subject/:kind`: one bucket. 400 for an unknown subject kind or quota kind, 404 when absent.
+pub async fn get_quota_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((subject_kind, subject, kind)): Path<(String, String, String)>,
+) -> Result<Json<QuotaBucketResponse>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let wire = path_subject(&subject_kind, subject)?;
+    let kind = QuotaKind::parse(&kind).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("{kind:?} is not a valid quota kind"),
+        )
+    })?;
+    Ok(Json(load_bucket(&state.pool, &wire, kind).await?))
+}
+
 /// `GET /admin/quota`: list every bucket. No escalation guard, same
 /// reasoning as `list_roles_route` -- a read carries no escalation risk.
 pub async fn list_quota_route(
@@ -211,13 +271,13 @@ pub async fn list_quota_route(
     })))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct DeleteQuotaRequest {
+struct DeleteQuota {
     subject: QuotaSubjectWire,
     kind: String,
 }
 
-/// `DELETE /admin/quota` (same subject+kind shape as `PUT`). Removing a
+/// `DELETE /admin/quota/:subject_kind/:subject/:kind` (no body; the same subject+kind as `PUT`, `subject_kind` being `user` or
+/// `channel_instance`, segments percent-encoded). Removing a
 /// bucket is NOT symmetric across subjects: for a named user/channel
 /// instance it makes that kind UNRESTRICTED again (`check_and_consume`'s own
 /// doc comment: a missing bucket is opt-in, not deny, for anyone but the
@@ -229,10 +289,14 @@ pub(crate) struct DeleteQuotaRequest {
 pub async fn delete_quota_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminJson(body): AdminJson<DeleteQuotaRequest>,
+    Path((subject_kind, subject, kind)): Path<(String, String, String)>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
+    let body = DeleteQuota {
+        subject: path_subject(&subject_kind, subject)?,
+        kind,
+    };
 
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),
@@ -259,5 +323,27 @@ pub async fn delete_quota_route(
         }
         Ok(false) => Err(AdminError::not_found("no such quota bucket")),
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_subject_maps_the_two_kinds_and_refuses_anything_else() {
+        let u = path_subject("user", "alice".into()).unwrap();
+        assert_eq!(
+            (u.user.as_deref(), u.channel_instance.as_deref()),
+            (Some("alice"), None)
+        );
+        let c = path_subject("channel_instance", "irc-1".into()).unwrap();
+        assert_eq!(
+            (c.user.as_deref(), c.channel_instance.as_deref()),
+            (None, Some("irc-1"))
+        );
+        for bad in ["", "User", "group", "principal"] {
+            assert!(path_subject(bad, "x".into()).is_err(), "{bad:?}");
+        }
     }
 }

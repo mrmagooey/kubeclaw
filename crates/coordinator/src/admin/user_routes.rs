@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
 use kubeclaw_store::rbac::{self, CreateUserOutcome, InvalidUserInput};
 use kubeclaw_store::PrincipalId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
 use super::escalation;
@@ -22,6 +23,42 @@ const GRANT: &str = "admin:users";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
+}
+
+/// The user resource: `user_id` (UUID) + `username` (the item key) + `status`.
+#[derive(Serialize)]
+pub(crate) struct UserSummary {
+    pub(crate) user_id: String,
+    pub(crate) username: String,
+    pub(crate) status: String,
+}
+
+async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, AdminError> {
+    let row: Option<(uuid::Uuid, String, String)> =
+        sqlx::query_as(r#"SELECT id, username, status FROM "user" WHERE username = $1"#)
+            .bind(username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| AdminError::internal())?;
+    row.map(|(id, username, status)| UserSummary {
+        user_id: id.to_string(),
+        username,
+        status,
+    })
+    .ok_or_else(|| {
+        AdminError::not_found(format!("no user named `{username}`")).with_field("username")
+    })
+}
+
+/// `GET /admin/users/:username`: one user. 404 unknown.
+pub async fn get_user_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Result<Json<UserSummary>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    Ok(Json(load_user(&state, &username).await?))
 }
 
 #[derive(Deserialize)]
@@ -36,14 +73,17 @@ pub async fn create_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(body): AdminJson<CreateUserRequest>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<(StatusCode, Json<UserSummary>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     match rbac::create_user(&state.pool, &body.username, body.password.as_deref()).await {
         Ok(CreateUserOutcome::Created(_)) => {
             tracing::info!(admin = %principal.0, kind = "user", name = %body.username, action = "create", "admin rbac create");
-            Ok(StatusCode::CREATED)
+            Ok((
+                StatusCode::CREATED,
+                Json(load_user(&state, &body.username).await?),
+            ))
         }
         Ok(CreateUserOutcome::UsernameTaken) => Err((
             StatusCode::CONFLICT,
@@ -78,7 +118,7 @@ pub async fn set_password_route(
     headers: HeaderMap,
     Path(username): Path<String>,
     AdminJson(body): AdminJson<SetPasswordRequest>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<Json<UserSummary>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -121,7 +161,7 @@ pub async fn set_password_route(
             // an unrestricted verified-claim subject (see
             // `resolve_or_provision_oidc`'s doc comment).
             tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = "set_password", "admin rbac set-password");
-            Ok(StatusCode::NO_CONTENT)
+            Ok(Json(load_user(&state, &username).await?))
         }
         Ok(false) => Err(AdminError::not_found(format!("no user named `{username}`"))
             .with_field("username")
@@ -153,15 +193,15 @@ pub async fn set_password_route(
 /// A10 dominance guard against the target's effective grants, (c) inside
 /// `rbac::set_user_status`: the structural last-active-admin lockout guard
 /// (disable only) and the actual write. Idempotent: a target already at the
-/// requested status is 204, same as a real flip -- disable/enable are
-/// desired-state verbs, not edge-triggered events (S3-T4 brief).
+/// requested status is the same 200 as a real flip -- disable/enable are
+/// desired-state verbs, not edge-triggered events (S3-T4 brief). Returns the user resource (200).
 async fn set_user_status_route(
     state: Arc<AdminState>,
     headers: HeaderMap,
     username: String,
     to_active: bool,
     action: &'static str,
-) -> Result<StatusCode, AdminError> {
+) -> Result<Json<UserSummary>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
@@ -232,7 +272,7 @@ async fn set_user_status_route(
             // `set_password_route`'s identical reasoning -- an
             // OIDC-provisioned username is not charset-restricted.
             tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action, outcome = outcome_str, "admin rbac set-status");
-            Ok(StatusCode::NO_CONTENT)
+            Ok(Json(load_user(&state, &username).await?))
         }
         Ok(None) => Err(AdminError::not_found(format!("no user named `{username}`"))
             .with_field("username")
@@ -248,7 +288,7 @@ pub async fn disable_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, headers, username, false, "disable").await
 }
 
@@ -256,6 +296,6 @@ pub async fn enable_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, headers, username, true, "enable").await
 }

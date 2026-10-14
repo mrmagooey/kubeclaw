@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
 use kubeclaw_store::service::{self, NewService, ServiceRow, ServiceScope, ServiceStatus};
 use kubeclaw_store::service_notice::{self, NoticeOutcome};
@@ -43,8 +44,9 @@ pub(crate) struct ServiceView {
     id: Uuid,
     name: String,
     /// Username of the owner; `null` for an operator service (or an owner whose user no longer exists).
-    owner: Option<String>,
-    owner_id: Option<Uuid>,
+    username: Option<String>,
+    /// UUID of the owning user; `null` for an operator service.
+    user_id: Option<Uuid>,
     scope: &'static str,
     url: String,
     host: String,
@@ -94,8 +96,8 @@ async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceVie
     Ok(rows
         .into_iter()
         .map(|r| ServiceView {
-            owner: r.owner_user_id.and_then(|o| names.get(&o).cloned()),
-            owner_id: r.owner_user_id,
+            username: r.owner_user_id.and_then(|o| names.get(&o).cloned()),
+            user_id: r.owner_user_id,
             scope: scope_str(r.scope),
             url: render_url(&r.host, r.port, &r.path_prefix),
             keys: keys.get(&r.id.to_string()).copied().unwrap_or(0),
@@ -239,14 +241,14 @@ pub async fn create_service_route(
 
 #[derive(Deserialize)]
 pub(crate) struct ListServicesQuery {
-    owner: Option<String>,
+    user: Option<String>,
     #[serde(default)]
     operator: bool,
     status: Option<String>,
 }
 
-/// `GET /admin/services[?owner=<username>|operator=true][&status=...]`. 400 for an unknown status or both owner filters; 404 for an
-/// unknown owner username.
+/// `GET /admin/services[?user=<username>|operator=true][&status=...]`. 400 for an unknown status or both owner filters; 404 for an
+/// unknown username.
 pub async fn list_services_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -255,10 +257,10 @@ pub async fn list_services_route(
 ) -> Result<Json<Page<ServiceView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    if q.operator && q.owner.is_some() {
+    if q.operator && q.user.is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "owner and operator are mutually exclusive".to_string(),
+            "user and operator are mutually exclusive".to_string(),
         )
             .into());
     }
@@ -273,14 +275,14 @@ pub async fn list_services_route(
     };
     let owner_filter: Option<Option<Uuid>> = if q.operator {
         Some(None)
-    } else if let Some(username) = &q.owner {
+    } else if let Some(username) = &q.user {
         let id: Option<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
             .bind(username)
             .fetch_optional(&state.pool)
             .await
             .map_err(|_| internal())?;
         Some(Some(id.ok_or_else(|| {
-            AdminError::not_found(format!("no user named `{username}`")).with_field("owner")
+            AdminError::not_found(format!("no user named `{username}`")).with_field("user")
         })?))
     } else {
         None
@@ -297,13 +299,32 @@ pub async fn list_services_route(
     Ok(Json(Page { items, next_cursor }))
 }
 
-/// `DELETE /admin/services/:id`: backend keys first, then the row. 204 done, 404 unknown, 202 when a backend failure left the row
+/// `GET /admin/services/:id`: one service (same view as the list rows). 404 unknown.
+pub async fn get_service_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ServiceView>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let row = service::get_service(&state.pool, id)
+        .await
+        .map_err(|_| internal())?
+        .ok_or_else(|| AdminError::not_found(format!("no service with id `{id}`")))?;
+    let view = views_of(&state.pool, vec![row])
+        .await?
+        .pop()
+        .ok_or_else(internal)?;
+    Ok(Json(view))
+}
+
+/// `DELETE /admin/services/:id`: backend keys first, then the row. 204 done, 404 unknown, 202 `{"status":"deleting"}` when a backend failure left the row
 /// `deleting` (the reaper keeps retrying; calling again also retries).
 pub async fn delete_service_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<(StatusCode, String), AdminError> {
+) -> Result<axum::response::Response, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let deps = LifecycleDeps {
@@ -314,7 +335,7 @@ pub async fn delete_service_route(
         Ok(()) => {
             tracing::info!(admin = %principal.0, kind = "service", service = %id, action = "delete", "admin service delete");
             audit(&state, principal, id, "delete").await;
-            Ok((StatusCode::NO_CONTENT, String::new()))
+            Ok(StatusCode::NO_CONTENT.into_response())
         }
         Err(LifecycleError::NotFound) => {
             Err(AdminError::not_found(format!("no service with id `{id}`")))
@@ -328,7 +349,11 @@ pub async fn delete_service_route(
                 "delete pending (database error after marking deleting)"
             };
             audit(&state, principal, id, reason).await;
-            Ok((StatusCode::ACCEPTED, "deleting".to_string()))
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "status": "deleting" })),
+            )
+                .into_response())
         }
         Err(e) => {
             // The store failed before the row was marked: nothing changed and nothing will retry, so do not claim `deleting`.

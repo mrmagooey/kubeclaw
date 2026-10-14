@@ -150,7 +150,7 @@ async fn a_shared_service_is_created_active_and_listed() {
     assert_eq!(v["url"], "https://api.acme.test/v1");
     assert_eq!(v["position"], json!({ "type": "bearer" }));
     assert_eq!(v["shared_secret"], "acme-key");
-    assert!(v["owner"].is_null());
+    assert!(v["username"].is_null());
     let listed = w.list("").await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], v["id"]);
@@ -559,16 +559,16 @@ async fn list_filters_by_owner_operator_and_status() {
         n
     };
     assert_eq!(names(&w.list("").await), ["a1", "a2", "b1", "op1"]);
-    assert_eq!(names(&w.list("?owner=alice").await), ["a1", "a2"]);
+    assert_eq!(names(&w.list("?user=alice").await), ["a1", "a2"]);
     assert_eq!(names(&w.list("?operator=true").await), ["op1"]);
     assert_eq!(names(&w.list("?status=pending").await), ["a2"]);
-    assert_eq!(names(&w.list("?owner=alice&status=active").await), ["a1"]);
-    let listed = w.list("?owner=alice").await;
-    assert_eq!(listed[0]["owner"], "alice");
+    assert_eq!(names(&w.list("?user=alice&status=active").await), ["a1"]);
+    let listed = w.list("?user=alice").await;
+    assert_eq!(listed[0]["username"], "alice");
     for bad in [
         "?status=bogus",
-        "?owner=nobody-here",
-        "?owner=alice&operator=true",
+        "?user=nobody-here",
+        "?user=alice&operator=true",
     ] {
         let r = w
             .http

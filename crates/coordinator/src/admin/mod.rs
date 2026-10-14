@@ -7,7 +7,7 @@
 
 use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -412,6 +412,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
             "/admin/users",
             get(list_users).post(user_routes::create_user_route),
         )
+        .route("/admin/users/:username", get(user_routes::get_user_route))
         .route(
             "/admin/users/:username/password",
             post(user_routes::set_password_route),
@@ -427,9 +428,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
-            get(identity_routes::list_identities_route)
-                .post(link_identity_route)
-                .delete(unlink_identity_route),
+            get(identity_routes::list_identities_route).post(link_identity_route),
+        )
+        .route(
+            "/admin/identities/:provider/:subject",
+            get(identity_routes::get_identity_route).delete(unlink_identity_route),
         )
         .route(
             "/admin/identities/clear-relink",
@@ -488,9 +491,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/bindings",
-            post(binding_routes::create_binding_route)
-                .delete(binding_routes::delete_binding_route)
-                .get(binding_routes::list_bindings_route),
+            post(binding_routes::create_binding_route).get(binding_routes::list_bindings_route),
+        )
+        .route(
+            "/admin/bindings/:role/:subject_kind/:subject",
+            get(binding_routes::get_binding_route).delete(binding_routes::delete_binding_route),
         )
         .route(
             "/admin/channel-tokens",
@@ -506,9 +511,11 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/quota",
-            put(quota_routes::put_quota_route)
-                .get(quota_routes::list_quota_route)
-                .delete(quota_routes::delete_quota_route),
+            put(quota_routes::put_quota_route).get(quota_routes::list_quota_route),
+        )
+        .route(
+            "/admin/quota/:subject_kind/:subject/:kind",
+            get(quota_routes::get_quota_route).delete(quota_routes::delete_quota_route),
         )
         .route(
             "/admin/secrets",
@@ -516,7 +523,9 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/secrets/:name",
-            put(secret_routes::put_secret_route).delete(secret_routes::delete_secret_route),
+            get(secret_routes::get_secret_route)
+                .put(secret_routes::put_secret_route)
+                .delete(secret_routes::delete_secret_route),
         )
         .route(
             "/admin/services",
@@ -524,7 +533,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/services/:id",
-            delete(service_routes::delete_service_route),
+            get(service_routes::get_service_route).delete(service_routes::delete_service_route),
         )
         .route(
             "/admin/services/:id/approve",
@@ -544,7 +553,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/schedules/:id",
-            delete(schedule_routes::cancel_schedule_route),
+            get(schedule_routes::get_schedule_route).delete(schedule_routes::cancel_schedule_route),
         )
         .route("/admin/tasks", get(task_routes::list_tasks_route))
         .route(
@@ -554,7 +563,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route("/admin/turns", get(turn_routes::list_turns_route))
         .route(
             "/admin/turns/:turn_id",
-            delete(turn_routes::cancel_turn_route),
+            get(turn_routes::get_turn_route).delete(turn_routes::cancel_turn_route),
         )
         .route(
             "/admin/groups",
@@ -562,7 +571,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/groups/:name",
-            delete(group_routes::delete_group_route),
+            get(group_routes::get_group_route).delete(group_routes::delete_group_route),
         )
         .route(
             "/admin/groups/:name/members",
@@ -687,18 +696,11 @@ async fn require_admin_grant(
     }
 }
 
-#[derive(Serialize)]
-struct UserSummary {
-    id: String,
-    username: String,
-    status: String,
-}
-
 async fn list_users(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     pagination::AdminQuery(page): pagination::AdminQuery<pagination::PageQuery>,
-) -> Result<Json<pagination::Page<UserSummary>>, AdminError> {
+) -> Result<Json<pagination::Page<user_routes::UserSummary>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
     let page = page.resolve()?;
@@ -716,8 +718,8 @@ async fn list_users(
 
     let rows = rows
         .into_iter()
-        .map(|(id, username, status)| UserSummary {
-            id: id.to_string(),
+        .map(|(id, username, status)| user_routes::UserSummary {
+            user_id: id.to_string(),
             username,
             status,
         })
@@ -729,7 +731,7 @@ async fn list_users(
 
 #[derive(Serialize)]
 struct WhoamiResponse {
-    id: String,
+    user_id: String,
     username: String,
 }
 
@@ -749,7 +751,7 @@ async fn whoami(
         .map_err(|_| AdminError::internal())?;
 
     Ok(Json(WhoamiResponse {
-        id: principal.0.to_string(),
+        user_id: principal.0.to_string(),
         username,
     }))
 }
@@ -783,7 +785,7 @@ async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminJson(req): AdminJson<LinkIdentityRequest>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<(StatusCode, Json<kubeclaw_store::identity::RelinkEntry>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 
@@ -855,7 +857,13 @@ async fn link_identity_route(
                 "admin identity link"
             );
             match outcome {
-                identity::LinkOutcome::Linked => Ok(StatusCode::CREATED),
+                identity::LinkOutcome::Linked => {
+                    let entry = identity::get_identity(&state.pool, &req.provider, &req.subject)
+                        .await
+                        .map_err(|_| AdminError::internal())?
+                        .ok_or_else(AdminError::internal)?;
+                    Ok((StatusCode::CREATED, Json(entry)))
+                }
                 identity::LinkOutcome::AlreadyLinked => Err(AdminError::conflict(
                     "already_linked",
                     "this identity is already linked",
@@ -882,18 +890,19 @@ async fn link_identity_route(
     }
 }
 
-#[derive(Deserialize)]
 struct UnlinkIdentityRequest {
     provider: String,
     subject: String,
 }
 
-/// `DELETE /admin/identities` (spec M15).
+/// `DELETE /admin/identities/:provider/:subject` (spec M15; no body, both segments percent-encoded -- a subject such as a Matrix
+/// id `@alice:example.org` or one containing `/` must be encoded).
 async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminJson(req): AdminJson<UnlinkIdentityRequest>,
+    axum::extract::Path((provider, subject)): axum::extract::Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
+    let req = UnlinkIdentityRequest { provider, subject };
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 

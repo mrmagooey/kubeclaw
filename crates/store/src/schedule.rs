@@ -553,6 +553,19 @@ pub async fn list_conversation_schedules(
     raw.into_iter().map(ScheduleSummary::try_from).collect()
 }
 
+/// Operator view of one schedule by id (cancelled rows included); `None` when unknown.
+pub async fn get_schedule_admin(
+    pool: &PgPool,
+    id: ScheduleId,
+) -> anyhow::Result<Option<ScheduleSummary>> {
+    let raw: Option<ScheduleSummaryRaw> =
+        sqlx::query_as(&format!("{SUMMARY_SELECT} WHERE s.id = $1"))
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?;
+    raw.map(ScheduleSummary::try_from).transpose()
+}
+
 /// Operator view: optionally filtered to one principal, cancelled rows only
 /// when `include_cancelled`, keyset-paginated (`after` = `(created_at, id)` of the previous page's last row),
 /// newest first.

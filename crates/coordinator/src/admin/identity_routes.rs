@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::audit::insert_identity_audit;
@@ -54,6 +54,21 @@ pub async fn list_identities_route(
     Ok(Json(Page::from_probe(rows, page.limit, |r| {
         vec![r.provider.clone(), r.subject.clone()]
     })))
+}
+
+/// `GET /admin/identities/:provider/:subject`: one identity link (both segments percent-encoded). 404 when unlinked.
+pub async fn get_identity_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((provider, subject)): Path<(String, String)>,
+) -> Result<Json<RelinkEntry>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    identity::get_identity(&state.pool, &provider, &subject)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .map(Json)
+        .ok_or_else(|| AdminError::not_found("no such identity link"))
 }
 
 #[derive(Deserialize)]

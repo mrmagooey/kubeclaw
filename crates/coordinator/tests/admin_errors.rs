@@ -217,7 +217,7 @@ async fn not_found_and_conflict_answer_json_with_a_human_message() {
     // An unknown username in a filter is a 404 that names the filter field.
     let r = w
         .http
-        .get(w.url("/admin/tasks?principal=ghost"))
+        .get(w.url("/admin/tasks?user=ghost"))
         .bearer_auth(&w.admin)
         .send()
         .await
