@@ -1073,7 +1073,7 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
         .json()
         .await
         .unwrap();
-    let list = list_body.as_array().unwrap();
+    let list = list_body["items"].as_array().unwrap();
     assert!(!list.is_empty());
     for entry in list {
         let keys: std::collections::BTreeSet<&str> = entry

@@ -28,6 +28,10 @@ struct Cli {
     #[arg(long, env = "KUBECLAW_ADMIN_URL")]
     url: String,
 
+    /// For list commands: return at most this many rows. Without it every page is fetched and all rows are printed.
+    #[arg(long, global = true)]
+    limit: Option<u32>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -770,17 +774,13 @@ struct ScheduleArgs {
 #[derive(Subcommand)]
 enum ScheduleAction {
     /// List schedules, newest first. Cancelled ones are hidden unless
-    /// `--include-cancelled`. `--limit` 1..=500 (default 100).
+    /// `--include-cancelled`.
     List {
         /// Filter to one principal by username. Unknown username -> 404.
         #[arg(long)]
         principal: Option<String>,
         #[arg(long)]
         include_cancelled: bool,
-        #[arg(long)]
-        limit: Option<i64>,
-        #[arg(long)]
-        offset: Option<i64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -800,7 +800,7 @@ struct IdentityArgs {
 
 #[derive(Subcommand)]
 enum IdentityAction {
-    /// List channel identities that need a re-link (requires admin:users).
+    /// List identity links (requires admin:users); `--needs-relink` narrows to those that need a re-link.
     List {
         #[arg(long)]
         needs_relink: bool,
@@ -820,20 +820,18 @@ enum IdentityAction {
     },
 }
 
-/// `GET /admin/identities?needs_relink=true[&instance=..]`. Refuses without `--needs-relink`: the listing exists only for that workflow.
+/// `GET /admin/identities[?needs_relink=true][&instance=..]`; without `--needs-relink` every link is listed.
 fn identity_list_url(
     base: &str,
     needs_relink: bool,
     instance: Option<&str>,
 ) -> anyhow::Result<reqwest::Url> {
-    anyhow::ensure!(
-        needs_relink,
-        "identity list currently requires --needs-relink"
-    );
     let mut url = admin_url(base, &["identities"])?;
     {
         let mut q = url.query_pairs_mut();
-        q.append_pair("needs_relink", "true");
+        if needs_relink {
+            q.append_pair("needs_relink", "true");
+        }
         if let Some(i) = instance {
             q.append_pair("instance", i);
         }
@@ -872,7 +870,7 @@ struct TaskArgs {
 
 #[derive(Subcommand)]
 enum TaskAction {
-    /// List tasks, newest first. `--limit` 1..=500 (default 100).
+    /// List tasks, newest first.
     List {
         /// Filter to one principal by username. Unknown username -> 404.
         #[arg(long)]
@@ -880,10 +878,6 @@ enum TaskAction {
         /// running | completed | failed | cancelled | timed_out
         #[arg(long)]
         status: Option<String>,
-        #[arg(long)]
-        limit: Option<i64>,
-        #[arg(long)]
-        offset: Option<i64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -910,8 +904,8 @@ struct AuditArgs {
 #[derive(Subcommand)]
 enum AuditAction {
     /// List authorization audit log rows (S3-T3), newest first. Every
-    /// filter is optional and independently combinable. `--before-id`
-    /// paginates: rows with id < the given id, no offset.
+    /// filter is optional and independently combinable. All pages are
+    /// fetched unless the global `--limit` caps the row count.
     Authz {
         /// Filter to one principal by username. Unknown username -> 404.
         #[arg(long)]
@@ -925,11 +919,6 @@ enum AuditAction {
         /// RFC3339 timestamp; only rows at or after this instant.
         #[arg(long)]
         since: Option<String>,
-        /// 1..=1000, default 100.
-        #[arg(long)]
-        limit: Option<i64>,
-        #[arg(long)]
-        before_id: Option<i64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1029,6 +1018,56 @@ fn trim_trailing_newline(s: &str) -> &str {
 /// line per entry, in the order given (the server already sorts by
 /// username -- this must not re-sort). An empty slice renders no lines and
 /// must not panic.
+/// Fetches a list endpoint (`{"items": [...], "next_cursor": ...}`) page by page and returns the concatenated `items`
+/// as one JSON array. `max` (the global `--limit`) caps the rows returned and the page size requested; without it every
+/// page is fetched.
+async fn list_all(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+    max: Option<u32>,
+    error_message: fn(reqwest::StatusCode, &str) -> String,
+) -> anyhow::Result<serde_json::Value> {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut page_url = url.clone();
+        {
+            let mut q = page_url.query_pairs_mut();
+            if let Some(m) = max {
+                let want = (m as usize).saturating_sub(items.len()).clamp(1, 500);
+                q.append_pair("limit", &want.to_string());
+            }
+            if let Some(c) = &cursor {
+                q.append_pair("cursor", c);
+            }
+        }
+        let resp = client.get(page_url).bearer_auth(token).send().await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!(error_message(status, &body));
+        }
+        let mut page: serde_json::Value =
+            serde_json::from_str(&body).context("parsing list response")?;
+        let Some(page_items) = page.get_mut("items").and_then(|i| i.as_array_mut()) else {
+            anyhow::bail!("list response has no `items` array");
+        };
+        items.append(page_items);
+        if let Some(m) = max {
+            if items.len() >= m as usize {
+                items.truncate(m as usize);
+                break;
+            }
+        }
+        match page.get("next_cursor").and_then(|c| c.as_str()) {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    Ok(serde_json::Value::Array(items))
+}
+
 fn render_users(users: &[UserSummary]) -> String {
     users
         .iter()
@@ -1540,17 +1579,11 @@ async fn run() -> anyhow::Result<()> {
             println!("{}\t{}", who.id, who.username);
         }
         Command::Users(TokenArg { token }) => {
-            let resp = client
-                .get(join_url(&cli.url, "/admin/users"))
-                .bearer_auth(&token)
-                .send()
-                .await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                anyhow::bail!(authenticated_error_message(status, &body));
-            }
-            let users: Vec<UserSummary> = resp.json().await?;
+            let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
+                .with_context(|| format!("parsing --url {:?}", cli.url))?;
+            let all =
+                list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
+            let users: Vec<UserSummary> = serde_json::from_value(all)?;
             print!("{}", render_users(&users));
         }
         Command::LinkIdentity(LinkIdentityArgs {
@@ -1656,18 +1689,14 @@ async fn run() -> anyhow::Result<()> {
                 kind,
                 token: TokenArg { token },
             }) => {
-                let resp = client
-                    .get(registry_url(&cli.url, kind.url_segment(), None)?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let response_body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(registry_error_message(status, &response_body));
-                }
-                let parsed: serde_json::Value = serde_json::from_str(&response_body)
-                    .context("parsing registry LIST response")?;
+                let parsed = list_all(
+                    &client,
+                    registry_url(&cli.url, kind.url_segment(), None)?,
+                    &token,
+                    cli.limit,
+                    registry_error_message,
+                )
+                .await?;
                 println!("{}", render_manifest_json(&parsed));
             }
             RegistryAction::Delete(RegistryIdArgs {
@@ -1797,17 +1826,15 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
             RoleAction::List(TokenArg { token }) => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["roles"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["roles"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
             RoleAction::Delete {
                 name,
@@ -1893,13 +1920,8 @@ async fn run() -> anyhow::Result<()> {
                         q.append_pair("subject", s);
                     }
                 }
-                let resp = client.get(url).bearer_auth(&token).send().await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
         },
         Command::ChannelInstance(ChannelInstanceArgs { action }) => match action {
@@ -1957,17 +1979,15 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
             ChannelInstanceAction::List(TokenArg { token }) => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["channel-instances"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["channel-instances"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
             ChannelInstanceAction::Delete {
                 id,
@@ -2116,17 +2136,15 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             QuotaAction::List(TokenArg { token }) => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["quota"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["quota"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
             QuotaAction::Delete {
                 subject,
@@ -2203,17 +2221,15 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             SecretAction::Ls(TokenArg { token }) => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["secrets"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(secret_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["secrets"])?,
+                    &token,
+                    cli.limit,
+                    secret_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
         },
         Command::Service(ServiceArgs { action }) => match action {
@@ -2262,13 +2278,8 @@ async fn run() -> anyhow::Result<()> {
                         q.append_pair("status", s);
                     }
                 }
-                let resp = client.get(url).bearer_auth(&token).send().await?;
-                let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !st.is_success() {
-                    anyhow::bail!(rbac_error_message(st, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
             ServiceAction::Rm {
                 id,
@@ -2326,17 +2337,15 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             GroupAction::List(TokenArg { token }) => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["groups"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["groups"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
             GroupAction::Delete {
                 name,
@@ -2357,17 +2366,15 @@ async fn run() -> anyhow::Result<()> {
                 name,
                 token: TokenArg { token },
             } => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["groups", &name, "members"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["groups", &name, "members"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
             GroupAction::AddMember {
                 group,
@@ -2414,8 +2421,6 @@ async fn run() -> anyhow::Result<()> {
                 verdict,
                 resource,
                 since,
-                limit,
-                before_id,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["audit", "authz"])?;
@@ -2433,28 +2438,15 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(s) = &since {
                         q.append_pair("since", s);
                     }
-                    if let Some(l) = limit {
-                        q.append_pair("limit", &l.to_string());
-                    }
-                    if let Some(b) = before_id {
-                        q.append_pair("before_id", &b.to_string());
-                    }
                 }
-                let resp = client.get(url).bearer_auth(&token).send().await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
         },
         Command::Schedule(ScheduleArgs { action }) => match action {
             ScheduleAction::List {
                 principal,
                 include_cancelled,
-                limit,
-                offset,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["schedules"])?;
@@ -2466,20 +2458,9 @@ async fn run() -> anyhow::Result<()> {
                     if include_cancelled {
                         q.append_pair("include_cancelled", "true");
                     }
-                    if let Some(l) = limit {
-                        q.append_pair("limit", &l.to_string());
-                    }
-                    if let Some(o) = offset {
-                        q.append_pair("offset", &o.to_string());
-                    }
                 }
-                let resp = client.get(url).bearer_auth(&token).send().await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
             ScheduleAction::Cancel {
                 id,
@@ -2505,13 +2486,8 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let url = identity_list_url(&cli.url, needs_relink, instance.as_deref())?;
-                let resp = client.get(url).bearer_auth(&token).send().await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
             IdentityAction::ClearRelink {
                 instance,
@@ -2542,17 +2518,15 @@ async fn run() -> anyhow::Result<()> {
             TurnAction::List {
                 token: TokenArg { token },
             } => {
-                let resp = client
-                    .get(admin_url(&cli.url, &["turns"])?)
-                    .bearer_auth(&token)
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    anyhow::bail!(rbac_error_message(status, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(
+                    &client,
+                    admin_url(&cli.url, &["turns"])?,
+                    &token,
+                    cli.limit,
+                    rbac_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&all));
             }
             TurnAction::Cancel {
                 id,
@@ -2575,8 +2549,6 @@ async fn run() -> anyhow::Result<()> {
             TaskAction::List {
                 principal,
                 status,
-                limit,
-                offset,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["tasks"])?;
@@ -2588,20 +2560,9 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(s) = &status {
                         q.append_pair("status", s);
                     }
-                    if let Some(l) = limit {
-                        q.append_pair("limit", &l.to_string());
-                    }
-                    if let Some(o) = offset {
-                        q.append_pair("offset", &o.to_string());
-                    }
                 }
-                let resp = client.get(url).bearer_auth(&token).send().await?;
-                let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if !st.is_success() {
-                    anyhow::bail!(rbac_error_message(st, &body));
-                }
-                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
             TaskAction::Get {
                 id,
@@ -2728,8 +2689,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_list_parses_and_refuses_without_needs_relink_and_link_identity_takes_a_fingerprint()
-    {
+    fn identity_list_parses_with_or_without_needs_relink_and_link_identity_takes_a_fingerprint() {
         assert!(Cli::try_parse_from([
             "kubeclaw-admin",
             "--url",
@@ -2794,9 +2754,12 @@ mod tests {
             identity_list_url("http://h", true, None).unwrap().query(),
             Some("needs_relink=true")
         );
-        assert!(
-            identity_list_url("http://h", false, Some("dev")).is_err(),
-            "without --needs-relink the dispatch refuses"
+        assert_eq!(
+            identity_list_url("http://h", false, Some("dev"))
+                .unwrap()
+                .query(),
+            Some("instance=dev"),
+            "without --needs-relink every link is listed"
         );
     }
 
@@ -2893,8 +2856,6 @@ mod tests {
             "--include-cancelled",
             "--limit",
             "5",
-            "--offset",
-            "10",
             "--token",
             "t",
         ]);
@@ -3694,8 +3655,6 @@ mod tests {
                 "running",
                 "--limit",
                 "5",
-                "--offset",
-                "10",
                 "--token",
                 "t",
             ],

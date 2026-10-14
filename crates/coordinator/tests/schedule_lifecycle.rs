@@ -124,7 +124,7 @@ async fn a_fire_racing_a_cancel_is_refused_at_reauth_and_the_schedule_is_not_mar
         None,
         "cancelled wins: never marked failed"
     );
-    let rows = list_schedules_admin(&pool, Some(principal), true, 10, 0)
+    let rows = list_schedules_admin(&pool, Some(principal), true, 10, None)
         .await
         .unwrap();
     assert_eq!(rows[0].status(), ScheduleStatus::Cancelled);
@@ -178,7 +178,7 @@ async fn a_cancel_between_authorize_and_advance_stops_the_fire_before_any_side_e
     );
     assert_eq!(last_turn_id(&pool, id).await, None);
     assert!(!pending(&pool, id).await);
-    let next = list_schedules_admin(&pool, Some(principal), true, 10, 0)
+    let next = list_schedules_admin(&pool, Some(principal), true, 10, None)
         .await
         .unwrap()[0]
         .next_fire_at;
@@ -257,7 +257,7 @@ async fn a_row_that_is_both_failed_and_cancelled_reads_cancelled() {
     cancel_owned_schedule(&pool, principal, &channel, WATCH_CONV, id)
         .await
         .unwrap();
-    let rows = list_schedules_admin(&pool, Some(principal), true, 10, 0)
+    let rows = list_schedules_admin(&pool, Some(principal), true, 10, None)
         .await
         .unwrap();
     assert_eq!(rows[0].failed_reason.as_deref(), Some("grant revoked"));

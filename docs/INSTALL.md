@@ -355,7 +355,7 @@ independent: widening one never widens the other.
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
   (trust on first use, risk 234).
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
-  fingerprint changed; the user re-links with a fresh code, or
+  fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
   (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
   device may really have been recycled; clear only after you have confirmed with the user out of band.
@@ -780,7 +780,7 @@ already covers it; for a narrower role bind
 `{"verb":"admin","resource":"admin:schedules"}` with `kubeclaw-admin role put`).
 
 ```bash
-kubeclaw-admin schedule list [--principal <username>] [--include-cancelled] [--limit 100] [--offset 0]
+kubeclaw-admin schedule list [--principal <username>] [--include-cancelled] [--limit N]
 kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 ```
 
@@ -788,8 +788,8 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
   first. `status` is `active`, `failed` (with `failed_reason`) or `cancelled`;
   cancelled wins over failed. `next_fire_at: null` means a one-shot that has
   already run. Cancelled schedules are hidden unless `--include-cancelled`.
-  `--limit` is 1 to 500 (default 100), `--offset` is 0 or more (a bad value is
-  rejected with 400). Pagination: `has_more` in the body. An unknown
+  The REST list is paginated (see "Admin API list responses"); the CLI follows
+  every page unless `--limit` caps the rows. An unknown
   `--principal` username, or an unknown schedule id on `cancel`, prints
   `not found` on stderr (HTTP 404) and exits non-zero.
 - `cancel` is a **soft delete** and idempotent (`already_cancelled: true` in the
@@ -968,7 +968,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
   `{"verb":"admin","resource":"admin:tasks"}`):
 
 ```bash
-kubeclaw-admin task list [--principal <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N] [--offset N]
+kubeclaw-admin task list [--principal <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
 kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
 kubeclaw-admin task cancel <task-id>   # idempotent
 ```
@@ -1588,6 +1588,25 @@ request field at fault when there is one (for a malformed body, the field serde 
 `401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
 `backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
 `invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
+
+### Admin API list responses
+
+Every admin `GET` that returns a collection (users, identities, roles, groups and group members, bindings, quota, secrets, services,
+schedules, tasks, turns, audit rows, registry tools, capabilities and channels, channel instances) answers one envelope:
+
+```json
+{"items": [ ... ], "next_cursor": "eyJ..." }
+```
+
+`next_cursor` is `null` on the last page. Pass it back as `?cursor=<value>` to get the next page; it is opaque (base64url of the
+position of the last row returned) and tied to the same filters. `?limit=N` sets the page size: 1 to 500, default 100; `0`, more than
+500 or a non-number is a 400 with `"field": "limit"`, and a cursor that is not one the server issued is a 400 with `"field": "cursor"`.
+Pages are keyset-paginated on a stable order (username, name, id or `(created_at, id)` per list), so a row that is neither added nor
+removed while you page appears exactly once. `GET /admin/secrets` lists shared secrets (`"kind": "shared"`) and one count per owner
+(`"kind": "per_user"`) in the same `items`, shared first. The `kubeclaw-admin` list commands fetch every page and print the
+concatenated `items` array; the global `--limit N` stops after N rows. `GET /admin/identities` lists every link (`needs_relink` is an
+optional `true`/`false` filter, `instance` an optional channel-instance filter). `POST .../service-token` and
+`.../service-token/rotate` take an optional JSON body: with no body (or an empty one) they use the defaults.
 
 ### Admin permissions
 

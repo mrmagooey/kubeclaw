@@ -103,8 +103,10 @@ impl World {
             .await
             .unwrap()
     }
+    /// The list envelope's `items`, split back into the shared secrets and the per-owner counts.
     async fn list(&self) -> Value {
-        self.http
+        let body: Value = self
+            .http
             .get(self.url("/admin/secrets"))
             .bearer_auth(&self.token)
             .send()
@@ -112,7 +114,18 @@ impl World {
             .unwrap()
             .json()
             .await
-            .unwrap()
+            .unwrap();
+        assert!(body["next_cursor"].is_null());
+        let of_kind = |kind: &str| -> Vec<Value> {
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["kind"] == kind)
+                .cloned()
+                .collect()
+        };
+        json!({ "shared": of_kind("shared"), "per_user": of_kind("per_user") })
     }
     async fn meta_rows(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM secret_meta")

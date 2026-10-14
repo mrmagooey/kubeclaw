@@ -34,6 +34,7 @@ use sqlx::PgPool;
 use crate::quota::{self, BucketSubject, PutBucketOutcome, QuotaKind};
 
 use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
@@ -190,17 +191,24 @@ impl From<quota::QuotaBucketRow> for QuotaBucketResponse {
 pub async fn list_quota_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<QuotaBucketResponse>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<QuotaBucketResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    Ok(Json(
-        quota::list_buckets(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?
-            .into_iter()
-            .map(QuotaBucketResponse::from)
-            .collect(),
-    ))
+    let page = page.resolve()?;
+    let buckets = quota::list_buckets(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(QuotaBucketResponse::from)
+        .collect();
+    Ok(Json(Page::from_all(buckets, &page, |b| {
+        vec![
+            b.subject.user.clone().unwrap_or_default(),
+            b.subject.channel_instance.clone().unwrap_or_default(),
+            b.kind.clone(),
+        ]
+    })))
 }
 
 #[derive(Deserialize)]

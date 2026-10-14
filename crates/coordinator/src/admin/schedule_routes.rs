@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::schedule::{self, CancelOutcome, ScheduleId, ScheduleSummary, Trigger};
@@ -17,7 +17,7 @@ use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::error::AdminError;
-use super::validation;
+use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -31,8 +31,6 @@ fn no_body(status: StatusCode) -> AdminError {
 pub(crate) struct ListSchedulesQuery {
     principal: Option<String>,
     include_cancelled: Option<bool>,
-    limit: Option<i64>,
-    offset: Option<i64>,
 }
 
 fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
@@ -60,17 +58,18 @@ fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
 
 /// Order: auth, grant, page validation (400), `principal` resolution (404 if
 /// the username is unknown, `quota_routes::resolve_subject`'s pattern), then
-/// the query. Fetches `limit + 1` to compute `has_more`.
+/// the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_schedules_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListSchedulesQuery>,
-) -> Result<Json<serde_json::Value>, AdminError> {
+    AdminQuery(q): AdminQuery<ListSchedulesQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
-    let (limit, offset) = validation::schedule_page(q.limit, q.offset)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    let page = page.resolve()?;
+    let after = parse_ts_id(&page.after)?;
 
     let filter = match &q.principal {
         Some(username) => {
@@ -87,24 +86,24 @@ pub async fn list_schedules_route(
         None => None,
     };
 
-    let mut rows = schedule::list_schedules_admin(
+    let rows = schedule::list_schedules_admin(
         &state.pool,
         filter,
         q.include_cancelled.unwrap_or(false),
-        limit + 1,
-        offset,
+        page.limit + 1,
+        after,
     )
     .await
     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let has_more = rows.len() as i64 > limit;
-    rows.truncate(limit as usize);
-
-    Ok(Json(serde_json::json!({
-        "schedules": rows.iter().map(schedule_json).collect::<Vec<_>>(),
-        "limit": limit,
-        "offset": offset,
-        "has_more": has_more,
-    })))
+    let items: Vec<(Vec<String>, serde_json::Value)> = rows
+        .iter()
+        .map(|r| (ts_id_key(r.created_at, r.id.0), schedule_json(r)))
+        .collect();
+    let page = Page::from_probe(items, page.limit, |(k, _)| k.clone());
+    Ok(Json(Page {
+        items: page.items.into_iter().map(|(_, v)| v).collect(),
+        next_cursor: page.next_cursor,
+    }))
 }
 
 /// Soft cancel, idempotent. The audit trail is one `info` line naming the

@@ -106,7 +106,7 @@ async fn list_shows_running_then_queued_with_usernames_and_is_empty_when_idle() 
     };
 
     assert_eq!(
-        list().await["turns"].as_array().unwrap().len(),
+        list().await["items"].as_array().unwrap().len(),
         0,
         "idle: an empty list"
     );
@@ -115,7 +115,7 @@ async fn list_shows_running_then_queued_with_usernames_and_is_empty_when_idle() 
     let _run = running(&turns, &key, "t-run", PrincipalId(alice));
     let _wait = queued(&turns, &key, "t-wait", PrincipalId(bob));
     let body = list().await;
-    let rows = body["turns"].as_array().unwrap();
+    let rows = body["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["turn_id"], "t-run");
     assert_eq!(rows[0]["state"], "running");

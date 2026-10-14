@@ -112,10 +112,8 @@ async fn list_shape_filters_pagination_and_validation() {
     };
 
     let body: Value = get("").await.json().await.unwrap();
-    assert_eq!(body["limit"], 100);
-    assert_eq!(body["offset"], 0);
-    assert_eq!(body["has_more"], false);
-    let rows = body["schedules"].as_array().unwrap();
+    assert!(body["next_cursor"].is_null());
+    let rows = body["items"].as_array().unwrap();
     assert_eq!(rows.len(), 5);
     let first = &rows[0];
     assert_eq!(first["id"], ids[4].0.to_string());
@@ -148,22 +146,38 @@ async fn list_shape_filters_pagination_and_validation() {
 
     // principal filter (username) + pagination with has_more.
     let bobs: Value = get("?principal=bob").await.json().await.unwrap();
-    assert_eq!(bobs["schedules"].as_array().unwrap().len(), 2);
-    assert!(bobs["schedules"]
+    assert_eq!(bobs["items"].as_array().unwrap().len(), 2);
+    assert!(bobs["items"]
         .as_array()
         .unwrap()
         .iter()
         .all(|s| s["username"] == "bob"));
-    let p1: Value = get("?limit=2&offset=0").await.json().await.unwrap();
-    assert_eq!(p1["has_more"], true);
-    let p3: Value = get("?limit=2&offset=4").await.json().await.unwrap();
-    assert_eq!(p3["schedules"].as_array().unwrap().len(), 1);
-    assert_eq!(p3["has_more"], false);
+    // Three pages of 2/2/1 return every row exactly once, newest first.
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut sizes = Vec::new();
+    loop {
+        let q = match &cursor {
+            Some(c) => format!("?limit=2&cursor={c}"),
+            None => "?limit=2".to_string(),
+        };
+        let page: Value = get(&q).await.json().await.unwrap();
+        let items = page["items"].as_array().unwrap();
+        sizes.push(items.len());
+        seen.extend(items.iter().map(|r| r["id"].as_str().unwrap().to_string()));
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(sizes, vec![2, 2, 1]);
+    let expected: Vec<String> = ids.iter().rev().map(|i| i.0.to_string()).collect();
+    assert_eq!(seen, expected);
 
     // validation / 404
     assert_eq!(get("?limit=0").await.status(), 400);
     assert_eq!(get("?limit=501").await.status(), 400);
-    assert_eq!(get("?offset=-1").await.status(), 400);
+    assert_eq!(get("?cursor=%21%21").await.status(), 400);
     assert_eq!(get("?principal=nobody").await.status(), 404);
     assert_eq!(
         get("?limit=500").await.status(),
@@ -232,7 +246,7 @@ async fn delete_cancels_idempotently_audits_the_operator_and_hides_from_the_defa
         .json()
         .await
         .unwrap();
-    assert!(live["schedules"].as_array().unwrap().is_empty());
+    assert!(live["items"].as_array().unwrap().is_empty());
     let all: Value = c
         .get(format!(
             "http://{addr}/admin/schedules?include_cancelled=true"
@@ -244,9 +258,6 @@ async fn delete_cancels_idempotently_audits_the_operator_and_hides_from_the_defa
         .json()
         .await
         .unwrap();
-    assert_eq!(all["schedules"][0]["status"], "cancelled");
-    assert_eq!(
-        all["schedules"][0]["cancelled_by"],
-        format!("admin:{}", root.0)
-    );
+    assert_eq!(all["items"][0]["status"], "cancelled");
+    assert_eq!(all["items"][0]["cancelled_by"], format!("admin:{}", root.0));
 }

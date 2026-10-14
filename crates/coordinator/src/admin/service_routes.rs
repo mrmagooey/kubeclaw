@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::service::{self, NewService, ServiceRow, ServiceScope, ServiceStatus};
@@ -23,6 +23,7 @@ use crate::secrets::service_spec::{
 };
 
 use super::error::AdminError;
+use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -249,8 +250,9 @@ pub(crate) struct ListServicesQuery {
 pub async fn list_services_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListServicesQuery>,
-) -> Result<Json<Vec<ServiceView>>, AdminError> {
+    AdminQuery(q): AdminQuery<ListServicesQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ServiceView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     if q.operator && q.owner.is_some() {
@@ -283,10 +285,20 @@ pub async fn list_services_route(
     } else {
         None
     };
-    let rows = service::list_services(&state.pool, owner_filter, status)
-        .await
-        .map_err(|_| internal())?;
-    Ok(Json(views_of(&state.pool, rows).await?))
+    let page = page.resolve()?;
+    let after = parse_ts_id(&page.after)?;
+    let rows =
+        service::list_services_page(&state.pool, owner_filter, status, page.limit + 1, after)
+            .await
+            .map_err(|_| internal())?;
+    let keys: Vec<Vec<String>> = rows.iter().map(|r| ts_id_key(r.created_at, r.id)).collect();
+    let views = views_of(&state.pool, rows).await?;
+    let items: Vec<(Vec<String>, ServiceView)> = keys.into_iter().zip(views).collect();
+    let page = Page::from_probe(items, page.limit, |(k, _)| k.clone());
+    Ok(Json(Page {
+        items: page.items.into_iter().map(|(_, v)| v).collect(),
+        next_cursor: page.next_cursor,
+    }))
 }
 
 /// `DELETE /admin/services/:id`: backend keys first, then the row. 204 done, 404 unknown, 202 when a backend failure left the row

@@ -19,6 +19,7 @@ use crate::secrets::check_external_ref;
 use crate::secrets::writer::SecretWriteError;
 
 use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -313,7 +314,8 @@ pub async fn delete_secret_route(
 }
 
 #[derive(Serialize)]
-struct SharedSecretView {
+pub(crate) struct SharedSecretView {
+    kind: &'static str,
     name: String,
     mode: &'static str,
     external_ref: Option<String>,
@@ -323,26 +325,41 @@ struct SharedSecretView {
 }
 
 #[derive(Serialize)]
-struct UserSecretCount {
+pub(crate) struct UserSecretCount {
+    kind: &'static str,
     owner: Uuid,
     username: Option<String>,
     count: usize,
 }
 
+/// One list entry: a shared secret (`kind: "shared"`) or one owner's secret count (`kind: "per_user"`).
 #[derive(Serialize)]
-pub(crate) struct SecretsListing {
-    shared: Vec<SharedSecretView>,
-    per_user: Vec<UserSecretCount>,
+#[serde(untagged)]
+pub(crate) enum SecretEntry {
+    Shared(SharedSecretView),
+    PerUser(UserSecretCount),
 }
 
-/// `GET /admin/secrets`: metadata only. Shared secrets by name; per-user secrets only as a count per owner (the admin does not see
-/// which services a user keyed beyond the count).
+impl SecretEntry {
+    fn key(&self) -> Vec<String> {
+        match self {
+            SecretEntry::Shared(s) => vec!["shared".into(), s.name.clone()],
+            SecretEntry::PerUser(u) => vec!["user".into(), u.owner.to_string()],
+        }
+    }
+}
+
+/// `GET /admin/secrets`: metadata only. Shared secrets by name (`kind: "shared"`); per-user secrets only as a count per
+/// owner (`kind: "per_user"`; the admin does not see which services a user keyed beyond the count). Shared entries sort
+/// first.
 pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<SecretsListing>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<SecretEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
         .await
         .map_err(|e| {
@@ -354,6 +371,7 @@ pub async fn list_secrets_route(
     for row in rows {
         match row.owner_user_id {
             None => shared.push(SharedSecretView {
+                kind: "shared",
                 name: row.key,
                 mode: match row.mode {
                     SecretMode::Managed => "managed",
@@ -367,7 +385,6 @@ pub async fn list_secrets_route(
             Some(owner) => *counts.entry(owner).or_default() += 1,
         }
     }
-    shared.sort_by(|a, b| a.name.cmp(&b.name));
     let owners: Vec<Uuid> = counts.keys().copied().collect();
     let names: Vec<(Uuid, String)> =
         sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
@@ -381,6 +398,7 @@ pub async fn list_secrets_route(
     let per_user = counts
         .into_iter()
         .map(|(owner, count)| UserSecretCount {
+            kind: "per_user",
             owner,
             username: names
                 .iter()
@@ -388,8 +406,13 @@ pub async fn list_secrets_route(
                 .map(|(_, u)| u.clone()),
             count,
         })
+        .collect::<Vec<_>>();
+    let entries: Vec<SecretEntry> = shared
+        .into_iter()
+        .map(SecretEntry::Shared)
+        .chain(per_user.into_iter().map(SecretEntry::PerUser))
         .collect();
-    Ok(Json(SecretsListing { shared, per_user }))
+    Ok(Json(Page::from_all(entries, &page, SecretEntry::key)))
 }
 
 #[cfg(test)]

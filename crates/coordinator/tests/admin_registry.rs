@@ -255,7 +255,10 @@ async fn put_tool_then_get_then_list_then_delete_round_trips() {
         .send()
         .await
         .unwrap();
-    let listed: Vec<serde_json::Value> = list.json().await.unwrap();
+    let listed: Vec<serde_json::Value> = list.json::<serde_json::Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(listed.len(), 1);
 
     let delete = client
@@ -312,7 +315,10 @@ async fn put_replaces_an_existing_tool_and_reports_200_not_201() {
         .send()
         .await
         .unwrap();
-    let listed: Vec<serde_json::Value> = list.json().await.unwrap();
+    let listed: Vec<serde_json::Value> = list.json::<serde_json::Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(listed.len(), 1, "an upsert must not create a second row");
 }
 

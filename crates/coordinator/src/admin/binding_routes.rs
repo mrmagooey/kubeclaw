@@ -29,7 +29,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_policy::{channel_trust, first_uncovered, Grant, PermissionSet, ResourceRef};
@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -350,16 +351,19 @@ impl From<Binding> for BindingResponse {
 pub async fn list_bindings_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListBindingsQuery>,
-) -> Result<Json<Vec<BindingResponse>>, AdminError> {
+    AdminQuery(q): AdminQuery<ListBindingsQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<BindingResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    Ok(Json(
-        rbac::list_bindings(&state.pool, q.role.as_deref(), q.subject.as_deref())
-            .await
-            .map_err(|_| AdminError::internal())?
-            .into_iter()
-            .map(BindingResponse::from)
-            .collect(),
-    ))
+    let page = page.resolve()?;
+    let bindings = rbac::list_bindings(&state.pool, q.role.as_deref(), q.subject.as_deref())
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(BindingResponse::from)
+        .collect();
+    Ok(Json(Page::from_all(bindings, &page, |b| {
+        vec![b.role.clone(), b.subject_kind.clone(), b.subject.clone()]
+    })))
 }

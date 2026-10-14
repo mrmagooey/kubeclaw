@@ -1824,8 +1824,8 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
     );
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    assert_eq!(v["schedules"][0]["id"], id.0.to_string());
-    assert_eq!(v["schedules"][0]["status"], "active");
+    assert_eq!(v[0]["id"], id.0.to_string());
+    assert_eq!(v[0]["status"], "active");
 
     let cancel = run_cli(
         &[
@@ -1866,12 +1866,11 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         &["--url", &url, "schedule", "list", "--token", &token],
         None,
     );
-    assert!(
-        serde_json::from_str::<serde_json::Value>(&live.stdout).unwrap()["schedules"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(serde_json::from_str::<serde_json::Value>(&live.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
     let all = run_cli(
         &[
             "--url",
@@ -1885,7 +1884,7 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&all.stdout).unwrap()["schedules"][0]["status"],
+        serde_json::from_str::<serde_json::Value>(&all.stdout).unwrap()[0]["status"],
         "cancelled"
     );
 
@@ -1950,9 +1949,9 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     let list = run_cli(&["--url", &url, "turn", "list", "--token", &token], None);
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    assert_eq!(v["turns"][0]["turn_id"], turn_id);
-    assert_eq!(v["turns"][0]["state"], "running");
-    assert_eq!(v["turns"][0]["username"], "alice");
+    assert_eq!(v[0]["turn_id"], turn_id);
+    assert_eq!(v[0]["state"], "running");
+    assert_eq!(v[0]["username"], "alice");
 
     let cancel = run_cli(
         &["--url", &url, "turn", "cancel", &turn_id, "--token", &token],
@@ -2042,10 +2041,7 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
     assert_eq!(
-        (
-            v["tasks"][0]["id"].as_str(),
-            v["tasks"][0]["username"].as_str()
-        ),
+        (v[0]["id"].as_str(), v[0]["username"].as_str()),
         (Some(t.id.0.to_string().as_str()), Some("alice"))
     );
     let id = t.id.0.to_string();
@@ -2233,6 +2229,10 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             .await
             .unwrap();
     }
+    // A healthy link: listed without the filter, absent with it.
+    kubeclaw_store::identity::link_identity(&pool, "channel:dev", "aci-ok", "alice")
+        .await
+        .unwrap();
     let addr = spawn_admin_server(pool.clone()).await;
     let url = format!("http://{addr}");
     let login = run_cli(
@@ -2269,13 +2269,16 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
         "{}",
         list.stdout
     );
+    assert!(!list.stdout.contains("aci-ok"), "{}", list.stdout);
     let no_flag = run_cli(
         &["--url", &url, "identity", "list", "--token", &token],
         None,
     );
+    assert!(no_flag.status_ok, "{}", no_flag.stderr);
     assert!(
-        !no_flag.status_ok,
-        "without --needs-relink the CLI refuses (control for the success above)"
+        no_flag.stdout.contains("aci-1") && no_flag.stdout.contains("aci-ok"),
+        "without --needs-relink every link is listed: {}",
+        no_flag.stdout
     );
     let clear = run_cli(
         &[

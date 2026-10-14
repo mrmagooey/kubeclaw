@@ -23,6 +23,7 @@ use crate::capability::health::HealthView;
 
 use super::error::AdminError;
 use super::escalation;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
@@ -274,14 +275,15 @@ pub async fn get_tool_route(
 pub async fn list_tools_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ToolManifest>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ToolManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
-    Ok(Json(
-        registry::list_tools(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?,
-    ))
+    let page = page.resolve()?;
+    let tools = registry::list_tools(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(tools, &page, |t| vec![t.name.clone()])))
 }
 
 pub async fn delete_tool_route(
@@ -602,7 +604,8 @@ pub async fn get_capability_route(
 pub async fn list_capabilities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<CapabilityView>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<CapabilityView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(
         state.policy.as_ref(),
@@ -611,21 +614,25 @@ pub async fn list_capabilities_route(
         Verb::Read,
     )
     .await?;
+    let page = page.resolve()?;
     let manifests = registry::list_capabilities(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
     let rows = kubeclaw_store::capability_health::list_by_name(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
-    Ok(Json(
-        manifests
+    let manifests = Page::from_all(manifests, &page, |m| vec![m.name.clone()]);
+    Ok(Json(Page {
+        items: manifests
+            .items
             .into_iter()
             .map(|m| {
                 let row = rows.get(&m.name);
                 view_of(m, row)
             })
             .collect(),
-    ))
+        next_cursor: manifests.next_cursor,
+    }))
 }
 
 pub async fn delete_capability_route(
@@ -962,7 +969,8 @@ pub async fn get_channel_route(
 pub async fn list_channels_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ChannelManifest>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ChannelManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(
         state.policy.as_ref(),
@@ -971,11 +979,13 @@ pub async fn list_channels_route(
         Verb::Read,
     )
     .await?;
-    Ok(Json(
-        registry::list_channels(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?,
-    ))
+    let page = page.resolve()?;
+    let channels = registry::list_channels(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(channels, &page, |c| {
+        vec![c.type_.clone()]
+    })))
 }
 
 /// R7: `registry::delete_channel` returns `Err(InUse(_))` when a

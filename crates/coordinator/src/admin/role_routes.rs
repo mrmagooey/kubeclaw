@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -210,17 +211,18 @@ pub async fn get_role_route(
 pub async fn list_roles_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<RoleResponse>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<RoleResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    Ok(Json(
-        rbac::list_roles(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?
-            .into_iter()
-            .map(RoleResponse::from)
-            .collect(),
-    ))
+    let page = page.resolve()?;
+    let roles = rbac::list_roles(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(RoleResponse::from)
+        .collect();
+    Ok(Json(Page::from_all(roles, &page, |r| vec![r.name.clone()])))
 }
 
 /// A9 fix round 2 (controller ruling): DELETE is guarded by the same

@@ -805,7 +805,7 @@ async fn cancelled_rows_never_crowd_a_live_schedule_out_of_the_capped_list() {
         .unwrap();
     assert!(capped.iter().any(|r| r.id == old_active));
     // Positive control: the admin list (purely newest-first) would NOT put it first.
-    let admin = list_schedules_admin(&pool, Some(alice), true, 100, 0)
+    let admin = list_schedules_admin(&pool, Some(alice), true, 100, None)
         .await
         .unwrap();
     assert_eq!(admin.last().unwrap().id, old_active);
@@ -877,32 +877,35 @@ async fn the_admin_list_filters_paginates_and_hides_cancelled_by_default() {
     );
 
     // Default hides the cancelled one; include_cancelled shows it (positive control).
-    let live = list_schedules_admin(&pool, None, false, 100, 0)
+    let live = list_schedules_admin(&pool, None, false, 100, None)
         .await
         .unwrap();
     assert_eq!(live.len(), 4);
     assert!(!live.iter().any(|r| r.id == ids[4]));
-    let all = list_schedules_admin(&pool, None, true, 100, 0)
+    let all = list_schedules_admin(&pool, None, true, 100, None)
         .await
         .unwrap();
     assert_eq!(all.len(), 5);
     assert_eq!(all[0].id, ids[4], "newest first");
 
-    // Pagination in pages of 2 covers every row once, in order.
+    // Keyset pagination in pages of 2 covers every row once, in order.
     let mut seen = Vec::new();
-    for offset in [0, 2, 4] {
-        seen.extend(
-            list_schedules_admin(&pool, None, true, 2, offset)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|r| r.id),
-        );
+    let mut after = None;
+    loop {
+        let page = list_schedules_admin(&pool, None, true, 2, after)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        let last = page.last().unwrap();
+        after = Some((last.created_at, last.id.0));
+        seen.extend(page.into_iter().map(|r| r.id));
     }
     assert_eq!(seen, all.iter().map(|r| r.id).collect::<Vec<_>>());
 
     // Principal filter.
-    let bobs = list_schedules_admin(&pool, Some(bob), true, 100, 0)
+    let bobs = list_schedules_admin(&pool, Some(bob), true, 100, None)
         .await
         .unwrap();
     assert!(bobs.iter().all(|r| r.principal == bob) && bobs.len() == 2);
@@ -1058,7 +1061,7 @@ async fn mark_failed_on_a_cancelled_schedule_is_a_noop_cancelled_wins() {
             .await
             .unwrap();
     assert_eq!(reason, None);
-    let rows = list_schedules_admin(&pool, Some(alice), true, 100, 0)
+    let rows = list_schedules_admin(&pool, Some(alice), true, 100, None)
         .await
         .unwrap();
     let c = rows.iter().find(|r| r.id == cancelled).unwrap();

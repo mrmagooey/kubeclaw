@@ -4,7 +4,7 @@
 
 use super::error::AdminError;
 use super::service_principal::ensure_default_buckets;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminState, OptionalAdminJson};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -113,7 +113,7 @@ pub async fn mint_service_token_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(capability): Path<String>,
-    AdminJson(body): AdminJson<ServiceTokenRequest>,
+    OptionalAdminJson(body): OptionalAdminJson<ServiceTokenRequest>,
 ) -> Result<Json<ServiceTokenResponse>, AdminError> {
     let admin = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), admin, GRANT, Verb::Admin).await?;
@@ -165,7 +165,7 @@ pub async fn rotate_service_token_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(capability): Path<String>,
-    AdminJson(body): AdminJson<ServiceTokenRequest>,
+    OptionalAdminJson(body): OptionalAdminJson<ServiceTokenRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let admin = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), admin, GRANT, Verb::Admin).await?;
@@ -254,5 +254,45 @@ mod tests {
             serde_json::json!({"rotated": true, "epoch": 3})
         );
         assert!(rotate_reply(None, 3).get("token").is_none());
+    }
+
+    async fn extract(
+        body: &'static str,
+        content_type: Option<&str>,
+    ) -> Result<Option<u64>, AdminError> {
+        use axum::extract::FromRequest;
+        let mut b = axum::http::Request::post("/x");
+        if let Some(ct) = content_type {
+            b = b.header("content-type", ct);
+        }
+        let req = b.body(axum::body::Body::from(body)).unwrap();
+        OptionalAdminJson::<ServiceTokenRequest>::from_request(req, &())
+            .await
+            .map(|OptionalAdminJson(r)| r.ttl_secs)
+    }
+
+    #[tokio::test]
+    async fn an_absent_or_empty_body_is_the_default_request() {
+        assert_eq!(extract("", None).await.unwrap(), None);
+        assert_eq!(extract("", Some("application/json")).await.unwrap(), None);
+        assert_eq!(extract("{}", Some("application/json")).await.unwrap(), None);
+        assert_eq!(
+            extract("{\"ttl_secs\":60}", Some("application/json"))
+                .await
+                .unwrap(),
+            Some(60)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_present_but_malformed_body_is_still_a_400() {
+        for (body, ct) in [
+            ("{not json", Some("application/json")),
+            ("{\"ttl_secs\":\"x\"}", Some("application/json")),
+            ("{\"ttl_secs\":60}", None),
+        ] {
+            let e = extract(body, ct).await.err().expect(body);
+            assert_eq!(e.status, StatusCode::BAD_REQUEST, "{body}");
+        }
     }
 }

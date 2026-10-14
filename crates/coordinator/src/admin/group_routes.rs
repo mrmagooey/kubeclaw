@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -116,17 +117,20 @@ impl From<identity::GroupSummary> for GroupResponse {
 pub async fn list_groups_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<GroupResponse>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<GroupResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    Ok(Json(
-        identity::list_groups(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?
-            .into_iter()
-            .map(GroupResponse::from)
-            .collect(),
-    ))
+    let page = page.resolve()?;
+    let groups = identity::list_groups(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .map(GroupResponse::from)
+        .collect();
+    Ok(Json(Page::from_all(groups, &page, |g| {
+        vec![g.name.clone()]
+    })))
 }
 
 /// `DELETE /admin/groups/:name`: 204, 404 unknown, 409 while any role is
@@ -168,19 +172,27 @@ impl From<identity::GroupMemberRow> for GroupMemberResponse {
     }
 }
 
-/// `GET /admin/groups/:name/members`: `[{username, source}]`. 404 unknown
+/// `GET /admin/groups/:name/members`: a page of `{username, source}`. 404 unknown
 /// group. No escalation guard -- a read.
 pub async fn list_group_members_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<Json<Vec<GroupMemberResponse>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<GroupMemberResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
     identity::get_group_members(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .map(|members| Json(members.into_iter().map(GroupMemberResponse::from).collect()))
+        .map(|members| {
+            let members = members.into_iter().map(GroupMemberResponse::from).collect();
+            // (username, source): a username can appear once per source.
+            Json(Page::from_all(members, &page, |m| {
+                vec![m.username.clone(), m.source.clone()]
+            }))
+        })
         .ok_or_else(|| AdminError::not_found(format!("no group named `{name}`")))
 }
 

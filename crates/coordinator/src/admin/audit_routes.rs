@@ -17,13 +17,14 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::audit;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use kubeclaw_policy::Verb;
@@ -40,8 +41,6 @@ pub(crate) struct ListAuditQuery {
     verdict: Option<String>,
     resource: Option<String>,
     since: Option<String>,
-    limit: Option<i64>,
-    before_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -74,25 +73,38 @@ impl From<audit::AuditRow> for AuditRowResponse {
 }
 
 /// `GET /admin/audit/authz[?user=&verdict=&resource=&since=&limit=&
-/// before_id=]` (S3-T3). Order: auth, grant, request-shape validation
-/// (`verdict` enum, `limit` bounds, `since` parses as RFC3339 -- all 400 on
+/// cursor=]` (S3-T3). Order: auth, grant, request-shape validation
+/// (`verdict` enum, `limit`/`cursor`, `since` parses as RFC3339 -- all 400 on
 /// failure, before any DB round trip beyond the grant check itself), `user`
 /// resolution (404 if unknown, same pattern as `quota_routes::
 /// resolve_subject`), then the query itself. Results newest-first
-/// (`ORDER BY id DESC`), keyset-paginated via `before_id` -- no offset.
+/// (`ORDER BY id DESC`), keyset-paginated: the cursor holds the last id -- no offset.
 pub async fn list_authz_audit_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListAuditQuery>,
-) -> Result<Json<Vec<AuditRowResponse>>, AdminError> {
+    AdminQuery(q): AdminQuery<ListAuditQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<AuditRowResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
         return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }
-    let limit = validation::audit_limit(q.limit)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    let page = page.resolve()?;
+    let before_id = match page.after.as_deref() {
+        None => None,
+        Some([id]) => Some(id.parse::<i64>().map_err(|_| {
+            AdminError::bad_request("invalid_cursor", "the cursor is not valid")
+                .with_field("cursor")
+        })?),
+        Some(_) => {
+            return Err(
+                AdminError::bad_request("invalid_cursor", "the cursor is not valid")
+                    .with_field("cursor"),
+            )
+        }
+    };
     let since = q
         .since
         .as_deref()
@@ -122,11 +134,14 @@ pub async fn list_authz_audit_route(
         q.verdict.as_deref(),
         q.resource.as_deref(),
         since,
-        q.before_id,
-        limit,
+        before_id,
+        page.limit + 1,
     )
     .await
     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    Ok(Json(rows.into_iter().map(AuditRowResponse::from).collect()))
+    let rows: Vec<AuditRowResponse> = rows.into_iter().map(AuditRowResponse::from).collect();
+    Ok(Json(Page::from_probe(rows, page.limit, |r| {
+        vec![r.id.to_string()]
+    })))
 }

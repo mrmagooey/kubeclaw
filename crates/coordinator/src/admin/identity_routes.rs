@@ -1,9 +1,9 @@
-//! G7 operator tools for `needs_relink` identities: `GET /admin/identities?needs_relink=true[&instance=<id>]` and
+//! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&instance=<id>]` and
 //! `POST /admin/identities/clear-relink`. Both need `admin:users`, exactly like linking and unlinking.
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::audit::insert_identity_audit;
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use super::error::AdminError;
 use super::escalation;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -25,29 +26,43 @@ pub(crate) struct ListIdentitiesQuery {
     instance: Option<String>,
 }
 
-/// 400 unless `needs_relink=true`: this listing exists only for the re-link workflow.
+/// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `instance=<id>` are optional
+/// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListIdentitiesQuery>,
-) -> Result<Json<Vec<RelinkEntry>>, AdminError> {
+    AdminQuery(q): AdminQuery<ListIdentitiesQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<RelinkEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    if q.needs_relink != Some(true) {
-        return Err(AdminError::bad_request(
-            "missing_filter",
-            "the `needs_relink=true` query parameter is required",
-        )
-        .with_field("needs_relink"));
-    }
+    let page = page.resolve()?;
+    let after = match page.after.as_deref() {
+        None => None,
+        Some([provider, subject]) => Some((provider.clone(), subject.clone())),
+        Some(_) => {
+            return Err(
+                AdminError::bad_request("invalid_cursor", "the cursor is not valid")
+                    .with_field("cursor"),
+            )
+        }
+    };
     let provider = q.instance.map(|i| format!("channel:{i}"));
-    identity::list_needs_relink(&state.pool, provider.as_deref())
-        .await
-        .map(Json)
-        .map_err(|e| {
-            tracing::error!(error = %e, "listing needs_relink identities failed");
-            AdminError::internal()
-        })
+    let rows = identity::list_identities(
+        &state.pool,
+        provider.as_deref(),
+        q.needs_relink,
+        page.limit + 1,
+        after,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "listing identities failed");
+        AdminError::internal()
+    })?;
+    Ok(Json(Page::from_probe(rows, page.limit, |r| {
+        vec![r.provider.clone(), r.subject.clone()]
+    })))
 }
 
 #[derive(Deserialize)]

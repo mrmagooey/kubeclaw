@@ -116,9 +116,10 @@ impl World {
             .send()
             .await
             .unwrap()
-            .json()
+            .json::<Value>()
             .await
-            .unwrap()
+            .unwrap()["items"]
+            .clone()
     }
     async fn status_of(&self, id: &str) -> Option<String> {
         sqlx::query_scalar("SELECT status FROM service WHERE id = $1::uuid")

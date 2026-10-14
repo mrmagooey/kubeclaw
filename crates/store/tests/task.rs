@@ -973,20 +973,27 @@ async fn list_orders_running_first_and_is_conversation_scoped() {
         Some(w.principal),
         Some(TaskStatus::Running),
         100,
-        0,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(admin.len(), 3, "a, c and the elsewhere task");
     assert!(admin.iter().all(|r| r.username.as_deref() == Some("alice")));
-    assert_eq!(
-        task::list_tasks_admin(&w.pool, None, None, 2, 2)
-            .await
-            .unwrap()
-            .len(),
-        2,
-        "offset pages"
-    );
+    let first = task::list_tasks_admin(&w.pool, None, None, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    let rest = task::list_tasks_admin(
+        &w.pool,
+        None,
+        None,
+        100,
+        Some((first[1].created_at, first[1].id.0)),
+    )
+    .await
+    .unwrap();
+    assert!(rest.iter().all(|r| first.iter().all(|f| f.id != r.id)));
+    assert!(!rest.is_empty(), "keyset resumes after the second row");
 }
 
 #[test]

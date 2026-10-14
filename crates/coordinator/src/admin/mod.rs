@@ -34,6 +34,7 @@ pub(crate) mod escalation;
 mod grants;
 mod group_routes;
 mod identity_routes;
+pub mod pagination;
 mod quota_routes;
 mod registry_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
@@ -99,6 +100,36 @@ where
                 Err(json_rejection_error(&rejection))
             }
         }
+    }
+}
+
+/// [`AdminJson`] for a body that is optional: an absent or empty body (with or without a content type) yields
+/// `T::default()`; a present body is parsed exactly as `AdminJson` would, so a malformed one is still a 400.
+pub(crate) struct OptionalAdminJson<T>(pub(crate) T);
+
+#[async_trait::async_trait]
+impl<T, S> FromRequest<S> for OptionalAdminJson<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+    S: Send + Sync,
+{
+    type Rejection = AdminError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes =
+            axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+                .await
+                .map_err(|_| {
+                    AdminError::bad_request("invalid_body", "the request body could not be read")
+                })?;
+        if bytes.is_empty() {
+            return Ok(Self(T::default()));
+        }
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+        AdminJson::<T>::from_request(req, state)
+            .await
+            .map(|AdminJson(v)| Self(v))
     }
 }
 
@@ -666,25 +697,34 @@ struct UserSummary {
 async fn list_users(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<UserSummary>>, AdminError> {
+    pagination::AdminQuery(page): pagination::AdminQuery<pagination::PageQuery>,
+) -> Result<Json<pagination::Page<UserSummary>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
+    let page = page.resolve()?;
+    let after = page.after.as_ref().and_then(|a| a.first()).cloned();
 
-    let rows: Vec<(Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, username, status FROM "user" ORDER BY username"#)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?;
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        r#"SELECT id, username, status FROM "user"
+           WHERE ($1::text IS NULL OR username > $1) ORDER BY username LIMIT $2"#,
+    )
+    .bind(after)
+    .bind(page.limit + 1)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
 
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, username, status)| UserSummary {
-                id: id.to_string(),
-                username,
-                status,
-            })
-            .collect(),
-    ))
+    let rows = rows
+        .into_iter()
+        .map(|(id, username, status)| UserSummary {
+            id: id.to_string(),
+            username,
+            status,
+        })
+        .collect();
+    Ok(Json(pagination::Page::from_probe(rows, page.limit, |u| {
+        vec![u.username.clone()]
+    })))
 }
 
 #[derive(Serialize)]

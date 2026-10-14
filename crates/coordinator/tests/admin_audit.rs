@@ -185,7 +185,7 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     let all = get_audit(&client, addr, &token, &format!("?{scope}")).await;
     assert_eq!(all.status(), reqwest::StatusCode::OK);
     let rows: Value = all.json().await.unwrap();
-    let rows = rows.as_array().unwrap();
+    let rows = rows["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "expected exactly two rows: {rows:?}");
     assert_eq!(
         rows[0]["username"], "audit-bob-1",
@@ -206,7 +206,7 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     )
     .await;
     let by_user: Value = by_user.json().await.unwrap();
-    let by_user = by_user.as_array().unwrap();
+    let by_user = by_user["items"].as_array().unwrap();
     assert_eq!(by_user.len(), 1);
     assert_eq!(by_user[0]["username"], "audit-alice-1");
     assert_eq!(by_user[0]["verdict"], "allow");
@@ -218,7 +218,7 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     // collide).
     let by_verdict = get_audit(&client, addr, &token, &format!("?{scope}&verdict=deny")).await;
     let by_verdict: Value = by_verdict.json().await.unwrap();
-    let by_verdict = by_verdict.as_array().unwrap();
+    let by_verdict = by_verdict["items"].as_array().unwrap();
     assert_eq!(by_verdict.len(), 1);
     assert_eq!(by_verdict[0]["username"], "audit-bob-1");
 
@@ -227,18 +227,18 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     // test as the positive above).
     let by_other_resource = get_audit(&client, addr, &token, "?resource=tool:other").await;
     let by_other_resource: Value = by_other_resource.json().await.unwrap();
-    assert_eq!(by_other_resource.as_array().unwrap().len(), 0);
+    assert_eq!(by_other_resource["items"].as_array().unwrap().len(), 0);
 
     // Unknown user -> 404.
     let unknown = get_audit(&client, addr, &token, "?user=nobody-such-user").await;
     assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
 }
 
-/// Keyset pagination via `before_id`: `limit=2` returns the two newest rows
-/// of three; `before_id=<the older of those two>` returns exactly the
+/// Keyset pagination via `cursor`: `limit=2` returns the two newest rows
+/// of three; the returned `next_cursor` returns exactly the
 /// remaining oldest row, with no overlap and no gap.
 #[tokio::test]
-async fn audit_authz_paginates_with_before_id_keyset_no_overlap_no_gap() {
+async fn audit_authz_paginates_with_cursor_keyset_no_overlap_no_gap() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "audit-admin-2", "correct-horse-battery-4").await;
     grant(&pool, &admin, "admin", "admin:audit").await;
@@ -264,7 +264,11 @@ async fn audit_authz_paginates_with_before_id_keyset_no_overlap_no_gap() {
     let page1 = get_audit(&client, addr, &token, "?resource=tool:web_search&limit=2").await;
     assert_eq!(page1.status(), reqwest::StatusCode::OK);
     let page1: Value = page1.json().await.unwrap();
-    let page1 = page1.as_array().unwrap();
+    let next_cursor = page1["next_cursor"]
+        .as_str()
+        .expect("a third row remains")
+        .to_string();
+    let page1 = page1["items"].as_array().unwrap();
     assert_eq!(page1.len(), 2, "expected exactly two rows: {page1:?}");
     let ids: Vec<i64> = page1.iter().map(|r| r["id"].as_i64().unwrap()).collect();
     assert!(ids[0] > ids[1], "page 1 must be newest-first");
@@ -274,12 +278,13 @@ async fn audit_authz_paginates_with_before_id_keyset_no_overlap_no_gap() {
         &client,
         addr,
         &token,
-        &format!("?resource=tool:web_search&before_id={before_id}"),
+        &format!("?resource=tool:web_search&cursor={next_cursor}"),
     )
     .await;
     assert_eq!(page2.status(), reqwest::StatusCode::OK);
     let page2: Value = page2.json().await.unwrap();
-    let page2 = page2.as_array().unwrap();
+    assert!(page2["next_cursor"].is_null(), "last page");
+    let page2 = page2["items"].as_array().unwrap();
     assert_eq!(
         page2.len(),
         1,
@@ -312,7 +317,7 @@ async fn audit_authz_validates_verdict_limit_and_since() {
     let zero_limit = get_audit(&client, addr, &token, "?limit=0").await;
     assert_eq!(zero_limit.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    let huge_limit = get_audit(&client, addr, &token, "?limit=1001").await;
+    let huge_limit = get_audit(&client, addr, &token, "?limit=501").await;
     assert_eq!(huge_limit.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let bad_since = get_audit(&client, addr, &token, "?since=not-a-timestamp").await;
@@ -387,7 +392,7 @@ async fn audit_authz_exposes_via_through_the_route_null_for_plain_rows() {
         .json()
         .await
         .unwrap();
-    let rows = rows.as_array().unwrap();
+    let rows = rows["items"].as_array().unwrap();
     let via_of = |resource: &str| {
         rows.iter()
             .find(|r| r["resource"] == resource)

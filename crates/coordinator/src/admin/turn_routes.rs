@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 
 use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use crate::turn::control::{Canceller, TurnCancel, TurnState};
 use kubeclaw_policy::Verb;
@@ -27,9 +28,11 @@ fn no_body(status: StatusCode) -> AdminError {
 pub async fn list_turns_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
 
     let turns = state.turns.snapshot();
     let ids: Vec<uuid::Uuid> = turns.iter().map(|t| t.principal.0).collect();
@@ -42,10 +45,10 @@ pub async fn list_turns_route(
     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
     .into_iter()
     .collect();
-    let rows: Vec<serde_json::Value> = turns
+    let rows: Vec<(Vec<String>, serde_json::Value)> = turns
         .iter()
         .map(|t| {
-            serde_json::json!({
+            let json = serde_json::json!({
                 "turn_id": t.turn_id,
                 "channel_instance": t.key.channel_instance,
                 "conversation_ref": t.key.conversation_ref,
@@ -58,10 +61,21 @@ pub async fn list_turns_route(
                 "enqueued_at": t.enqueued_at.to_rfc3339(),
                 "started_at": t.started_at.map(|s| s.to_rfc3339()),
                 "cancelling": t.cancelling,
-            })
+            });
+            // Oldest first; the zero-padded timestamp sorts lexically, the (unique) turn id breaks ties.
+            let key = vec![
+                format!("{:020}", t.enqueued_at.timestamp_micros()),
+                t.turn_id.clone(),
+            ];
+            (key, json)
         })
         .collect();
-    Ok(Json(serde_json::json!({ "turns": rows })))
+    // The turn table lives in memory (a snapshot), so the keyset is applied to the snapshot.
+    let page = Page::from_all(rows, &page, |(k, _)| k.clone());
+    Ok(Json(Page {
+        items: page.items.into_iter().map(|(_, v)| v).collect(),
+        next_cursor: page.next_cursor,
+    }))
 }
 
 /// Cancels a running turn (its token fires; `run_turn`'s cleanup ends it `turn_cancelled` and

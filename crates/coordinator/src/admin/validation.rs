@@ -444,37 +444,6 @@ pub fn audit_verdict_error(verdict: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// S3-T3: `limit` defaults to 100 when omitted, and must be in `1..=1000`
-/// when given -- 0 (fetches nothing, almost certainly a caller mistake) and
-/// anything above 1000 (an unbounded scan dressed up as a query parameter)
-/// are both rejected rather than silently clamped, so a caller relying on
-/// "I asked for 5000 and got 1000" finds out immediately, not by miscounting
-/// rows later.
-pub fn audit_limit(limit: Option<i64>) -> Result<i64, &'static str> {
-    match limit {
-        None => Ok(100),
-        Some(n) if (1..=1000).contains(&n) => Ok(n),
-        Some(_) => Err("limit must be between 1 and 1000"),
-    }
-}
-
-/// G2: the admin schedule list's page parameters. `limit` defaults to 100 and
-/// must be in `1..=500`; `offset` defaults to 0 and must be >= 0. Rejected,
-/// never clamped (same reasoning as `audit_limit`).
-pub fn schedule_page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), &'static str> {
-    let limit = match limit {
-        None => 100,
-        Some(n) if (1..=500).contains(&n) => n,
-        Some(_) => return Err("limit must be between 1 and 500"),
-    };
-    let offset = match offset {
-        None => 0,
-        Some(n) if n >= 0 => n,
-        Some(_) => return Err("offset must be 0 or greater"),
-    };
-    Ok((limit, offset))
-}
-
 pub const BACKGROUND_TIMEOUT_IGNORED_WARNING: &str =
     "timeout_seconds is ignored for background tools (the Job runs for background.deadline_seconds)";
 
@@ -1186,41 +1155,6 @@ mod tests {
         assert!(audit_verdict_error(Some("alow")).is_some());
         assert!(audit_verdict_error(Some("Allow")).is_some());
         assert!(audit_verdict_error(Some("")).is_some());
-    }
-
-    #[test]
-    fn audit_limit_defaults_to_100_and_bounds_to_1_to_1000() {
-        // Positive controls.
-        assert_eq!(audit_limit(None), Ok(100));
-        assert_eq!(audit_limit(Some(1)), Ok(1));
-        assert_eq!(audit_limit(Some(1000)), Ok(1000));
-        assert_eq!(audit_limit(Some(500)), Ok(500));
-
-        // The property under test. Mutation that must make this fail:
-        // `(1..=1000)` widened to `(0..=1000)` or `(1..=1001)` /
-        // `.contains` dropped.
-        assert!(audit_limit(Some(0)).is_err());
-        assert!(audit_limit(Some(1001)).is_err());
-        assert!(audit_limit(Some(-1)).is_err());
-    }
-
-    #[test]
-    fn schedule_page_defaults_to_100_and_0_and_bounds_limit_1_to_500() {
-        assert_eq!(schedule_page(None, None), Ok((100, 0)));
-        assert_eq!(schedule_page(Some(1), Some(0)), Ok((1, 0)));
-        assert_eq!(schedule_page(Some(500), Some(7)), Ok((500, 7)));
-        assert_eq!(
-            schedule_page(Some(0), None),
-            Err("limit must be between 1 and 500")
-        );
-        assert_eq!(
-            schedule_page(Some(501), None),
-            Err("limit must be between 1 and 500")
-        );
-        assert_eq!(
-            schedule_page(None, Some(-1)),
-            Err("offset must be 0 or greater")
-        );
     }
 
     fn claims(v: serde_json::Value) -> IdentityClaimsDecl {

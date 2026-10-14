@@ -413,7 +413,7 @@ async fn basic_crud_404s_and_list_and_delete() {
         .json()
         .await
         .unwrap();
-    let names: Vec<&str> = list
+    let names: Vec<&str> = list["items"]
         .as_array()
         .unwrap()
         .iter()

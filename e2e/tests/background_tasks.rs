@@ -519,9 +519,9 @@ fn the_operator_can_list_show_and_cancel_tasks_and_a_cancelled_task_gets_no_foll
     let id = env.task_id(&stopped)?;
     let listed = env.admin.json(&["task", "list", "--status", "running"])?;
     assert!(
-        listed["tasks"]
+        listed
             .as_array()
-            .ok_or_else(|| anyhow!("task list has no tasks array: {listed}"))?
+            .ok_or_else(|| anyhow!("task list is not an array: {listed}"))?
             .iter()
             .any(|t| t["id"] == id.as_str()),
         "{listed}"

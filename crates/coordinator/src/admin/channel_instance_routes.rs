@@ -19,6 +19,7 @@ use kubeclaw_store::registry::{
 };
 
 use super::error::AdminError;
+use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -242,14 +243,17 @@ pub async fn get_channel_instance_route(
 pub async fn list_channel_instances_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ChannelInstance>>, AdminError> {
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<ChannelInstance>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    Ok(Json(
-        registry::list_channel_instances(&state.pool)
-            .await
-            .map_err(|_| AdminError::internal())?,
-    ))
+    let page = page.resolve()?;
+    let instances = registry::list_channel_instances(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(instances, &page, |i| {
+        vec![i.id.clone()]
+    })))
 }
 
 /// A4-shaped mapping (same pattern as `registry_routes::delete_channel_route`'s

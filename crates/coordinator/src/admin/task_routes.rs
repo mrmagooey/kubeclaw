@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus};
@@ -14,7 +14,7 @@ use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::error::AdminError;
-use super::validation;
+use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use kubeclaw_policy::Verb;
 
@@ -34,8 +34,6 @@ fn internal(e: impl std::fmt::Display) -> AdminError {
 pub(crate) struct ListTasksQuery {
     principal: Option<String>,
     status: Option<String>,
-    limit: Option<i64>,
-    offset: Option<i64>,
 }
 
 /// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained.
@@ -73,17 +71,18 @@ fn parse_id(id: &str) -> Result<TaskId, AdminError> {
 }
 
 /// Order, as every admin route: auth, grant, input validation (400), `principal` resolution (404 for an
-/// unknown username), then the query. Fetches `limit + 1` to compute `has_more`.
+/// unknown username), then the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_tasks_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<ListTasksQuery>,
-) -> Result<Json<serde_json::Value>, AdminError> {
+    AdminQuery(q): AdminQuery<ListTasksQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
-    let (limit, offset) = validation::schedule_page(q.limit, q.offset)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
+    let page = page.resolve()?;
+    let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(
@@ -105,17 +104,20 @@ pub async fn list_tasks_route(
         }
         None => None,
     };
-    let mut rows = task::list_tasks_admin(&state.pool, filter, status, limit + 1, offset)
+    let rows = task::list_tasks_admin(&state.pool, filter, status, page.limit + 1, after)
         .await
         .map_err(internal)?;
-    let has_more = rows.len() as i64 > limit;
-    rows.truncate(limit as usize);
-    Ok(Json(serde_json::json!({
-        "tasks": rows.iter().map(task_json).collect::<Vec<_>>(),
-        "limit": limit,
-        "offset": offset,
-        "has_more": has_more,
-    })))
+    let keys: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| ts_id_key(r.created_at, r.id.0))
+        .collect();
+    let items: Vec<(Vec<String>, serde_json::Value)> =
+        keys.into_iter().zip(rows.iter().map(task_json)).collect();
+    let page = Page::from_probe(items, page.limit, |(k, _)| k.clone());
+    Ok(Json(Page {
+        items: page.items.into_iter().map(|(_, v)| v).collect(),
+        next_cursor: page.next_cursor,
+    }))
 }
 
 pub async fn get_task_route(
