@@ -839,9 +839,9 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Upstream path. | all |
 | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` | **required** when the upstream is set | Comma list of models the embeddings operation allows. | all |
 | `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered embeddings reply (allowed `1024` to `16777216`). | all |
-| `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | kubernetes |
-| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | kubernetes |
-| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | kubernetes |
+| `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
+| `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_ALLOW_SEED_FIXTURE` | unset | Exactly `1` allows the test-only `kubeclaw-coordinator seed-e2e-fixture` subcommand. Never set it against a real database. | test only |
 
 ### Broker
@@ -910,6 +910,8 @@ Conversations, the admin API, users, roles, bindings, channel instances, schedul
 # 1. Postgres (any 14+ instance; this one is disposable)
 docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 5432:5432 postgres:16
 export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
+# a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
+until docker exec kc-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done
 
 # 2. The admin account. `seed` applies migrations first, so this works on an empty database;
 #    --if-missing makes a re-run a no-op (step 10 of the runbook has the exit codes).
@@ -936,31 +938,28 @@ KUBECLAW_ADMIN_BIND=127.0.0.1:9002 KUBECLAW_GATEWAY_BIND=127.0.0.1:9003 \
   kubeclaw-coordinator &
 ```
 
-The coordinator is serving once port 9000 accepts connections. Then register a channel type and instance, give a user
-something to do, and connect the reference HTTP adapter:
+The coordinator is serving once port 9000 accepts connections. Then register a channel type and instance, link an identity to a user, and connect the reference HTTP adapter:
 
 ```bash
 export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
 kubeclaw-admin login --username admin --password-stdin <<<"dev-password"   # prints the session token
 export KUBECLAW_ADMIN_TOKEN=<token printed above>
 
-# an unverified ("none") channel type; `image` is only shape-checked because no pod is ever started
+# The type must be `http`: that is the channel_type the reference adapter sends in Register. The channel is
+# unverified ("none"); `image` is only shape-checked because no pod is ever started. `features` here mirrors the
+# adapter's defaults; the adapter's own Register is authoritative.
 cat > dev/channel-type.json <<'JSON'
-{"type": "http-dev", "image": "registry.example/channel-http@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+{"type": "http", "image": "registry.example/channel-http@sha256:0000000000000000000000000000000000000000000000000000000000000000",
  "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
- "features": {"streaming": true, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 65536}}
+ "features": {"streaming": true, "attachments": true, "threads": false, "reactions": false, "max_message_bytes": 65536}}
 JSON
 kubeclaw-admin registry put channel --file dev/channel-type.json
 
-echo '{"id": "http-dev-1", "type": "http-dev", "config": {}}' > dev/instance.json
+echo '{"id": "http-dev-1", "type": "http", "config": {}}' > dev/instance.json
 kubeclaw-admin channel-instance put --file dev/instance.json --credential-out dev/channel.cred   # printed once
 
-# a user, a role letting it talk to the model, and the same role as the channel's ceiling
+# the user a chat turn runs as, and the channel-side name that maps to it
 kubeclaw-admin user create --username dev-user
-echo '{"permissions": [{"verb": "invoke", "resource": "llm:messages"}]}' > dev/role.json
-kubeclaw-admin role put dev-chat --file dev/role.json
-kubeclaw-admin binding create --role dev-chat --subject-kind user --subject dev-user
-kubeclaw-admin binding create --role dev-chat --subject-kind channel_instance --subject http-dev-1
 kubeclaw-admin link-identity --provider channel:http-dev-1 --subject me --username dev-user
 
 # the reference adapter (reference/channel-http); it connects to the coordinator over gRPC on 9000
@@ -972,9 +971,22 @@ KUBECLAW_HTTP_BIND=127.0.0.1:8081 \
   kubeclaw-channel-http &
 ```
 
-Send it a message on `127.0.0.1:8081` (`POST /message`, stream the reply from `GET /stream`; the contract is in
-`docs/channel-adapter-guide.md`). If the permissions above are not what your channel needs, `e2e/tests/unverified_ceiling.rs`
-shows a complete, working register, role, binding and link-identity sequence against a real coordinator.
+Send a message. `user` is the `--subject` linked above; the reply streams back on the same response:
+
+```bash
+curl -s -X POST 127.0.0.1:8081/message -H 'content-type: application/json' \
+  -d '{"user":"me","conversation":"c1","text":"hello there","idempotency_key":"k1"}'
+# data: {"delta":"echo: hello there"}
+#
+# data: {"done":true,"text":"echo: hello there"}
+```
+
+A plain chat turn needs the registered type, the instance, and a linked identity: no role or binding. A `user` that is not
+linked is refused (`not permitted: this identity has no access on this channel`). Roles and bindings only matter for what a
+turn may call: a tool needs `invoke tool:<name>` bound to the user and, for an unverified channel, also to the channel
+instance as its ceiling; `llm:messages` is the workload gateway's resource, not the turn's own model call. The commands
+for those are in the runbook (step 12) and `e2e/tests/unverified_ceiling.rs`. The adapter's other endpoints are `/cancel`,
+`/unsolicited` and `/healthz`.
 
 To tear down: stop the background processes and `docker rm -f kc-pg`. To run the same stack under Docker Compose, give each
 process above its own service and replace `127.0.0.1` in the bind variables with `0.0.0.0` and in the URLs with the

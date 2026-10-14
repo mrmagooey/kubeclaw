@@ -160,6 +160,8 @@ fn the_outside_kubernetes_recipe_uses_the_variables_it_needs() {
         "KUBECLAW_BROKER_ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic",
         "kubeclaw-channel-http",
         "does **not** work",
+        "not permitted: this identity has no access",
+        r#""type": "http""#,
         "Tools.",
         "Workload identity.",
     ] {
