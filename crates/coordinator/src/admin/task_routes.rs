@@ -16,6 +16,7 @@ use serde::Deserialize;
 use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:tasks";
 
@@ -79,7 +80,7 @@ pub async fn list_tasks_route(
     Query(q): Query<ListTasksQuery>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
     let (limit, offset) = validation::schedule_page(q.limit, q.offset)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
@@ -123,7 +124,7 @@ pub async fn get_task_route(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     let row = task::get_task(&state.pool, id)
         .await
@@ -155,7 +156,7 @@ pub async fn cancel_task_route(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await

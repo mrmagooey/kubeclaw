@@ -60,7 +60,7 @@ enum Command {
     UnlinkIdentity(UnlinkIdentityArgs),
     /// Register (PUT, upsert by name/type), inspect (GET/LIST) or remove
     /// (DELETE) a tool, capability or channel manifest (registry cycle 1).
-    /// Requires the matching admin:{tools,capabilities,channels} grant.
+    /// Requires the matching admin:{tools,capabilities,channels} grant (full list: docs/INSTALL.md, "Admin permissions").
     Registry(RegistryArgs),
     /// Create a local user, or set/reset one's password (A16). Requires
     /// admin:users. `create` needs no escalation guard -- a brand-new user
@@ -86,7 +86,7 @@ enum Command {
     ChannelInstance(ChannelInstanceArgs),
     /// Mint a channel adapter token -- brokered or local, chosen by the
     /// channel type's own credential_mode (B5). Requires
-    /// admin:channel-tokens. The minted token is printed exactly once (A18),
+    /// admin:channel_tokens. The minted token is printed exactly once (A18),
     /// same as channel-instance's credential handling: to stdout, or to
     /// `--credential-out <file>` at mode 0600.
     ChannelToken(ChannelTokenArgs),

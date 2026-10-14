@@ -12,7 +12,7 @@
 //!
 //! No escalation/dominance check: same ruling as piece A's tunnel route
 //! (this route names no target principal to dominate), gated purely by
-//! `require_admin_grant(.., "admin:channel-tokens")`.
+//! `require_admin_grant(.., "admin:channel_tokens")`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 /// ponytail: fixed ceilings, not configurable per install -- same reasoning
 /// and same upgrade path piece A's tunnel route recorded for these two
@@ -63,7 +64,13 @@ pub async fn mint_channel_token_route(
     AdminJson(body): AdminJson<MintChannelTokenRequest>,
 ) -> Result<Json<MintChannelTokenResponse>, AdminError> {
     let admin = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), admin, "admin:channel-tokens").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        admin,
+        "admin:channel_tokens",
+        Verb::Admin,
+    )
+    .await?;
 
     // Bound the request shape before touching the database or the keyring
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are

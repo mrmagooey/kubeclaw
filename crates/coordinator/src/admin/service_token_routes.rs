@@ -9,6 +9,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_policy::Verb;
 use kubeclaw_store::registry::WorkloadDecl;
 use kubeclaw_store::{identity, registry};
 use serde::{Deserialize, Serialize};
@@ -115,7 +116,7 @@ pub async fn mint_service_token_route(
     AdminJson(body): AdminJson<ServiceTokenRequest>,
 ) -> Result<Json<ServiceTokenResponse>, AdminError> {
     let admin = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), admin, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), admin, GRANT, Verb::Admin).await?;
     let ttl = ttl(&body)?;
     let Some(manifest) = registry::get_capability(&state.pool, &capability)
         .await
@@ -167,7 +168,7 @@ pub async fn rotate_service_token_route(
     AdminJson(body): AdminJson<ServiceTokenRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let admin = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), admin, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), admin, GRANT, Verb::Admin).await?;
     refuse_if_disabled(&state, &capability).await?;
     // ponytail: a pre-rotate read is only a hint for whether `ttl_secs` is validated up front (a workload rotate
     // ignores it); the response shape below is decided from the POST-rotate manifest.

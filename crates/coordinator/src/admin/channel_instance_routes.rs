@@ -20,6 +20,7 @@ use kubeclaw_store::registry::{
 
 use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:channel_instances";
 
@@ -126,7 +127,7 @@ pub async fn put_channel_instance_route(
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let (type_, config, verification_credential, verification_namespace) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -230,7 +231,7 @@ pub async fn get_channel_instance_route(
     Path(id): Path<String>,
 ) -> Result<Json<ChannelInstance>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -243,7 +244,7 @@ pub async fn list_channel_instances_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChannelInstance>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(
         registry::list_channel_instances(&state.pool)
             .await
@@ -262,7 +263,7 @@ pub async fn delete_channel_instance_route(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
@@ -309,7 +310,7 @@ pub async fn rotate_channel_instance_credential_route(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await

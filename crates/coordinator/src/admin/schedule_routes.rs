@@ -19,6 +19,7 @@ use serde::Deserialize;
 use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:schedules";
 
@@ -66,7 +67,7 @@ pub async fn list_schedules_route(
     Query(q): Query<ListSchedulesQuery>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
     let (limit, offset) = validation::schedule_page(q.limit, q.offset)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
@@ -116,7 +117,7 @@ pub async fn cancel_schedule_route(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let id = uuid::Uuid::parse_str(&id).map(ScheduleId).map_err(|_| {
         (

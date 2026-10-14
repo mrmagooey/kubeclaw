@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:audit";
 
@@ -85,7 +86,7 @@ pub async fn list_authz_audit_route(
     Query(q): Query<ListAuditQuery>,
 ) -> Result<Json<Vec<AuditRowResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
         return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());

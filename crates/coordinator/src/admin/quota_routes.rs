@@ -36,6 +36,7 @@ use crate::quota::{self, BucketSubject, PutBucketOutcome, QuotaKind};
 use super::error::AdminError;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:quota";
 
@@ -112,7 +113,7 @@ pub async fn put_quota_route(
     AdminJson(body): AdminJson<PutQuotaRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),
@@ -191,7 +192,7 @@ pub async fn list_quota_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<QuotaBucketResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(
         quota::list_buckets(&state.pool)
             .await
@@ -223,7 +224,7 @@ pub async fn delete_quota_route(
     AdminJson(body): AdminJson<DeleteQuotaRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),

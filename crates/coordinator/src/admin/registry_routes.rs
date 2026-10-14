@@ -25,6 +25,7 @@ use super::error::AdminError;
 use super::escalation;
 use super::validation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 /// Shared tail of every PUT handler once a `(kind, name)` conflict or an
 /// unauthorized/DB-error `StatusCode` needs a body-less error -- mirrors
@@ -222,7 +223,7 @@ pub async fn put_tool_route(
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
 
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
@@ -262,7 +263,7 @@ pub async fn get_tool_route(
     Path(name): Path<String>,
 ) -> Result<Json<ToolManifest>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
     registry::get_tool(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -275,7 +276,7 @@ pub async fn list_tools_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<ToolManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
     Ok(Json(
         registry::list_tools(&state.pool)
             .await
@@ -289,7 +290,7 @@ pub async fn delete_tool_route(
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
     let deleted = registry::delete_tool(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -466,7 +467,13 @@ pub async fn put_capability_route(
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Admin,
+    )
+    .await?;
 
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_capability_manifest(
@@ -575,7 +582,13 @@ pub async fn get_capability_route(
     Path(name): Path<String>,
 ) -> Result<Json<CapabilityView>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Read,
+    )
+    .await?;
     let manifest = registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -591,7 +604,13 @@ pub async fn list_capabilities_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<CapabilityView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Read,
+    )
+    .await?;
     let manifests = registry::list_capabilities(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -615,7 +634,13 @@ pub async fn delete_capability_route(
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:capabilities",
+        Verb::Admin,
+    )
+    .await?;
     // Retire FIRST (idempotent; over-retiring is safe). If it fails, the
     // manifest stays in place and the operator can retry the delete -- a
     // retry after a manifest-only delete would 404 and never retire.
@@ -796,7 +821,13 @@ pub async fn put_channel_route(
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<(StatusCode, Json<PutChannelResponse>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Admin,
+    )
+    .await?;
 
     let manifest = validate_channel_manifest(&body, &state.catalog)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -914,7 +945,13 @@ pub async fn get_channel_route(
     Path(name): Path<String>,
 ) -> Result<Json<ChannelManifest>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Read,
+    )
+    .await?;
     registry::get_channel(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -927,7 +964,13 @@ pub async fn list_channels_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChannelManifest>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Read,
+    )
+    .await?;
     Ok(Json(
         registry::list_channels(&state.pool)
             .await
@@ -945,7 +988,13 @@ pub async fn delete_channel_route(
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    require_admin_grant(
+        state.policy.as_ref(),
+        principal,
+        "admin:channels",
+        Verb::Admin,
+    )
+    .await?;
     match registry::delete_channel(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");

@@ -15,6 +15,7 @@ use axum::Json;
 use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminState};
 use crate::turn::control::{Canceller, TurnCancel, TurnState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:turns";
 
@@ -28,7 +29,7 @@ pub async fn list_turns_route(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
 
     let turns = state.turns.snapshot();
     let ids: Vec<uuid::Uuid> = turns.iter().map(|t| t.principal.0).collect();
@@ -72,7 +73,7 @@ pub async fn cancel_turn_route(
     Path(turn_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     // The coordinator mints turn ids as UUIDs; anything else is a client error and is never
     // looked up.

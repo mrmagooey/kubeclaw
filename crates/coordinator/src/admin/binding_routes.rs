@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:roles";
 
@@ -162,7 +163,7 @@ pub async fn create_binding_route(
     AdminJson(body): AdminJson<BindingRequest>,
 ) -> Result<(StatusCode, Json<CreateBindingResponse>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -269,7 +270,7 @@ pub async fn delete_binding_route(
     AdminJson(body): AdminJson<BindingRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -352,7 +353,7 @@ pub async fn list_bindings_route(
     Query(q): Query<ListBindingsQuery>,
 ) -> Result<Json<Vec<BindingResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(
         rbac::list_bindings(&state.pool, q.role.as_deref(), q.subject.as_deref())
             .await

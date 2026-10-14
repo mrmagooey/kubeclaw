@@ -31,6 +31,7 @@ mod channel_token_routes;
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
+mod grants;
 mod group_routes;
 mod identity_routes;
 mod quota_routes;
@@ -628,19 +629,21 @@ async fn authenticated_principal(
 }
 
 /// The one authorization check every `admin:*` endpoint shares: ceiling RBAC
-/// (architecture §4.1/§4.3), `Verb::Admin` on the endpoint's own resource
-/// string, `channel: None` since an admin API call has no channel context
+/// (architecture §4.1/§4.3), `verb` on the endpoint's own resource string
+/// (`Verb::Read` for GET/list handlers, `Verb::Admin` for mutations; the
+/// policy engine lets `Admin` satisfy `Read`), `channel: None` since an admin API call has no channel context
 /// to ceiling it against. Not a new mechanism -- the same `PolicyEngine`
 /// every tool/capability invocation already goes through.
 async fn require_admin_grant(
     policy: &dyn PolicyEngine,
     principal: PrincipalId,
     resource: &str,
+    verb: Verb,
 ) -> Result<(), AdminError> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
-            verb: Verb::Admin,
+            verb,
             resource: ResourceRef(resource.to_string()),
             channel: None,
             via: None,
@@ -649,7 +652,7 @@ async fn require_admin_grant(
         .map_err(|_| AdminError::internal())?;
     match decision {
         Decision::Allow => Ok(()),
-        Decision::Deny { .. } => Err(AdminError::forbidden(resource)),
+        Decision::Deny { .. } => Err(AdminError::forbidden(resource, verb)),
     }
 }
 
@@ -665,7 +668,7 @@ async fn list_users(
     headers: HeaderMap,
 ) -> Result<Json<Vec<UserSummary>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
 
     let rows: Vec<(Uuid, String, String)> =
         sqlx::query_as(r#"SELECT id, username, status FROM "user" ORDER BY username"#)
@@ -742,7 +745,7 @@ async fn link_identity_route(
     AdminJson(req): AdminJson<LinkIdentityRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 
     // A10: target-user escalation guard. Resolve the target user (if any --
     // an unknown username is left to identity::link_identity's own
@@ -852,7 +855,7 @@ async fn unlink_identity_route(
     AdminJson(req): AdminJson<UnlinkIdentityRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 
     // A10, symmetric with link_identity_route: resolve who this (provider,
     // subject) currently links to (if anyone -- no link means nothing to

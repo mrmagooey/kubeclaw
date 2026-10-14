@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:roles";
 
@@ -70,7 +71,7 @@ pub async fn put_role_route(
     AdminJson(body): AdminJson<PutRoleRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     if rbac::is_protected_role_name(&name) {
         return Err(AdminError::conflict(
@@ -121,6 +122,12 @@ pub async fn put_role_route(
                 format!("{:?} is not a valid resource string", p.resource),
             )
             .with_field(format!("permissions[{i}].resource")));
+        }
+        if matches!(p.verb.as_str(), "admin" | "read") {
+            if let Err(message) = super::grants::check_admin_resource(&p.resource) {
+                return Err(AdminError::bad_request("unknown_admin_resource", message)
+                    .with_field(format!("permissions[{i}].resource")));
+            }
         }
     }
 
@@ -192,7 +199,7 @@ pub async fn get_role_route(
     Path(name): Path<String>,
 ) -> Result<Json<RoleResponse>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     rbac::get_role(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -205,7 +212,7 @@ pub async fn list_roles_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<RoleResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(
         rbac::list_roles(&state.pool)
             .await
@@ -244,7 +251,7 @@ pub async fn delete_role_route(
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     if rbac::is_bind_or_delete_protected_role_name(&name) {
         return Err(AdminError::conflict(

@@ -388,7 +388,7 @@ export KUBECLAW_ADMIN_TOKEN=<token printed above>
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
-`admin:{tools,capabilities,channels}` grant).
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
 
 Per credentialled capability, mint its workload token offline against the
 keyring file (this subcommand opens no database connection):
@@ -1579,15 +1579,45 @@ auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and
 Every failure from the admin REST API (port 9002) carries one JSON body, whatever the route:
 
 ```json
-{"code": "forbidden", "message": "this operation requires the `admin:roles` permission", "required_permission": "admin:roles"}
+{"code": "forbidden", "message": "this operation requires the `admin admin:roles` permission", "required_permission": "admin:roles", "required_verb": "admin"}
 ```
 
 `code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
 request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
-`required_permission` appears on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
 `401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
 `backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
 `invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
+
+### Admin permissions
+
+Admin routes are authorised by a grant `<verb> admin:<resource>`. Every `GET` route needs `read`; every route that changes state needs `admin`,
+and `admin` on a resource implies `read` on it (not the other way round, and only for the same resource). A read-only operator therefore holds
+`read admin:roles` and can list and inspect roles but not change them. `admin:*` (the bootstrap admin's grant) covers every resource.
+
+Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` that is not in the table is refused with a 400
+(`unknown_admin_resource`) whose message lists the names below, so a typo can no longer silently grant nothing.
+
+| Resource | Covers |
+|---|---|
+| `admin:audit` | the authorization audit log (`audit authz`) |
+| `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |
+| `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
+| `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
+| `admin:channels` | channel manifests in the registry |
+| `admin:groups` | groups and their membership |
+| `admin:quota` | quota buckets |
+| `admin:roles` | roles and role bindings |
+| `admin:schedules` | listing and cancelling schedules |
+| `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
+| `admin:services` | dynamic services: add, list, approve, reject, delete |
+| `admin:tasks` | background tasks: list, show, cancel |
+| `admin:tools` | tool registry entries |
+| `admin:turns` | listing and cancelling running/queued turns |
+| `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
+
+Upgrade note: `admin:channel-tokens` was renamed `admin:channel_tokens`. Migration `0039_admin_grant_names.sql` rewrites stored grants
+automatically; any role file you keep outside the database must use the new spelling.
 
 ### Letting users add their own services: the boundary policy and modes A, B, C
 

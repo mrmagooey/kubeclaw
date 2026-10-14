@@ -20,6 +20,7 @@ use crate::secrets::writer::SecretWriteError;
 
 use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:secrets";
 /// The 1..=8192 byte bound of a secret value (spec 5.2 uses the same bound for pasted keys).
@@ -142,7 +143,7 @@ pub async fn put_secret_route(
     AdminJson(body): AdminJson<PutSecretRequest>,
 ) -> Result<Json<SecretWritten>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
@@ -214,7 +215,7 @@ pub async fn register_secret_route(
     AdminJson(body): AdminJson<RegisterSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretWritten>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&body.name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
@@ -274,7 +275,7 @@ pub async fn delete_secret_route(
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
@@ -341,7 +342,7 @@ pub async fn list_secrets_route(
     headers: HeaderMap,
 ) -> Result<Json<SecretsListing>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
         .await
         .map_err(|e| {

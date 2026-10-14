@@ -1,6 +1,6 @@
 //! The one JSON error body of the admin REST surface (forgejo #22):
 //! `{"code": "<snake_case>", "message": "...", "field"?: "...",
-//! "required_permission"?: "admin:<x>"}`. Every admin handler returns an
+//! "required_permission"?: "admin:<x>", "required_verb"?: "read"|"admin"}`. Every admin handler returns an
 //! [`AdminError`] -- except `POST /authenticate`, whose failure is a
 //! deliberate bare 401 (no body at all, so "unknown user" and "wrong
 //! password" cannot be told apart).
@@ -12,6 +12,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kubeclaw_policy::Verb;
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct AdminError {
     pub field: Option<String>,
     /// On a 403: the `admin:<x>` grant the caller lacks.
     pub required_permission: Option<String>,
+    /// On a 403: the verb needed on it, `"read"` or `"admin"`.
+    pub required_verb: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +36,8 @@ struct Body<'a> {
     field: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_permission: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_verb: Option<&'a str>,
 }
 
 impl AdminError {
@@ -43,6 +48,7 @@ impl AdminError {
             message: message.into(),
             field: None,
             required_permission: None,
+            required_verb: None,
         }
     }
 
@@ -75,14 +81,20 @@ impl AdminError {
 
     /// 403 for a missing grant; names the grant (the caller already knows
     /// the endpoint and the grant strings are static, so this leaks nothing).
-    pub fn forbidden(required_permission: impl Into<String>) -> Self {
+    pub fn forbidden(required_permission: impl Into<String>, verb: Verb) -> Self {
         let perm = required_permission.into();
+        let verb = match verb {
+            Verb::Read => "read",
+            Verb::Admin => "admin",
+            Verb::Invoke => "invoke",
+        };
         let mut e = Self::new(
             StatusCode::FORBIDDEN,
             "forbidden",
-            format!("this operation requires the `{perm}` permission"),
+            format!("this operation requires the `{verb} {perm}` permission"),
         );
         e.required_permission = Some(perm);
+        e.required_verb = Some(verb.to_string());
         e
     }
 
@@ -161,6 +173,7 @@ impl IntoResponse for AdminError {
             message: &self.message,
             field: self.field.as_deref(),
             required_permission: self.required_permission.as_deref(),
+            required_verb: self.required_verb.as_deref(),
         };
         (self.status, Json(body)).into_response()
     }
@@ -191,11 +204,12 @@ mod tests {
 
     #[tokio::test]
     async fn forbidden_names_the_required_permission() {
-        let (status, v) = body_of(AdminError::forbidden("admin:roles")).await;
+        let (status, v) = body_of(AdminError::forbidden("admin:roles", Verb::Read)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(v["code"], "forbidden");
         assert_eq!(v["required_permission"], "admin:roles");
-        assert!(v["message"].as_str().unwrap().contains("admin:roles"));
+        assert_eq!(v["required_verb"], "read");
+        assert!(v["message"].as_str().unwrap().contains("read admin:roles"));
         assert!(v.get("field").is_none());
     }
 

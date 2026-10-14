@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:groups";
 
@@ -69,7 +70,7 @@ pub async fn create_group_route(
     AdminJson(body): AdminJson<CreateGroupRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     match identity::create_group(&state.pool, &body.name).await {
         Ok(CreateGroupOutcome::Created(_)) => {
@@ -117,7 +118,7 @@ pub async fn list_groups_route(
     headers: HeaderMap,
 ) -> Result<Json<Vec<GroupResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(
         identity::list_groups(&state.pool)
             .await
@@ -136,7 +137,7 @@ pub async fn delete_group_route(
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     match identity::delete_group(&state.pool, &name).await {
         Ok(true) => {
@@ -175,7 +176,7 @@ pub async fn list_group_members_route(
     Path(name): Path<String>,
 ) -> Result<Json<Vec<GroupMemberResponse>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     identity::get_group_members(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -196,7 +197,7 @@ pub async fn add_group_member_route(
     Path((name, username)): Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -269,7 +270,7 @@ pub async fn remove_group_member_route(
     Path((name, username)): Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy

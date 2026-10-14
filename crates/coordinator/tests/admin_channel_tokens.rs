@@ -318,7 +318,7 @@ async fn mint_with_ttl(
 async fn mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let keyring = KeyRing::generate("k1");
     let addr = spawn_admin_server(
@@ -358,7 +358,7 @@ async fn mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries() {
 async fn mint_succeeds_for_a_brokered_channel_type_naming_only_credentialled_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "matrix", "brokered", &["anthropic"]).await;
     let keyring = KeyRing::generate("k1");
     let addr = spawn_admin_server(
@@ -398,7 +398,7 @@ async fn mint_succeeds_for_a_brokered_channel_type_naming_only_credentialled_ent
 async fn mint_refuses_a_credentialled_entry_named_by_a_local_channels_allowed_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "anthropic"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -435,7 +435,7 @@ async fn mint_refuses_a_credentialled_entry_named_by_a_local_channels_allowed_en
 async fn mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "anthropic"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -471,7 +471,7 @@ async fn mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry() {
 }
 
 /// Renamed from `mint_requires_admin_tunnel_tokens_grant`: the route
-/// requires `admin:channel-tokens`; a per-kind grant it is not (e.g.
+/// requires `admin:channel_tokens`; a per-kind grant it is not (e.g.
 /// `admin:channels`) does not reach it, and neither does holding no admin
 /// grant at all. Positive control: the same request with the grant
 /// succeeds.
@@ -480,7 +480,7 @@ async fn mint_requires_admin_channel_tokens_grant() {
     let (pool, _c) = test_pool().await;
     seed_local_user(&pool, "nobody", "nobody password 123").await;
     let granted = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &granted, "admin", "admin:channel-tokens").await;
+    grant(&pool, &granted, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -498,14 +498,14 @@ async fn mint_requires_admin_channel_tokens_grant() {
     assert_eq!(
         refused.status(),
         403,
-        "a principal with no admin:channel-tokens grant must be refused"
+        "a principal with no admin:channel_tokens grant must be refused"
     );
 
     let control = mint(&client, addr, &granted_token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
         200,
-        "control: a principal holding admin:channel-tokens must succeed"
+        "control: a principal holding admin:channel_tokens must succeed"
     );
 }
 
@@ -517,7 +517,7 @@ async fn mint_requires_admin_channel_tokens_grant() {
 async fn mint_refuses_an_unknown_entry_id() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -553,7 +553,7 @@ async fn mint_refuses_an_unknown_entry_id() {
 async fn mint_refuses_an_unknown_channel_type() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -593,7 +593,7 @@ async fn mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceil
 ) {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let keyring = KeyRing::generate("k1");
     let addr = spawn_admin_server(
@@ -656,7 +656,7 @@ async fn mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceil
 async fn mint_refuses_an_empty_entries_list() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -686,7 +686,7 @@ async fn mint_refuses_an_empty_entries_list() {
 async fn mint_refuses_duplicate_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -724,7 +724,7 @@ async fn mint_refuses_duplicate_entries() {
 async fn mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
 
     let entries: Vec<CatalogEntry> = (0..65)
         .map(|i| tunnel_entry(&format!("tunnel-{i}")))
@@ -755,7 +755,7 @@ async fn mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds() {
 async fn mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_also_succeeds() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(
         &pool,
         "signal",
@@ -832,7 +832,7 @@ async fn mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_al
 async fn mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_succeeds() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -868,7 +868,7 @@ async fn mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_s
 async fn mint_refuses_an_empty_allowed_entries_channel_type() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &[]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -933,7 +933,7 @@ async fn mint_refuses_an_empty_allowed_entries_channel_type() {
 async fn mint_refuses_an_allowed_entry_absent_from_the_live_catalog_control_present_succeeds() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
 
     let addr_drifted = spawn_admin_server(
@@ -992,7 +992,7 @@ async fn mint_refuses_an_allowed_entry_absent_from_the_live_catalog_control_pres
 async fn mint_refused_by_the_b8_subset_check_emits_an_info_refusal_line() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
@@ -1052,4 +1052,40 @@ async fn the_removed_tunnel_tokens_route_returns_404() {
         404,
         "B5: /admin/tunnel-tokens must no longer exist"
     );
+}
+
+/// forgejo #23: migration 0039 rewrites a stored `admin:channel-tokens`
+/// grant, after which it still authorises the mint route.
+#[tokio::test]
+async fn migrated_channel_tokens_grant_still_authorises_mint() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    sqlx::raw_sql(include_str!(
+        "../../store/migrations/0039_admin_grant_names.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stored: Vec<(String,)> = sqlx::query_as(
+        "SELECT resource FROM role_permission WHERE resource LIKE 'admin:channel%tokens'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, vec![("admin:channel_tokens".to_string(),)]);
+
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let resp = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    assert_eq!(resp.status(), 200);
 }

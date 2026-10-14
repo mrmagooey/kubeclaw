@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use super::error::AdminError;
 use super::escalation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:users";
 
@@ -31,7 +32,7 @@ pub async fn list_identities_route(
     Query(q): Query<ListIdentitiesQuery>,
 ) -> Result<Json<Vec<RelinkEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     if q.needs_relink != Some(true) {
         return Err(AdminError::bad_request(
             "missing_filter",
@@ -62,7 +63,7 @@ pub async fn clear_relink_route(
     AdminJson(req): AdminJson<ClearRelinkRequest>,
 ) -> Result<Json<Value>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let provider = format!("channel:{}", req.instance);
     // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
     // affected owner (unfiltered lookup: the rows are flagged). Bulk: one non-dominated owner refuses the whole call.

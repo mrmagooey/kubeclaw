@@ -73,14 +73,23 @@ impl PermissionSet {
     }
 
     /// Verbs are independent: a grant of `invoke` on a resource says
-    /// nothing about `read` on that same resource. There is no verb
-    /// hierarchy and no deny primitive (spec §4.2) — this is a plain
-    /// existence check over the grant list.
+    /// nothing about `read` on that same resource. There is no deny
+    /// primitive (spec §4.2) — this is a plain existence check over the
+    /// grant list. The single exception (forgejo #13): `Admin` on a
+    /// resource implies `Read` on the same resource (never the reverse,
+    /// never `Invoke`), so a read-only operator holds `read admin:x` and an
+    /// administrator needs no separate read grant.
     pub fn allows(&self, verb: Verb, resource: &str) -> bool {
         self.0
             .iter()
-            .any(|g| g.verb == verb && g.resource.matches(resource))
+            .any(|g| verb_covers(g.verb, verb) && g.resource.matches(resource))
     }
+}
+
+/// True iff a grant of `held` satisfies a request for `wanted`: the same
+/// verb, or `Admin` held for a `Read` request.
+fn verb_covers(held: Verb, wanted: Verb) -> bool {
+    held == wanted || (held == Verb::Admin && wanted == Verb::Read)
 }
 
 /// The one permission that dominates every verb and every kind (A11): the
@@ -137,10 +146,9 @@ pub fn first_uncovered<'a>(actor: &PermissionSet, target: &'a PermissionSet) -> 
         return None;
     }
     target.0.iter().find(|t| {
-        !actor
-            .0
-            .iter()
-            .any(|a| a.verb == t.verb && resource::matches_pattern(&a.resource.0, &t.resource.0))
+        !actor.0.iter().any(|a| {
+            verb_covers(a.verb, t.verb) && resource::matches_pattern(&a.resource.0, &t.resource.0)
+        })
     })
 }
 
@@ -548,5 +556,46 @@ mod tests {
             "SUPERUSER must not exempt a principal from the unverified-channel cap"
         );
         assert!(effective.0.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod verb_implication_tests {
+    use super::*;
+
+    fn set(pairs: &[(Verb, &str)]) -> PermissionSet {
+        PermissionSet(
+            pairs
+                .iter()
+                .map(|(v, r)| Grant {
+                    verb: *v,
+                    resource: ResourceRef(r.to_string()),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn admin_implies_read_on_the_same_resource() {
+        let s = set(&[(Verb::Admin, "admin:roles")]);
+        assert!(s.allows(Verb::Read, "admin:roles"));
+        assert!(s.allows(Verb::Admin, "admin:roles"));
+        assert!(!s.allows(Verb::Read, "admin:users"), "other resource");
+        assert!(!s.allows(Verb::Invoke, "admin:roles"), "never invoke");
+    }
+
+    #[test]
+    fn read_does_not_imply_admin() {
+        let s = set(&[(Verb::Read, "admin:roles")]);
+        assert!(s.allows(Verb::Read, "admin:roles"));
+        assert!(!s.allows(Verb::Admin, "admin:roles"));
+    }
+
+    #[test]
+    fn an_admin_actor_dominates_a_read_target_but_not_vice_versa() {
+        let admin = set(&[(Verb::Admin, "admin:roles")]);
+        let read = set(&[(Verb::Read, "admin:roles")]);
+        assert!(dominates(&admin, &read));
+        assert!(!dominates(&read, &admin));
     }
 }

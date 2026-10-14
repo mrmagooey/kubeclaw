@@ -16,6 +16,7 @@ use serde::Deserialize;
 use super::error::AdminError;
 use super::escalation;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:users";
 
@@ -37,7 +38,7 @@ pub async fn create_user_route(
     AdminJson(body): AdminJson<CreateUserRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     match rbac::create_user(&state.pool, &body.username, body.password.as_deref()).await {
         Ok(CreateUserOutcome::Created(_)) => {
@@ -79,7 +80,7 @@ pub async fn set_password_route(
     AdminJson(body): AdminJson<SetPasswordRequest>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let target_id: Option<uuid::Uuid> =
         sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
@@ -162,7 +163,7 @@ async fn set_user_status_route(
     action: &'static str,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let target_id: Option<uuid::Uuid> =
         sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)

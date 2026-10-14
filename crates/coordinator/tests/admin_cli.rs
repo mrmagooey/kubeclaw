@@ -1101,7 +1101,7 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
 ) {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    grant(&pool, &admin, "admin", "admin:channel_tokens").await;
     seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "tunnel-echo-2"]).await;
     seed_channel_manifest(&pool, "matrix", "brokered", &["anthropic"]).await;
 

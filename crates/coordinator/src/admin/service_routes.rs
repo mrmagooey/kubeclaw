@@ -24,6 +24,7 @@ use crate::secrets::service_spec::{
 
 use super::error::AdminError;
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:services";
 const UNKNOWN_SECRET: &str = "unknown shared secret";
@@ -150,7 +151,7 @@ pub async fn create_service_route(
     AdminJson(body): AdminJson<CreateServiceRequest>,
 ) -> Result<(StatusCode, Json<ServiceView>), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if body.secret.is_some() == body.per_user {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -251,7 +252,7 @@ pub async fn list_services_route(
     Query(q): Query<ListServicesQuery>,
 ) -> Result<Json<Vec<ServiceView>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     if q.operator && q.owner.is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -296,7 +297,7 @@ pub async fn delete_service_route(
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, String), AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let deps = LifecycleDeps {
         pool: state.pool.clone(),
         writer: state.secret_writer.clone(),
@@ -338,7 +339,7 @@ async fn transition(
     action: &'static str,
 ) -> Result<Json<ServiceView>, AdminError> {
     let principal = authenticated_principal(state, headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let Some(before) = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
