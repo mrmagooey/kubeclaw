@@ -115,7 +115,7 @@ pub fn shared_verifier(
         .unwrap_or_else(|p| p.into_inner());
     map.entry((issuer.into(), audience.into(), jwks_url.into()))
         .or_insert_with(|| {
-            std::sync::Arc::new(OidcVerifier::new(
+            std::sync::Arc::new(OidcVerifier::new_without_redirects(
                 issuer.into(),
                 audience.into(),
                 jwks_url.into(),
@@ -129,14 +129,37 @@ impl OidcVerifier {
     /// the operator's passthrough catalog entry -- `verify` GETs it
     /// directly, with no path appended.
     pub fn new(issuer: String, audience: String, broker_jwks_url: String) -> Self {
+        Self::with_redirects(issuer, audience, broker_jwks_url, true)
+    }
+
+    /// Like `new`, but the JWKS fetch never follows a redirect. Per-instance
+    /// overrides use this: their `jwks_url` is operator-supplied and fetched
+    /// by the coordinator itself, so a redirect must not steer it elsewhere.
+    pub fn new_without_redirects(
+        issuer: String,
+        audience: String,
+        broker_jwks_url: String,
+    ) -> Self {
+        Self::with_redirects(issuer, audience, broker_jwks_url, false)
+    }
+
+    fn with_redirects(
+        issuer: String,
+        audience: String,
+        broker_jwks_url: String,
+        follow_redirects: bool,
+    ) -> Self {
+        let mut http = reqwest::Client::builder().timeout(JWKS_FETCH_TIMEOUT);
+        if !follow_redirects {
+            http = http.redirect(reqwest::redirect::Policy::none());
+        }
         Self {
             issuer,
             audience,
             broker_jwks_url,
-            http: reqwest::Client::builder()
-                .timeout(JWKS_FETCH_TIMEOUT)
-                .build()
-                .expect("reqwest client with only a timeout set cannot fail to build"),
+            http: http.build().expect(
+                "reqwest client with only a timeout and redirect policy cannot fail to build",
+            ),
             jwks: RwLock::new(None),
             last_keyless_refetch: std::sync::Mutex::new(None),
         }

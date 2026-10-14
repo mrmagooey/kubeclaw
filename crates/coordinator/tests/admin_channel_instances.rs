@@ -1591,3 +1591,97 @@ async fn put_with_a_partial_oidc_override_is_400_and_a_full_one_is_stored_and_re
         .unwrap();
     assert!(got.get("oidc").is_none(), "{got}");
 }
+
+async fn put_oidc(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: &str,
+    oidc: Value,
+) -> reqwest::StatusCode {
+    client
+        .put(format!("http://{addr}/admin/channel-instances/inst-ssrf"))
+        .bearer_auth(token)
+        .json(&json!({"id": "inst-ssrf", "type": "http", "config": {}, "oidc": oidc}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn put_refuses_a_non_http_jwks_url_with_400() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-ssrf", "correct-horse-battery-ssrf").await;
+    seed_channel_manifest(&pool, "http").await;
+    for bad in [
+        "file:///etc/passwd",
+        "data:text/plain,{}",
+        "ftp://h/x",
+        "http://",
+        "not a url",
+    ] {
+        let s = put_oidc(
+            &client,
+            addr,
+            &token,
+            json!({"issuer": "https://i", "audience": "a", "jwks_url": bad}),
+        )
+        .await;
+        assert_eq!(s, reqwest::StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // Positive control: an https URL is accepted.
+    let ok = put_oidc(
+        &client,
+        addr,
+        &token,
+        json!({"issuer": "https://i", "audience": "a", "jwks_url": "https://idp.example/jwks"}),
+    )
+    .await;
+    assert_eq!(ok, reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn put_refuses_an_override_audience_equal_to_the_admin_oidc_audience() {
+    let (pool, container) = test_pool().await;
+    let principal = seed_local_user(&pool, "ci-admin-aud", "correct-horse-battery-aud").await;
+    grant(&pool, &principal, "admin", "admin:channel_instances").await;
+    seed_channel_manifest(&pool, "http").await;
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(Catalog { entries: vec![] }),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_admin_oidc_audience(Some("kubeclaw-admin".to_string())),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "ci-admin-aud", "correct-horse-battery-aud").await;
+
+    let bad = put_oidc(
+        &client,
+        addr,
+        &token,
+        json!({"issuer": "https://i", "audience": "kubeclaw-admin", "jwks_url": "https://j/k"}),
+    )
+    .await;
+    assert_eq!(bad, reqwest::StatusCode::BAD_REQUEST);
+    let ok = put_oidc(
+        &client,
+        addr,
+        &token,
+        json!({"issuer": "https://i", "audience": "tenant", "jwks_url": "https://j/k"}),
+    )
+    .await;
+    assert_eq!(ok, reqwest::StatusCode::CREATED);
+    drop(container);
+}

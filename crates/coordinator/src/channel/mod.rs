@@ -1490,19 +1490,6 @@ async fn run_accepted(
     }
 }
 
-/// Verifies `signed_payload` as an OIDC ID token and resolves it to a
-/// principal (spec §2/§5), provisioning a zero-grant user for a subject
-/// never seen before and reconciling its group memberships against the
-/// verified issuer.
-///
-/// Every error path here is a rejection at the call site -- there is no
-/// fallback identity this function ever returns on failure, by design (spec
-/// §2's binding rule: a failed verification must never downgrade to
-/// anonymous).
-///
-/// `signed_payload` is only ever a byte slice in error messages and log
-/// fields elsewhere in this module -- never the token itself, which must
-/// never be logged.
 /// The verifier for `instance_id`: its own `oidc` override when it has one
 /// (cached per issuer/audience/jwks_url), else the install-wide verifier. A
 /// malformed stored override fails closed; it never falls back to install-wide.
@@ -1530,6 +1517,19 @@ async fn oidc_verifier_for_instance(
         .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))
 }
 
+/// Verifies `signed_payload` as an OIDC ID token and resolves it to a
+/// principal (spec §2/§5), provisioning a zero-grant user for a subject
+/// never seen before and reconciling its group memberships against the
+/// verified issuer.
+///
+/// Every error path here is a rejection at the call site -- there is no
+/// fallback identity this function ever returns on failure, by design (spec
+/// §2's binding rule: a failed verification must never downgrade to
+/// anonymous).
+///
+/// `signed_payload` is only ever a byte slice in error messages and log
+/// fields elsewhere in this module -- never the token itself, which must
+/// never be logged.
 async fn verify_and_resolve_oidc_principal(
     deps: &TurnDeps,
     instance_id: &str,

@@ -854,7 +854,8 @@ async fn run_server_inner(
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_kubeclaw_namespace(config.namespace.clone())
         .with_health(health.clone())
-        .with_secrets(secret_writer.clone(), secrets_cfg.clone()),
+        .with_secrets(secret_writer.clone(), secrets_cfg.clone())
+        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

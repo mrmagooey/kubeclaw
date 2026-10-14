@@ -228,6 +228,9 @@ pub struct AdminState {
     pub secret_writer: Arc<dyn crate::secrets::writer::SecretWriter>,
     /// The coordinator's secret-backend view (backend kind, managed Vault area).
     pub secrets: Arc<crate::secrets::SecretsConfig>,
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when configured: a channel-instance `oidc` override
+    /// with this audience is refused at PUT (it would make that channel's tokens admin logins).
+    pub admin_oidc_audience: Option<String>,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -260,7 +263,14 @@ impl AdminState {
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
+            admin_oidc_audience: None,
         }
+    }
+
+    /// The configured admin OIDC audience (see the field's doc).
+    pub fn with_admin_oidc_audience(mut self, audience: Option<String>) -> Self {
+        self.admin_oidc_audience = audience;
+        self
     }
 
     /// G6c: the live capability health handle (`main` passes the one the turn loop and the prober share).

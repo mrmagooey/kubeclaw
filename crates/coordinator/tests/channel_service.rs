@@ -3430,3 +3430,64 @@ async fn a_malformed_stored_oidc_override_fails_closed_and_does_not_fall_back() 
         "a malformed override must refuse the turn"
     );
 }
+
+/// A per-instance override's JWKS endpoint that answers 302 is NOT followed: the
+/// turn fails closed even though the redirect target serves a valid JWKS.
+/// (Positive control: the same JWKS served directly verifies.)
+#[tokio::test]
+async fn an_instance_override_jwks_redirect_is_not_followed() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-redir", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-direct", "cred2").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks_server, _v) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let real = format!("{}{}", jwks_server.uri(), OIDC_JWKS_PATH);
+    let redirector = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redir.json"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", real.as_str()))
+        .mount(&redirector)
+        .await;
+    set_instance_oidc(
+        &pool,
+        "chan-redir",
+        &format!("{}/redir.json", redirector.uri()),
+    )
+    .await;
+    set_instance_oidc(&pool, "chan-direct", &real).await;
+    let script = || {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![script(), script()]),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    let mut claims = oidc_good_claims("sub-redir");
+    claims.aud = "tenant-redir".to_string();
+    let token = oidc_sign(&private, "kid-a", &claims);
+
+    let (tx2, mut s2) = connect_and_register(addr, "chan-direct", "cred2").await;
+    let end =
+        send_inbound_and_await_end(&tx2, &mut s2, test_inbound("n", token.clone().into_bytes()))
+            .await;
+    assert!(
+        end.error.is_none(),
+        "direct JWKS must verify: {:?}",
+        end.error
+    );
+
+    let (tx, mut s) = connect_and_register(addr, "chan-redir", "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.into_bytes())).await;
+    assert!(
+        end.error.is_some(),
+        "a redirected JWKS must not be followed"
+    );
+}
