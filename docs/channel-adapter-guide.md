@@ -112,6 +112,14 @@ An old adapter that never heard of field 6 simply does not declare it.
 - Inbound `reply_to` and `ts` are carried on the wire but are not used by the
   coordinator today; fill them if your surface has them.
 
+Transport security: the coordinator's gRPC listener (9000) is plaintext by default, and so are the reference
+adapters' connections to it. The coordinator can serve TLS on 9000 (`KUBECLAW_LISTENER_TLS_CERT_FILE` +
+`KUBECLAW_LISTENER_TLS_KEY_FILE`, docs/INSTALL.md "Network exposure and listener TLS"); an adapter of your own then
+dials `https://` with a gRPC client that trusts the serving CA. The reference adapters do not yet accept `https://`
+addresses or a CA file: run them behind a service mesh or a TLS-terminating sidecar if you turn listener TLS on.
+The coordinator answers the standard `grpc.health.v1.Health/Check` on 9000, which an adapter may use as a readiness
+check before it opens a `Session`.
+
 Reconnect (the adapter's job; the coordinator never dials you): when the stream
 drops, reconnect and send `Register` again (features may change). Backoff is
 your choice; the reference adapter starts at 500 ms, doubles to 30 s, and caps
@@ -202,7 +210,10 @@ same features.
 ## 8. Verification and trust
 
 `signed_payload` / `signed_request` (OIDC JWT, Matrix event id, signed webhook)
-are presented raw; the coordinator verifies. A channel whose verification is
+are presented raw; the coordinator verifies. An `oidc_jwt` token is checked against the
+instance's own `oidc` override (`issuer`, `audience`, `jwks_url`, set when the operator registers
+the instance) when it has one, else the install-wide OIDC settings; the admin API's OIDC login uses a
+different audience, so a channel's token is never an admin login. A channel whose verification is
 `none` is capped by the unverified ceiling
 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
 coordinator honours a CANCEL from you: `none` and `adapter_attested` do (section 10, "Where it works").

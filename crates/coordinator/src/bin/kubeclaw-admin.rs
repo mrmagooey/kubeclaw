@@ -28,6 +28,11 @@ struct Cli {
     #[arg(long, env = "KUBECLAW_ADMIN_URL")]
     url: String,
 
+    /// PEM file of an extra CA to trust for an https:// admin URL (the coordinator's optional
+    /// listener TLS with a private CA). Without it the built-in web roots apply.
+    #[arg(long, env = "KUBECLAW_ADMIN_CA_FILE")]
+    ca_file: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -47,6 +52,11 @@ enum Command {
     /// No flags: an ID token is a bearer credential and must never land in
     /// argv, so this command's only input is stdin.
     LoginOidc,
+    /// Revoke the given session token server-side (`POST /admin/logout`).
+    ///
+    /// The CLI stores no session itself (`login` only prints the token), so
+    /// there is no local file to delete: unset your own KUBECLAW_ADMIN_TOKEN.
+    Logout(TokenArg),
     /// Print the identity of the caller the given session token belongs to.
     Whoami(TokenArg),
     /// List local accounts. Requires the `admin:users` grant.
@@ -128,6 +138,11 @@ enum Command {
     /// Manage services: operator services (`add`) and every user's (`ls`, `approve`, `reject`, `disable`, `rm`). Requires
     /// admin:services. A service's host, port, path and auth position are immutable: to change one, `rm` and `add` again.
     Service(ServiceArgs),
+    /// Create, list or revoke admin API keys: long-lived machine credentials that authenticate as
+    /// their owning user (same grants), sent as `Authorization: Bearer kcak_...` and usable with
+    /// `--api-key`/KUBECLAW_ADMIN_API_KEY on any command here. Allowed for your own keys, or any
+    /// user's with admin:users.
+    ApiKey(ApiKeyArgs),
     /// List, show or cancel background tasks (G5b). Requires admin:tasks. `cancel` is idempotent: a running
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
@@ -762,6 +777,46 @@ enum GroupAction {
 }
 
 #[derive(Args)]
+struct ApiKeyArgs {
+    #[command(subcommand)]
+    action: ApiKeyAction,
+}
+
+#[derive(Subcommand)]
+enum ApiKeyAction {
+    /// Create a key. The plaintext is printed ONCE, on stdout; it cannot be retrieved later.
+    Create {
+        /// The owning user.
+        #[arg(long)]
+        username: String,
+        /// Operator label, unique per user.
+        #[arg(long)]
+        name: String,
+        /// Lifetime in seconds (60 .. 10 years). Omit for a key that never expires.
+        #[arg(long)]
+        expires_in_secs: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List a user's keys (never the plaintext).
+    List {
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Revoke a key by id (idempotent).
+    Revoke {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct ScheduleArgs {
     #[command(subcommand)]
     action: ScheduleAction,
@@ -958,16 +1013,60 @@ struct LoginPassword {
     password_stdin: bool,
 }
 
-#[derive(Args)]
+/// The caller's credential: a session token (`--token`) or an admin API key
+/// (`--api-key`). Both go out as the same `Authorization: Bearer` value, so
+/// the rest of the CLI only ever sees `token`; the key wins when both are set.
 struct TokenArg {
+    token: String,
+}
+
+#[derive(Args)]
+struct TokenArgRaw {
     /// Session token from a prior `login`/`login-oidc`.
     ///
     /// Prefer the KUBECLAW_ADMIN_TOKEN environment variable over this flag
     /// for the same argv-leak reason `--password` carries above: a token
     /// on the command line is readable via `ps` / `/proc/<pid>/cmdline` /
     /// `kubectl describe pod`.
-    #[arg(long, env = "KUBECLAW_ADMIN_TOKEN")]
-    token: String,
+    #[arg(
+        long,
+        env = "KUBECLAW_ADMIN_TOKEN",
+        required_unless_present = "api_key"
+    )]
+    token: Option<String>,
+    /// Admin API key (`kcak_...`, see `api-key create`) to authenticate with
+    /// instead of a session token. Same argv-leak advice: prefer the
+    /// KUBECLAW_ADMIN_API_KEY environment variable.
+    #[arg(long, env = "KUBECLAW_ADMIN_API_KEY")]
+    api_key: Option<String>,
+}
+
+impl clap::FromArgMatches for TokenArg {
+    fn from_arg_matches(m: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let raw = TokenArgRaw::from_arg_matches(m)?;
+        let token = raw.api_key.or(raw.token).ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "one of --token or --api-key is required\n",
+            )
+        })?;
+        Ok(TokenArg { token })
+    }
+
+    fn update_from_arg_matches(&mut self, m: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
+}
+
+impl Args for TokenArg {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        TokenArgRaw::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        TokenArgRaw::augment_args_for_update(cmd)
+    }
 }
 
 /// Joins `base` and `path`, collapsing exactly one trailing slash on `base`
@@ -1034,6 +1133,14 @@ fn render_users(users: &[UserSummary]) -> String {
         .iter()
         .map(|u| format!("{}\t{}\t{}\n", u.id, u.username, u.status))
         .collect()
+}
+
+/// The `POST /admin/users/:username/api-keys` body.
+fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::Value {
+    match expires_in_secs {
+        Some(s) => serde_json::json!({ "name": name, "expires_in_secs": s }),
+        None => serde_json::json!({ "name": name }),
+    }
 }
 
 /// Pretty-prints a manifest (or list of manifests) response body as
@@ -1238,6 +1345,8 @@ struct WhoamiResponse {
 fn login_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::UNAUTHORIZED {
         "authentication failed".to_string()
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        "login throttled: too many failed attempts; wait and retry".to_string()
     } else if status.is_server_error() {
         format!("{status}: {body}")
     } else {
@@ -1451,10 +1560,15 @@ async fn main() {
 
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("reqwest client with only a timeout set cannot fail to build");
+    let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+    if let Some(path) = &cli.ca_file {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .with_context(|| format!("{} is not a PEM certificate", path.display()))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().context("building the HTTP client")?;
 
     match cli.command {
         Command::Login { username, password } => {
@@ -1472,6 +1586,19 @@ async fn run() -> anyhow::Result<()> {
             let id_token = read_id_token_stdin()?;
             let body = oidc_credentials(&id_token);
             login(&client, &cli.url, &body).await?;
+        }
+        Command::Logout(TokenArg { token }) => {
+            let resp = client
+                .post(join_url(&cli.url, "/admin/logout"))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!(authenticated_error_message(status, &body));
+            }
+            println!("logged out");
         }
         Command::Whoami(TokenArg { token }) => {
             let resp = client
@@ -2400,6 +2527,72 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::ApiKey(ApiKeyArgs { action }) => match action {
+            ApiKeyAction::Create {
+                username,
+                name,
+                expires_in_secs,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .bearer_auth(&token)
+                    .json(&api_key_create_body(&name, expires_in_secs))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let v: serde_json::Value = serde_json::from_str(&body)?;
+                let key = v["key"]
+                    .as_str()
+                    .context("create response carried no key")?;
+                eprintln!(
+                    "created API key {} ({}); it is shown once -- store it now",
+                    v["id"].as_str().unwrap_or("?"),
+                    v["name"].as_str().unwrap_or("?")
+                );
+                println!("{key}");
+            }
+            ApiKeyAction::List {
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ApiKeyAction::Revoke {
+                username,
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(
+                        &cli.url,
+                        &["users", &username, "api-keys", &id.to_string()],
+                    )?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("revoked {id}");
+            }
+        },
         Command::Schedule(ScheduleArgs { action }) => match action {
             ScheduleAction::List {
                 principal,
@@ -3041,6 +3234,27 @@ mod tests {
     }
 
     #[test]
+    fn a_429_on_login_says_throttled_and_reveals_nothing_else() {
+        let msg = login_error_message(reqwest::StatusCode::TOO_MANY_REQUESTS, "ignored");
+        assert!(msg.contains("throttled") && !msg.contains("ignored"));
+    }
+
+    #[test]
+    fn logout_parses_with_a_token_and_requires_one() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "logout",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        std::env::remove_var("KUBECLAW_ADMIN_TOKEN");
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "logout"]).is_err());
+    }
+
+    #[test]
     fn a_403_on_an_authenticated_command_names_the_missing_grant_not_the_body() {
         let msg = authenticated_error_message(reqwest::StatusCode::FORBIDDEN, "ignored");
         assert_eq!(
@@ -3224,6 +3438,77 @@ mod tests {
             ok.as_str(),
             "http://host:9002/admin/channel-instances/http-1"
         );
+    }
+
+    #[test]
+    fn api_key_flag_authenticates_in_place_of_token() {
+        let cli = Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "whoami",
+            "--api-key",
+            "kcak_abc",
+        ])
+        .expect("--api-key alone satisfies the credential requirement");
+        let Command::Whoami(TokenArg { token }) = cli.command else {
+            panic!("wrong command");
+        };
+        assert_eq!(token, "kcak_abc");
+    }
+
+    #[test]
+    fn a_credential_is_still_required() {
+        // (Skipped if the ambient environment supplies one.)
+        if std::env::var_os("KUBECLAW_ADMIN_TOKEN").is_some()
+            || std::env::var_os("KUBECLAW_ADMIN_API_KEY").is_some()
+        {
+            return;
+        }
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "whoami"]).is_err());
+    }
+
+    #[test]
+    fn api_key_subcommands_parse_and_the_create_body_omits_absent_expiry() {
+        let cli = Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "api-key",
+            "create",
+            "--username",
+            "alice",
+            "--name",
+            "ci",
+            "--expires-in-secs",
+            "3600",
+            "--token",
+            "t",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::ApiKey(_)));
+        assert_eq!(
+            api_key_create_body("ci", Some(3600)),
+            serde_json::json!({"name": "ci", "expires_in_secs": 3600})
+        );
+        assert_eq!(
+            api_key_create_body("ci", None),
+            serde_json::json!({"name": "ci"})
+        );
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "api-key",
+            "revoke",
+            "--username",
+            "alice",
+            "--id",
+            "not-a-uuid",
+            "--token",
+            "t",
+        ])
+        .is_err());
     }
 
     #[test]

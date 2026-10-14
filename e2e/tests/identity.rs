@@ -293,6 +293,67 @@ fn grant_capability_to_oidc_principal(user_id: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------- #12: admin OIDC login uses its own audience ----------
+
+#[test]
+fn admin_oidc_login_accepts_only_the_admin_audience() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    wait_for_ready("dex")?;
+
+    let dex_pf = PortForward::start("dex", 5556)?;
+    let dex_base = format!("http://127.0.0.1:{}", dex_pf.local_port);
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let dex_client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let client = reqwest::blocking::Client::new();
+
+    let admin_token = dex_id_token(
+        &dex_client,
+        &dex_base,
+        ADMIN_OIDC_CLIENT_ID,
+        ADMIN_OIDC_CLIENT_SECRET,
+        ADMIN_OIDC_REDIRECT_URI,
+    )
+    .context("minting an admin-audience ID token from Dex")?;
+    let channel_token = dex_id_token(
+        &dex_client,
+        &dex_base,
+        OIDC_CLIENT_ID,
+        WEB_OIDC_CLIENT_SECRET,
+        WEB_OIDC_REDIRECT_URI,
+    )
+    .context("minting a channel-audience ID token from Dex")?;
+
+    let login = |id_token: &str| -> Result<reqwest::blocking::Response> {
+        client
+            .post(format!("{admin_addr}/authenticate"))
+            .json(&serde_json::json!({"type": "oidc", "id_token": id_token}))
+            .send()
+            .context("POST /authenticate failed")
+    };
+
+    // Positive control: the admin audience logs in and gets a session token.
+    let ok = login(&admin_token)?;
+    assert!(
+        ok.status().is_success(),
+        "an admin-audience ID token must log in, got {}",
+        ok.status()
+    );
+    let body: serde_json::Value = ok.json()?;
+    assert!(body["token"].is_string(), "no session token: {body:?}");
+
+    // The bug under test: a channel-audience token is not an admin login.
+    let refused = login(&channel_token)?;
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a channel-audience ID token must be refused at admin login"
+    );
+    Ok(())
+}
+
 // ---------- test 2: an OIDC login through the web adapter into a completed turn ----------
 
 #[test]

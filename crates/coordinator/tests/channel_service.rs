@@ -3270,3 +3270,230 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
     );
     assert_ne!(e1.turn_id, e2.turn_id);
 }
+
+// ---------- #4: per-channel-instance OIDC override ----------
+
+const OVERRIDE_AUDIENCE: &str = "tenant-b-client";
+
+async fn set_instance_oidc(pool: &PgPool, id: &str, jwks_url: &str) {
+    sqlx::query("UPDATE channel_instance SET oidc = $2 WHERE id = $1")
+        .bind(id)
+        .bind(serde_json::json!({
+            "issuer": OIDC_ISSUER,
+            "audience": OVERRIDE_AUDIENCE,
+            "jwks_url": jwks_url,
+        }))
+        .execute(pool)
+        .await
+        .expect("set oidc override");
+}
+
+/// An instance with an `oidc` override verifies tokens against ITS audience
+/// and refuses an install-wide-audience token; an instance without one still
+/// uses the install-wide verifier (and refuses the override audience).
+#[tokio::test]
+async fn an_instance_oidc_override_replaces_the_install_wide_verifier_for_that_instance_only() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-override", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-default", "cred2").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks_server, install_wide) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    set_instance_oidc(
+        &pool,
+        "chan-override",
+        &format!("{}{}", jwks_server.uri(), OIDC_JWKS_PATH),
+    )
+    .await;
+
+    let (_registry, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![
+            vec![
+                kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+                kubeclaw_coordinator::llm::StreamEvent::End {
+                    stop_reason: "end_turn".to_string(),
+                },
+            ],
+            vec![
+                kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+                kubeclaw_coordinator::llm::StreamEvent::End {
+                    stop_reason: "end_turn".to_string(),
+                },
+            ],
+        ]),
+        HashMap::new(),
+        Some(install_wide),
+    )
+    .await;
+
+    let install_token = oidc_sign(&private, "kid-a", &oidc_good_claims("sub-install"));
+    let mut override_claims = oidc_good_claims("sub-override");
+    override_claims.aud = OVERRIDE_AUDIENCE.to_string();
+    let override_token = oidc_sign(&private, "kid-a", &override_claims);
+
+    // Override instance: its own audience works (positive control) ...
+    let (tx, mut stream) = connect_and_register(addr, "chan-override", "cred").await;
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        test_inbound("n", override_token.clone().into_bytes()),
+    )
+    .await;
+    assert!(
+        end.error.is_none(),
+        "override token on override instance: {:?}",
+        end.error
+    );
+    // ... the install-wide audience is refused.
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        test_inbound("n", install_token.clone().into_bytes()),
+    )
+    .await;
+    assert!(
+        end.error.is_some(),
+        "an install-wide-audience token must be refused on an instance with its own oidc override"
+    );
+
+    // Instance without an override: install-wide works, override audience refused.
+    let (tx2, mut stream2) = connect_and_register(addr, "chan-default", "cred2").await;
+    let end = send_inbound_and_await_end(
+        &tx2,
+        &mut stream2,
+        test_inbound("n", install_token.into_bytes()),
+    )
+    .await;
+    assert!(
+        end.error.is_none(),
+        "install-wide token, no override: {:?}",
+        end.error
+    );
+    let end = send_inbound_and_await_end(
+        &tx2,
+        &mut stream2,
+        test_inbound("n", override_token.into_bytes()),
+    )
+    .await;
+    assert!(
+        end.error.is_some(),
+        "the override audience must not be accepted by an instance without that override"
+    );
+}
+
+/// A stored override that is malformed (bypassing the PUT schema) fails closed
+/// at turn time: it must NOT fall back to the install-wide verifier, even
+/// though that verifier would accept the token.
+#[tokio::test]
+async fn a_malformed_stored_oidc_override_fails_closed_and_does_not_fall_back() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-bad-override", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-ok", "cred2").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, install_wide) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    sqlx::query(
+        "UPDATE channel_instance SET oidc = '{\"issuer\":\"https://x\"}'::jsonb WHERE id = 'chan-bad-override'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ok_script = || {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![ok_script(), ok_script()]),
+        HashMap::new(),
+        Some(install_wide),
+    )
+    .await;
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("sub-bad"));
+
+    // Positive control: the same token on an instance without an override works.
+    let (tx2, mut s2) = connect_and_register(addr, "chan-ok", "cred2").await;
+    let end =
+        send_inbound_and_await_end(&tx2, &mut s2, test_inbound("n", token.clone().into_bytes()))
+            .await;
+    assert!(end.error.is_none(), "{:?}", end.error);
+
+    let (tx, mut s) = connect_and_register(addr, "chan-bad-override", "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.into_bytes())).await;
+    assert!(
+        end.error.is_some(),
+        "a malformed override must refuse the turn"
+    );
+}
+
+/// A per-instance override's JWKS endpoint that answers 302 is NOT followed: the
+/// turn fails closed even though the redirect target serves a valid JWKS.
+/// (Positive control: the same JWKS served directly verifies.)
+#[tokio::test]
+async fn an_instance_override_jwks_redirect_is_not_followed() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-redir", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-direct", "cred2").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks_server, _v) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let real = format!("{}{}", jwks_server.uri(), OIDC_JWKS_PATH);
+    let redirector = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redir.json"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", real.as_str()))
+        .mount(&redirector)
+        .await;
+    // A unique audience keeps this test's cached verifiers distinct from other tests': the
+    // process-wide cache is keyed by (issuer, audience, jwks_url) and mock ports get reused.
+    for (id, url) in [
+        ("chan-redir", format!("{}/redir.json", redirector.uri())),
+        ("chan-direct", real.clone()),
+    ] {
+        sqlx::query("UPDATE channel_instance SET oidc = $2 WHERE id = $1")
+            .bind(id)
+            .bind(serde_json::json!({"issuer": OIDC_ISSUER, "audience": "tenant-redir", "jwks_url": url}))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let script = || {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![script(), script()]),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    let mut claims = oidc_good_claims("sub-redir");
+    claims.aud = "tenant-redir".to_string();
+    let token = oidc_sign(&private, "kid-a", &claims);
+
+    let (tx2, mut s2) = connect_and_register(addr, "chan-direct", "cred2").await;
+    let end =
+        send_inbound_and_await_end(&tx2, &mut s2, test_inbound("n", token.clone().into_bytes()))
+            .await;
+    assert!(
+        end.error.is_none(),
+        "direct JWKS must verify: {:?}",
+        end.error
+    );
+
+    let (tx, mut s) = connect_and_register(addr, "chan-redir", "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.into_bytes())).await;
+    assert!(
+        end.error.is_some(),
+        "a redirected JWKS must not be followed"
+    );
+}

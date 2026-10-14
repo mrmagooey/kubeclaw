@@ -2,6 +2,7 @@ mod ids;
 mod seed;
 mod text;
 
+pub mod api_key;
 pub mod attachment;
 pub mod audit;
 pub mod capability;

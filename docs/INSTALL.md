@@ -9,6 +9,8 @@ operator CLI step, not a Job or a hook.
 
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
 
+**Upgrading an install that uses OIDC admin login? Admin OIDC login stops working until you set `KUBECLAW_ADMIN_OIDC_AUDIENCE`** (see [Admin OIDC login](#admin-oidc-login-and-per-channel-oidc) below). The coordinator logs once at startup, at info level, that admin OIDC login is disabled when it is unset.
+
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
@@ -259,6 +261,63 @@ spec-compliant IdP — the default (`openid` alone, backward compatible) never
 requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
 without `openid` in it.
 
+### Admin OIDC login and per-channel OIDC
+
+The admin surface (`POST /authenticate` with `{"type":"oidc",...}`) has its **own
+verifier**, separate from the one `oidc_jwt` channels use. Before this change one
+verifier served both, so an ID token handed to a channel adapter was also a valid
+admin login. Now:
+
+| Variable | Meaning |
+| --- | --- |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | **Required to enable admin OIDC login.** The `aud` an admin ID token must carry. Register a separate client at your IdP for it. Unset: admin OIDC login is refused (fail closed; there is no fallback to the channel verifier). |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | Optional; defaults to `KUBECLAW_OIDC_ISSUER`. |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | Optional; defaults to `KUBECLAW_BROKER_OIDC_JWKS_URL`. |
+
+The coordinator refuses to start if `KUBECLAW_ADMIN_OIDC_AUDIENCE` equals
+`KUBECLAW_OIDC_AUDIENCE`. `deploy/base/coordinator.yaml` sets it to
+`kubeclaw-admin`.
+
+**Upgrade note.** An existing install that logs in to the admin API with an OIDC
+ID token loses that ability on upgrade until `KUBECLAW_ADMIN_OIDC_AUDIENCE` is set
+and the IdP issues tokens with that audience. Local-account login is unaffected.
+
+**Per-channel-instance override.** A channel instance (`PUT /admin/channel-instances/<id>`)
+may carry `"oidc": {"issuer": ..., "audience": ..., "jwks_url": ...}` (all three
+required). That instance's `oidc_jwt` tokens are then verified against it and
+install-wide-audience tokens are refused; an instance without `oidc` uses the
+install-wide `KUBECLAW_OIDC_*` verifier. A `PUT` is a full replace: a `PUT` without `oidc` clears an existing override. `jwks_url` must be an http(s) URL and its redirects are not followed; the override `audience` must not equal `KUBECLAW_ADMIN_OIDC_AUDIENCE`. The coordinator fetches an override `jwks_url` itself (not through the broker), so a holder of `admin:channel_instances` can make it issue GETs to that URL: point it at the broker or the IdP. Instances that share an issuer, audience
+and JWKS URL share one JWKS cache. The `jwks_url` must be reachable by the
+coordinator, i.e. a broker-fronted passthrough catalog entry, like
+`KUBECLAW_BROKER_OIDC_JWKS_URL`. The override is stored in migration 0038.
+
+### OIDC requirements
+
+What your IdP's ID tokens and JWKS must look like for the coordinator to
+accept them (`crates/coordinator/src/auth/oidc.rs`):
+
+- **Algorithms: RS256, PS256 and ES256 (P-256).** The algorithm comes from the
+  signing key in your JWKS (its `alg`, or if absent derived from `kty`/`crv`:
+  `RSA` is RS256, `EC` with `P-256` is ES256), never from the token header. A
+  token whose header `alg` differs from its key's is refused, as are
+  `HS*`, `none`, RS384/RS512 and any other algorithm. An RSA key with no
+  `alg` is treated as RS256, so an IdP that signs with **PS256 must publish
+  `"alg": "PS256"`** on its JWK or its tokens are refused.
+- **`kid`:** a token that names a `kid` must match a key in the JWKS with that
+  `kid`. A token with **no** `kid` is accepted only when the JWKS holds exactly
+  one signing key (keys marked `"use": "enc"` are not counted); with two or more
+  it is refused. If the IdP rotates its sole key, a keyless token that fails
+  against the cached key triggers one JWKS refetch and retry (at most one per
+  30 seconds). The JWKS is refetched (through the broker) only when the
+  cached set cannot resolve the token's key.
+- **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
+  the verifier's issuer and `aud` must contain its audience: `KUBECLAW_OIDC_ISSUER` /
+  `KUBECLAW_OIDC_AUDIENCE` for channels, the admin or per-instance values above
+  where those apply.
+- **Clock skew:** `exp` is checked with 60 seconds of leeway.
+- **Optional claims:** `email` and `groups` (the latter only appears if your
+  client requests the `groups` scope, see above).
+
 ## 9. Catalog Host entries and internal addresses (I10)
 
 The broker checks every `Host` catalog entry's resolved address against the
@@ -378,6 +437,10 @@ network, so no external exposure is needed):
 kubectl port-forward -n kubeclaw svc/coordinator 9002:9002 &
 ```
 
+(Port-forward is not subject to NetworkPolicy, so it works whatever the admin-port policy says. An in-cluster admin
+client, such as a CI job or an operator pod, must carry the label `kubeclaw.io/admin-client: "true"`; see "Network
+exposure and listener TLS".)
+
 Log in once and export the session token (or pass `--token` per command):
 
 ```bash
@@ -385,6 +448,69 @@ export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
 kubeclaw-admin login --username admin --password-stdin <<<"<admin password from step 10>"
 export KUBECLAW_ADMIN_TOKEN=<token printed above>
 ```
+
+Session lifetime, logout and brute-force protection:
+
+* A session token lives **1 hour** (fixed; there is no refresh -- log in again). Tokens are held in the coordinator
+  process's memory only, so a coordinator restart ends every session, and a second coordinator replica would not
+  recognise tokens issued by the first (admin sessions assume a single replica). Expired tokens are swept from memory
+  each time a new one is issued.
+* `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
+  (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
+  `KUBECLAW_ADMIN_TOKEN`.
+* `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
+  `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
+  limit is the effective one). After **5 consecutive failures** the key is refused with `429`
+  (`{"code":"login_throttled",...}`) and a `Retry-After` header for **1 s**, doubling with each further failure up to
+  **15 min**. A successful login resets that username's counter and that IP's counter. While backed off the
+  password is not even checked, so the correct password is refused too. Attempts still being checked count as
+  provisional failures, so parallel guesses cannot beat the limit (at most 5 per key reach the password check at once).
+  OIDC logins have no username and count against the IP counter only. If the tracking table is full of backed-off
+  keys, a brand-new username or IP is refused (429) rather than evicting an active lockout. Counters are in memory (reset by a restart)
+  and bounded in size.
+* Trade-off: because the per-username counter is global, someone who keeps failing as `admin` from anywhere can keep
+  the real `admin` backed off from every IP -- but never for longer than the 15 min cap after their last failure, and
+  they must keep sending failures to extend it. Wait out `Retry-After`, or log in as another admin account.
+* Every failed login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
+  no principal) whose `reason` is `bad_credentials` or `throttled` (the latter at most once per key per backoff window) plus `username=<attempted> ip=<peer>` -- never the
+  password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
+  The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
+
+### Admin API keys
+
+For scripts and CI, which cannot sit through a 1-hour session, a user can mint an **admin API key**: a long-lived,
+revocable bearer credential that authenticates as that user, with exactly that user's grants (no separate scoping).
+Migration `0042` adds the `admin_api_key` table.
+
+```bash
+kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
+kubeclaw-admin api-key list   --username ci-bot                                               # metadata only
+kubeclaw-admin api-key revoke --username ci-bot --id <uuid>
+
+export KUBECLAW_ADMIN_API_KEY=kcak_...        # or --api-key; works on every kubeclaw-admin command
+curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admin/roles
+```
+
+* Format `kcak_` + 32 random bytes (base64url). Only the SHA-256 is stored; the plaintext is returned once at creation
+  (`201 {id, name, prefix, key, created_at, expires_at}`) and is never logged or returned by list/get. Treat it like a
+  password. `prefix` (the first 8 characters after `kcak_`) is shown to help you recognise a key.
+* Routes: `POST/GET /admin/users/:username/api-keys`, `GET/DELETE /admin/users/:username/api-keys/:id`. `DELETE`
+  revokes (204, idempotent; the row is kept). `name` is a label, unique per user. `expires_in_secs` is optional
+  (60 s to 10 years); omitted means the key never expires -- prefer an expiry.
+* Who may manage keys: the user themself (session or key), or a holder of `admin:users`. A key therefore cannot mint
+  a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
+  path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
+  Only human users can own keys.
+* A key is refused (401, the same bare body as any bad token) when unknown, revoked, expired, or when its owner is
+  disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
+  of a departing user; deleting the user also deletes their keys.
+* `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
+  (`resource` `admin:api_keys`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
+  not audited.
+* A key cannot create keys: `POST .../api-keys` authenticated by an API key is 403 `api_key_cannot_mint` (for any user,
+  including its own owner), so a leaked key cannot make itself persistent. Listing and revoking with a key are allowed;
+  create keys with a session. Malformed `kcak_` tokens are refused with 401 before any database lookup.
+* An API key is not a session: `POST /admin/logout` with one is 400.
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
@@ -481,6 +607,71 @@ cluster-internal names). If the external lookup instead succeeds, treat it
 as a hard failure: it means a workload pod has an exfiltration path this
 milestone's entire DNS-tier design exists to close.
 
+## Network exposure and listener TLS
+
+**The coordinator's listeners are plaintext by default.** 9000 (gRPC channel sessions), 9001 (blob upload and channel-token
+renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
+tokens. Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
+
+1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 from
+   any pod, **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from
+   the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+   (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
+
+   ```yaml
+   metadata:
+     labels:
+       kubeclaw.io/admin-client: "true"
+   ```
+
+   The shipped policies need no matching egress rule: the egress policies select only `kubeclaw.io/workload` pods (and
+   the coordinator, broker and database), so an admin client pod that carries none of those labels has unrestricted
+   egress. If your own namespace has a default-deny egress policy, give the admin-client pods an egress rule to
+   `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
+   subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
+   so keep pod-create permission in this namespace narrow.
+2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
+3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
+   yourself, readable by uid 65532):
+
+   | Variable | Meaning |
+   |---|---|
+   | `KUBECLAW_LISTENER_TLS_CERT_FILE` | PEM certificate chain served on 9000, 9001 and 9002 |
+   | `KUBECLAW_LISTENER_TLS_KEY_FILE` | PEM private key for it |
+
+   **Both or neither**: setting only one stops the coordinator at startup with an error, as does an unreadable file, a
+   file without a certificate or key, or a key that does not match the certificate. Unset (the default) the listeners
+   stay plaintext and the startup log says so. With TLS on, plaintext clients are refused (the handshake fails). The
+   gateway listener (9003) is not covered: it carries only broker-to-coordinator traffic inside the namespace.
+   Clients then use `https://` for the admin API (`KUBECLAW_ADMIN_URL=https://...`); `kubeclaw-admin` trusts the
+   built-in web roots, and a private CA is added with `KUBECLAW_ADMIN_CA_FILE=/path/ca.pem` (or `--ca-file`). **The reference channel adapters dial the coordinator in plaintext
+   (`http://` addresses only) and cannot yet trust a private CA**, so with listener TLS on, run adapters behind a mesh
+   or a TLS-terminating sidecar, or use an adapter of your own built on a gRPC client with TLS; adding `https://` and
+   a CA-file option to the reference adapters is tracked as follow-up work.
+
+   If you enable listener TLS, the only probe change is `scheme: HTTPS` on both coordinator probes (kubelet does not
+   verify the serving certificate). Patch, for example:
+
+   ```bash
+   kubectl -n kubeclaw patch deployment coordinator --type json -p '[
+     {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/scheme","value":"HTTPS"},
+     {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/scheme","value":"HTTPS"}]'
+   ```
+
+### Health endpoints
+
+| Where | Probe |
+|---|---|
+| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
+| Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
+| Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
+
+`deploy/base` now uses them: both coordinator probes are `httpGet` `/healthz` on 9001 and the broker's are `httpGet`
+`/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
+The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
+the broker.
+
 ## Upgrading to capability composition (migration 0025)
 
 Capabilities and tool Jobs can now call the LLM (and, in cycle 2, other
@@ -567,8 +758,9 @@ call cannot connect (the rest of the install is unaffected).
    `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
 5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
    The coordinator previously had no ingress policy; adding any ingress policy
-   default-denies everything unlisted, so the policy restates 9000/9001/9002
-   (any source, unchanged) and admits 9003 only from `app: broker`.
+   default-denies everything unlisted, so the policy restates 9000/9001
+   (any source, unchanged) and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
+   labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS").
 
 ### After you upgrade
 

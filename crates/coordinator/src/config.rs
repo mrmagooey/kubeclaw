@@ -92,6 +92,11 @@ pub struct CoordinatorConfig {
     /// directly, the same "pre-scoped, append nothing further" convention
     /// `broker_anthropic_base_url` documents above for its own suffix.
     pub broker_oidc_jwks_url: Option<String>,
+    /// The verifier the ADMIN surface uses for `Credentials::Oidc` (#12): its
+    /// own audience, so an ID token minted for a channel adapter is never also
+    /// an admin login. `None` (admin OIDC login disabled, fail closed) unless
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE` is set; see `AdminOidcConfig::from_lookup`.
+    pub admin_oidc: Option<AdminOidcConfig>,
     /// The broker-fronted URL for the operator's `matrix-verify` catalog
     /// entry (M2d spec §4/M5) -- `MatrixVerifier` GETs
     /// `_matrix/client/v3/rooms/{room}/event/{event_id}` under this, never
@@ -113,6 +118,36 @@ pub struct CoordinatorConfig {
     pub broker_verify_base_url: Option<String>,
     /// G5c background-job knobs (`KUBECLAW_BACKGROUND_*`).
     pub background: BackgroundConfig,
+    /// Optional TLS on the gRPC (9000), blob (9001) and admin (9002)
+    /// listeners (`KUBECLAW_LISTENER_TLS_CERT_FILE` + `_KEY_FILE`). `None` =
+    /// plaintext, the default (docs/INSTALL.md lists the mitigations).
+    pub listener_tls: Option<ListenerTlsFiles>,
+}
+
+/// Paths of the PEM certificate chain and private key for listener TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerTlsFiles {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
+impl ListenerTlsFiles {
+    /// Both variables or neither: one alone is a startup error (a half
+    /// configured TLS listener must never silently fall back to plaintext).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let cert = lookup("KUBECLAW_LISTENER_TLS_CERT_FILE").filter(|v| !v.is_empty());
+        let key = lookup("KUBECLAW_LISTENER_TLS_KEY_FILE").filter(|v| !v.is_empty());
+        match (cert, key) {
+            (None, None) => Ok(None),
+            (Some(c), Some(k)) => Ok(Some(Self {
+                cert_file: c.into(),
+                key_file: k.into(),
+            })),
+            _ => anyhow::bail!(
+                "KUBECLAW_LISTENER_TLS_CERT_FILE and KUBECLAW_LISTENER_TLS_KEY_FILE must be set together (or both unset for plaintext)"
+            ),
+        }
+    }
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -138,9 +173,11 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
+            .field("admin_oidc", &self.admin_oidc)
             .field("broker_matrix_verify_url", &self.broker_matrix_verify_url)
             .field("broker_verify_base_url", &self.broker_verify_base_url)
             .field("background", &self.background)
+            .field("listener_tls", &self.listener_tls)
             .finish()
     }
 }
@@ -186,6 +223,12 @@ impl CoordinatorConfig {
         let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
         let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
         let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
+        let admin_oidc = AdminOidcConfig::from_lookup(
+            |k| std::env::var(k).ok(),
+            oidc_issuer.as_deref(),
+            oidc_audience.as_deref(),
+            broker_oidc_jwks_url.as_deref(),
+        )?;
         // Optional on its own, not grouped with anything: a deployment with
         // no Matrix channel configured simply never wires a
         // `MatrixVerifier`, and must still start.
@@ -196,6 +239,7 @@ impl CoordinatorConfig {
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
+        let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -213,10 +257,66 @@ impl CoordinatorConfig {
             oidc_issuer,
             oidc_audience,
             broker_oidc_jwks_url,
+            admin_oidc,
             broker_matrix_verify_url,
             broker_verify_base_url,
             background,
+            listener_tls,
         })
+    }
+}
+
+/// Issuer/audience/JWKS URL of the admin OIDC verifier (#12/#4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminOidcConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub jwks_url: String,
+}
+
+impl AdminOidcConfig {
+    /// `KUBECLAW_ADMIN_OIDC_AUDIENCE` is what enables admin OIDC login; without
+    /// it this is `Ok(None)` and the admin surface refuses `Credentials::Oidc`
+    /// (there is no fallback to the channel verifier). Issuer and JWKS URL
+    /// default to the install-wide values and the config is an error when
+    /// neither is available. An audience equal to the install-wide channel
+    /// audience is refused at startup: it would make a channel ID token a
+    /// valid admin login, which is the bug this verifier exists to close.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        oidc_issuer: Option<&str>,
+        oidc_audience: Option<&str>,
+        broker_jwks_url: Option<&str>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(audience) = lookup("KUBECLAW_ADMIN_OIDC_AUDIENCE").filter(|a| !a.is_empty())
+        else {
+            return Ok(None);
+        };
+        if Some(audience.as_str()) == oidc_audience {
+            anyhow::bail!(
+                "KUBECLAW_ADMIN_OIDC_AUDIENCE must differ from KUBECLAW_OIDC_AUDIENCE: \
+                 with the same audience an ID token issued for a channel would also be a valid admin login"
+            );
+        }
+        let issuer = lookup("KUBECLAW_ADMIN_OIDC_ISSUER")
+            .or_else(|| oidc_issuer.map(str::to_string))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KUBECLAW_ADMIN_OIDC_AUDIENCE is set but neither KUBECLAW_ADMIN_OIDC_ISSUER nor KUBECLAW_OIDC_ISSUER is"
+                )
+            })?;
+        let jwks_url = lookup("KUBECLAW_ADMIN_OIDC_JWKS_URL")
+            .or_else(|| broker_jwks_url.map(str::to_string))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KUBECLAW_ADMIN_OIDC_AUDIENCE is set but neither KUBECLAW_ADMIN_OIDC_JWKS_URL nor KUBECLAW_BROKER_OIDC_JWKS_URL is"
+                )
+            })?;
+        Ok(Some(Self {
+            issuer,
+            audience,
+            jwks_url,
+        }))
     }
 }
 
@@ -370,6 +470,9 @@ mod tests {
         "KUBECLAW_OIDC_ISSUER",
         "KUBECLAW_OIDC_AUDIENCE",
         "KUBECLAW_BROKER_OIDC_JWKS_URL",
+        "KUBECLAW_ADMIN_OIDC_AUDIENCE",
+        "KUBECLAW_ADMIN_OIDC_ISSUER",
+        "KUBECLAW_ADMIN_OIDC_JWKS_URL",
         "KUBECLAW_BROKER_MATRIX_VERIFY_URL",
         "KUBECLAW_BROKER_VERIFY_BASE_URL",
         "KUBECLAW_BACKGROUND_JOBS_MAX",
@@ -509,9 +612,11 @@ mod tests {
             oidc_issuer: None,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
+            admin_oidc: None,
             broker_matrix_verify_url: None,
             broker_verify_base_url: None,
             background: BackgroundConfig::default(),
+            listener_tls: None,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -593,6 +698,116 @@ mod tests {
         );
 
         clear_all();
+    }
+
+    fn admin_lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn listener_tls_is_both_or_neither() {
+        let get = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(ListenerTlsFiles::from_lookup(get(&[])).unwrap(), None);
+        let both = ListenerTlsFiles::from_lookup(get(&[
+            ("KUBECLAW_LISTENER_TLS_CERT_FILE", "/c.pem"),
+            ("KUBECLAW_LISTENER_TLS_KEY_FILE", "/k.pem"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(both.cert_file, PathBuf::from("/c.pem"));
+        assert_eq!(both.key_file, PathBuf::from("/k.pem"));
+        let only_cert =
+            ListenerTlsFiles::from_lookup(get(&[("KUBECLAW_LISTENER_TLS_CERT_FILE", "/c.pem")]));
+        assert!(only_cert.unwrap_err().to_string().contains("together"));
+        let only_key =
+            ListenerTlsFiles::from_lookup(get(&[("KUBECLAW_LISTENER_TLS_KEY_FILE", "/k.pem")]));
+        assert!(only_key.is_err());
+        // An empty value counts as unset.
+        let empty = ListenerTlsFiles::from_lookup(get(&[
+            ("KUBECLAW_LISTENER_TLS_CERT_FILE", ""),
+            ("KUBECLAW_LISTENER_TLS_KEY_FILE", ""),
+        ]));
+        assert_eq!(empty.unwrap(), None);
+    }
+
+    #[test]
+    fn admin_oidc_is_disabled_without_an_admin_audience() {
+        let got = AdminOidcConfig::from_lookup(
+            admin_lookup(&[]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn admin_oidc_issuer_and_jwks_default_to_the_install_wide_values() {
+        let got = AdminOidcConfig::from_lookup(
+            admin_lookup(&[("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin")]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .unwrap()
+        .expect("enabled");
+        assert_eq!(got.audience, "kubeclaw-admin");
+        assert_eq!(got.issuer, "https://idp");
+        assert_eq!(got.jwks_url, "http://b/jwks");
+    }
+
+    #[test]
+    fn admin_oidc_explicit_issuer_and_jwks_override_the_defaults() {
+        let got = AdminOidcConfig::from_lookup(
+            admin_lookup(&[
+                ("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin"),
+                ("KUBECLAW_ADMIN_OIDC_ISSUER", "https://admin-idp"),
+                ("KUBECLAW_ADMIN_OIDC_JWKS_URL", "http://b/admin-jwks"),
+            ]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .unwrap()
+        .expect("enabled");
+        assert_eq!(got.issuer, "https://admin-idp");
+        assert_eq!(got.jwks_url, "http://b/admin-jwks");
+    }
+
+    #[test]
+    fn admin_oidc_audience_equal_to_the_channel_audience_is_refused() {
+        let err = AdminOidcConfig::from_lookup(
+            admin_lookup(&[("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-web")]),
+            Some("https://idp"),
+            Some("kubeclaw-web"),
+            Some("http://b/jwks"),
+        )
+        .expect_err("same audience must fail startup");
+        assert!(err.to_string().contains("must differ"), "{err}");
+    }
+
+    #[test]
+    fn admin_oidc_with_no_issuer_or_jwks_anywhere_is_an_error() {
+        let pairs = [("KUBECLAW_ADMIN_OIDC_AUDIENCE", "kubeclaw-admin")];
+        let e = AdminOidcConfig::from_lookup(admin_lookup(&pairs), None, None, Some("u"))
+            .expect_err("no issuer");
+        assert!(e.to_string().contains("ISSUER"), "{e}");
+        let e = AdminOidcConfig::from_lookup(admin_lookup(&pairs), Some("i"), None, None)
+            .expect_err("no jwks");
+        assert!(e.to_string().contains("JWKS_URL"), "{e}");
     }
 
     /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` is optional on its own (not

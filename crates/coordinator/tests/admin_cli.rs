@@ -2311,3 +2311,40 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
         after.stdout
     );
 }
+
+/// `kubeclaw-admin logout` (forgejo #3) through the real binary: the token
+/// works, logout exits 0, the same token is then refused (`whoami` fails),
+/// and a second logout with it also fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logout_revokes_the_session_token_end_to_end_through_the_cli() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "cli-logout", "correct horse battery logout").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "cli-logout",
+            "--password-stdin",
+        ],
+        Some("correct horse battery logout\n"),
+    );
+    assert!(login.status_ok, "login: {}", login.stderr);
+    let token = login.stdout.trim().to_string();
+    assert!(run_cli(&["--url", &url, "whoami", "--token", &token], None).status_ok);
+
+    let out = run_cli(&["--url", &url, "logout", "--token", &token], None);
+    assert!(out.status_ok, "logout must exit 0: {}", out.stderr);
+    let after = run_cli(&["--url", &url, "whoami", "--token", &token], None);
+    assert!(!after.status_ok, "a logged-out token must be refused");
+    assert!(
+        after.stderr.contains("not authenticated"),
+        "{}",
+        after.stderr
+    );
+    assert!(!run_cli(&["--url", &url, "logout", "--token", &token], None).status_ok);
+}

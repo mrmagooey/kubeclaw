@@ -2104,6 +2104,67 @@ pub fn wait_for_log_line(deployment: &str, needle: &str, budget: Duration) -> Re
 /// rejects any token whose `iss` claim disagrees with this string.
 pub const DEX_ISSUER: &str = "http://dex.kubeclaw-e2e.svc.cluster.local:5556";
 pub const OIDC_CLIENT_ID: &str = "kubeclaw-web";
+/// dex.yaml's second static client: the ADMIN audience (`KUBECLAW_ADMIN_OIDC_AUDIENCE`).
+pub const ADMIN_OIDC_CLIENT_ID: &str = "kubeclaw-admin";
+pub const ADMIN_OIDC_CLIENT_SECRET: &str = "kubeclaw-admin-secret-e2e";
+pub const ADMIN_OIDC_REDIRECT_URI: &str = "http://localhost/admin-callback";
+pub const WEB_OIDC_CLIENT_SECRET: &str = "kubeclaw-web-secret-e2e";
+pub const WEB_OIDC_REDIRECT_URI: &str =
+    "http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback";
+
+/// Mints an ID token for `client_id` straight from Dex (authorization code
+/// flow with the client secret, no PKCE, driven by hand with redirects off),
+/// so a test can hold a token for either audience without channel-web.
+/// `client` must have redirects disabled.
+pub fn dex_id_token(
+    client: &reqwest::blocking::Client,
+    dex_local_base: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+) -> Result<String> {
+    let enc = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let auth_url = format!(
+        "{dex_local_base}/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&state=e2e",
+        enc(client_id),
+        enc(redirect_uri),
+        enc("openid email"),
+    );
+    let hop1 = follow_redirect(client, &auth_url)?;
+    let hop2 = follow_redirect(client, &rewrite_location(&hop1, dex_local_base))?;
+    let hop3 = follow_redirect(client, &rewrite_location(&hop2, dex_local_base))?;
+    let code = hop3
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix("code="))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("Dex's final redirect carried no code: {hop3}"))?;
+    let resp = client
+        .post(format!("{dex_local_base}/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+        ])
+        .send()
+        .context("POST dex /token failed")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().context("parsing dex /token response")?;
+    body["id_token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("dex /token ({status}) returned no id_token: {body:?}"))
+}
 
 /// POSTs `/message` to channel-web, retrying a `503 coordinator link down`
 /// briefly. channel-web's readiness probe is a bare TCP check on its own

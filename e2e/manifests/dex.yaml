@@ -45,6 +45,14 @@ data:
       redirectURIs:
       - 'http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback'
       name: 'KubeClaw Web (e2e)'
+    # The ADMIN audience (#12): admin OIDC login accepts only tokens minted
+    # for this client, never the channel client's. The e2e test drives the
+    # authorization-code flow by hand and never follows this redirect.
+    - id: kubeclaw-admin
+      secret: kubeclaw-admin-secret-e2e
+      redirectURIs:
+      - 'http://localhost/admin-callback'
+      name: 'KubeClaw Admin (e2e)'
     connectors:
     - type: mockCallback
       id: mock

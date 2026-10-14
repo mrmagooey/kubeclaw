@@ -106,6 +106,31 @@ pub async fn insert_audit(
     Ok(())
 }
 
+/// A failed or throttled `POST /authenticate` (forgejo #2). There is no
+/// verified principal, so `principal` is NULL and the attempted username goes
+/// in `reason` (control characters replaced, cut to 64 chars) beside the
+/// source IP; `class` is `bad_credentials` or `throttled`. Never the password.
+pub async fn insert_login_failure_audit(
+    pool: &PgPool,
+    class: &str,
+    username: &str,
+    ip: &str,
+) -> anyhow::Result<()> {
+    let username: String = username
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at) \
+         VALUES (NULL, 'admin', 'admin:login', 'deny', $1, now())",
+    )
+    .bind(format!("{class} username={username} ip={ip}"))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The token-exchange audit writer (G6a, spec §14): like `insert_audit` but the principal and `via` are optional (a
 /// refusal before the ServiceAccount is verified names no principal, and `via` is only ever set from an
 /// apiserver-verified ServiceAccount). Verb is always `invoke`.

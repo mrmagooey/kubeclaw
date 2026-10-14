@@ -1128,7 +1128,8 @@ fn kv(logs: &str, key: &str) -> Option<String> {
 /// A T3 pod (workload-labelled: egress = broker + DNS only) cannot name `coordinator:9003` (curl exit 28 =
 /// Cilium's silent drop), while the SAME request through `broker/kubeclaw-gateway/…` with a valid token
 /// succeeds (positive control). A plain pod WITHOUT egress restrictions is refused at 9003 by the new
-/// ingress policy but still reaches 9002 as before -- the policy narrowed ONLY the new port.
+/// ingress policy AND, since #7, refused at 9002 too (admin port: only `kubeclaw.io/admin-client` pods; see
+/// admin_port_policy.rs).
 ///
 /// Mutation 15's live counterpart: widening `coordinator-gateway-ingress` to any source turns
 /// `NONBROKER_9003_EXIT` from 28 into 0.
@@ -1160,7 +1161,7 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
 
     let plain = format!(
         "curl -s -o /dev/null -w 'NONBROKER_9003_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
-         curl -s -o /dev/null -w 'NONBROKER_9002_CODE=%{{http_code}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
+         curl -s -o /dev/null -w 'NONBROKER_9002_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
          true\n"
     );
     let logs = run_probe("comp-probe-plain", false, &plain, None)?;
@@ -1170,9 +1171,9 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
         "9003 admits only the broker: {logs}"
     );
     assert_eq!(
-        kv(&logs, "NONBROKER_9002_CODE").as_deref(),
-        Some("401"),
-        "control: the admin port is reachable as before (401 = reached, unauthenticated): {logs}"
+        kv(&logs, "NONBROKER_9002_EXIT").as_deref(),
+        Some("28"),
+        "9002 (admin) admits only pods labelled kubeclaw.io/admin-client (#7; see admin_port_policy.rs): {logs}"
     );
     Ok(())
 }
