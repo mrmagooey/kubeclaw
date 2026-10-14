@@ -348,9 +348,14 @@ of an existing role in the instance's optional `ceiling_role`:
 {"id": "irc-public", "type": "irc", "ceiling_role": "irc-public-cap"}
 ```
 
+**Security note:** `ceiling_role` can *widen* a channel's ceiling beyond
+`unverified-ceiling` / `attested-ceiling`: the override role is whatever you
+make it, and the install-wide cap no longer applies to that instance. Only
+`admin:channel_instances` holders can set it, so grant that sparingly.
+
 That role replaces the install-wide cap **for that instance only** (an
-unknown role name is refused with 400, and a role that an instance still
-names cannot be deleted). Absent, the instance uses the install-wide role.
+unknown role name is refused with 400, and deleting a role that an instance
+still names is refused with 409 naming the instance). Absent, the instance uses the install-wide role.
 The override applies only where the install-wide cap does: it is ignored for
 verified schemes (`oidc_jwt`, `matrix_event`, `signed_webhook`), which are
 never capped. A PUT is a full replace, so omitting `ceiling_role` on a later

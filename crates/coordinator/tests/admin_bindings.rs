@@ -1905,3 +1905,51 @@ async fn binding_create_response_warns_against_attested_ceiling_only_for_an_atte
         "verified target: no warnings: {ver}"
     );
 }
+
+/// Forgejo #5: the U5 bind warning is computed against the instance's own
+/// `ceiling_role` override, not the install-wide role: a permission the
+/// override covers is not warned about, one it does not cover is, and the
+/// response names the override as the cap.
+#[tokio::test]
+async fn binding_create_warns_against_the_instance_ceiling_role_override() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-warn-ovr", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_instance(&pool, "inst-ovr-warn").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-warn-ovr", "root password 123").await;
+    put_role(
+        &client,
+        addr,
+        &token,
+        "ovr-cap",
+        json!([{"verb": "invoke", "resource": "tool:covered"}]),
+    )
+    .await;
+    sqlx::query("UPDATE channel_instance SET ceiling_role = 'ovr-cap' WHERE id = 'inst-ovr-warn'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    put_role(
+        &client,
+        addr,
+        &token,
+        "ovr-bound",
+        json!([{"verb": "invoke", "resource": "tool:covered"},
+               {"verb": "invoke", "resource": "tool:uncovered"}]),
+    )
+    .await;
+    let body: serde_json::Value = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "ovr-bound", "subject_kind": "channel_instance", "subject": "inst-ovr-warn"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ceiling"], "ovr-cap", "{body}");
+    assert_eq!(body["warnings"], json!(["invoke tool:uncovered"]), "{body}");
+}
