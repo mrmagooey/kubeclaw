@@ -43,6 +43,12 @@ struct NoopCoordinator;
 impl ChannelService for NoopCoordinator {
     type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
 
+    async fn delete_conversation(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::DeleteConversationResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("DeleteConversation is not part of this fake"))
+    }
     async fn history(
         &self,
         _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,

@@ -65,6 +65,12 @@ struct FakeCoordinator {
 impl ChannelService for FakeCoordinator {
     type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
 
+    async fn delete_conversation(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::DeleteConversationResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("DeleteConversation is not part of this fake"))
+    }
     async fn history(
         &self,
         _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
@@ -338,6 +344,12 @@ async fn a_403_tunnel_rejection_logs_the_remint_message_and_backs_off_slowly() {
     impl ChannelService for NoopCoordinator {
         type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
 
+        async fn delete_conversation(
+            &self,
+            _request: tonic::Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+        ) -> Result<tonic::Response<kubeclaw_proto::channel::DeleteConversationResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("DeleteConversation is not part of this fake"))
+        }
         async fn history(
             &self,
             _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,
@@ -444,6 +456,12 @@ async fn an_untrusted_cert_fails_the_handshake_and_the_adapter_never_reaches_aut
     impl ChannelService for NoopCoordinator {
         type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
 
+        async fn delete_conversation(
+            &self,
+            _request: tonic::Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+        ) -> Result<tonic::Response<kubeclaw_proto::channel::DeleteConversationResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("DeleteConversation is not part of this fake"))
+        }
         async fn history(
             &self,
             _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,

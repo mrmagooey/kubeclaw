@@ -1,7 +1,8 @@
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, ConversationKind,
-    CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound, Link, OutboundEnd,
-    OutboundOrigin, OutboundStart, Redact, SignedRequest,
+    CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Features, IdentityEvent,
+    IdentityEventKind, Inbound, Link, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
+    SignedRequest,
 };
 use prost::Message;
 use std::collections::HashMap;
@@ -477,4 +478,26 @@ fn outbound_start_correlation_fields_survive_a_roundtrip_and_default_to_zero() {
         }
         other => panic!("expected a Start, got {other:?}"),
     }
+}
+
+#[test]
+fn delete_conversation_request_survives_a_roundtrip_and_tolerates_unknown_fields() {
+    let req = DeleteConversationRequest {
+        conversation_ref: "C123/166.7".into(),
+    };
+    let back = DeleteConversationRequest::decode(&req.encode_to_vec()[..]).expect("decode");
+    assert_eq!(req, back);
+    // A future field (number 9, varint 1) must be ignored by this shape.
+    let mut bytes = req.encode_to_vec();
+    bytes.extend_from_slice(&[0x48, 0x01]);
+    let tolerant = DeleteConversationRequest::decode(&bytes[..]).expect("unknown field tolerated");
+    assert_eq!(tolerant.conversation_ref, "C123/166.7");
+}
+
+#[test]
+fn delete_conversation_response_is_empty_on_the_wire() {
+    assert!(DeleteConversationResponse::default()
+        .encode_to_vec()
+        .is_empty());
+    DeleteConversationResponse::decode(&[0x48u8, 0x01][..]).expect("unknown field tolerated");
 }

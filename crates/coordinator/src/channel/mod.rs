@@ -220,6 +220,13 @@ impl ChannelService for ChannelServiceImpl {
     ) -> Result<Response<HistoryResponse>, Status> {
         history::history(&self.deps.pool, request).await
     }
+
+    async fn delete_conversation(
+        &self,
+        _request: Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+    ) -> Result<Response<kubeclaw_proto::channel::DeleteConversationResponse>, Status> {
+        Err(Status::unimplemented("DeleteConversation lands in the next task"))
+    }
 }
 
 /// Reads the mandatory first `Register` frame, verifies the presented

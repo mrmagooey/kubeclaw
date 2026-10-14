@@ -2786,3 +2786,22 @@ async fn migration_0033_seeds_attested_ceiling_empty_accepts_the_scheme_and_adds
         "a used row with the same hash is allowed (positive control for the partial index)",
     );
 }
+
+#[tokio::test]
+async fn migration_0044_indexes_serve_the_conversation_erase_match() {
+    let (pool, _c) = test_pool().await;
+    for (table, name, cols) in [
+        ("task", "task_instance_ref_idx", "(channel_instance_id, conversation_ref)"),
+        ("schedule", "schedule_instance_ref_idx", "(channel_instance_id, conversation_ref)"),
+    ] {
+        let def: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = $1 AND indexname = $2",
+        )
+        .bind(table)
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{name} missing: {e}"));
+        assert!(def.contains(cols), "{name}: {def}");
+    }
+}
