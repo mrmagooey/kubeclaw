@@ -14,7 +14,7 @@ VERSION="$(awk '/^\[/{f=($0=="[workspace.package]")} f && /^version[ ]*=/{gsub(/
 [ -n "$VERSION" ] || { echo "check-packaging.sh: cannot read the workspace version" >&2; exit 1; }
 
 echo "== cargo package -p kubeclaw-proto =="
-cargo package -p kubeclaw-proto --allow-dirty 2>&1 | tee "$WORK/package.log"
+CARGO_TERM_COLOR=never cargo package -p kubeclaw-proto --allow-dirty 2>&1 | tee "$WORK/package.log"
 # cargo only WARNS about missing description/license/repository; make that a failure.
 if grep -q '^warning: manifest has no' "$WORK/package.log"; then
   echo "check-packaging.sh: kubeclaw-proto is missing package metadata" >&2; exit 1
@@ -47,6 +47,7 @@ fn main() {
     println!("consumer ok");
 }
 RS
+cp "$ROOT/rust-toolchain.toml" "$WORK/consumer/rust-toolchain.toml"   # build with the repo toolchain
 cp "$ROOT/Cargo.lock" "$WORK/consumer/Cargo.lock"   # pin dependency versions to the workspace's
 
 echo "== building the consumer against the packaged crate =="
@@ -54,7 +55,9 @@ export CARGO_TARGET_DIR="${PACKAGING_TARGET_DIR:-$ROOT/target/packaging-consumer
 cargo run --manifest-path "$WORK/consumer/Cargo.toml" | grep -q '^consumer ok$'
 
 echo "== default-features = false really drops jsonschema =="
-if cargo tree --manifest-path "$WORK/consumer/Cargo.toml" -e normal --prefix none | grep -q '^jsonschema '; then
+TREE="$(cargo tree --manifest-path "$WORK/consumer/Cargo.toml" -e normal --prefix none)"   # set -e aborts if this fails
+grep -q '^kubeclaw-proto ' <<<"$TREE" || { echo "check-packaging.sh: cargo tree output lacks kubeclaw-proto" >&2; exit 1; }
+if grep -q '^jsonschema ' <<<"$TREE"; then
   echo "check-packaging.sh: jsonschema is still in the dependency tree" >&2; exit 1
 fi
 echo "packaging ok"
