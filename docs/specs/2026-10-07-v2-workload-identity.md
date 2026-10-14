@@ -426,7 +426,7 @@ each picks a type; the exchange renders the Anthropic shape):
 |---------|--------|--------------|----------------------------|
 | `InvalidWorkloadToken` | 401 | `authentication_error` | `invalid_workload_token: the workload token was not accepted` |
 | `ExchangeRateLimited { retry_after_secs }` | 429 | `rate_limit_error` | `exchange_rate_limited: too many exchange attempts; see retry-after` (with `Retry-After`) |
-| `TokenReviewUnavailable` | 503 | `api_error` | `token_review_unavailable: the cluster could not verify the token; retry` |
+| `TokenReviewUnavailable` | 503 | `api_error` | `token_review_unavailable: the cluster could not verify the token; retry (never succeeds when KUBECLAW_JOB_RUNNER=none)` |
 
 Reused unchanged: `ConcurrencyCap`, `BodyTooLarge`, `BodyReadTimeout`,
 `InvalidRequest(..)`, `PrincipalDisabled` (403 `principal_disabled: the

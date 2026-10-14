@@ -112,7 +112,9 @@ An old adapter that never heard of field 6 simply does not declare it.
 if present it accepts the same flags (including `consulted_links` and
 `redaction`), every field optional, and `max_message_bytes: 0` means no limit.
 The manifest's `image` is optional too. A channel instance's `config` is
-optional (stored as `{}`), and an instance may carry an optional
+optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
+`Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
+the secret backends, for anything sensitive). An instance may carry an optional
 `ceiling_role` naming the role that caps it instead of the install-wide
 `unverified-ceiling` / `attested-ceiling` (see `docs/INSTALL.md`).
 
@@ -351,6 +353,13 @@ pass, and the report names what it needs:
 The three feature checks are passive about rendering: they prove protocol survival (the harness's reply could
 still be sent), not that your adapter rendered it. The rendering proof for your own surface is yours to write;
 see `conformance/channel/tests/reference_adapter.rs` for how the reference adapter does it.
+
+**Known limits of the harness.** It does not exercise unsolicited turns (`OutboundStart.origin =
+ORIGIN_UNSOLICITED`, section 11: a task follow-up or scheduled turn that answers no message of yours) or the
+`Redact` frame (section 14), so an adapter's handling of either is yours to test. The one resend it does
+exercise it answers the way a real coordinator does: the forced-drop message's resend gets `OutboundStart` (its
+key, `ORIGIN_REPLY`) followed by an `OutboundEnd` with error `duplicate_delivery`, which an adapter must not
+render as the reply (it keeps waiting for the original turn's reply).
 
 The suite also has one OPTIONAL check, `cancel_control_wellformed`, decided only if your adapter sends a
 control `Inbound` (a CANCEL, section 10): it must be `control = CONTROL_CANCEL` and carry no attachments.

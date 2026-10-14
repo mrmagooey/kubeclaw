@@ -149,6 +149,7 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
 
 1. `Control::try_from(inbound.control)`. Err ⇒ **Refuse** `unsupported_control`.
 2. `channel_verification(pool, instance)`. Err ⇒ **Refuse** `turn_setup_failed`
+   (amended: now `identity_unavailable`, see the 2026-10-14 amendment below)
    with today's text `this channel requires verified identity, which is not
    available` (fail closed, never assume `none`).
 3. If the control is CANCEL and the scheme does not cover it (§7) ⇒ **Refuse**
@@ -156,7 +157,8 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
    and before any lookup of turns, so it is identical for every caller.
 4. Identity verification exactly as today (the arms of
    `handle_inbound_body`, moved verbatim into `verify_inbound`; every failure
-   keeps its current fixed wire text and code `turn_setup_failed`). Result:
+   keeps its current fixed wire text and code `turn_setup_failed` (amended: failures now carry the typed codes
+   `identity_expired` / `identity_invalid` / `identity_unavailable`, see the 2026-10-14 amendment below)). Result:
    principal (+ the verified signed-webhook context). Failure ⇒ **Refuse**.
 5. `Owner::new(principal, native_identity)` (R3).
 6. `dedupe_key` is computed for CANCEL too (only `none`-scheme channels reach here, so it is
@@ -322,7 +324,7 @@ count.
 
 | Phase | Guarantee |
 |---|---|
-| Before accept (verification, sequencer) | Adapter redelivery applies: nothing is recorded. Verification failures are answered with Start + End `turn_setup_failed`. |
+| Before accept (verification, sequencer) | Adapter redelivery applies: nothing is recorded. Verification failures are answered with Start + End `identity_expired` / `identity_invalid` / `identity_unavailable` (amended 2026-10-14: previously `turn_setup_failed`; see the amendment under C6). |
 | Accepted, queued, not started | In memory only. Coordinator restart loses it from memory; the adapter's replay of an unacknowledged message runs it (key not recorded): **at-least-once before start.** An explicit cancel records the key (R5): a cancelled message is not resurrected. |
 | Started (`mark_inbound_seen` recorded) | A replay is deduplicated: **at-most-once after start.** A crash mid-turn loses that turn (as today). |
 | Cancelled running turn | Key already recorded; no replay. One `OutboundEnd turn_cancelled`. |
