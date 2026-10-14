@@ -1,13 +1,16 @@
 //! Conformance test (architecture spec §12): drives the real, built
 //! `kubeclaw-channel-web` binary against `conformance/channel`'s own generic
-//! `run_channel_suite_on` harness -- the same one `channel-http`/
+//! `run_channel_suite_with` harness -- the same one `channel-http`/
 //! `channel-irc`/`channel-matrix` are checked against -- through a fake
 //! broker standing in for the token-exchange proxy.
 //!
 //! Modelled on `reference/channel-irc/tests/conformance.rs`'s single-test
-//! shape: two real, distinct messages, spaced apart in time, is everything
-//! the shared suite's 7 checks need (see that file's doc comment for the
-//! per-check reasoning; it applies unchanged here).
+//! shape, driven through the harness's trigger API: the harness asks for the
+//! first message (cut off on purpose), the resend of it with the same
+//! idempotency key, a second fresh message and an oversize one, and returns
+//! as soon as the shared suite's 8 checks plus this adapter's scheme check
+//! (`oidc_jwt`: every Inbound carries the ID token in `signed_payload`) are
+//! decided (see that file's doc comment for the per-check reasoning).
 //!
 //! What's different about driving channel-web specifically: this adapter's
 //! only inbound-producing surface is `/message`, gated behind an OIDC
@@ -29,21 +32,22 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kubeclaw_conformance_channel::run_channel_suite_on;
+use kubeclaw_conformance_channel::{run_channel_suite_with, Scheme, TriggerStep};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use wiremock::matchers::{method, path as path_matcher};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Comfortably above the adapter's own gRPC reconnect backoff
-/// (`MIN_BACKOFF`, 500ms in `src/main.rs`) -- the only source of truth
-/// available here for "how long is enough" (same reasoning as
-/// channel-matrix's `SECOND_MESSAGE_DELAY` / channel-irc's
-/// `SECOND_MESSAGE_DELAY`).
-const SECOND_MESSAGE_DELAY: Duration = Duration::from_secs(2);
+/// What the trigger observed from the adapter's HTTP surface; asserted after the suite returns.
+#[derive(Default)]
+struct Seen {
+    b_status: Option<reqwest::StatusCode>,
+    oversize_status: Option<reqwest::StatusCode>,
+}
 
 fn channel_web_binary() -> PathBuf {
     let status = std::process::Command::new(env!("CARGO"))
@@ -183,7 +187,78 @@ async fn channel_web_conforms_to_the_shared_protocol_suite() {
     let harness_addr = harness_listener
         .local_addr()
         .expect("listener has a local addr");
-    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+    // Everything the trigger needs from the adapter's HTTP surface, published once it is logged in.
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(None::<(String, String)>);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let trigger_seen = seen.clone();
+    let trigger_client = reqwest::Client::new();
+    let suite = tokio::spawn(run_channel_suite_with(
+        harness_listener,
+        Scheme::OidcJwt,
+        move |step| {
+            let client = trigger_client.clone();
+            let seen = trigger_seen.clone();
+            let mut ready = ready_rx.clone();
+            async move {
+                let (base, auth_header) = ready
+                    .wait_for(Option::is_some)
+                    .await
+                    .unwrap()
+                    .clone()
+                    .unwrap();
+                let send =
+                    |conversation: &'static str, text: String, key: &'static str, timeout: u64| {
+                        let (client, base, auth_header) =
+                            (client.clone(), base.clone(), auth_header.clone());
+                        async move {
+                            client
+                                .post(format!("{base}/message"))
+                                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                                .json(&serde_json::json!({
+                                    "conversation": conversation,
+                                    "text": text,
+                                    "idempotency_key": key,
+                                }))
+                                .timeout(Duration::from_secs(timeout))
+                                .send()
+                                .await
+                        }
+                    };
+                match step {
+                    // Message A -- cut off by the harness (check 5). This adapter's SSE response for
+                    // this turn never completes, so the request has a short client-side timeout and
+                    // its outcome is discarded. The resend is the caller's retry with the same key.
+                    TriggerStep::FirstMessage => {
+                        let _ = send("conv-a", "message A".into(), "web-conformance-a", 2).await;
+                        true
+                    }
+                    TriggerStep::ResendForcedDrop => {
+                        let _ = send("conv-a", "message A".into(), "web-conformance-a", 5).await;
+                        true
+                    }
+                    // Message B -- a fresh idempotency key; its round trip (Inbound in,
+                    // OutboundStart+OutboundEnd back, a real SSE `done` event) decides check 3.
+                    TriggerStep::SecondMessage => {
+                        let resp = send("conv-b", "message B".into(), "web-conformance-b", 5)
+                            .await
+                            .expect("message B request");
+                        seen.lock().unwrap().b_status = Some(resp.status());
+                        true
+                    }
+                    // Over the adapter's declared limit: it must refuse it itself (check 6).
+                    TriggerStep::Oversize { min_bytes } => {
+                        let resp =
+                            send("conv-big", "x".repeat(min_bytes), "web-conformance-big", 5)
+                                .await
+                                .expect("oversize request");
+                        let status = resp.status();
+                        seen.lock().unwrap().oversize_status = Some(status);
+                        status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    }
+                }
+            }
+        },
+    ));
 
     let cred_dir = tempfile::tempdir().expect("tempdir");
     let credential_path = cred_dir.path().join("credential");
@@ -238,61 +313,37 @@ async fn channel_web_conforms_to_the_shared_protocol_suite() {
     let id_token = login_and_get_id_token(&client, &base, "conv-conformance").await;
     let auth_header = format!("Bearer {id_token}");
 
-    // Message A -- triggers the harness's forced mid-turn drop (check 5).
-    // This adapter's SSE response for this turn never completes (only
-    // OutboundStart arrives, never OutboundEnd), so the request is fired
-    // with a short client-side timeout and its outcome discarded, exactly
-    // like conformance/channel/tests/reference_adapter.rs's turn 1.
-    let _ = client
-        .post(format!("{base}/message"))
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .json(&serde_json::json!({
-            "conversation": "conv-a",
-            "text": "message A",
-            "idempotency_key": "web-conformance-a",
-        }))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await;
-
-    // Give the adapter time to notice the drop and reconnect/re-register
-    // before message B.
-    tokio::time::sleep(SECOND_MESSAGE_DELAY).await;
-    wait_for_healthy(&client, &format!("{base}/healthz")).await;
-
-    // Message B -- a fresh idempotency key, delivered after the gRPC link
-    // has had time to reconnect and re-register. Its round trip (Inbound
-    // in, OutboundStart+OutboundEnd back, a real SSE `done` event) is what
-    // decides check 3 (feature_negotiation_honoured) and, together with
-    // message A's key never repeating, check 4 (idempotency_dedup).
-    let resp = client
-        .post(format!("{base}/message"))
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .json(&serde_json::json!({
-            "conversation": "conv-b",
-            "text": "message B",
-            "idempotency_key": "web-conformance-b",
-        }))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .expect("message B request");
-    assert!(
-        resp.status().is_success(),
-        "message B should succeed: {}",
-        resp.status()
-    );
-
-    let _ = adapter.kill().await;
+    ready_tx
+        .send(Some((base.clone(), auth_header.clone())))
+        .unwrap();
 
     let report = suite
         .await
-        .expect("run_channel_suite_on panicked")
-        .expect("run_channel_suite_on returned an error");
+        .expect("run_channel_suite_with panicked")
+        .expect("run_channel_suite_with returned an error");
+    let _ = adapter.kill().await;
 
+    let seen = seen.lock().unwrap();
     assert!(
-        report.failed.is_empty(),
-        "shared conformance suite findings: {:#?}",
-        report.failed
+        seen.b_status.expect("message B was sent").is_success(),
+        "message B should succeed: {:?}",
+        seen.b_status
+    );
+    assert_eq!(
+        seen.oversize_status,
+        Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert!(
+        report.failed.is_empty() && report.undecided.is_empty(),
+        "shared conformance suite findings: failed={:#?} undecided={:#?}",
+        report.failed,
+        report.undecided
+    );
+    assert!(
+        report
+            .passed
+            .iter()
+            .any(|p| p == "oidc_jwt_signed_payload_present"),
+        "every Inbound must carry the ID token: {report:#?}"
     );
 }

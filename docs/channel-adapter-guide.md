@@ -86,8 +86,8 @@ of its own, so they are not part of the sequence (section 3).
 Credential rejection: a missing, wrong, rotated or revoked credential makes the
 coordinator end the stream with gRPC `UNAUTHENTICATED` (not a clean close).
 Back off, re-read the credential (it may have been rotated) and retry; do not
-hot-loop. The conformance check `missing_credential_rejected` covers the
-missing case.
+hot-loop. (The conformance harness enforces the missing-credential case on its own
+listener; that is a unit test of the harness, not a check on your adapter.)
 
 ## 2. Register and Features
 
@@ -288,17 +288,69 @@ new cap starts empty. Section 13 is the contract for such an adapter.
 
 ## 9. Conformance
 
-`kubeclaw-conformance-channel` (`run_channel_suite`) runs nine checks:
-`register_first`, `native_identity_unnamespaced`, `feature_negotiation_honoured`,
-`idempotency_dedup`, `reconnect_after_drop`, `max_message_bytes_respected`,
-`missing_credential_rejected`, `attachments_feature_honoured`,
-`consulted_links_feature_honoured`. It is passive (the last two only prove your
-adapter survived a reply carrying an attachment ref / a consulted link, not that
-it rendered them): it proves protocol survival
-(for the feature checks, only that the harness's reply could still be sent), not
-rendering. The rendering proof for your own surface is yours to write; see
-`conformance/channel/tests/reference_adapter.rs` for how the reference adapter
-does it.
+`kubeclaw-conformance-channel` is a fake coordinator: your adapter dials it instead of a real one, and it
+reports what your adapter did. It is a workspace crate: build and run it with
+
+```
+cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000 --scheme none
+```
+
+(binary `kubeclaw-conformance-channel`; the bind address defaults to `127.0.0.1:9000`). Point your adapter's
+`KUBECLAW_COORDINATOR_ADDR` at `http://127.0.0.1:9000` and give it any non-empty channel credential. The exit
+code is 0 when every check passed, 1 when one failed, 2 when none failed but one could not be decided. From Rust,
+the library entry point is `run_channel_suite_with(listener, scheme, trigger)`; `run_channel_suite` and
+`run_channel_suite_on` are thin wrappers for an adapter that sends its own messages. A test of your own adapter
+looks like `conformance/channel/tests/reference_adapter.rs`, which runs the `reference/channel-http` adapter.
+
+**What the harness does to your adapter, in order.** It answers `Register` with `Registered`. The FIRST
+`Inbound` your adapter sends is cut off on purpose (the harness replies with `OutboundStart` only and closes the
+stream, like a coordinator crash). Your adapter must reconnect, re-`Register` on the same instance within 5
+seconds, and **resend that same message with the same `idempotency_key`, exactly once** (section 3: replay your
+unacknowledged messages). Then it needs a **second, different message** (a fresh key), which gets a normal
+reply. So a run needs two real messages from your adapter; the first one is never answered. The harness never
+sends anything your adapter did not declare in `Register`.
+
+**Idle rule.** The only idle cut is the 5 second wait for `Register` on a new connection. Once registered, a
+session idles until the run ends: you may take as long as you like between messages, up to the overall bound
+(30 seconds when driven by a trigger, 2 minutes in the CLI). The run ends as soon as every check is decided,
+not after a fixed window.
+
+**Driving it.** Library: `trigger` is an async callback `FnMut(TriggerStep) -> Future<Output = bool>` that the
+harness calls, as often as needed, to make your adapter send something: `FirstMessage` (it will be cut off),
+`ResendForcedDrop` (only if your adapter did not resend by itself within a few seconds: send the first message
+again with the same key), `SecondMessage`, and `Oversize { min_bytes }` (hand your adapter a message longer than
+its declared limit; return `true` only if you really did). CLI: it prints `ACTION: ...` lines on stderr telling
+you what to send, and cannot do the oversize step. Consequently `max_message_bytes_respected` is printed as
+`NOT-EXERCISABLE` in the CLI, in its own list with its `needs:` message, and does not affect the exit code: exit
+0 means nothing failed and every check the CLI can exercise was decided. Exit 2 means a check the CLI can exercise
+stayed undecided. For a full verdict that includes the size limit, use the library with a trigger (where an
+undecided check stays undecided).
+
+**Scheme.** `--scheme <none|adapter_attested|oidc_jwt|signed_webhook|matrix_event>` (library: `Scheme`)
+declares which verification scheme your channel type has (default `none`); it selects the scheme check and
+decides which advisories apply. `oidc_jwt`: every `Inbound` must carry the OIDC ID token in `signed_payload`
+(`oidc_jwt_signed_payload_present`). `signed_webhook`: every `Inbound` must carry `signed_request`
+(`signed_webhook_signed_request_present`). `matrix_event`: every `Inbound` must carry the event id, UTF-8, in
+`signed_payload` (`matrix_event_id_present`). `none` and `adapter_attested` add no scheme check; the
+`attested_fingerprint_present` advisory is reported only for those two (the coordinator ignores the field on the
+others).
+
+**The checks** (eight, plus the scheme check). Each is passed, failed or UNDECIDED; an undecided check is not a
+pass, and the report names what it needs:
+
+| check | decided by | needs, if undecided |
+|---|---|---|
+| `register_first` | the first frame of every connection is `Register` | your adapter connecting and sending `Register` |
+| `native_identity_unnamespaced` | no `Inbound.native_identity` starts with `channel:` | at least one `Inbound` |
+| `feature_negotiation_honoured` | the harness could still deliver its reply (streaming per your `Features`) | a message after the forced drop |
+| `attachments_feature_honoured`, `consulted_links_feature_honoured` | the same reply carried an attachment ref / consulted link, only if you declared the feature | a message after the forced drop |
+| `idempotency_dedup` | the first message came back with the same key exactly once; a second copy of it, or a repeated fresh key, fails; FAILS at the end of the run if it was never resent | the first message, then its resend |
+| `reconnect_after_drop` | a `Register` on the same instance within 5 s of the drop | the first message, then a reconnect |
+| `max_message_bytes_respected` | fails if an `Inbound` over your declared limit arrives; passes only after the harness offered an oversize message and none arrived | a declared `Register.features.max_message_bytes` above 0 and an oversize offer (library trigger only; the CLI lists it as not exercisable) |
+
+The three feature checks are passive about rendering: they prove protocol survival (the harness's reply could
+still be sent), not that your adapter rendered it. The rendering proof for your own surface is yours to write;
+see `conformance/channel/tests/reference_adapter.rs` for how the reference adapter does it.
 
 The suite also has one OPTIONAL check, `cancel_control_wellformed`, decided only if your adapter sends a
 control `Inbound` (a CANCEL, section 10): it must be `control = CONTROL_CANCEL` and carry no attachments.
@@ -306,9 +358,10 @@ An adapter that never sends one is conformant.
 
 Three more OPTIONAL advisories (section 13) are reported as warnings and never fail an adapter:
 `native_identity_is_stable_account_id` (a phone-number-shaped `native_identity` was sent),
-`attested_fingerprint_present` (no Inbound carried `attested_fingerprint`) and `conversation_kind_set`
-(an Inbound left `conversation_kind` UNSPECIFIED). The CLI prints them as `WARN <check> — <detail>`;
-the exit code depends only on failures. An adapter that sent no message is not warned about.
+`attested_fingerprint_present` (no Inbound carried `attested_fingerprint`; `none`/`adapter_attested` only) and
+`conversation_kind_set` (an Inbound left `conversation_kind` UNSPECIFIED). The CLI prints them as
+`WARN <check> — <detail>`; the exit code depends only on failures and undecided checks. An adapter that sent no
+message is not warned about.
 
 ## 10. Ordering, cancel and the turn deadline
 

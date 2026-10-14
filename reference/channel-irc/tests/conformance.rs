@@ -1,59 +1,39 @@
 //! Conformance test (Task 5, per `docs/specs/2026-09-26-v2-irc-channel.md`):
 //! drives the real, built `kubeclaw-channel-irc` binary against
-//! `conformance/channel`'s own generic `run_channel_suite_on` harness -- the
+//! `conformance/channel`'s own generic `run_channel_suite_with` harness -- the
 //! same one `channel-http`/`channel-web`/`channel-matrix` are checked
 //! against -- through a fake broker+Ergo standing in for the tunnel and IRC
 //! server sides.
 //!
-//! Modelled on `reference/channel-matrix/tests/conformance.rs`'s
-//! `channel_matrix_conforms_to_the_shared_protocol_suite`: two real, distinct
-//! addressed messages, spaced apart in time, is everything the shared
-//! suite's 7 checks need.
+//! Driven through the harness's trigger API (`run_channel_suite_with`): the harness asks for each
+//! message in turn, this test makes the fake Ergo deliver the matching IRC line, and the run ends as
+//! soon as every check (8 for scheme `none`) is decided.
 //!
-//! - Message A triggers the harness's forced mid-turn disconnect (check 5,
-//!   `reconnect_after_drop`): the harness replies with only `OutboundStart`
-//!   and then closes the stream, simulating a coordinator crash. This
-//!   adapter's gRPC link (`run_channel_link`/`connect_once`) sees a clean
-//!   stream close and reconnects almost immediately (`MIN_BACKOFF`, 500ms) --
-//!   comfortably inside the harness's 5s reconnect budget. The IRC side is
-//!   entirely unaffected: it's a separate connection, and Inbound A already
-//!   queued onto the bounded `inbox_tx` channel before the gRPC link ever
-//!   saw it, exactly like `channel-matrix`'s `sync_loop` decoupling.
-//! - Message B, sent once the reconnect has had time to complete, is a
-//!   fresh, never-before-seen `idempotency_key` -- what actually decides
-//!   check 4 (`idempotency_dedup`: first sight of a new key, with no
-//!   intervening drop for THAT key, passes) -- and its round trip (Inbound
-//!   in, `OutboundStart`+`OutboundEnd` back, a real `PRIVMSG` reply) is what
-//!   decides check 3 (`feature_negotiation_honoured`).
-//! - Checks 1, 2 and 6 (`register_first`, `native_identity_unnamespaced`,
-//!   `max_message_bytes_respected`) are passively satisfied by how this
-//!   adapter already registers and maps Inbound fields (Tasks 1/4/5).
-//! - Check 7 (`missing_credential_rejected`) is a self-check the harness
-//!   runs against its own listener and does not depend on the adapter at
-//!   all.
+//! - `FirstMessage` (message A) triggers the harness's forced mid-turn disconnect (check 5,
+//!   `reconnect_after_drop`): the harness replies with only `OutboundStart` and then closes the
+//!   stream, simulating a coordinator crash. This adapter's gRPC link reconnects almost immediately
+//!   (`MIN_BACKOFF`, 500ms). The IRC side is entirely unaffected: it's a separate connection.
+//! - `ResendForcedDrop` re-delivers message A with the SAME `@msgid` (the adapter's idempotency key),
+//!   which is what decides check 4 (`idempotency_dedup`: the cut-off message must come back, with its
+//!   key, exactly once).
+//! - `SecondMessage` (message B) is a fresh key; its round trip (Inbound in, `OutboundStart`+
+//!   `OutboundEnd` back, a real `PRIVMSG` reply) is what decides check 3
+//!   (`feature_negotiation_honoured`).
+//! - `Oversize` is declined (`false`): IRC caps a line at 512 bytes, so this adapter's 4096-byte limit
+//!   can never be exercised through a real server and `max_message_bytes_respected` stays undecided.
+//! - Checks 1 and 2 (`register_first`, `native_identity_unnamespaced`) are passively satisfied by how
+//!   this adapter already registers and maps Inbound fields (Tasks 1/4/5).
 
 #[path = "support/mod.rs"]
 mod support;
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
-use kubeclaw_conformance_channel::run_channel_suite_on;
+use kubeclaw_conformance_channel::{run_channel_suite_with, Scheme, TriggerStep};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::time::Instant;
-
-/// Comfortably above the adapter's own gRPC reconnect backoff
-/// (`MIN_BACKOFF`, 500ms in `src/main.rs`) -- the only source of truth
-/// available here for "how long is enough" (same reasoning as
-/// channel-matrix's `SECOND_MESSAGE_DELAY`).
-const SECOND_MESSAGE_DELAY: Duration = Duration::from_secs(2);
-
-/// `conformance/channel`'s own `SESSION_TIMEOUT` is 30s and is not a public
-/// constant; this just needs to outlast it comfortably so the IRC
-/// connection this test holds open doesn't close before the suite's own
-/// fixed session window ends.
-const HOLD_CONNECTION_FOR: Duration = Duration::from_secs(33);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn channel_irc_conforms_to_the_shared_protocol_suite() {
@@ -64,7 +44,64 @@ async fn channel_irc_conforms_to_the_shared_protocol_suite() {
 
     let harness_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let harness_addr = harness_listener.local_addr().unwrap();
-    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+    let ergo_conn: Arc<tokio::sync::Mutex<Option<support::FakeErgoConn>>> = Arc::default();
+    let replies: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let (trigger_ergo, trigger_replies) = (ergo_conn.clone(), replies.clone());
+    let suite = tokio::spawn(run_channel_suite_with(
+        harness_listener,
+        Scheme::None,
+        move |step| {
+            let ergo = trigger_ergo.clone();
+            let replies = trigger_replies.clone();
+            let mut ready = ready_rx.clone();
+            async move {
+                ready.wait_for(|r| *r).await.unwrap();
+                let mut guard = ergo.lock().await;
+                let ergo = guard.as_mut().expect("ergo connection set before ready");
+                match step {
+                    // Message A -- cut off by the harness (check 5); the resend re-delivers the SAME
+                    // msgid, i.e. the same idempotency key (check 4).
+                    TriggerStep::FirstMessage | TriggerStep::ResendForcedDrop => {
+                        ergo.write_line(
+                            "@msgid=conf-a;account=alice :alice!a@h PRIVMSG #kubeclaw :kubeclaw: message A",
+                        )
+                        .await;
+                        true
+                    }
+                    // Message B -- a fresh idempotency key, delivered after the gRPC link has had
+                    // time to reconnect and re-register. The harness echoes "echo: <text>" back
+                    // for it (its own reply logic, not this adapter's); A's resend is echoed too.
+                    TriggerStep::SecondMessage => {
+                        ergo.write_line(
+                            "@msgid=conf-b :nobody!n@h PRIVMSG #kubeclaw :kubeclaw: message B",
+                        )
+                        .await;
+                        for _ in 0..6 {
+                            let line = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                ergo.read_line_handling_pings(),
+                            )
+                            .await
+                            .expect("a reply line for message B within 5s");
+                            let done = line.contains("echo: message B");
+                            replies.lock().unwrap().push(line);
+                            if done {
+                                break;
+                            }
+                        }
+                        true
+                    }
+                    // Not offered: an IRC line is capped at 512 bytes by the protocol itself, so a
+                    // message over this adapter's 4096-byte limit can never arrive from a real server
+                    // and the adapter enforces nothing of its own (the fake Ergo here would happily
+                    // hand it one, and the adapter would forward it). Saying `false` keeps
+                    // `max_message_bytes_respected` honestly undecided instead of faking a pass.
+                    TriggerStep::Oversize { .. } => false,
+                }
+            }
+        },
+    ));
 
     let dir = tempfile::tempdir().unwrap();
     let cred_path = dir.path().join("cred");
@@ -98,45 +135,40 @@ async fn channel_irc_conforms_to_the_shared_protocol_suite() {
         .spawn()
         .expect("failed to spawn kubeclaw-channel-irc");
 
-    let start = Instant::now();
     let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
     ergo.complete_registration(&["#kubeclaw"]).await;
-
-    // Message A -- triggers the harness's forced mid-turn drop (check 5).
-    ergo.write_line(
-        "@msgid=conf-a;account=alice :alice!a@h PRIVMSG #kubeclaw :kubeclaw: message A",
-    )
-    .await;
-
-    tokio::time::sleep(SECOND_MESSAGE_DELAY).await;
-
-    // Message B -- a fresh idempotency key, delivered after the gRPC link
-    // has had time to reconnect and re-register.
-    ergo.write_line("@msgid=conf-b :nobody!n@h PRIVMSG #kubeclaw :kubeclaw: message B")
-        .await;
-
-    // The harness echoes "echo: <text>" back for message B's turn (its own
-    // reply logic, not this adapter's) -- message A's turn never gets an
-    // OutboundEnd at all (only the forced-drop OutboundStart), so this is
-    // the one and only PRIVMSG reply this test expects.
-    let reply = ergo.read_line_handling_pings().await;
-    assert_eq!(reply, "PRIVMSG #kubeclaw :echo: message B");
-
-    let elapsed = start.elapsed();
-    if elapsed < HOLD_CONNECTION_FOR {
-        tokio::time::sleep(HOLD_CONNECTION_FOR - elapsed).await;
-    }
+    *ergo_conn.lock().await = Some(ergo);
+    ready_tx.send(true).unwrap();
 
     let report = suite
         .await
-        .expect("run_channel_suite_on panicked")
-        .expect("run_channel_suite_on returned an error");
+        .expect("run_channel_suite_with panicked")
+        .expect("run_channel_suite_with returned an error");
 
     let _ = adapter.kill().await;
 
     assert!(
+        replies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "PRIVMSG #kubeclaw :echo: message B"),
+        "message B's reply must reach IRC: {:?}",
+        replies.lock().unwrap()
+    );
+    assert!(
         report.failed.is_empty(),
         "shared conformance suite findings: {:#?}",
         report.failed
+    );
+    // Everything else is decided; the one open check is the one this adapter's transport cannot exercise.
+    assert_eq!(
+        report
+            .undecided
+            .iter()
+            .map(|f| f.check.as_str())
+            .collect::<Vec<_>>(),
+        ["max_message_bytes_respected"],
+        "{report:#?}"
     );
 }

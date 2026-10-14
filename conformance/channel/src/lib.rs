@@ -5,11 +5,24 @@
 //! no agent loop, no LLM client, no turn semantics. It answers exactly one
 //! question — does this adapter speak the wire protocol correctly? — and
 //! answers it against a real counterpart process, not a mock of one.
+//!
+//! How a run goes (docs/channel-adapter-guide.md section 9):
+//! 1. the adapter connects and sends `Register`; the harness answers `Registered`;
+//! 2. the FIRST message the adapter sends is cut off on purpose (the harness replies `OutboundStart`
+//!    and closes the stream), so the adapter must reconnect, re-register and resend that same message
+//!    with the same `idempotency_key`;
+//! 3. a second, fresh message gets a normal reply;
+//! 4. optionally (library only) an oversize message is offered to the adapter.
+//!
+//! A [`Trigger`] callback is how a test (or the CLI) makes the adapter send those messages. The run
+//! returns as soon as every check is decided.
 
 use std::{
     collections::HashSet,
+    future::Future,
     net::SocketAddr,
     pin::Pin,
+    str::FromStr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,11 +30,10 @@ use std::{
 use anyhow::{Context, Result};
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload,
-    channel_service_client::ChannelServiceClient,
     channel_service_server::{ChannelService, ChannelServiceServer},
     coordinator_msg::Payload as CoordinatorPayload,
     AttachmentRef, ChannelMsg, Control, CoordinatorMsg, Error as WireError, Features, Inbound,
-    Link, OutboundChunk, OutboundEnd, OutboundStart,
+    Limits, Link, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Registered,
 };
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
@@ -36,18 +48,30 @@ pub struct Finding {
     pub detail: String,
 }
 
-/// The result of a full conformance run: every check that ran and passed,
-/// and every check that either failed or could not be decided (timeouts
-/// count as failures — see `run_channel_suite`).
+/// The result of a full conformance run.
+///
+/// `failed` holds checks the adapter demonstrably got wrong. `undecided` holds checks the run never
+/// had the evidence to decide; each carries a `needs: ...` message saying what the adapter (or the
+/// test driving it) must do. An undecided check is NOT a pass: [`ConformanceReport::is_conformant`]
+/// requires both lists to be empty.
 #[derive(Debug, Clone, Default)]
 pub struct ConformanceReport {
     pub passed: Vec<String>,
     pub failed: Vec<Finding>,
+    pub undecided: Vec<Finding>,
     /// OPTIONAL advisories (G7): they never make an adapter non-conformant.
     pub warnings: Vec<Finding>,
 }
 
 impl ConformanceReport {
+    pub fn is_conformant(&self) -> bool {
+        self.failed.is_empty() && self.undecided.is_empty()
+    }
+
+    fn is_decided(&self, check: &str) -> bool {
+        self.passed.iter().any(|p| p == check) || self.failed.iter().any(|f| f.check == check)
+    }
+
     fn pass(&mut self, check: &str) {
         // A check may be evaluated more than once across a session (e.g. once
         // per Inbound). Only record it as passed if nothing has already
@@ -66,11 +90,74 @@ impl ConformanceReport {
     }
 
     fn fail(&mut self, check: &str, detail: impl Into<String>) {
+        let detail = detail.into();
         self.passed.retain(|p| p != check);
-        self.failed.push(Finding {
-            check: check.to_string(),
-            detail: detail.into(),
-        });
+        // The same violation observed on every Inbound is one finding, not hundreds.
+        if !self
+            .failed
+            .iter()
+            .any(|f| f.check == check && f.detail == detail)
+        {
+            self.failed.push(Finding {
+                check: check.to_string(),
+                detail,
+            });
+        }
+    }
+}
+
+/// The verification scheme the adapter's channel type declares. Selects the scheme-specific checks
+/// and gates the advisories that only make sense for weak schemes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scheme {
+    #[default]
+    None,
+    AdapterAttested,
+    OidcJwt,
+    SignedWebhook,
+    MatrixEvent,
+}
+
+impl Scheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scheme::None => "none",
+            Scheme::AdapterAttested => "adapter_attested",
+            Scheme::OidcJwt => "oidc_jwt",
+            Scheme::SignedWebhook => "signed_webhook",
+            Scheme::MatrixEvent => "matrix_event",
+        }
+    }
+
+    /// The scheme-specific check this scheme adds to the required set, if any.
+    pub fn scheme_check(self) -> Option<&'static str> {
+        match self {
+            Scheme::OidcJwt => Some(SCHEME_SIGNED_PAYLOAD),
+            Scheme::SignedWebhook => Some(SCHEME_SIGNED_REQUEST),
+            Scheme::MatrixEvent => Some(SCHEME_MATRIX_EVENT),
+            Scheme::None | Scheme::AdapterAttested => None,
+        }
+    }
+
+    /// `attested_fingerprint` is read only on the weak schemes (channel.proto, field 12).
+    pub fn reads_fingerprint(self) -> bool {
+        matches!(self, Scheme::None | Scheme::AdapterAttested)
+    }
+}
+
+impl FromStr for Scheme {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Scheme::None),
+            "adapter_attested" => Ok(Scheme::AdapterAttested),
+            "oidc_jwt" => Ok(Scheme::OidcJwt),
+            "signed_webhook" => Ok(Scheme::SignedWebhook),
+            "matrix_event" => Ok(Scheme::MatrixEvent),
+            other => Err(format!(
+                "unknown scheme {other:?}; expected one of none, adapter_attested, oidc_jwt, signed_webhook, matrix_event"
+            )),
+        }
     }
 }
 
@@ -81,20 +168,27 @@ pub const NATIVE_IDENTITY: &str = "native_identity_unnamespaced";
 /// NOTE: as recorded by this harness, this check only proves the harness's
 /// own reply could still be sent on the gRPC stream -- it is not proof the
 /// adapter rendered anything correctly. See the long comment at its one call
-/// site in `handle_inbound` for why, and
+/// site in `handle_message` for why, and
 /// `conformance/channel/tests/reference_adapter.rs` for where the real
 /// rendering proof (against a concrete adapter's own surface) lives.
 pub const FEATURE_NEGOTIATION: &str = "feature_negotiation_honoured";
+/// Decided only by the forced-drop message being resent, with the same key, exactly once.
 pub const IDEMPOTENCY_DEDUP: &str = "idempotency_dedup";
 pub const RECONNECT_AFTER_DROP: &str = "reconnect_after_drop";
+/// Fails if an Inbound over the declared limit arrives; passes only after the harness offered the
+/// adapter an oversize message (see [`TriggerStep::Oversize`]) and none arrived. Undecided otherwise.
 pub const MAX_MESSAGE_BYTES: &str = "max_message_bytes_respected";
-pub const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
 /// PASSIVE, like `FEATURE_NEGOTIATION`: these two only prove the adapter
 /// SURVIVED a reply whose `OutboundEnd` carried an attachment / consulted link
 /// (the harness could still deliver it, R12). They do NOT prove the adapter
 /// rendered either; that proof is yours, see `tests/reference_adapter.rs`.
 pub const ATTACHMENTS_NEGOTIATION: &str = "attachments_feature_honoured";
 pub const CONSULTED_LINKS_NEGOTIATION: &str = "consulted_links_feature_honoured";
+
+/// Scheme-specific checks (one is added to the required set for its scheme).
+pub const SCHEME_SIGNED_PAYLOAD: &str = "oidc_jwt_signed_payload_present";
+pub const SCHEME_SIGNED_REQUEST: &str = "signed_webhook_signed_request_present";
+pub const SCHEME_MATRIX_EVENT: &str = "matrix_event_id_present";
 
 /// OPTIONAL (not in `ALL_CHECKS`): decided only if the adapter sends a control `Inbound`. An adapter
 /// without cancel support is conformant; one that sends a CANCEL must send it well-formed
@@ -105,6 +199,33 @@ pub const CANCEL_CONTROL: &str = "cancel_control_wellformed";
 /// Pure, so its own unit test pins the rule.
 pub fn cancel_is_wellformed(inb: &Inbound) -> bool {
     inb.control == Control::Cancel as i32 && inb.attachments.is_empty()
+}
+
+/// What `scheme` requires of every `Inbound` (the coordinator refuses the turn otherwise), or
+/// `None` when the Inbound is fine. Pure, so its own unit test pins the rule.
+pub fn scheme_violation(scheme: Scheme, inb: &Inbound) -> Option<String> {
+    match scheme {
+        Scheme::OidcJwt if inb.signed_payload.is_empty() => Some(
+            "an oidc_jwt channel must send the sender's OIDC ID token in Inbound.signed_payload on every Inbound; \
+             it was empty (docs/channel-adapter-guide.md section 8)"
+                .to_string(),
+        ),
+        Scheme::SignedWebhook if inb.signed_request.is_none() => Some(
+            "a signed_webhook channel must send the verbatim signed HTTP request in Inbound.signed_request on every Inbound; \
+             it was absent (docs/channel-adapter-guide.md section 8)"
+                .to_string(),
+        ),
+        Scheme::MatrixEvent
+            if inb.signed_payload.is_empty() || std::str::from_utf8(&inb.signed_payload).is_err() =>
+        {
+            Some(
+                "a matrix_event channel must send the event id (UTF-8) in Inbound.signed_payload on every Inbound; \
+                 it was empty or not valid UTF-8 (docs/channel-adapter-guide.md section 8)"
+                    .to_string(),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// The SHA-256 the harness's fixture attachment names. Not a real blob (the
@@ -171,7 +292,12 @@ pub fn looks_like_phone_number(id: &str) -> bool {
 }
 
 /// Pure verdicts: (passed checks, warnings), each in the order identity, fingerprint, kind. No evidence decides nothing.
-pub fn g7_verdicts(e: &G7Evidence) -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+/// The fingerprint advisory exists only for the schemes that read the field (`none`, `adapter_attested`):
+/// on a strong scheme the coordinator ignores `attested_fingerprint`, so warning about its absence would be noise.
+pub fn g7_verdicts(
+    e: &G7Evidence,
+    scheme: Scheme,
+) -> (Vec<&'static str>, Vec<(&'static str, String)>) {
     let mut passed = Vec::new();
     let mut warns = Vec::new();
     if e.inbounds == 0 {
@@ -189,15 +315,17 @@ pub fn g7_verdicts(e: &G7Evidence) -> (Vec<&'static str>, Vec<(&'static str, Str
             ),
         ));
     }
-    if e.with_fingerprint > 0 {
-        passed.push(ATTESTED_FINGERPRINT);
-    } else {
-        warns.push((
-            ATTESTED_FINGERPRINT,
-            "no Inbound carried attested_fingerprint; without it there is no key-change protection \
-             (docs/channel-adapter-guide.md section 13, item 3)"
-                .to_string(),
-        ));
+    if scheme.reads_fingerprint() {
+        if e.with_fingerprint > 0 {
+            passed.push(ATTESTED_FINGERPRINT);
+        } else {
+            warns.push((
+                ATTESTED_FINGERPRINT,
+                "no Inbound carried attested_fingerprint; without it there is no key-change protection \
+                 (docs/channel-adapter-guide.md section 13, item 3)"
+                    .to_string(),
+            ));
+        }
     }
     if e.kind_unspecified == 0 {
         passed.push(CONVERSATION_KIND_SET);
@@ -214,34 +342,93 @@ pub fn g7_verdicts(e: &G7Evidence) -> (Vec<&'static str>, Vec<(&'static str, Str
     (passed, warns)
 }
 
-const ALL_CHECKS: [&str; 9] = [
+/// The checks every run must decide, for any scheme. (`missing_credential_rejected` is deliberately
+/// not here: it tested this harness's own listener, not the adapter; it is a unit test now.)
+const ALL_CHECKS: [&str; 8] = [
     REGISTER_FIRST,
     NATIVE_IDENTITY,
     FEATURE_NEGOTIATION,
     IDEMPOTENCY_DEDUP,
     RECONNECT_AFTER_DROP,
     MAX_MESSAGE_BYTES,
-    MISSING_CREDENTIAL_REJECTED,
     ATTACHMENTS_NEGOTIATION,
     CONSULTED_LINKS_NEGOTIATION,
 ];
 
-/// Bound on any single wait for a protocol event. A hung adapter fails the
-/// check it stalled on rather than hanging the test suite.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Every check this run must decide for `scheme`.
+pub fn required_checks(scheme: Scheme) -> Vec<&'static str> {
+    let mut v = ALL_CHECKS.to_vec();
+    v.extend(scheme.scheme_check());
+    v
+}
+
+/// Bound on waiting for the first frame of a connection (the `Register`). The ONLY idle cut: once
+/// registered, a session idles until the run ends.
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on how long a re-registration may take after a forced disconnect.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bound on the whole conformance session. Whatever isn't decided by then is
-/// reported as a failure, never silently dropped (see `run_channel_suite`).
-const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after an oversize message was offered the harness waits for it to (wrongly) arrive.
+const OVERSIZE_GRACE: Duration = Duration::from_millis(1500);
+/// Extra time, once everything is decided, to catch a late duplicate of the resent message.
+const DUPLICATE_SETTLE: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(25);
+
+/// How long the run waits for each thing; the CLI is interactive (a person sends the messages).
+#[derive(Clone, Copy, Debug)]
+struct Pacing {
+    /// Overall bound on a run.
+    session: Duration,
+    /// How long to wait for the adapter to do the next thing before prompting / giving up on it.
+    step_grace: Duration,
+    /// How long to idle after the last driver step before ending the run.
+    settle: Duration,
+}
+
+impl Pacing {
+    const AUTOMATED: Pacing = Pacing {
+        session: Duration::from_secs(30),
+        step_grace: Duration::from_secs(3),
+        settle: Duration::from_secs(2),
+    };
+    const INTERACTIVE: Pacing = Pacing {
+        session: Duration::from_secs(120),
+        step_grace: Duration::from_secs(20),
+        settle: Duration::from_secs(10),
+    };
+}
+
+/// What the harness asks the [`Trigger`] to make the adapter do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerStep {
+    /// Send a message. The harness cuts this one off on purpose (forced mid-turn drop).
+    FirstMessage,
+    /// The adapter did not resend the cut-off message by itself after reconnecting: send it again with
+    /// the SAME `idempotency_key`.
+    ResendForcedDrop,
+    /// Send a second, fresh message (new key); the harness replies normally.
+    SecondMessage,
+    /// Offer the adapter a message of at least `min_bytes` bytes (over its declared limit). Return `true`
+    /// only if the adapter was really handed it; a conformant adapter refuses it, so nothing arrives.
+    Oversize { min_bytes: usize },
+}
+
+/// Boxed future returned by a trigger callback.
+pub type TriggerFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+/// The callback the harness invokes to make the adapter send a message. Returns `true` if it did what
+/// the step asked (only [`TriggerStep::Oversize`] depends on the answer).
+pub type Trigger = Box<dyn FnMut(TriggerStep) -> TriggerFuture + Send>;
 
 #[derive(Default)]
 struct SessionState {
     report: ConformanceReport,
+    scheme: Scheme,
     g7: G7Evidence,
-    connections_seen: u32,
+    /// Number of good `Register`s seen across all connections.
+    registrations: u32,
     registered_instance_id: Option<String>,
-    /// Set once, on the very first Inbound of the whole session: the fake
+    /// The `max_message_bytes` the adapter declared at its latest `Register`.
+    max_bytes: u32,
+    /// Set once, on the very first message of the whole session: the fake
     /// coordinator replies with only `OutboundStart` and then closes the
     /// stream, simulating a coordinator crash mid-turn (check 5). The
     /// resulting reconnect must not be mistaken for check 4's duplicate rule,
@@ -249,30 +436,62 @@ struct SessionState {
     forced_drop_done: bool,
     forced_drop_at: Option<Instant>,
     forced_drop_key: Option<String>,
+    /// How many times the forced-drop message's key came back. Exactly once passes the dedup check.
+    forced_drop_resends: u32,
     seen_idempotency_keys: HashSet<String>,
-    /// Set the first time check 5 is decided (pass or fail). Without this,
-    /// every later connection also satisfies `forced_drop_done && conn_no >
-    /// 1` -- including ones caused by nothing more than this harness's own
-    /// per-message CHECK_TIMEOUT closing an otherwise-healthy idle
-    /// connection long after the real reconnect already succeeded. Each of
-    /// those re-evaluations measures elapsed time from the *original* drop,
-    /// which only grows, so a real pass would eventually get overwritten by
-    /// a spurious fail. The check verdict is decided once, from the first
-    /// connection after the drop, and never revisited.
+    /// Messages other than the forced-drop message and its resends.
+    fresh_messages: u32,
+    /// An oversize message was really offered to the adapter (the trigger said so).
+    oversize_offered: bool,
+    /// Set the first time check 5 is decided (pass or fail); never revisited, so a real pass is not
+    /// overwritten by a later, spurious re-evaluation.
     reconnect_verdict_recorded: bool,
+    /// The driver is done issuing steps.
+    driver_done_at: Option<Instant>,
+    /// Nothing more can happen (e.g. the adapter never re-registered): end the run now.
+    abandon: bool,
 }
 
-fn pass_shared(state: &Arc<Mutex<SessionState>>, check: &str) {
-    state.lock().unwrap().report.pass(check);
-}
+type Shared = Arc<Mutex<SessionState>>;
 
-fn fail_shared(state: &Arc<Mutex<SessionState>>, check: &str, detail: impl Into<String>) {
-    state.lock().unwrap().report.fail(check, detail);
+fn all_decided(s: &SessionState) -> bool {
+    required_checks(s.scheme)
+        .iter()
+        .all(|c| s.report.is_decided(c))
 }
 
 fn wrap(payload: CoordinatorPayload) -> CoordinatorMsg {
     CoordinatorMsg {
         payload: Some(payload),
+    }
+}
+
+/// The `Registered` frame a coordinator sends once, right after a good `Register`; reference adapters
+/// only count themselves connected after it. Same fields the coordinator fills in.
+fn registered_frame(instance_id: &str, scheme: Scheme, features: Features) -> CoordinatorMsg {
+    wrap(CoordinatorPayload::Registered(Registered {
+        instance_id: instance_id.to_string(),
+        verification: scheme.as_str().to_string(),
+        effective_features: Some(features),
+        limits: Some(Limits {
+            max_attachment_bytes: 5 * 1024 * 1024,
+            max_pending_per_conversation: 8,
+            outbound_buffer_frames: 256,
+        }),
+        server_version: format!("conformance-{}", env!("CARGO_PKG_VERSION")),
+        config_json: "{}".to_string(),
+    }))
+}
+
+/// A reply `OutboundStart` bound to the Inbound it answers, the way the coordinator binds it.
+fn reply_start(turn_id: &str, inb: &Inbound) -> OutboundStart {
+    OutboundStart {
+        turn_id: turn_id.to_string(),
+        conversation_ref: inb.conversation_ref.clone(),
+        idempotency_key: inb.idempotency_key.clone(),
+        native_message_id: inb.native_message_id.clone(),
+        origin: OutboundOrigin::OriginReply as i32,
+        queued: false,
     }
 }
 
@@ -301,7 +520,7 @@ fn split_into_chunks(text: &str, n: usize) -> Vec<&str> {
 }
 
 pub struct FakeCoordinator {
-    state: Arc<Mutex<SessionState>>,
+    state: Shared,
 }
 
 type SessionStream = Pin<Box<dyn Stream<Item = Result<CoordinatorMsg, Status>> + Send + 'static>>;
@@ -346,20 +565,16 @@ impl ChannelService for FakeCoordinator {
 }
 
 async fn handle_connection(
-    state: Arc<Mutex<SessionState>>,
+    state: Shared,
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
 ) {
-    let conn_no = {
-        let mut s = state.lock().unwrap();
-        s.connections_seen += 1;
-        s.connections_seen
-    };
-
     // Check 1: an adapter sending Inbound before Register is non-conformant.
     // This is checked passively — the harness never induces bad ordering, it
     // just insists the very first message on every connection is a Register.
-    let register = match tokio::time::timeout(CHECK_TIMEOUT, inbound.next()).await {
+    // This wait is the ONLY idle cut: a connection that never says anything is dropped.
+    let conn_no = state.lock().unwrap().registrations + 1;
+    let register = match tokio::time::timeout(REGISTER_TIMEOUT, inbound.next()).await {
         Ok(Some(Ok(ChannelMsg {
             payload: Some(ChannelPayload::Register(r)),
         }))) => r,
@@ -391,37 +606,28 @@ async fn handle_connection(
             fail_shared(
                 &state,
                 REGISTER_FIRST,
-                format!("connection {conn_no}: no message received within {CHECK_TIMEOUT:?}"),
+                format!("connection {conn_no}: no Register received within {REGISTER_TIMEOUT:?}"),
             );
             return;
         }
     };
-    pass_shared(&state, REGISTER_FIRST);
 
-    let declared = register.features.unwrap_or_default();
-    let streaming = register
-        .features
-        .as_ref()
-        .map(|f| f.streaming)
-        .unwrap_or(false);
-    let max_bytes = register
-        .features
-        .as_ref()
-        .map(|f| f.max_message_bytes)
-        .unwrap_or(0);
-
-    // Check 5, verdict half: if this Register follows a forced mid-turn
-    // drop and names the same instance_id, the reconnect succeeded — as
-    // long as it happened inside the budget.
-    {
+    let declared = register.features.clone().unwrap_or_default();
+    let streaming = declared.streaming;
+    let scheme = {
         let mut s = state.lock().unwrap();
+        s.report.pass(REGISTER_FIRST);
+        s.registrations += 1;
+        s.max_bytes = declared.max_message_bytes;
+        // Check 5, verdict half: if this Register follows a forced mid-turn
+        // drop and names the same instance_id, the reconnect succeeded — as
+        // long as it happened inside the budget.
         if s.forced_drop_done
             && !s.reconnect_verdict_recorded
-            && conn_no > 1
+            && s.registrations > 1
             && s.registered_instance_id.as_deref() == Some(register.instance_id.as_str())
         {
-            let elapsed = s.forced_drop_at.map(|t| t.elapsed());
-            match elapsed {
+            match s.forced_drop_at.map(|t| t.elapsed()) {
                 Some(e) if e <= RECONNECT_TIMEOUT => {
                     s.reconnect_verdict_recorded = true;
                     s.report.pass(RECONNECT_AFTER_DROP);
@@ -439,21 +645,32 @@ async fn handle_connection(
             }
         }
         s.registered_instance_id = Some(register.instance_id.clone());
-    }
+        s.scheme
+    };
 
-    loop {
-        let msg = match tokio::time::timeout(CHECK_TIMEOUT, inbound.next()).await {
-            Ok(Some(Ok(m))) => m,
-            _ => break, // stream closed, errored, or went idle: nothing more to check here
-        };
+    // A coordinator sends `Registered` once, right after a good Register.
+    let _ = tx
+        .send(Ok(registered_frame(
+            &register.instance_id,
+            scheme,
+            declared.clone(),
+        )))
+        .await;
+
+    // No per-message timeout: an idle, healthy session stays open until the run ends.
+    while let Some(Ok(msg)) = inbound.next().await {
         let Some(ChannelPayload::Inbound(inb)) = msg.payload else {
             continue; // Ack/Error frames carry nothing this suite checks
         };
-        let should_drop = handle_inbound(&state, &tx, inb, streaming, max_bytes, &declared).await;
+        let should_drop = handle_inbound(&state, &tx, inb, streaming, &declared).await;
         if should_drop {
             break; // deliberate mid-turn disconnect for check 5
         }
     }
+}
+
+fn fail_shared(state: &Shared, check: &str, detail: impl Into<String>) {
+    state.lock().unwrap().report.fail(check, detail);
 }
 
 /// Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix to
@@ -470,7 +687,7 @@ fn is_pre_namespaced(native_identity: &str) -> bool {
 
 /// Check 2 -- applies to EVERY `Inbound`, a CANCEL included (the coordinator derives the cancel's
 /// owner from `native_identity` exactly as for a message).
-fn check_native_identity(state: &Arc<Mutex<SessionState>>, inb: &Inbound) {
+fn check_native_identity(s: &mut SessionState, inb: &Inbound) {
     // The structural defence against v1's spoofable identity bug.
     // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
     // itself; `native_identity` must arrive un-namespaced. An adapter that
@@ -484,8 +701,7 @@ fn check_native_identity(state: &Arc<Mutex<SessionState>>, inb: &Inbound) {
     // (e.g. a Matrix mxid `@user:server`) may legitimately contain either,
     // and is not what spec §4.5 is protecting against.
     if is_pre_namespaced(&inb.native_identity) {
-        fail_shared(
-            state,
+        s.report.fail(
             NATIVE_IDENTITY,
             format!(
                 "Inbound.native_identity = {:?} already carries the coordinator's own \
@@ -495,48 +711,226 @@ fn check_native_identity(state: &Arc<Mutex<SessionState>>, inb: &Inbound) {
             ),
         );
     } else {
-        pass_shared(state, NATIVE_IDENTITY);
+        s.report.pass(NATIVE_IDENTITY);
     }
 }
 
-/// Runs checks 2, 4 and 6 against one Inbound, replies per check 3's rules,
-/// and returns `true` if this connection must now be force-dropped
-/// (the once-per-session check-5 trigger).
-async fn handle_inbound(
-    state: &Arc<Mutex<SessionState>>,
-    tx: &mpsc::Sender<Result<CoordinatorMsg, Status>>,
-    inb: Inbound,
-    streaming: bool,
-    max_bytes: u32,
-    declared: &Features,
-) -> bool {
-    // G5a: a control Inbound is not a user message: the message checks (size, idempotency,
-    // feature-negotiated reply) do not apply to it, but the identity-prefix check does. Decide its own optional check and
-    // reply like a coordinator with nothing to cancel.
-    if inb.control != 0 {
-        // The identity-prefix rule is not about messages: a CANCEL names its sender the same way.
-        check_native_identity(state, &inb);
-        if cancel_is_wellformed(&inb) {
-            pass_shared(state, CANCEL_CONTROL);
+/// The scheme-specific check, applied to every Inbound (control included).
+fn check_scheme(s: &mut SessionState, inb: &Inbound) {
+    let Some(check) = s.scheme.scheme_check() else {
+        return;
+    };
+    match scheme_violation(s.scheme, inb) {
+        Some(detail) => s.report.fail(check, detail),
+        None => s.report.pass(check),
+    }
+}
+
+/// Records everything a control `Inbound` (a CANCEL) is judged on.
+fn observe_control(s: &mut SessionState, inb: &Inbound) {
+    // The identity-prefix rule is not about messages: a CANCEL names its sender the same way.
+    check_native_identity(s, inb);
+    check_scheme(s, inb);
+    if cancel_is_wellformed(inb) {
+        s.report.pass(CANCEL_CONTROL);
+    } else {
+        s.report.fail(
+            CANCEL_CONTROL,
+            format!(
+                "Inbound.control = {} with {} attachment(s): a CANCEL must be control = \
+                 CONTROL_CANCEL (1) and carry no attachments",
+                inb.control,
+                inb.attachments.len()
+            ),
+        );
+    }
+}
+
+/// Records what a user-message `Inbound` is judged on (identity, scheme, size, idempotency, G7) and
+/// returns `true` if this connection must now be force-dropped (the once-per-session check-5 trigger).
+fn observe_message(s: &mut SessionState, inb: &Inbound) -> bool {
+    check_native_identity(s, inb);
+    check_scheme(s, inb);
+    s.g7.inbounds += 1;
+    if looks_like_phone_number(&inb.native_identity) {
+        s.g7.phone_like += 1;
+    }
+    if !inb.attested_fingerprint.is_empty() {
+        s.g7.with_fingerprint += 1;
+    }
+    if inb.conversation_kind == 0 {
+        s.g7.kind_unspecified += 1;
+    }
+
+    // Check 6: an Inbound over the declared limit is a violation. (Never passing it here: an
+    // adapter that merely never sent one has not shown it enforces anything.)
+    if s.max_bytes > 0 && inb.text.len() as u64 > u64::from(s.max_bytes) {
+        s.report.fail(
+            MAX_MESSAGE_BYTES,
+            format!(
+                "Inbound.text is {} bytes, exceeding the declared max_message_bytes={}",
+                inb.text.len(),
+                s.max_bytes
+            ),
+        );
+    }
+
+    let key = inb.idempotency_key.clone();
+
+    if !s.forced_drop_done {
+        s.forced_drop_done = true;
+        s.forced_drop_at = Some(Instant::now());
+        s.forced_drop_key = Some(key.clone());
+        if key.is_empty() {
+            s.report.fail(
+                IDEMPOTENCY_DEDUP,
+                "the first Inbound carried an empty idempotency_key, so its resend after the forced drop \
+                 cannot be recognised; every Inbound needs a stable, unique key",
+            );
         } else {
-            fail_shared(
-                state,
-                CANCEL_CONTROL,
+            s.seen_idempotency_keys.insert(key);
+        }
+        return true;
+    }
+
+    // Check 4. The forced-drop message's own resend is expected exactly once; any other repeat is a
+    // violation. A fresh key proves nothing about dedup, so it never passes the check.
+    if !key.is_empty() && s.forced_drop_key.as_deref() == Some(key.as_str()) {
+        s.forced_drop_resends += 1;
+        if s.forced_drop_resends == 1 {
+            s.report.pass(IDEMPOTENCY_DEDUP);
+        } else {
+            s.report.fail(
+                IDEMPOTENCY_DEDUP,
                 format!(
-                    "Inbound.control = {} with {} attachment(s): a CANCEL must be control = \
-                     CONTROL_CANCEL (1) and carry no attachments",
-                    inb.control,
-                    inb.attachments.len()
+                    "idempotency_key={key:?} (the message cut off by the forced drop) reached the harness {} times; \
+                     it must be resent exactly once",
+                    s.forced_drop_resends
                 ),
             );
         }
+    } else {
+        s.fresh_messages += 1;
+        if !key.is_empty() && !s.seen_idempotency_keys.insert(key.clone()) {
+            s.report.fail(
+                IDEMPOTENCY_DEDUP,
+                format!(
+                    "idempotency_key={key:?} produced a second Inbound with no intervening \
+                     forced disconnect for that key"
+                ),
+            );
+        }
+    }
+    false
+}
+
+/// What a check that was never decided needs, so the adapter author (or test) knows what to do.
+pub fn needs_message(check: &str, scheme: Scheme, max_bytes: u32, registered: bool) -> String {
+    let n = match check {
+        REGISTER_FIRST => "needs: your adapter to connect to this harness (KUBECLAW_COORDINATOR_ADDR) and send Register as the first frame of the stream".to_string(),
+        NATIVE_IDENTITY => "needs: at least one Inbound from your adapter; send a message through it".to_string(),
+        FEATURE_NEGOTIATION | ATTACHMENTS_NEGOTIATION | CONSULTED_LINKS_NEGOTIATION => {
+            "needs: a message after the forced drop: the FIRST message you send is cut off on purpose, so send a second one (or let the first be resent) and keep the stream open to receive the reply".to_string()
+        }
+        IDEMPOTENCY_DEDUP => "needs: send a first message (it is cut off mid-turn on purpose), then your adapter must reconnect, re-Register and resend that same message with the same idempotency_key exactly once".to_string(),
+        RECONNECT_AFTER_DROP => format!(
+            "needs: send a first message (it triggers the forced drop), then your adapter must reconnect and send Register again with the same instance_id within {RECONNECT_TIMEOUT:?}"
+        ),
+        MAX_MESSAGE_BYTES => {
+            if registered && max_bytes == 0 {
+                "needs: a declared limit: Register.features.max_message_bytes is 0, so there is nothing to test; declare your real limit".to_string()
+            } else {
+                "needs: an oversize message (longer than your declared max_message_bytes) offered to your adapter; a conformant adapter refuses it, so this harness can only decide the check when its trigger sends one (TriggerStep::Oversize) and none arrives; the CLI cannot, so this stays undecided there".to_string()
+            }
+        }
+        SCHEME_SIGNED_PAYLOAD | SCHEME_SIGNED_REQUEST | SCHEME_MATRIX_EVENT => format!(
+            "needs: at least one Inbound from your {} adapter, carrying its verification material",
+            scheme.as_str()
+        ),
+        other => format!("needs: evidence for {other}"),
+    };
+    n
+}
+
+/// Passes `max_message_bytes_respected` once an oversize message was offered and (the grace having
+/// elapsed) none arrived; an arrival earlier already failed it, and a later one still will.
+fn decide_oversize(s: &mut SessionState) {
+    if s.oversize_offered && s.max_bytes > 0 && !s.report.is_decided(MAX_MESSAGE_BYTES) {
+        s.report.pass(MAX_MESSAGE_BYTES);
+    }
+}
+
+/// Produces the final report from what the session observed: decides the checks that are decided by
+/// the ABSENCE of an event (resend, reconnect), computes the advisories, and lists the rest as
+/// undecided with a `needs:` message.
+fn finalize(s: &SessionState) -> ConformanceReport {
+    let mut report = s.report.clone();
+
+    // Reconnect: the forced drop happened, a re-Register never came within the budget.
+    if s.forced_drop_done
+        && !report.is_decided(RECONNECT_AFTER_DROP)
+        && s.forced_drop_at
+            .is_some_and(|t| t.elapsed() > RECONNECT_TIMEOUT)
+    {
+        report.fail(
+            RECONNECT_AFTER_DROP,
+            format!(
+                "the adapter did not re-register within {RECONNECT_TIMEOUT:?} of the forced drop"
+            ),
+        );
+    }
+    // Dedup: the cut-off message must come back, with its key, exactly once.
+    if s.forced_drop_done && s.forced_drop_resends == 0 && !report.is_decided(IDEMPOTENCY_DEDUP) {
+        report.fail(
+            IDEMPOTENCY_DEDUP,
+            format!(
+                "the forced-drop message (idempotency_key={:?}) was never resent after the reconnect; an adapter replays its \
+                 unacknowledged messages with the same keys (docs/channel-adapter-guide.md section 9)",
+                s.forced_drop_key.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    // Max bytes: pass only once an oversize message was offered and none arrived.
+    if s.oversize_offered && s.max_bytes > 0 && !report.is_decided(MAX_MESSAGE_BYTES) {
+        report.pass(MAX_MESSAGE_BYTES);
+    }
+
+    let (g7_passed, g7_warns) = g7_verdicts(&s.g7, s.scheme);
+    for p in g7_passed {
+        report.pass(p);
+    }
+    for (c, d) in g7_warns {
+        report.warn(c, d);
+    }
+    for check in required_checks(s.scheme) {
+        if !report.is_decided(check) {
+            report.undecided.push(Finding {
+                check: check.to_string(),
+                detail: needs_message(check, s.scheme, s.max_bytes, s.registrations > 0),
+            });
+        }
+    }
+    report
+}
+
+/// Replies per the harness's rules and returns `true` if this connection must now be force-dropped.
+async fn handle_inbound(
+    state: &Shared,
+    tx: &mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    inb: Inbound,
+    streaming: bool,
+    declared: &Features,
+) -> bool {
+    // G5a: a control Inbound is not a user message: the message checks (size, idempotency,
+    // feature-negotiated reply) do not apply to it. Decide its own optional check and
+    // reply like a coordinator with nothing to cancel.
+    if inb.control != 0 {
+        observe_control(&mut state.lock().unwrap(), &inb);
         let turn_id = uuid::Uuid::new_v4().to_string();
         let _ = tx
-            .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
-                turn_id: turn_id.clone(),
-                conversation_ref: inb.conversation_ref.clone(),
-                ..Default::default()
-            }))))
+            .send(Ok(wrap(CoordinatorPayload::OutboundStart(reply_start(
+                &turn_id, &inb,
+            )))))
             .await;
         let _ = tx
             .send(Ok(wrap(CoordinatorPayload::OutboundEnd(OutboundEnd {
@@ -553,78 +947,13 @@ async fn handle_inbound(
         return false;
     }
 
-    check_native_identity(state, &inb);
-    {
-        let mut st = state.lock().unwrap();
-        st.g7.inbounds += 1;
-        if looks_like_phone_number(&inb.native_identity) {
-            st.g7.phone_like += 1;
-        }
-        if !inb.attested_fingerprint.is_empty() {
-            st.g7.with_fingerprint += 1;
-        }
-        if inb.conversation_kind == 0 {
-            st.g7.kind_unspecified += 1;
-        }
-    }
-
-    // Check 6.
-    if max_bytes > 0 && inb.text.len() as u32 > max_bytes {
-        fail_shared(
-            state,
-            MAX_MESSAGE_BYTES,
-            format!(
-                "Inbound.text is {} bytes, exceeding the declared max_message_bytes={}",
-                inb.text.len(),
-                max_bytes
-            ),
-        );
-    } else {
-        pass_shared(state, MAX_MESSAGE_BYTES);
-    }
-
-    let key = inb.idempotency_key.clone();
-
-    let force_drop = {
-        let mut s = state.lock().unwrap();
-        if !s.forced_drop_done {
-            s.forced_drop_done = true;
-            s.forced_drop_at = Some(Instant::now());
-            s.forced_drop_key = Some(key.clone());
-            true
-        } else {
-            false
-        }
-    };
-
-    // Check 4. The forced-drop turn's own, expected resend is not a
-    // violation — it is consumed exactly once. Any other repeat is.
-    if !force_drop && !key.is_empty() {
-        let mut s = state.lock().unwrap();
-        let is_expected_resend = s.forced_drop_key.as_deref() == Some(key.as_str());
-        if is_expected_resend {
-            s.forced_drop_key = None;
-            s.report.pass(IDEMPOTENCY_DEDUP);
-        } else if s.seen_idempotency_keys.insert(key.clone()) {
-            s.report.pass(IDEMPOTENCY_DEDUP);
-        } else {
-            s.report.fail(
-                IDEMPOTENCY_DEDUP,
-                format!(
-                    "idempotency_key={key:?} produced a second Inbound with no intervening \
-                     forced disconnect for that key"
-                ),
-            );
-        }
-    }
-
+    let force_drop = observe_message(&mut state.lock().unwrap(), &inb);
     if force_drop {
         let _ = tx
-            .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
-                turn_id: "conformance-forced-drop".to_string(),
-                conversation_ref: inb.conversation_ref.clone(),
-                ..Default::default()
-            }))))
+            .send(Ok(wrap(CoordinatorPayload::OutboundStart(reply_start(
+                "conformance-forced-drop",
+                &inb,
+            )))))
             .await;
         return true;
     }
@@ -660,16 +989,11 @@ async fn handle_inbound(
     // (`RegistryOutboundSink::send_start`, `crates/coordinator/src/channel/
     // sink.rs`, called for every turn regardless of the `streaming` feature
     // an adapter declared at Register -- only `OutboundChunk` is gated on
-    // that). Fix round 3, item 3: this harness previously sent a bare
-    // `OutboundEnd` for a non-streaming reply, which no real adapter (that
-    // correctly relies on `OutboundStart` to learn a turn's room, per
-    // channel-matrix's `TurnRooms`) could ever route a reply from.
+    // that), and bound to the Inbound by its idempotency_key.
     ok &= tx
-        .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
-            turn_id: turn_id.clone(),
-            conversation_ref: inb.conversation_ref.clone(),
-            ..Default::default()
-        }))))
+        .send(Ok(wrap(CoordinatorPayload::OutboundStart(reply_start(
+            &turn_id, &inb,
+        )))))
         .await
         .is_ok();
     if streaming {
@@ -695,18 +1019,18 @@ async fn handle_inbound(
         .await
         .is_ok();
 
+    let mut s = state.lock().unwrap();
     if ok {
-        pass_shared(state, FEATURE_NEGOTIATION);
-        pass_shared(state, ATTACHMENTS_NEGOTIATION);
-        pass_shared(state, CONSULTED_LINKS_NEGOTIATION);
+        s.report.pass(FEATURE_NEGOTIATION);
+        s.report.pass(ATTACHMENTS_NEGOTIATION);
+        s.report.pass(CONSULTED_LINKS_NEGOTIATION);
     } else {
         for check in [
             FEATURE_NEGOTIATION,
             ATTACHMENTS_NEGOTIATION,
             CONSULTED_LINKS_NEGOTIATION,
         ] {
-            fail_shared(
-                state,
+            s.report.fail(
                 check,
                 "the coordinator->channel stream closed while delivering the reply",
             );
@@ -715,43 +1039,60 @@ async fn handle_inbound(
     false
 }
 
-/// Spec §3.3 self-check: a Session call with no credential metadata at all
-/// must be rejected. This does not depend on the adapter under test — the
-/// harness dials its own listener to prove its own enforcement holds.
-async fn check_missing_credential_rejected(state: &Arc<Mutex<SessionState>>, addr: SocketAddr) {
-    let url = format!("http://{addr}");
-    let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
-        // `connect` here is tonic's client CONSTRUCTOR; `session` is the rpc.
-        // The rpc is not named Connect precisely because these would collide.
-        let mut client = ChannelServiceClient::connect(url)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let (_tx, rx) = mpsc::channel::<ChannelMsg>(1);
-        client.session(ReceiverStream::new(rx)).await
-    })
-    .await;
-
-    let mut s = state.lock().unwrap();
-    match outcome {
-        Ok(Ok(_)) => s.report.fail(
-            MISSING_CREDENTIAL_REJECTED,
-            "server accepted a Session stream with no x-kubeclaw-channel-credential metadata",
-        ),
-        Ok(Err(status)) if status.code() == tonic::Code::Unauthenticated => {
-            s.report.pass(MISSING_CREDENTIAL_REJECTED)
+/// Polls `pred` against the session state until it holds or `timeout` passes.
+async fn wait_for(state: &Shared, timeout: Duration, pred: impl Fn(&SessionState) -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pred(&state.lock().unwrap()) {
+            return true;
         }
-        Ok(Err(status)) => s.report.fail(
-            MISSING_CREDENTIAL_REJECTED,
-            format!(
-                "expected Unauthenticated, got {:?}: {}",
-                status.code(),
-                status.message()
-            ),
-        ),
-        Err(_) => s.report.fail(
-            MISSING_CREDENTIAL_REJECTED,
-            format!("no response within {CHECK_TIMEOUT:?}"),
-        ),
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Walks the adapter through the run: first message (cut off), reconnect, resend, second message,
+/// oversize offer. Every wait is bounded; whatever it cannot get stays undecided in the report.
+async fn drive(state: Shared, trigger: Trigger, pacing: Pacing) {
+    drive_steps(&state, trigger, pacing).await;
+    state.lock().unwrap().driver_done_at = Some(Instant::now());
+}
+
+async fn drive_steps(state: &Shared, mut trigger: Trigger, pacing: Pacing) {
+    if !wait_for(state, pacing.session, |s| s.registrations >= 1).await {
+        return;
+    }
+    trigger(TriggerStep::FirstMessage).await;
+    if !wait_for(state, pacing.step_grace, |s| s.forced_drop_done).await {
+        return; // the adapter never sent it: the report says what it needs
+    }
+    if !wait_for(state, RECONNECT_TIMEOUT + Duration::from_millis(500), |s| {
+        s.registrations >= 2
+    })
+    .await
+    {
+        state.lock().unwrap().abandon = true; // nothing else can be exercised without a session
+        return;
+    }
+    if !wait_for(state, pacing.step_grace, |s| s.forced_drop_resends >= 1).await {
+        trigger(TriggerStep::ResendForcedDrop).await;
+        wait_for(state, pacing.step_grace, |s| s.forced_drop_resends >= 1).await;
+    }
+    trigger(TriggerStep::SecondMessage).await;
+    wait_for(state, pacing.step_grace, |s| s.fresh_messages >= 1).await;
+    let max = state.lock().unwrap().max_bytes;
+    if max > 0
+        && trigger(TriggerStep::Oversize {
+            min_bytes: max as usize + 1,
+        })
+        .await
+    {
+        state.lock().unwrap().oversize_offered = true;
+        tokio::time::sleep(OVERSIZE_GRACE).await;
+        // The grace has elapsed with no oversize Inbound: decide now, so the run can end early.
+        decide_oversize(&mut state.lock().unwrap());
     }
 }
 
@@ -769,25 +1110,64 @@ pub async fn run_channel_suite(bind: SocketAddr) -> Result<ConformanceReport> {
     run_channel_suite_on(listener).await
 }
 
-/// Starts a fake coordinator on an already-bound listener, runs the suite
-/// against whatever adapter connects, and returns the report.
-///
-/// Takes ownership of the listener rather than a `SocketAddr` to bind
-/// itself: the listener is never closed and rebound by a discovered port
-/// number, so there is no window between "bind to learn the port" and
-/// "bind again to actually serve" for a concurrently running suite to
-/// steal it. `run_channel_suite` above is the sugar over this for callers
-/// who don't care which port they get.
-///
-/// A harness that cannot determine an answer must report failure, not
-/// success: at the end of the fixed session window, any of the seven checks
-/// that never saw enough traffic to be decided is recorded as a failure
-/// naming the timeout, not silently omitted and not counted as a pass.
+/// Starts a fake coordinator on an already-bound listener, with no trigger (the adapter sends its own
+/// messages) and the `none` scheme. A thin wrapper over [`run_channel_suite_with`]'s engine.
 pub async fn run_channel_suite_on(listener: tokio::net::TcpListener) -> Result<ConformanceReport> {
-    let addr = listener
+    run_inner(listener, Scheme::None, None, Pacing::AUTOMATED).await
+}
+
+/// The preferred entry point: runs the suite for `scheme` on an already-bound listener and calls
+/// `trigger` whenever it needs the adapter to send something (see [`TriggerStep`]; as many times as
+/// needed). Returns as soon as every check is decided, not after a fixed window.
+///
+/// Takes ownership of the listener rather than a `SocketAddr` to bind itself: the listener is never
+/// closed and rebound by a discovered port number, so there is no window for a concurrently running
+/// suite to steal the port.
+///
+/// A harness that cannot determine an answer must not report success: a check the run never had the
+/// evidence for is listed in `ConformanceReport::undecided` with a `needs: ...` message, and the
+/// ones that are decided by an event NOT happening (the resend, the reconnect) fail instead.
+pub async fn run_channel_suite_with<F, Fut>(
+    listener: tokio::net::TcpListener,
+    scheme: Scheme,
+    mut trigger: F,
+) -> Result<ConformanceReport>
+where
+    F: FnMut(TriggerStep) -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    let boxed: Trigger = Box::new(move |step| Box::pin(trigger(step)));
+    run_inner(listener, scheme, Some(boxed), Pacing::AUTOMATED).await
+}
+
+/// The CLI's entry point: like [`run_channel_suite_with`] but paced for a person (or a slow script) who
+/// sends the messages: longer waits, and a 2-minute overall bound.
+pub async fn run_channel_suite_interactive<F, Fut>(
+    listener: tokio::net::TcpListener,
+    scheme: Scheme,
+    mut trigger: F,
+) -> Result<ConformanceReport>
+where
+    F: FnMut(TriggerStep) -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    let boxed: Trigger = Box::new(move |step| Box::pin(trigger(step)));
+    run_inner(listener, scheme, Some(boxed), Pacing::INTERACTIVE).await
+}
+
+async fn run_inner(
+    listener: tokio::net::TcpListener,
+    scheme: Scheme,
+    trigger: Option<Trigger>,
+    pacing: Pacing,
+) -> Result<ConformanceReport> {
+    listener
         .local_addr()
         .context("bound listener has no local addr")?;
-    let state = Arc::new(Mutex::new(SessionState::default()));
+    let state = Arc::new(Mutex::new(SessionState {
+        scheme,
+        ..Default::default()
+    }));
     let svc = FakeCoordinator {
         state: state.clone(),
     };
@@ -797,38 +1177,75 @@ pub async fn run_channel_suite_on(listener: tokio::net::TcpListener) -> Result<C
             .add_service(ChannelServiceServer::new(svc))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
+    let has_driver = trigger.is_some();
+    let driver = trigger.map(|t| tokio::spawn(drive(state.clone(), t, pacing)));
 
-    check_missing_credential_rejected(&state, addr).await;
-
-    tokio::time::sleep(SESSION_TIMEOUT).await;
-    server.abort();
-
-    let mut report = state.lock().unwrap().report.clone();
-    let (g7_passed, g7_warns) = g7_verdicts(&state.lock().unwrap().g7);
-    for p in g7_passed {
-        report.pass(p);
-    }
-    for (c, d) in g7_warns {
-        report.warn(c, d);
-    }
-    for check in ALL_CHECKS {
-        let decided = report.passed.iter().any(|p| p == check)
-            || report.failed.iter().any(|f| f.check == check);
-        if !decided {
-            report.failed.push(Finding {
-                check: check.to_string(),
-                detail: format!(
-                    "no evidence observed before the {SESSION_TIMEOUT:?} session timeout"
-                ),
-            });
+    let start = Instant::now();
+    let mut decided_since: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(POLL).await;
+        let s = state.lock().unwrap();
+        if s.abandon || start.elapsed() >= pacing.session {
+            break;
+        }
+        // Everything decided: linger briefly to catch a late duplicate of the resent message.
+        if all_decided(&s) {
+            if decided_since.get_or_insert_with(Instant::now).elapsed() >= DUPLICATE_SETTLE {
+                break;
+            }
+        } else {
+            decided_since = None;
+        }
+        // The driver has nothing more to ask for; give stragglers `settle` and finish.
+        if has_driver
+            && s.driver_done_at
+                .is_some_and(|t| t.elapsed() >= pacing.settle)
+        {
+            break;
         }
     }
-    Ok(report)
+    server.abort();
+    if let Some(d) = driver {
+        d.abort();
+    }
+    let s = state.lock().unwrap();
+    Ok(finalize(&s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
+
+    fn msg(key: &str) -> Inbound {
+        Inbound {
+            conversation_ref: "C".into(),
+            native_identity: "U1".into(),
+            text: "hi".into(),
+            idempotency_key: key.into(),
+            conversation_kind: 1,
+            ..Default::default()
+        }
+    }
+
+    fn state(scheme: Scheme) -> SessionState {
+        SessionState {
+            scheme,
+            registrations: 1,
+            max_bytes: 100,
+            ..Default::default()
+        }
+    }
+
+    fn passed(r: &ConformanceReport, c: &str) -> bool {
+        r.passed.iter().any(|p| p == c)
+    }
+    fn failed(r: &ConformanceReport, c: &str) -> bool {
+        r.failed.iter().any(|f| f.check == c)
+    }
+    fn undecided<'a>(r: &'a ConformanceReport, c: &str) -> Option<&'a Finding> {
+        r.undecided.iter().find(|f| f.check == c)
+    }
 
     #[test]
     fn a_cancel_is_wellformed_only_as_control_one_without_attachments() {
@@ -884,7 +1301,7 @@ mod tests {
             with_fingerprint: 3,
             kind_unspecified: 0,
         };
-        let (passed, warns) = g7_verdicts(&good);
+        let (passed, warns) = g7_verdicts(&good, Scheme::None);
         assert_eq!(
             passed,
             [
@@ -900,7 +1317,7 @@ mod tests {
             with_fingerprint: 0,
             kind_unspecified: 3,
         };
-        let (passed, warns) = g7_verdicts(&sloppy);
+        let (passed, warns) = g7_verdicts(&sloppy, Scheme::AdapterAttested);
         assert!(passed.is_empty());
         assert_eq!(
             warns.iter().map(|w| w.0).collect::<Vec<_>>(),
@@ -911,18 +1328,46 @@ mod tests {
             ]
         );
         // No evidence at all decides nothing.
-        assert_eq!(g7_verdicts(&G7Evidence::default()), (vec![], vec![]));
+        assert_eq!(
+            g7_verdicts(&G7Evidence::default(), Scheme::None),
+            (vec![], vec![])
+        );
         let mixed = G7Evidence {
             inbounds: 4,
             phone_like: 0,
             with_fingerprint: 1,
             kind_unspecified: 1,
         };
-        let (passed, warns) = g7_verdicts(&mixed);
+        let (passed, warns) = g7_verdicts(&mixed, Scheme::None);
         assert!(
             passed.contains(&ATTESTED_FINGERPRINT)
                 && warns.iter().any(|w| w.0 == CONVERSATION_KIND_SET)
         );
+    }
+
+    #[test]
+    fn the_fingerprint_advisory_is_suppressed_on_strong_schemes_and_kept_on_weak_ones() {
+        let no_fingerprint = G7Evidence {
+            inbounds: 2,
+            phone_like: 0,
+            with_fingerprint: 0,
+            kind_unspecified: 0,
+        };
+        for scheme in [Scheme::OidcJwt, Scheme::SignedWebhook, Scheme::MatrixEvent] {
+            let (passed, warns) = g7_verdicts(&no_fingerprint, scheme);
+            assert!(
+                !warns.iter().any(|w| w.0 == ATTESTED_FINGERPRINT)
+                    && !passed.contains(&ATTESTED_FINGERPRINT),
+                "{scheme:?} ignores attested_fingerprint, so neither a warning nor a pass"
+            );
+        }
+        for scheme in [Scheme::None, Scheme::AdapterAttested] {
+            let (_, warns) = g7_verdicts(&no_fingerprint, scheme);
+            assert!(
+                warns.iter().any(|w| w.0 == ATTESTED_FINGERPRINT),
+                "{scheme:?}"
+            );
+        }
     }
 
     #[test]
@@ -939,6 +1384,407 @@ mod tests {
         assert!(!is_pre_namespaced("some/path-shaped-id"));
         // "channel" without the colon is not the forbidden prefix either.
         assert!(!is_pre_namespaced("channel-U1"));
+    }
+
+    #[test]
+    fn schemes_parse_from_their_cli_names_and_reject_anything_else() {
+        for s in [
+            Scheme::None,
+            Scheme::AdapterAttested,
+            Scheme::OidcJwt,
+            Scheme::SignedWebhook,
+            Scheme::MatrixEvent,
+        ] {
+            assert_eq!(s.as_str().parse::<Scheme>(), Ok(s));
+        }
+        assert!("oidc".parse::<Scheme>().is_err());
+        assert_eq!(Scheme::default(), Scheme::None);
+    }
+
+    #[test]
+    fn the_oidc_jwt_scheme_check_fails_without_a_signed_payload_and_passes_with_one() {
+        let mut s = state(Scheme::OidcJwt);
+        observe_message(&mut s, &msg("k0")); // no signed_payload
+        assert!(failed(&s.report, SCHEME_SIGNED_PAYLOAD));
+        assert!(finalize(&s)
+            .failed
+            .iter()
+            .any(|f| f.detail.contains("signed_payload")));
+
+        let mut s = state(Scheme::OidcJwt);
+        observe_message(
+            &mut s,
+            &Inbound {
+                signed_payload: b"eyJ.token".to_vec(),
+                ..msg("k0")
+            },
+        );
+        assert!(passed(&s.report, SCHEME_SIGNED_PAYLOAD));
+        // ...and one unsigned Inbound later still fails it for good.
+        observe_message(&mut s, &msg("k1"));
+        assert!(failed(&s.report, SCHEME_SIGNED_PAYLOAD));
+        assert!(!passed(&s.report, SCHEME_SIGNED_PAYLOAD));
+    }
+
+    #[test]
+    fn the_signed_webhook_and_matrix_event_scheme_checks_apply_their_own_rule() {
+        let signed = Inbound {
+            signed_request: Some(Default::default()),
+            ..msg("k")
+        };
+        assert!(scheme_violation(Scheme::SignedWebhook, &msg("k")).is_some());
+        assert!(scheme_violation(Scheme::SignedWebhook, &signed).is_none());
+        let event = Inbound {
+            signed_payload: b"$event:example.org".to_vec(),
+            ..msg("k")
+        };
+        assert!(scheme_violation(Scheme::MatrixEvent, &msg("k")).is_some());
+        assert!(scheme_violation(Scheme::MatrixEvent, &event).is_none());
+        assert!(scheme_violation(
+            Scheme::MatrixEvent,
+            &Inbound {
+                signed_payload: vec![0xff, 0xfe],
+                ..msg("k")
+            }
+        )
+        .is_some());
+        // The weak schemes have no scheme check at all.
+        assert!(scheme_violation(Scheme::None, &msg("k")).is_none());
+        assert!(scheme_violation(Scheme::AdapterAttested, &msg("k")).is_none());
+        assert!(required_checks(Scheme::OidcJwt).contains(&SCHEME_SIGNED_PAYLOAD));
+        assert!(!required_checks(Scheme::None).contains(&SCHEME_SIGNED_PAYLOAD));
+    }
+
+    #[test]
+    fn the_required_set_is_eight_checks_and_no_longer_includes_the_harness_self_check() {
+        assert_eq!(ALL_CHECKS.len(), 8);
+        assert!(!ALL_CHECKS.contains(&"missing_credential_rejected"));
+        assert_eq!(required_checks(Scheme::None).len(), 8);
+        assert_eq!(required_checks(Scheme::MatrixEvent).len(), 9);
+    }
+
+    #[test]
+    fn dedup_fails_when_the_forced_drop_message_is_never_resent() {
+        let mut s = state(Scheme::None);
+        assert!(
+            observe_message(&mut s, &msg("first")),
+            "first message is cut off"
+        );
+        // A fresh key is NOT evidence of dedup (it used to pass the check vacuously).
+        assert!(!observe_message(&mut s, &msg("second")));
+        assert!(!passed(&s.report, IDEMPOTENCY_DEDUP));
+        let r = finalize(&s);
+        let f = r
+            .failed
+            .iter()
+            .find(|f| f.check == IDEMPOTENCY_DEDUP)
+            .expect("dedup must fail");
+        assert!(f.detail.contains("never resent") && f.detail.contains("first"));
+    }
+
+    #[test]
+    fn dedup_passes_only_when_the_forced_drop_key_is_resent_exactly_once() {
+        let mut s = state(Scheme::None);
+        observe_message(&mut s, &msg("first"));
+        observe_message(&mut s, &msg("first"));
+        assert!(passed(&finalize(&s), IDEMPOTENCY_DEDUP));
+        // A second resend is a duplicate delivery and flips it to a failure.
+        observe_message(&mut s, &msg("first"));
+        let r = finalize(&s);
+        assert!(failed(&r, IDEMPOTENCY_DEDUP) && !passed(&r, IDEMPOTENCY_DEDUP));
+        // A repeated fresh key fails too.
+        let mut s = state(Scheme::None);
+        observe_message(&mut s, &msg("first"));
+        observe_message(&mut s, &msg("first"));
+        observe_message(&mut s, &msg("b"));
+        observe_message(&mut s, &msg("b"));
+        assert!(failed(&finalize(&s), IDEMPOTENCY_DEDUP));
+        // No message at all: undecided, with a needs message, not failed.
+        let r = finalize(&state(Scheme::None));
+        let u = undecided(&r, IDEMPOTENCY_DEDUP).expect("undecided");
+        assert!(u.detail.starts_with("needs:") && u.detail.contains("idempotency_key"));
+        assert!(!failed(&r, IDEMPOTENCY_DEDUP));
+    }
+
+    #[test]
+    fn max_message_bytes_is_undecided_with_a_zero_limit_or_no_oversize_evidence() {
+        // Limit 0: nothing to test, whatever arrives.
+        let mut s = state(Scheme::None);
+        s.max_bytes = 0;
+        observe_message(&mut s, &msg("a"));
+        let r = finalize(&s);
+        let u = undecided(&r, MAX_MESSAGE_BYTES).expect("undecided at limit 0");
+        assert!(u.detail.starts_with("needs:") && u.detail.contains("max_message_bytes is 0"));
+        assert!(!passed(&r, MAX_MESSAGE_BYTES));
+
+        // A limit but an oversize message never offered: still undecided (no longer a vacuous pass).
+        let mut s = state(Scheme::None);
+        observe_message(&mut s, &msg("a"));
+        let r = finalize(&s);
+        let u = undecided(&r, MAX_MESSAGE_BYTES).expect("undecided without oversize evidence");
+        assert!(u.detail.contains("oversize"));
+
+        // Offered and nothing over the limit arrived: pass.
+        let mut s = state(Scheme::None);
+        observe_message(&mut s, &msg("a"));
+        s.oversize_offered = true;
+        assert!(passed(&finalize(&s), MAX_MESSAGE_BYTES));
+
+        // An oversize Inbound arriving: fail.
+        let mut s = state(Scheme::None);
+        s.oversize_offered = true;
+        observe_message(
+            &mut s,
+            &Inbound {
+                text: "x".repeat(101),
+                ..msg("a")
+            },
+        );
+        assert!(failed(&finalize(&s), MAX_MESSAGE_BYTES));
+    }
+
+    #[test]
+    fn every_undecided_check_names_what_it_needs() {
+        let r = finalize(&SessionState {
+            scheme: Scheme::MatrixEvent,
+            ..Default::default()
+        });
+        assert_eq!(
+            r.undecided.len(),
+            required_checks(Scheme::MatrixEvent).len()
+        );
+        for f in &r.undecided {
+            assert!(f.detail.starts_with("needs: "), "{f:?}");
+        }
+        let details: HashSet<_> = r.undecided.iter().map(|f| f.detail.as_str()).collect();
+        assert!(
+            details.len() >= 6,
+            "messages are specific, not one shared text: {details:?}"
+        );
+        assert!(!r.is_conformant());
+    }
+
+    #[test]
+    fn the_run_is_finished_as_soon_as_every_required_check_is_decided() {
+        let mut s = state(Scheme::None);
+        assert!(!all_decided(&s));
+        s.report.pass(REGISTER_FIRST);
+        observe_message(&mut s, &msg("first"));
+        observe_message(&mut s, &msg("first"));
+        s.report.pass(FEATURE_NEGOTIATION);
+        s.report.pass(ATTACHMENTS_NEGOTIATION);
+        s.report.pass(CONSULTED_LINKS_NEGOTIATION);
+        s.report.pass(RECONNECT_AFTER_DROP);
+        assert!(!all_decided(&s), "max_message_bytes is still open");
+        // The driver's own step decides it once the oversize grace has elapsed.
+        s.oversize_offered = true;
+        decide_oversize(&mut s);
+        assert!(passed(&s.report, MAX_MESSAGE_BYTES));
+        assert!(all_decided(&s));
+        // A scheme check joins the set for its scheme.
+        s.scheme = Scheme::OidcJwt;
+        assert!(!all_decided(&s));
+    }
+
+    #[test]
+    fn a_missing_reconnect_fails_only_after_the_budget_elapses() {
+        let mut s = state(Scheme::None);
+        observe_message(&mut s, &msg("first"));
+        assert!(!failed(&finalize(&s), RECONNECT_AFTER_DROP));
+        s.forced_drop_at = Some(Instant::now() - RECONNECT_TIMEOUT - Duration::from_millis(1));
+        assert!(failed(&finalize(&s), RECONNECT_AFTER_DROP));
+    }
+
+    #[test]
+    fn the_registered_frame_carries_the_scheme_and_the_declared_features() {
+        let f = Features {
+            streaming: true,
+            ..Default::default()
+        };
+        let Some(CoordinatorPayload::Registered(r)) =
+            registered_frame("inst", Scheme::OidcJwt, f.clone()).payload
+        else {
+            panic!("not a Registered frame");
+        };
+        assert_eq!(r.instance_id, "inst");
+        assert_eq!(r.verification, "oidc_jwt");
+        assert_eq!(r.effective_features, Some(f));
+        assert_eq!(r.config_json, "{}");
+        assert!(r.limits.is_some());
+    }
+
+    #[test]
+    fn replies_are_bound_to_the_inbound_by_its_idempotency_key() {
+        let inb = Inbound {
+            native_message_id: "$ev".into(),
+            ..msg("key-1")
+        };
+        let s = reply_start("t", &inb);
+        assert_eq!(s.idempotency_key, "key-1");
+        assert_eq!(s.native_message_id, "$ev");
+        assert_eq!(s.origin, OutboundOrigin::OriginReply as i32);
+    }
+
+    /// The harness's own credential gate (spec §3.3), formerly reported as the
+    /// `missing_credential_rejected` check even though it exercised this listener, not the adapter.
+    #[tokio::test]
+    async fn the_harness_itself_rejects_a_session_with_no_credential_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = FakeCoordinator {
+            state: Arc::new(Mutex::new(SessionState::default())),
+        };
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(ChannelServiceServer::new(svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let (_tx, rx) = mpsc::channel::<ChannelMsg>(1);
+        let err = client
+            .session(ReceiverStream::new(rx))
+            .await
+            .expect_err("no credential must be refused");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Positive control: with the metadata the stream opens.
+        let (_tx2, rx2) = mpsc::channel::<ChannelMsg>(1);
+        let mut req = Request::new(ReceiverStream::new(rx2));
+        req.metadata_mut()
+            .insert("x-kubeclaw-channel-credential", "c".parse().unwrap());
+        assert!(client.session(req).await.is_ok());
+        server.abort();
+    }
+
+    /// A scripted adapter over real gRPC: the whole engine (driver, early return, Registered, resend
+    /// fallback) without a reference adapter process.
+    #[tokio::test]
+    async fn a_scripted_conforming_adapter_is_decided_quickly_through_the_trigger_api() {
+        use kubeclaw_proto::channel::{channel_msg, Register};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, mut cmd_rx) = unbounded_channel::<TriggerStep>();
+        let suite = tokio::spawn(run_channel_suite_with(
+            listener,
+            Scheme::OidcJwt,
+            move |step| {
+                let _ = cmd_tx.send(step);
+                async { false }
+            },
+        ));
+        let adapter = tokio::spawn(async move {
+            let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+            let mut seen_start = false;
+            let mut pending: Vec<Inbound> = vec![];
+            loop {
+                let (tx, rx) = mpsc::channel::<ChannelMsg>(8);
+                let reg = |tx: &mpsc::Sender<ChannelMsg>| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(ChannelMsg {
+                            payload: Some(channel_msg::Payload::Register(Register {
+                                instance_id: "i".into(),
+                                channel_type: "t".into(),
+                                version: "0".into(),
+                                features: Some(Features {
+                                    max_message_bytes: 0,
+                                    ..Default::default()
+                                }),
+                            })),
+                        })
+                        .await
+                        .unwrap();
+                    }
+                };
+                reg(&tx).await;
+                let mut req = Request::new(ReceiverStream::new(rx));
+                req.metadata_mut()
+                    .insert("x-kubeclaw-channel-credential", "c".parse().unwrap());
+                let mut out = client.session(req).await.unwrap().into_inner();
+                // Registered comes first.
+                let first = out.message().await.unwrap().unwrap();
+                assert!(matches!(
+                    first.payload,
+                    Some(CoordinatorPayload::Registered(_))
+                ));
+                for inb in pending.drain(..) {
+                    tx.send(ChannelMsg {
+                        payload: Some(channel_msg::Payload::Inbound(inb)),
+                    })
+                    .await
+                    .unwrap();
+                }
+                let mk = |k: &str| Inbound {
+                    signed_payload: b"jwt".to_vec(),
+                    ..msg(k)
+                };
+                loop {
+                    tokio::select! {
+                        step = cmd_rx.recv() => {
+                            let Some(step) = step else { return };
+                            let k = match step {
+                                TriggerStep::FirstMessage | TriggerStep::ResendForcedDrop => "k1",
+                                TriggerStep::SecondMessage => "k2",
+                                TriggerStep::Oversize { .. } => continue,
+                            };
+                            tx.send(ChannelMsg { payload: Some(channel_msg::Payload::Inbound(mk(k))) }).await.ok();
+                        }
+                        m = out.message() => {
+                            match m {
+                                Ok(Some(f)) => {
+                                    if let Some(CoordinatorPayload::OutboundStart(s)) = f.payload {
+                                        assert!(!s.idempotency_key.is_empty());
+                                        seen_start = true;
+                                    }
+                                }
+                                _ => {
+                                    // dropped mid-turn: reconnect and replay the unacknowledged message.
+                                    if seen_start { pending.push(mk("k1")); }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let started = Instant::now();
+        let report = suite.await.unwrap().unwrap();
+        adapter.abort();
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "must not run the old fixed 30s window: {:?}",
+            started.elapsed()
+        );
+        for c in [
+            REGISTER_FIRST,
+            NATIVE_IDENTITY,
+            FEATURE_NEGOTIATION,
+            IDEMPOTENCY_DEDUP,
+            RECONNECT_AFTER_DROP,
+            SCHEME_SIGNED_PAYLOAD,
+        ] {
+            assert!(passed(&report, c), "{c}: {report:#?}");
+        }
+        assert!(report.failed.is_empty(), "{report:#?}");
+        // limit 0 declared: max bytes is undecided, with its reason.
+        assert!(
+            undecided(&report, MAX_MESSAGE_BYTES).is_some(),
+            "{report:#?}"
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.check == ATTESTED_FINGERPRINT),
+            "no fingerprint advisory under oidc_jwt: {report:#?}"
+        );
     }
 }
 
@@ -970,8 +1816,7 @@ mod rich_tests {
     }
 
     #[test]
-    fn there_are_nine_checks_and_the_new_names_are_stable() {
-        assert_eq!(ALL_CHECKS.len(), 9);
+    fn the_check_names_are_stable() {
         assert_eq!(ATTACHMENTS_NEGOTIATION, "attachments_feature_honoured");
         assert_eq!(
             CONSULTED_LINKS_NEGOTIATION,
