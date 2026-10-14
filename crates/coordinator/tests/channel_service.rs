@@ -3381,3 +3381,52 @@ async fn an_instance_oidc_override_replaces_the_install_wide_verifier_for_that_i
         "the override audience must not be accepted by an instance without that override"
     );
 }
+
+/// A stored override that is malformed (bypassing the PUT schema) fails closed
+/// at turn time: it must NOT fall back to the install-wide verifier, even
+/// though that verifier would accept the token.
+#[tokio::test]
+async fn a_malformed_stored_oidc_override_fails_closed_and_does_not_fall_back() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-bad-override", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-ok", "cred2").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, install_wide) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    sqlx::query(
+        "UPDATE channel_instance SET oidc = '{\"issuer\":\"https://x\"}'::jsonb WHERE id = 'chan-bad-override'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ok_script = || {
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hi".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]
+    };
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![ok_script(), ok_script()]),
+        HashMap::new(),
+        Some(install_wide),
+    )
+    .await;
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("sub-bad"));
+
+    // Positive control: the same token on an instance without an override works.
+    let (tx2, mut s2) = connect_and_register(addr, "chan-ok", "cred2").await;
+    let end =
+        send_inbound_and_await_end(&tx2, &mut s2, test_inbound("n", token.clone().into_bytes()))
+            .await;
+    assert!(end.error.is_none(), "{:?}", end.error);
+
+    let (tx, mut s) = connect_and_register(addr, "chan-bad-override", "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut s, test_inbound("n", token.into_bytes())).await;
+    assert!(
+        end.error.is_some(),
+        "a malformed override must refuse the turn"
+    );
+}

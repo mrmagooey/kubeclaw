@@ -286,7 +286,7 @@ and the IdP issues tokens with that audience. Local-account login is unaffected.
 may carry `"oidc": {"issuer": ..., "audience": ..., "jwks_url": ...}` (all three
 required). That instance's `oidc_jwt` tokens are then verified against it and
 install-wide-audience tokens are refused; an instance without `oidc` uses the
-install-wide `KUBECLAW_OIDC_*` verifier. Instances that share an issuer, audience
+install-wide `KUBECLAW_OIDC_*` verifier. A `PUT` is a full replace: a `PUT` without `oidc` clears an existing override. Instances that share an issuer, audience
 and JWKS URL share one JWKS cache. The `jwks_url` must be reachable by the
 coordinator, i.e. a broker-fronted passthrough catalog entry, like
 `KUBECLAW_BROKER_OIDC_JWKS_URL`. The override is stored in migration 0038.

@@ -1519,3 +1519,75 @@ async fn put_create_logs_kind_id_action_and_type_but_never_the_credential() {
         "the minted credential must never appear in a log line: {log_text}"
     );
 }
+
+#[tokio::test]
+async fn put_with_a_partial_oidc_override_is_400_and_a_full_one_is_stored_and_returned() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-oidc", "correct-horse-battery-oidc").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/inst-oidc");
+
+    for missing in ["issuer", "audience", "jwks_url"] {
+        let mut oidc = json!({"issuer": "https://i", "audience": "a", "jwks_url": "http://j"});
+        oidc.as_object_mut().unwrap().remove(missing);
+        let resp = client
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&json!({"id": "inst-oidc", "type": "http", "config": {}, "oidc": oidc}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "oidc without {missing} must be refused"
+        );
+    }
+    let none: Option<Value> =
+        sqlx::query_scalar("SELECT oidc FROM channel_instance WHERE id = 'inst-oidc'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert!(none.is_none(), "a refused PUT must store nothing");
+
+    let full = json!({"issuer": "https://i", "audience": "a", "jwks_url": "http://j"});
+    let ok = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-oidc", "type": "http", "config": {}, "oidc": full}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["oidc"], full);
+
+    // A PUT without `oidc` clears the override (a PUT is a full replace).
+    let cleared = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-oidc", "type": "http", "config": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(cleared.status().is_success());
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got.get("oidc").is_none(), "{got}");
+}
