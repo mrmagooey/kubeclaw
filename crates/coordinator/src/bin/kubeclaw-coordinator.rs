@@ -858,7 +858,7 @@ async fn run_server_inner(
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
-            "kubeclaw".to_string()
+            kubeclaw_coordinator::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
         } else {
             config.namespace.clone()
         })

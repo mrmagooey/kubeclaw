@@ -171,19 +171,24 @@ impl JobRunnerKind {
 }
 
 /// `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` must be the broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`.
-fn validate_anthropic_base_url(v: &str) -> anyhow::Result<()> {
-    let ok = reqwest::Url::parse(v)
+/// Returns the value normalised to end in exactly `/anthropic` (one trailing slash trimmed), which is what `main`'s
+/// `strip_suffix("/anthropic")` relies on. A query or fragment is refused: it would land mid-path once the suffix is appended.
+fn normalize_anthropic_base_url(v: &str) -> anyhow::Result<String> {
+    let trimmed = v.strip_suffix('/').unwrap_or(v);
+    let ok = reqwest::Url::parse(trimmed)
         .map(|u| {
             matches!(u.scheme(), "http" | "https")
                 && u.host_str().is_some()
-                && u.path().trim_end_matches('/').ends_with("/anthropic")
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && u.path().ends_with("/anthropic")
         })
         .unwrap_or(false);
     anyhow::ensure!(
         ok,
-        "KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be a URL whose path ends in /anthropic, e.g. http://broker:8443/anthropic (got {v:?})"
+        "KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be an http(s) URL whose path ends in /anthropic, with no query or fragment, e.g. http://broker:8443/anthropic (got {v:?})"
     );
-    Ok(())
+    Ok(trimmed.to_string())
 }
 
 impl CoordinatorConfig {
@@ -224,7 +229,7 @@ impl CoordinatorConfig {
             .into();
         let broker_anthropic_base_url = std::env::var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
-        validate_anthropic_base_url(&broker_anthropic_base_url)?;
+        let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
         let restricted_dns_ip = k8s_var("KUBECLAW_RESTRICTED_DNS_IP")?;
         let workspace_init_image = k8s_var("KUBECLAW_WORKSPACE_INIT_IMAGE")?;
         // Optional as a group, matching `Credentials::Oidc` being an
@@ -622,6 +627,11 @@ mod tests {
         clear_all();
         std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
         for bad in [
+            "http://broker:8443/anthropic?q=1",
+            "http://broker:8443/anthropic#f",
+            "http://broker:8443/anthropic/?q=1",
+            "http://broker:8443/anthropicx",
+            "http://broker:8443/anthropic//",
             "http://broker:8443",
             "http://broker:8443/",
             "http://broker:8443/anthropic/v1",
@@ -642,7 +652,12 @@ mod tests {
             "http://broker:8443/anthropic/",
         ] {
             set_none_mode_env(good);
-            CoordinatorConfig::from_env().expect(good);
+            let cfg = CoordinatorConfig::from_env().expect(good);
+            // normalised: the binary's strip_suffix("/anthropic") must always match
+            assert_eq!(
+                cfg.broker_anthropic_base_url,
+                "http://broker:8443/anthropic"
+            );
         }
         clear_all();
     }

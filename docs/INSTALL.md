@@ -771,7 +771,7 @@ Third-party authors: see `docs/capability-author-guide.md`.
 | Env var | Default | Meaning |
 |---|---|---|
 | `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. |
-| `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | none: **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must parse as an `http`/`https` URL whose path ends in `/anthropic` (a trailing slash is tolerated); otherwise the coordinator aborts startup. The broker needs an `anthropic` catalog entry for this path to reach the model. |
+| `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | none: **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must parse as an `http`/`https` URL whose path ends in `/anthropic` (one trailing slash is tolerated and trimmed; a query or fragment is refused); otherwise the coordinator aborts startup. The broker needs an `anthropic` catalog entry for this path to reach the model. |
 
 `kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
 `KUBECLAW_NAMESPACE`, `KUBECLAW_RESTRICTED_DNS_IP` and `KUBECLAW_WORKSPACE_INIT_IMAGE` are required.

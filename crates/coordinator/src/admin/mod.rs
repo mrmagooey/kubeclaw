@@ -187,6 +187,10 @@ impl SessionStore {
     }
 }
 
+/// `AdminState`'s namespace when none is configured (`KUBECLAW_JOB_RUNNER=none` leaves `KUBECLAW_NAMESPACE` unset; with no
+/// cluster, nothing is spawned or looked up there, so the value only feeds the `workload.namespace` refusal).
+pub const DEFAULT_KUBECLAW_NAMESPACE: &str = "kubeclaw";
+
 pub struct AdminState {
     pub authenticator: Arc<dyn Authenticator>,
     pub policy: Arc<dyn PolicyEngine>,
@@ -256,7 +260,7 @@ impl AdminState {
             sessions: SessionStore::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
-            kubeclaw_namespace: "kubeclaw".to_string(),
+            kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),

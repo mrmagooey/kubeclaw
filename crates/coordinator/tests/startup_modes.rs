@@ -44,7 +44,7 @@ impl Drop for Coordinator {
 
 /// The coordinator with the minimum environment for `none` mode: no namespace, DNS IP, init image or kubeconfig, and an
 /// empty HOME so no `~/.kube/config` can be found either.
-fn spawn_none(db_url: &str, llm_addr: &str) -> Coordinator {
+fn spawn_none(db_url: &str, llm_addr: &str, url_suffix: &str) -> Coordinator {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("catalog.json");
     std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
@@ -70,7 +70,7 @@ fn spawn_none(db_url: &str, llm_addr: &str) -> Coordinator {
         .env("KUBECLAW_KEYRING_PATH", &keyring)
         .env(
             "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
-            format!("http://{llm_addr}/anthropic"),
+            format!("http://{llm_addr}/anthropic{url_suffix}"),
         )
         .env("KUBECLAW_GRPC_BIND", &grpc)
         .env("KUBECLAW_BLOB_BIND", &blob)
@@ -200,7 +200,7 @@ async fn job_runner_none_serves_a_turn_with_no_kubeconfig_and_a_tool_call_is_a_c
     let llm = serve_fake_llm().await;
     let credential = seed(&db_url);
     let url = db_url.clone();
-    let coordinator = tokio::task::spawn_blocking(move || spawn_none(&url, &llm))
+    let coordinator = tokio::task::spawn_blocking(move || spawn_none(&url, &llm, "/"))
         .await
         .unwrap();
     let log = || std::fs::read_to_string(&coordinator.stderr_path).unwrap_or_default();

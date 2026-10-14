@@ -190,17 +190,17 @@ impl TokenReviewer for FakeTokenReviewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use k8s_openapi::api::authentication::v1::UserInfo;
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
 
     #[tokio::test]
     async fn the_disabled_reviewer_refuses_every_token() {
         let err = DisabledTokenReviewer.review("anything").await.unwrap_err();
         assert!(err.to_string().contains("KUBECLAW_JOB_RUNNER=none"));
     }
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
-    use k8s_openapi::api::authentication::v1::UserInfo;
-    use serde_json::{json, Value};
-    use std::sync::Mutex;
 
     type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
 
