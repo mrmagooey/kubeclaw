@@ -48,7 +48,7 @@ pub async fn request_timeout_layer(
 /// body type -- the same mapping `axum::serve`'s own accept loop does
 /// internally (see its `serve.rs`), just not exposed for reuse.
 #[derive(Clone)]
-struct RouterService(Router);
+struct RouterService(Router, std::net::SocketAddr);
 
 impl tower_service::Service<axum::http::Request<hyper::body::Incoming>> for RouterService {
     type Response = Response;
@@ -60,7 +60,11 @@ impl tower_service::Service<axum::http::Request<hyper::body::Incoming>> for Rout
     }
 
     fn call(&mut self, req: axum::http::Request<hyper::body::Incoming>) -> Self::Future {
-        let req = req.map(axum::body::Body::new);
+        let mut req = req.map(axum::body::Body::new);
+        // What `axum::serve(.. into_make_service_with_connect_info)` would
+        // do: handlers see the TCP peer via `ConnectInfo<SocketAddr>`.
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(self.1));
         Box::pin(tower_service::Service::<Request>::call(&mut self.0, req))
     }
 }
@@ -178,7 +182,7 @@ async fn accept_loop<A: AcceptSource>(
             _ = shutdown.clone().wait() => break,
             conn = tcp_accept(&source) => conn,
         };
-        let Some((stream, _remote_addr)) = accepted else {
+        let Some((stream, remote_addr)) = accepted else {
             continue;
         };
         let io = hyper_util::rt::TokioIo::new(stream);
@@ -188,7 +192,7 @@ async fn accept_loop<A: AcceptSource>(
         tokio::spawn(async move {
             let _drain_guard = drain_guard;
             let hyper_service =
-                hyper_util::service::TowerToHyperService::new(RouterService(router));
+                hyper_util::service::TowerToHyperService::new(RouterService(router, remote_addr));
             let mut builder =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
             builder

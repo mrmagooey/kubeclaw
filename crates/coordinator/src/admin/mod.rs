@@ -5,8 +5,9 @@
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
 
-use axum::extract::{FromRequest, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, FromRequest, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
@@ -31,6 +32,7 @@ mod channel_token_routes;
 pub(crate) mod escalation;
 mod group_routes;
 mod identity_routes;
+mod login_limiter;
 mod quota_routes;
 mod registry_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
@@ -130,8 +132,9 @@ struct Session {
 /// In-memory bearer-token store.
 ///
 /// ponytail: tokens live only in this process's memory (lost on restart,
-/// invisible to a second coordinator replica) and expired entries are never
-/// swept, only skipped on lookup. Both are fine for a single-process
+/// invisible to a second coordinator replica). Expired entries are swept on
+/// every `issue` (and skipped on lookup); `revoke` backs `POST /admin/logout`.
+/// Fine for a single-process
 /// install with a read-mostly, low-traffic admin surface; upgrade path if
 /// the coordinator ever runs more than one replica or needs sessions to
 /// survive a restart: persist `(token_hash, principal, expires_at)` in
@@ -163,18 +166,36 @@ impl SessionStore {
         let issued_at: chrono::DateTime<chrono::Utc> =
             sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
 
+        Ok(self.insert(principal, issued_at, SESSION_TTL).await)
+    }
+
+    /// Mints the token and stores the session, sweeping expired entries first.
+    async fn insert(
+        &self,
+        principal: PrincipalId,
+        issued_at: chrono::DateTime<chrono::Utc>,
+        ttl: Duration,
+    ) -> String {
         // High-entropy, machine-generated bearer token -- same construction
         // `seed-e2e-fixture` already uses for its channel credential.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        self.sessions.write().await.insert(
+        let now = Instant::now();
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, s| s.expires_at >= now);
+        sessions.insert(
             token.clone(),
             Session {
                 principal,
-                expires_at: Instant::now() + SESSION_TTL,
+                expires_at: now + ttl,
                 issued_at,
             },
         );
-        Ok(token)
+        token
+    }
+
+    /// Forgets `token` (logout). Returns whether it was present.
+    async fn revoke(&self, token: &str) -> bool {
+        self.sessions.write().await.remove(token).is_some()
     }
 
     async fn lookup(&self, token: &str) -> Option<(PrincipalId, chrono::DateTime<chrono::Utc>)> {
@@ -211,6 +232,8 @@ pub struct AdminState {
     /// process): `GET/DELETE /admin/turns` read and cancel through it.
     pub turns: Arc<crate::turn::control::TurnControl>,
     sessions: SessionStore,
+    /// Brute-force limiter for `/authenticate` (per username and per source IP).
+    login_limiter: login_limiter::LoginLimiter,
     /// F1 follow-up (att-f1-brief.md): whole-request timeout, see
     /// `DEFAULT_REQUEST_TIMEOUT`'s doc comment. A state field (not a
     /// baked-in constant) so a test can use a short duration -- `new`
@@ -257,6 +280,7 @@ impl AdminState {
             keyring,
             turns,
             sessions: SessionStore::default(),
+            login_limiter: login_limiter::LoginLimiter::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             kubeclaw_namespace: "kubeclaw".to_string(),
@@ -323,6 +347,7 @@ pub fn router(state: Arc<AdminState>) -> Router {
 fn router_routes() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/authenticate", post(authenticate))
+        .route("/admin/logout", post(logout))
         .route(
             "/admin/users",
             get(list_users).post(user_routes::create_user_route),
@@ -499,28 +524,98 @@ struct AuthenticateResponse {
     token: String,
 }
 
+/// A `{"code", "message"}` JSON response for the throttle and logout paths
+/// (the admin-wide error type lives on another branch).
+fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "code": code, "message": message })),
+    )
+        .into_response()
+}
+
 /// No auth required (this IS the login endpoint). On failure, returns a
 /// bare 401 with no body at all -- not even a generic error string -- so
 /// there is nothing in the response for "unknown username" and "wrong
 /// password" to differ on, and no `anyhow::Error`'s `Display` (which
 /// stringifies whatever the failing check said) ever reaches the wire.
+///
+/// Throttled (`login_limiter`): while the attempted username or the TCP peer
+/// IP is backed off, the request is refused with 429 + `Retry-After` BEFORE
+/// the authenticator runs. `X-Forwarded-For` is deliberately not consulted:
+/// it is client-controlled. Every refusal and every failure writes an audit
+/// row (never the password).
 async fn authenticate(
     State(state): State<Arc<AdminState>>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     AdminJson(creds): AdminJson<Credentials>,
-) -> Result<Json<AuthenticateResponse>, StatusCode> {
-    let Principal::User(id) = state
-        .authenticator
-        .authenticate(&creds)
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+) -> Response {
+    let ip = peer
+        .map(|ConnectInfo(a)| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let username = match &creds {
+        Credentials::Local { username, .. } => username.as_str(),
+        Credentials::Oidc { .. } => "",
+    };
+    if let Some(wait) = state.login_limiter.check(username, &ip) {
+        audit_login_failure(&state, "throttled", username, &ip).await;
+        let mut resp = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "login_throttled",
+            "too many failed login attempts; retry later",
+        );
+        // Whole seconds, rounded up.
+        let secs = wait.as_millis().div_ceil(1000).max(1);
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+    let Ok(Principal::User(id)) = state.authenticator.authenticate(&creds).await else {
+        state.login_limiter.record_failure(username, &ip);
+        audit_login_failure(&state, "bad_credentials", username, &ip).await;
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    state.login_limiter.record_success(username, &ip);
     // (fix round 3) Fails closed: a DB error here means no session is
     // created at all, never a session with an unverifiable `issued_at`.
-    let token = state
-        .sessions
-        .issue(&state.pool, id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(AuthenticateResponse { token }))
+    match state.sessions.issue(&state.pool, id).await {
+        Ok(token) => Json(AuthenticateResponse { token }).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Best effort: an audit-store outage must not turn a 401/429 into a 500
+/// (the refusal itself is already decided), but is logged.
+async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip: &str) {
+    if let Err(e) =
+        kubeclaw_store::audit::insert_login_failure_audit(&state.pool, class, username, ip).await
+    {
+        tracing::warn!(error = %e, class, "writing the login-failure audit row failed");
+    }
+}
+
+/// `POST /admin/logout`: revokes the bearer session token (204). A missing,
+/// unknown or already-revoked token is 401, like every authenticated route.
+async fn logout(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Response {
+    let unauthorized = || {
+        json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "not authenticated",
+        )
+    };
+    match authenticated_principal(&state, &headers).await {
+        Ok(_) => {}
+        Err(StatusCode::UNAUTHORIZED) => return unauthorized(),
+        Err(s) => return s.into_response(),
+    }
+    let Some(token) = bearer_token(&headers) else {
+        return unauthorized();
+    };
+    state.sessions.revoke(token).await;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -886,5 +981,40 @@ mod tests {
             store.sessions.read().await.is_empty(),
             "a failed issuance must leave no session behind"
         );
+    }
+
+    #[tokio::test]
+    async fn issuing_sweeps_expired_sessions_and_keeps_live_ones() {
+        let store = SessionStore::default();
+        let p = PrincipalId(Uuid::new_v4());
+        let now = chrono::Utc::now();
+        let stale = store.insert(p, now, Duration::from_millis(1)).await;
+        let live = store.insert(p, now, Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let fresh = store.insert(p, now, Duration::from_secs(60)).await;
+        let sessions = store.sessions.read().await;
+        assert!(
+            !sessions.contains_key(&stale),
+            "expired entry must be swept"
+        );
+        assert!(sessions.contains_key(&live) && sessions.contains_key(&fresh));
+        assert_eq!(sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn revoke_removes_the_session_once() {
+        let store = SessionStore::default();
+        let t = store
+            .insert(
+                PrincipalId(Uuid::new_v4()),
+                chrono::Utc::now(),
+                Duration::from_secs(60),
+            )
+            .await;
+        assert!(store.lookup(&t).await.is_some());
+        assert!(store.revoke(&t).await);
+        assert!(store.lookup(&t).await.is_none());
+        assert!(!store.revoke(&t).await, "second revoke finds nothing");
+        assert!(!store.revoke("never-issued").await);
     }
 }

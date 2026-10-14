@@ -47,6 +47,11 @@ enum Command {
     /// No flags: an ID token is a bearer credential and must never land in
     /// argv, so this command's only input is stdin.
     LoginOidc,
+    /// Revoke the given session token server-side (`POST /admin/logout`).
+    ///
+    /// The CLI stores no session itself (`login` only prints the token), so
+    /// there is no local file to delete: unset your own KUBECLAW_ADMIN_TOKEN.
+    Logout(TokenArg),
     /// Print the identity of the caller the given session token belongs to.
     Whoami(TokenArg),
     /// List local accounts. Requires the `admin:users` grant.
@@ -1238,6 +1243,8 @@ struct WhoamiResponse {
 fn login_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::UNAUTHORIZED {
         "authentication failed".to_string()
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        "login throttled: too many failed attempts; wait and retry".to_string()
     } else if status.is_server_error() {
         format!("{status}: {body}")
     } else {
@@ -1472,6 +1479,19 @@ async fn run() -> anyhow::Result<()> {
             let id_token = read_id_token_stdin()?;
             let body = oidc_credentials(&id_token);
             login(&client, &cli.url, &body).await?;
+        }
+        Command::Logout(TokenArg { token }) => {
+            let resp = client
+                .post(join_url(&cli.url, "/admin/logout"))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!(authenticated_error_message(status, &body));
+            }
+            println!("logged out");
         }
         Command::Whoami(TokenArg { token }) => {
             let resp = client
@@ -3038,6 +3058,27 @@ mod tests {
         // username into the message.
         let msg = login_error_message(reqwest::StatusCode::UNAUTHORIZED, "");
         assert_eq!(msg, "authentication failed");
+    }
+
+    #[test]
+    fn a_429_on_login_says_throttled_and_reveals_nothing_else() {
+        let msg = login_error_message(reqwest::StatusCode::TOO_MANY_REQUESTS, "ignored");
+        assert!(msg.contains("throttled") && !msg.contains("ignored"));
+    }
+
+    #[test]
+    fn logout_parses_with_a_token_and_requires_one() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "logout",
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        std::env::remove_var("KUBECLAW_ADMIN_TOKEN");
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "logout"]).is_err());
     }
 
     #[test]

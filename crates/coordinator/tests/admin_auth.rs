@@ -94,7 +94,12 @@ async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
         .local_addr()
         .expect("bound listener has a local addr");
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }
@@ -966,5 +971,183 @@ async fn a_channel_audience_id_token_is_refused_at_admin_login_but_the_admin_aud
         refused.status(),
         401,
         "a token minted for the channel audience must not be an admin login"
+    );
+}
+
+// ---- #2 login throttling + failure audit, #3 logout -----------------------
+
+/// A client whose TCP source address is `ip` (any 127.x.y.z reaches a
+/// loopback listener on Linux), so tests can play two different source IPs.
+fn client_from(ip: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .local_address(Some(ip.parse().unwrap()))
+        .build()
+        .unwrap()
+}
+
+async fn login_audit_reasons(pool: &PgPool) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT resource, verdict, reason FROM authz_audit WHERE resource = 'admin:login' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn sixth_bad_password_is_429_with_retry_after_audited_and_never_reaches_the_password_check() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "alice", "correct horse battery staple").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = client_from("127.0.0.1");
+
+    for i in 1..=5 {
+        let r = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+        assert_eq!(r.status(), 401, "failure {i} is a plain 401");
+        assert!(r.text().await.unwrap().is_empty(), "401 stays a bare body");
+    }
+    let r = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()["retry-after"], "1");
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "login_throttled");
+
+    // While backed off even the CORRECT password is refused: the request never
+    // reached the authenticator.
+    let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
+    assert_eq!(r.status(), 429);
+
+    // After the backoff the right password works and resets the counters.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
+    assert_eq!(r.status(), 200);
+    for _ in 0..4 {
+        assert_eq!(
+            authenticate_http(&client, addr, "alice", "wrong-password-xyzzy")
+                .await
+                .status(),
+            401,
+            "the success reset the counter, so four more failures are not throttled"
+        );
+    }
+
+    let rows = login_audit_reasons(&pool).await;
+    let classes: Vec<&str> = rows
+        .iter()
+        .map(|(_, _, r)| r.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        classes[..7],
+        ["bad_credentials"; 5]
+            .iter()
+            .copied()
+            .chain(["throttled", "throttled"])
+            .collect::<Vec<_>>()[..]
+    );
+    for (_, verdict, reason) in &rows {
+        assert_eq!(verdict, "deny");
+        assert!(reason.contains("username=alice") && reason.contains("ip=127.0.0.1"));
+        assert!(!reason.contains("wrong-password-xyzzy"));
+        assert!(!reason.contains("correct horse"));
+    }
+}
+
+/// Decision 4 / Review Focus 4, exactly as documented: the per-username and
+/// per-IP counters are independent, so a flood against X from IP A also backs
+/// X off from IP B (the username limit), and backs A off for every username
+/// (the IP limit) -- but never beyond the backoff window, and a different user
+/// from a different IP is untouched.
+#[tokio::test]
+async fn throttling_is_per_username_and_per_ip_independently() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "x", "x-correct-password").await;
+    seed_local_user(&pool, "y", "y-correct-password").await;
+    let addr = spawn_admin_server(pool).await;
+    let (a, b) = (client_from("127.0.0.1"), client_from("127.0.0.2"));
+
+    for _ in 0..5 {
+        authenticate_http(&a, addr, "x", "nope").await;
+    }
+    // Username limit: X is refused from the other IP too.
+    assert_eq!(
+        authenticate_http(&b, addr, "x", "x-correct-password")
+            .await
+            .status(),
+        429
+    );
+    // IP limit: Y is refused from the flooding IP...
+    assert_eq!(
+        authenticate_http(&a, addr, "y", "y-correct-password")
+            .await
+            .status(),
+        429
+    );
+    // ...but Y from the clean IP is fine.
+    assert_eq!(
+        authenticate_http(&b, addr, "y", "y-correct-password")
+            .await
+            .status(),
+        200
+    );
+    // The cap is the backoff window, not forever: after it elapses X can log in.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(
+        authenticate_http(&b, addr, "x", "x-correct-password")
+            .await
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn logout_revokes_the_token_and_it_cannot_be_reused() {
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "alice", "pw-alice-123").await;
+    let addr = spawn_admin_server(pool).await;
+    let client = reqwest::Client::new();
+    let logout = |token: Option<String>| {
+        let client = client.clone();
+        async move {
+            let mut rb = client.post(format!("http://{addr}/admin/logout"));
+            if let Some(t) = token {
+                rb = rb.bearer_auth(t);
+            }
+            rb.send().await.unwrap()
+        }
+    };
+    let whoami = |token: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/admin/whoami"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let token = authenticate_http(&client, addr, "alice", "pw-alice-123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        whoami(token.clone()).await.status(),
+        200,
+        "positive control"
+    );
+
+    assert_eq!(logout(None).await.status(), 401, "unauthenticated logout");
+    assert_eq!(logout(Some("not-a-token".into())).await.status(), 401);
+    assert_eq!(logout(Some(token.clone())).await.status(), 204);
+    assert_eq!(whoami(token.clone()).await.status(), 401, "revoked token");
+    assert_eq!(
+        logout(Some(token)).await.status(),
+        401,
+        "no reuse, no double logout"
     );
 }

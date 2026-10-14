@@ -445,6 +445,30 @@ kubeclaw-admin login --username admin --password-stdin <<<"<admin password from 
 export KUBECLAW_ADMIN_TOKEN=<token printed above>
 ```
 
+Session lifetime, logout and brute-force protection:
+
+* A session token lives **1 hour** (fixed; there is no refresh -- log in again). Tokens are held in the coordinator
+  process's memory only, so a coordinator restart ends every session, and a second coordinator replica would not
+  recognise tokens issued by the first (admin sessions assume a single replica). Expired tokens are swept from memory
+  each time a new one is issued.
+* `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
+  (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
+  `KUBECLAW_ADMIN_TOKEN`.
+* `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
+  `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
+  limit is the effective one). After **5 consecutive failures** the key is refused with `429`
+  (`{"code":"login_throttled",...}`) and a `Retry-After` header for **1 s**, doubling with each further failure up to
+  **15 min**. A successful login resets that username's counter and that IP's counter. While backed off the
+  password is not even checked, so the correct password is refused too. Counters are in memory (reset by a restart)
+  and bounded in size.
+* Trade-off: because the per-username counter is global, someone who keeps failing as `admin` from anywhere can keep
+  the real `admin` backed off from every IP -- but never for longer than the 15 min cap after their last failure, and
+  they must keep sending failures to extend it. Wait out `Retry-After`, or log in as another admin account.
+* Every failed or throttled login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
+  no principal) whose `reason` is `bad_credentials` or `throttled` plus `username=<attempted> ip=<peer>` -- never the
+  password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
+  The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
+
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
 `admin:{tools,capabilities,channels}` grant).
