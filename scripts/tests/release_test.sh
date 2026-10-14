@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REAL_GIT="$(command -v git)"; export REAL_GIT
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 FAILS=0
+ELFC=$'\177ELFbinary'; export ELFC   # what the docker cp stub writes (ELF magic + payload)
 
 ok()   { echo "ok   - $1"; }
 bad()  { echo "FAIL - $1"; FAILS=$((FAILS+1)); }
@@ -30,7 +31,7 @@ case "$*" in
     case "$*" in *'%{http_code}'*) printf '%s' "${STUB_POST_STATUS:-201}" ;; esac; exit 0 ;;
   *'%{http_code}'*) if [ -n "${STUB_GET_STATUS:-}" ]; then printf '%s' "$STUB_GET_STATUS"
                     elif [ "${STUB_RELEASE_EXISTS:-0}" = 1 ]; then printf 200; else printf 404; fi ;;
-  */dl/*) printf '%s' "${STUB_ASSET_CONTENT:-binary}" > "$out" ;;
+  */dl/*) printf '%s' "${STUB_ASSET_CONTENT:-$ELFC}" > "$out" ;;
   */releases/tags/*)
     a=""; for n in ${STUB_ASSETS:-}; do a="$a{\"id\":1,\"name\":\"$n\",\"browser_download_url\":\"https://forgejo.test/dl/$n\"},"; done
     printf '{"id":7,"name":"KubeClaw","assets":[%s]}' "${a%,}" ;;
@@ -42,14 +43,14 @@ SH
 echo "docker $*" >> "$STUB_LOG"
 case "$1" in
   create) echo cid123 ;;
-  cp) printf 'binary' > "$3" ;;
+  cp) printf '\177ELFbinary' > "$3" ;;
   manifest) [ "${STUB_IMAGE_EXISTS:-0}" = 1 ] || exit 1 ;;
   push) [ -z "${STUB_PUSH_FAIL:-}" ] || exit 1 ;;
 esac
 exit 0
 SH
   printf '#!/usr/bin/env bash\necho "cargo $*" >> "$STUB_LOG"\n' > "$b/cargo"
-  printf '#!/usr/bin/env bash\necho "\tnot a dynamic executable"\n' > "$b/ldd"
+  printf '#!/usr/bin/env bash\necho "\tstatically linked"\n' > "$b/ldd"
   chmod +x "$b"/*
 }
 
@@ -113,6 +114,12 @@ make_case http;   TEST_FORGE_URL=http://forgejo.test run_release 0.1.0; expect_a
 # a dynamically linked "static" binary aborts (even in --publish) before anything outward
 make_case dynbin;  printf '#!/usr/bin/env bash\necho "\tlinux-vdso.so.1\n\tlibc.so.6 => /lib/libc.so.6"\n' > "$C/bin/ldd"; run_release 0.1.0 --publish; expect_abort "dynamically linked binary" "statically linked"
 
+# real glibc output for non-PIE static is "not a dynamic executable": also accepted
+make_case nonpie;  printf '#!/usr/bin/env bash\necho "\tnot a dynamic executable"\n' > "$C/bin/ldd"; run_release 0.1.0
+check "non-PIE static (ldd: not a dynamic executable) passes" "$RC"
+# a non-ELF file (script) must not pass as the static binary, even if ldd says static
+make_case nonelf;  sed -i "s|printf '.177ELFbinary'|printf 'notelf'|" "$C/bin/docker"; run_release 0.1.0 --publish; expect_abort "non-ELF binary" "ELF"
+
 # --- 3. happy-path --publish: A4 order
 make_case pub; run_release 0.1.0 --publish
 check "publish exits 0" "$RC"
@@ -151,7 +158,7 @@ for w in "release exists" "asset $BIN exists" "image exists"; do echo "$OUT" | g
 
 # only the binary was uploaded before the failure, same bytes -> upload only the checksum
 done_state halfdone
-STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN" STUB_ASSET_CONTENT=binary STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
+STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN" STUB_ASSET_CONTENT=$ELFC STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
 check "resume uploads the missing checksum" "$RC"
 grep -q "assets?name=$BIN.sha256" "$C/log"; check "checksum uploaded" "$?"
 grep -q "assets?name=$BIN\$" "$C/log"; check "binary not re-uploaded" "$((1 - $?))"

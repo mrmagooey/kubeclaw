@@ -112,6 +112,8 @@ build() {
   docker cp "$cid:/usr/local/bin/kubeclaw-conformance-channel" "$DIST/$BIN_NAME"
   docker rm "$cid" >/dev/null
   chmod +x "$DIST/$BIN_NAME"
+  [ "$(head -c4 "$DIST/$BIN_NAME" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || die "$BIN_NAME is not an ELF executable"
+  # glibc ldd says 'statically linked' for static-pie, 'not a dynamic executable' for non-PIE.
   ldd "$DIST/$BIN_NAME" 2>&1 | grep -Eq 'not a dynamic executable|statically linked' || die "$BIN_NAME is not statically linked"
   (cd "$DIST" && sha256sum "$BIN_NAME" > "$BIN_NAME.sha256")
   awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > "$DIST/RELEASE_NOTES-$TAG.md"

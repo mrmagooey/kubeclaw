@@ -45,6 +45,8 @@ async fn a_conformant_adapter_exits_zero_through_the_cli_with_the_size_check_not
         .map(|s| s.split_whitespace().map(String::from).collect())
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec![env!("CARGO_BIN_EXE_kubeclaw-conformance-channel").to_string()]);
+    // Evidence for scripts/verify-release-artifacts.sh that the override (not a fallback) ran.
+    eprintln!("harness command: {}", harness.join(" "));
     let program = harness.remove(0);
     let mut cli = Command::new(program)
         .args(harness)
