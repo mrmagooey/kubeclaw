@@ -13,7 +13,7 @@ use std::sync::Arc;
 use futures::FutureExt;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, AttachmentRef,
-    ChannelMsg, Control, CoordinatorMsg, Inbound,
+    ChannelMsg, Control, CoordinatorMsg, Inbound, Limits, Registered,
 };
 use registry::ConnectionRegistry;
 use sink::RegistryOutboundSink;
@@ -220,6 +220,80 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Builds the `Registered` acknowledgement for a Register whose credential already verified,
+/// or the refusal status. Fails closed: an instance or verification scheme that cannot be read
+/// is an `internal` error, never a default.
+async fn registered_frame(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+    channel_type: &str,
+    features: kubeclaw_proto::channel::Features,
+) -> Result<CoordinatorMsg, Status> {
+    let instance = match kubeclaw_store::registry::get_channel_instance(pool, instance_id).await {
+        Ok(Some(instance)) => instance,
+        Ok(None) => {
+            tracing::warn!(instance_id = %instance_id, "rejecting Session: channel instance vanished");
+            return Err(Status::unauthenticated(
+                "credential did not match this channel instance",
+            ));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "channel instance lookup failed");
+            return Err(Status::internal("channel instance lookup failed"));
+        }
+    };
+    if instance.type_ != channel_type {
+        tracing::warn!(
+            instance_id = %instance_id,
+            expected = %instance.type_,
+            got = %channel_type,
+            "rejecting Session: Register.channel_type does not match the instance's type"
+        );
+        return Err(Status::failed_precondition(format!(
+            "channel_type mismatch: instance {instance_id:?} is of type {:?}, Register said {channel_type:?}",
+            instance.type_
+        )));
+    }
+    let verification = match kubeclaw_store::channel_verification(pool, instance_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "could not determine the channel's verification scheme");
+            return Err(Status::internal("channel verification lookup failed"));
+        }
+    };
+    Ok(build_registered(
+        instance_id,
+        verification.as_db_str(),
+        features,
+        &instance.config,
+    ))
+}
+
+/// The pure part of `registered_frame`: the session terms the coordinator tells the adapter about.
+fn build_registered(
+    instance_id: &str,
+    verification: &str,
+    features: kubeclaw_proto::channel::Features,
+    config: &serde_json::Value,
+) -> CoordinatorMsg {
+    CoordinatorMsg {
+        payload: Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(
+            Registered {
+                instance_id: instance_id.to_string(),
+                verification: verification.to_string(),
+                effective_features: Some(features),
+                limits: Some(Limits {
+                    max_attachment_bytes: crate::blob::MAX_ATTACHMENT_BYTES as u32,
+                    max_pending_per_conversation: crate::turn::control::MAX_QUEUED_PER_KEY as u32,
+                    outbound_buffer_frames: registry::MAX_PENDING_PER_INSTANCE as u32,
+                }),
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                config_json: config.to_string(),
+            },
+        )),
+    }
+}
+
 async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -277,15 +351,46 @@ async fn handle_connection_body(
             // explains why keying on this hash, not on token identity, is
             // what closes the verify-then-attach race.
             let verified_hash = kubeclaw_store::registry::hash_credential(&credential);
+            let features = register.features.unwrap_or_default();
+            // Checked only AFTER the credential matched, so an unauthenticated
+            // caller cannot probe an instance's type or config.
+            let registered =
+                match registered_frame(&deps.pool, &register.instance_id, &register.channel_type, features)
+                    .await
+                {
+                    Ok(frame) => frame,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                };
+            tracing::info!(
+                instance_id = %register.instance_id,
+                version = %register.version,
+                "channel adapter attaching"
+            );
+            // Sent before `attach`, which drains buffered outbound frames onto `tx`:
+            // `Registered` must be the first frame the adapter sees.
+            // A peer that already hung up is not an error here: it still attaches, then its
+            // session ends on the next read, exactly as before `Registered` existed.
+            let _ = tx.send(Ok(registered)).await;
             let token = registry.attach(
                 register.instance_id.clone(),
-                register.features.unwrap_or_default(),
+                features,
                 tx.clone(),
                 verified_hash.clone(),
             );
             (register.instance_id, token, verified_hash)
         }
-        _ => return, // non-conforming first frame: nothing to attach, connection dropped
+        _ => {
+            // Not a bare `return`: that would drop `tx` and close the stream with an `Ok`
+            // status, which reconnect loops treat as "retry immediately" (see above).
+            tracing::warn!("rejecting Session: first frame was not Register");
+            let _ = tx
+                .send(Err(Status::invalid_argument("first frame must be Register")))
+                .await;
+            return;
+        }
     };
 
     let _session_guard = SessionGuard {
@@ -2191,5 +2296,32 @@ mod control_tests {
                 "kind {raw} must not be DIRECT (fail closed)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod registered_tests {
+    use super::*;
+
+    #[test]
+    fn registered_echoes_features_and_reports_the_constant_limits() {
+        let features = kubeclaw_proto::channel::Features {
+            streaming: true,
+            max_message_bytes: 7,
+            ..Default::default()
+        };
+        let msg = build_registered("i1", "oidc_jwt", features, &serde_json::json!({"a": 1}));
+        let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload
+        else {
+            panic!("expected Registered");
+        };
+        assert_eq!(r.instance_id, "i1");
+        assert_eq!(r.verification, "oidc_jwt");
+        assert_eq!(r.effective_features, Some(features));
+        let l = r.limits.unwrap();
+        assert_eq!(l.max_attachment_bytes as usize, crate::blob::MAX_ATTACHMENT_BYTES);
+        assert_eq!(l.outbound_buffer_frames as usize, registry::MAX_PENDING_PER_INSTANCE);
+        assert_eq!(r.config_json, r#"{"a":1}"#);
+        assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
     }
 }

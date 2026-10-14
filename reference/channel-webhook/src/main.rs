@@ -39,6 +39,8 @@ const MAX_SIGNED_BODY_BYTES: usize = 1_048_576;
 struct Config {
     coordinator_addr: String,
     instance_id: String,
+    /// Sent as `Register.channel_type`; must equal the instance's registered type.
+    channel_type: String,
     credential_file: String,
     http_bind: String,
 }
@@ -50,6 +52,8 @@ impl Config {
                 .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
             instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
                 .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
+            channel_type: std::env::var("KUBECLAW_CHANNEL_TYPE")
+                .unwrap_or_else(|_| "webhook".to_string()),
             credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
                 .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
@@ -60,7 +64,7 @@ impl Config {
     fn register(&self) -> Register {
         Register {
             instance_id: self.instance_id.clone(),
-            channel_type: "webhook".to_string(),
+            channel_type: self.channel_type.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: Some(Features {
                 streaming: false,
@@ -168,7 +172,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn dispatch(_msg: kubeclaw_proto::channel::CoordinatorMsg) {
+async fn dispatch(msg: kubeclaw_proto::channel::CoordinatorMsg) {
+    if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(r)) = msg.payload {
+        tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+    }
     // This reference vehicle does not relay replies back to Slack (no real
     // Slack API client, and a real signed_webhook reply would go through a
     // vendor-specific chat API, not this HTTP response) -- an e2e test

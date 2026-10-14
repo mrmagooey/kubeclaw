@@ -405,7 +405,7 @@ fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
-            channel_type: "test".to_string(),
+            channel_type: format!("{instance_id}-type"),
             version: "0.0.0".to_string(),
             features: Some(Features {
                 streaming,
@@ -648,6 +648,7 @@ async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
     let mut inbound = client.session(req).await.unwrap().into_inner();
+    expect_registered(&mut inbound, "chan-1").await;
 
     let delivered = tokio::time::timeout(Duration::from_secs(5), inbound.message())
         .await
@@ -1111,8 +1112,22 @@ async fn connect_and_register(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
-    let stream = client.session(req).await.unwrap().into_inner();
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    expect_registered(&mut stream, instance_id).await;
     (tx, stream)
+}
+
+/// Consumes (and checks) the `Registered` frame every good Register is answered with first.
+async fn expect_registered(stream: &mut tonic::Streaming<CoordinatorMsg>, instance_id: &str) {
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("Registered must arrive promptly")
+        .expect("stream must not error")
+        .expect("stream must not end before Registered");
+    match first.payload {
+        Some(coordinator_msg::Payload::Registered(r)) => assert_eq!(r.instance_id, instance_id),
+        other => panic!("expected Registered first, got {other:?}"),
+    }
 }
 
 /// Row 1: `verification = oidc_jwt`, a valid OIDC token presented. The
@@ -3269,4 +3284,138 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
         "the next message of the session was sequenced after the cut-off, not held forever"
     );
     assert_ne!(e1.turn_id, e2.turn_id);
+}
+
+// ---------- Registered frame; first-frame and channel_type validation (#15, #16, #17, #21) ----------
+
+/// Opens a session whose first frame is `first`, returning the stream (no Registered consumed).
+async fn open_session_with(
+    addr: SocketAddr,
+    first: ChannelMsg,
+    credential: &str,
+) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(first).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
+    let stream = client.session(req).await.unwrap().into_inner();
+    (tx, stream)
+}
+
+#[tokio::test]
+async fn a_good_register_is_answered_first_with_registered_carrying_the_session_terms() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-reg", "cred").await;
+    sqlx::query("UPDATE channel_instance SET config = '{\"room\":\"ops\"}'::jsonb WHERE id = 'chan-reg'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+
+    let (_tx, mut stream) = open_session_with(addr, register_msg("chan-reg"), "cred").await;
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("Registered must arrive promptly")
+        .unwrap()
+        .expect("a frame");
+    let Some(coordinator_msg::Payload::Registered(r)) = first.payload else {
+        panic!("the first frame must be Registered, got {first:?}");
+    };
+    assert_eq!(r.instance_id, "chan-reg");
+    assert_eq!(r.verification, "none");
+    let features = r.effective_features.expect("effective features");
+    assert_eq!(features.max_message_bytes, 65_536);
+    assert!(!features.streaming);
+    let limits = r.limits.expect("limits");
+    assert_eq!(limits.max_attachment_bytes, 5 * 1024 * 1024);
+    assert_eq!(
+        limits.max_pending_per_conversation,
+        kubeclaw_coordinator::turn::control::MAX_QUEUED_PER_KEY as u32
+    );
+    assert_eq!(limits.outbound_buffer_frames, 256);
+    assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
+    let config: serde_json::Value = serde_json::from_str(&r.config_json).unwrap();
+    assert_eq!(config, serde_json::json!({"room": "ops"}));
+}
+
+#[tokio::test]
+async fn an_instance_with_no_config_is_registered_with_an_empty_object() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-noconf", "cred").await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (_tx, mut stream) = open_session_with(addr, register_msg("chan-noconf"), "cred").await;
+    let Some(coordinator_msg::Payload::Registered(r)) =
+        stream.message().await.unwrap().unwrap().payload
+    else {
+        panic!("expected Registered");
+    };
+    assert_eq!(r.config_json, "{}");
+}
+
+#[tokio::test]
+async fn a_non_register_first_frame_is_refused_invalid_argument_not_a_clean_close() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-first", "cred").await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let first = ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(test_inbound("n", Vec::new()))),
+    };
+    let (_tx, mut stream) = open_session_with(addr, first, "cred").await;
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("must answer")
+        .expect_err("a non-Register first frame must be an error status");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("first frame must be Register"));
+}
+
+#[tokio::test]
+async fn a_wrong_channel_type_is_refused_failed_precondition_naming_both_types() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-type", "cred").await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut msg = register_msg("chan-type");
+    if let Some(channel_msg::Payload::Register(r)) = msg.payload.as_mut() {
+        r.channel_type = "other".to_string();
+    }
+    let (_tx, mut stream) = open_session_with(addr, msg, "cred").await;
+    let err = stream
+        .message()
+        .await
+        .expect_err("a channel_type mismatch must be an error status");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("chan-type-type") && err.message().contains("other"));
+    assert_eq!(
+        registry.live_session_count("chan-type"),
+        0,
+        "a refused Register must not attach"
+    );
+}
+
+/// Review Focus 3: a client written before `Registered` existed matches only the variants it knows
+/// and ignores the rest; it must still complete a turn.
+#[tokio::test]
+async fn a_client_loop_ignoring_unknown_variants_still_completes_a_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-old", "cred").await;
+    link_identity_with_grants(&pool, "chan-old", "alice-native", &[]).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("still works".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (_registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
+    let (tx, mut stream) = open_session_with(addr, register_msg("chan-old"), "cred").await;
+    let end = send_inbound_and_await_end(&tx, &mut stream, test_inbound("alice-native", Vec::new()))
+        .await;
+    assert_eq!(end.text, "still works");
 }

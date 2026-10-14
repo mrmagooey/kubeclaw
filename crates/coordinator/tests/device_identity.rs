@@ -344,7 +344,7 @@ async fn connect(
     tx.send(ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance.into(),
-            channel_type: "device".into(),
+            channel_type: format!("{instance}-type"),
             version: "0.0.0".into(),
             features: Some(Features {
                 max_message_bytes: 65_536,
@@ -357,7 +357,11 @@ async fn connect(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(cred).unwrap());
-    (tx, client.session(req).await.unwrap().into_inner())
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    // A good Register is answered with `Registered` first; consume it so callers see only turn frames.
+    let first = stream.message().await.unwrap().expect("Registered");
+    assert!(matches!(first.payload, Some(coordinator_msg::Payload::Registered(_))));
+    (tx, stream)
 }
 
 /// An unlinked sender on an attested instance is ANONYMOUS (no tools); a linked one resolves to its principal (tools). The

@@ -724,6 +724,9 @@ async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &r
         // here (rather than folded into the wildcard) precisely because
         // that "never" is a coordinator-side contract, not something this
         // match should silently assume.
+        Some(coordinator_msg::Payload::Registered(r)) => {
+            tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+        }
         Some(coordinator_msg::Payload::OutboundChunk(_))
         | Some(coordinator_msg::Payload::Presence(_))
         | None => {}

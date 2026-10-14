@@ -56,8 +56,11 @@ Minimal sequence:
 
 1. Dial `Session` with the credential metadata.
 2. Send `Register{instance_id, channel_type, version, features}` as the first
-   frame.
-3. For each user message send `Inbound{conversation_ref, native_identity, text,
+   frame. `channel_type` must equal the instance's registered type; `version` is free
+   text (logged). Anything other than `Register` as the first frame ends the stream with
+   `INVALID_ARGUMENT`; a `channel_type` mismatch ends it with `FAILED_PRECONDITION`
+   naming both types. Neither is a clean close, so do not hot-loop.
+3. Receive `Registered` (the first frame back; see section 3), then, for each user message send `Inbound{conversation_ref, native_identity, text,
    attachments, idempotency_key, ...}`.
 4. Receive `OutboundStart` (carries `conversation_ref`), zero or more
    `OutboundChunk`, then one `OutboundEnd`; render them.
@@ -99,6 +102,14 @@ optional (stored as `{}`), and an instance may carry an optional
 
 ## 3. A turn on the wire
 
+- `Registered` is the first frame the coordinator sends, once, right after a good `Register` and
+  before anything else (including frames buffered while you were disconnected). It carries
+  `instance_id`, `verification` (the instance's scheme: `none`, `oidc_jwt`, `adapter_attested`,
+  `signed_webhook` or `matrix_event`), `effective_features` (the features the coordinator will use
+  for this session: what you declared, unclamped today), `limits` (`max_attachment_bytes`,
+  `max_pending_per_conversation`, `outbound_buffer_frames`), `server_version`, and `config_json`
+  (the instance's operator-supplied `config` object serialized as JSON; `{}` when none was set).
+  An adapter that predates it can ignore the frame: match the variants you know and skip the rest.
 - `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,
   which can be long before its turn runs (section 10).
 - `OutboundStart` is always sent, even when `streaming=false`; it carries
@@ -325,9 +336,8 @@ not ignored.
 
   On the refused schemes only the operator can cancel: `kubeclaw-admin turn cancel` (INSTALL,
   "Operating turn control (G5a)"). What to do about it as an adapter author:
-  - **Learn your scheme from your own configuration.** The coordinator does not tell you at `Register`.
-    The operator chose the channel's `verification` when creating the instance, so give your adapter a
-    setting for it (the reference `channel-http` is a `none` channel and always offers cancel).
+  - **Learn your scheme from `Registered.verification`.** The coordinator reports it in the `Registered`
+    frame right after `Register` (the reference `channel-http` is a `none` channel and always offers cancel).
   - **Do not offer cancel on `oidc_jwt`, `matrix_event` or `signed_webhook` channels**: hide or disable the
     control rather than sending a CANCEL you know will be refused.
   - **If you send one anyway** (or the operator changed the scheme), the reply is an End with

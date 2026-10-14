@@ -173,7 +173,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
-            channel_type: "test".to_string(),
+            channel_type: format!("{instance_id}-type"),
             version: "0.0.0".to_string(),
             features: Some(Features {
                 streaming: false,

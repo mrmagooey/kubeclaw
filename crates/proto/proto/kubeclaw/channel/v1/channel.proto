@@ -174,5 +174,28 @@ message CoordinatorMsg {
     OutboundEnd outbound_end = 3;
     Presence presence = 4;
     Redact redact = 5;
+    // Sent exactly once, as the FIRST frame, after a good Register. Clients
+    // that do not know this variant can ignore it.
+    Registered registered = 6;
   }
+}
+
+// The coordinator's acknowledgement of a Register.
+message Registered {
+  string instance_id = 1;
+  // The instance's verification scheme as stored ("none", "oidc_jwt",
+  // "adapter_attested", "signed_webhook", "matrix_event").
+  string verification = 2;
+  // The features the coordinator will use for this session (what Register declared).
+  Features effective_features = 3;
+  Limits limits = 4;
+  string server_version = 5;
+  // The instance's operator-supplied `config` object, serialized as JSON ("{}" when absent).
+  string config_json = 6;
+}
+
+message Limits {
+  uint32 max_attachment_bytes = 1;
+  uint32 max_pending_per_conversation = 2;
+  uint32 outbound_buffer_frames = 3;
 }

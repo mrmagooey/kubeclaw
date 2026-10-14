@@ -63,6 +63,25 @@ fn full_turn_calls_fake_llm_and_a_real_tool_job_then_renders_the_reply() -> Resu
         &credential_file,
     )?;
 
+    // The coordinator answers a good Register with `Registered`; the reference adapter logs the instance id.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !adapter
+        .log()
+        .contains("registered with the coordinator")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reference adapter never logged the Registered frame: {}",
+            adapter.log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        adapter.log().contains("http-e2e-main"),
+        "the Registered log line must name the instance: {}",
+        adapter.log()
+    );
+
     let client = reqwest::blocking::Client::new();
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))

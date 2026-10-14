@@ -1438,6 +1438,8 @@ pub fn channel_http_binary() -> Result<std::path::PathBuf> {
 pub struct ChannelHttpProcess {
     child: std::process::Child,
     pub http_addr: String,
+    /// The adapter's stdout (where `tracing_subscriber::fmt` writes), so tests can assert on its log lines.
+    log_path: std::path::PathBuf,
     /// A12: kept alive for the life of the process -- `child` holds
     /// `KUBECLAW_BLOB_BASE_URL` pointed at this port-forward's local port,
     /// so dropping it early would break every attachment upload the
@@ -1481,13 +1483,16 @@ impl ChannelHttpProcess {
 
         let http_port = free_port();
         let http_addr = format!("127.0.0.1:{http_port}");
+        let log_path = std::env::temp_dir().join(format!("channel-http-{http_port}.log"));
+        let log_file = std::fs::File::create(&log_path)
+            .context("failed to create the channel-http adapter log file")?;
         let mut cmd = Command::new(binary);
         cmd.env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
             .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
             .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
             .env("KUBECLAW_HTTP_BIND", &http_addr)
             .env("KUBECLAW_BLOB_BASE_URL", &blob_base_url)
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(log_file))
             .stderr(Stdio::null());
         for (k, v) in extra_env {
             cmd.env(k, v);
@@ -1507,6 +1512,7 @@ impl ChannelHttpProcess {
                     return Ok(ChannelHttpProcess {
                         child,
                         http_addr,
+                        log_path,
                         _blob_pf: blob_pf,
                     });
                 }
@@ -1516,6 +1522,11 @@ impl ChannelHttpProcess {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Everything the adapter has logged so far, ANSI colour codes stripped.
+    pub fn log(&self) -> String {
+        strip_ansi_codes(&std::fs::read_to_string(&self.log_path).unwrap_or_default())
     }
 }
 
@@ -1956,6 +1967,7 @@ impl WebhookProcess {
         let child = Command::new(binary)
             .env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
             .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
+            .env("KUBECLAW_CHANNEL_TYPE", "slack")
             .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
             .env("KUBECLAW_HTTP_BIND", &http_addr)
             .stdout(Stdio::null())

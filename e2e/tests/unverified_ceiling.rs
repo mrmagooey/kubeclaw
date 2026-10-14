@@ -589,11 +589,12 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
-    let adapter = ChannelHttpProcess::start(
+    let adapter = ChannelHttpProcess::start_with_env(
         &binary,
         &coordinator_addr,
         &channel_instance_id,
         &credential_file,
+        &[("KUBECLAW_CHANNEL_TYPE", &channel_type)],
     )?;
 
     let client = reqwest::blocking::Client::new();

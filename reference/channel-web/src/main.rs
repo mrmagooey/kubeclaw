@@ -733,6 +733,9 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
                     .await;
             }
         }
+        Some(coordinator_msg::Payload::Registered(r)) => {
+            tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+        }
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
         Some(coordinator_msg::Payload::Presence(_))
         | Some(coordinator_msg::Payload::Redact(_))

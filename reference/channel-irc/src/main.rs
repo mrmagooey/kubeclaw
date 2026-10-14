@@ -423,6 +423,9 @@ async fn dispatch(
                 tracing::warn!(turn_id = %e.turn_id, "IRC outgoing channel closed; reply dropped");
             }
         }
+        Some(coordinator_msg::Payload::Registered(r)) => {
+            tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+        }
         Some(coordinator_msg::Payload::OutboundChunk(_))
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
         | Some(coordinator_msg::Payload::Presence(_))

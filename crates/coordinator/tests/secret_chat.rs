@@ -333,7 +333,7 @@ async fn connect(
     tx.send(ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance.into(),
-            channel_type: "secret-chat".into(),
+            channel_type: format!("{instance}-type"),
             version: "0.0.0".into(),
             features: Some(Features {
                 max_message_bytes: 65_536,

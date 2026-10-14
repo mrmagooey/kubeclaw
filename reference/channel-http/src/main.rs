@@ -48,6 +48,8 @@ const ATTACHMENT_UPLOAD_FAILED: &str = "attachment upload failed";
 struct Config {
     coordinator_addr: String,
     instance_id: String,
+    /// Sent as `Register.channel_type`; must equal the instance's registered type.
+    channel_type: String,
     credential_file: String,
     http_bind: String,
     max_message_bytes: u32,
@@ -69,6 +71,7 @@ impl Config {
                 .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
             instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
                 .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
+            channel_type: std::env::var("KUBECLAW_CHANNEL_TYPE").unwrap_or_else(|_| "http".to_string()),
             credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
                 .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
@@ -110,7 +113,7 @@ impl Config {
     fn register(&self) -> Register {
         Register {
             instance_id: self.instance_id.clone(),
-            channel_type: "http".to_string(),
+            channel_type: self.channel_type.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: Some(Features {
                 streaming: self.declare_streaming,
@@ -874,6 +877,9 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                 turns.record_unsolicited(e.turn_id, e.text, error);
             }
         }
+        Some(coordinator_msg::Payload::Registered(r)) => {
+            tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+        }
         // Presence has no HTTP representation (no typing indicator on this
         // surface).
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
@@ -1355,6 +1361,7 @@ mod tests {
         Config {
             coordinator_addr: "http://127.0.0.1:1".to_string(), // never dialled by these tests
             instance_id: instance_id.to_string(),
+            channel_type: "http".to_string(),
             credential_file: credential_file.to_string_lossy().to_string(),
             http_bind: "127.0.0.1:0".to_string(),
             max_message_bytes: 65_536,

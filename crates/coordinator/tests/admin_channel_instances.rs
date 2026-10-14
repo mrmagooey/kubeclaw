@@ -199,7 +199,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
-            channel_type: "test".to_string(),
+            channel_type: "http".to_string(),
             version: "0.0.0".to_string(),
             features: Some(Features {
                 streaming: false,
@@ -322,7 +322,13 @@ async fn connect_and_register(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
-    let stream = client.session(req).await.unwrap().into_inner();
+    let mut stream = client.session(req).await.unwrap().into_inner();
+    // The first frame of a good Register is `Registered`.
+    let first = stream.message().await.unwrap().expect("Registered");
+    assert!(matches!(
+        first.payload,
+        Some(kubeclaw_proto::channel::coordinator_msg::Payload::Registered(_))
+    ));
     (tx, stream)
 }
 

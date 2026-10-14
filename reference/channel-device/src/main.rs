@@ -237,6 +237,9 @@ fn dispatch(msg: CoordinatorMsg, replies: &Mutex<Replies>) {
             let error = e.error.map(|err| (err.code, err.message));
             replies.lock().unwrap().on_end(&e.turn_id, &e.text, error)
         }
+        Some(coordinator_msg::Payload::Registered(r)) => {
+            tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
+        }
         // Chunks (never declared), presence: nothing to record.
         _ => {}
     }

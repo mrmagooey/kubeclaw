@@ -636,11 +636,12 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     let channel_binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
-    let adapter = ChannelHttpProcess::start(
+    let adapter = ChannelHttpProcess::start_with_env(
         &channel_binary,
         &coordinator_addr,
         "dod-http",
         &credential_file,
+        &[("KUBECLAW_CHANNEL_TYPE", "http-dod-type")],
     )?;
 
     // `send_and_watch_for_jobs` (defined above) is what makes this safe
