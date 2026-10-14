@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "kubeclaw-channel-local"
 edition.workspace = true
 version.workspace = true

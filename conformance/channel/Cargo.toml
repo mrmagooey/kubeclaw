@@ -1,7 +1,10 @@
 [package]
 name = "kubeclaw-conformance-channel"
 edition.workspace = true
-version = "0.1.0"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Conformance harness for KubeClaw channel adapters (a fake coordinator)"
 
 [[bin]]
 name = "kubeclaw-conformance-channel"
@@ -17,7 +20,7 @@ name = "nonconforming-identity-stub"
 path = "src/bin/nonconforming_identity_stub.rs"
 
 [dependencies]
-kubeclaw-proto = { path = "../../crates/proto" }
+kubeclaw-proto = { path = "../../crates/proto", version = "0.1.0", default-features = false }
 tonic = "0.12"
 tokio = { version = "1", features = ["full"] }
 # "net" is needed by TcpListenerStream, used by the run_channel_suite_* entry points to

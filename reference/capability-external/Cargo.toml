@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "capability-external"
 edition.workspace = true
 version = "0.1.0"
