@@ -189,10 +189,15 @@ fn every_admin_cli_variable_has_a_row() {
             .unwrap();
     // The variables kubeclaw-admin itself reads (clap `env =`); every other name in the file is a message about the
     // coordinator. Each must still appear in the source, so a removed or renamed read fails here.
-    let own: BTreeSet<String> = ["KUBECLAW_ADMIN_URL", "KUBECLAW_ADMIN_TOKEN"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let own: BTreeSet<String> = [
+        "KUBECLAW_ADMIN_URL",
+        "KUBECLAW_ADMIN_TOKEN",
+        "KUBECLAW_ADMIN_API_KEY",
+        "KUBECLAW_ADMIN_CA_FILE",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     for v in &own {
         assert!(
             src.contains(&format!("env = \"{v}\"")),

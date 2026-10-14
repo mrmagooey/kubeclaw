@@ -1054,6 +1054,12 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_OIDC_AUDIENCE` | unset | `aud` an OIDC ID token must carry (the web adapter's client id). Part of the OIDC group above. | all |
 | `KUBECLAW_BROKER_OIDC_JWKS_URL` | unset | Full broker-fronted URL of the IdP's JWKS (a passthrough catalog entry; the coordinator has no internet egress). Part of the OIDC group above. | all |
 | `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | unset | Broker-fronted URL of the `matrix-verify` catalog entry. Unset: a channel manifest declaring `matrix_event` verification is refused. | all |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | unset | The `aud` an admin OIDC ID token must carry; setting it is what enables admin OIDC login (unset: `credentials.type = oidc` is refused, with no fallback to the channel verifier). Startup aborts if it equals `KUBECLAW_OIDC_AUDIENCE`; a channel-instance `oidc` override with this audience is refused. See "Admin OIDC login and per-channel OIDC". | all |
+| `KUBECLAW_ADMIN_OIDC_ISSUER` | `KUBECLAW_OIDC_ISSUER` | `iss` an admin ID token must carry. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_OIDC_ISSUER` set, startup aborts. | all |
+| `KUBECLAW_ADMIN_OIDC_JWKS_URL` | `KUBECLAW_BROKER_OIDC_JWKS_URL` | Broker-fronted JWKS URL for admin ID tokens. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_BROKER_OIDC_JWKS_URL` set, startup aborts. | all |
+| `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` | `86400` | Longest lifetime of a channel tunnel/broker token, for both `POST /admin/channel-tokens` and renewal on `POST /v1/channel-token`. Digits only, `60..=4294967295`; anything else aborts startup. | all |
+| `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Listener TLS". | all |
+| `KUBECLAW_LISTENER_TLS_KEY_FILE` | unset | PEM private key matching `KUBECLAW_LISTENER_TLS_CERT_FILE`. Both or neither. | all |
 | `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
 | `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. Set it to your own `broker.<ns>.svc.cluster.local` (see "Operating secret backends and dynamic services"). | all |
 | `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`; set identically on the broker. An unknown or empty value is a startup error. | all |
@@ -1110,7 +1116,9 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | Variable | Required / default | Meaning | Mode |
 |---|---|---|---|
 | `KUBECLAW_ADMIN_URL` | **required** (or `--url`) | The coordinator's admin base URL for `kubeclaw-admin`, e.g. `http://127.0.0.1:9002`. | all |
-| `KUBECLAW_ADMIN_TOKEN` | **required** (or `--token`) | Session token from `kubeclaw-admin login`; preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_TOKEN` | **required** unless an API key is given (or `--token`) | Session token from `kubeclaw-admin login`; preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_API_KEY` | unset (or `--api-key`) | Admin API key (`kcak_...`, from `kubeclaw-admin api-key create`) used instead of a session token; same grants as its owner. Preferred over the flag, which leaks through `ps`. | all |
+| `KUBECLAW_ADMIN_CA_FILE` | unset (or `--ca-file`) | PEM file of an extra CA to trust for an `https://` admin URL (coordinator listener TLS with a private CA). Without it the built-in web roots apply. | all |
 
 ### Job runner modes
 
