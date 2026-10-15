@@ -29,11 +29,15 @@
 //! This adapter is a reference implementation of the OIDC protocol surface,
 //! not a production pattern. It deliberately omits:
 //!
-//! - **Session handling**: conversation state does not persist across requests
-//!   (see `LoginStore` for single-use state).
+//! - **Session handling**: no cookies or server-side sessions. `/callback`
+//!   returns the ID token to the caller, who must present it as a Bearer token
+//!   on every `/message`. The only server state is `LoginStore`, an in-process
+//!   map of pending PKCE/CSRF login state (lost on restart, not shared across
+//!   replicas).
 //! - **Token refresh**: does not handle token expiry or request a refresh token.
+//!   Token expiry is enforced only by the coordinator.
 //! - **Conversation ownership check**: does not verify the caller owns the
-//!   conversation they are writing to (see `build_inbound`, line 189).
+//!   conversation they are writing to (see `build_inbound`).
 //! - **`conversation_kind`**: never set (remains 0, see `build_inbound`).
 //! - **Attachments**: not declared in Features (see `register`), not accepted in
 //!   `post_message`.
