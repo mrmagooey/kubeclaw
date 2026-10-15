@@ -338,6 +338,7 @@ pub async fn spawn_admin_server_with_health(
             Arc::new(ConnectionRegistry::new()),
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
         )
         .with_health(health),
     );
@@ -367,6 +368,7 @@ pub async fn spawn_admin_server_with_namespace(
             Arc::new(ConnectionRegistry::new()),
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
         )
         .with_kubeclaw_namespace(namespace),
     );
@@ -422,6 +424,7 @@ pub async fn spawn_admin_server_full(
             Arc::new(ConnectionRegistry::new()),
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
         )
         .with_secrets(writer, Arc::new(config)),
     );
@@ -545,6 +548,7 @@ async fn admin_server_with_policy(
         Arc::new(ConnectionRegistry::new()),
         keyring,
         turns,
+        kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

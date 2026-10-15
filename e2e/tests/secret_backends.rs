@@ -854,6 +854,20 @@ fn shared_and_external(s: &'static Ssb, backend: Backend) -> Result<()> {
     let (st, body) = forged_get(pf.local_port, &token, &sid, "/headers", &[])?;
     ensure!(st == 200 && body.contains("Bearer shared-v2") && !body.contains("shared-v1"), "the broker's own write invalidates its cache: {st} {}", scrub(&body));
 
+    // `secret ls --kind` (forgejo #88): the filter keeps one kind; an unknown kind is refused by the CLI before any request.
+    let kinds_of = |out: &str| -> Result<Vec<(String, String)>> {
+        let v: serde_json::Value = serde_json::from_str(out).context("secret ls output is not JSON")?;
+        Ok(v.as_array().context("secret ls prints a JSON array")?.iter()
+            .map(|i| (i["kind"].as_str().unwrap_or_default().to_string(), i["name"].as_str().unwrap_or_default().to_string()))
+            .collect())
+    };
+    let shared_only = kinds_of(&admin_ok(&["secret", "ls", "--kind", "shared"])?)?;
+    ensure!(shared_only.iter().all(|(k, _)| k == "shared") && shared_only.iter().any(|(_, n)| n == "ssb-shared"), "kind=shared: {shared_only:?}");
+    let per_user_only = kinds_of(&admin_ok(&["secret", "ls", "--kind", "per_user"])?)?;
+    ensure!(per_user_only.iter().all(|(k, _)| k == "per_user"), "kind=per_user returned a shared entry: {per_user_only:?}");
+    let (ok, _, _) = admin_run(&["secret", "ls", "--kind", "bogus"], None)?;
+    ensure!(!ok, "an unknown --kind must be refused");
+
     // External reference: read-only.
     backend.create_external("ext-v1")?;
     admin_ok(&["secret", "register", "ssb-ext", "--ref", backend.external_ref()])?;

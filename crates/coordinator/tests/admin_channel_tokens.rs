@@ -234,6 +234,7 @@ async fn spawn_admin_server(
         Arc::new(ConnectionRegistry::new()),
         keyring,
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1117,6 +1118,7 @@ async fn spawn_admin_server_with_max_ttl(
             Arc::new(ConnectionRegistry::new()),
             keyring,
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
         )
         .with_channel_token_max_ttl_secs(max_ttl_secs),
     );

@@ -676,8 +676,13 @@ enum SecretAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// List secret metadata (never values).
-    Ls(TokenArg),
+    /// List secret metadata (never values). `--kind` keeps only shared secrets or only per-user counts.
+    Ls {
+        #[arg(long, value_parser = ["shared", "per_user"])]
+        kind: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Show one shared secret's metadata (never its value).
     Get {
         name: String,
@@ -1277,17 +1282,6 @@ fn quota_item_segments(subject: &QuotaSubjectArg, kind: &str) -> [String; 3] {
     }
 }
 
-/// Renders a `GET /admin/users` response body as one `id\tusername\tstatus`
-/// line per entry, in the order given (the server already sorts by
-/// username -- this must not re-sort). An empty slice renders no lines and
-/// must not panic.
-fn render_users(users: &[UserSummary]) -> String {
-    users
-        .iter()
-        .map(|u| format!("{}\t{}\t{}\n", u.user_id, u.username, u.status))
-        .collect()
-}
-
 /// The `POST /admin/users/:username/api-keys` body.
 fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::Value {
     match expires_in_secs {
@@ -1298,8 +1292,8 @@ fn api_key_create_body(name: &str, expires_in_secs: Option<u64>) -> serde_json::
 
 /// Pretty-prints a manifest (or list of manifests) response body as
 /// indented JSON -- there is no fixed column set to tabulate the way
-/// `render_users` does (three different shapes across the three kinds), so
-/// this is the honest rendering.
+/// the list commands share (different shapes across kinds), so this is the
+/// honest rendering.
 fn render_manifest_json(body: &serde_json::Value) -> String {
     serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }
@@ -1495,19 +1489,6 @@ fn service_add_request(
         body["secret"] = serde_json::json!(secret);
     }
     body
-}
-
-#[derive(serde::Deserialize)]
-struct UserSummary {
-    user_id: String,
-    username: String,
-    status: String,
-}
-
-#[derive(serde::Deserialize)]
-struct WhoamiResponse {
-    user_id: String,
-    username: String,
 }
 
 /// Maps `/authenticate`'s response status to an exit message that reveals
@@ -1813,19 +1794,16 @@ async fn run() -> anyhow::Result<()> {
                 let body = resp.text().await.unwrap_or_default();
                 anyhow::bail!(authenticated_error_message(status, &body));
             }
-            let who: WhoamiResponse = resp.json().await?;
-            // id first, matching `render_users`' `id\tusername\tstatus`.
-            // An operator scripting against both commands should not have
-            // to remember that the columns swap between them.
-            println!("{}\t{}", who.user_id, who.username);
+            // The API body is exactly `{"user_id","username"}`; print it as is.
+            let who: serde_json::Value = resp.json().await?;
+            println!("{}", render_manifest_json(&who));
         }
         Command::Users(TokenArg { token }) => {
             let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
                 .with_context(|| format!("parsing --url {:?}", cli.url))?;
             let all =
                 list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
-            let users: Vec<UserSummary> = serde_json::from_value(all)?;
-            print!("{}", render_users(&users));
+            println!("{}", render_manifest_json(&all));
         }
         Command::LinkIdentity(LinkIdentityArgs {
             provider,
@@ -2511,15 +2489,15 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
             }
-            SecretAction::Ls(TokenArg { token }) => {
-                let all = list_all(
-                    &client,
-                    admin_url(&cli.url, &["secrets"])?,
-                    &token,
-                    cli.limit,
-                    secret_error_message,
-                )
-                .await?;
+            SecretAction::Ls {
+                kind,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["secrets"])?;
+                if let Some(kind) = &kind {
+                    url.query_pairs_mut().append_pair("kind", kind);
+                }
+                let all = list_all(&client, url, &token, cli.limit, secret_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
         },
@@ -3097,6 +3075,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secret_ls_takes_only_the_two_kinds() {
+        let parse = |kind: &[&str]| {
+            let mut a = vec![
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "secret",
+                "ls",
+                "--token",
+                "t",
+            ];
+            a.extend(kind);
+            Cli::try_parse_from(a).is_ok()
+        };
+        assert!(parse(&[]) && parse(&["--kind", "shared"]) && parse(&["--kind", "per_user"]));
+        assert!(!parse(&["--kind", "bogus"]) && !parse(&["--kind", ""]));
+    }
+
+    #[test]
     fn identity_list_parses_with_or_without_needs_relink_and_link_identity_takes_a_fingerprint() {
         assert!(Cli::try_parse_from([
             "kubeclaw-admin",
@@ -3469,28 +3466,14 @@ mod tests {
     }
 
     #[test]
-    fn render_users_emits_one_tab_separated_line_per_entry_in_order() {
-        let users = vec![
-            UserSummary {
-                user_id: "id-1".into(),
-                username: "alice".into(),
-                status: "active".into(),
-            },
-            UserSummary {
-                user_id: "id-2".into(),
-                username: "bob".into(),
-                status: "active".into(),
-            },
-        ];
-        assert_eq!(
-            render_users(&users),
-            "id-1\talice\tactive\nid-2\tbob\tactive\n"
-        );
-    }
-
-    #[test]
-    fn render_users_on_an_empty_list_renders_no_lines_and_does_not_panic() {
-        assert_eq!(render_users(&[]), "");
+    fn render_manifest_json_keeps_user_and_whoami_fields_and_order() {
+        let users = serde_json::json!([
+            {"user_id": "id-1", "username": "alice", "status": "active"},
+            {"user_id": "id-2", "username": "oidc:https://idp.example:sub-9", "status": "disabled"},
+        ]);
+        let back: serde_json::Value = serde_json::from_str(&render_manifest_json(&users)).unwrap();
+        assert_eq!(back, users);
+        assert_eq!(render_manifest_json(&serde_json::json!([])), "[]");
     }
 
     #[test]
