@@ -396,7 +396,10 @@ async fn end_for(s: &mut Rx, turn_id: &str) -> OutboundEnd {
 }
 
 fn assert_finished(turn_id: &str, outcome: &str) -> String {
-    let started = lines(turn_id, "turn started");
+    assert_finished_for(turn_id, outcome, None)
+}
+
+fn assert_finished_for(turn_id: &str, outcome: &str, principal: Option<uuid::Uuid>) -> String {
     let finished = lines(turn_id, "turn finished");
     assert_eq!(
         finished.len(),
@@ -414,7 +417,10 @@ fn assert_finished(turn_id: &str, outcome: &str) -> String {
         "{f}"
     );
     assert!(f.contains("instance_id="), "{f}");
-    let _ = started;
+    assert!(f.contains(&format!("turn_id={turn_id}")), "{f}");
+    if let Some(p) = principal {
+        assert!(f.contains(&format!("principal_id={p}")), "{f}");
+    }
     f
 }
 
@@ -463,12 +469,12 @@ async fn completed_failed_cancelled_and_refused_turns_each_log_one_started_and_o
 
     // failed (the LLM has nothing scripted)
     insert_channel(&pool, "chan-log-fail", "none").await;
-    link_identity(&pool, "chan-log-fail", "bob-native").await;
+    let bob = link_identity(&pool, "chan-log-fail", "bob-native").await;
     let addr = spawn(pool.clone(), Arc::new(scripted(0)), None).await;
     let (tx, mut s) = connect(addr, "chan-log-fail").await;
     let (start, end) = run_pair(&tx, &mut s, inbound("bob-native", "room-f", "k1", vec![])).await;
     assert!(end.error.is_some());
-    assert_finished(&start.turn_id, "failed");
+    assert_finished_for(&start.turn_id, "failed", Some(bob));
     assert_eq!(lines(&start.turn_id, "turn started").len(), 1);
 
     // refused by policy (disabled principal)
@@ -483,7 +489,7 @@ async fn completed_failed_cancelled_and_refused_turns_each_log_one_started_and_o
     let (tx, mut s) = connect(addr, "chan-log-dis").await;
     let (start, end) = run_pair(&tx, &mut s, inbound("carol-native", "room-d", "k1", vec![])).await;
     assert!(end.error.is_some());
-    assert_finished(&start.turn_id, "refused");
+    assert_finished_for(&start.turn_id, "refused", Some(carol));
     assert_eq!(lines(&start.turn_id, "turn started").len(), 1);
 
     // refused at admission (over-long text)
@@ -500,7 +506,7 @@ async fn completed_failed_cancelled_and_refused_turns_each_log_one_started_and_o
 
     // cancelled
     insert_channel(&pool, "chan-log-can", "none").await;
-    link_identity(&pool, "chan-log-can", "dan-native").await;
+    let dan = link_identity(&pool, "chan-log-can", "dan-native").await;
     let reached = Arc::new(tokio::sync::Notify::new());
     let addr = spawn(pool.clone(), Arc::new(Stall(reached.clone())), None).await;
     let (tx, mut s) = connect(addr, "chan-log-can").await;
@@ -514,7 +520,7 @@ async fn completed_failed_cancelled_and_refused_turns_each_log_one_started_and_o
     send(&tx, c).await;
     let end = end_for(&mut s, &start.turn_id).await;
     assert!(end.error.is_some());
-    assert_finished(&start.turn_id, "cancelled");
+    assert_finished_for(&start.turn_id, "cancelled", Some(dan));
     assert_eq!(lines(&start.turn_id, "turn started").len(), 1);
 }
 
@@ -568,12 +574,55 @@ async fn an_oidc_turn_never_logs_the_token_the_payload_bytes_the_username_or_the
     ] {
         assert!(!log.contains(secret), "the log leaks {secret:?}");
     }
-    if !username.is_empty() {
-        let mine: Vec<&str> = log.lines().filter(|l| l.contains(&start.turn_id)).collect();
-        assert!(
-            mine.iter().all(|l| !l.contains(&username)),
-            "the turn lines leak the username {username:?}: {mine:?}"
-        );
-    }
+    assert!(!username.is_empty());
+    assert!(
+        !log.contains(&username),
+        "the log leaks the username {username:?}"
+    );
     assert!(!lines("chan-log-oidc", "inbound verified").is_empty());
+}
+
+/// A provider that panics.
+struct Boom;
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for Boom {
+    async fn complete(
+        &self,
+        _req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        panic!("boom-71");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_turn_still_logs_one_finished_failed() {
+    log_buf();
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan-log-panic", "none").await;
+    let eve = link_identity(&pool, "chan-log-panic", "eve-native").await;
+    let addr = spawn(pool.clone(), Arc::new(Boom), None).await;
+    let (tx, mut s) = connect(addr, "chan-log-panic").await;
+    send(&tx, inbound("eve-native", "room-p", "k1", vec![])).await;
+    let start = recv_start(&mut s).await;
+    let _ = end_for(&mut s, &start.turn_id).await;
+    assert_eq!(lines(&start.turn_id, "turn started").len(), 1);
+    assert_finished_for(&start.turn_id, "failed", Some(eve));
+}
+
+#[tokio::test]
+async fn a_rejected_control_frame_is_not_a_turn_and_logs_no_turn_finished() {
+    log_buf();
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    // Cancel is not honoured on a signed_webhook-less oidc channel without proof; use an unknown control value.
+    insert_channel(&pool, "chan-log-ctl", "none").await;
+    link_identity(&pool, "chan-log-ctl", "fay-native").await;
+    let addr = spawn(pool.clone(), Arc::new(scripted(0)), None).await;
+    let (tx, mut s) = connect(addr, "chan-log-ctl").await;
+    let mut c = inbound("fay-native", "room-x", "k1", vec![]);
+    c.control = 99;
+    let (start, end) = run_pair(&tx, &mut s, c).await;
+    assert_eq!(code(&end), "unsupported_control");
+    assert!(lines(&start.turn_id, "turn finished").is_empty());
+    assert!(lines(&start.turn_id, "turn started").is_empty());
 }

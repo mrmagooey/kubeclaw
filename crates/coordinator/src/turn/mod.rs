@@ -1781,6 +1781,7 @@ async fn run_turn_inner(
     let step = match raced {
         Ok(step) => step,
         Err(panic) => {
+            log_finished("failed");
             if let Err(e) =
                 reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
             {

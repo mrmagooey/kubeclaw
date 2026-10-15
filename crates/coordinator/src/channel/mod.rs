@@ -1428,10 +1428,13 @@ async fn handle_inbound_body(
     let m = match admit {
         Admit::Refuse { code, message } => {
             // Issue #71: a frame refused at admission never reaches `run_turn`, so its one lifecycle line is here.
-            tracing::info!(
-                turn_id = %turn_id, instance_id = %instance_id, outcome = "refused", refusal = code,
-                "turn finished"
-            );
+            // A rejected control frame (cancel unsupported / unsupported control) is not a turn: no lifecycle line.
+            if code != CANCEL_NOT_SUPPORTED_CODE && code != UNSUPPORTED_CONTROL_CODE {
+                tracing::info!(
+                    turn_id = %turn_id, instance_id = %instance_id, outcome = "refused", refusal = code,
+                    "turn finished"
+                );
+            }
             respond(
                 &sink,
                 &instance_id,
