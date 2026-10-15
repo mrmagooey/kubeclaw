@@ -60,7 +60,7 @@ is: send `native_identity` un-namespaced (the coordinator applies
 
 **Two secrets, do not mix them up.** The *session credential* above is minted once, when the operator creates your channel
 instance (`kubeclaw-admin channel-instance put`; printed or written to a file once, replaced with `channel-instance
-rotate-credential`). It authenticates you to the coordinator (gRPC 9000, `History`, blob 9001), and it never expires. If your adapter also
+rotate-credential`). It authenticates you to the coordinator (gRPC 9000, `History`, `DeleteConversation`, blob 9001), and it never expires. If your adapter also
 reaches a third-party system through the broker, the operator separately mints a *tunnel/broker token* (`kubeclaw-admin
 channel-token mint`), which does expire and which you renew yourself with the session credential (section 16). A token is never a
 substitute for the credential, or the other way round. Both are secrets: see the checklist. INSTALL step 12 has the operator commands.
@@ -684,12 +684,35 @@ that keeps nothing durable (a pod with no volume) loses nothing by restarting; i
 - **Limit.** `limit` 0 means 50; more than 200 is clamped to 200 (never an error). A `before` this service did not issue is
   `INVALID_ARGUMENT`.
 
-Deletion of a conversation or message is not supported yet: there is no rpc and no admin route for it today, and `History` will keep
-returning what was stored. If your platform promises users that deleting a chat deletes their data, do not make that promise on
-the coordinator's behalf.
+### Deleting a conversation
 
-The reference `channel-http` adapter exposes `GET /history?conversation=<ref>&before=&limit=` as a **test vehicle** for the e2e
-suite. It is unauthenticated (it answers any caller with the instance's transcripts); do not expose it to untrusted peers and do
+`rpc DeleteConversation(DeleteConversationRequest{conversation_ref}) returns (DeleteConversationResponse{})` erases a conversation
+you own, for example when a user asks to delete their chat or the platform deleted the room. It is optional: an adapter that
+never calls it needs nothing. An older coordinator answers `UNIMPLEMENTED`; handle that. Deleting a single message is not supported.
+
+- **Auth and scope.** Identical to `History` (credential + `x-kubeclaw-channel-instance` metadata; only your instance's conversations).
+  A conversation that does not exist for your instance and one that belongs to another instance both answer `NOT_FOUND "no such conversation"`.
+- **Idempotency.** The second call for the same ref is `NOT_FOUND`. After a retry, treat `NOT_FOUND` as "already gone".
+- **Errors.** `UNAUTHENTICATED` (credential/instance), `INVALID_ARGUMENT` (empty ref), `NOT_FOUND`, `ABORTED` ("conversation busy, retry":
+  the coordinator could not take the conversation's turn slot within 10 seconds; nothing was erased; retry), `INTERNAL` (nothing was erased; retry).
+- **What is erased.** The conversation row and its messages, summaries and attachment links; the attachment bytes of your instance that no
+  other message references (bytes shared with a surviving conversation stay); the text of background tasks that pointed at the conversation
+  (`description` and `result_preview` become `[erased]`, `result_content` is cleared; the rows remain as shells with status and timings only);
+  the prompts of schedules for that ref (they are cancelled, `cancelled_by` `system:conversation_deleted`); and every other
+  stored copy of the `conversation_ref` (task and schedule rows keep an `erased:<id>` placeholder, service origin and link-code provenance is cleared).
+- **Running and queued turns.** They are cancelled first (each adapter gets `turn_cancelled`, and an audit row is written per cancelled turn).
+  A message you send for the same ref while the delete is in flight waits and then starts a FRESH conversation with an empty history; the same
+  holds for any message after the delete. Deleting a conversation whose first turn is still running (not yet persisted) cancels that turn and returns `NOT_FOUND`.
+- **Audit.** The coordinator records that a deletion happened (one row: no principal, via `channel:<instance>`, conversation uuid and counts; never the ref or any content).
+- **What it does not do.** It does not recall messages already delivered to the platform or to the model provider, and `Redact` stays best
+  effort. Coordinator memory holding undelivered replies for a disconnected adapter is not purged (bounded, lost on restart). Free-text cancel
+  reasons on task rows are system text and are kept. A deduplicated upload of identical bytes by the same instance racing the delete can lose its blob; the
+  turn that referenced it fails with the existing "blob no longer available" error and the adapter re-uploads.
+- **Operators.** Operator-initiated erasure is not provided; it needs an admin conversation listing first. Until then an operator cannot erase a
+  conversation on a user's behalf except by deleting the whole channel instance.
+
+The reference `channel-http` adapter exposes `GET /history?conversation=<ref>&before=&limit=` and `POST /delete` (`{"conversation": "<ref>"}`) as **test vehicles** for the e2e
+suite. They are unauthenticated (they answer, or erase, for any caller on the instance's conversations); do not expose it to untrusted peers and do
 not copy it.
 
 ## 16. Renewing the tunnel token
