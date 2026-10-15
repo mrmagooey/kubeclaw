@@ -43,6 +43,27 @@ const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// force a broker round trip per request).
 const KEYLESS_REFETCH_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Soft lifetime of a cached JWKS (issue #62). The first verification after
+/// it elapses refetches once (lazily, no background task), so a signing key
+/// the IdP revoked or rotated away stops verifying within this window. A bad
+/// signature on a known `kid` still never fetches; the refresh is bounded to
+/// one per TTL no matter who calls.
+pub const JWKS_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Hard cap on serving a stale JWKS when the refetch fails (an IdP blip must
+/// not log out every user holding a valid ID token). Measured from the last
+/// successful fetch; past it verification fails closed.
+pub const JWKS_HARD_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+/// Time source for cache ages and throttles; injectable so tests need not sleep.
+pub type Clock = std::sync::Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
+
+/// A fetched key set and when it was fetched.
+struct CachedJwks {
+    set: JwkSet,
+    fetched_at: std::time::Instant,
+}
+
 /// Clock-skew leeway applied to `exp` comparisons: 60 seconds, enough to
 /// absorb ordinary NTP drift between the coordinator and an external IdP's
 /// clock without meaningfully widening the window an expired token stays
@@ -114,9 +135,14 @@ pub struct OidcVerifier {
     audience: String,
     broker_jwks_url: String,
     http: reqwest::Client,
-    jwks: RwLock<Option<JwkSet>>,
+    jwks: RwLock<Option<CachedJwks>>,
+    /// Held across a JWKS fetch so concurrent expiry causes one fetch.
+    refresh_lock: tokio::sync::Mutex<()>,
     /// When a kidless token last forced a JWKS refetch (see `verify`).
     last_keyless_refetch: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When a TTL refetch last failed; throttles retries during an outage.
+    last_failed_refetch: std::sync::Mutex<Option<std::time::Instant>>,
+    clock: Clock,
 }
 
 /// Per-instance verifiers, cached by (issuer, audience, jwks_url) so instances
@@ -185,8 +211,21 @@ impl OidcVerifier {
                 "reqwest client with only a timeout and redirect policy cannot fail to build",
             ),
             jwks: RwLock::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
             last_keyless_refetch: std::sync::Mutex::new(None),
+            last_failed_refetch: std::sync::Mutex::new(None),
+            clock: std::sync::Arc::new(std::time::Instant::now),
         }
+    }
+
+    /// Replaces the time source (tests drive cache expiry with a fake clock).
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> std::time::Instant {
+        (self.clock)()
     }
 
     /// Verifies `id_token`, fail-closed on every path: unknown `kid`, bad
@@ -200,7 +239,7 @@ impl OidcVerifier {
         let kid = header.kid.as_deref();
         let (jwk, from_cache) = self.key_for(kid).await?;
         match validate_token(id_token, &jwk, &self.issuer, &self.audience) {
-            // The JWKS has no TTL, and a kidless token cannot signal "unknown
+            // A kidless token cannot signal "unknown
             // key" the way an unknown kid does, so after an IdP key rotation
             // it would fail against the stale cached sole key forever. Refetch
             // once (rate-limited) and retry once.
@@ -222,39 +261,114 @@ impl OidcVerifier {
     async fn refetch_for_keyless(&self) -> Option<Jwk> {
         {
             let mut last = self.last_keyless_refetch.lock().unwrap();
-            if last.is_some_and(|t| t.elapsed() < KEYLESS_REFETCH_MIN_INTERVAL) {
+            let now = self.now();
+            if last.is_some_and(|t| now.saturating_duration_since(t) < KEYLESS_REFETCH_MIN_INTERVAL)
+            {
                 return None;
             }
-            *last = Some(std::time::Instant::now());
+            *last = Some(now);
         }
+        let _flight = self.refresh_lock.lock().await;
         let fresh = self.fetch_jwks().await.ok()?;
         let found = select_jwk(&fresh, None).cloned().ok();
-        *self.jwks.write().await = Some(fresh);
+        self.store(fresh).await;
         found
     }
 
+    async fn store(&self, set: JwkSet) {
+        *self.jwks.write().await = Some(CachedJwks {
+            set,
+            fetched_at: self.now(),
+        });
+    }
+
     /// Resolves the token's `kid` (or, absent one, the JWKS's sole signing
-    /// key) to a JWK, refreshing the JWKS cache at most once per call and
-    /// only when the cached set cannot answer -- never on a verification
-    /// failure for a *known* kid (bad signature, expired, wrong issuer or
-    /// audience all leave the cache untouched). Refreshing on every failure
-    /// is exactly the drift a M2b capability shipped and review caught: it
-    /// would let a caller holding a bad-but-known-kid token force a broker
-    /// round trip on every single attempt.
+    /// key) to a JWK. The cached set answers while younger than `JWKS_TTL`;
+    /// it is refetched (single-flight) when it cannot resolve the kid, or
+    /// once it is older than `JWKS_TTL` (issue #62), and never on a
+    /// verification failure for a *known* kid (bad signature, expired, wrong
+    /// issuer or audience all leave the cache untouched). Refreshing on every
+    /// failure is exactly the drift a M2b capability shipped and review
+    /// caught: it would let a caller holding a bad-but-known-kid token force a
+    /// broker round trip on every single attempt.
+    ///
+    /// If the TTL refetch fails, the stale set keeps serving until
+    /// `JWKS_HARD_MAX_AGE` since the last good fetch, then verification fails
+    /// closed. Failed TTL refetches are throttled to one per
+    /// `KEYLESS_REFETCH_MIN_INTERVAL`.
     async fn key_for(&self, kid: Option<&str>) -> Result<(Jwk, bool), OidcVerifyError> {
         {
             let cached = self.jwks.read().await;
-            if let Some(set) = cached.as_ref() {
-                if let Ok(jwk) = select_jwk(set, kid) {
-                    return Ok((jwk.clone(), true));
+            if let Some(c) = cached.as_ref() {
+                if self.now().saturating_duration_since(c.fetched_at) < JWKS_TTL {
+                    if let Ok(jwk) = select_jwk(&c.set, kid) {
+                        return Ok((jwk.clone(), true));
+                    }
                 }
             }
         }
 
-        let fresh = self.fetch_jwks().await?;
-        let found = select_jwk(&fresh, kid).cloned();
-        *self.jwks.write().await = Some(fresh);
-        found.map(|j| (j, false))
+        let _flight = self.refresh_lock.lock().await;
+        // Another caller may have refreshed while we waited for the lock.
+        let stale = {
+            let cached = self.jwks.read().await;
+            match cached.as_ref() {
+                Some(c) => {
+                    let age = self.now().saturating_duration_since(c.fetched_at);
+                    if age < JWKS_TTL {
+                        if let Ok(jwk) = select_jwk(&c.set, kid) {
+                            return Ok((jwk.clone(), true));
+                        }
+                        None
+                    } else {
+                        Some((c.set.clone(), age))
+                    }
+                }
+                None => None,
+            }
+        };
+
+        if let Some((set, age)) = &stale {
+            let throttled = self.last_failed_refetch.lock().unwrap().is_some_and(|t| {
+                self.now().saturating_duration_since(t) < KEYLESS_REFETCH_MIN_INTERVAL
+            });
+            if throttled {
+                return Self::serve_stale(set, *age, kid);
+            }
+        }
+
+        match self.fetch_jwks().await {
+            Ok(fresh) => {
+                let found = select_jwk(&fresh, kid).cloned();
+                self.store(fresh).await;
+                *self.last_failed_refetch.lock().unwrap() = None;
+                found.map(|j| (j, false))
+            }
+            Err(e) => match stale {
+                Some((set, age)) => {
+                    *self.last_failed_refetch.lock().unwrap() = Some(self.now());
+                    tracing::warn!(
+                        cache_age_secs = age.as_secs(),
+                        "JWKS refetch failed; serving the stale key set until the hard cap"
+                    );
+                    Self::serve_stale(&set, age, kid)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    fn serve_stale(
+        set: &JwkSet,
+        age: Duration,
+        kid: Option<&str>,
+    ) -> Result<(Jwk, bool), OidcVerifyError> {
+        if age >= JWKS_HARD_MAX_AGE {
+            return Err(OidcVerifyError::Unavailable(
+                "JWKS cache expired and the key set could not be refreshed".to_string(),
+            ));
+        }
+        select_jwk(set, kid).map(|j| (j.clone(), true))
     }
 
     async fn fetch_jwks(&self) -> Result<JwkSet, OidcVerifyError> {
@@ -669,5 +783,222 @@ mod tests {
             keys: vec![ec_jwk(Some("sig"), None), enc],
         };
         assert!(select_jwk(&set, None).is_ok());
+    }
+
+    // -- issue #62: JWKS lifetime, driven by a fake clock --------------------
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Clone)]
+    struct FakeClock {
+        base: std::time::Instant,
+        offset_secs: Arc<AtomicU64>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                base: std::time::Instant::now(),
+                offset_secs: Arc::new(AtomicU64::new(0)),
+            }
+        }
+        fn advance(&self, d: Duration) {
+            self.offset_secs.fetch_add(d.as_secs(), Ordering::SeqCst);
+        }
+        fn clock(&self) -> Clock {
+            let this = self.clone();
+            Arc::new(move || {
+                this.base + Duration::from_secs(this.offset_secs.load(Ordering::SeqCst))
+            })
+        }
+    }
+
+    const JWKS_PATH: &str = "/jwks";
+
+    async fn serve(server: &MockServer, status: u16, keys: Vec<Jwk>) {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({ "keys": keys })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn fetches(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    /// A verifier on a fake clock against a mock JWKS serving one RSA key "k1".
+    async fn fixture() -> (MockServer, OidcVerifier, FakeClock, RsaPrivateKey) {
+        let key = rsa_key();
+        let server = MockServer::start().await;
+        serve(&server, 200, vec![rsa_jwk(&key, Some("k1"), Some("RS256"))]).await;
+        let clock = FakeClock::new();
+        let v = OidcVerifier::new(
+            ISS.into(),
+            AUD.into(),
+            format!("{}{JWKS_PATH}", server.uri()),
+        )
+        .with_clock(clock.clock());
+        (server, v, clock, key)
+    }
+
+    fn token_for(key: &RsaPrivateKey, kid: &str) -> String {
+        let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let ek = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        let mut h = Header::new(Algorithm::RS256);
+        h.kid = Some(kid.into());
+        jsonwebtoken::encode(&h, &claims(), &ek).unwrap()
+    }
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn within_the_ttl_the_cache_answers_without_a_fetch() {
+        let (server, v, clock, key) = fixture().await;
+        let t = token_for(&key, "k1");
+        v.verify(&t).await.unwrap();
+        clock.advance(JWKS_TTL - Duration::from_secs(1));
+        v.verify(&t).await.unwrap();
+        assert_eq!(fetches(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_removed_kid_stops_verifying_after_the_ttl_refetch() {
+        // The #62 regression: a key the IdP removed must not verify forever.
+        let (server, v, clock, key) = fixture().await;
+        let t = token_for(&key, "k1");
+        v.verify(&t).await.unwrap();
+        let other = rsa_key();
+        serve(
+            &server,
+            200,
+            vec![rsa_jwk(&other, Some("k2"), Some("RS256"))],
+        )
+        .await;
+        // Positive control: before the TTL the old key is still (knowingly) trusted.
+        v.verify(&t).await.unwrap();
+        assert_eq!(fetches(&server).await, 0);
+        clock.advance(JWKS_TTL);
+        let err = v.verify(&t).await.unwrap_err();
+        assert!(matches!(err, OidcVerifyError::Invalid(_)), "{err:?}");
+        assert_eq!(fetches(&server).await, 1, "exactly one refetch at expiry");
+        // The replacement key verifies from the refreshed cache, no further fetch.
+        v.verify(&token_for(&other, "k2")).await.unwrap();
+        assert_eq!(fetches(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn after_ttl_the_next_verify_refetches_once_then_serves_from_cache() {
+        let (server, v, clock, key) = fixture().await;
+        let t = token_for(&key, "k1");
+        v.verify(&t).await.unwrap();
+        clock.advance(JWKS_TTL);
+        v.verify(&t).await.unwrap();
+        v.verify(&t).await.unwrap();
+        assert_eq!(fetches(&server).await, 2, "initial + one TTL refetch");
+    }
+
+    #[tokio::test]
+    async fn refetch_failure_within_the_hard_cap_serves_stale_and_is_throttled() {
+        let (server, v, clock, key) = fixture().await;
+        let t = token_for(&key, "k1");
+        v.verify(&t).await.unwrap();
+        serve(&server, 500, vec![]).await;
+        clock.advance(JWKS_TTL);
+        v.verify(&t).await.expect("stale set keeps serving");
+        assert_eq!(fetches(&server).await, 1);
+        // Within 30 s the failed refetch is not retried.
+        clock.advance(Duration::from_secs(29));
+        v.verify(&t).await.unwrap();
+        v.verify(&t).await.unwrap();
+        assert_eq!(
+            fetches(&server).await,
+            1,
+            "throttled to one attempt per 30 s"
+        );
+        clock.advance(Duration::from_secs(1));
+        v.verify(&t).await.unwrap();
+        assert_eq!(fetches(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn past_the_hard_cap_a_failing_refetch_fails_closed() {
+        let (server, v, clock, key) = fixture().await;
+        let t = token_for(&key, "k1");
+        v.verify(&t).await.unwrap();
+        serve(&server, 500, vec![]).await;
+        clock.advance(JWKS_HARD_MAX_AGE - MIN);
+        v.verify(&t).await.expect("still inside the hard cap");
+        clock.advance(MIN);
+        let err = v.verify(&t).await.unwrap_err();
+        assert!(matches!(err, OidcVerifyError::Unavailable(_)), "{err:?}");
+        // Throttled attempts past the cap also fail closed rather than serving stale.
+        let err = v.verify(&t).await.unwrap_err();
+        assert!(matches!(err, OidcVerifyError::Unavailable(_)), "{err:?}");
+        // Recovery: the IdP comes back and verification resumes.
+        serve(&server, 200, vec![rsa_jwk(&key, Some("k1"), Some("RS256"))]).await;
+        clock.advance(KEYLESS_REFETCH_MIN_INTERVAL);
+        v.verify(&t).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bad_signature_on_a_known_kid_never_fetches_even_when_stale_is_not_due() {
+        let (server, v, clock, key) = fixture().await;
+        v.verify(&token_for(&key, "k1")).await.unwrap();
+        let forger = rsa_key();
+        let bad = token_for(&forger, "k1");
+        for _ in 0..5 {
+            assert!(v.verify(&bad).await.is_err());
+        }
+        clock.advance(JWKS_TTL - Duration::from_secs(1));
+        assert!(v.verify(&bad).await.is_err());
+        assert_eq!(fetches(&server).await, 1, "only the initial fetch");
+    }
+
+    #[tokio::test]
+    async fn concurrent_verifies_at_expiry_cause_one_fetch() {
+        let (server, v, clock, key) = fixture().await;
+        let v = Arc::new(v);
+        let t = token_for(&key, "k1");
+        v.verify(&t).await.unwrap();
+        clock.advance(JWKS_TTL);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (v, t) = (v.clone(), t.clone());
+            tasks.push(tokio::spawn(async move { v.verify(&t).await.map(|_| ()) }));
+        }
+        for h in tasks {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(fetches(&server).await, 2, "initial + one shared refetch");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kid_refetch_resets_the_ttl_timer() {
+        let (server, v, clock, key) = fixture().await;
+        v.verify(&token_for(&key, "k1")).await.unwrap();
+        clock.advance(JWKS_TTL - MIN);
+        let newer = rsa_key();
+        serve(
+            &server,
+            200,
+            vec![
+                rsa_jwk(&key, Some("k1"), Some("RS256")),
+                rsa_jwk(&newer, Some("k2"), Some("RS256")),
+            ],
+        )
+        .await;
+        v.verify(&token_for(&newer, "k2")).await.unwrap();
+        assert_eq!(fetches(&server).await, 1);
+        // Past the original TTL but inside the reset one: no fetch.
+        clock.advance(MIN * 2);
+        v.verify(&token_for(&key, "k1")).await.unwrap();
+        assert_eq!(fetches(&server).await, 1);
     }
 }
