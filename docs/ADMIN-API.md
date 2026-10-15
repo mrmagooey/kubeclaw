@@ -152,7 +152,7 @@ Grant `admin:users`.
 
 Read. List of `{user_id, username, status}`, ordered by username. `status` is `active` or `disabled`. An OIDC user's
 `username` is `oidc:<issuer>:<sub>`. The CLI's `kubeclaw-admin users` prints this list as a bare JSON array of those
-items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`).
+items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). Every other `kubeclaw-admin` list command prints JSON too.
 
 ### POST /admin/users
 
