@@ -608,6 +608,39 @@ impl TurnControl {
         cancelled
     }
 
+    /// Principal erase (#52, D21): cancels every running and queued turn owned by `principal`, on every slot. In-memory and
+    /// complete only because the coordinator is a single replica (risk 169). Returns the cancelled turn ids, running
+    /// first per slot. A turn already ending or cancelled is not counted. The caller still waits on the slot guards
+    /// (`try_start`) before touching the store.
+    pub fn cancel_principal(&self, principal: PrincipalId, by: Canceller) -> Vec<String> {
+        let mut inner = self.lock();
+        let mut cancelled: Vec<String> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        for slot in inner.slots.values_mut() {
+            if let Some(r) = slot.running.as_mut() {
+                if r.owner.principal() == principal && r.begin_cancel(&by) {
+                    cancelled.push(r.turn_id.clone());
+                }
+            }
+            let mut keep = VecDeque::with_capacity(slot.queue.len());
+            for q in slot.queue.drain(..) {
+                if q.owner.principal() == principal {
+                    gone.push(q.turn_id.clone());
+                    cancelled.push(q.turn_id.clone());
+                    // The send only carries `Denied`, never a guard: safe under the lock.
+                    let _ = q.grant.send(Err(Denied::Cancelled(by.clone())));
+                } else {
+                    keep.push_back(q);
+                }
+            }
+            slot.queue = keep;
+        }
+        for id in gone {
+            inner.by_turn.remove(&id);
+        }
+        cancelled
+    }
+
     /// Admin cancel by turn id (spec D12): no owner check.
     pub fn cancel_turn(&self, turn_id: &str, by: Canceller) -> TurnCancel {
         let mut inner = self.lock();
@@ -991,6 +1024,36 @@ mod tests {
         assert!(matches!(wa.wait().await, Err(Denied::Cancelled(_))));
         drop(g1);
         assert!(c.snapshot().is_empty());
+    }
+
+    fn key_of(c: &str) -> SlotKey {
+        SlotKey::new("chan", c)
+    }
+
+    #[tokio::test]
+    async fn cancel_principal_cancels_running_and_queued_across_keys_and_spares_others() {
+        let c = Arc::new(TurnControl::default());
+        let _g1 = running(c.enter(key_of("a"), adm("a-run", 1, None)));
+        let w1 = queued(c.enter(key_of("a"), adm("a-q-mine", 1, None)));
+        let w2 = queued(c.enter(key_of("a"), adm("a-q-other", 2, None)));
+        let _g2 = running(c.enter(key_of("b"), adm("b-run", 1, None)));
+        let _g3 = running(c.enter(key_of("c"), adm("c-run-other", 2, None)));
+        let by = Canceller::Admin(p(99));
+        let mut cancelled = c.cancel_principal(p(1), by.clone());
+        cancelled.sort();
+        assert_eq!(cancelled, vec!["a-q-mine", "a-run", "b-run"]);
+        assert!(c.running_token("a-run").unwrap().is_cancelled());
+        assert!(c.running_token("b-run").unwrap().is_cancelled());
+        assert!(
+            !c.running_token("c-run-other").unwrap().is_cancelled(),
+            "another principal's turn is untouched"
+        );
+        assert!(matches!(w1.wait().await, Err(Denied::Cancelled(b)) if b == by));
+        drop(w2); // still queued, not cancelled
+        assert!(
+            c.cancel_principal(p(1), by).is_empty(),
+            "second call finds nothing new"
+        );
     }
 
     #[tokio::test]
