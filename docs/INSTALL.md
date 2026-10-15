@@ -282,6 +282,8 @@ spec-compliant IdP — the default (`openid` alone, backward compatible) never
 requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
 without `openid` in it.
 
+A channel adapter such as `channel-web` may hold users' ID and refresh tokens and cached conversation history, but never the OIDC client secret (the broker injects it); see the "What an adapter may hold, and may serve" section of `docs/channel-adapter-guide.md`.
+
 ### Admin OIDC login and per-channel OIDC
 
 The admin surface (`POST /authenticate` with `{"type":"oidc",...}`) has its **own
