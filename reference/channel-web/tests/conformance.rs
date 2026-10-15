@@ -49,24 +49,6 @@ struct Seen {
     oversize_status: Option<reqwest::StatusCode>,
 }
 
-fn channel_web_binary() -> PathBuf {
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "-p", "kubeclaw-channel-web"])
-        .status()
-        .expect("failed to invoke `cargo build -p kubeclaw-channel-web`");
-    assert!(status.success(), "building channel-web failed");
-
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.pop(); // reference/
-    path.pop(); // workspace root
-    path.push("target/debug/kubeclaw-channel-web");
-    assert!(
-        path.exists(),
-        "expected channel-web binary at {path:?}; did the package name change?"
-    );
-    path
-}
-
 /// Reads the adapter's first stdout line -- its startup contract
 /// (`KUBECLAW_HTTP_BOUND=<addr>`, printed once before it starts serving,
 /// identical to channel-http's) -- to learn the real address it bound. The
@@ -168,7 +150,7 @@ async fn login_and_get_id_token(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn channel_web_conforms_to_the_shared_protocol_suite() {
-    let adapter_bin = channel_web_binary();
+    let adapter_bin = PathBuf::from(env!("CARGO_BIN_EXE_kubeclaw-channel-web"));
 
     // ---- fake broker standing in for the token-exchange proxy ----
     let broker = MockServer::start().await;

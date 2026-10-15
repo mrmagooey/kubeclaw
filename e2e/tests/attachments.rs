@@ -162,6 +162,35 @@ fn channel_http_posts_a_png_and_fake_llm_confirms_it_saw_an_image() -> Result<()
     Ok(())
 }
 
+/// #74: the adapter forwards the attachment's `mime` verbatim as the upload
+/// `Content-Type`; a parameterised, mixed-case type must be accepted and
+/// stored normalised, so the model still sees a plain `image/png`.
+#[test]
+fn a_parameterised_content_type_upload_is_accepted_and_seen_as_plain_image_png() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    let credential = seed_e2e_fixture("attach-param", "param-user", &[], &[])?;
+    let credential_file = write_credential_file("param", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter =
+        ChannelHttpProcess::start(&binary, &coordinator_addr, "attach-param", &credential_file)?;
+
+    let text = post_message_and_read_reply(
+        &adapter.http_addr,
+        "conv-param",
+        "attach-param-1",
+        "what is this",
+        Some(("IMAGE/PNG; charset=binary", ONE_PIXEL_PNG)),
+    )?;
+    assert!(
+        text.contains(&format!("saw image image/png {}", ONE_PIXEL_PNG.len())),
+        "expected the normalised image/png receipt in the reply, got: {text}"
+    );
+    Ok(())
+}
+
 // ---------- test 2: audio via on_attachment, positive ----------
 
 #[test]
