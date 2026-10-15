@@ -1228,10 +1228,12 @@ A manual delete of the user row bypasses the erase path: it cascades to the conv
 in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
 `user erase`.
 
+Other retention behaviour, unrelated to the erase lists above:
+
 - **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
   older than that. A blob that has been attached to a message is not swept; it is removed with its conversation.
 - **Undeliverable task results** keep their existing behaviour (see "Operating background tasks"): there is no retention job, and
-  such rows keep their raw result until the user is deleted.
+  such rows keep their raw result until the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results).
 - The database is the only store, so its backup and disk-growth planning is yours: size the Postgres volume for unbounded growth.
 
 ## Upgrading to capability composition (migration 0025)
@@ -2644,10 +2646,10 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 |---|---|
 | `admin:audit` | the authorization audit log (`audit authz`) |
 | `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |
-| `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
 | `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
 | `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
 | `admin:channels` | channel manifests in the registry |
+| `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
 | `admin:groups` | groups and their membership |
 | `admin:quota` | quota buckets |
 | `admin:roles` | roles and role bindings |

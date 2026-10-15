@@ -51,8 +51,11 @@ fn s1_ownership_and_erasure_are_documented() {
         "PUT /admin/conversations/:id/owner", "POST /admin/users/:username/erase",
         "conversation_already_owned", "user_not_disabled", "conversation_busy",
     ]);
+    assert_absent("guide", &guide, &["operator-initiated erasure is not provided"]);
+    assert_mentions("INSTALL", &install, &["created after the upgrade"]);
     let state = read_norm("docs/PROJECT-STATE.md");
     assert_mentions("PROJECT-STATE", &state, &["281", "282", "283", "284"]);
     let changelog = read_norm("CHANGELOG.md");
-    assert_mentions("CHANGELOG", &changelog, &["conversation_not_owned", "admin:conversations"]);
+    assert_mentions("CHANGELOG", &changelog, &["conversation_not_owned", "admin:conversations",
+        "adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations"]);
 }

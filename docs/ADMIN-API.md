@@ -56,8 +56,8 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
-| 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
 | 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled` | the request conflicts with current state |
+| 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
@@ -198,7 +198,7 @@ Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepte
 | Status | `code` | When |
 |---|---|---|
 | 404 | `not_found` | no such user (`field` `username`) |
-| 409 | (none) | the caller is the target ("cannot erase your own account") |
+| 409 | (none) | the caller is the target ("cannot erase your own account"); this one has no `code`, so do not key on it |
 | 409 | `user_not_disabled` | the user is still active: `POST /admin/users/:username/disable` first |
 | 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
 | 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
