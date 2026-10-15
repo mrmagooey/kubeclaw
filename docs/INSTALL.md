@@ -1426,6 +1426,14 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
   (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
   answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.
+- **Turn logging (#71).** At the default level the coordinator logs two `info` lines per turn: `turn started`
+  (`turn_id`, `instance_id`, `principal_id`) and `turn finished` (the same fields plus `outcome` =
+  `completed`, `failed`, `cancelled` or `refused`, and `duration_ms`). `principal_id` is the user's UUID; the
+  username, email, native identity, conversation ref and message text are never logged. A frame refused at
+  admission (`message_too_large`, `invalid_conversation_ref`, a verification failure) logs only
+  `turn finished` with `outcome="refused"` and a `refusal` code, with no principal. A successful identity
+  verification logs at `debug` (`inbound verified`: instance, scheme, principal id), visible with
+  `RUST_LOG=kubeclaw_coordinator=debug`. No log line ever carries a token or `signed_payload` content.
 - **User cancel** needs an adapter that sends `Inbound.control = CANCEL` (the reference `channel-http`
   exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none`-verified
   channels only, for the same principal that owns the turn.

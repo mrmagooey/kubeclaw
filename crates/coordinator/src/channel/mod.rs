@@ -1115,6 +1115,13 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         Ok(v) => v,
         Err(e) => return Admit::refuse(e.code(), e.message()),
     };
+    // Issue #71: never the token, signed payload, native identity or conversation_ref.
+    tracing::debug!(
+        instance_id = %instance_id,
+        scheme = ?verification,
+        principal_id = %verified.principal.0,
+        "inbound verified"
+    );
     let owner = Owner::new(verified.principal, &inbound.native_identity);
     let idem = match dedupe_key(
         verification,
@@ -1420,6 +1427,11 @@ async fn handle_inbound_body(
     slot.wait_turn().await;
     let m = match admit {
         Admit::Refuse { code, message } => {
+            // Issue #71: a frame refused at admission never reaches `run_turn`, so its one lifecycle line is here.
+            tracing::info!(
+                turn_id = %turn_id, instance_id = %instance_id, outcome = "refused", refusal = code,
+                "turn finished"
+            );
             respond(
                 &sink,
                 &instance_id,
