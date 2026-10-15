@@ -385,17 +385,56 @@ fn shared_view(row: SecretMetaRow) -> SharedSecretView {
     }
 }
 
+/// Query of `GET /admin/secrets`: the shared list envelope plus the optional `kind` filter. Spelled out field by field because
+/// serde cannot `flatten` a `u32` out of a query string.
+#[derive(Deserialize)]
+pub struct ListSecretsQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
+    kind: Option<String>,
+}
+
+/// Which entries `GET /admin/secrets` keeps; `All` (no `kind`) is the original mixed list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KindFilter {
+    All,
+    Shared,
+    PerUser,
+}
+
+impl KindFilter {
+    fn parse(kind: Option<&str>) -> Result<Self, AdminError> {
+        match kind {
+            None => Ok(Self::All),
+            Some("shared") => Ok(Self::Shared),
+            Some("per_user") => Ok(Self::PerUser),
+            Some(_) => Err(AdminError::bad_request(
+                "invalid_kind",
+                "kind must be `shared` or `per_user`",
+            )
+            .with_field("kind")),
+        }
+    }
+}
+
 /// `GET /admin/secrets`: metadata only. Shared secrets by name (`kind: "shared"`); per-user secrets only as a count per
 /// owner (`kind: "per_user"`; the admin does not see which services a user keyed beyond the count). Shared entries sort
-/// first.
+/// first. `?kind=shared|per_user` keeps one kind (anything else is 400 `invalid_kind`). A cursor is a position in the one
+/// key order (`shared` keys sort before `user` keys), so it works under any filter and never surfaces a wrong-kind entry; a
+/// per-user cursor under `kind=shared` simply yields an empty last page.
 pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    AdminQuery(query): AdminQuery<ListSecretsQuery>,
 ) -> Result<Json<Page<SecretEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-    let page = page.resolve()?;
+    let kind = KindFilter::parse(query.kind.as_deref())?;
+    let page = PageQuery {
+        limit: query.limit,
+        cursor: query.cursor,
+    }
+    .resolve()?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
         .await
         .map_err(|e| {
@@ -406,7 +445,9 @@ pub async fn list_secrets_route(
     let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
     for row in rows {
         match row.owner_user_id {
-            None => shared.push(shared_view(row)),
+            None if kind != KindFilter::PerUser => shared.push(shared_view(row)),
+            None => {}
+            Some(_) if kind == KindFilter::Shared => {}
             Some(owner) => *counts.entry(owner).or_default() += 1,
         }
     }
@@ -442,7 +483,31 @@ pub async fn list_secrets_route(
 
 #[cfg(test)]
 mod tests {
-    use super::secret_name_error;
+    use super::{secret_name_error, KindFilter};
+
+    #[test]
+    fn kind_filter_parses_the_two_kinds_and_absent_and_refuses_the_rest() {
+        assert_eq!(KindFilter::parse(None).unwrap(), KindFilter::All);
+        assert_eq!(
+            KindFilter::parse(Some("shared")).unwrap(),
+            KindFilter::Shared
+        );
+        assert_eq!(
+            KindFilter::parse(Some("per_user")).unwrap(),
+            KindFilter::PerUser
+        );
+        for bad in [
+            "",
+            "Shared",
+            "per-user",
+            "user",
+            "all",
+            "shared,per_user",
+            " shared",
+        ] {
+            assert!(KindFilter::parse(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn secret_name_table() {

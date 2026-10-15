@@ -676,8 +676,13 @@ enum SecretAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// List secret metadata (never values).
-    Ls(TokenArg),
+    /// List secret metadata (never values). `--kind` keeps only shared secrets or only per-user counts.
+    Ls {
+        #[arg(long, value_parser = ["shared", "per_user"])]
+        kind: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Show one shared secret's metadata (never its value).
     Get {
         name: String,
@@ -2511,15 +2516,15 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
             }
-            SecretAction::Ls(TokenArg { token }) => {
-                let all = list_all(
-                    &client,
-                    admin_url(&cli.url, &["secrets"])?,
-                    &token,
-                    cli.limit,
-                    secret_error_message,
-                )
-                .await?;
+            SecretAction::Ls {
+                kind,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["secrets"])?;
+                if let Some(kind) = &kind {
+                    url.query_pairs_mut().append_pair("kind", kind);
+                }
+                let all = list_all(&client, url, &token, cli.limit, secret_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
         },
@@ -3095,6 +3100,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn secret_ls_takes_only_the_two_kinds() {
+        let parse = |kind: &[&str]| {
+            let mut a = vec![
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "secret",
+                "ls",
+                "--token",
+                "t",
+            ];
+            a.extend(kind);
+            Cli::try_parse_from(a).is_ok()
+        };
+        assert!(parse(&[]) && parse(&["--kind", "shared"]) && parse(&["--kind", "per_user"]));
+        assert!(!parse(&["--kind", "bogus"]) && !parse(&["--kind", ""]));
+    }
 
     #[test]
     fn identity_list_parses_with_or_without_needs_relink_and_link_identity_takes_a_fingerprint() {
