@@ -160,7 +160,7 @@ pub async fn claim_or_load(
 ) -> anyhow::Result<Claimed> {
     // A concurrent erase can delete the row between our failed INSERT and our SELECT; retry the pair (bounded).
     for _ in 0..3 {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin().await.context("claim_or_load: begin transaction")?;
         let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
             "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
              VALUES ($1, $2, $3) ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
@@ -169,7 +169,8 @@ pub async fn claim_or_load(
         .bind(conversation_ref)
         .bind(if claim { Some(principal) } else { None })
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .context("claim_or_load: insert conversation")?;
         let (id, owner) = match inserted {
             Some(id) => (id, if claim { Some(principal) } else { None }),
             None => {
@@ -180,14 +181,15 @@ pub async fn claim_or_load(
                 .bind(instance)
                 .bind(conversation_ref)
                 .fetch_optional(&mut *tx)
-                .await?;
+                .await
+                .context("claim_or_load: load existing conversation")?;
                 match existing {
                     Some(x) => x,
                     None => continue, // deleted in between: try the insert again
                 }
             }
         };
-        tx.commit().await?;
+        tx.commit().await.context("claim_or_load: commit")?;
         return Ok(match owner {
             Some(o) if o != principal => Claimed::NotOwned,
             _ => Claimed::Owned(ConversationRow {
@@ -197,7 +199,9 @@ pub async fn claim_or_load(
             }),
         });
     }
-    anyhow::bail!("claim_or_load: the conversation kept disappearing")
+    anyhow::bail!(
+        "claim_or_load: gave up after 3 attempts: the conversation was deleted between the insert conflict and the lookup each time"
+    )
 }
 
 /// Read-only owner lookup for the admission fast path. `None` = no such conversation, or a shared (NULL-owner) one.
