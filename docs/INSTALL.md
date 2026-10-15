@@ -12,7 +12,7 @@ operator CLI step, not a Job or a hook.
 declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
 overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
 `KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
-The rewrite only swaps the namespace segment: the OIDC variables still name the e2e Dex service until you set your own IdP
+The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
 (see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
 
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
@@ -332,7 +332,9 @@ entries (section 8 covers catalog entries in general). The e2e cluster's version
    IdP's signing keys through it. `oidc-token` is the credentialled entry: the broker stamps the client secret into the
    `client_secret` form field of the token request, so the **adapter** never holds the secret. The adapter authorizes with a
    broker token naming `oidc-token`: list `oidc-token` in the channel type's `allowed_entries` and mint it as in step 12
-   (`kubeclaw-admin channel-token mint --channel-type <type> --entry oidc-token ...`).
+   (`kubeclaw-admin channel-token mint --channel-type <type> --entry oidc-token ...`). The channel type must declare
+   `"credential_mode": "brokered"` in its manifest: a `local` type may name only Tunnel entries, and minting for a Host entry such as
+   `oidc-token` is refused with 400 (entries mismatched against credential_mode).
 2. **The client secret** is the key `oidc-client-secret` of the `broker-credentials` Secret (every entry's `credential_ref.name`
    is `broker-credentials`, section 5). Add it to the Secret you already created:
 
@@ -453,7 +455,7 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
   coordinator syncs the token's `groups` claim on every verified turn, and `--subject-kind group --subject <group-name>` binds a
   role to everyone in it.
 - **An email match with an existing account is NOT linked.** A new `oidc:` user is created even if its `email` equals that of
-  a local or other-issuer account; the coordinator only logs a `warn` naming both ids. Linking on an email claim would let one
+  a local or other-issuer account; the coordinator only logs a `warn` naming the existing user's id and the new `oidc:` provider and subject. Linking on an email claim would let one
   issuer, or anyone able to set an email at an IdP, take over another account's grants. Linking two identities is a deliberate
   administrator act.
 - **Find and disable a user.** `kubeclaw-admin users` prints a JSON array of `{user_id, username, status}`; filter it, for
@@ -662,7 +664,7 @@ Session lifetime, logout and brute-force protection:
 * Every failed login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
   no principal) whose `reason` is `bad_credentials` or `throttled` (the latter at most once per key per backoff window) plus `username=<attempted> ip=<peer>` -- never the
   password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
-  The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
+  A failed credential check on `/authenticate` is a `401` with no body at all, so it cannot be used to tell unknown users from wrong passwords. (Every other admin route answers a bad token with a JSON `401`, `{"code":"unauthorized","message":"missing or invalid bearer token"}`; `type: oidc` when admin OIDC is not configured is `501 admin_oidc_disabled`, see "Upgrade notes".)
 
 ### Create a channel instance and its session credential
 
@@ -759,7 +761,7 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
   a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
   path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
   Only human users can own keys.
-* A key is refused (401, the same bare body as any bad token) when unknown, revoked, expired, or when its owner is
+* A key is refused (401 `unauthorized`, the same body as any bad token) when unknown, revoked, expired, or when its owner is
   disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
   of a departing user; deleting the user also deletes their keys.
 * `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
@@ -847,7 +849,7 @@ Order of operations (each step needs the one before):
    restart the broker (section 8).
 2. **Register the channel type**, naming those entries in `allowed_entries`:
    `kubeclaw-admin registry put channel --file type.json`. `allowed_entries` must name entries that **exist in the current
-   catalog**; minting a token for an unknown entry is refused with `400 entries unknown to the current catalog`.
+   catalog**; a type that names Host catalog entries (as `oidc-token` is) must set `"credential_mode": "brokered"`; minting a token for an unknown entry is refused with `400 entries unknown to the current catalog`.
 3. **Create the instance** and keep its session credential (section 12, "Create a channel instance and its session credential"):
    `kubeclaw-admin channel-instance put --file instance.json --credential-out cred.txt`.
 4. **Mint the broker token** if the adapter spends catalog entries: `kubeclaw-admin channel-token mint --channel-type <type> --entry
@@ -884,7 +886,7 @@ spec:
       dnsPolicy: None
       dnsConfig:
         nameservers: ["10.96.0.53"]
-      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}   # 65532 = distroless nonroot; use your image's uid
       containers:
         - name: my-adapter
           image: registry.example/my-adapter@sha256:<digest>
@@ -979,6 +981,8 @@ Section 13's DNS probe checks one property. `deploy/reference/netpol-probe.yaml`
 `kubeclaw.io/workload=true`, `kubeclaw.io/tier=t1`) can and cannot reach, from inside the cluster, in two phases: a **control**
 pod first, then a T1 **Job**. It is not part of any kustomization.
 
+These commands create a Pod, a Job and a ConfigMap in `$NS` (all removed by the last line); nothing else in the cluster is changed.
+
 ```bash
 NS=kubeclaw; F=deploy/reference/netpol-probe.yaml
 kubectl -n $NS apply -f $F -l kubeclaw.io/probe=control
@@ -1058,11 +1062,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
 
 ### Logs
 
-At the default level the coordinator logs two `info` lines per turn. `turn started` carries `turn_id`, `instance_id` and
-`principal_id`; `turn finished` carries the same fields plus `outcome` (`completed`, `failed`, `cancelled` or `refused`) and
-`duration_ms`. A message refused at admission (for example `message_too_large`, `invalid_conversation_ref` or a verification
-failure) never starts a turn: it logs only `turn finished` with `outcome="refused"` and a `refusal` code, and no `principal_id`.
-`principal_id` is the user's UUID; names, emails, native identities, conversation references and message text are never logged.
+The per-turn log lines (`turn started`, `turn finished`, their fields and the refusal case) are described under "Operating turn control (G5a)", bullet "Turn logging (#71)".
 
 ## Network exposure and listener TLS
 
@@ -2490,8 +2490,8 @@ Every failure from the admin REST API (port 9002) carries one JSON body, whateve
 
 `code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
 request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
-`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
-`401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed credential check on `POST /authenticate`: a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart (an OIDC login on a coordinator without `KUBECLAW_ADMIN_OIDC_AUDIENCE` is the ordinary `501 admin_oidc_disabled`). `backend_read_only` (409) and
 `backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
 `invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
 
