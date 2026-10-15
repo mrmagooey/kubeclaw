@@ -341,7 +341,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// surviving `message_attachment` reference. One `DELETE`, run
 /// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --
 /// this crate adds no scheduler. `DeleteConversation` (#50) deletes the
-/// unreferenced blobs of its instance in the erase transaction; this sweep
+/// blobs this conversation referenced that nothing else references now, in the erase transaction; this sweep
 /// remains the only reclaim path for blobs orphaned any other way (accepted
 /// risk R5), and message deletion still does not exist.
 pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {

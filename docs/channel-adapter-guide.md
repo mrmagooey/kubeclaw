@@ -692,22 +692,31 @@ never calls it needs nothing. An older coordinator answers `UNIMPLEMENTED`; hand
 
 - **Auth and scope.** Identical to `History` (credential + `x-kubeclaw-channel-instance` metadata; only your instance's conversations).
   A conversation that does not exist for your instance and one that belongs to another instance both answer `NOT_FOUND "no such conversation"`.
-- **Idempotency.** The second call for the same ref is `NOT_FOUND`. After a retry, treat `NOT_FOUND` as "already gone".
+- **Idempotency.** The second call for the same ref is `NOT_FOUND`. After a retry, treat `NOT_FOUND` as "the conversation does not exist (or was already deleted)". `NOT_FOUND` means there is no conversation row for the ref; it does not mean nothing else mentions it (see "What it does not do").
 - **Errors.** `UNAUTHENTICATED` (credential/instance), `INVALID_ARGUMENT` (empty ref), `NOT_FOUND`, `ABORTED` ("conversation busy, retry":
-  the coordinator could not take the conversation's turn slot within 10 seconds; nothing was erased; retry), `INTERNAL` (nothing was erased; retry).
+  the coordinator could not take the conversation's turn slot within 10 seconds; no data was erased, but turns may already have been cancelled; retry), `INTERNAL` (no data was erased; retry; but turns may already have been cancelled).
 - **What is erased.** The conversation row and its messages, summaries and attachment links; the attachment bytes of your instance that no
   other message references (bytes shared with a surviving conversation stay); the text of background tasks that pointed at the conversation
-  (`description` and `result_preview` become `[erased]`, `result_content` is cleared; the rows remain as shells with status and timings only);
-  the prompts of schedules for that ref (they are cancelled, `cancelled_by` `system:conversation_deleted`); and every other
+  (`description` becomes `[erased]`, as does a non-null `result_preview`; `result_content` is cleared; the rows remain as shells with status and timings only);
+  the prompts of schedules for that ref (live ones are cancelled with `cancelled_by` `system:conversation_deleted`; already-cancelled ones keep theirs; the payload is cleared); and every other
   stored copy of the `conversation_ref` (task and schedule rows keep an `erased:<id>` placeholder, service origin and link-code provenance is cleared).
-- **Running and queued turns.** They are cancelled first (each adapter gets `turn_cancelled`, and an audit row is written per cancelled turn).
-  A message you send for the same ref while the delete is in flight waits and then starts a FRESH conversation with an empty history; the same
-  holds for any message after the delete. Deleting a conversation whose first turn is still running (not yet persisted) cancels that turn and returns `NOT_FOUND`.
+- **Running and queued turns.** They are cancelled first (the adapter that owns each cancelled turn gets `turn_cancelled`, and an audit row is written per cancelled turn, running or queued).
+  While the delete is acquiring the conversation (up to 10 seconds) every running or queued message is cancelled, including one you send in that window: it gets
+  `turn_cancelled`, and its idempotency key is recorded as seen, so replaying the same key will not run it again; resend with a new key.
+  Only a message arriving after the delete holds the conversation waits, and it then starts a FRESH conversation with an empty history, as does any message after the delete. Deleting a conversation whose first turn is still running (not yet persisted) cancels that turn and returns `NOT_FOUND`.
+- **Adapter duties.** The coordinator erases only its own copies. Delete your platform copy, your local caches and any stored attachment
+  blob ids for that ref yourself. Suggested order: delete on the platform first, then call `DeleteConversation` (a late inbound on the ref
+  would otherwise start a fresh conversation). Set the gRPC deadline above 10 seconds plus erase time (for example 30 seconds); if the client
+  times out while the server is still working, a retry may see `NOT_FOUND` for a delete that succeeded. On `UNIMPLEMENTED` (older coordinator)
+  treat deletion as unsupported, do not retry, and fall back to local cleanup.
 - **Audit.** The coordinator records that a deletion happened (one row: no principal, via `channel:<instance>`, conversation uuid and counts; never the ref or any content).
 - **What it does not do.** It does not recall messages already delivered to the platform or to the model provider, and `Redact` stays best
   effort. Coordinator memory holding undelivered replies for a disconnected adapter is not purged (bounded, lost on restart). Free-text cancel
   reasons on task rows are system text and are kept. A deduplicated upload of identical bytes by the same instance racing the delete can lose its blob; the
   turn that referenced it fails with the existing "blob no longer available" error and the adapter re-uploads.
+- **Ref with no conversation row.** If the conversation row does not exist (for example its first turn never persisted), the call answers `NOT_FOUND`
+  and nothing is scrubbed: task, schedule and link-code rows that mention the ref keep it.
+- **Lock contention.** The erase briefly holds the channel instance's advisory lock; instance put/delete/rotate and schedule creation for that instance wait for it.
 - **Operators.** Operator-initiated erasure is not provided; it needs an admin conversation listing first. Until then an operator cannot erase a
   conversation on a user's behalf except by deleting the whole channel instance.
 
