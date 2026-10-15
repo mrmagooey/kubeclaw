@@ -19,7 +19,7 @@ use crate::turn::control::{Canceller, SlotKey};
 pub const GRANT: &str = "admin:conversations";
 
 fn internal(e: impl std::fmt::Display) -> AdminError {
-    tracing::error!(error = %e, "admin conversation route failed");
+    tracing::error!(error = %format!("{e:#}"), "admin conversation route failed");
     AdminError::from(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -147,23 +147,23 @@ pub async fn set_conversation_owner_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
-    let target: Option<(uuid::Uuid, String)> =
-        sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
+    let target: Option<(uuid::Uuid, String, String)> =
+        sqlx::query_as(r#"SELECT id, kind, status FROM "user" WHERE username = $1"#)
             .bind(&body.username)
             .fetch_optional(&state.pool)
             .await
             .map_err(internal)?;
-    let Some((owner, kind)) = target else {
+    let Some((owner, kind, status)) = target else {
         return Err(
             AdminError::not_found(format!("no user named `{}`", body.username))
                 .with_field("username"),
         );
     };
-    if owner == kubeclaw_store::ANONYMOUS_PRINCIPAL || kind != "human" {
+    if owner == kubeclaw_store::ANONYMOUS_PRINCIPAL || kind != "human" || status != "active" {
         return Err(AdminError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "owner_not_allowed",
-            "the anonymous principal and service principals cannot own a conversation",
+            "the anonymous principal, service principals and disabled users cannot own a conversation",
         )
         .with_field("username"));
     }

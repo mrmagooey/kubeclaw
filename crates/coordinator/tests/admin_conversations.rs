@@ -474,6 +474,17 @@ async fn set_owner_binds_a_null_conversation_once() {
         put(id.to_string(), "svc:bot").await.status(),
         reqwest::StatusCode::UNPROCESSABLE_ENTITY
     );
+    sqlx::query(
+        r#"INSERT INTO "user" (username, status, kind) VALUES ('gone', 'disabled', 'human')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        put(id.to_string(), "gone").await.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "a disabled user cannot own"
+    );
     assert_eq!(
         put(id.to_string(), "ghost").await.status(),
         reqwest::StatusCode::NOT_FOUND
