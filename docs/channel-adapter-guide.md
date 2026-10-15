@@ -284,8 +284,8 @@ The asymmetry with section 5 is intentional: the coordinator can PRODUCE a PDF o
 one from you. Inbound documents are not supported; convert on your side (or tell the user). The bytes are **not sniffed**
 against the claimed type: a body that is not really a PNG is stored as the type you declared.
 
-**Limits.** At most 5 MiB (5242880 bytes) per upload; at most 16 uploads are read at the same time; a request that has not
-finished within 120 seconds is terminated. Authentication and the type check happen before the body is read, so a refused request
+**Limits.** At most 5 MiB (5242880 bytes) per upload; at most 16 requests are handled at the same time on the blob listener (uploads, fetches and token renewals share the gate); a request that has not
+finished within 120 seconds is terminated (`408`). Authentication and the type check happen before the body is read, so a refused request
 costs the coordinator nothing.
 
 | Status | Meaning |
@@ -297,7 +297,7 @@ costs the coordinator nothing.
 | `413` | the body is over 5 MiB |
 | `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`) |
 | `500` | the coordinator failed to verify the credential or store the blob; retry |
-| `503` | more than 16 uploads are in flight; retry with backoff |
+| `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike); retry with backoff |
 
 **Retention: upload at send time.** A blob that no message references is eligible for removal one hour after it was uploaded.
 The reclaim runs when a later upload arrives (any instance's), so an orphan can outlive the hour, but you must not rely on it.
@@ -306,7 +306,7 @@ attaches a file and send the ref minutes or hours later, and do not cache refs b
 reclaimed (or that belongs to another instance) is refused on the turn: the `OutboundEnd` error text is
 `attachment not found for this channel`, the model is not called, and nothing is silently dropped. That text is deliberately the
 same for a reclaimed blob and for someone else's blob, so it cannot be used to probe what exists. Treat "not found" as "expired
-(unreferenced for over an hour) or not yours" and re-upload the bytes, then resend.
+(unreferenced for over an hour) or not yours" and re-upload the bytes, then resend. A blob reclaimed in the instant between acceptance and use gives the text "attachment no longer available; please re-upload"; treat it the same way.
 
 ## 5. Outbound attachments
 
