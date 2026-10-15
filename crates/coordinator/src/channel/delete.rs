@@ -174,4 +174,30 @@ mod tests {
         let w = queued.await.unwrap();
         assert!(matches!(w.wait().await, Err(Denied::Cancelled(Canceller::Channel(i))) if i == "chan"));
     }
+    /// The canceller handed to `acquire_slot` is the one recorded on the cancelled turn (audit text differs per caller).
+    #[tokio::test]
+    async fn the_given_canceller_is_recorded_on_the_cancelled_turn() {
+        use crate::turn::control::EndDecision;
+        for by in [
+            Canceller::Admin(PrincipalId(uuid::Uuid::from_u128(7))),
+            Canceller::Channel("chan".into()),
+        ] {
+            let c = Arc::new(TurnControl::default());
+            let Entered::Running(g1) = c.enter(key(), adm("t1")) else { panic!() };
+            let token = c.running_token("t1").unwrap();
+            let c2 = c.clone();
+            let seen = tokio::spawn(async move {
+                token.cancelled().await;
+                let d = c2.begin_end("t1");
+                drop(g1);
+                d
+            });
+            let g = acquire_slot(&c, &key(), by.clone(), Duration::from_secs(2), POLL).await;
+            assert!(g.is_some());
+            match seen.await.unwrap() {
+                EndDecision::Cancelled(got) => assert_eq!(got, by),
+                other => panic!("expected Cancelled({by:?}), got {other:?}"),
+            }
+        }
+    }
 }

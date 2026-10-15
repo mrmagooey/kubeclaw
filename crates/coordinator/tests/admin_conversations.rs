@@ -1,7 +1,9 @@
 //! Operator conversation routes (S1.5).
 
 use kubeclaw_broker::{Catalog, KeyRing};
-use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
+use kubeclaw_coordinator::turn::control::{
+    Admission, Canceller, EndDecision, Entered, Owner, SlotKey, TurnControl,
+};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::{claim_or_load, Claimed};
@@ -362,10 +364,15 @@ async fn delete_cancels_a_running_turn_first() {
         panic!("running")
     };
     let token_c = turns.running_token("t-run").unwrap();
-    tokio::spawn(async move {
-        token_c.cancelled().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drop(guard);
+    let seen = tokio::spawn({
+        let turns = turns.clone();
+        async move {
+            token_c.cancelled().await;
+            let d = turns.begin_end("t-run");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(guard);
+            d
+        }
     });
     let addr = spawn_admin(pool.clone(), turns.clone(), Duration::from_secs(10)).await;
     let client = reqwest::Client::new();
@@ -380,6 +387,13 @@ async fn delete_cancels_a_running_turn_first() {
     assert!(
         turns.running_token("t-run").is_none()
             || turns.running_token("t-run").unwrap().is_cancelled()
+    );
+    assert!(
+        matches!(
+            seen.await.unwrap(),
+            EndDecision::Cancelled(Canceller::Admin(_))
+        ),
+        "the running turn was cancelled by the admin canceller"
     );
 }
 

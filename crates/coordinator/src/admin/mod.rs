@@ -633,9 +633,18 @@ fn router_routes() -> Router<Arc<AdminState>> {
             "/admin/schedules/:id",
             get(schedule_routes::get_schedule_route).delete(schedule_routes::cancel_schedule_route),
         )
-        .route("/admin/conversations", get(conversation_routes::list_conversations_route))
-        .route("/admin/conversations/:id", delete(conversation_routes::delete_conversation_route))
-        .route("/admin/conversations/:id/owner", put(conversation_routes::set_conversation_owner_route))
+        .route(
+            "/admin/conversations",
+            get(conversation_routes::list_conversations_route),
+        )
+        .route(
+            "/admin/conversations/:id",
+            delete(conversation_routes::delete_conversation_route),
+        )
+        .route(
+            "/admin/conversations/:id/owner",
+            put(conversation_routes::set_conversation_owner_route),
+        )
         .route("/admin/tasks", get(task_routes::list_tasks_route))
         .route(
             "/admin/tasks/:id",
