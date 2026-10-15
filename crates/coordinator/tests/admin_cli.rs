@@ -2475,7 +2475,7 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
     grant(&pool, &admin, "admin", "admin:conversations").await;
     insert_user(&pool, "alice", None, "active").await;
-    kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-c", "none").await;
+    kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-c", "oidc_jwt").await;
     let id = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan-c", "legacy-1")
         .await
         .unwrap()
