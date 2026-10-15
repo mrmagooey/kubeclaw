@@ -385,12 +385,9 @@ fn shared_view(row: SecretMetaRow) -> SharedSecretView {
     }
 }
 
-/// Query of `GET /admin/secrets`: the shared list envelope plus the optional `kind` filter. Spelled out field by field because
-/// serde cannot `flatten` a `u32` out of a query string.
+/// The `kind` filter of `GET /admin/secrets`; `limit`/`cursor` arrive through a second extractor (`PageQuery`).
 #[derive(Deserialize)]
 pub struct ListSecretsQuery {
-    limit: Option<u32>,
-    cursor: Option<String>,
     kind: Option<String>,
 }
 
@@ -426,15 +423,12 @@ pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     AdminQuery(query): AdminQuery<ListSecretsQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<SecretEntry>>, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let kind = KindFilter::parse(query.kind.as_deref())?;
-    let page = PageQuery {
-        limit: query.limit,
-        cursor: query.cursor,
-    }
-    .resolve()?;
+    let page = page.resolve()?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
         .await
         .map_err(|e| {
