@@ -1586,6 +1586,13 @@ async fn run_turn_body(
     )
 }
 
+/// A turn the policy layer declined to run (quota, anonymous, disabled principal), as opposed to one that broke.
+fn is_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<QuotaExceeded>().is_some()
+        || err.downcast_ref::<AnonymousQuotaDenied>().is_some()
+        || err.downcast_ref::<PrincipalDisabled>().is_some()
+}
+
 /// (fix round 2, spec review round 2) The pure mapping from a
 /// `run_turn_body` error to what the channel is told -- factored out of
 /// `run_turn`'s `Err` branch below so every arm is directly unit-testable
@@ -1612,13 +1619,6 @@ async fn run_turn_body(
 /// Handled anyway so this function's own contract ("every attachment
 /// error gets a clear wire message, never `TURN_ERROR_MESSAGE`") holds
 /// regardless of which layer a `BlobGone` happens to surface at.
-/// A turn the policy layer declined to run (quota, anonymous, disabled principal), as opposed to one that broke.
-fn is_refusal(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<QuotaExceeded>().is_some()
-        || err.downcast_ref::<AnonymousQuotaDenied>().is_some()
-        || err.downcast_ref::<PrincipalDisabled>().is_some()
-}
-
 fn wire_error_text(err: &anyhow::Error) -> String {
     if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
         q.to_string()
