@@ -751,34 +751,37 @@ repository is public and the fetch was verified anonymously only from the mainta
 fails with a `401` from yours, set that option and report it.
 
 **B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
-`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit and generate a client with your own
+`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known tag (or commit) and generate a client with your own
 toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
 it when you move to a newer tag, and read the diff and `CHANGELOG.md`.
 
-**Compatibility.** The tag `vX.Y.Z` is the version of both the proto and the harness. Within a `0.MINOR` line the contract changes only
-additively (new fields and messages, never a reused tag number or a changed meaning), so an adapter built against `0.1.x` keeps working against any
-later `0.1.y`; a breaking change bumps the minor and is listed under "Changed" in `CHANGELOG.md`. Optional behaviour is negotiated through
-`Register.features`; ignore frames and `oneof` payloads you do not recognise.
+**Compatibility.** The tag `vX.Y.Z` is the version of both the proto and the harness. While the version is `0.x`, additive wire changes (new
+fields, messages, rpcs, enum values) ship as a patch release (`0.1.y`). Anything that breaks an existing adapter bumps the minor and is listed
+under "Changed" in `CHANGELOG.md`: a removed or renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the
+previous release's checks. A coordinator built from tag `vX.Y.Z` accepts adapters built against any `v0.Y.*` with the same minor. Optional behaviour is
+negotiated through `Register.features`; adapters must ignore unknown fields, frames, `oneof` variants and enum values.
 
 **Running the conformance harness.** Three ways, all the same program (`kubeclaw-conformance-channel`, a fake coordinator on the address you give):
 
 ```bash
-# 1. release binary (static, x86_64 Linux): download from the release page, then verify
+# 1. release binary (static, x86_64 Linux): from https://github.com/mrmagooey/kubeclaw/releases/tag/v0.1.0
+#    download the binary AND its .sha256 into one directory, then verify and run
 sha256sum -c kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl.sha256
+chmod +x kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl
 ./kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl 127.0.0.1:9000
 
-# 2. container image (default bind 0.0.0.0:9000)
-docker run --rm --network host ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0
+# 2. container image (binds 0.0.0.0:9000 inside; -p works on any host, --network host is the Linux alternative)
+docker run --rm -p 9000:9000 ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0
 
 # 3. from source
-cargo install --git https://github.com/mrmagooey/kubeclaw.git --tag v0.1.0 kubeclaw-conformance-channel
+cargo install --git https://github.com/mrmagooey/kubeclaw.git --tag v0.1.0 --locked --bin kubeclaw-conformance-channel kubeclaw-conformance-channel
 ```
 
 Point your adapter's coordinator address at it (`http://127.0.0.1:9000`). With the image on a Linux CI runner, a service container
 works too. Routes 1 and 2 exist only after the release is published; before that, use route 3 with `--rev <sha>` or
 `cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000` from a checkout.
 
-It prints `PASS`, `FAIL` and `WARN` lines and exits non-zero only on a failure. What each check proves, what is advisory, and the scheme
+It prints `PASS`, `FAIL` and `WARN` lines and exits 0 if every check passes, 1 if a check failed and 2 if a check could not be decided. What each check proves, what is advisory, and the scheme
 options are in section 9. A Rust adapter can also call `run_channel_suite` from its own tests (the crate is a library too; see
 `conformance/channel/tests/reference_adapter.rs`).
 

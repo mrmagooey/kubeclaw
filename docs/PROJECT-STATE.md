@@ -2113,7 +2113,7 @@ Deliberate decisions and deferred minors from the 49-issue milestone (triage `do
 - **History cannot tell scheduled-prompt user rows from pre-migration rows** (native identity on messages, migration 0043).
 - **The conformance CLI gives a partial verdict.** Trigger-only checks are reported as not exercisable rather than passed.
 - **From the review ledger's deferred list:** channel-web FIFO binding, a `delete_role` race, and no TLS handshake-timeout test.
-- **Open from the issues themselves:** #6 reference adapters lack https (deferred, adapters are vehicles; mesh/sidecar documented) and the gateway's 9003 TLS is not covered; #9 conversation deletion is deferred to a follow-up issue; #41 (no release tag) is the maintainer's decision. #44 was only partly confirmed.
+- **Open from the issues themselves:** #6 reference adapters lack https (deferred, adapters are vehicles; mesh/sidecar documented) and the gateway's 9003 TLS is not covered; #9 conversation deletion is deferred to a follow-up issue; #41: release artifacts built; tag/publish pending (maintainer). #44 was only partly confirmed.
 
 
 ---
