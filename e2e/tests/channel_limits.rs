@@ -23,7 +23,7 @@ fn a_message_over_256_kib_is_refused_with_a_code_and_the_next_message_works() ->
     // only the user row's name), so every message must be sent as "e2e-user" or it resolves to anonymous.
     let credential = seed_e2e_fixture(
         "http-e2e-limits",
-        "e2e-user",
+        "limits-user",
         &["http_get"],
         &[("http_get", "tool-http-get:e2e", "echo-passthrough")],
     )?;
