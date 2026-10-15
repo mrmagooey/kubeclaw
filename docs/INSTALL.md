@@ -318,7 +318,8 @@ Neither the coordinator nor a channel adapter has internet egress, so OIDC reach
 entries (section 8 covers catalog entries in general). The e2e cluster's versions (in-cluster Dex over plain HTTP) are in
 `e2e/manifests/broker-catalog-patch.yaml`; this is the production shape for an external IdP at `idp.example.com:443`.
 
-1. **Catalog entries** in the `broker-catalog` ConfigMap (the second holds the OIDC client secret; the first holds none):
+1. **Catalog entries.** Add both objects to the `entries` array in the `catalog.json` key of the `broker-catalog` ConfigMap
+   (`kubectl edit configmap broker-catalog -n kubeclaw`, or your overlay, section 8 step 1); the second holds the OIDC client secret, the first holds none:
 
    ```json
    { "id": "oidc-jwks", "host": "idp.example.com", "port": 443, "scheme": "https",
@@ -334,7 +335,7 @@ entries (section 8 covers catalog entries in general). The e2e cluster's version
    broker token naming `oidc-token`: list `oidc-token` in the channel type's `allowed_entries` and mint it as in step 12
    (`kubeclaw-admin channel-token mint --channel-type <type> --entry oidc-token ...`). The channel type must declare
    `"credential_mode": "brokered"` in its manifest: a `local` type may name only Tunnel entries, and minting for a Host entry such as
-   `oidc-token` is refused with 400 (entries mismatched against credential_mode).
+   `oidc-token` is refused with 400 (entries mismatched against credential_mode). Mint after step 5: minting is refused for an entry the running broker has not loaded.
 2. **The client secret** is the key `oidc-client-secret` of the `broker-credentials` Secret (every entry's `credential_ref.name`
    is `broker-credentials`, section 5). Add it to the Secret you already created:
 
@@ -343,11 +344,39 @@ entries (section 8 covers catalog entries in general). The e2e cluster's version
      -p '{"stringData": {"oidc-client-secret": "<client secret from your IdP>"}}'
    ```
 
-3. **The coordinator's JWKS URL** is the full broker-fronted URL of the IdP's JWKS document, entry id first:
-   `KUBECLAW_BROKER_OIDC_JWKS_URL=http://broker.kubeclaw.svc.cluster.local:8443/oidc-jwks/<jwks path>` (the e2e value is
-   `.../oidc-jwks/keys`). Together with `KUBECLAW_OIDC_ISSUER` and `KUBECLAW_OIDC_AUDIENCE` it enables the channel verifier.
+3. **The coordinator's OIDC environment.** Set three variables on the coordinator container: `KUBECLAW_OIDC_ISSUER` (your IdP's
+   issuer, exactly as in its tokens, see "OIDC issuer reachability"), `KUBECLAW_OIDC_AUDIENCE` (the client id your channel's ID
+   tokens carry; it must differ from `KUBECLAW_ADMIN_OIDC_AUDIENCE`), and
+   `KUBECLAW_BROKER_OIDC_JWKS_URL=http://broker.<namespace>.svc.cluster.local:8443/oidc-jwks/<jwks path>` (the e2e value is
+   `.../oidc-jwks/keys`). Do this in **your own overlay layered on top of `deploy/overlays/production`**, not by editing the
+   production overlay or base: the production overlay's `replacements:` overwrite the second dot-separated segment of the issuer
+   and JWKS values (`https://idp.example.com` would become `https://idp.kubeclaw.com`). A strategic-merge patch in your overlay's
+   `kustomization.yaml` names the container and the env entries by `name`:
+
+   ```yaml
+   resources:
+     - ../../deploy/overlays/production      # adjust the relative path
+   patches:
+     - target: {kind: Deployment, name: coordinator}
+       patch: |-
+         apiVersion: apps/v1
+         kind: Deployment
+         metadata: {name: coordinator}
+         spec:
+           template:
+             spec:
+               containers:
+                 - name: coordinator
+                   env:
+                     - {name: KUBECLAW_OIDC_ISSUER, value: "https://idp.example.com"}
+                     - {name: KUBECLAW_OIDC_AUDIENCE, value: "<channel client id>"}
+                     - {name: KUBECLAW_BROKER_OIDC_JWKS_URL, value: "http://broker.kubeclaw.svc.cluster.local:8443/oidc-jwks/<jwks path>"}
+   ```
+
+   Together they enable the channel verifier.
 4. **A `broker-egress` clause** for the IdP, or the broker cannot connect (catalog and NetworkPolicy compose by
-   intersection, section 8). Edit `NetworkPolicy/broker-egress` in `deploy/base/networkpolicy.yaml`, or layer your own overlay patch:
+   intersection, section 8). Add this clause under `spec.egress` of `NetworkPolicy/broker-egress`, `to:` an `ipBlock` for an
+   off-cluster IdP (for an in-cluster IdP use a `podSelector` instead, section 8 step 2), or layer your own overlay patch:
 
    ```yaml
        - to:
@@ -373,8 +402,9 @@ What the broker does and does not do to an OIDC request (`crates/broker/src/prox
   its `Content-Type`; a JSON token request is mangled (re-encoded as a form with the secret appended) and the IdP will refuse it.
   Send the token request as a form.
 - **`grant_type=refresh_token` works** through the same `oidc-token` entry (a form with `grant_type`, `client_id` and
-  `refresh_token`; the secret is stamped). Refresh behaviour across sign-ins is the IdP's policy:
-  see [the channel adapter guide, `oidc_jwt` channels](channel-adapter-guide.md#oidc_jwt-channels).
+  `refresh_token`; the secret is stamped). Refresh behaviour across sign-ins is the IdP's policy. With an IdP that keeps one
+  refresh token per user and client, a second sign-in ends the first session at its next refresh.
+  See [the channel adapter guide, `oidc_jwt` channels](channel-adapter-guide.md#oidc_jwt-channels).
 - **A passthrough entry forwards any path** on its `host:port`, not just the JWKS path, and needs no token, so every pod that
   can reach the broker can reach the whole IdP origin through `oidc-jwks`. Limit the blast radius by pointing the entry at a
   host and port that serve only what you are willing to expose (a dedicated JWKS host or a path-filtering proxy in front of the
@@ -437,7 +467,7 @@ accept them (`crates/coordinator/src/auth/oidc.rs`):
   separation the two audiences exist for (an ID token handed to a channel adapter must not be an admin login). A product that
   is both an admin UI and a channel adapter should use **two clients and two sign-ins**, one per audience. Issue a
   multi-audience token only when the admin UI and the adapter are one trust domain by design, and accept that whoever can read
-  that token can use it for both.
+  that token can use it for both. How to obtain one is IdP-specific; KubeClaw does not require it.
 - **Clock skew:** `exp` is checked with 60 seconds of leeway.
 - **Optional claims:** `email` and `groups` (the latter only appears if your
   client requests the `groups` scope, see above).
@@ -1034,6 +1064,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
   docker run --rm -v /tmp/keyring-out:/out REGISTRY/kubeclaw-broker:TAG init-keyring /out/keyring.json
   # wrote a fresh keyring (active kid "k1") to /out/keyring.json
   sudo chown "$USER" /tmp/keyring-out/keyring.json   # then step 6's `kubectl create secret ... --from-file=keyring.json=...`
+  # after creating the Secret: shred -u /tmp/keyring-out/keyring.json && rmdir /tmp/keyring-out
   ```
 
 - **`kubeclaw-admin` and `kubeclaw-store`** are built from a checkout of this repository (Rust toolchain required):
