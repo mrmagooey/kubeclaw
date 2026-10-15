@@ -42,8 +42,22 @@ const _ATTACHMENT_FITS_INLINE_CEILING: () = {
 /// `on_attachment`-driven transcription). Anything else is 415.
 const ALLOWED_IMAGE_MIME: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
+/// #74: a `Content-Type` is a media type plus optional `;`-parameters
+/// (`image/png; charset=binary`), and media types are case-insensitive.
+/// Trim, lowercase and drop everything from the first `;`; the allow-list
+/// then matches EXACTLY on what is left (`image/pngx` stays refused). The
+/// normalised value is also what is stored and returned as the blob's mime.
+pub fn normalize_mime(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 pub fn mime_allowed(mime: &str) -> bool {
-    ALLOWED_IMAGE_MIME.contains(&mime) || mime.starts_with("audio/")
+    let mime = normalize_mime(mime);
+    ALLOWED_IMAGE_MIME.contains(&mime.as_str()) || mime.starts_with("audio/")
 }
 
 /// F1 follow-up (att-f1-brief.md): whole-request timeout for a blob
@@ -188,8 +202,8 @@ async fn upload_blob(
     let mime = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .map(normalize_mime)
+        .unwrap_or_default();
     if !mime_allowed(&mime) {
         tracing::warn!(instance_id = ?instance_id, mime = ?mime, "rejecting blob upload: mime not in the attachment allow-list");
         return (
@@ -584,6 +598,28 @@ mod tests {
         assert!(mime_allowed("image/webp"));
         assert!(mime_allowed("audio/wav"));
         assert!(mime_allowed("audio/mpeg"));
+    }
+
+    #[test]
+    fn mime_parameters_case_and_whitespace_are_normalised_before_matching() {
+        assert!(mime_allowed("IMAGE/PNG"));
+        assert!(mime_allowed("image/png; charset=binary"));
+        assert!(mime_allowed(" image/png "));
+        assert!(mime_allowed("audio/ogg; codecs=opus"));
+        assert_eq!(normalize_mime("image/png; charset=binary"), "image/png");
+        assert_eq!(normalize_mime(" IMAGE/Png ;x=y"), "image/png");
+        assert_eq!(normalize_mime("audio/ogg; codecs=opus"), "audio/ogg");
+    }
+
+    #[test]
+    fn normalising_never_widens_the_allow_list() {
+        assert!(!mime_allowed("image/svg+xml"));
+        assert!(!mime_allowed("image/pngx"));
+        assert!(!mime_allowed("image/png+evil"));
+        assert!(!mime_allowed(""));
+        assert!(!mime_allowed("; image/png"));
+        assert!(!mime_allowed("application/pdf; image/png"));
+        assert!(!mime_allowed("text/plain; charset=utf-8"));
     }
 
     #[test]
