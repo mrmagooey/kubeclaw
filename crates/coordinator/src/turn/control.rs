@@ -81,12 +81,16 @@ impl Owner {
 pub enum Canceller {
     Principal(PrincipalId),
     Admin(PrincipalId),
+    /// A channel adapter erased the conversation (`DeleteConversation`, #50). Carries the instance id only.
+    Channel(String),
 }
 
 impl Canceller {
-    pub fn principal(&self) -> PrincipalId {
+    /// `None` for a canceller that is not a user (`Channel`).
+    pub fn principal(&self) -> Option<PrincipalId> {
         match self {
-            Canceller::Principal(p) | Canceller::Admin(p) => *p,
+            Canceller::Principal(p) | Canceller::Admin(p) => Some(*p),
+            Canceller::Channel(_) => None,
         }
     }
 
@@ -94,6 +98,7 @@ impl Canceller {
         match self {
             Canceller::Principal(_) => "principal",
             Canceller::Admin(_) => "admin",
+            Canceller::Channel(_) => "channel",
         }
     }
 }
@@ -575,6 +580,34 @@ impl TurnControl {
         report
     }
 
+    /// Conversation erase (#50): cancels the running turn of `key` and removes EVERY queued message of `key`, whatever
+    /// its owner (no owner filter, unlike `cancel_for_owner`). Each queued waiter is told `Denied::Cancelled(by)`, so a
+    /// queued message can never run later and recreate the conversation. A turn already ending or already cancelled is
+    /// not counted. Returns the cancelled turn ids, the running one first. The caller still has to wait for the running
+    /// turn's guard to drop (`try_start`) before touching the store.
+    pub fn cancel_key(&self, key: &SlotKey, by: Canceller) -> Vec<String> {
+        let mut inner = self.lock();
+        let mut cancelled: Vec<String> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        if let Some(slot) = inner.slots.get_mut(key) {
+            if let Some(r) = slot.running.as_mut() {
+                if r.begin_cancel(&by) {
+                    cancelled.push(r.turn_id.clone());
+                }
+            }
+            for q in slot.queue.drain(..) {
+                gone.push(q.turn_id.clone());
+                cancelled.push(q.turn_id.clone());
+                // The send only carries `Denied`, never a guard: safe under the lock.
+                let _ = q.grant.send(Err(Denied::Cancelled(by.clone())));
+            }
+        }
+        for id in gone {
+            inner.by_turn.remove(&id);
+        }
+        cancelled
+    }
+
     /// Admin cancel by turn id (spec D12): no owner check.
     pub fn cancel_turn(&self, turn_id: &str, by: Canceller) -> TurnCancel {
         let mut inner = self.lock();
@@ -958,6 +991,58 @@ mod tests {
         assert!(matches!(wa.wait().await, Err(Denied::Cancelled(_))));
         drop(g1);
         assert!(c.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_key_cancels_the_running_turn_and_every_queued_message_of_any_owner() {
+        let c = Arc::new(TurnControl::default());
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let token = c.running_token("t1").unwrap();
+        let w2 = queued(c.enter(key(), adm("t2", 2, None)));
+        let w3 = queued(c.enter(key(), adm("t3", 3, None)));
+        let other = SlotKey::new("chan", "other-conv");
+        let g_other = running(c.enter(other.clone(), adm("t9", 1, None)));
+        let other_token = c.running_token("t9").unwrap();
+
+        let ids = c.cancel_key(&key(), Canceller::Channel("chan".into()));
+        assert_eq!(
+            ids,
+            vec!["t1".to_string(), "t2".to_string(), "t3".to_string()]
+        );
+        assert!(token.is_cancelled());
+        assert!(!other_token.is_cancelled(), "another key is untouched");
+        for w in [w2, w3] {
+            assert!(
+                matches!(w.wait().await, Err(Denied::Cancelled(Canceller::Channel(i))) if i == "chan")
+            );
+        }
+        // The running turn still holds the slot until its guard drops; the queue is empty so nobody inherits it.
+        assert!(c.try_start(key(), adm("t4", 1, None)).is_none());
+        drop(g1);
+        assert!(c.try_start(key(), adm("t5", 1, None)).is_some());
+        drop(g_other);
+    }
+
+    #[tokio::test]
+    async fn cancel_key_on_an_idle_or_unknown_key_cancels_nothing_and_an_ending_turn_is_not_counted(
+    ) {
+        let c = Arc::new(TurnControl::default());
+        assert!(c
+            .cancel_key(&key(), Canceller::Channel("chan".into()))
+            .is_empty());
+        let _g = running(c.enter(key(), adm("t1", 1, None)));
+        let _ = c.begin_end("t1"); // the turn is already ending
+        assert!(c
+            .cancel_key(&key(), Canceller::Channel("chan".into()))
+            .is_empty());
+    }
+
+    #[test]
+    fn a_channel_canceller_has_no_principal_and_its_own_kind() {
+        let by = Canceller::Channel("chan".into());
+        assert_eq!(by.principal(), None);
+        assert_eq!(by.kind(), "channel");
+        assert_eq!(Canceller::Admin(p(1)).principal(), Some(p(1)));
     }
 
     #[tokio::test]
