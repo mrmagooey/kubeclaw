@@ -147,7 +147,8 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(150));
     }
 
-    #[tokio::test]
+    // Paused virtual time: the 80ms gap vs the 10ms poll is exact, not subject to host load.
+    #[tokio::test(start_paused = true)]
     async fn a_message_that_queues_between_passes_is_cancelled_by_a_later_pass() {
         let c = Arc::new(TurnControl::default());
         let Entered::Running(g1) = c.enter(key(), adm("t1")) else { panic!() };
