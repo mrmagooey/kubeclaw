@@ -583,6 +583,11 @@ async fn a_frame_above_the_ceiling_ends_the_stream_with_out_of_range() {
     // ends the whole session stream, delivering the status to the adapter, with `OutOfRange`; no OutboundStart/End is sent for it.
     let status = next.expect_err("an oversized frame ends the stream with a gRPC error");
     assert_eq!(status.code(), tonic::Code::OutOfRange, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "inbound frame is over the 1048576 byte (1 MiB) limit",
+        "a fixed message, never tonic's own text"
+    );
     assert_eq!(conversation_rows(&pool, "chan-frame").await, 0);
 }
 

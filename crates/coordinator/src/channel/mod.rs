@@ -137,6 +137,26 @@ pub fn channel_server<S: kubeclaw_proto::channel::channel_service_server::Channe
         .max_decoding_message_size(MAX_INBOUND_FRAME_BYTES)
 }
 
+/// What an adapter is told when its inbound stream failed. Fixed texts only: the original error is logged, never
+/// forwarded. A frame over the decode limit is `OutOfRange`; a protobuf decode failure (tonic reports it as
+/// `Internal` with prost's "failed to decode Protobuf message" text) is `InvalidArgument`; anything else (peer
+/// reset, cancel, transport) forwards nothing.
+pub(crate) fn forwardable_stream_error(status: &Status) -> Option<Status> {
+    match status.code() {
+        tonic::Code::OutOfRange => Some(Status::out_of_range(format!(
+            "inbound frame is over the {MAX_INBOUND_FRAME_BYTES} byte (1 MiB) limit"
+        ))),
+        tonic::Code::Internal
+            if status
+                .message()
+                .starts_with("failed to decode Protobuf message") =>
+        {
+            Some(Status::invalid_argument("malformed inbound frame"))
+        }
+        _ => None,
+    }
+}
+
 /// `conversation_ref` must be 1..=MAX bytes with no NUL (Postgres TEXT rejects NUL). `Err` carries the wire message.
 pub(crate) fn check_conversation_ref(conversation_ref: &str) -> Result<(), String> {
     if conversation_ref.is_empty()
@@ -688,12 +708,13 @@ async fn handle_connection_body(
                             _ => {}
                         }
                     }
-                    // A stream error is told to the adapter, not swallowed: an oversized frame (tonic's decode limit,
-                    // `MAX_INBOUND_FRAME_BYTES`) arrives here as `OutOfRange`, and a clean close would look to the adapter
-                    // like a dropped connection. Best-effort: the peer may already be gone.
+                    // A failed inbound frame is told to the adapter (a clean close would look like a dropped
+                    // connection), but only as a fixed, mapped status: never tonic/h2 error text.
                     Some(Err(status)) => {
-                        tracing::warn!(instance_id = %instance_id, code = ?status.code(), "channel stream error; ending the session");
-                        let _ = tx.try_send(Err(status));
+                        tracing::warn!(instance_id = %instance_id, code = ?status.code(), error = %status.message(), "channel stream error; ending the session");
+                        if let Some(forward) = forwardable_stream_error(&status) {
+                            let _ = tx.try_send(Err(forward));
+                        }
                         break;
                     }
                     None => break, // clean EOF from the peer
@@ -2744,6 +2765,38 @@ mod registered_tests {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn stream_errors_map_to_fixed_statuses_or_nothing() {
+        use tonic::{Code, Status};
+        let over = forwardable_stream_error(&Status::out_of_range(
+            "Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes",
+        ))
+        .expect("forwarded");
+        assert_eq!(over.code(), Code::OutOfRange);
+        assert_eq!(
+            over.message(),
+            "inbound frame is over the 1048576 byte (1 MiB) limit"
+        );
+        // The real prost text, taken from an actual decode failure.
+        let real = {
+            use kubeclaw_proto::prost::Message;
+            kubeclaw_proto::channel::ChannelMsg::decode(&[0x0a, 0x05, 0x01][..])
+                .unwrap_err()
+                .to_string()
+        };
+        let bad = forwardable_stream_error(&Status::internal(real)).expect("forwarded");
+        assert_eq!(bad.code(), Code::InvalidArgument);
+        assert_eq!(bad.message(), "malformed inbound frame");
+        for other in [
+            Status::internal("h2 protocol error: stream reset"),
+            Status::cancelled("client cancelled"),
+            Status::unavailable("transport error"),
+            Status::unknown("x"),
+        ] {
+            assert!(forwardable_stream_error(&other).is_none(), "{other:?}");
+        }
+    }
 
     #[test]
     fn text_is_limited_in_bytes_at_the_boundary() {
