@@ -81,6 +81,8 @@ impl Admin {
 /// a user delete cascades the conversations it owns.
 struct Cleanup {
     usernames: Vec<String>,
+    /// Conversation refs this test created (deleted by ref; messages cascade).
+    refs: Vec<String>,
     /// Delete the Dex-provisioned oidc user too (it is a disabled tombstone after an erase and
     /// would make every later oidc test in the run resolve to a disabled principal).
     oidc_user: bool,
@@ -88,6 +90,11 @@ struct Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        for r in &self.refs {
+            let _ = psql_scalar(&format!(
+                "DELETE FROM conversation WHERE conversation_ref = '{r}'"
+            ));
+        }
         for u in &self.usernames {
             let _ = psql_scalar(&format!("DELETE FROM \"user\" WHERE username = '{u}'"));
         }
@@ -126,10 +133,11 @@ fn web_session(conv: &str) -> Result<OidcWebSession> {
     start_oidc_web_session(&cred, conv)
 }
 
+/// User-role rows only: a late-stored assistant reply must not flake the "refused message not stored" check.
 fn message_count(conv: &str) -> Result<String> {
     psql_scalar(&format!(
         "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
-         WHERE c.conversation_ref = '{conv}'"
+         WHERE c.conversation_ref = '{conv}' AND m.role = 'user'"
     ))
 }
 
@@ -142,6 +150,7 @@ fn a_second_verified_user_naming_the_first_users_conversation_is_refused() -> Re
     let other = format!("other-owner-{pid}");
     let _cleanup = Cleanup {
         usernames: vec![other.clone()],
+        refs: vec![format!("conv-own-{pid}")],
         oidc_user: false,
     };
     let conv = format!("conv-own-{pid}");
@@ -154,15 +163,17 @@ fn a_second_verified_user_naming_the_first_users_conversation_is_refused() -> Re
     let owner = psql_scalar(&format!(
         "SELECT coalesce(owner_principal::text, '') FROM conversation WHERE conversation_ref = '{conv}'"
     ))?;
-    assert!(
-        !owner.is_empty(),
-        "an oidc 1:1 conversation is owned by its creator"
+    let (dex_id, _dex_name) = find_oidc_provisioned_user()?;
+    assert_eq!(
+        owner, dex_id,
+        "an oidc 1:1 conversation is owned by its creator, the Dex user"
     );
     // Rebind the owner to another user row; the real Dex user then names the ref again.
     let rebound = psql_scalar(&format!(
-        "WITH u AS (INSERT INTO \"user\" (username, status) VALUES ('{other}', 'active') RETURNING id) \
-         UPDATE conversation SET owner_principal = (SELECT id FROM u) \
-         WHERE conversation_ref = '{conv}' RETURNING 1"
+        "WITH u AS (INSERT INTO \"user\" (username, status) VALUES ('{other}', 'active') RETURNING id), \
+         upd AS (UPDATE conversation SET owner_principal = (SELECT id FROM u) \
+                 WHERE conversation_ref = '{conv}' RETURNING 1) \
+         SELECT count(*) FROM upd"
     ))?;
     assert_eq!(rebound, "1", "exactly one conversation was rebound");
     let before = message_count(&conv)?;
@@ -182,6 +193,7 @@ fn the_operator_can_find_bind_and_erase_a_legacy_conversation() -> Result<()> {
     let admin_name = format!("own-admin-{pid}");
     let _cleanup = Cleanup {
         usernames: vec![admin_name.clone()],
+        refs: vec![format!("legacy-{pid}"), format!("conv-legacy-seed-{pid}")],
         oidc_user: false,
     };
     let admin = admin_login(&admin_name)?;
@@ -258,6 +270,7 @@ fn disable_then_erase_then_signing_in_again_is_refused_and_provisions_nothing() 
     // The erased oidc user stays behind as a disabled tombstone; remove it so later tests re-provision.
     let _cleanup = Cleanup {
         usernames: vec![admin_name.clone()],
+        refs: vec![format!("conv-erase-{pid}")],
         oidc_user: true,
     };
     let admin = admin_login(&admin_name)?;
@@ -336,6 +349,11 @@ fn re_seeding_the_web_fixture_succeeds_while_its_user_owns_a_conversation() -> R
     let _ring = broker_and_coordinator();
     clear_stale_oidc_tombstone()?;
     let pid = std::process::id();
+    let _cleanup = Cleanup {
+        usernames: vec![],
+        refs: vec![format!("conv-reseed-{pid}"), format!("conv-reseed-fixture-{pid}")],
+        oidc_user: false,
+    };
     let session = web_session(&format!("conv-reseed-{pid}"))?;
     session.say("hello", &format!("rs-1-{pid}"))?; // the oidc user now owns a conversation
     // seed_e2e_fixture deletes the user before the channel instance; a RESTRICT owner FK would fail here (D15).
