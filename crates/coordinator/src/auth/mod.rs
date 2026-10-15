@@ -68,6 +68,13 @@ impl std::fmt::Debug for Credentials {
 #[async_trait::async_trait]
 pub trait Authenticator: Send + Sync {
     async fn authenticate(&self, creds: &Credentials) -> anyhow::Result<Principal>;
+
+    /// Whether this authenticator can verify an `Oidc` credential at all. `false` only when the
+    /// install has no admin OIDC verifier, which `POST /authenticate` answers with a distinct
+    /// `admin_oidc_disabled` (#89) instead of the bare 401. Defaults to `true` so a fake keeps its behaviour.
+    fn supports_oidc(&self) -> bool {
+        true
+    }
 }
 
 /// The OIDC half of the seam this module's doc comment describes.
@@ -171,18 +178,40 @@ impl Authenticator for CompositeAuthenticator {
             Credentials::Local { .. } => self.local.authenticate(creds).await,
             Credentials::Oidc { .. } => match &self.oidc {
                 Some(oidc) => oidc.authenticate(creds).await,
-                // Generic, matching every other auth failure on this
-                // surface: whether an install has OIDC configured is not
-                // something an unauthenticated caller should learn.
+                // The admin surface answers a disabled OIDC login itself (`supports_oidc`, #89) before it gets
+                // here; this stays generic for any other caller.
                 None => anyhow::bail!("authentication failed"),
             },
         }
+    }
+
+    fn supports_oidc(&self) -> bool {
+        self.oidc.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Credentials;
+
+    struct Stub;
+    #[async_trait::async_trait]
+    impl super::Authenticator for Stub {
+        async fn authenticate(&self, _: &Credentials) -> anyhow::Result<super::Principal> {
+            anyhow::bail!("stub")
+        }
+    }
+
+    #[test]
+    fn supports_oidc_is_false_only_for_a_composite_with_no_oidc_half() {
+        use super::{Authenticator, CompositeAuthenticator};
+        use std::sync::Arc;
+        assert!(Stub.supports_oidc(), "the trait default is true");
+        let without = CompositeAuthenticator::new(Arc::new(Stub), None);
+        assert!(!without.supports_oidc());
+        let with = CompositeAuthenticator::new(Arc::new(Stub), Some(Arc::new(Stub)));
+        assert!(with.supports_oidc());
+    }
 
     /// (fu-8) `format!("{:?}", creds)` must never contain the plaintext
     /// password -- a derived `Debug` would print it verbatim. Positive

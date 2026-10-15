@@ -1208,3 +1208,71 @@ async fn parallel_bad_logins_for_one_username_reach_the_authenticator_at_most_fi
     assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 20 - reached);
     assert!(reached >= 1, "positive control: some attempts are admitted");
 }
+
+// ---- #89: a disabled admin OIDC login is a distinct 501, decided before the limiter ----
+
+/// A server whose authenticator has no OIDC half (admin OIDC disabled).
+async fn oidc_post(client: &reqwest::Client, addr: std::net::SocketAddr) -> reqwest::Response {
+    client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&serde_json::json!({"type": "oidc", "id_token": "anything"}))
+        .send()
+        .await
+        .expect("send /authenticate")
+}
+
+#[tokio::test]
+async fn oidc_login_with_no_admin_verifier_is_501_admin_oidc_disabled_unaudited_and_uncounted() {
+    use kubeclaw_coordinator::auth::CompositeAuthenticator;
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "alice", "correct horse battery staple").await;
+    let auth = Arc::new(CompositeAuthenticator::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        None,
+    ));
+    let addr = spawn_admin_server_with(pool.clone(), auth).await;
+    let client = client_from("127.0.0.1");
+
+    // Far more attempts than the limiter admits failures.
+    for i in 0..8 {
+        let r = oidc_post(&client, addr).await;
+        assert_eq!(r.status(), 501, "attempt {i}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["code"], "admin_oidc_disabled", "{body}");
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+    assert!(
+        login_audit_reasons(&pool).await.is_empty(),
+        "no audit row is written"
+    );
+
+    // The IP's budget is untouched: a password login from the same IP succeeds.
+    let ok = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
+    assert_eq!(ok.status(), 200);
+
+    // A wrong password is still a bare 401 and still counted/audited.
+    let bad = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;
+    assert_eq!(bad.status(), 401);
+    assert!(bad.text().await.unwrap().is_empty());
+    assert_eq!(login_audit_reasons(&pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_bad_oidc_token_with_a_verifier_configured_is_still_the_bare_401() {
+    let (pool, _c) = test_pool().await;
+    let (private, public) = {
+        let p = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let q = p.to_public_key();
+        (p, q)
+    };
+    let (_server, jwks_url) = jwks_server(&public).await;
+    let addr = spawn_oidc_admin_server(pool.clone(), jwks_url, false).await;
+    let r = oidc_authenticate(addr, &oidc_token(&private, CHANNEL_AUDIENCE, "root")).await;
+    assert_eq!(r.status(), 401);
+    assert!(r.text().await.unwrap().is_empty(), "stays a bare 401");
+    assert_eq!(
+        login_audit_reasons(&pool).await.len(),
+        1,
+        "counted and audited as before"
+    );
+}

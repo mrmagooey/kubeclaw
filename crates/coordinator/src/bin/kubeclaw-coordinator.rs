@@ -622,6 +622,16 @@ async fn run_server_inner(
         ))
     });
 
+    let channel_verifiers = kubeclaw_coordinator::admin::ChannelVerifiers {
+        oidc: oidc.is_some(),
+        matrix: matrix.is_some(),
+        signed_webhook: signed_webhook.is_some(),
+    };
+    tracing::info!("{}", channel_verifiers.oidc_startup_line());
+    for line in channel_verifiers.other_startup_lines() {
+        tracing::info!("{line}");
+    }
+
     // Both credential types reach the admin surface, per spec §1: local
     // accounts AND OIDC. The M2c whole-branch review found this wired to
     // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
@@ -902,7 +912,8 @@ async fn run_server_inner(
         })
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
-        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
+        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
+        .with_channel_verifiers(channel_verifiers),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

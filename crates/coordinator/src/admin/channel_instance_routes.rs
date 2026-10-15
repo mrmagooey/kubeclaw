@@ -26,6 +26,80 @@ use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:channel_instances";
 
+/// Which install-wide channel verifiers the coordinator has wired (#61). Each is built only when its environment variables
+/// are set (`bin/kubeclaw-coordinator.rs`); the runtime path fails closed (`identity_unavailable`) without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelVerifiers {
+    pub oidc: bool,
+    pub matrix: bool,
+    pub signed_webhook: bool,
+}
+
+impl ChannelVerifiers {
+    pub fn all() -> Self {
+        Self {
+            oidc: true,
+            matrix: true,
+            signed_webhook: true,
+        }
+    }
+
+    /// The startup log line for channel OIDC verification.
+    pub fn oidc_startup_line(&self) -> String {
+        if self.oidc {
+            "channel OIDC verification: configured".to_string()
+        } else {
+            format!("channel OIDC verification: not configured (set {OIDC_VARS})")
+        }
+    }
+
+    /// Startup log lines for the other two install-wide verifiers.
+    pub fn other_startup_lines(&self) -> [String; 2] {
+        let line = |name: &str, on: bool, vars: &str| {
+            if on {
+                format!("channel {name} verification: configured")
+            } else {
+                format!("channel {name} verification: not configured (set {vars})")
+            }
+        };
+        [
+            line("matrix_event", self.matrix, MATRIX_VARS),
+            line("signed_webhook", self.signed_webhook, SIGNED_WEBHOOK_VARS),
+        ]
+    }
+}
+
+const OIDC_VARS: &str =
+    "KUBECLAW_OIDC_ISSUER, KUBECLAW_OIDC_AUDIENCE, KUBECLAW_BROKER_OIDC_JWKS_URL";
+const MATRIX_VARS: &str = "KUBECLAW_BROKER_MATRIX_VERIFY_URL";
+const SIGNED_WEBHOOK_VARS: &str = "KUBECLAW_BROKER_VERIFY_BASE_URL";
+
+/// #61: refuses an instance whose manifest scheme needs a verifier the coordinator does not have. An `oidc` override on the
+/// instance satisfies `oidc_jwt` (it brings its own verifier). `none` and `adapter_attested` need none.
+fn check_verifier_configured(
+    scheme: &str,
+    has_oidc_override: bool,
+    v: &ChannelVerifiers,
+) -> Result<(), String> {
+    let (ok, vars, what) = match scheme {
+        "oidc_jwt" => (v.oidc || has_oidc_override, OIDC_VARS, "an oidc_jwt"),
+        "matrix_event" => (v.matrix, MATRIX_VARS, "a matrix_event"),
+        "signed_webhook" => (v.signed_webhook, SIGNED_WEBHOOK_VARS, "a signed_webhook"),
+        _ => return Ok(()),
+    };
+    if ok {
+        return Ok(());
+    }
+    let hint = if scheme == "oidc_jwt" {
+        " or give this instance its own oidc override"
+    } else {
+        ""
+    };
+    Err(format!(
+        "{what} channel needs a verifier and this coordinator has none configured: set {vars}{hint}, then register the instance"
+    ))
+}
+
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }
@@ -242,6 +316,14 @@ pub async fn put_channel_instance_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(manifest) = &manifest {
+        check_verifier_configured(
+            &manifest.verification,
+            oidc.is_some(),
+            &state.channel_verifiers,
+        )
+        .map_err(|msg| {
+            AdminError::bad_request("verifier_not_configured", msg).with_field("verification")
+        })?;
         if manifest.verification == "signed_webhook"
             && (verification_credential.is_none() || verification_namespace.is_none())
         {
@@ -462,6 +544,93 @@ mod tests {
     use super::*;
     use std::borrow::Cow;
     use std::fmt;
+
+    fn verifiers(oidc: bool, matrix: bool, signed_webhook: bool) -> ChannelVerifiers {
+        ChannelVerifiers {
+            oidc,
+            matrix,
+            signed_webhook,
+        }
+    }
+
+    /// #61 decision table: scheme x override present x verifier present.
+    #[test]
+    fn verifier_check_decision_table() {
+        let none = verifiers(false, false, false);
+        let all = ChannelVerifiers::all();
+        for scheme in ["oidc_jwt", "matrix_event", "signed_webhook"] {
+            assert!(
+                check_verifier_configured(scheme, false, &all).is_ok(),
+                "{scheme} with verifier"
+            );
+            assert!(
+                check_verifier_configured(scheme, false, &none).is_err(),
+                "{scheme} without"
+            );
+        }
+        // An oidc override satisfies oidc_jwt only.
+        assert!(check_verifier_configured("oidc_jwt", true, &none).is_ok());
+        assert!(check_verifier_configured("matrix_event", true, &none).is_err());
+        assert!(check_verifier_configured("signed_webhook", true, &none).is_err());
+        // Each scheme looks at its own verifier only.
+        assert!(
+            check_verifier_configured("oidc_jwt", false, &verifiers(false, true, true)).is_err()
+        );
+        assert!(
+            check_verifier_configured("matrix_event", false, &verifiers(true, false, true))
+                .is_err()
+        );
+        assert!(
+            check_verifier_configured("signed_webhook", false, &verifiers(true, true, false))
+                .is_err()
+        );
+        // Schemes with no verifier dependency are never refused.
+        for scheme in ["none", "adapter_attested"] {
+            assert!(
+                check_verifier_configured(scheme, false, &none).is_ok(),
+                "{scheme}"
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_error_message_names_the_variables() {
+        let none = verifiers(false, false, false);
+        let m = check_verifier_configured("oidc_jwt", false, &none).unwrap_err();
+        for v in [
+            "KUBECLAW_OIDC_ISSUER",
+            "KUBECLAW_OIDC_AUDIENCE",
+            "KUBECLAW_BROKER_OIDC_JWKS_URL",
+            "override",
+        ] {
+            assert!(m.contains(v), "{m}");
+        }
+        let m = check_verifier_configured("matrix_event", false, &none).unwrap_err();
+        assert!(m.contains("KUBECLAW_BROKER_MATRIX_VERIFY_URL"), "{m}");
+        let m = check_verifier_configured("signed_webhook", false, &none).unwrap_err();
+        assert!(m.contains("KUBECLAW_BROKER_VERIFY_BASE_URL"), "{m}");
+    }
+
+    #[test]
+    fn startup_lines_report_configured_and_not_configured() {
+        assert_eq!(
+            ChannelVerifiers::all().oidc_startup_line(),
+            "channel OIDC verification: configured"
+        );
+        assert_eq!(
+            verifiers(false, true, true).oidc_startup_line(),
+            "channel OIDC verification: not configured (set KUBECLAW_OIDC_ISSUER, KUBECLAW_OIDC_AUDIENCE, KUBECLAW_BROKER_OIDC_JWKS_URL)"
+        );
+        let l = verifiers(true, false, true).other_startup_lines();
+        assert!(
+            l[0].contains("not configured") && l[0].contains("KUBECLAW_BROKER_MATRIX_VERIFY_URL"),
+            "{l:?}"
+        );
+        assert!(
+            l[1].ends_with("configured") && !l[1].contains("not"),
+            "{l:?}"
+        );
+    }
 
     /// A minimal `sqlx::error::DatabaseError` test double reporting a
     /// chosen SQLSTATE `code`/`constraint` pair. There is no public way to

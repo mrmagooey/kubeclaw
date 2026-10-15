@@ -1851,3 +1851,232 @@ async fn put_refuses_an_override_audience_equal_to_the_admin_oidc_audience() {
     assert_eq!(ok, reqwest::StatusCode::CREATED);
     drop(container);
 }
+
+// ---- #61: a verifier-dependent instance is refused when the coordinator has no such verifier ----
+
+async fn seed_manifest_with(pool: &PgPool, type_: &str, verification: &str) {
+    let config = if verification == "signed_webhook" {
+        "'{}'::jsonb"
+    } else {
+        "NULL"
+    };
+    sqlx::query(&format!(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
+         VALUES ($1, $2, 'brokered', $3, '{{}}'::jsonb, {config})"
+    ))
+    .bind(type_)
+    .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
+    .bind(verification)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// An admin server whose coordinator has NO install-wide channel verifier.
+async fn setup_without_verifiers(
+    user: &str,
+) -> (
+    PgPool,
+    std::net::SocketAddr,
+    reqwest::Client,
+    String,
+    kubeclaw_test_support::Guard,
+) {
+    let (pool, container) = test_pool().await;
+    let principal = seed_local_user(&pool, user, "correct-horse-battery-v61").await;
+    grant(&pool, &principal, "admin", "admin:channel_instances").await;
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(Catalog { entries: vec![] }),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        )
+        .with_channel_verifiers(kubeclaw_coordinator::admin::ChannelVerifiers {
+            oidc: false,
+            matrix: false,
+            signed_webhook: false,
+        }),
+    );
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, user, "correct-horse-battery-v61").await;
+    (pool, addr, client, token, container)
+}
+
+async fn put_instance(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: &str,
+    body: Value,
+) -> reqwest::Response {
+    let id = body["id"].as_str().unwrap().to_string();
+    client
+        .put(format!("http://{addr}/admin/channel-instances/{id}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn instance_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM channel_instance")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn oidc_jwt_instance_without_override_is_refused_when_no_oidc_verifier_is_configured() {
+    let (pool, addr, client, token, _c) = setup_without_verifiers("v61-oidc").await;
+    seed_manifest_with(&pool, "web", "oidc_jwt").await;
+
+    let resp = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "w1", "type": "web", "config": {}}),
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "verifier_not_configured", "{body}");
+    assert_eq!(body["field"], "verification", "{body}");
+    let msg = body["message"].as_str().unwrap();
+    for v in [
+        "KUBECLAW_OIDC_ISSUER",
+        "KUBECLAW_OIDC_AUDIENCE",
+        "KUBECLAW_BROKER_OIDC_JWKS_URL",
+    ] {
+        assert!(msg.contains(v), "{msg}");
+    }
+    assert_eq!(instance_count(&pool).await, 0, "nothing is stored");
+
+    // With a per-instance override the instance brings its own verifier.
+    let ok = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "w1", "type": "web", "config": {},
+               "oidc": {"issuer": "https://i", "audience": "a", "jwks_url": "https://j/k"}}),
+    )
+    .await;
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+
+    // Updating the existing instance obeys the same rule: dropping the override is refused and the stored row keeps it.
+    let upd = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "w1", "type": "web", "config": {}}),
+    )
+    .await;
+    assert_eq!(upd.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        upd.json::<Value>().await.unwrap()["code"],
+        "verifier_not_configured"
+    );
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/w1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        got.get("oidc").is_some(),
+        "the override survives the refused update: {got}"
+    );
+}
+
+#[tokio::test]
+async fn matrix_event_and_signed_webhook_instances_are_refused_without_their_verifier() {
+    let (pool, addr, client, token, _c) = setup_without_verifiers("v61-other").await;
+    seed_manifest_with(&pool, "mx", "matrix_event").await;
+    seed_manifest_with(&pool, "hook", "signed_webhook").await;
+
+    let r = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "m1", "type": "mx", "config": {}}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "verifier_not_configured");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("KUBECLAW_BROKER_MATRIX_VERIFY_URL"),
+        "{b}"
+    );
+
+    let r = put_instance(
+        &client,
+        addr,
+        &token,
+        json!({"id": "h1", "type": "hook", "config": {},
+               "verification_credential": "c", "verification_namespace": "n"}),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "verifier_not_configured");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("KUBECLAW_BROKER_VERIFY_BASE_URL"),
+        "{b}"
+    );
+    assert_eq!(instance_count(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn none_and_adapter_attested_instances_need_no_verifier() {
+    let (pool, addr, client, token, _c) = setup_without_verifiers("v61-none").await;
+    seed_manifest_with(&pool, "plain", "none").await;
+    seed_manifest_with(&pool, "att", "adapter_attested").await;
+    for (id, ty) in [("p1", "plain"), ("a1", "att")] {
+        let r = put_instance(
+            &client,
+            addr,
+            &token,
+            json!({"id": id, "type": ty, "config": {}}),
+        )
+        .await;
+        assert_eq!(r.status(), reqwest::StatusCode::CREATED, "{ty}");
+    }
+}
+
+/// With every verifier present (the default `AdminState::new`, and what main wires on a configured install) the same
+/// registrations succeed.
+#[tokio::test]
+async fn verifier_dependent_instances_succeed_when_the_verifiers_are_configured() {
+    let (pool, addr, client, token, _c) = setup("v61-ok", "correct-horse-battery-v61ok").await;
+    seed_manifest_with(&pool, "web", "oidc_jwt").await;
+    seed_manifest_with(&pool, "mx", "matrix_event").await;
+    for (id, ty) in [("w1", "web"), ("m1", "mx")] {
+        let r = put_instance(
+            &client,
+            addr,
+            &token,
+            json!({"id": id, "type": ty, "config": {}}),
+        )
+        .await;
+        assert_eq!(r.status(), reqwest::StatusCode::CREATED, "{ty}");
+    }
+}
