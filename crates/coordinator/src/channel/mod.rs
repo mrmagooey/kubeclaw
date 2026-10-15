@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod delete;
 mod device;
 pub(crate) use device::valid_native;
 pub mod gate;
@@ -158,6 +159,7 @@ pub struct ChannelServiceImpl {
     sink: Arc<RegistryOutboundSink>,
     /// `None` = `/secret` is still intercepted (P1) but answers "not configured".
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    delete_busy_wait: std::time::Duration,
 }
 
 impl ChannelServiceImpl {
@@ -177,7 +179,14 @@ impl ChannelServiceImpl {
             deps,
             sink,
             secret_chat: None,
+            delete_busy_wait: delete::DEFAULT_BUSY_WAIT,
         }
+    }
+
+    /// Overrides how long `DeleteConversation` waits for the conversation's turn slot (tests only in practice).
+    pub fn with_delete_busy_wait(mut self, wait: std::time::Duration) -> Self {
+        self.delete_busy_wait = wait;
+        self
     }
 
     /// Enables `/secret` storage (spec 5.2). Without it the command is consumed and refused.
@@ -223,9 +232,9 @@ impl ChannelService for ChannelServiceImpl {
 
     async fn delete_conversation(
         &self,
-        _request: Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+        request: Request<kubeclaw_proto::channel::DeleteConversationRequest>,
     ) -> Result<Response<kubeclaw_proto::channel::DeleteConversationResponse>, Status> {
-        Err(Status::unimplemented("DeleteConversation lands in the next task"))
+        delete::delete_conversation(&self.deps, self.delete_busy_wait, request).await
     }
 }
 

@@ -120,25 +120,34 @@ fn to_response(rows: Vec<HistoryRow>, more: bool) -> HistoryResponse {
     }
 }
 
+/// The credential + instance check shared by `History` and `DeleteConversation`: returns the VERIFIED instance id.
+pub(super) async fn authenticate<T>(
+    pool: &sqlx::PgPool,
+    request: &Request<T>,
+    rpc: &'static str,
+) -> Result<String, Status> {
+    let credential = auth::require_credential(request)?;
+    let instance = instance_id(request)?;
+    match auth::verify_channel_credential(pool, &instance, &credential).await {
+        Ok(true) => Ok(instance),
+        Ok(false) => {
+            tracing::warn!(instance_id = ?instance, rpc, "rejecting rpc: credential did not match this channel instance");
+            Err(Status::unauthenticated(
+                "credential did not match this channel instance",
+            ))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance, rpc, "credential verification failed");
+            Err(Status::internal("credential verification failed"))
+        }
+    }
+}
+
 pub async fn history(
     pool: &sqlx::PgPool,
     request: Request<HistoryRequest>,
 ) -> Result<Response<HistoryResponse>, Status> {
-    let credential = auth::require_credential(&request)?;
-    let instance = instance_id(&request)?;
-    match auth::verify_channel_credential(pool, &instance, &credential).await {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::warn!(instance_id = ?instance, "rejecting History: credential did not match this channel instance");
-            return Err(Status::unauthenticated(
-                "credential did not match this channel instance",
-            ));
-        }
-        Err(e) => {
-            tracing::error!(error = %e, instance_id = ?instance, "History credential verification failed");
-            return Err(Status::internal("credential verification failed"));
-        }
-    }
+    let instance = authenticate(pool, &request, "History").await?;
     let req = request.into_inner();
     let before = parse_cursor(&req.before)?;
     let limit = clamp_limit(req.limit);
