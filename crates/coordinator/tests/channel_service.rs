@@ -4745,12 +4745,15 @@ async fn a_disabled_linked_principal_is_refused_on_a_none_channel() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-dis-none", "cred").await;
     let user = link_identity_with_grants(&pool, "chan-dis-none", "u-dis", &[]).await;
-    let llm = FakeLlm::scripted(vec![vec![
-        kubeclaw_coordinator::llm::StreamEvent::TextDelta("MODEL REPLY".to_string()),
-        kubeclaw_coordinator::llm::StreamEvent::End {
-            stop_reason: "end_turn".to_string(),
-        },
-    ]]);
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("MODEL REPLY".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ];
+        2
+    ]);
     let (_registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-dis-none", "cred").await;
     let first = send_inbound_and_await_end(&tx, &mut stream, test_inbound("u-dis", Vec::new())).await;
@@ -4771,12 +4774,15 @@ async fn a_disabled_oidc_principal_is_refused_with_identity_invalid() {
     insert_channel_requiring_oidc_jwt(&pool, "chan-dis-oidc", "cred").await;
     let (private, public) = oidc_rsa_keypair();
     let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
-    let llm = FakeLlm::scripted(vec![vec![
-        kubeclaw_coordinator::llm::StreamEvent::TextDelta("MODEL REPLY".to_string()),
-        kubeclaw_coordinator::llm::StreamEvent::End {
-            stop_reason: "end_turn".to_string(),
-        },
-    ]]);
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("MODEL REPLY".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ];
+        2
+    ]);
     let (_registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-dis-oidc", "cred").await;
     let token = oidc_sign(&private, "kid-a", &oidc_good_claims("dis-sub"));

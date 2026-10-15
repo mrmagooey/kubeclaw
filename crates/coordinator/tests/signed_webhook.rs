@@ -1411,7 +1411,7 @@ async fn a_disabled_linked_signed_webhook_sender_is_refused() {
     let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
     let (_registry, addr) = spawn_server(
         pool.clone(),
-        Arc::new(scripted_reply("MODEL REPLY")),
+        Arc::new(two_replies("MODEL REPLY")),
         Some(verifier),
     )
     .await;
@@ -1454,4 +1454,15 @@ async fn a_disabled_linked_signed_webhook_sender_is_refused() {
         end.text
     );
     assert!(end.text.is_empty(), "the model must not have run");
+}
+
+/// Two identical scripted replies so a wrongly admitted post-disable turn gets a reply instead of an exhausted script.
+fn two_replies(text: &str) -> FakeLlm {
+    let turn = vec![
+        StreamEvent::TextDelta(text.to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ];
+    FakeLlm::scripted(vec![turn.clone(), turn])
 }

@@ -857,7 +857,7 @@ async fn a_disabled_linked_mxid_is_refused() {
     mount_matrix_event(&server, genuine_event()).await;
     let matrix = Arc::new(MatrixVerifier::new(server.uri(), None));
     let (_registry, addr) =
-        spawn_server(pool.clone(), scripted_reply("MODEL REPLY"), Some(matrix)).await;
+        spawn_server(pool.clone(), two_replies("MODEL REPLY"), Some(matrix)).await;
     let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
     let first =
         send_inbound_and_await_end(&tx, &mut stream, matrix_inbound("$event-disabled", "k1")).await;
@@ -880,4 +880,16 @@ async fn a_disabled_linked_mxid_is_refused() {
         end.text
     );
     assert!(end.text.is_empty(), "the model must not have run");
+}
+
+/// Two identical scripted replies: the control turn consumes one, so a turn wrongly admitted after the disable would
+/// still get a reply (and fail the empty-text assertion) rather than erroring on an exhausted script.
+fn two_replies(text: &str) -> FakeLlm {
+    let turn = vec![
+        StreamEvent::TextDelta(text.to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ];
+    FakeLlm::scripted(vec![turn.clone(), turn])
 }

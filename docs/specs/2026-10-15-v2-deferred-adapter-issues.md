@@ -108,8 +108,13 @@ and no S1.4 item 10 entry is added for tokens; the in-flight-turn window is docu
 sessions** - confirmed stateless and `status_changed_at`-gated (`admin/mod.rs` ~799-814); no per-principal session row. Embeddings
 (migration 0028) are `quota_bucket`-keyed only. **Disabled-principal refusal per scheme** (each pinned by a test with an
 active-user control turn first, so the refusal is not vacuous) - none: pass, adapter_attested: pass, matrix_event: pass,
-signed_webhook: pass, oidc_jwt: pass (`identity_invalid`). Every scheme already refuses (the universal chokepoint is
-`run_turn_body`'s status check, `turn/mod.rs` S3-T4), so **S1.10 is skipped**. The docs' erased and retained lists (S1.8) are
+signed_webhook: pass, oidc_jwt: pass (`identity_invalid`). Mutation-verified, the refusal points are: `none`, `adapter_attested`,
+`matrix_event` and `signed_webhook` rely **solely** on `run_turn_body`'s status check (`turn/mod.rs:1117-1122`, S3-T4; these
+schemes resolve a disabled linked user to its principal and nothing earlier checks status), so disabling that one check makes all
+four tests fail; `oidc_jwt` is refused earlier at admission (`channel/mod.rs:1979-1985`, wire code `identity_invalid`) and again
+by the same `run_turn_body` check (with only the early check removed the turn is still refused, as `turn_error`; with both removed
+it runs). There is no single universal chokepoint beyond `run_turn_body`, and no scheme-specific check upstream of it other than
+oidc_jwt's. Every scheme already refuses, so **S1.10 is skipped**. The docs' erased and retained lists (S1.8) are
 finalised from this result; they are never written as "everything".
 
 ## S1.3 Decisions
