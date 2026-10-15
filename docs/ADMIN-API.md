@@ -39,7 +39,7 @@ who would gain or confer more than they hold: `403` with code `escalation_refuse
 
 ### Errors
 
-Every admin route answers failures with one JSON body, except the deliberate bare `401` of `POST /authenticate`:
+Every admin route answers failures with one JSON body, except the deliberate bodiless `401` of `POST /authenticate` (a credentials failure):
 
 ```json
 {"code": "invalid_ttl", "message": "ttl_secs must be between 1 and 86400 inclusive, got 0",
@@ -52,12 +52,13 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref` | the request is malformed or names something that does not exist |
-| 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause) |
+| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
 | 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only` | the request conflicts with current state |
-| 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
+| 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
+| other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
 A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
 Every request has a 30 second whole-request timeout.
@@ -100,8 +101,22 @@ The `file` backend cannot hold managed secrets or services. A malformed value is
 ### POST /authenticate
 
 No grant. Body, local user: `{"type": "local", "username": "...", "password": "..."}`; OIDC (needs the admin OIDC
-verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"token": "<bearer>"}`. Any failure is a bare
-`401` with no body, so an unknown user and a wrong password cannot be told apart.
+verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"token": "<bearer>"}`. Any credentials
+failure (unknown user, wrong password, a rejected `id_token`) is a `401` with no body at all, so an unknown user and a
+wrong password cannot be told apart.
+
+When admin OIDC login is not enabled on the coordinator (`KUBECLAW_ADMIN_OIDC_AUDIENCE` is not set), a `type: oidc`
+body is answered `501` with code `admin_oidc_disabled`, which is not a credentials failure:
+
+```json
+{"code": "admin_oidc_disabled", "message": "admin OIDC login is not enabled on this coordinator (KUBECLAW_ADMIN_OIDC_AUDIENCE is not set)"}
+```
+
+The `501` is decided before the login limiter runs, so it is not counted as a failed login and not audited. It does
+tell an unauthenticated caller whether admin OIDC is enabled (accepted, PROJECT-STATE risk 273).
+
+An OIDC login creates the user on first use. Its username is `oidc:<issuer>:<sub>` (the issuer URL and the token's
+`sub`), which is the name every `/admin/users/:username` route and the CLI show for that user.
 
 Too many failed logins are throttled: while the attempted username, or the TCP peer address, is backed off, the
 request is refused before any password is checked with `429` and code `login_throttled`, plus a `Retry-After` header
@@ -126,7 +141,8 @@ probes. Use it for liveness and readiness checks.
 
 ### GET /admin/whoami
 
-No grant (any valid session). Response `{"user_id": "<uuid>", "username": "..."}`.
+No grant (any valid session). Response `{"user_id": "<uuid>", "username": "..."}`. `kubeclaw-admin whoami` prints
+exactly that JSON body.
 
 ## Users
 
@@ -134,7 +150,9 @@ Grant `admin:users`.
 
 ### GET /admin/users
 
-Read. List of `{user_id, username, status}`, ordered by username. `status` is `active` or `disabled`.
+Read. List of `{user_id, username, status}`, ordered by username. `status` is `active` or `disabled`. An OIDC user's
+`username` is `oidc:<issuer>:<sub>`. The CLI's `kubeclaw-admin users` prints this list as a bare JSON array of those
+items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). Every other `kubeclaw-admin` list command prints JSON too.
 
 ### POST /admin/users
 
@@ -292,7 +310,12 @@ Read. List of instances `{id, type, config, ...}`.
 Admin. Body: `{"id": "<:id>", "type": "<channel type>", "config": {...}}` plus optional `verification_credential` and
 `verification_namespace` (signed-webhook channels). `201` on create, with a one-time `credential` (the adapter's
 bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
-`id` that differs from the URL, or a signing secret another instance already uses. Both `201` and `200` carry
+`id` that differs from the URL, or a signing secret another instance already uses. A channel type whose
+verification scheme this coordinator has no verifier for (`oidc_jwt` without the OIDC settings and without an
+instance `oidc` override, `matrix_event` without the Matrix settings, `signed_webhook` without the signing
+settings) is `400` with code `verifier_not_configured` and `field: "verification"`; the message names the settings to
+configure. Configure the verifier first, then register the instance (an instance registered earlier keeps failing
+closed with `identity_unavailable` until the verifier is configured). Both `201` and `200` carry
 `"warnings": ["no role is bound to this channel instance: its users get no tools"]` while no binding with
 `subject_kind` `channel_instance` names the instance (the field is absent otherwise; the CLI prints it as `warning: ...` on stderr).
 
@@ -441,6 +464,14 @@ token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets
 Grant `admin:secrets`, read. Metadata only, never a value: shared secrets (`kind: "shared"`, with `name`,
 `updated_at`, `updated_by`, and the external pointer if any) first, then one entry per user who holds per-user keys
 (`kind: "per_user"`, `user_id`, `username`, `count`).
+
+The two kinds have different fields (a per-user entry has no `name`), so **branch on `kind`** rather than on which
+fields are present. The optional query parameter `kind=shared` or `kind=per_user` keeps only that kind (no `kind`
+parameter is the mixed list above, unchanged); any other value is `400` with code `invalid_kind` and `field: "kind"`.
+`limit` and `cursor` apply as on every list. A cursor is a position in the one ordering (all shared entries, then the
+per-user ones), so it is not tied to the filter that produced it: it never returns an entry of the wrong kind, but
+a cursor taken from one filter and sent with another can skip or end the list. Keep the same `kind` for a whole paging
+run. The CLI is `kubeclaw-admin secret ls --kind shared|per_user`.
 
 ### POST /admin/secrets
 
