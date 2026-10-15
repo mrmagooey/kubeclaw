@@ -14,6 +14,11 @@ protocol handling, not its HTTP surface. In particular it **trusts the `user` fi
 can claim any identity, and its whole HTTP surface (including `/history` and `/unsolicited`) is an unauthenticated test vehicle.
 Never expose it to untrusted peers.
 
+`reference/channel-web` is likewise a protocol vehicle, for the `oidc_jwt` scheme (Authorization Code + PKCE, forwarding the ID
+token in `Inbound.signed_payload`). It is not a production pattern: it has no session handling, does not refresh tokens, and
+**does no conversation-ownership check** (a caller who can present a valid token can write to any `conversation_ref` it names;
+its module doc lists every omission). Section 8a is the contract for an `oidc_jwt` adapter.
+
 New here: section 17 says how to get the proto and the conformance harness, section 18 lists the environment variables and
 stdout line the reference adapters share, and `docs/INSTALL.md` (step 12) is the operator side: creating your instance and giving its
 users tool access.
@@ -78,7 +83,7 @@ Minimal sequence:
 4. Receive `OutboundStart` (carries `conversation_ref`, and for a reply the
    `idempotency_key` of the `Inbound` it answers; section 3), zero or more
    `OutboundChunk`, then one `OutboundEnd`; render them. Bind each reply to its
-   message by that `idempotency_key`, never by arrival order.
+   message by that `idempotency_key`, never by arrival order (together with the `conversation_ref`: the key is only unique within a conversation and sender, section 3).
 
 `Ack`, `Error` and `Presence` are reserved: the coordinator discards what you send and sends nothing
 of its own, so they are not part of the sequence (section 3).
@@ -101,7 +106,7 @@ ignore any it receives anyway.
 | `attachments` | render `OutboundEnd.attachments` |
 | `threads` | support threaded conversations |
 | `reactions` | support reactions |
-| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. |
+| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 
@@ -110,7 +115,7 @@ An old adapter that never heard of field 6 simply does not declare it.
 `Register` is authoritative. The channel manifest's own `features` object
 (set by the operator at `registry put channel`) is optional and informational;
 if present it accepts the same flags (including `consulted_links` and
-`redaction`), every field optional, and `max_message_bytes: 0` means no limit.
+`redaction`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
 The manifest's `image` is optional too. A channel instance's `config` is
 optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
 `Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
@@ -125,7 +130,9 @@ the secret backends, for anything sensitive). An instance may carry an optional
   `instance_id`, `verification` (the instance's scheme: `none`, `oidc_jwt`, `adapter_attested`,
   `signed_webhook` or `matrix_event`), `effective_features` (the features the coordinator will use
   for this session: what you declared, unclamped today), `limits` (`max_attachment_bytes`,
-  `max_pending_per_conversation`, `outbound_buffer_frames`), `server_version`, and `config_json`
+  `max_pending_per_conversation`, `outbound_buffer_frames`, and `max_inbound_text_bytes` and
+  `max_conversation_ref_bytes`, which are 0 from a coordinator that predates them, meaning "not stated"; see
+  "Inbound limits" below), `server_version`, and `config_json`
   (the instance's operator-supplied `config` object serialized as JSON; `{}` when none was set).
   An adapter that predates it can ignore the frame: match the variants you know and skip the rest.
 - `OutboundStart` is emitted when a message is ACCEPTED, in the order you sent your messages,
@@ -138,7 +145,10 @@ the secret backends, for anything sensitive). An instance may carry an optional
   is waiting behind a running turn on the same conversation. `ORIGIN_UNSPECIFIED` (0) is what a
   coordinator that predates these fields sends: fall back to arrival order only then.
 - `OutboundChunk` frames are sent only if `Features.streaming` was declared at
-  `Register`.
+  `Register`. A chunk carries no `conversation_ref`: it still needs its `OutboundStart` to be routed.
+- `OutboundEnd.conversation_ref` (field 6) is the same value as the turn's `OutboundStart.conversation_ref`, so an End can be
+  routed without its Start (your adapter restarted in between, or the Start fell out of the outbound buffer). It is empty from a
+  coordinator that predates the field: fall back to the Start you saw.
 - `OutboundEnd.text` always carries the full reply text, whether or not you
   streamed it, so an adapter that declared no streaming renders `text` from the
   end alone, and a streaming adapter should reconcile its rendered chunks with
@@ -195,12 +205,57 @@ dropped, not buffered. Delivery of a given `(turn_id, kind)` to an instance is
 deduplicated by the coordinator while its process runs; adapters should still
 dedupe by `turn_id`, since a restart of either side can repeat an end.
 
-Inbound idempotency: `Inbound.idempotency_key` is the adapter's retry key. For
-channels with verification `none` or `oidc_jwt`, a repeated non-empty key is
-deduplicated by the coordinator (no second turn); an empty key means no dedupe.
-For `matrix_event` and `signed_webhook` the dedupe key is derived from the
-verified payload/signature and your `idempotency_key` is ignored. Generate one
-stable key per user message and reuse it on a retry.
+### Inbound limits
+
+The coordinator refuses an oversized or malformed `Inbound` from the frame alone, before it looks anything up, calls the broker
+or writes anything, so the refusal is identical for every caller and for any token. The limits are advertised in
+`Registered.limits` (a field that is 0 means the coordinator is older than the field and states nothing: do not treat 0 as
+"no limit").
+
+| Limit | Value | Refused with |
+|---|---|---|
+| `Inbound.text` | 262144 bytes (256 KiB), counted in UTF-8 bytes, not characters. Checked when `control` is `CONTROL_NONE`; a CANCEL's text is ignored and not limited (`max_inbound_text_bytes`) | `message_too_large` |
+| `Inbound.conversation_ref` | 1 to 512 bytes, no NUL character (`max_conversation_ref_bytes`). Empty, longer, or containing NUL is refused, on a CANCEL too | `invalid_conversation_ref` |
+| One inbound gRPC frame | 1048576 bytes (1 MiB), the whole encoded frame. Attachments are not inside it: they go on the blob listener (section 4) and only their refs travel in the frame | gRPC status, see below |
+
+A text or `conversation_ref` refusal is an ordinary rejected message: you get an `OutboundStart` (carrying the refused
+`conversation_ref` and your `idempotency_key`) and one `OutboundEnd` with `error { code, message }`, as for every other
+refusal (section 10). The message names the limit, no conversation is created, and the session stays open. Do not retry the same
+message; shorten it (or split it into several messages) first.
+
+A frame over 1 MiB never reaches that check. The coordinator cannot decode it, so it ends your session with gRPC
+`OUT_OF_RANGE` and the text `inbound frame is over the 1048576 byte (1 MiB) limit`, and no Start or End is sent for that frame.
+The same applies to a frame that cannot be decoded at all: `INVALID_ARGUMENT` with `malformed inbound frame`. Those two are the
+only transport errors the coordinator forwards to you, with those fixed texts (the original error is logged server-side only).
+Any other stream error (a reset, a cancel, a transport failure) ends the session without a status. Reconnect and `Register`
+again, as for any drop, and do not resend the frame that caused it. Enforce your own limit on text before you send, so this is
+never how a user finds out.
+
+### Inbound idempotency
+
+`Inbound.idempotency_key` is the adapter's retry key. A repeated non-empty key is deduplicated by the coordinator (no second
+turn); an empty key means no dedupe. Generate one stable key per user message and reuse it on a retry.
+
+- **The key is scoped, so it need not be unique across your instance.** For `none`, `oidc_jwt` and `adapter_attested` channels
+  the coordinator deduplicates on the `conversation_ref` plus one identity, and the same raw key in two conversations runs both
+  turns. The identity is the verified principal on `oidc_jwt`, and the `native_identity` you sent on `none` and
+  `adapter_attested`: exactly one of the two, never both. So on `none` and `adapter_attested`, keep `native_identity` stable
+  between a send and its retry (it is also what distinguishes two senders who reuse a key in one conversation); on `oidc_jwt`
+  `native_identity` plays no part (section 8a). The stored form is an opaque 64-character hex digest of those parts.
+- **The coordinator echoes your raw key**, not the stored digest: `OutboundStart.idempotency_key` carries it verbatim, including
+  on the `duplicate_delivery` pair for a dropped replay (section 10). Bind replies with it, but because it is only unique within
+  a conversation (and a sender), **any adapter that caches or correlates replies must key on conversation (and sender) as well as
+  the raw key**, not on the key alone. `reference/channel-http`'s reply cache does this.
+- `matrix_event` and `signed_webhook` are unchanged: the dedupe key is derived from the verified payload or signature and your
+  `idempotency_key` is ignored.
+- **Upgrade, once.** Keys were previously stored unscoped and there is no migration. A message first delivered before the
+  coordinator was upgraded and retried after it does not match its old row and runs once more; from then on it deduplicates.
+  Old rows are pruned by the existing job.
+- **Verification comes first (after the size checks above).** The key is consulted and recorded only after the identity is
+  verified; looking it up earlier would let an unauthenticated caller probe which keys exist. Consequences on an `oidc_jwt`
+  channel: a retry whose token has expired since the first attempt is answered `identity_expired`, not `duplicate_delivery`,
+  and a refused attempt never burns the key. Refresh the token and resend the SAME key; if the first attempt did run, the fresh
+  token's retry is answered `duplicate_delivery` (do not render it), and if it did not, it runs once.
 
 ## 4. Inbound attachments
 
@@ -212,6 +267,46 @@ slash). `POST <blob base>/v1/blobs` with headers `x-kubeclaw-instance:
 use on the gRPC stream), `Content-Type` set to the attachment's mime, body at
 most 5 MiB. The response is `{uri, mime, size, sha256}`. Put the returned refs
 in `Inbound.attachments`.
+
+### Upload contract
+
+**Accepted types.** The `Content-Type` is reduced to its media type before matching: parameters are ignored (everything from
+the first `;`), surrounding whitespace is trimmed and case does not matter, so `IMAGE/PNG; charset=binary` is accepted and the
+stored and returned `mime` is `image/png`. Then:
+
+| Type | Inbound upload |
+|---|---|
+| `image/png`, `image/jpeg`, `image/gif`, `image/webp` | accepted |
+| `audio/*` (any subtype) | accepted |
+| `application/pdf`, `text/plain`, `image/svg+xml`, anything else, a missing or non-ASCII `Content-Type` | refused, `415` |
+
+The asymmetry with section 5 is intentional: the coordinator can PRODUCE a PDF or a text file for the user, but it does not accept
+one from you. Inbound documents are not supported; convert on your side (or tell the user). The bytes are **not sniffed**
+against the claimed type: a body that is not really a PNG is stored as the type you declared.
+
+**Limits.** At most 5 MiB (5242880 bytes) per upload; at most 16 requests are handled at the same time on the blob listener (uploads, fetches and token renewals share the gate); a request that has not
+finished within 120 seconds is terminated (`408`). Authentication and the type check happen before the body is read, so a refused request
+costs the coordinator nothing.
+
+| Status | Meaning |
+|---|---|
+| `201` | stored; JSON `{uri, mime, size, sha256}` (`mime` is the normalised type) |
+| `400` | the request body could not be read (interrupted or malformed). Retry once; if it repeats, the client is sending a bad body |
+| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
+| `408` | the 120 second timeout. Retry once; split or shrink the upload on a slow link |
+| `413` | the body is over 5 MiB. Tell the user the file is too large; do not retry |
+| `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
+| `500` | the coordinator failed to verify the credential or store the blob; retry |
+| `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike); retry with backoff |
+
+**Retention: upload at send time.** A blob that no message references is eligible for removal one hour after it was uploaded.
+The reclaim runs when a later upload arrives (any instance's), so an orphan can outlive the hour, but you must not rely on it.
+Upload when the user sends the message, in the same step as the `Inbound` that references it; do not upload when the user merely
+attaches a file and send the ref minutes or hours later, and do not cache refs between messages. A ref to a blob that has been
+reclaimed (or that belongs to another instance) is refused on the turn: the `OutboundEnd` error text is
+`attachment not found for this channel`, the model is not called, and nothing is silently dropped. That text is deliberately the
+same for a reclaimed blob and for someone else's blob, so it cannot be used to probe what exists. Treat "not found" as "expired
+(unreferenced for over an hour) or not yours" and re-upload the bytes, then resend. A blob reclaimed in the instant between acceptance and use gives the text "attachment no longer available; please re-upload"; treat it the same way.
 
 ## 5. Outbound attachments
 
@@ -280,13 +375,63 @@ the instance) when it has one, else the install-wide OIDC settings; the admin AP
 different audience, so a channel's token is never an admin login. A channel whose verification is
 `none` is capped by the unverified ceiling
 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
-coordinator honours a CANCEL from you: `none` and `adapter_attested` do (section 10, "Where it works").
+coordinator honours a CANCEL from you: `none` and `adapter_attested` do (section 10, "Where it works"). The contract for an `oidc_jwt` channel is section 8a.
 
 A type whose manifest declares `adapter_attested` is capped by the protected `attested-ceiling` role
 (seeded empty, so it starts exactly as restricted as `none`); an unlinked sender is the anonymous
 principal. The adapter can never upgrade its own scheme: the operator chooses it. Moving a type to
 `adapter_attested` can NARROW an instance that relied on a widened `unverified-ceiling`, because the
 new cap starts empty. Section 13 is the contract for such an adapter.
+
+<a id="oidc_jwt-channels"></a>
+
+## 8a. `oidc_jwt` channels
+
+An `oidc_jwt` adapter authenticates a person with an OpenID Connect sign-in and forwards their ID token. The coordinator, never
+the adapter, decides who they are. Operator-side setup (the broker route for the code exchange, the IdP's reachability, who gets
+tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC issuer reachability" and "First sign-in
+(auto-provisioning)". `reference/channel-web` shows the protocol surface and is not a production pattern (see the introduction).
+
+- **The token is verified on every `Inbound`.** Put the raw ID token in `Inbound.signed_payload` on every message, not only the
+  first. It is checked against the verifier's issuer and audience, its signature, and its `exp`, each time. Keep it fresh: refresh
+  it before it expires, and handle `identity_expired` (the token's `exp` has passed: refresh or ask the user to sign in, then
+  resend the same `idempotency_key`; section 3, "Inbound idempotency"). `identity_invalid` means the token was refused (wrong
+  issuer or audience, bad signature, unknown key, or a disabled account, deliberately not distinguished); do not resend it. If the
+  IdP's keys are unreachable the answer is `identity_unavailable`: not the user's fault, retry later. Signing keys are cached and
+  refetched by the coordinator, so a key the IdP revokes stops verifying within a bounded time (INSTALL, "OIDC requirements").
+- **`native_identity` is ignored.** Send it empty. The principal is the verified issuer and `sub` of the token, nothing the adapter
+  says. (`native_identity` still matters on `none` and `adapter_attested`; it plays no part here, not even in the idempotency
+  scope.)
+- **First sign-in creates the user.** The first verified token for an unseen issuer and `sub` creates a user for it automatically
+  with no grants and no roles, so its first messages are refused until an operator grants access. Linking by email address to an
+  existing account does not happen. What to tell the user, and how an operator finds and grants them, is in INSTALL, "First
+  sign-in (auto-provisioning)".
+- **The code exchange and token refresh go through the broker.** The adapter never holds the OIDC client secret: it sends the
+  authorization code (and later the refresh token) to the IdP's token endpoint through the broker, which stamps the secret in. The
+  broker route and catalog entries are in INSTALL, "OIDC sign-in through the broker".
+- **Refresh tokens are the IdP's policy.** Request `offline_access` (and enable it for the client at the IdP) if you want a refresh
+  token at all. Whether a refresh token rotates on use, how long it lives, and whether a user may hold more than one are decided
+  by the IdP, not by KubeClaw. A refused refresh (revoked, expired, already used after rotation) means the session is over:
+  sign the user out and send them through the login again; do not retry it in a loop. With an IdP that keeps one refresh token per
+  user and client (Dex did when this was tested), a second sign-in by the same user, for example from another browser, invalidates
+  the first session's refresh token, so that session ends at its next refresh; a refused refresh is exactly how that looks. `reference/channel-web` does not refresh at
+  all.
+- **Nonce.** The coordinator reads no `nonce` claim and does not check one. Protect the login with `state` (CSRF) and PKCE, as
+  `reference/channel-web` does. **Never verify the ID token yourself and then assert the result**: always forward the raw token and
+  let the coordinator verify it. An adapter that verified and then claimed an identity would put the coordinator back to trusting
+  an unverified claim.
+- **Multiple audiences (a web product that is both the admin UI and a chat channel).** `aud` may be an array, and each verifier
+  accepts a token that CONTAINS its audience. The admin audience and the channel's audience must be different values (the
+  coordinator refuses to start, and refuses an instance `oidc.audience`, equal to the admin one). You therefore have two supported
+  shapes. (1) **Two clients, two sign-ins**: register a separate client at the IdP for the channel and one for admin sign-in, and
+  send each token only to the API it is for. This is the default: a channel token is never an admin login. (2) **One
+  multi-audience token**: configure the IdP to put both audiences in `aud` (how is IdP-specific; check your IdP's audience
+  or resource settings). It works and is supported, but that single token is then valid as an admin login AND as a channel
+  message, so anything that can read the ID token (including a channel pod that sees `signed_payload`) holds an admin credential
+  for that user. Choose (2) only when one party operates both and you accept that. (INSTALL, "OIDC requirements".)
+- **The issuer must be reachable the way the token names it.** `iss` is compared as an exact string, and the issuer URL has to be
+  reachable by both the user's browser and the coordinator's JWKS path. See INSTALL, "OIDC issuer reachability".
+- **No cancel.** An `oidc_jwt` channel refuses `CONTROL_CANCEL` with `cancel_not_supported` (section 10).
 
 ## 9. Conformance
 
@@ -302,7 +447,11 @@ cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000 --scheme none
 code is 0 when every check passed, 1 when one failed, 2 when none failed but one could not be decided. From Rust,
 the library entry point is `run_channel_suite_with(listener, scheme, trigger)`; `run_channel_suite` and
 `run_channel_suite_on` are thin wrappers for an adapter that sends its own messages. A test of your own adapter
-looks like `conformance/channel/tests/reference_adapter.rs`, which runs the `reference/channel-http` adapter.
+looks like `conformance/channel/tests/reference_adapter.rs`, which runs the `reference/channel-http` adapter. If your adapter
+is in the SAME Cargo package as the test, get its binary from `env!("CARGO_BIN_EXE_<binary name>")` (as
+`reference/channel-web/tests/conformance.rs` does) instead of running a nested `cargo build` and guessing the target directory;
+`CARGO_BIN_EXE_*` is only set for binaries owned by the package under test, so a test in another package still has to build the
+adapter explicitly.
 
 **What the harness does to your adapter, in order.** It answers `Register` with `Registered`. The FIRST
 `Inbound` your adapter sends is cut off on purpose (the harness replies with `OutboundStart` only and closes the
@@ -392,7 +541,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 - **`OutboundStart` means "accepted", not "running".** It is sent when a message is accepted,
   in the order you sent your messages, so a queued message's Start can arrive long before its
   first chunk (`queued = true` tells you it is waiting). Bind each reply to its message by the
-  Start's `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
+  Start's `conversation_ref` and `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
   does, and by `turn_id` afterwards. Do not bind by arrival order, and do not start a typing
   indicator at Start and assume it is short. A queued message can still end without running
   (`turn_cancelled`, `duplicate_delivery`, `session_revoked`); there is no separate "discard"
@@ -419,12 +568,20 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `duplicate_delivery` | this message is a replay of one already handled (a replay the coordinator dropped, or a queued message that turned out to be one) | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
+  | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
+  | `invalid_conversation_ref` | `conversation_ref` is empty, over 512 bytes, or contains NUL; section 3, "Inbound limits" | yes |
+
+  **The set of codes is open.** This table is what the coordinator sends today, not a closed enum: a later release may add codes
+  (the secret and link-code flows, for example, already use their own). Handle a code you do not know by rendering the
+  `message`, never by failing, and treat an unknown code as an error End like any other. The `message` of `turn_error` is
+  free text and **not a contract**: show it, do not match on it.
 
 **Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
-`native_identity` and `conversation_ref` are as for a message. CANCEL is only honoured on `none`
-channels, and there `signed_payload` MUST stay empty: a `none` channel refuses any message carrying
-one (`identity_invalid`), a CANCEL included. Old adapters never set the field and behave exactly as before.
+`native_identity` and `conversation_ref` are as for a message. CANCEL is honoured on `none` and
+`adapter_attested` channels only (table below). On both of those, `signed_payload` MUST stay empty: neither scheme accepts a
+signed payload, and a message carrying one is refused (`identity_invalid`), a CANCEL included. The other schemes refuse CANCEL
+before they look at `signed_payload` at all. Old adapters never set the field and behave exactly as before.
 Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
 not ignored.
 
@@ -528,7 +685,7 @@ The undeliverable notice below has the same three-frame shape (Start, then one E
 - **Order against user messages.** A follow-up never runs while the conversation has a running turn or a
   queue: it waits and is retried with backoff (up to about a day). Your user can keep talking meanwhile.
 - **A follow-up waits for your session.** The coordinator starts a follow-up only while your instance has a live
-  `Connect` session. After a coordinator restart your adapter re-attaches on its own schedule; results that came due
+  `Session` stream. After a coordinator restart your adapter re-attaches on its own schedule; results that came due
   meanwhile stay pending and are delivered, once, after you attach (the wait counts toward the same day / 50 attempt
   cap). Nothing is lost and no LLM call is made for a reply nobody could receive, so there is nothing to replay.
 - **The undeliverable notice.** If a result could not be delivered for a day (the conversation was busy the
@@ -655,6 +812,16 @@ bot needs the room's redact power level, otherwise the redaction fails and is on
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
 
 ## 15. Transcript ownership and `History`
+
+**Retention.** Nothing here expires on its own. Transcripts, summaries, attachment links and the attachment blobs they reference
+are kept indefinitely (risk 33), until you call `DeleteConversation` for a conversation (below) or the operator deletes the
+whole channel instance, which removes its conversations (their blobs are then unreferenced and are reclaimed after an hour,
+section 4).
+
+The exceptions are blobs that no message references and the raw results of background tasks that could not be delivered, which keep their text until a
+conversation deletion erases it. Erasing everything about one PERSON (a principal across all their conversations) is not provided;
+neither is operator-initiated erasure of a single conversation (see "Operators" below). Tell users who ask for deletion that
+deleting their chat is what you can offer. Retention for operators is in `docs/INSTALL.md`, "Retention".
 
 **The coordinator owns the transcript.** The conversation the model sees (its user and assistant messages, tool calls and
 results, summaries) lives in the coordinator's database, keyed by `(instance, conversation_ref)`. An adapter may cache what it
@@ -818,6 +985,10 @@ options are in section 9. A Rust adapter can also call `run_channel_suite` from 
 `conformance/channel/tests/reference_adapter.rs`).
 
 ## 18. Reference adapter conventions (recommended, not required)
+
+`reference/channel-web` is a vehicle for the `oidc_jwt` protocol surface, not a production pattern: it has no session handling or
+token refresh and does no conversation-ownership check (section 8a, and its module doc). `reference/channel-http` trusts the user
+named in the request. Copy their protocol handling, not their HTTP surface.
 
 The reference adapters in `reference/` share a few conventions. Nothing in the coordinator depends on them: a production adapter may
 configure itself any way it likes. Following them means the e2e harness, the conformance tests and the INSTALL walkthrough

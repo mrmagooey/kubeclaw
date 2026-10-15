@@ -56,6 +56,8 @@ pub struct RegistryOutboundSink {
     /// Per-turn Start correlation fields, set by the Inbound path before its Start. A turn with none
     /// recorded (a scheduled or background one) starts UNSOLICITED.
     start_meta: Mutex<HashMap<String, StartMeta>>,
+    /// Per-turn conversation, recorded by `send_start` and stamped on the turn's End (`OutboundEnd.conversation_ref`).
+    turn_conversations: Mutex<HashMap<String, String>>,
 }
 
 impl RegistryOutboundSink {
@@ -64,6 +66,7 @@ impl RegistryOutboundSink {
             registry,
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
+            turn_conversations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -86,6 +89,7 @@ impl RegistryOutboundSink {
     /// Drops a turn's recorded Start fields; for turns that ended without a terminal message through the sink.
     pub fn forget_turn(&self, turn_id: &str) {
         self.start_meta.lock().unwrap().remove(turn_id);
+        self.turn_conversations.lock().unwrap().remove(turn_id);
     }
 
     fn instance_for(&self, turn_id: &str) -> Option<String> {
@@ -139,6 +143,10 @@ impl OutboundSink for RegistryOutboundSink {
 
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
         if let Some(instance_id) = self.instance_for(turn_id) {
+            self.turn_conversations
+                .lock()
+                .unwrap()
+                .insert(turn_id.to_string(), conversation_ref.to_string());
             let meta = self
                 .start_meta
                 .lock()
@@ -253,6 +261,13 @@ impl RegistryOutboundSink {
         // `turn_id` to route after it -- leaving the entry behind would
         // leak one map entry per turn for the life of the process.
         let instance_id = self.turn_instances.lock().unwrap().remove(turn_id);
+        let conversation_ref = self
+            .turn_conversations
+            .lock()
+            .unwrap()
+            .get(turn_id)
+            .cloned()
+            .unwrap_or_default();
         self.forget_turn(turn_id);
         let Some(instance_id) = instance_id else {
             // Never bound (e.g. `bind_turn` was never called for this
@@ -293,6 +308,7 @@ impl RegistryOutboundSink {
                 attachments,
                 error,
                 consulted_links,
+                conversation_ref,
             },
         )
     }
@@ -445,6 +461,51 @@ mod tests {
             .await
             .unwrap();
         assert!(sink.instance_for("turn-1").is_none());
+    }
+
+    /// Every End constructor stamps the turn's conversation (recorded at Start); with no Start there is nothing to stamp.
+    #[tokio::test]
+    async fn every_end_constructor_carries_the_conversation_ref_from_the_start() {
+        for which in 0..3 {
+            let registry = Arc::new(ConnectionRegistry::new());
+            let (tx, mut rx) = mpsc::channel(8);
+            registry.attach("chan-1".to_string(), features(), tx, "h".to_string());
+            let sink = RegistryOutboundSink::new(registry);
+            sink.bind_turn("t", "chan-1");
+            sink.send_start("t", "conv-a").await.unwrap();
+            match which {
+                0 => sink
+                    .send_end("t", "x", None, OutboundRich::default())
+                    .await
+                    .map(|_| ()),
+                1 => sink
+                    .send_end("t", "", Some("boom".into()), OutboundRich::default())
+                    .await
+                    .map(|_| ()),
+                _ => sink.send_end_coded("t", "c", "m").await.map(|_| ()),
+            }
+            .unwrap();
+            let _start = rx.try_recv().unwrap();
+            assert_eq!(
+                next_end(&mut rx).conversation_ref,
+                "conv-a",
+                "constructor {which}"
+            );
+            assert!(
+                sink.turn_conversations.lock().unwrap().is_empty(),
+                "released"
+            );
+        }
+        // No Start: the End is still sent, with an empty ref.
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".to_string(), features(), tx, "h".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan-1");
+        sink.send_end("t", "x", None, OutboundRich::default())
+            .await
+            .unwrap();
+        assert_eq!(next_end(&mut rx).conversation_ref, "");
     }
 
     use kubeclaw_proto::channel::{AttachmentRef, Link};

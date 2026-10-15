@@ -50,6 +50,7 @@ pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 mod schedule_routes;
 mod secret_routes;
+pub use channel_instance_routes::ChannelVerifiers;
 /// Re-exported so the route test pins the distinct "stored, but metadata not recorded" body.
 #[doc(hidden)]
 pub use secret_routes::{RACED_BODY, STRANDED_BODY};
@@ -360,6 +361,9 @@ pub struct AdminState {
     pub admin_oidc_audience: Option<String>,
     /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
     pub channel_token_max_ttl_secs: u64,
+    /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
+    /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
+    pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -376,6 +380,7 @@ impl AdminState {
         connections: Arc<ConnectionRegistry>,
         keyring: KeyRing,
         turns: Arc<crate::turn::control::TurnControl>,
+        channel_verifiers: channel_instance_routes::ChannelVerifiers,
     ) -> Self {
         Self {
             authenticator,
@@ -395,6 +400,7 @@ impl AdminState {
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
             admin_oidc_audience: None,
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
+            channel_verifiers,
         }
     }
 
@@ -678,6 +684,15 @@ async fn authenticate(
         Credentials::Local { username, .. } => username.as_str(),
         Credentials::Oidc { .. } => "",
     };
+    // #89: decided before the limiter, so a feature that is off is neither counted as a failed login nor audited as one.
+    if matches!(creds, Credentials::Oidc { .. }) && !state.authenticator.supports_oidc() {
+        return AdminError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "admin_oidc_disabled",
+            "admin OIDC login is not enabled on this coordinator (KUBECLAW_ADMIN_OIDC_AUDIENCE is not set)",
+        )
+        .into_response();
+    }
     let reservation = match state.login_limiter.reserve(username, &ip) {
         Ok(r) => r,
         Err(refused) => {

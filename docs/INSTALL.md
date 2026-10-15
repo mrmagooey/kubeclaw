@@ -7,6 +7,14 @@ admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
 bootstrap (`init-keyring`/`kubeclaw-store seed`/`channel-token mint`) as an
 operator CLI step, not a Job or a hook.
 
+**`deploy/base` is not installable on its own.** It carries the e2e cluster's values: `KUBECLAW_NAMESPACE=kubeclaw-e2e` and
+`*.kubeclaw-e2e.svc.cluster.local` service URLs in `deploy/base/coordinator.yaml`, while `deploy/base/namespace.yaml`
+declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
+overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
+`KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
+The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
+(see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
+
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
 
 **Upgrading an install that uses OIDC admin login? Admin OIDC login stops working until you set `KUBECLAW_ADMIN_OIDC_AUDIENCE`** (see [Admin OIDC login](#admin-oidc-login-and-per-channel-oidc) below). The coordinator logs once at startup, at info level, that admin OIDC login is disabled when it is unset.
@@ -158,6 +166,8 @@ kubectl create secret generic broker-signing-key -n kubeclaw \
 shred -u /tmp/keyring.json
 ```
 
+No `kubeclaw-broker` binary on your workstation? Run it from the broker image: see [Operator tools](#operator-tools).
+
 `init-keyring` writes the file at mode 0400 itself; the Secret is
 re-mounted at mode 0440 (`deploy/base/broker.yaml`'s `defaultMode: 0440`),
 readable by the image's non-root user via the pod's `fsGroup: 65532` —
@@ -302,6 +312,125 @@ and JWKS URL share one JWKS cache. The `jwks_url` must be reachable by the
 coordinator, i.e. a broker-fronted passthrough catalog entry, like
 `KUBECLAW_BROKER_OIDC_JWKS_URL`. The override is stored in migration 0038.
 
+### OIDC sign-in through the broker
+
+Neither the coordinator nor a channel adapter has internet egress, so OIDC reaches your IdP only through two broker catalog
+entries (section 8 covers catalog entries in general). The e2e cluster's versions (in-cluster Dex over plain HTTP) are in
+`e2e/manifests/broker-catalog-patch.yaml`; this is the production shape for an external IdP at `idp.example.com:443`.
+
+1. **Catalog entries.** Add both objects to the `entries` array in the `catalog.json` key of the `broker-catalog` ConfigMap
+   (`kubectl edit configmap broker-catalog -n kubeclaw`, or your overlay, section 8 step 1); the second holds the OIDC client secret, the first holds none:
+
+   ```json
+   { "id": "oidc-jwks", "host": "idp.example.com", "port": 443, "scheme": "https",
+     "position": "header", "base_url_envs": {} },
+   { "id": "oidc-token", "host": "idp.example.com", "port": 443, "scheme": "https",
+     "position": { "type": "body", "field": "client_secret" }, "base_url_envs": {},
+     "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "oidc-client-secret" } }
+   ```
+
+   `oidc-jwks` is a passthrough entry (no `credential_ref`): it needs no capability token, and the **coordinator** fetches the
+   IdP's signing keys through it. `oidc-token` is the credentialled entry: the broker stamps the client secret into the
+   `client_secret` form field of the token request, so the **adapter** never holds the secret. The adapter authorizes with a
+   broker token naming `oidc-token`: list `oidc-token` in the channel type's `allowed_entries` and mint it as in step 12
+   (`kubeclaw-admin channel-token mint --channel-type <type> --entry oidc-token ...`). The channel type must declare
+   `"credential_mode": "brokered"` in its manifest: a `local` type may name only Tunnel entries, and minting for a Host entry such as
+   `oidc-token` is refused with 400 (entries mismatched against credential_mode). Mint after step 5: minting is refused for an entry the running broker has not loaded.
+2. **The client secret** is the key `oidc-client-secret` of the `broker-credentials` Secret (every entry's `credential_ref.name`
+   is `broker-credentials`, section 5). Add it to the Secret you already created:
+
+   ```bash
+   kubectl patch secret broker-credentials -n kubeclaw --type merge \
+     -p '{"stringData": {"oidc-client-secret": "<client secret from your IdP>"}}'
+   ```
+
+3. **The coordinator's OIDC environment.** Set three variables on the coordinator container: `KUBECLAW_OIDC_ISSUER` (your IdP's
+   issuer, exactly as in its tokens, see "OIDC issuer reachability"), `KUBECLAW_OIDC_AUDIENCE` (the client id your channel's ID
+   tokens carry; it must differ from `KUBECLAW_ADMIN_OIDC_AUDIENCE`), and
+   `KUBECLAW_BROKER_OIDC_JWKS_URL=http://broker.<namespace>.svc.cluster.local:8443/oidc-jwks/<jwks path>` (the e2e value is
+   `.../oidc-jwks/keys`). Do this in **your own overlay layered on top of `deploy/overlays/production`**, not by editing the
+   production overlay or base: the production overlay's `replacements:` overwrite the second dot-separated segment of the issuer
+   and JWKS values (`https://idp.example.com` would become `https://idp.kubeclaw.com`). A strategic-merge patch in your overlay's
+   `kustomization.yaml` names the container and the env entries by `name`:
+
+   ```yaml
+   resources:
+     - ../../deploy/overlays/production      # adjust the relative path
+   patches:
+     - target: {kind: Deployment, name: coordinator}
+       patch: |-
+         apiVersion: apps/v1
+         kind: Deployment
+         metadata: {name: coordinator}
+         spec:
+           template:
+             spec:
+               containers:
+                 - name: coordinator
+                   env:
+                     - {name: KUBECLAW_OIDC_ISSUER, value: "https://idp.example.com"}
+                     - {name: KUBECLAW_OIDC_AUDIENCE, value: "<channel client id>"}
+                     - {name: KUBECLAW_BROKER_OIDC_JWKS_URL, value: "http://broker.kubeclaw.svc.cluster.local:8443/oidc-jwks/<jwks path>"}
+   ```
+
+   Together they enable the channel verifier.
+4. **A `broker-egress` clause** for the IdP, or the broker cannot connect (catalog and NetworkPolicy compose by
+   intersection, section 8). Add this clause under `spec.egress` of `NetworkPolicy/broker-egress`, `to:` an `ipBlock` for an
+   off-cluster IdP (for an in-cluster IdP use a `podSelector` instead, section 8 step 2), or layer your own overlay patch:
+
+   ```yaml
+       - to:
+           - ipBlock:
+               cidr: 203.0.113.10/32      # the IdP's address(es); resolve idp.example.com and list each
+         ports:
+           - protocol: TCP
+             port: 443
+   ```
+
+5. **Restart** the broker (`kubectl rollout restart deployment/broker -n kubeclaw`) and the coordinator.
+
+Catalog entry `position` values: `"header"` (the broker stamps `Authorization: Bearer <secret>`), `{"type": "body", "field": "<name>"}`
+(the broker sets that form field to the secret and discards any value the caller sent for it) and `{"type": "basic",
+"username_field": "<name>"}` (the broker reads the username from that form field and stamps `Authorization: Basic`).
+`body` and `basic` do not combine with `"websocket": true`.
+
+What the broker does and does not do to an OIDC request (`crates/broker/src/proxy.rs`):
+
+- **`Authorization` is always stripped** from what the caller sends, so an IdP endpoint that wants a bearer token from the
+  adapter, such as `userinfo`, cannot be called through the broker. Read the claims you need from the ID token instead.
+- **Stamping is form-only.** A `body` or `basic` entry parses the request body as `application/x-www-form-urlencoded` whatever
+  its `Content-Type`; a JSON token request is mangled (re-encoded as a form with the secret appended) and the IdP will refuse it.
+  Send the token request as a form.
+- **`grant_type=refresh_token` works** through the same `oidc-token` entry (a form with `grant_type`, `client_id` and
+  `refresh_token`; the secret is stamped). Refresh behaviour across sign-ins is the IdP's policy. With an IdP that keeps one
+  refresh token per user and client, a second sign-in ends the first session at its next refresh.
+  See [the channel adapter guide, `oidc_jwt` channels](channel-adapter-guide.md#oidc_jwt-channels).
+- **A passthrough entry forwards any path** on its `host:port`, not just the JWKS path, and needs no token, so every pod that
+  can reach the broker can reach the whole IdP origin through `oidc-jwks`. Limit the blast radius by pointing the entry at a
+  host and port that serve only what you are willing to expose (a dedicated JWKS host or a path-filtering proxy in front of the
+  IdP); do not reuse an entry for an origin that also serves an admin interface.
+
+### OIDC issuer reachability
+
+The coordinator compares a token's `iss` with `KUBECLAW_OIDC_ISSUER` (or the instance or admin issuer) as a **byte-exact
+string**: a trailing slash, a different host name or `http` versus `https` all fail. It never dials the issuer URL itself (it
+fetches keys from `KUBECLAW_BROKER_OIDC_JWKS_URL`), but the issuer URL your IdP puts in its tokens is the one the coordinator
+must be configured with, and for a channel whose users sign in from a browser two things must hold:
+
+- **the user's browser can reach the issuer URL** (the IdP's authorize and login pages live under it), and
+- **the broker can reach the IdP** through the `oidc-jwks` / `oidc-token` entries. The entry's `host` need not equal the issuer's
+  host: an in-cluster IdP may be named by its `<service>.<namespace>.svc.cluster.local` FQDN. A `host` that is the public name must
+  resolve (through broker-dns) to an address outside the internal ranges, or the broker refuses it (section 9).
+
+Two patterns work:
+
+- **Production: one public URL, or split-horizon DNS.** Give the IdP a public `https` URL and use it as the issuer. Browsers
+  resolve it publicly; the broker either dials the same public name (with the egress clause above) or, for an IdP inside the
+  cluster, a catalog entry naming its in-cluster FQDN, so that the cluster-side and browser-side names differ only in DNS, not in the issuer string.
+- **Development: an in-cluster issuer.** Use the in-cluster service name as the issuer (as the e2e Dex does,
+  `http://dex.kubeclaw-e2e.svc.cluster.local:5556`), `kubectl port-forward` the IdP on its real port, and map the in-cluster host name to
+  `127.0.0.1` on the client (an `/etc/hosts` line, curl's `--resolve`, or Chromium's `--host-resolver-rules`). This is for development only.
+
 ### OIDC requirements
 
 What your IdP's ID tokens and JWKS must look like for the coordinator to
@@ -319,15 +448,50 @@ accept them (`crates/coordinator/src/auth/oidc.rs`):
   one signing key (keys marked `"use": "enc"` are not counted); with two or more
   it is refused. If the IdP rotates its sole key, a keyless token that fails
   against the cached key triggers one JWKS refetch and retry (at most one per
-  30 seconds). The JWKS is refetched (through the broker) only when the
-  cached set cannot resolve the token's key.
+  30 seconds). The JWKS has a lifetime; see "JWKS lifetime" below.
 - **Required claims:** `exp`, `iss`, `aud` and `sub`. `iss` must equal
   the verifier's issuer and `aud` must contain its audience: `KUBECLAW_OIDC_ISSUER` /
   `KUBECLAW_OIDC_AUDIENCE` for channels, the admin or per-instance values above
   where those apply.
+- **JWKS lifetime.** The cached key set answers for **10 minutes** from its last fetch. The first verification after that
+  refetches it once (lazily, no background task), so a signing key the IdP revoked or rotated away stops verifying within
+  about 10 minutes, with no restart. If the refetch fails (IdP or broker down) the stale set keeps serving until **30 minutes**
+  after the last good fetch; after that verification fails closed with `identity_unavailable`. Failed refetches are throttled
+  to one per 30 seconds. A bad signature on a *known* `kid` never triggers a fetch. An unknown `kid` against a fresh cache
+  triggers at most **one refetch per 30 seconds** across all callers; other tokens naming an unknown key in that window are
+  refused as invalid without a fetch. Consequence: a key the IdP just rotated in can be refused for up to 30 seconds, and
+  under a steady stream of unknown-`kid` tokens for up to the 10-minute lifetime.
+- **`aud` may be an array.** A token is accepted when its `aud` (a string or an array) contains the verifier's audience, so each
+  verifier accepts a token that carries *its* audience among others. A token carrying both `KUBECLAW_OIDC_AUDIENCE` and
+  `KUBECLAW_ADMIN_OIDC_AUDIENCE` is therefore valid as an admin login **and** as a channel message, which defeats the
+  separation the two audiences exist for (an ID token handed to a channel adapter must not be an admin login). A product that
+  is both an admin UI and a channel adapter should use **two clients and two sign-ins**, one per audience. Issue a
+  multi-audience token only when the admin UI and the adapter are one trust domain by design, and accept that whoever can read
+  that token can use it for both. How to obtain one is IdP-specific; KubeClaw does not require it.
 - **Clock skew:** `exp` is checked with 60 seconds of leeway.
 - **Optional claims:** `email` and `groups` (the latter only appears if your
   client requests the `groups` scope, see above).
+
+### First sign-in (auto-provisioning)
+
+The first verified ID token for an `(issuer, sub)` pair the coordinator has not seen creates a user automatically, in the same
+verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
+
+- **Username `oidc:<issuer>:<sub>`**, with the issuer exactly as in the token, status `active`, **no role bindings and no
+  grants**. Such a user can hold a conversation, but no tool is available to them (see "Give a channel's users tool access").
+  Once they have grants, nothing else changes: the user is looked up by `(issuer, sub)` on every later token.
+- **Grant access by role.** Bind a role to the user (`kubeclaw-admin binding create --role <role> --subject-kind user --subject
+  'oidc:<issuer>:<sub>'`) or, better for a population, to an IdP group: with the `groups` scope requested (above) the
+  coordinator syncs the token's `groups` claim on every verified turn, and `--subject-kind group --subject <group-name>` binds a
+  role to everyone in it.
+- **An email match with an existing account is NOT linked.** A new `oidc:` user is created even if its `email` equals that of
+  a local or other-issuer account; the coordinator only logs a `warn` naming the existing user's id and the new `oidc:` provider and subject. Linking on an email claim would let one
+  issuer, or anyone able to set an email at an IdP, take over another account's grants. Linking two identities is a deliberate
+  administrator act.
+- **Find and disable a user.** `kubeclaw-admin users` prints a JSON array of `{user_id, username, status}`; filter it, for
+  example `kubeclaw-admin users | jq -r '.[] | select(.username | startswith("oidc:")) | .username'`. Disable one with
+  `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
+  bindings are kept for `user enable`.
 
 ## 9. Catalog Host entries and internal addresses (I10)
 
@@ -530,7 +694,7 @@ Session lifetime, logout and brute-force protection:
 * Every failed login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
   no principal) whose `reason` is `bad_credentials` or `throttled` (the latter at most once per key per backoff window) plus `username=<attempted> ip=<peer>` -- never the
   password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
-  The `/authenticate` 401 itself stays a bare body so it cannot be used to tell unknown users from wrong passwords.
+  A failed credential check on `/authenticate` is a `401` with no body at all, so it cannot be used to tell unknown users from wrong passwords. (Every other admin route answers a bad token with a JSON `401`, `{"code":"unauthorized","message":"missing or invalid bearer token"}`; `type: oidc` when admin OIDC is not configured is `501 admin_oidc_disabled`, see "Upgrade notes".)
 
 ### Create a channel instance and its session credential
 
@@ -627,7 +791,7 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
   a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
   path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
   Only human users can own keys.
-* A key is refused (401, the same bare body as any bad token) when unknown, revoked, expired, or when its owner is
+* A key is refused (401 `unauthorized`, the same body as any bad token) when unknown, revoked, expired, or when its owner is
   disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
   of a departing user; deleting the user also deletes their keys.
 * `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
@@ -695,6 +859,99 @@ is documented in `docs/ADMIN-API.md`.
 
 > **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use. Diagnose refusals with the author guide section 7 and `kubeclaw-admin audit authz`.
 
+### Deploying an out-of-tree adapter
+
+An adapter you build yourself (against `docs/channel-adapter-guide.md`) runs as an ordinary Deployment in the KubeClaw
+namespace. The network policies key on pod labels, so the pod must carry the right ones:
+
+- **`kubeclaw.io/workload: "true"` and `kubeclaw.io/tier: t1`**, on the **pod template** (labels on the Deployment object alone
+  do nothing). `kubeclaw-workload-egress` selects `workload=true` and allows egress to the broker (8443) and restricted DNS only,
+  and ingress from the coordinator only; `kubeclaw-workload-t1-egress` additionally selects `tier=t1` and allows the
+  coordinator's 9000 (gRPC) and 9001 (blob). **A pod without these labels is matched by no policy**, so these
+  restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows.
+- **`automountServiceAccountToken: false`**: an adapter has no business talking to the Kubernetes API.
+- **`dnsPolicy: None` with `dnsConfig.nameservers: ["10.96.0.53"]`** (restricted DNS; use your patched IP from section 3). The
+  policy admits DNS only to `restricted-dns`, never to kube-dns, and `restricted-dns` resolves cluster names but forwards nothing.
+
+Order of operations (each step needs the one before):
+
+1. **Catalog entries first.** Add every entry the adapter will spend (for example `oidc-token`, `matrix-client`) to the catalog and
+   restart the broker (section 8).
+2. **Register the channel type**, naming those entries in `allowed_entries`:
+   `kubeclaw-admin registry put channel --file type.json`. `allowed_entries` must name entries that **exist in the current
+   catalog**; a type that names Host catalog entries (as `oidc-token` is) must set `"credential_mode": "brokered"`; minting a token for an unknown entry is refused with `400 entries unknown to the current catalog`.
+3. **Create the instance** and keep its session credential (section 12, "Create a channel instance and its session credential"):
+   `kubeclaw-admin channel-instance put --file instance.json --credential-out cred.txt`.
+4. **Mint the broker token** if the adapter spends catalog entries: `kubeclaw-admin channel-token mint --channel-type <type> --entry
+   <id> --workload <instance-id> --principal <instance-id> --credential-out token.txt`.
+5. **Create the Secret**, then apply the Deployment:
+
+   ```bash
+   kubectl create secret generic my-adapter-credentials -n kubeclaw \
+     --from-file=credential=cred.txt --from-file=token=token.txt   # omit token if the adapter spends no entries
+   ```
+
+A minimal Deployment (derived from `e2e/manifests/channel-web.yaml`; the environment variable names are those the reference
+adapters read, yours may differ; the image should be pinned by digest like every other image):
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-adapter
+  namespace: kubeclaw
+  labels: {app: my-adapter}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: my-adapter}
+  template:
+    metadata:
+      labels:
+        app: my-adapter
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: t1
+    spec:
+      automountServiceAccountToken: false
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}   # 65532 = distroless nonroot; use your image's uid
+      containers:
+        - name: my-adapter
+          image: registry.example/my-adapter@sha256:<digest>
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw.svc.cluster.local:9000"   # https:// if listener TLS is on
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: "my-adapter-1"
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/credential
+            - name: KUBECLAW_BROKER_TOKEN_FILE
+              value: /var/run/kubeclaw/broker/token
+          volumeMounts:
+            - {name: credentials, mountPath: /var/run/kubeclaw/credential, subPath: credential, readOnly: true}
+            - {name: credentials, mountPath: /var/run/kubeclaw/broker/token, subPath: token, readOnly: true}
+      volumes:
+        - name: credentials
+          secret: {secretName: my-adapter-credentials}
+```
+
+The adapter reaches a catalog entry as `http://broker.kubeclaw.svc.cluster.local:8443/<entry-id>/<path>`, presenting its broker
+token (the e2e `channel-web` adapter reads it from `KUBECLAW_BROKER_TOKEN_FILE`).
+
+**Interactive channels (a web adapter that receives browser traffic).** The stock policies admit ingress to a T1 pod from the
+coordinator only. NetworkPolicies are additive, so add one more policy rather than editing the stock ones:
+`deploy/reference/interactive-channel-ingress.yaml`. Replace its two placeholders, `INGRESS_CONTROLLER_NS` (the namespace of your
+ingress controller) and `ADAPTER_PORT` (the TCP port the adapter listens on), and apply it in the KubeClaw namespace. It selects
+ingress only, so the adapter's egress stays exactly the stock set. Add a `podSelector` beside the `namespaceSelector` to narrow the source further.
+
+**Where adapter state belongs.** Keep conversation state in the coordinator (read it back with `History`; the adapter guide
+has the contract). Anything else the adapter must remember (sessions, cursors) goes on an adapter-local volume. A database or
+cache of the adapter's own is not reachable under the T1 egress policy, and the base policy is not widened for it: giving the
+adapter a route to one needs an operator-owned egress policy that deliberately weakens the T1 guarantee, which this repository does not ship.
+
 ## 13. Verify
 
 ```bash
@@ -748,6 +1005,96 @@ cluster-internal names). If the external lookup instead succeeds, treat it
 as a hard failure: it means a workload pod has an exfiltration path this
 milestone's entire DNS-tier design exists to close.
 
+### Verifying the network policy
+
+Section 13's DNS probe checks one property. `deploy/reference/netpol-probe.yaml` checks what a T1 pod (labels
+`kubeclaw.io/workload=true`, `kubeclaw.io/tier=t1`) can and cannot reach, from inside the cluster, in two phases: a **control**
+pod first, then a T1 **Job**. It is not part of any kustomization.
+
+These commands create a Pod, a Job and a ConfigMap in `$NS` (all removed by the last line); nothing else in the cluster is changed.
+
+```bash
+NS=kubeclaw; F=deploy/reference/netpol-probe.yaml
+kubectl -n $NS apply -f $F -l kubeclaw.io/probe=control
+kubectl -n $NS wait --for=jsonpath='{.status.phase}'=Succeeded pod/kubeclaw-netpol-probe-control --timeout=120s
+kubectl -n $NS create configmap kubeclaw-netpol-probe-control \
+  --from-literal=log="$(kubectl -n $NS logs kubeclaw-netpol-probe-control)"
+kubectl -n $NS apply -f $F -l kubeclaw.io/probe=t1
+kubectl -n $NS wait --for=condition=complete job/kubeclaw-netpol-probe --timeout=300s
+kubectl -n $NS logs job/kubeclaw-netpol-probe
+kubectl -n $NS delete -f $F; kubectl -n $NS delete configmap kubeclaw-netpol-probe-control
+```
+
+If a control fails, the pod ends `Failed` and the `wait` times out: still create the ConfigMap from its log, and the probes that
+depend on it report `SKIP`. The Job's `dnsConfig` names `10.96.0.53`; change that one line if your restricted-dns IP differs (section 3).
+
+Each probe prints `PASS`, `FAIL` or `SKIP`, then a `SUMMARY` line; the Job exits non-zero on any `FAIL`. A `SKIP` is not a pass.
+Expected results:
+
+| Probe | Expected | What it shows |
+|---|---|---|
+| `broker-8443` | allowed | T1 reaches the broker |
+| `restricted-dns` | allowed | the pod's own nameserver resolves the broker's cluster name |
+| `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob |
+| `coordinator-9002` | denied | the admin API (control: `control-coordinator-9002`) |
+| `postgres-5432` | denied | the database (control: `control-postgres-5432`) |
+| `external-ip` | denied | `1.1.1.1:443` (control: `control-external-ip`) |
+| `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
+| `kube-dns` | denied | the cluster DNS address (control: `control-kube-dns`) |
+| `coordinator-9003`, `broker-8444` | denied | the gateway and the broker's internal write port (no control: only the broker, or the coordinator, are admitted there) |
+
+**Why the control pod matters.** A "denied" result is only evidence if the same target is reachable to a pod that no policy
+restricts. Without that, a target that is merely down, or a mistyped host name, looks exactly like a successful denial and the probe
+passes vacuously. The control pod carries neither workload label, runs the same reachability checks first, and writes the result
+to the ConfigMap; the Job reports a denial as `PASS` only when its control `PASS`ed, otherwise `SKIP`. The control also carries
+`kubeclaw.io/admin-client: "true"`, because the coordinator's ingress policy admits only such pods to 9002; it therefore proves
+"the target is up and an unrestricted pod reaches it", not "no ingress policy applies". `control-external-ip` prints `SKIP`
+instead of `FAIL` on an egress-filtered cluster with no internet.
+
+## Operator tools
+
+The images you push in step 1 carry only the service binaries (both are distroless, entrypoint `kubeclaw-broker` or
+`kubeclaw-coordinator`, no shell): the admin and database tools are not in them.
+
+- **Keyring.** `init-keyring` is a subcommand of the broker image. It writes the file mode `0400`, owned by the image's
+  non-root user (uid 65532), so run it into a directory that user can write and read the result with `sudo` or `chown` it:
+
+  ```bash
+  mkdir -p /tmp/keyring-out && chmod 777 /tmp/keyring-out
+  docker run --rm -v /tmp/keyring-out:/out REGISTRY/kubeclaw-broker:TAG init-keyring /out/keyring.json
+  # wrote a fresh keyring (active kid "k1") to /out/keyring.json
+  sudo chown "$USER" /tmp/keyring-out/keyring.json   # then step 6's `kubectl create secret ... --from-file=keyring.json=...`
+  # after creating the Secret: shred -u /tmp/keyring-out/keyring.json && rmdir /tmp/keyring-out
+  ```
+
+- **`kubeclaw-admin` and `kubeclaw-store`** are built from a checkout of this repository (Rust toolchain required):
+
+  ```bash
+  cargo build --release -p kubeclaw-coordinator --bin kubeclaw-admin -p kubeclaw-store --bin kubeclaw-store
+  # binaries: target/release/kubeclaw-admin, target/release/kubeclaw-store
+  ```
+
+  Use them against `kubectl port-forward`: the admin API on 9002 (`kubectl port-forward -n kubeclaw svc/coordinator 9002:9002`,
+  then `KUBECLAW_ADMIN_URL=http://127.0.0.1:9002`) and Postgres for `kubeclaw-store seed` (`svc/postgres 5432:5432`, step 10). A
+  port-forward goes through the kubelet and is not subject to NetworkPolicy, so the `kubeclaw.io/admin-client` label is not needed.
+- **From a pod instead** (you must build your own image containing those binaries): `kubectl run` needs the label
+  `kubeclaw.io/admin-client=true` for the admin API, and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
+  Secret (key `database-url`), which the `--overrides` carries:
+
+  ```bash
+  kubectl run kc-tools -n kubeclaw --rm -it --restart=Never --labels=kubeclaw.io/admin-client=true \
+    --image=REGISTRY/kc-tools:TAG --overrides='{"spec":{"containers":[{"name":"kc-tools","image":"REGISTRY/kc-tools:TAG",
+    "stdin":true,"tty":true,"command":["sh"],"env":[
+    {"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"postgres-credentials","key":"database-url"}}},
+    {"name":"KUBECLAW_ADMIN_URL","value":"http://coordinator.kubeclaw.svc.cluster.local:9002"}]}]}}'
+  ```
+
+  There is no tools image or release entry yet; shipping one is open follow-up work.
+
+### Logs
+
+The per-turn log lines (`turn started`, `turn finished`, their fields and the refusal case) are described under "Operating turn control (G5a)", bullet "Turn logging (#71)".
+
 ## Network exposure and listener TLS
 
 **The coordinator's listeners are plaintext by default.** 9000 (gRPC channel sessions), 9001 (blob upload and channel-token
@@ -790,11 +1137,12 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
    or a TLS-terminating sidecar, or use an adapter of your own built on a gRPC client with TLS; adding `https://` and
    a CA-file option to the reference adapters is tracked as follow-up work.
 
-   If you enable listener TLS, the only probe change is `scheme: HTTPS` on both coordinator probes (kubelet does not
-   verify the serving certificate). Patch, for example:
+   If you enable listener TLS, the only probe change is `scheme: HTTPS` on all three coordinator probes: startup, readiness
+   and liveness (kubelet does not verify the serving certificate). Patch, for example:
 
    ```bash
    kubectl -n kubeclaw patch deployment coordinator --type json -p '[
+     {"op":"add","path":"/spec/template/spec/containers/0/startupProbe/httpGet/scheme","value":"HTTPS"},
      {"op":"add","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/scheme","value":"HTTPS"},
      {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe/httpGet/scheme","value":"HTTPS"}]'
    ```
@@ -812,6 +1160,41 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
 `/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
 The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
 the broker.
+
+## Upgrade notes: verifier ordering, admin OIDC and the startup probe
+
+- **Configure a verifier before registering instances that need it.** A channel-instance `PUT` for a type whose
+  `verification` is `oidc_jwt`, `matrix_event` or `signed_webhook` is refused with `400` and code `verifier_not_configured`
+  (field `verification`) when the coordinator has no verifier for that scheme: `oidc_jwt` needs `KUBECLAW_OIDC_ISSUER`,
+  `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` (or an `oidc` override on the instance), `matrix_event` needs
+  `KUBECLAW_BROKER_MATRIX_VERIFY_URL`, `signed_webhook` needs `KUBECLAW_BROKER_VERIFY_BASE_URL`. Order a fresh install as: set the
+  variables, restart the coordinator, register the instance. Instances that already exist on an install that lacks the verifier
+  are not removed; their messages keep failing closed with `identity_unavailable`. At startup the coordinator logs one `info`
+  line per verifier, so a missing one is visible without registering anything:
+  `channel OIDC verification: configured` or `channel OIDC verification: not configured (set KUBECLAW_OIDC_ISSUER, ...)`, and the
+  same for `matrix_event` and `signed_webhook`.
+- **Admin OIDC login that is off answers `501`.** `POST /authenticate` with `{"type":"oidc",...}` on a coordinator without
+  `KUBECLAW_ADMIN_OIDC_AUDIENCE` returns `501` with code `admin_oidc_disabled`, instead of a bare `401`. The check runs before the
+  login limiter, so it is neither counted as a failed login nor audited as one. The trade-off: anyone who can reach the admin
+  port can learn that admin OIDC login is disabled. The coordinator also logs this once at startup.
+- **The coordinator has a `startupProbe`.** Nothing listens on 9001 until the first-boot migrations have finished, because the
+  listeners bind after `run_migrations`; the liveness and readiness probes therefore start only after the `startupProbe`
+  (`GET /healthz` on 9001, every 5 s, 60 failures allowed) succeeds, a budget of 5 minutes so that a slow disk or a long migration is
+  not killed at about 30 seconds. With listener TLS on, add `scheme: HTTPS` to the `startupProbe` as well as to the readiness
+  and liveness probes (see "Network exposure and listener TLS").
+
+## Retention
+
+Nothing prunes conversation data. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
+are kept **indefinitely** (PROJECT-STATE risk 33) until an adapter erases the conversation with `ChannelService.DeleteConversation`
+(see the channel adapter guide, "Deleting a conversation") or you delete the channel instance. Operator-initiated erasure of one
+user's or one conversation's data is not provided; neither is principal-level erasure.
+
+- **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
+  older than that. A blob that has been attached to a message is not swept; it is removed with its conversation.
+- **Undeliverable task results** keep their existing behaviour (see "Operating background tasks"): there is no retention job, and
+  such rows keep their raw result until the user is deleted.
+- The database is the only store, so its backup and disk-growth planning is yours: size the Postgres volume for unbounded growth.
 
 ## Upgrading to capability composition (migration 0025)
 
@@ -1136,7 +1519,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Network exposure and listener TLS". | all |
 | `KUBECLAW_LISTENER_TLS_KEY_FILE` | unset | PEM private key matching `KUBECLAW_LISTENER_TLS_CERT_FILE`. Both or neither. | all |
 | `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
-| `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. Set it to your own `broker.<ns>.svc.cluster.local` (see "Operating secret backends and dynamic services"). | all |
+| `KUBECLAW_BROKER_INTERNAL_URL` | `http://broker:8444` | Where the coordinator writes managed secrets: an `http(s)` origin, no path, query or fragment. The production overlay rewrites it to `broker.<overlay namespace>.svc.cluster.local:8444`; set it yourself only when you do not build on that overlay (see "Operating secret backends and dynamic services"). | all |
 | `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`; set identically on the broker. An unknown or empty value is a startup error. | all |
 | `KUBECLAW_VAULT_KV_MOUNT` | **required** when the backend is `vault` | KV v2 mount name (must match the broker's). | all |
 | `KUBECLAW_VAULT_PREFIX` | **required** when the backend is `vault` | Managed area under the mount (must match the broker's). | all |
@@ -1426,6 +1809,14 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
   (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
   answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.
+- **Turn logging (#71).** At the default level the coordinator logs two `info` lines per turn: `turn started`
+  (`turn_id`, `instance_id`, `principal_id`) and `turn finished` (the same fields plus `outcome` =
+  `completed`, `failed`, `cancelled` or `refused`, and `duration_ms`). `principal_id` is the user's UUID; the
+  username, email, native identity, conversation ref and message text are never logged. A frame refused at
+  admission (`message_too_large`, `invalid_conversation_ref`, a verification failure) logs only
+  `turn finished` with `outcome="refused"` and a `refusal` code, with no principal. A successful identity
+  verification logs at `debug` (`inbound verified`: instance, scheme, principal id), visible with
+  `RUST_LOG=kubeclaw_coordinator=debug`. No log line ever carries a token or `signed_payload` content.
 - **User cancel** needs an adapter that sends `Inbound.control = CANCEL` (the reference `channel-http`
   exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none`-verified
   channels only, for the same principal that owns the turn.
@@ -1969,7 +2360,7 @@ use managed secrets.
 | `KUBECLAW_SERVICE_POLICY_PATH` | broker, coordinator | none | the boundary policy file (below); absent file means user services are disabled |
 | `KUBECLAW_DYNAMIC_CA_BUNDLE` | broker | webpki roots | extra CA for dynamic services (tests, private PKI) |
 | `KUBECLAW_INTERNAL_LISTEN` | broker | `0.0.0.0:8444` | the coordinator-only write listener |
-| `KUBECLAW_BROKER_INTERNAL_URL` | coordinator | `http://broker:8444` | where the coordinator writes secrets (an `http(s)` origin, no path). **`deploy/base` overrides it (and the existing `KUBECLAW_BROKER_VERIFY_BASE_URL`) with the e2e namespace FQDN `broker.kubeclaw-e2e.svc.cluster.local`: for any other namespace set both to your own `broker.<ns>.svc.cluster.local`** |
+| `KUBECLAW_BROKER_INTERNAL_URL` | coordinator | `http://broker:8444` | where the coordinator writes secrets (an `http(s)` origin, no path). **`deploy/base` carries the e2e namespace FQDN `broker.kubeclaw-e2e.svc.cluster.local` for it and for `KUBECLAW_BROKER_VERIFY_BASE_URL`; `deploy/overlays/production` rewrites both to the overlay's namespace. Only an install that does not use that overlay sets them to its own `broker.<ns>.svc.cluster.local`** |
 | `KUBECLAW_INTERNAL_RANGES` | broker | set in `deploy/base` | **required** at start when the backend is not `file` or the policy is present (your pod and service CIDRs, section 3); the broker refuses to start without it |
 
 Backend selection (`KUBECLAW_SECRET_BACKEND`, `KUBECLAW_VAULT_KV_MOUNT`, `KUBECLAW_VAULT_PREFIX`) must match on the broker AND the
@@ -2138,8 +2529,8 @@ Every failure from the admin REST API (port 9002) carries one JSON body, whateve
 
 `code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
 request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
-`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed `POST /authenticate`: a bare
-`401` with no body, so an unknown user and a wrong password cannot be told apart. `backend_read_only` (409) and
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed credential check on `POST /authenticate`: a bare
+`401` with no body, so an unknown user and a wrong password cannot be told apart (an OIDC login on a coordinator without `KUBECLAW_ADMIN_OIDC_AUDIENCE` is the ordinary `501 admin_oidc_disabled`). `backend_read_only` (409) and
 `backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
 `invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
 

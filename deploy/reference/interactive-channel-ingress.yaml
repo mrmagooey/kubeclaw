@@ -1,0 +1,36 @@
+# Reference NetworkPolicy for an INTERACTIVE (browser-facing) channel adapter -- forgejo #53.
+# A TEMPLATE, not part of any kustomization (deploy/base does not include it, and must not).
+#
+# The stock policies give a T1 channel pod (labels kubeclaw.io/workload: "true" + kubeclaw.io/tier: t1) ingress from the
+# coordinator ONLY (`kubeclaw-workload-egress`). A web channel must also receive traffic from your ingress controller. This
+# policy adds exactly that and nothing else.
+#
+# NetworkPolicies are ADDITIVE: the allowed ingress is the union of every policy that selects the pod. Applying this one
+# therefore keeps the stock coordinator rule and adds one more source. It selects Ingress only (`policyTypes: [Ingress]`),
+# so NO egress is widened: the channel still reaches only the broker, restricted DNS and the coordinator (9000, 9001).
+#
+# Replace the two placeholders before applying (apply in the channel's namespace, i.e. the kubeclaw namespace):
+#   INGRESS_CONTROLLER_NS  the namespace your ingress controller runs in (matched by its kubernetes.io/metadata.name label)
+#   ADAPTER_PORT           the TCP port the adapter listens on (the container port the Ingress/Service targets)
+# To restrict the source further, add a podSelector to the same `from` entry (namespaceSelector AND podSelector).
+#
+# Where adapter state lives: see docs/INSTALL.md "Interactive channel ingress". A database or cache of the adapter's own is
+# NOT reachable under the T1 egress policy; do not widen it casually.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-interactive-channel-ingress
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/workload: "true"
+      kubeclaw.io/tier: t1
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: INGRESS_CONTROLLER_NS
+      ports:
+        - protocol: TCP
+          port: ADAPTER_PORT

@@ -245,6 +245,10 @@ message OutboundEnd {
   // `Features.consulted_links`. See `Link`: tool-supplied, UNVERIFIED, not
   // citations.
   repeated Link consulted_links = 5;
+  // The conversation this turn belongs to (the same value as the turn's `OutboundStart.conversation_ref`), so an End can
+  // be routed without its Start (adapter restarted in between, or the Start fell out of the outbound buffer). Empty from
+  // a coordinator older than this field. `OutboundChunk` does not carry it: a chunk still needs its Start.
+  string conversation_ref = 6;
 }
 // RESERVED: the coordinator never sends `Presence` today and an adapter may ignore it; no effect.
 message Presence { string conversation_ref = 1; bool typing = 2; }
@@ -287,4 +291,9 @@ message Limits {
   uint32 max_attachment_bytes = 1;
   uint32 max_pending_per_conversation = 2;
   uint32 outbound_buffer_frames = 3;
+  // Largest `Inbound.text` in UTF-8 bytes (checked when `control` is NONE; CANCEL ignores text). Over it the turn is
+  // refused with `message_too_large`. 0 from a coordinator older than this field = not stated.
+  uint32 max_inbound_text_bytes = 4;
+  // Largest `conversation_ref` in bytes (1..=this, no NUL). Otherwise refused with `invalid_conversation_ref`.
+  uint32 max_conversation_ref_bytes = 5;
 }

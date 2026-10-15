@@ -23,6 +23,26 @@
 //! Never logs a token, a code, or a verifier -- every error path below is
 //! careful to describe *why* something failed without embedding the
 //! sensitive value itself.
+//!
+//! ## What this adapter omits
+//!
+//! This adapter is a reference implementation of the OIDC protocol surface,
+//! not a production pattern. It deliberately omits:
+//!
+//! - **Session handling**: no cookies or server-side sessions. `/callback`
+//!   returns the ID token to the caller, who must present it as a Bearer token
+//!   on every `/message`. The only server state is `LoginStore`, an in-process
+//!   map of pending PKCE/CSRF login state (lost on restart, not shared across
+//!   replicas).
+//! - **Token refresh**: does not handle token expiry or request a refresh token.
+//!   Token expiry is enforced only by the coordinator.
+//! - **Conversation ownership check**: does not verify the caller owns the
+//!   conversation they are writing to (see `build_inbound`).
+//! - **`conversation_kind`**: never set (remains 0, see `build_inbound`).
+//! - **Attachments**: not declared in Features (see `register`), not accepted in
+//!   `post_message`.
+//! - **Error rendering**: no typed error codes or localized user-facing messages
+//!   (see `render_error`) — only protocol-level `code` and `message` fields.
 
 use axum::{
     extract::{Query, State},
@@ -781,6 +801,18 @@ async fn post_message(
 
 // ---------- coordinator link (identical machinery to reference/channel-http) ----------
 
+/// Renders a coordinator error as a human-readable message built from the
+/// error's code and message fields, avoiding Debug-format markers like `{` or `Error {`.
+fn render_error(err: &kubeclaw_proto::channel::Error) -> String {
+    let code = &err.code;
+    let message = &err.message;
+    if message.is_empty() {
+        code.clone()
+    } else {
+        format!("{}: {}", code, message)
+    }
+}
+
 async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
@@ -800,7 +832,7 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
                 return;
             }
             if let Some(tx) = turns.resolve(&e.turn_id) {
-                let error = e.error.map(|err| format!("{err:?}"));
+                let error = e.error.map(|err| render_error(&err));
                 let _ = tx
                     .send(TurnEvent::Done {
                         turn_id: e.turn_id,
@@ -849,6 +881,33 @@ fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic:
         .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
         .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
         .connect_timeout(LINK_TUNING.connect_timeout))
+}
+
+#[cfg(test)]
+mod error_rendering_tests {
+    use super::*;
+
+    #[test]
+    fn error_rendering_contains_no_debug_markers() {
+        // Test with both code and message
+        let err = kubeclaw_proto::channel::Error {
+            code: "test_error".to_string(),
+            message: "this is a test message".to_string(),
+        };
+        let rendered = render_error(&err);
+        assert!(!rendered.contains("{"), "rendered error should not contain Debug marker");
+        assert!(!rendered.contains("Error {"), "rendered error should not contain Debug marker");
+        assert_eq!(rendered, "test_error: this is a test message");
+
+        // Test with code only (empty message)
+        let err2 = kubeclaw_proto::channel::Error {
+            code: "another_error".to_string(),
+            message: String::new(),
+        };
+        let rendered2 = render_error(&err2);
+        assert!(!rendered2.contains("{"), "rendered error should not contain Debug marker");
+        assert_eq!(rendered2, "another_error");
+    }
 }
 
 #[cfg(test)]

@@ -66,9 +66,46 @@ fn seed_fixture_allowed() -> bool {
     std::env::var("KUBECLAW_ALLOW_SEED_FIXTURE").as_deref() == Ok("1")
 }
 
+/// ANSI colour escapes only when stdout is a terminal. In a container stdout is a pipe, and
+/// escapes mid-line (`principal_id\e[0m\e[2m=\e[0m<uuid>`) break `kubectl logs | grep key=value`.
+fn log_ansi(stdout_is_tty: bool) -> bool {
+    stdout_is_tty
+}
+
+/// Equivalent to `tracing_subscriber::fmt::init()` for this crate's feature set (no `env-filter`:
+/// `RUST_LOG` is parsed as `Targets`, an unset or invalid value falls back to the default max level),
+/// except that ANSI follows [`log_ansi`] instead of being always on.
+fn init_tracing() {
+    use std::io::IsTerminal;
+    use tracing_subscriber::{
+        filter::{LevelFilter, Targets},
+        layer::SubscriberExt,
+        util::SubscriberInitExt,
+    };
+    let targets = match std::env::var("RUST_LOG") {
+        Ok(var) => var
+            .parse::<Targets>()
+            .map_err(|e| eprintln!("Ignoring `RUST_LOG={var:?}`: {e}"))
+            .unwrap_or_default(),
+        Err(std::env::VarError::NotPresent) => {
+            Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL)
+        }
+        Err(e) => {
+            eprintln!("Ignoring `RUST_LOG`: {e}");
+            Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL)
+        }
+    };
+    tracing_subscriber::fmt()
+        .with_ansi(log_ansi(std::io::stdout().is_terminal()))
+        .with_max_level(LevelFilter::TRACE)
+        .finish()
+        .with(targets)
+        .init();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    init_tracing();
 
     // Pin the process-default rustls CryptoProvider to ring. A production
     // `-p` build links ring only (guarded by
@@ -622,6 +659,21 @@ async fn run_server_inner(
         ))
     });
 
+    let channel_verifiers = kubeclaw_coordinator::admin::ChannelVerifiers::from_settings(
+        config.oidc_issuer.as_deref(),
+        config.oidc_audience.as_deref(),
+        config.broker_oidc_jwks_url.as_deref(),
+        config.broker_matrix_verify_url.as_deref(),
+        config.broker_verify_base_url.as_deref(),
+    );
+    assert_eq!(channel_verifiers.oidc, oidc.is_some());
+    assert_eq!(channel_verifiers.matrix, matrix.is_some());
+    assert_eq!(channel_verifiers.signed_webhook, signed_webhook.is_some());
+    tracing::info!("{}", channel_verifiers.oidc_startup_line());
+    for line in channel_verifiers.other_startup_lines() {
+        tracing::info!("{line}");
+    }
+
     // Both credential types reach the admin surface, per spec §1: local
     // accounts AND OIDC. The M2c whole-branch review found this wired to
     // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
@@ -892,6 +944,7 @@ async fn run_server_inner(
             registry_for_admin,
             keyring.clone(),
             turn_control.clone(),
+            channel_verifiers,
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
@@ -954,7 +1007,7 @@ async fn run_server_inner(
         .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
         .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
         .add_service(health_service)
-        .add_service(ChannelServiceServer::new(service))
+        .add_service(kubeclaw_coordinator::channel::channel_server(service))
         .serve_with_shutdown(config.grpc_bind, shutdown.clone().wait());
     match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
     {
@@ -2157,6 +2210,43 @@ mod tests {
     fn parse_register_capability_rejects_a_spec_with_too_few_colons() {
         assert!(parse_register_capability("only-one-part").is_err());
         assert!(parse_register_capability("name:endpoint-no-hooks-separator").is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Buf {
+            self.clone()
+        }
+    }
+
+    fn logged(stdout_is_tty: bool) -> String {
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(super::log_ansi(stdout_is_tty))
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, || tracing::info!(principal_id = "p-1", "turn"));
+        let out = buf.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn logs_carry_no_ansi_escapes_unless_stdout_is_a_terminal() {
+        let piped = logged(false);
+        assert!(!piped.contains('\x1b'), "ANSI in non-TTY log: {piped:?}");
+        assert!(piped.contains("principal_id=\"p-1\"") || piped.contains("principal_id=p-1"), "{piped:?}");
+        assert!(logged(true).contains('\x1b'));
     }
 
     /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in

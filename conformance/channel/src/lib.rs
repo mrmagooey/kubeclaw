@@ -477,6 +477,8 @@ fn registered_frame(instance_id: &str, scheme: Scheme, features: Features) -> Co
             max_attachment_bytes: 5 * 1024 * 1024,
             max_pending_per_conversation: 8,
             outbound_buffer_frames: 256,
+            max_inbound_text_bytes: 262_144,
+            max_conversation_ref_bytes: 512,
         }),
         server_version: format!("conformance-{}", env!("CARGO_PKG_VERSION")),
         config_json: "{}".to_string(),
@@ -948,6 +950,7 @@ async fn handle_inbound(
                     message: "there is nothing to cancel".to_string(),
                 }),
                 consulted_links: vec![],
+                conversation_ref: inb.conversation_ref.clone(),
             }))))
             .await;
         return false;
@@ -990,6 +993,7 @@ async fn handle_inbound(
                     message: "duplicate delivery ignored".to_string(),
                 }),
                 consulted_links: vec![],
+                conversation_ref: inb.conversation_ref.clone(),
             }))))
             .await;
         return false;
@@ -1052,6 +1056,7 @@ async fn handle_inbound(
             attachments,
             error: None,
             consulted_links,
+            conversation_ref: inb.conversation_ref.clone(),
         }))))
         .await
         .is_ok();

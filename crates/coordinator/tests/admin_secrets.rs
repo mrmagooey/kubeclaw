@@ -697,3 +697,152 @@ async fn a_burst_of_concurrent_puts_completes_on_one_name_and_on_many() {
     assert!(all.iter().all(|s| *s == 200), "{all:?}");
     assert_eq!(w.list().await["shared"].as_array().unwrap().len(), 17);
 }
+
+impl World {
+    async fn list_raw(&self, query: &str) -> reqwest::Response {
+        self.http
+            .get(self.url(&format!("/admin/secrets{query}")))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+    }
+    /// Every item (and the cursors followed) of the list under `query`, one entry per page with `limit=1`.
+    async fn pages_of_one(&self, kind: Option<&str>, first_cursor: Option<&str>) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut cursor = first_cursor.map(str::to_string);
+        for _ in 0..20 {
+            let mut q = "?limit=1".to_string();
+            if let Some(k) = kind {
+                q.push_str(&format!("&kind={k}"));
+            }
+            if let Some(c) = &cursor {
+                q.push_str(&format!("&cursor={c}"));
+            }
+            let r = self.list_raw(&q).await;
+            assert_eq!(r.status(), 200);
+            let body: Value = r.json().await.unwrap();
+            assert!(body["items"].as_array().unwrap().len() <= 1);
+            items.extend(body["items"].as_array().unwrap().iter().cloned());
+            match body["next_cursor"].as_str() {
+                Some(c) => cursor = Some(c.to_string()),
+                None => return items,
+            }
+        }
+        panic!("pagination did not end");
+    }
+}
+
+/// Two shared secrets and per-user keys for two owners (a per-user secret has no admin write route; the user sets it).
+async fn mixed_world() -> World {
+    let w = world().await;
+    assert_eq!(w.put("alpha", "v").await.status(), 200);
+    assert_eq!(w.put("beta", "v").await.status(), 200);
+    for name in ["owner-one", "owner-two"] {
+        let uid = insert_local_user(&w.pool, name, PW).await;
+        sqlx::query(
+            "INSERT INTO secret_meta (owner_user_id, key, mode, version, updated_by) VALUES ($1, 'svc-a', 'managed', 1, 'test')",
+        )
+        .bind(uid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    w
+}
+
+fn kinds(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn kind_filter_returns_only_that_kind_and_absent_is_the_unchanged_mixed_list() {
+    let w = mixed_world().await;
+    let all: Value = w.list_raw("").await.json().await.unwrap();
+    assert_eq!(
+        kinds(all["items"].as_array().unwrap()),
+        ["shared", "shared", "per_user", "per_user"],
+        "no filter: the original mixed list, shared first"
+    );
+    let shared: Value = w.list_raw("?kind=shared").await.json().await.unwrap();
+    let names: Vec<_> = shared["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].clone())
+        .collect();
+    assert_eq!(
+        kinds(shared["items"].as_array().unwrap()),
+        ["shared", "shared"]
+    );
+    assert_eq!(names, [json!("alpha"), json!("beta")]);
+    let per_user: Value = w.list_raw("?kind=per_user").await.json().await.unwrap();
+    assert_eq!(
+        kinds(per_user["items"].as_array().unwrap()),
+        ["per_user", "per_user"]
+    );
+    assert!(per_user["items"][0]["count"] == 1 && per_user["items"][0]["user_id"].is_string());
+}
+
+#[tokio::test]
+async fn an_unknown_kind_is_400_invalid_kind_naming_the_field() {
+    let w = mixed_world().await;
+    for bad in ["bogus", "", "Shared", "user", "shared,per_user"] {
+        let r = w.list_raw(&format!("?kind={bad}")).await;
+        assert_eq!(r.status(), 400, "{bad:?}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(
+            (body["code"].clone(), body["field"].clone()),
+            (json!("invalid_kind"), json!("kind")),
+            "{bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn kind_filter_paginates_correctly_with_limit_one_and_never_returns_a_wrong_kind() {
+    let w = mixed_world().await;
+    assert_eq!(
+        kinds(&w.pages_of_one(Some("shared"), None).await),
+        ["shared", "shared"]
+    );
+    assert_eq!(
+        kinds(&w.pages_of_one(Some("per_user"), None).await),
+        ["per_user", "per_user"]
+    );
+    // Unfiltered limit-1 paging walks across the shared/per-user boundary losing and repeating nothing.
+    assert_eq!(
+        kinds(&w.pages_of_one(None, None).await),
+        ["shared", "shared", "per_user", "per_user"]
+    );
+}
+
+/// A cursor is a position in the one key order, so it is honoured under either filter: the other kind's cursor never
+/// yields a wrong-kind entry (a per-user cursor under `shared` is past every shared key: an empty page; a shared cursor
+/// under `per_user` is before every per-user key: the whole per-user list).
+#[tokio::test]
+async fn a_cursor_from_one_filter_never_surfaces_the_other_kind() {
+    let w = mixed_world().await;
+    let first_shared: Value = w
+        .list_raw("?kind=shared&limit=1")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let shared_cursor = first_shared["next_cursor"].as_str().unwrap().to_string();
+    let first_user: Value = w
+        .list_raw("?kind=per_user&limit=1")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let user_cursor = first_user["next_cursor"].as_str().unwrap().to_string();
+
+    let under_user = w.pages_of_one(Some("per_user"), Some(&shared_cursor)).await;
+    assert_eq!(kinds(&under_user), ["per_user", "per_user"]);
+    let under_shared = w.pages_of_one(Some("shared"), Some(&user_cursor)).await;
+    assert!(under_shared.is_empty(), "{under_shared:?}");
+}

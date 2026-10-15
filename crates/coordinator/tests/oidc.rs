@@ -570,3 +570,137 @@ async fn oidc_admin_login_refuses_a_disabled_account_and_allows_it_again_once_re
         "re-enabling must restore OIDC login: {allowed:?}"
     );
 }
+
+// -- #62: the JWKS cache has a lifetime, so a revoked key stops verifying --
+
+mod jwks_lifetime {
+    use super::*;
+    use kubeclaw_coordinator::auth::oidc::{Clock, JWKS_HARD_MAX_AGE, JWKS_TTL};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn fake_clock() -> (Clock, Arc<AtomicU64>) {
+        let base = Instant::now();
+        let off = Arc::new(AtomicU64::new(0));
+        let o = off.clone();
+        (
+            Arc::new(move || base + Duration::from_secs(o.load(Ordering::SeqCst))),
+            off,
+        )
+    }
+
+    async fn set_jwks(server: &MockServer, status: u16, keys: Vec<serde_json::Value>) -> usize {
+        let seen = server.received_requests().await.unwrap().len();
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({ "keys": keys })),
+            )
+            .mount(server)
+            .await;
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_revoked_rs256_key_is_refused_after_the_ttl_and_fetches_stay_bounded() {
+        let (private, public) = rsa_keypair();
+        let (server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+        let (clock, off) = fake_clock();
+        let verifier = verifier.with_clock(clock);
+        let token = sign(&private, "kid-a", &good_claims());
+        verifier.verify(&token).await.expect("control: key trusted");
+
+        // The IdP revokes kid-a and publishes kid-b.
+        let (_p2, public2) = rsa_keypair();
+        let before = set_jwks(&server, 200, vec![jwk_json("kid-b", &public2)]).await;
+        assert_eq!(before, 1);
+        verifier
+            .verify(&token)
+            .await
+            .expect("inside the TTL the cache answers");
+
+        off.store(JWKS_TTL.as_secs(), Ordering::SeqCst);
+        assert!(matches!(
+            verifier.verify(&token).await,
+            Err(OidcVerifyError::Invalid(_))
+        ));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "one TTL refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_valid_requests_at_expiry_costs_one_fetch() {
+        let (private, public) = rsa_keypair();
+        let (server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+        let (clock, off) = fake_clock();
+        let verifier = Arc::new(verifier.with_clock(clock));
+        let token = sign(&private, "kid-a", &good_claims());
+        verifier.verify(&token).await.unwrap();
+        off.store(JWKS_TTL.as_secs(), Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let (v, t) = (verifier.clone(), token.clone());
+            tasks.push(tokio::spawn(async move { v.verify(&t).await.map(|_| ()) }));
+        }
+        for h in tasks {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_es256_key_is_refused_after_the_ttl() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "keys": [ec_jwk_json(Some("ec"))] })),
+            )
+            .mount(&server)
+            .await;
+        let (clock, off) = fake_clock();
+        let verifier = OidcVerifier::new(
+            ISSUER.into(),
+            AUDIENCE.into(),
+            format!("{}{}", server.uri(), JWKS_PATH),
+        )
+        .with_clock(clock);
+        // sign_es256 produces a kid-less token; sole-key selection applies.
+        let token = sign_es256(None);
+        verifier.verify(&token).await.expect("control");
+        set_jwks(&server, 200, vec![]).await;
+        verifier
+            .verify(&token)
+            .await
+            .expect("cached within the TTL");
+        off.store(JWKS_TTL.as_secs(), Ordering::SeqCst);
+        assert!(
+            verifier.verify(&token).await.is_err(),
+            "revoked key refused after the TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idp_outage_serves_stale_until_the_hard_cap_then_fails_closed() {
+        let (private, public) = rsa_keypair();
+        let (server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+        let (clock, off) = fake_clock();
+        let verifier = verifier.with_clock(clock);
+        let token = sign(&private, "kid-a", &good_claims());
+        verifier.verify(&token).await.unwrap();
+        set_jwks(&server, 503, vec![]).await;
+        off.store(JWKS_TTL.as_secs(), Ordering::SeqCst);
+        verifier.verify(&token).await.expect("stale grace");
+        off.store(JWKS_HARD_MAX_AGE.as_secs(), Ordering::SeqCst);
+        assert!(matches!(
+            verifier.verify(&token).await,
+            Err(OidcVerifyError::Unavailable(_))
+        ));
+    }
+}

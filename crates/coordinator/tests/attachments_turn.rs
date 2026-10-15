@@ -1727,3 +1727,116 @@ async fn a_background_tool_exceeding_the_workspace_caps_creates_no_job_row_and_n
         "carrying exactly this turn's attachment"
     );
 }
+
+/// #75 trace (measurement, not a design pin): an unreferenced blob older
+/// than the 1 h orphan grace is deleted by the sweep that rides on the NEXT
+/// upload (any upload to any instance); an Inbound that then references it
+/// is refused by the ownership lookup (`fetch_owned_blob` finds no row), so
+/// the user sees `AttachmentNotOwned`'s wire text -- "attachment not found
+/// for this channel" -- NOT `AttachmentGone`'s "attachment no longer
+/// available; please re-upload" (that one only fires on the narrow
+/// check-then-bind race). The turn never reaches the LLM. The guide (G2)
+/// should quote this exact text.
+#[tokio::test]
+async fn an_inbound_referencing_a_blob_swept_after_one_hour_gets_attachment_not_found_for_this_channel(
+) {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-sweep").await;
+    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
+        .bind("chan-sweep")
+        .bind(kubeclaw_store::registry::hash_credential("secret-sweep"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let blob_state = Arc::new(kubeclaw_coordinator::BlobState::new(pool.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = kubeclaw_coordinator::blob_router(blob_state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let upload = |body: &'static [u8]| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let resp = client
+                .post(format!("{base}/v1/blobs"))
+                .header("x-kubeclaw-instance", "chan-sweep")
+                .header("authorization", "Bearer secret-sweep")
+                .header("content-type", "image/png")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+            resp.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+
+    let first = upload(b"attached, then the tab was left open").await;
+    let sha = first["sha256"].as_str().unwrap().to_string();
+
+    // Age it past the 1 h grace; no message references it.
+    sqlx::query("UPDATE blob SET created_at = now() - interval '61 minutes' WHERE sha256 = $1")
+        .bind(&sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Control: nothing sweeps until another upload arrives.
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
+        .bind(&sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, 1, "an aged orphan survives until the next upload");
+
+    // The next upload triggers the sweep.
+    upload(b"someone else's later upload").await;
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
+        .bind(&sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after, 0,
+        "the next upload swept the aged, unreferenced blob"
+    );
+
+    // The late Inbound referencing the swept blob.
+    let conv = load_or_create_conversation(&pool, "chan-sweep", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-sweep", "t-sweep");
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![text_reply("never reached")]));
+    let deps = test_deps(
+        pool.clone(),
+        llm.clone(),
+        no_capabilities(),
+        None,
+        sink.clone(),
+    );
+    run_turn(
+        &deps,
+        ctx,
+        Some("here is the file".to_string()),
+        vec![attachment_ref(&sha, "image/png", 36)],
+    )
+    .await
+    .unwrap();
+    let ended = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(
+        ended.1.as_deref(),
+        Some("attachment not found for this channel"),
+        "traced outcome for a swept blob: {ended:?}"
+    );
+    assert!(llm.requests().is_empty(), "the turn must not reach the LLM");
+}

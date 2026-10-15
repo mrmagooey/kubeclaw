@@ -358,3 +358,34 @@ fn two_concurrent_users_replies_are_delivered_to_the_right_requests() -> Result<
     assert!(!a_text.contains(&b_text), "A received B's reply: {a_text}");
     Ok(())
 }
+
+/// #66: the idempotency key is scoped by conversation. The same key sent in two conversations is two
+/// messages and each is answered with its own reply; the same key resent in the same conversation is a
+/// duplicate (the reference adapter replays the first reply and sends no second Inbound).
+#[test]
+fn the_same_idempotency_key_in_two_conversations_is_answered_in_both() -> Result<()> {
+    let _ring = shared_ring();
+    let env = env()?;
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    turn_control_configured(&admin)?;
+    let key = unique("k-shared");
+    let (conv_a, conv_b) = (unique("conv-key-a"), unique("conv-key-b"));
+    let (tok_a, tok_b) = (unique("alpha"), unique("beta"));
+
+    let a = env
+        .adapter
+        .say(NATIVE_USER, &conv_a, &format!("hello {tok_a}"), &key)?;
+    assert!(a.contains(&tok_a), "conversation A is answered: {a}");
+    let b = env
+        .adapter
+        .say(NATIVE_USER, &conv_b, &format!("hello {tok_b}"), &key)?;
+    assert!(
+        b.contains(&tok_b) && !b.contains(&tok_a),
+        "the same key in conversation B must run its own turn, not replay A's reply: {b}"
+    );
+    let again = env
+        .adapter
+        .say(NATIVE_USER, &conv_a, &format!("hello {tok_a}"), &key)?;
+    assert_eq!(again, a, "a resend in the same conversation is a duplicate");
+    Ok(())
+}

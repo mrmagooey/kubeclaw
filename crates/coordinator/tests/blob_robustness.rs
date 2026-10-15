@@ -380,3 +380,30 @@ async fn probe_over_limit(
         .expect("over-limit upload request")
         .status()
 }
+
+/// #74 status-code pin: a body that ends before its declared
+/// `Content-Length` (client half-closes after 10 of 100 bytes) is a
+/// failed body read -> 400, and nothing is stored.
+#[tokio::test]
+async fn a_body_shorter_than_its_content_length_is_400_never_stored() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-short", "secret-short").await;
+    let addr = spawn_with_state(BlobState::new(pool.clone())).await;
+
+    let mut stream = connect_and_write_head(
+        addr,
+        "chan-short",
+        "secret-short",
+        "image/png",
+        "Content-Length: 100\r\n",
+    )
+    .await;
+    stream
+        .write_all(&[1u8; 10])
+        .await
+        .expect("write partial body");
+    stream.shutdown().await.expect("half-close");
+    let status = read_status_code(stream, Duration::from_secs(10)).await;
+    assert_eq!(status, 400);
+    assert_eq!(stored_blob_count(&pool, "chan-short").await, 0);
+}

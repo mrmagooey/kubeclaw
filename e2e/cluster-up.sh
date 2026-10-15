@@ -1,32 +1,50 @@
 #!/usr/bin/env bash
 # e2e/cluster-up.sh
 # Images come from e2e/build-images.sh (host-daemon cached build, then loaded into the profile).
+#
+# Harness safety (forgejo #56). This script DELETES and recreates the minikube profile and four fixed-name host docker
+# containers, so it checks what it is about to remove before it removes anything (e2e/harness-lib.sh):
+#   KUBECLAW_E2E_PROFILE         minikube profile / kubectl context (default kubeclaw-v2)
+#   KUBECLAW_E2E_NAMESPACE       harness namespace (default kubeclaw-e2e; the manifests under e2e/manifests are fixed to
+#                                kubeclaw-e2e, so another value also needs them retargeted)
+#   KUBECLAW_E2E_FORCE_RECREATE=1  delete the profile even though it holds namespaces outside the harness set
+#                                (kubeclaw-e2e, kubeclaw-secrets, kubeclaw-secrets-external, the configured namespace)
+#   KUBECLAW_E2E_ADOPT=1         remove range-target-ext / tcp-echo-ext / ergo-ext / acme-https-ext although they lack the
+#                                label kubeclaw.e2e=1. Needed ONCE on a host whose containers were made before the label
+#                                existed (the existing dev cluster): KUBECLAW_E2E_ADOPT=1 e2e/cluster-up.sh. They are
+#                                recreated with the label, so later runs need no flag.
+#   KUBECLAW_E2E_DRY_RUN=1       run the safety checks, print each destructive action instead of running it, and exit.
+# Port-forwards are stopped from the PID file the e2e support code writes (KUBECLAW_E2E_RUN_DIR, default
+# ${TMPDIR:-/tmp}/kubeclaw-e2e-<profile>), never by command-line pattern. No `kubectl config use-context` is run.
+# RESERVED, not configurable: docker subnet 192.168.58.0/24 (minikube start --subnet, so a taken subnet fails loudly), the
+# fixed container addresses .10-.13 baked into the manifests and tunnel hosts, and the four container names above. Two
+# harnesses therefore cannot share one host docker daemon at the same time.
 set -euo pipefail
 
-PROFILE="kubeclaw-v2"
-# Pin every kubectl below to this profile's context: a changed shared current-context (another agent's
-# `kubectl config use-context`) must not redirect the cluster-up/down steps (docs/specs/2026-10-07-v2-workload-identity.md §18).
-kubectl() { command kubectl --context "${PROFILE}" "$@"; }
-NAMESPACE="kubeclaw-e2e"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=harness-lib.sh
+source "${SCRIPT_DIR}/harness-lib.sh"
+
+harness_preflight
+if dry_run; then
+  harness_stop_port_forwards
+  harness_delete_profile
+  for c in "${HARNESS_CONTAINERS[@]}"; do harness_rm_container "$c"; done
+  echo "== dry run: safety checks passed, exiting before any change =="
+  exit 0
+fi
 
 echo "== building all e2e images on the host docker daemon (cached; see e2e/build-images.sh) =="
 "${SCRIPT_DIR}/build-images.sh"
 
-echo "== hygiene: killing stray port-forwards from a previous e2e run =="
-pkill -f "kubectl.*port-forward.*${NAMESPACE}" 2>/dev/null || true
+echo "== hygiene: stopping the port-forwards a previous e2e run recorded in ${PID_FILE} =="
+harness_stop_port_forwards
 
-echo "== hygiene: deleting any pre-existing ${PROFILE} profile (every run starts from zero) =="
-minikube delete -p "${PROFILE}" 2>/dev/null || true
+echo "== hygiene: deleting any pre-existing ${PROFILE} profile (every run starts from zero; ownership checked above) =="
+harness_delete_profile 2>/dev/null || true
 
 echo "== bringing up a fresh minikube profile with Cilium =="
-minikube start -p "${PROFILE}" \
-  --driver=docker \
-  --cni=cilium \
-  --memory=8192 \
-  --cpus=4
-
-kubectl config use-context "${PROFILE}"
+minikube start -p "${PROFILE}" "${HARNESS_MINIKUBE_START_ARGS[@]}"
 
 echo "== waiting for Cilium to be ready =="
 # 600s, not 180s: Cilium's agent init runs six init containers and is
@@ -143,8 +161,8 @@ kubectl create secret generic conduit-registration \
 # exists on the host fails with ErrImageNeverPull.
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH MINIKUBE_ACTIVE_DOCKERD
 echo "== starting the external range-egress target on the profile's docker bridge =="
-docker rm -f range-target-ext >/dev/null 2>&1 || true
-docker run -d --name range-target-ext \
+harness_rm_container range-target-ext
+docker run -d --name range-target-ext --label kubeclaw.e2e=1 \
   --network "${PROFILE}" --ip 192.168.58.10 \
   -e PORT=18080 \
   mccutchen/go-httpbin:v2.15.0
@@ -162,8 +180,8 @@ docker run -d --name range-target-ext \
 # never matches it -- see range-target-ext's own comment above).
 echo "== kubeclaw-tcp-echo:e2e was built on the HOST docker daemon by build-images.sh =="
 echo "== starting the tunnel-echo target on the profile's docker bridge =="
-docker rm -f tcp-echo-ext >/dev/null 2>&1 || true
-docker run -d --name tcp-echo-ext \
+harness_rm_container tcp-echo-ext
+docker run -d --name tcp-echo-ext --label kubeclaw.e2e=1 \
   --network "${PROFILE}" --ip 192.168.58.11 \
   kubeclaw-tcp-echo:e2e
 
@@ -316,8 +334,8 @@ echo "== starting the e2e Ergo IRC server on the profile's docker bridge =="
 # documented default --conf) relative to WORKDIR /ircd. The mount is
 # read-write (not :ro): Ergo writes its datastore (ircd.db) into the same
 # directory on first run.
-docker rm -f ergo-ext >/dev/null 2>&1 || true
-docker run -d --name ergo-ext \
+harness_rm_container ergo-ext
+docker run -d --name ergo-ext --label kubeclaw.e2e=1 \
   --network "${PROFILE}" --ip 192.168.58.12 \
   -v "${ERGO_TLS_DIR}:/ircd" \
   "${ERGO_IMAGE}"
