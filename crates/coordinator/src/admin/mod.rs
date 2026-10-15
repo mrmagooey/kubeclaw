@@ -492,6 +492,10 @@ fn router_routes() -> Router<Arc<AdminState>> {
             post(user_routes::disable_user_route),
         )
         .route(
+            "/admin/users/:username/erase",
+            post(user_routes::erase_user_route),
+        )
+        .route(
             "/admin/users/:username/enable",
             post(user_routes::enable_user_route),
         )

@@ -299,3 +299,236 @@ pub async fn enable_user_route(
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, headers, username, true, "enable").await
 }
+
+fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
+    tracing::error!(error = ?e, "admin user erase failed");
+    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// `POST /admin/users/:username/erase` (#52, D17-D21): erases the data held for a DISABLED human user and keeps the
+/// disabled tombstone (so a re-login resolves to it and is refused, never re-provisioned).
+///
+/// Order: guards (auth, grant, 404, self 409, anonymous/service 422, A10 dominance 403, disabled 409), then cancel the
+/// user's turns and running tasks, erase each owned conversation behind its turn slot (the #50 path), per-user services
+/// and secret values through the secret lifecycle (backend first), then the transactional rest
+/// (`erase_principal_rows`). Resumable and idempotent: every step finds nothing on a re-run. The route owns the audit
+/// row: the store writes one when it erased something; when every store count is zero the route writes the one row, so
+/// each accepted request leaves exactly one.
+pub async fn erase_user_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    use crate::turn::control::{Canceller, SlotKey};
+    use kubeclaw_store::principal_erase::{
+        erase_principal_rows, PrincipalEraseCounts, PrincipalEraseError,
+    };
+
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
+    let row: Option<(uuid::Uuid, String, String)> =
+        sqlx::query_as(r#"SELECT id, status, kind FROM "user" WHERE username = $1"#)
+            .bind(&username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(erase_internal)?;
+    let Some((target, status, kind)) = row else {
+        return Err(
+            AdminError::not_found(format!("no user named `{username}`")).with_field("username")
+        );
+    };
+    if target == principal.0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "cannot erase your own account".to_string(),
+        )
+            .into());
+    }
+    let not_allowed = || {
+        AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "erase_not_allowed",
+            "the anonymous principal and service principals cannot be erased",
+        )
+        .with_field("username")
+    };
+    if target == kubeclaw_store::ANONYMOUS_PRINCIPAL || kind != "human" {
+        return Err(not_allowed());
+    }
+    let actor_grants = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let target_grants = state
+        .policy
+        .effective_grants(PrincipalId(target))
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+        escalation::log_refusal(principal, "user", &username, "erase", &err);
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
+    }
+    if status != "disabled" {
+        return Err(AdminError::conflict(
+            "user_not_disabled",
+            "disable the user first (POST /admin/users/:username/disable), then erase",
+        )
+        .with_field("username"));
+    }
+    let target_id = PrincipalId(target);
+
+    // Stop in-flight work: running and queued turns on every slot; running tasks through the admin task-cancel path
+    // (the row flip; the background-Job reaper then deletes the Kubernetes Job of every cancelled job row).
+    let by = Canceller::Admin(principal);
+    state.turns.cancel_principal(target_id, by.clone());
+    let running: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM task WHERE principal = $1 AND status = 'running'")
+            .bind(target)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(erase_internal)?;
+    for id in running {
+        let id = kubeclaw_store::task::TaskId(id);
+        let outcome = kubeclaw_store::task::admin_cancel_task(&state.pool, id, principal)
+            .await
+            .map_err(erase_internal)?;
+        if matches!(outcome, kubeclaw_store::task::CancelTaskOutcome::Cancelled) {
+            if let Ok(Some(task_row)) = kubeclaw_store::task::get_task(&state.pool, id).await {
+                crate::task::audit_task(
+                    &state.pool,
+                    &task_row,
+                    "allow",
+                    &format!("task cancelled by admin {} (principal erase)", principal.0),
+                )
+                .await;
+            }
+        }
+    }
+
+    // Owned conversations: the #50 erase, one transaction each, behind the slot-acquire loop.
+    let mut conversations_erased = 0u64;
+    for id in kubeclaw_store::conversation::owned_conversation_ids(&state.pool, target)
+        .await
+        .map_err(erase_internal)?
+    {
+        let Some((instance, conv_ref)) =
+            kubeclaw_store::conversation::conversation_slot(&state.pool, id)
+                .await
+                .map_err(erase_internal)?
+        else {
+            continue;
+        };
+        let key = SlotKey::new(&instance, &conv_ref);
+        let Some(_slot) = crate::channel::delete::acquire_slot(
+            &state.turns,
+            &key,
+            by.clone(),
+            state.conversation_busy_wait,
+            crate::channel::delete::BUSY_POLL,
+        )
+        .await
+        else {
+            return Err(AdminError::conflict(
+                "conversation_busy",
+                "an owned conversation is busy; re-run the erase",
+            )
+            .with_field("username"));
+        };
+        if kubeclaw_store::conversation::erase_by_id(&state.pool, id, principal)
+            .await
+            .map_err(erase_internal)?
+            .is_some()
+        {
+            conversations_erased += 1;
+        }
+    }
+
+    // Per-user services and secret values (no FK): through the lifecycle, backend value first, then the rows.
+    let deps = crate::secrets::lifecycle::LifecycleDeps {
+        pool: state.pool.clone(),
+        writer: state.secret_writer.clone(),
+    };
+    let services: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM service WHERE owner_user_id = $1")
+            .bind(target)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(erase_internal)?;
+    let mut services_removed = 0u64;
+    for sid in services {
+        match crate::secrets::lifecycle::delete_service(&deps, sid).await {
+            Ok(()) => services_removed += 1,
+            Err(crate::secrets::lifecycle::LifecycleError::NotFound) => {}
+            Err(e) => return Err(erase_internal(e)),
+        }
+    }
+    // Any remaining per-user key (a template's per-user value, an orphan): backend value first, metadata after, so a
+    // backend failure keeps the metadata row and a re-run finds the key again.
+    let strays: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM secret_meta WHERE owner_user_id = $1")
+            .bind(target)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(erase_internal)?;
+    let mut secrets_removed = 0u64;
+    for key in strays {
+        match state.secret_writer.delete(Some(target), &key).await {
+            Ok(()) | Err(crate::secrets::writer::SecretWriteError::ReadOnlyBackend) => {}
+            Err(e) => return Err(erase_internal(e)),
+        }
+        kubeclaw_store::secret_meta::delete_secret_meta(&state.pool, Some(target), &key)
+            .await
+            .map_err(erase_internal)?;
+        secrets_removed += 1;
+    }
+
+    // The transactional rest (tasks, schedules, keys, quota, memberships, bindings, labels).
+    let c = match erase_principal_rows(&state.pool, target, principal).await {
+        Ok(c) => c,
+        Err(PrincipalEraseError::NotDisabled) => {
+            return Err(AdminError::conflict(
+                "user_not_disabled",
+                "the user was re-enabled during the erase",
+            )
+            .with_field("username"))
+        }
+        Err(PrincipalEraseError::NotFound) => {
+            return Err(
+                AdminError::not_found(format!("no user named `{username}`")).with_field("username")
+            )
+        }
+        Err(PrincipalEraseError::Protected) => return Err(not_allowed()),
+        Err(PrincipalEraseError::Db(e)) => return Err(erase_internal(e)),
+    };
+    // One audit row per accepted request: the store wrote it iff any of its counts is non-zero.
+    if c == PrincipalEraseCounts::default() {
+        kubeclaw_store::audit::insert_audit(
+            &state.pool,
+            principal.0,
+            "admin",
+            &format!("user:{target}"),
+            "allow",
+            &format!(
+                "principal erase requested: nothing left in the store (conversations_erased={conversations_erased} \
+                 services_removed={services_removed} secrets_removed={secrets_removed})"
+            ),
+            Some("admin"),
+        )
+        .await
+        .map_err(erase_internal)?;
+    }
+    tracing::info!(admin = %principal.0, kind = "user", action = "erase", "admin user erase");
+    Ok(Json(serde_json::json!({
+        "conversations_erased": conversations_erased,
+        "native_identity_scrubbed": c.native_identity_scrubbed,
+        "schedules_removed": c.schedules_removed,
+        "tasks_scrubbed": c.tasks_scrubbed,
+        "services_removed": services_removed,
+        "secrets_removed": secrets_removed,
+        "role_bindings_removed": c.role_bindings_removed,
+    })))
+}
