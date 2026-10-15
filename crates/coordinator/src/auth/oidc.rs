@@ -142,6 +142,9 @@ pub struct OidcVerifier {
     last_keyless_refetch: std::sync::Mutex<Option<std::time::Instant>>,
     /// When a TTL refetch last failed; throttles retries during an outage.
     last_failed_refetch: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When an unknown-kid token last forced a JWKS refetch; throttles the
+    /// unauthenticated "random kid" amplification to one fetch per interval.
+    last_unknown_kid_refetch: std::sync::Mutex<Option<std::time::Instant>>,
     clock: Clock,
 }
 
@@ -214,6 +217,7 @@ impl OidcVerifier {
             refresh_lock: tokio::sync::Mutex::new(()),
             last_keyless_refetch: std::sync::Mutex::new(None),
             last_failed_refetch: std::sync::Mutex::new(None),
+            last_unknown_kid_refetch: std::sync::Mutex::new(None),
             clock: std::sync::Arc::new(std::time::Instant::now),
         }
     }
@@ -297,15 +301,29 @@ impl OidcVerifier {
     /// closed. Failed TTL refetches are throttled to one per
     /// `KEYLESS_REFETCH_MIN_INTERVAL`.
     async fn key_for(&self, kid: Option<&str>) -> Result<(Jwk, bool), OidcVerifyError> {
+        let mut fresh_miss = None;
         {
             let cached = self.jwks.read().await;
             if let Some(c) = cached.as_ref() {
                 if self.now().saturating_duration_since(c.fetched_at) < JWKS_TTL {
-                    if let Ok(jwk) = select_jwk(&c.set, kid) {
-                        return Ok((jwk.clone(), true));
+                    match select_jwk(&c.set, kid) {
+                        Ok(jwk) => return Ok((jwk.clone(), true)),
+                        Err(e) => fresh_miss = Some(e),
                     }
                 }
             }
+        }
+        // The cache is fresh but cannot resolve this kid: refetch at most once
+        // per interval. Throttled callers are refused as an unknown key here,
+        // before the lock, so they neither fetch nor queue behind a fetch.
+        if let Some(miss) = fresh_miss {
+            let now = self.now();
+            let mut last = self.last_unknown_kid_refetch.lock().unwrap();
+            if last.is_some_and(|t| now.saturating_duration_since(t) < KEYLESS_REFETCH_MIN_INTERVAL)
+            {
+                return Err(miss);
+            }
+            *last = Some(now);
         }
 
         let _flight = self.refresh_lock.lock().await;
@@ -347,10 +365,17 @@ impl OidcVerifier {
             Err(e) => match stale {
                 Some((set, age)) => {
                     *self.last_failed_refetch.lock().unwrap() = Some(self.now());
-                    tracing::warn!(
-                        cache_age_secs = age.as_secs(),
-                        "JWKS refetch failed; serving the stale key set until the hard cap"
-                    );
+                    if age < JWKS_HARD_MAX_AGE {
+                        tracing::warn!(
+                            cache_age_secs = age.as_secs(),
+                            "JWKS refetch failed; serving the stale key set until the hard cap"
+                        );
+                    } else {
+                        tracing::warn!(
+                            cache_age_secs = age.as_secs(),
+                            "JWKS refetch failed and the key set is past the hard cap; failing closed"
+                        );
+                    }
                     Self::serve_stale(&set, age, kid)
                 }
                 None => Err(e),
@@ -1000,5 +1025,86 @@ mod tests {
         clock.advance(MIN * 2);
         v.verify(&token_for(&key, "k1")).await.unwrap();
         assert_eq!(fetches(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn random_kids_cause_one_fetch_per_interval_and_are_refused_as_unknown() {
+        let (server, v, clock, key) = fixture().await;
+        v.verify(&token_for(&key, "k1")).await.unwrap();
+        assert_eq!(fetches(&server).await, 1);
+        let stranger = rsa_key();
+        for i in 0..10 {
+            let err = v
+                .verify(&token_for(&stranger, &format!("rand-{i}")))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, OidcVerifyError::Invalid(_)),
+                "not an outage: {err:?}"
+            );
+        }
+        assert_eq!(fetches(&server).await, 2, "ten random kids cost one fetch");
+        clock.advance(KEYLESS_REFETCH_MIN_INTERVAL);
+        assert!(v.verify(&token_for(&stranger, "rand-x")).await.is_err());
+        assert_eq!(
+            fetches(&server).await,
+            3,
+            "a further unknown kid fetches after the interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotated_kid_is_picked_up_by_the_first_unknown_kid_fetch() {
+        let (server, v, clock, key) = fixture().await;
+        v.verify(&token_for(&key, "k1")).await.unwrap();
+        let newer = rsa_key();
+        serve(
+            &server,
+            200,
+            vec![rsa_jwk(&newer, Some("k2"), Some("RS256"))],
+        )
+        .await;
+        v.verify(&token_for(&newer, "k2")).await.unwrap();
+        // Rotating again inside the window waits for the throttle, then works.
+        let third = rsa_key();
+        serve(
+            &server,
+            200,
+            vec![rsa_jwk(&third, Some("k3"), Some("RS256"))],
+        )
+        .await;
+        assert!(v.verify(&token_for(&third, "k3")).await.is_err());
+        clock.advance(KEYLESS_REFETCH_MIN_INTERVAL);
+        v.verify(&token_for(&third, "k3")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_known_kid_does_not_wait_behind_an_in_flight_unknown_kid_fetch() {
+        let (server, v, _clock, key) = fixture().await;
+        let v = Arc::new(v);
+        let known = token_for(&key, "k1");
+        v.verify(&known).await.unwrap();
+        // Make the JWKS endpoint slow, then start an unknown-kid fetch.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(3))
+                    .set_body_json(
+                        serde_json::json!({ "keys": [rsa_jwk(&key, Some("k1"), Some("RS256"))] }),
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let stranger = token_for(&rsa_key(), "nope");
+        let v2 = v.clone();
+        let slow = tokio::spawn(async move { v2.verify(&stranger).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(300)).await; // let the fetch start
+        tokio::time::timeout(Duration::from_millis(1000), v.verify(&known))
+            .await
+            .expect("known-kid verification must not queue behind the slow fetch")
+            .unwrap();
+        assert!(slow.await.unwrap().is_err());
     }
 }
