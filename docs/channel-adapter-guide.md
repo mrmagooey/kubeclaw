@@ -292,7 +292,7 @@ costs the coordinator nothing.
 |---|---|
 | `201` | stored; JSON `{uri, mime, size, sha256}` (`mime` is the normalised type) |
 | `400` | the request body could not be read (interrupted or malformed). Retry once; if it repeats, the client is sending a bad body |
-| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance. Re-read your credential (it may have been rotated, section 16); do not retry with the same one |
+| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
 | `408` | the 120 second timeout. Retry once; split or shrink the upload on a slow link |
 | `413` | the body is over 5 MiB. Tell the user the file is too large; do not retry |
 | `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
