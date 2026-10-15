@@ -750,3 +750,99 @@ async fn every_accepted_erase_writes_exactly_one_audit_row_even_when_nothing_was
         "one row, not the store's plus the route's"
     );
 }
+
+#[tokio::test]
+async fn a_busy_owned_conversation_is_409_and_a_rerun_completes_with_one_more_audit_row() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim", "correct-horse-battery-321").await;
+    let owned = conv(&pool, "r-busy", Some(victim)).await;
+    sqlx::query("INSERT INTO schedule (principal, channel_instance_id, conversation_ref, payload, trigger_kind, cron_expr, next_fire_at) VALUES ($1, 'c1', 'r-busy', 'p', 'cron', '* * * * *', now() + interval '1 day')")
+        .bind(victim.0).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO secret_meta (owner_user_id, key, mode, version, updated_by) VALUES ($1, 'stray', 'managed', 1, 'test')")
+        .bind(victim.0).execute(&pool).await.unwrap();
+    set_status(&pool, "victim", "disabled").await;
+    let turns = Arc::new(TurnControl::default());
+    // a turn of ANOTHER principal holds the slot and never yields it
+    let Entered::Running(held) = turns.enter(
+        SlotKey::new("c1", "r-busy"),
+        Admission {
+            turn_id: "t-stuck".into(),
+            owner: Owner::new(PrincipalId(Uuid::new_v4()), ""),
+            idempotency_key: None,
+        },
+    ) else {
+        panic!("running")
+    };
+    let writer = Arc::new(FakeSecretWriter::new());
+    writer.seed(Some(victim.0), "stray", "v", None);
+    let addr = spawn_admin_with(
+        pool.clone(),
+        turns,
+        Duration::from_millis(250),
+        writer.clone(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let audit = |who: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM authz_audit WHERE resource = $1 AND verb = 'admin'",
+            )
+            .bind(format!("user:{who}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let r = erase(&client, addr, &token, "victim").await;
+    assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["code"],
+        "conversation_busy"
+    );
+    assert_eq!(
+        n(
+            &pool,
+            "SELECT count(*) FROM conversation WHERE id = $1",
+            owned
+        )
+        .await,
+        1,
+        "the busy conversation is untouched"
+    );
+    assert_eq!(
+        n(
+            &pool,
+            "SELECT count(*) FROM schedule WHERE principal = $1",
+            victim.0
+        )
+        .await,
+        1,
+        "later steps have not run"
+    );
+    assert_eq!(audit(victim.0).await, 0);
+
+    drop(held);
+    let r = erase(&client, addr, &token, "victim").await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert_eq!(r.json::<Value>().await.unwrap()["conversations_erased"], 1);
+    assert_eq!(
+        n(
+            &pool,
+            "SELECT count(*) FROM conversation WHERE id = $1",
+            owned
+        )
+        .await,
+        0
+    );
+    assert!(!writer.contains(Some(victim.0), "stray"));
+    assert_eq!(
+        audit(victim.0).await,
+        1,
+        "exactly one row for the completed erase"
+    );
+}

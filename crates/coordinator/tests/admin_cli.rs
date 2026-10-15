@@ -2532,3 +2532,44 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
     assert!(!again.status_ok);
     assert!(again.stderr.contains("no conversation"), "{}", again.stderr);
 }
+
+/// `kubeclaw-admin user erase` (S1.6/S1.7) through the real binary and route: refused on an active user, succeeds
+/// after `user disable` and prints the counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_erase_is_refused_until_disabled_then_prints_the_counts() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "cli-erase-root", "correct horse battery root").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_local_user(&pool, "cli-erase-target", "correct horse battery target").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &["--url", &url, "login", "--username", "cli-erase-root", "--password-stdin"],
+        Some("correct horse battery root\n"),
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout.trim().to_string();
+
+    let refused = run_cli(
+        &["--url", &url, "user", "erase", "cli-erase-target", "--token", &token],
+        None,
+    );
+    assert!(!refused.status_ok, "an active user must not be erasable");
+    assert!(refused.stderr.to_lowercase().contains("disable"), "{}", refused.stderr);
+
+    let disable = run_cli(
+        &["--url", &url, "user", "disable", "cli-erase-target", "--token", &token],
+        None,
+    );
+    assert!(disable.status_ok, "{}", disable.stderr);
+    let erased = run_cli(
+        &["--url", &url, "user", "erase", "cli-erase-target", "--token", &token],
+        None,
+    );
+    assert!(erased.status_ok, "{}", erased.stderr);
+    assert!(
+        erased.stdout.contains("conversations_erased") && erased.stdout.contains("services_removed"),
+        "{}",
+        erased.stdout
+    );
+}
