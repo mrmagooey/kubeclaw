@@ -1101,7 +1101,15 @@ fn conversation_ls_query(
 
 /// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`.
 fn render_conversation_rows(items: &serde_json::Value) -> String {
-    let field = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("-").to_string();
+    // Adapter-supplied text: drop control characters (same scheme as `server_error`) so it cannot
+    // break the columns or inject terminal escapes.
+    let field = |v: &serde_json::Value, k: &str| {
+        v[k].as_str()
+            .unwrap_or("-")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+    };
     items
         .as_array()
         .map(Vec::as_slice)
@@ -4443,6 +4451,15 @@ mod tests {
     fn conversation_rows_render_dash_for_a_missing_owner() {
         let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t"}]);
         assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt");
+    }
+
+    #[test]
+    fn conversation_rows_strip_control_characters_from_adapter_text() {
+        let items = serde_json::json!([{"id":"i","instance":"web","ref":"a\tb\nc\u{1b}[31mx","owner":"o\r","created_at":"t"}]);
+        let out = render_conversation_rows(&items);
+        assert_eq!(out, "i\tweb\tabc[31mx\to\tt");
+        assert_eq!(out.lines().count(), 1);
+        assert!(!out.contains('\u{1b}'));
     }
 
     #[test]

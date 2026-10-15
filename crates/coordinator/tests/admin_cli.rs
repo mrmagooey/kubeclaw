@@ -2481,6 +2481,10 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
         .unwrap()
         .0
         .to_string();
+    let odd_ref = "a/b?c d\u{e9}&x=1";
+    kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan-c", odd_ref)
+        .await
+        .unwrap();
     let addr = common::spawn_admin_server(pool.clone()).await;
     let url = format!("http://{addr}");
     let login = run_cli(
@@ -2489,6 +2493,12 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
     );
     assert!(login.status_ok, "{}", login.stderr);
     let token = login.stdout;
+    let by_ref = run_cli(
+        &["--url", &url, "conversation", "ls", "--ref", odd_ref, "--token", &token],
+        None,
+    );
+    assert!(by_ref.status_ok, "{}", by_ref.stderr);
+    assert!(by_ref.stdout.contains(odd_ref) && !by_ref.stdout.contains("legacy-1"), "{}", by_ref.stdout);
     let ls = run_cli(
         &["--url", &url, "conversation", "ls", "--unowned", "--token", &token],
         None,
