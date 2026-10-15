@@ -14,6 +14,10 @@
 #   kubectl -n $NS wait --for=condition=complete job/kubeclaw-netpol-probe --timeout=300s
 #   kubectl -n $NS logs job/kubeclaw-netpol-probe
 #   kubectl -n $NS delete -f $F; kubectl -n $NS delete configmap kubeclaw-netpol-probe-control
+# If the control Pod ends Failed (some control FAILed), still create the ConfigMap from its log: the dependent probes then SKIP.
+# If the ConfigMap is missing altogether, the Job waits ~2 minutes for it before emitting SKIPs. Both pods satisfy the
+# `restricted` Pod Security Standard (non-root uid 100, no privilege escalation, all capabilities dropped, RuntimeDefault
+# seccomp); the probes (nc, nslookup, curl) need no capability.
 # (A control that FAILs, e.g. the Pod could not run, leaves the Job's dependent probes at SKIP.) Every probe prints `PASS`,
 # `FAIL` or `SKIP`; the Job and the control exit non-zero on any FAIL (SKIP is not a failure but is not a pass: read the log).
 #
@@ -50,9 +54,16 @@ spec:
   restartPolicy: Never
   automountServiceAccountToken: false
   activeDeadlineSeconds: 180
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100   # the curl image's own user
+    seccompProfile: {type: RuntimeDefault}
   containers:
     - name: probe
       image: curlimages/curl:8.10.1
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
       env:
         - name: NS
           valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
@@ -63,7 +74,7 @@ spec:
           fails=0
           report() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; fails=$((fails+1)); fi; }
           reach() { nc -z -w 3 "$1" "$2" >/dev/null 2>&1; }
-          resolves() { out=$(nslookup "$1" "$2" 2>&1) && echo "$out" | grep -q '^Name:'; }
+          resolves() { out=$(timeout 5 nslookup "$1" "$2" 2>&1) && echo "$out" | grep -q '^Name:'; }
           allowed() { n=$1; shift; "$@"; report "$n" $?; }
           kube_dns=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf)
           echo "KUBE_DNS_IP=$kube_dns"
@@ -92,6 +103,10 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100   # the curl image's own user
+        seccompProfile: {type: RuntimeDefault}
       # Same DNS wiring as a real tool/channel pod (restricted DNS only). The ONLY place this address is defined.
       dnsPolicy: None
       dnsConfig:
@@ -104,6 +119,9 @@ spec:
       containers:
         - name: probe
           image: curlimages/curl:8.10.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: control, mountPath: /control, readOnly: true}
           env:
@@ -120,7 +138,7 @@ spec:
               }
               reach() { nc -z -w 3 "$1" "$2" >/dev/null 2>&1; }
               resolves() { # resolves <name> <server>
-                out=$(nslookup "$1" "$2" 2>&1) && echo "$out" | grep -q '^Name:'
+                out=$(timeout 5 nslookup "$1" "$2" 2>&1) && echo "$out" | grep -q '^Name:'
               }
               allowed() { n=$1; shift; "$@"; report "$n" $?; }
               # denied <name> <control> <cmd...>: PASS only if the control PASSed AND the command failed.

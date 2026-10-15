@@ -1,5 +1,5 @@
 //! #87 e2e: `deploy/reference/netpol-probe.yaml` is true on a cluster that enforces NetworkPolicy. The T1 Job must
-//! succeed (every allowed probe connects, every denied probe is refused) and the label-less control pod must reach the
+//! succeed (every allowed probe connects, every denied probe is refused) and the control pod (no workload labels; it carries kubeclaw.io/admin-client deliberately so the coordinator admits it to 9002) must reach the
 //! coordinator admin port 9002 that the T1 Job is denied -- proving the denials come from policy enforcement and not from
 //! a dead network. Applies into the e2e namespace and deletes both afterwards.
 mod support;
