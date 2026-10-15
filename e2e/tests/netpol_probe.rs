@@ -11,9 +11,10 @@ use support::{ensure_control_plane, kubectl, kubectl_apply, kubectl_cmd, NAMESPA
 
 const JOB: &str = "kubeclaw-netpol-probe";
 const CONTROL: &str = "kubeclaw-netpol-probe-control";
+const CONFIGMAP: &str = "kubeclaw-netpol-probe-control";
 
 fn cleanup() {
-    for (kind, name) in [("job", JOB), ("pod", CONTROL)] {
+    for (kind, name) in [("job", JOB), ("pod", CONTROL), ("configmap", CONFIGMAP)] {
         let _ = kubectl_cmd()
             .args([
                 "delete",
@@ -60,35 +61,10 @@ fn netpol_probe_expected_results_hold_on_an_enforcing_cluster() -> Result<()> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../deploy/reference/netpol-probe.yaml"),
     )?;
-    kubectl_apply(&manifest)?;
-
-    wait("probe job", || {
-        let s = kubectl(&[
-            "-n",
-            NAMESPACE,
-            "get",
-            "job",
-            JOB,
-            "-o",
-            "jsonpath={.status.succeeded}/{.status.failed}",
-        ])?;
-        Ok(if s.starts_with("1/") {
-            Some(true)
-        } else if s.ends_with("/1") {
-            Some(false)
-        } else {
-            None
-        })
-    })
-    .map_err(|e| {
-        let logs = kubectl(&["-n", NAMESPACE, "logs", &format!("job/{JOB}")]).unwrap_or_default();
-        anyhow::anyhow!("{e}: {logs}")
-    })?;
-    let job_logs = kubectl(&["-n", NAMESPACE, "logs", &format!("job/{JOB}")])?;
-    assert!(!job_logs.contains("FAIL "), "{job_logs}");
-    assert!(job_logs.contains("PASS coordinator-9002"), "{job_logs}");
-    assert!(job_logs.contains("SUMMARY failures=0"), "{job_logs}");
-
+    // Phase 1: the control pod; phase 2: its log handed to the T1 Job (see the file header).
+    let docs: Vec<&str> = manifest.split("\n---\n").collect();
+    assert_eq!(docs.len(), 2, "control Pod then Job");
+    kubectl_apply(docs[0])?;
     wait("control pod", || {
         let p = kubectl(&[
             "-n",
@@ -115,5 +91,63 @@ fn netpol_probe_expected_results_hold_on_an_enforcing_cluster() -> Result<()> {
         "{control_logs}"
     );
     assert!(!control_logs.contains("FAIL "), "{control_logs}");
+    let cm = serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": CONFIGMAP}, "data": {"log": control_logs},
+    });
+    kubectl_apply(&cm.to_string())?;
+    kubectl_apply(docs[1])?;
+
+    wait("probe job", || {
+        let s = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "job",
+            JOB,
+            "-o",
+            "jsonpath={.status.succeeded}/{.status.failed}",
+        ])?;
+        Ok(if s.starts_with("1/") {
+            Some(true)
+        } else if s.ends_with("/1") {
+            Some(false)
+        } else {
+            None
+        })
+    })
+    .map_err(|e| {
+        let logs = kubectl(&["-n", NAMESPACE, "logs", &format!("job/{JOB}")]).unwrap_or_default();
+        anyhow::anyhow!("{e}: {logs}")
+    })?;
+    let job_logs = kubectl(&["-n", NAMESPACE, "logs", &format!("job/{JOB}")])?;
+    assert!(!job_logs.contains("FAIL "), "{job_logs}");
+    assert!(job_logs.contains("SUMMARY failures=0"), "{job_logs}");
+    // Every expected probe must be present and PASS. SKIP is allowed ONLY for the two external probes, and only when the
+    // control itself had no internet; a probe missing from the output fails the test.
+    let no_internet = control_logs.contains("SKIP control-external-ip");
+    for name in [
+        "broker-8443",
+        "restricted-dns",
+        "coordinator-9000",
+        "coordinator-9001",
+        "coordinator-9002",
+        "coordinator-9003",
+        "broker-8444",
+        "postgres-5432",
+        "external-ip",
+        "kube-dns",
+        "internet",
+    ] {
+        let pass = job_logs.lines().any(|l| l == format!("PASS {name}"));
+        let skip = job_logs
+            .lines()
+            .any(|l| l.starts_with(&format!("SKIP {name} (")));
+        let may_skip = no_internet && (name == "external-ip" || name == "internet");
+        assert!(
+            pass || (skip && may_skip),
+            "probe {name} neither PASSed nor was an allowed SKIP: {job_logs}"
+        );
+    }
     Ok(())
 }
