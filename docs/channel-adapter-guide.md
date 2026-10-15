@@ -54,6 +54,22 @@ users tool access.
   conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
   quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
 
+### What an adapter may hold, and may serve
+
+- **An adapter may serve its own user-facing UI.** "No web UI" in the architecture spec is about the coordinator's own
+  administration surface, not about channels.
+- **An adapter may hold user-level material**: users' ID tokens, refresh tokens, its own session state and a cache of
+  conversation history (the coordinator remains the record: read it with `History`; keep a cache on an adapter-local volume, since a
+  database of your own is not reachable under T1 egress, see INSTALL, "Where adapter state belongs").
+- **An adapter must never hold a long-lived platform secret**: the OIDC client secret, LLM or API keys, or any credential the
+  broker injects. Those stay with the broker. `reference/channel-web` sends its token exchange through the broker, which stamps
+  the `client_secret` in (`exchange_code_for_id_token` in `reference/channel-web/src/main.rs`); the process never reads it.
+- **T1 (the channel trust tier in the architecture spec) means "no platform secret in the pod", not "no user data".** Holding user tokens and history does not change an adapter's tier.
+- **If you hold user material you must**: encrypt refresh tokens at rest; erase any conversation history you cache when that
+  conversation is deleted, and call `DeleteConversation` so the coordinator's copy goes too (section 15, "Deleting a conversation",
+  which also describes retention); send a user's ID token only to the coordinator, in `Inbound.signed_payload`; and send a refresh
+  token only to the IdP's token endpoint, through the broker. See also [`oidc_jwt` channels](#oidc_jwt-channels).
+
 ## 1. What an adapter is
 
 A process that dials the coordinator's `ChannelService.Session` gRPC stream,

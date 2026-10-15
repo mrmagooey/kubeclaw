@@ -1,5 +1,5 @@
 # The M2c web channel adapter (reference/channel-web), Task 7. T1 per the
-# architecture spec's trust-tier table: holds nothing plaintext (brokered),
+# architecture spec's trust-tier table: holds no platform secret (brokered; user tokens/history are allowed, #81),
 # egress broker + coordinator only, no ingress at all -- the channel dials
 # the coordinator (spec S6.1), the coordinator never dials it.
 #

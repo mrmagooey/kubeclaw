@@ -40,6 +40,10 @@ One namespace per install. Five pod classes:
 | — | `broker` | none | **every plaintext secret** | catalogued upstreams only |
 | — | `postgres` | none | state | none |
 
+> Note (2026-10-15, #81): "nothing (brokered)" means no platform secret (client secret, LLM/API keys, broker-injected credentials). A T1
+> adapter may hold user-level material (ID and refresh tokens, session state, cached conversation history) without changing tier; see the
+> adapter guide, "What an adapter may hold, and may serve".
+
 The coordinator is the only mediator. No channel talks to a capability. No
 tool talks to a channel or to the coordinator. Capabilities are dialled by the
 coordinator and never dial out except through the broker.
@@ -638,6 +642,9 @@ built until a real workload demands it.
 
 The coordinator ships a CLI and a REST API, authenticated by OIDC or local
 accounts. **No web UI, ever, in v2.**
+
+> Note (2026-10-15, #81): this applies to the coordinator's own administration surface. A third-party channel adapter may serve its
+> own user-facing UI; see the adapter guide, "What an adapter may hold, and may serve".
 
 The install refuses to start without an admin credential configured — v1's
 "password unset ⇒ open to everyone" degenerate case does not get to exist.

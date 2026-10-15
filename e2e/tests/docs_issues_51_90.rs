@@ -148,3 +148,19 @@ fn project_state_records_accepted_risks_272_to_280() {
         ],
     );
 }
+
+#[test]
+fn channel_adapter_guide_pins_what_an_adapter_may_hold_and_serve() {
+    let doc = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions(
+        "docs/channel-adapter-guide.md",
+        &doc,
+        &[
+            "no platform secret in the pod",
+            "An adapter must never hold a long-lived platform secret",
+            "so the coordinator's copy goes too",
+            "An adapter may serve its own user-facing UI.",
+            "encrypt refresh tokens at rest",
+        ],
+    );
+}
