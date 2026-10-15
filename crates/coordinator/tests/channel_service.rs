@@ -353,11 +353,7 @@ async fn spawn_server_service_configured(
     };
     configure(&mut deps);
     let deps = Arc::new(deps);
-    let service = configure_service(ChannelServiceImpl::new(
-        registry.clone(),
-        deps.clone(),
-        sink,
-    ));
+    let service = configure_service(ChannelServiceImpl::new(registry.clone(), deps.clone(), sink));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind an ephemeral loopback port");
@@ -2104,14 +2100,7 @@ async fn a_pre_turn_failure_releases_the_dedupe_key_so_redelivery_succeeds() {
     assert!(poisoned.text.is_empty(), "the turn must never have run");
 
     assert!(
-        !inbound_seen_row_exists(
-            &pool,
-            "chan-release-conv",
-            "poison-conv-ref",
-            "alice-native",
-            "pre-turn-key"
-        )
-        .await,
+        !inbound_seen_row_exists(&pool, "chan-release-conv", "poison-conv-ref", "alice-native", "pre-turn-key").await,
         "a pre-turn failure must release its dedupe key, not leave it burned"
     );
     assert_eq!(
@@ -2184,14 +2173,7 @@ async fn a_turn_that_errors_never_releases_its_dedupe_key() {
     assert_eq!(err.message, kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE);
 
     assert!(
-        inbound_seen_row_exists(
-            &pool,
-            "chan-turn-error-key",
-            "conv-turn-err",
-            "alice-native",
-            "turn-err-key"
-        )
-        .await,
+        inbound_seen_row_exists(&pool, "chan-turn-error-key", "conv-turn-err", "alice-native", "turn-err-key").await,
         "a turn that started must never have its dedupe key released, even though it errored"
     );
 
@@ -2928,10 +2910,7 @@ async fn cancel_ends_only_the_owners_turns_a_stranger_gets_nothing_to_cancel_and
     // Alice's keys are recorded (a replay is dropped). (b2's own key is deliberately not
     // asserted here: it is recorded the moment b2 is promoted, which races this line.)
     for k in ["m1", "m2", "m3"] {
-        assert!(
-            inbound_seen_row_exists(&pool, "chan-cx", "conv", "alice-native", k).await,
-            "{k}"
-        );
+        assert!(inbound_seen_row_exists(&pool, "chan-cx", "conv", "alice-native", k).await, "{k}");
     }
 
     // (4) The survivor RUNS (it is promoted when alice's running turn is cleaned up) and finishes.
@@ -4185,13 +4164,7 @@ async fn delete_conversation_removes_the_transcript_and_a_second_call_is_not_fou
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-d", "cred-d").await;
     seed_transcript(&pool, "chan-d", "room-1", 2).await;
-    let (_r, addr) = spawn_server(
-        pool.clone(),
-        FakeLlm::scripted(vec![]),
-        HashMap::new(),
-        None,
-    )
-    .await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
     let mut client = history_client(addr).await;
     client
         .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
@@ -4199,13 +4172,7 @@ async fn delete_conversation_removes_the_transcript_and_a_second_call_is_not_fou
         .unwrap();
     assert_eq!(
         client
-            .history(history_request(
-                Some("chan-d"),
-                Some("cred-d"),
-                "room-1",
-                "",
-                0
-            ))
+            .history(history_request(Some("chan-d"), Some("cred-d"), "room-1", "", 0))
             .await
             .unwrap_err()
             .code(),
@@ -4227,13 +4194,7 @@ async fn delete_conversation_requires_the_instance_and_a_matching_credential_and
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-d", "cred-d").await;
     seed_transcript(&pool, "chan-d", "room-1", 1).await;
-    let (_r, addr) = spawn_server(
-        pool.clone(),
-        FakeLlm::scripted(vec![]),
-        HashMap::new(),
-        None,
-    )
-    .await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
     let mut client = history_client(addr).await;
     for (i, c) in [
         (None, Some("cred-d")),
@@ -4260,19 +4221,12 @@ async fn delete_conversation_requires_the_instance_and_a_matching_credential_and
 }
 
 #[tokio::test]
-async fn deleting_another_instances_or_an_unknown_conversation_is_the_same_not_found_and_touches_nothing(
-) {
+async fn deleting_another_instances_or_an_unknown_conversation_is_the_same_not_found_and_touches_nothing() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-a", "cred-a").await;
     insert_channel(&pool, "chan-b", "cred-b").await;
     seed_transcript(&pool, "chan-b", "shared-ref", 1).await;
-    let (_r, addr) = spawn_server(
-        pool.clone(),
-        FakeLlm::scripted(vec![]),
-        HashMap::new(),
-        None,
-    )
-    .await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
     let mut client = history_client(addr).await;
     let cross = client
         .delete_conversation(delete_request(Some("chan-a"), Some("cred-a"), "shared-ref"))
@@ -4298,13 +4252,8 @@ async fn a_running_turn_is_cancelled_and_the_delete_proceeds_once_it_releases_th
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-d", "cred-d").await;
     seed_transcript(&pool, "chan-d", "room-1", 1).await;
-    let (deps, _r, addr) = spawn_server_with(
-        pool.clone(),
-        Arc::new(FakeLlm::scripted(vec![])),
-        HashMap::new(),
-        None,
-    )
-    .await;
+    let (deps, _r, addr) =
+        spawn_server_with(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), HashMap::new(), None).await;
     let key = SlotKey::new("chan-d", "room-1");
     let Entered::Running(guard) = deps.turn_control.enter(key, slot_adm("t-running")) else {
         panic!("idle key")
@@ -4338,16 +4287,10 @@ async fn a_queued_message_is_cancelled_and_does_not_recreate_the_conversation() 
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-d", "cred-d").await;
     seed_transcript(&pool, "chan-d", "room-1", 1).await;
-    let (deps, _r, addr) = spawn_server_with(
-        pool.clone(),
-        Arc::new(FakeLlm::scripted(vec![])),
-        HashMap::new(),
-        None,
-    )
-    .await;
+    let (deps, _r, addr) =
+        spawn_server_with(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), HashMap::new(), None).await;
     let key = SlotKey::new("chan-d", "room-1");
-    let Entered::Running(guard) = deps.turn_control.enter(key.clone(), slot_adm("t-running"))
-    else {
+    let Entered::Running(guard) = deps.turn_control.enter(key.clone(), slot_adm("t-running")) else {
         panic!()
     };
     let token = deps.turn_control.running_token("t-running").unwrap();
@@ -4415,13 +4358,7 @@ async fn an_inbound_after_the_delete_creates_a_fresh_conversation_with_an_empty_
             .fetch_one(&pool)
             .await
             .unwrap();
-    let (_r, addr) = spawn_server(
-        pool.clone(),
-        FakeLlm::scripted(vec![]),
-        HashMap::new(),
-        None,
-    )
-    .await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
     let mut client = history_client(addr).await;
     client
         .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
@@ -4435,13 +4372,7 @@ async fn an_inbound_after_the_delete_creates_a_fresh_conversation_with_an_empty_
             .unwrap();
     assert_ne!(old, fresh);
     let h = client
-        .history(history_request(
-            Some("chan-d"),
-            Some("cred-d"),
-            "room-1",
-            "",
-            0,
-        ))
+        .history(history_request(Some("chan-d"), Some("cred-d"), "room-1", "", 0))
         .await
         .unwrap()
         .into_inner();
@@ -4455,8 +4386,7 @@ async fn an_inbound_after_the_delete_creates_a_fresh_conversation_with_an_empty_
 /// Real frames: a running turn and a queued one are both ended `turn_cancelled` by a delete, nothing recreates the
 /// conversation, and each cancel is audited as a channel cancel (principal NULL, verb invoke, reason names the instance).
 #[tokio::test]
-async fn a_running_and_a_queued_inbound_frame_get_turn_cancelled_when_their_conversation_is_deleted(
-) {
+async fn a_running_and_a_queued_inbound_frame_get_turn_cancelled_when_their_conversation_is_deleted() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-d", "cred-d").await;
     link_identity_with_grants(&pool, "chan-d", "alice-native", &[]).await;
@@ -4471,11 +4401,7 @@ async fn a_running_and_a_queued_inbound_frame_get_turn_cancelled_when_their_conv
             assert_eq!(started.recv().await, Some(1), "m1 is inside the LLM call");
         }
     }
-    assert_eq!(
-        deps.turn_control.snapshot().len(),
-        2,
-        "m1 running, m2 queued"
-    );
+    assert_eq!(deps.turn_control.snapshot().len(), 2, "m1 running, m2 queued");
     history_client(addr)
         .await
         .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
@@ -4483,10 +4409,7 @@ async fn a_running_and_a_queued_inbound_frame_get_turn_cancelled_when_their_conv
         .unwrap();
     let (_, ends) = collect(&mut stream, 0, 2).await;
     for id in &turn_ids {
-        let end = ends
-            .iter()
-            .find(|e| &e.turn_id == id)
-            .expect("an End per turn");
+        let end = ends.iter().find(|e| &e.turn_id == id).expect("an End per turn");
         assert_eq!(coded(end).0, TURN_CANCELLED_CODE);
     }
     assert_eq!(conversation_count(&pool, "chan-d", "room-1").await, 0);
@@ -4835,37 +4758,19 @@ async fn a_disabled_linked_principal_is_refused_on_a_none_channel() {
     let (_deps, _registry, addr) =
         spawn_server_with(pool.clone(), llm.clone(), HashMap::new(), None).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-dis-none", "cred").await;
-    let first =
-        send_inbound_and_await_end(&tx, &mut stream, test_inbound("u-dis", Vec::new())).await;
-    assert!(
-        first.error.is_none(),
-        "control: an active linked principal runs: {:?}",
-        first.error
-    );
+    let first = send_inbound_and_await_end(&tx, &mut stream, test_inbound("u-dis", Vec::new())).await;
+    assert!(first.error.is_none(), "control: an active linked principal runs: {:?}", first.error);
     assert_eq!(first.text, "MODEL REPLY");
     let after_control = llm.requests().len();
     disable(&pool, user).await;
     let mut again = test_inbound("u-dis", Vec::new());
     again.idempotency_key = "k2".into();
     let end = send_inbound_and_await_end(&tx, &mut stream, again).await;
-    let refusal = end
-        .error
-        .as_ref()
-        .expect("a disabled principal must be refused");
-    assert_eq!(
-        refusal.code, "turn_error",
-        "run_turn_body's PrincipalDisabled refusal code"
-    );
-    assert_eq!(
-        refusal.message,
-        kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE
-    );
+    let refusal = end.error.as_ref().expect("a disabled principal must be refused");
+    assert_eq!(refusal.code, "turn_error", "run_turn_body's PrincipalDisabled refusal code");
+    assert_eq!(refusal.message, kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE);
     assert!(end.text.is_empty(), "the model must not have run");
-    assert_eq!(
-        llm.requests().len(),
-        after_control,
-        "the model saw nothing beyond the control turn"
-    );
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }
 
 /// S1.0: a disabled `oidc_jwt` principal is refused with `identity_invalid` (channel/mod.rs "resolved principal is disabled").
@@ -4891,34 +4796,18 @@ async fn a_disabled_oidc_principal_is_refused_with_identity_invalid() {
         spawn_server_with(pool.clone(), llm.clone(), HashMap::new(), Some(verifier)).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-dis-oidc", "cred").await;
     let token = oidc_sign(&private, "kid-a", &oidc_good_claims("dis-sub"));
-    let first =
-        send_inbound_and_await_end(&tx, &mut stream, test_inbound("x", token.into_bytes())).await;
-    assert!(
-        first.error.is_none(),
-        "control: first turn runs: {:?}",
-        first.error
-    );
-    let uid: uuid::Uuid =
-        sqlx::query_scalar("SELECT user_id FROM identity WHERE subject = 'dis-sub'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let first = send_inbound_and_await_end(&tx, &mut stream, test_inbound("x", token.into_bytes())).await;
+    assert!(first.error.is_none(), "control: first turn runs: {:?}", first.error);
+    let uid: uuid::Uuid = sqlx::query_scalar("SELECT user_id FROM identity WHERE subject = 'dis-sub'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let after_control = llm.requests().len();
     disable(&pool, uid).await;
-    let mut again = test_inbound(
-        "x",
-        oidc_sign(&private, "kid-a", &oidc_good_claims("dis-sub")).into_bytes(),
-    );
+    let mut again = test_inbound("x", oidc_sign(&private, "kid-a", &oidc_good_claims("dis-sub")).into_bytes());
     again.idempotency_key = "k2".into();
     let end = send_inbound_and_await_end(&tx, &mut stream, again).await;
-    assert_eq!(
-        end.error.as_ref().map(|e| e.code.as_str()),
-        Some("identity_invalid")
-    );
+    assert_eq!(end.error.as_ref().map(|e| e.code.as_str()), Some("identity_invalid"));
     assert!(end.text.is_empty());
-    assert_eq!(
-        llm.requests().len(),
-        after_control,
-        "the model saw nothing beyond the control turn"
-    );
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }

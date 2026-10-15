@@ -1445,24 +1445,11 @@ async fn a_disabled_linked_signed_webhook_sender_is_refused() {
         None,
     );
     let end = send_inbound_and_await_end(&tx, &mut stream, again.inbound).await;
-    let refusal = end
-        .error
-        .as_ref()
-        .expect("a disabled principal must be refused");
-    assert_eq!(
-        refusal.code, "turn_error",
-        "run_turn_body's PrincipalDisabled refusal code"
-    );
-    assert_eq!(
-        refusal.message,
-        kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE
-    );
+    let refusal = end.error.as_ref().expect("a disabled principal must be refused");
+    assert_eq!(refusal.code, "turn_error", "run_turn_body's PrincipalDisabled refusal code");
+    assert_eq!(refusal.message, kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE);
     assert!(end.text.is_empty(), "the model must not have run");
-    assert_eq!(
-        llm.requests().len(),
-        after_control,
-        "the model saw nothing beyond the control turn"
-    );
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }
 
 /// Two identical scripted replies so a wrongly admitted post-disable turn gets a reply instead of an exhausted script.

@@ -875,24 +875,11 @@ async fn a_disabled_linked_mxid_is_refused() {
     let end =
         send_inbound_and_await_end(&tx, &mut stream, matrix_inbound("$event-disabled-2", "k2"))
             .await;
-    let refusal = end
-        .error
-        .as_ref()
-        .expect("a disabled principal must be refused");
-    assert_eq!(
-        refusal.code, "turn_error",
-        "run_turn_body's PrincipalDisabled refusal code"
-    );
-    assert_eq!(
-        refusal.message,
-        kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE
-    );
+    let refusal = end.error.as_ref().expect("a disabled principal must be refused");
+    assert_eq!(refusal.code, "turn_error", "run_turn_body's PrincipalDisabled refusal code");
+    assert_eq!(refusal.message, kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE);
     assert!(end.text.is_empty(), "the model must not have run");
-    assert_eq!(
-        llm.requests().len(),
-        after_control,
-        "the model saw nothing beyond the control turn"
-    );
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }
 
 /// Lets a test keep a handle on the `FakeLlm` it hands to `spawn_server`, to inspect the requests it received.
