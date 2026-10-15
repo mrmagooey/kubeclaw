@@ -66,9 +66,46 @@ fn seed_fixture_allowed() -> bool {
     std::env::var("KUBECLAW_ALLOW_SEED_FIXTURE").as_deref() == Ok("1")
 }
 
+/// ANSI colour escapes only when stdout is a terminal. In a container stdout is a pipe, and
+/// escapes mid-line (`principal_id\e[0m\e[2m=\e[0m<uuid>`) break `kubectl logs | grep key=value`.
+fn log_ansi(stdout_is_tty: bool) -> bool {
+    stdout_is_tty
+}
+
+/// Equivalent to `tracing_subscriber::fmt::init()` for this crate's feature set (no `env-filter`:
+/// `RUST_LOG` is parsed as `Targets`, an unset or invalid value falls back to the default max level),
+/// except that ANSI follows [`log_ansi`] instead of being always on.
+fn init_tracing() {
+    use std::io::IsTerminal;
+    use tracing_subscriber::{
+        filter::{LevelFilter, Targets},
+        layer::SubscriberExt,
+        util::SubscriberInitExt,
+    };
+    let targets = match std::env::var("RUST_LOG") {
+        Ok(var) => var
+            .parse::<Targets>()
+            .map_err(|e| eprintln!("Ignoring `RUST_LOG={var:?}`: {e}"))
+            .unwrap_or_default(),
+        Err(std::env::VarError::NotPresent) => {
+            Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL)
+        }
+        Err(e) => {
+            eprintln!("Ignoring `RUST_LOG`: {e}");
+            Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL)
+        }
+    };
+    tracing_subscriber::fmt()
+        .with_ansi(log_ansi(std::io::stdout().is_terminal()))
+        .with_max_level(LevelFilter::TRACE)
+        .finish()
+        .with(targets)
+        .init();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    init_tracing();
 
     // Pin the process-default rustls CryptoProvider to ring. A production
     // `-p` build links ring only (guarded by
@@ -2178,6 +2215,43 @@ mod tests {
     /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in
     /// this binary touches it, so this is safe without a lock (unlike
     /// `config.rs`'s tests, which share eight vars across several tests).
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Buf {
+            self.clone()
+        }
+    }
+
+    fn logged(stdout_is_tty: bool) -> String {
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(super::log_ansi(stdout_is_tty))
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, || tracing::info!(principal_id = "p-1", "turn"));
+        let out = buf.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn logs_carry_no_ansi_escapes_unless_stdout_is_a_terminal() {
+        let piped = logged(false);
+        assert!(!piped.contains('\x1b'), "ANSI in non-TTY log: {piped:?}");
+        assert!(piped.contains("principal_id=\"p-1\"") || piped.contains("principal_id=p-1"), "{piped:?}");
+        assert!(logged(true).contains('\x1b'));
+    }
+
     #[test]
     fn seed_fixture_allowed_requires_exactly_the_opt_in_value() {
         std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
