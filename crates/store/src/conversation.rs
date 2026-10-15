@@ -7,6 +7,7 @@ use sqlx::PgPool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConversationId(pub uuid::Uuid);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRow {
     pub id: ConversationId,
     pub channel_instance: String,
@@ -137,6 +138,181 @@ pub async fn load_conversation(
     .fetch_optional(pool)
     .await?;
     Ok(id.map(ConversationId))
+}
+
+/// Outcome of [`claim_or_load`]: the conversation, or a refusal because another principal owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claimed {
+    Owned(ConversationRow),
+    NotOwned,
+}
+
+/// Atomic create-or-load that enforces ownership (spec D9). One transaction: `INSERT ... ON CONFLICT DO NOTHING
+/// RETURNING` with `owner_principal = principal` only when `claim`; if no row came back, `SELECT ... FOR SHARE` the
+/// existing row; then compare. It sets the owner ONLY on insert and never rewrites an existing row's owner. A non-NULL
+/// owner different from `principal` is `NotOwned` whether or not `claim` is set.
+pub async fn claim_or_load(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+    principal: uuid::Uuid,
+    claim: bool,
+) -> anyhow::Result<Claimed> {
+    // A concurrent erase can delete the row between our failed INSERT and our SELECT; retry the pair (bounded).
+    for _ in 0..3 {
+        let mut tx = pool.begin().await?;
+        let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
+             VALUES ($1, $2, $3) ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
+        )
+        .bind(instance)
+        .bind(conversation_ref)
+        .bind(if claim { Some(principal) } else { None })
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (id, owner) = match inserted {
+            Some(id) => (id, if claim { Some(principal) } else { None }),
+            None => {
+                let existing: Option<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
+                    "SELECT id, owner_principal FROM conversation \
+                     WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR SHARE",
+                )
+                .bind(instance)
+                .bind(conversation_ref)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match existing {
+                    Some(x) => x,
+                    None => continue, // deleted in between: try the insert again
+                }
+            }
+        };
+        tx.commit().await?;
+        return Ok(match owner {
+            Some(o) if o != principal => Claimed::NotOwned,
+            _ => Claimed::Owned(ConversationRow {
+                id: ConversationId(id),
+                channel_instance: instance.to_string(),
+                conversation_ref: conversation_ref.to_string(),
+            }),
+        });
+    }
+    anyhow::bail!("claim_or_load: the conversation kept disappearing")
+}
+
+/// Read-only owner lookup for the admission fast path. `None` = no such conversation, or a shared (NULL-owner) one.
+pub async fn conversation_owner(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<uuid::Uuid>> {
+    let owner: Option<Option<uuid::Uuid>> = sqlx::query_scalar(
+        "SELECT owner_principal FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .fetch_optional(pool)
+    .await?;
+    Ok(owner.flatten())
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationAdminRow {
+    pub id: uuid::Uuid,
+    pub instance: String,
+    pub conversation_ref: String,
+    pub owner_username: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerFilter {
+    Any,
+    None,
+    User(uuid::Uuid),
+}
+
+/// Admin listing ordered `(created_at, id)` ascending; keyset-paged by `after`. Returns up to `limit` rows.
+pub async fn list_conversations(
+    pool: &PgPool,
+    instance: Option<&str>,
+    owner: &OwnerFilter,
+    conversation_ref: Option<&str>,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ConversationAdminRow>> {
+    let (owner_null, owner_id) = match owner {
+        OwnerFilter::Any => (None, None),
+        OwnerFilter::None => (Some(true), None),
+        OwnerFilter::User(u) => (Some(false), Some(*u)),
+    };
+    let rows: Vec<(uuid::Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           WHERE ($1::text IS NULL OR c.channel_instance_id = $1)
+             AND ($2::bool IS NULL OR (c.owner_principal IS NULL) = $2)
+             AND ($3::uuid IS NULL OR c.owner_principal = $3)
+             AND ($4::text IS NULL OR c.conversation_ref = $4)
+             AND ($5::timestamptz IS NULL OR (c.created_at, c.id) > ($5, $6))
+           ORDER BY c.created_at, c.id LIMIT $7"#,
+    )
+    .bind(instance)
+    .bind(owner_null)
+    .bind(owner_id)
+    .bind(conversation_ref)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+            id,
+            instance,
+            conversation_ref,
+            owner_username,
+            created_at,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOwner {
+    Set,
+    AlreadyOwned,
+    NotFound,
+}
+
+/// Binds a NULL-owner conversation to `owner` (D16): never a transfer. Audited with the old (NULL) and new owner.
+pub async fn set_owner(pool: &PgPool, id: uuid::Uuid, owner: uuid::Uuid, actor: uuid::Uuid) -> anyhow::Result<SetOwner> {
+    let mut tx = pool.begin().await?;
+    let row: Option<Option<uuid::Uuid>> =
+        sqlx::query_scalar("SELECT owner_principal FROM conversation WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match row {
+        None => return Ok(SetOwner::NotFound),
+        Some(Some(_)) => return Ok(SetOwner::AlreadyOwned),
+        Some(None) => {}
+    }
+    sqlx::query("UPDATE conversation SET owner_principal = $2 WHERE id = $1")
+        .bind(id)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'admin', $2, 'allow', $3, 'admin', now())",
+    )
+    .bind(actor)
+    .bind(format!("conversation:{id}"))
+    .bind(format!("conversation owner set: old=NULL new={owner}"))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(SetOwner::Set)
 }
 
 /// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.

@@ -2805,3 +2805,18 @@ async fn migration_0044_indexes_serve_the_conversation_erase_match() {
         assert!(def.contains(cols), "{name}: {def}");
     }
 }
+
+#[tokio::test]
+async fn migration_0045_adds_a_nullable_owner_column_with_cascade_and_a_partial_index() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (nullable, delete_rule): (String, String) = sqlx::query_as(
+        "SELECT c.is_nullable, rc.delete_rule FROM information_schema.columns c \
+         JOIN information_schema.key_column_usage k ON k.table_name = c.table_name AND k.column_name = c.column_name \
+         JOIN information_schema.referential_constraints rc ON rc.constraint_name = k.constraint_name \
+         WHERE c.table_name = 'conversation' AND c.column_name = 'owner_principal'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!((nullable.as_str(), delete_rule.as_str()), ("YES", "CASCADE"));
+    let def: String = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = 'conversation_owner_idx'")
+        .fetch_one(&pool).await.unwrap();
+    assert!(def.contains("owner_principal IS NOT NULL"), "{def}");
+}
