@@ -1818,8 +1818,8 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   verification logs at `debug` (`inbound verified`: instance, scheme, principal id), visible with
   `RUST_LOG=kubeclaw_coordinator=debug`. No log line ever carries a token or `signed_payload` content.
 - **User cancel** needs an adapter that sends `Inbound.control = CANCEL` (the reference `channel-http`
-  exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none`-verified
-  channels only, for the same principal that owns the turn.
+  exposes `POST /cancel`; see `docs/channel-adapter-guide.md` section 10). It works on `none` and
+  `adapter_attested` channels only (never on a verified scheme), for the same principal that owns the turn.
 - **Schedules** are serialised with the conversation's other turns and can be cancelled like them: a due
   schedule whose conversation is busy is deferred (one `schedule fire deferred: conversation busy` log
   line per episode, nothing consumed) and fires once the conversation is free, at most once per occurrence.

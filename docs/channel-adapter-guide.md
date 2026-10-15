@@ -403,7 +403,8 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
   says. (`native_identity` still matters on `none` and `adapter_attested`; it plays no part here, not even in the idempotency
   scope.)
 - **First sign-in creates the user.** The first verified token for an unseen issuer and `sub` creates a user for it automatically
-  with no grants and no roles, so its first messages are refused until an operator grants access. Linking by email address to an
+  with no grants and no roles. It can hold a conversation straight away, but no tool is available to it until an operator grants
+  access (only a disabled user is refused). Linking by email address to an
   existing account does not happen. What to tell the user, and how an operator finds and grants them, is in INSTALL, "First
   sign-in (auto-provisioning)".
 - **The code exchange and token refresh go through the broker.** The adapter never holds the OIDC client secret: it sends the
