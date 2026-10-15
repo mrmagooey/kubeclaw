@@ -381,10 +381,13 @@ async fn fetch_blob(
     // Defence in depth: only a type either allow-list knows (outbound
     // `ALLOWED_MIME`, or the inbound upload rule: images + audio/*) is echoed;
     // anything else is served as opaque bytes.
-    let content_type = if kubeclaw_store::attachment::ALLOWED_MIME.contains(&row.mime.as_str())
-        || mime_allowed(&row.mime)
+    // Normalised too, so a legacy row stored before upload normalisation
+    // (e.g. "IMAGE/PNG") is served as "image/png".
+    let stored_mime = normalize_mime(&row.mime);
+    let content_type = if kubeclaw_store::attachment::ALLOWED_MIME.contains(&stored_mime.as_str())
+        || mime_allowed(&stored_mime)
     {
-        row.mime
+        stored_mime
     } else {
         "application/octet-stream".to_string()
     };
@@ -620,6 +623,11 @@ mod tests {
         assert!(!mime_allowed("; image/png"));
         assert!(!mime_allowed("application/pdf; image/png"));
         assert!(!mime_allowed("text/plain; charset=utf-8"));
+        // Non-ASCII lookalikes: to_ascii_lowercase must not fold U+212A
+        // (Kelvin sign) or U+0131 (dotless i) onto ASCII letters.
+        assert!(!mime_allowed("image/png\u{212A}"));
+        assert!(!mime_allowed("aud\u{0131}o/ogg"));
+        assert!(!mime_allowed("\u{212A}image/png"));
     }
 
     #[test]

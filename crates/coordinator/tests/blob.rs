@@ -492,3 +492,62 @@ async fn unsupported_and_near_miss_content_types_are_415_and_store_nothing() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+/// Fix round 1: a Content-Type that is not visible ASCII (raw 0xFF byte, or
+/// a UTF-8 Kelvin-sign lookalike) cannot be read as a type -> 415, no panic.
+#[tokio::test]
+async fn a_non_ascii_content_type_header_is_415() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-na", "secret-na").await;
+    let base = spawn_blob_server(pool).await;
+    let client = reqwest::Client::new();
+    for raw in [&b"image/png\xff"[..], "image/png\u{212A}".as_bytes()] {
+        let resp = client
+            .post(format!("{base}/v1/blobs"))
+            .header("x-kubeclaw-instance", "chan-na")
+            .header("authorization", "Bearer secret-na")
+            .header(
+                "content-type",
+                reqwest::header::HeaderValue::from_bytes(raw).unwrap(),
+            )
+            .body(b"x".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "sent {raw:?}"
+        );
+    }
+}
+
+/// Fix round 1: a legacy row stored with a non-normalised mime is served
+/// with the normalised Content-Type.
+#[tokio::test]
+async fn get_serves_a_legacy_non_normalised_stored_mime_normalised() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-leg", "secret-leg").await;
+    let bytes = b"legacy".to_vec();
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    kubeclaw_store::attachment::insert_blob(
+        &pool,
+        "chan-leg",
+        &sha,
+        "IMAGE/PNG; charset=binary",
+        6,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    let base = spawn_blob_server(pool).await;
+    let r = reqwest::Client::new()
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-instance", "chan-leg")
+        .header("authorization", "Bearer secret-leg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+}
