@@ -22,15 +22,44 @@ use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
 
-/// The kubectl context every command is pinned to. minikube names the context after the profile
-/// (`e2e/cluster-up.sh`: `PROFILE="kubeclaw-v2"`), and a test in `kube_context_pin.rs` keeps the two equal.
-pub const KUBE_CONTEXT: &str = "kubeclaw-v2";
+/// The default minikube profile / kubectl context (`e2e/harness-lib.sh`: `PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-v2}"`);
+/// a test in `kube_context_pin.rs` keeps the two defaults equal.
+pub const DEFAULT_KUBE_CONTEXT: &str = "kubeclaw-v2";
 
-/// The ONLY place a `kubectl` process is built: pinned to [`KUBE_CONTEXT`] so a changed shared current-context
+/// The kubectl context every command is pinned to: `KUBECLAW_E2E_PROFILE` or [`DEFAULT_KUBE_CONTEXT`]. minikube names the
+/// context after the profile, so this is also the `-p` argument of every minikube call.
+pub fn kube_context() -> String {
+    std::env::var("KUBECLAW_E2E_PROFILE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_KUBE_CONTEXT.to_string())
+}
+
+/// The file the harness scripts read to stop the port-forwards a previous run left behind (`harness-lib.sh`
+/// `PID_FILE`): one PID per line, appended by [`PortForward::start_in`]. Same default dir as the scripts.
+pub fn port_forward_pid_file() -> std::path::PathBuf {
+    let dir = match std::env::var_os("KUBECLAW_E2E_RUN_DIR").filter(|v| !v.is_empty()) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => std::env::temp_dir().join(format!("kubeclaw-e2e-{}", kube_context())),
+    };
+    dir.join("port-forward.pids")
+}
+
+fn record_port_forward_pid(pid: u32) {
+    let file = port_forward_pid_file();
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        let _ = writeln!(f, "{pid}");
+    }
+}
+
+/// The ONLY place a `kubectl` process is built: pinned to [`kube_context`] so a changed shared current-context
 /// (another agent's `kubectl config use-context`) cannot redirect a test to another cluster.
 pub fn kubectl_cmd() -> Command {
     let mut cmd = Command::new("kubectl");
-    cmd.args(["--context", KUBE_CONTEXT]);
+    cmd.args(["--context", &kube_context()]);
     cmd
 }
 // Every e2e run shares this one namespace on the live cluster, so two
@@ -695,7 +724,7 @@ pub fn resolve_registry_digest_ref_for(repo: &str, tag: &str) -> Result<String> 
             "30",
             "minikube",
             "-p",
-            "kubeclaw-v2",
+            &kube_context(),
             "ssh",
             "--",
             &remote_cmd,
@@ -1401,6 +1430,7 @@ impl PortForward {
             .stderr(Stdio::null());
         close_inherited_fds_on_exec(&mut cmd);
         let child = cmd.spawn().context("failed to spawn kubectl port-forward")?;
+        record_port_forward_pid(child.id());
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if std::net::TcpStream::connect(("127.0.0.1", local_port)).is_ok() {
@@ -2678,7 +2708,7 @@ pub fn background_jobs_configured(_session: &AdminSession) -> Result<()> {
         "PRECONDITION: the coordinator ServiceAccount cannot patch jobs (answered {can:?}): re-apply with `cd e2e && ./cluster-up.sh` (`kubectl apply -k e2e/manifests`)"
     );
     let inspect = Command::new("timeout")
-        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
+        .args(["60", "minikube", "-p", &kube_context(), "ssh", "--", "docker image inspect tool-slow:e2e --format ok"])
         .output()
         .context("running `minikube ssh` to look for tool-slow:e2e")?;
     ensure!(
@@ -2911,7 +2941,7 @@ pub fn workload_identity_configured() -> Result<()> {
         "PRECONDITION: coordinator-egress has no capability-namespace peer: this cluster predates G6a -- `cd e2e && ./cluster-up.sh`"
     );
     let inspect = Command::new("timeout")
-        .args(["60", "minikube", "-p", "kubeclaw-v2", "ssh", "--", "docker image inspect capability-external:e2e --format ok"])
+        .args(["60", "minikube", "-p", &kube_context(), "ssh", "--", "docker image inspect capability-external:e2e --format ok"])
         .output()
         .context("running `minikube ssh` to look for capability-external:e2e")?;
     ensure!(

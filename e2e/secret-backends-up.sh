@@ -12,17 +12,14 @@
 # through allow_private_cidrs, and a NetworkPolicy ipBlock matches it (a node address would not, under Cilium).
 set -euo pipefail
 
-PROFILE="kubeclaw-v2"
-NAMESPACE="kubeclaw-e2e"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-kubectl() { command kubectl --context "${PROFILE}" "$@"; }
+# shellcheck source=harness-lib.sh
+source "${SCRIPT_DIR}/harness-lib.sh" # PROFILE, NAMESPACE, pinned kubectl(), label-guarded container removal (forgejo #56)
 
 ACME_IP="192.168.58.13"
 TLS_DIR="${SCRIPT_DIR}/.acme-tls"
 VAULT_IMAGE="hashicorp/vault:1.17.6"
 HTTPBIN_IMAGE="mccutchen/go-httpbin:v2.15.0"
-
-host_docker() { ( unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH MINIKUBE_ACTIVE_DOCKERD; docker "$@" ); }
 
 minikube_docker() {
   local env_out
@@ -54,8 +51,8 @@ pre() {
   fi
 
   echo "== starting the acme.test HTTPS fixture at ${ACME_IP}:8443 =="
-  host_docker rm -f acme-https-ext >/dev/null 2>&1 || true
-  host_docker run -d --name acme-https-ext \
+  harness_rm_container acme-https-ext
+  host_docker run -d --name acme-https-ext --label kubeclaw.e2e=1 \
     --network "${PROFILE}" --ip "${ACME_IP}" \
     -v "${TLS_DIR}:/tls:ro" \
     -e PORT=8443 -e HTTPS_CERT_FILE=/tls/server.pem -e HTTPS_KEY_FILE=/tls/server-key.pem \

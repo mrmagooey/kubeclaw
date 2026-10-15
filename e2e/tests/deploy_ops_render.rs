@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+mod support;
+
 fn repo_root() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -12,7 +14,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn kustomize(rel_path: &str) -> String {
-    let out = Command::new("kubectl")
+    let out = support::kubectl_cmd()
         .args(["kustomize", rel_path])
         .current_dir(repo_root())
         .output()
