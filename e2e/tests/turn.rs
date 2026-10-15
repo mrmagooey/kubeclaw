@@ -16,7 +16,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use kubeclaw_broker::KeyRing;
+use sha2::{Digest, Sha256};
 
 use support::*;
 
@@ -596,6 +598,149 @@ fn history_returns_the_user_and_assistant_messages_of_a_turn() -> Result<()> {
         .send()
         .context("GET /history (unknown) failed")?;
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+// ---------- test 4c: DeleteConversation erases a conversation end to end (issue #50) ----------
+//
+// One turn with an image attachment through channel-http, then the adapter's `POST /delete` vehicle route (which calls the
+// coordinator's `DeleteConversation` rpc with the adapter's credential and instance id): `/history` is NOT_FOUND, the
+// blob (fetched from the blob listener with the instance id and credential) is gone, a second delete is 404, and a new
+// message on the SAME conversation ref starts a fresh history that holds only the new exchange.
+
+/// A 1x1 PNG, the attachment this test uploads and then expects erased.
+const ONE_PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+#[test]
+fn delete_conversation_erases_the_transcript_and_the_attachment_and_a_new_message_starts_fresh(
+) -> Result<()> {
+    support::ensure_control_plane()?;
+    let _ring = broker_and_coordinator();
+
+    let credential = seed_e2e_fixture("http-e2e-delete", "delete-user", &[], &[])?;
+    let credential_file = write_credential_file("delete", &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "http-e2e-delete",
+        &credential_file,
+    )?;
+    let blob_pf = PortForward::start("coordinator", 9001)?;
+
+    let client = reqwest::blocking::Client::new();
+    let conversation = format!("conv-delete-{}", std::process::id());
+    let post = |text: &str, key: &str, with_png: bool| -> Result<()> {
+        let mut body = serde_json::json!({
+            "user": "e2e-user", "conversation": conversation, "text": text, "idempotency_key": key,
+        });
+        if with_png {
+            body["attachments"] = serde_json::json!([{
+                "mime": "image/png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(ONE_PIXEL_PNG),
+            }]);
+        }
+        let resp = client
+            .post(format!("http://{}/message", adapter.http_addr))
+            .json(&body)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .context("POST /message failed")?;
+        assert!(
+            resp.status().is_success(),
+            "channel-http returned {}",
+            resp.status()
+        );
+        let _ = resp.text().context("reading SSE body")?;
+        Ok(())
+    };
+    let history = |expect: reqwest::StatusCode| -> Result<serde_json::Value> {
+        let resp = client
+            .get(format!("http://{}/history", adapter.http_addr))
+            .query(&[("conversation", conversation.as_str())])
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("GET /history failed")?;
+        assert_eq!(resp.status(), expect, "GET /history");
+        Ok(if expect.is_success() {
+            resp.json()?
+        } else {
+            serde_json::Value::Null
+        })
+    };
+    let blob_status = |sha: &str| -> Result<reqwest::StatusCode> {
+        Ok(client
+            .get(format!(
+                "http://127.0.0.1:{}/v1/blobs/{sha}",
+                blob_pf.local_port
+            ))
+            .header("x-kubeclaw-instance", "http-e2e-delete")
+            .header("authorization", format!("Bearer {}", credential.trim()))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("GET /v1/blobs failed")?
+            .status())
+    };
+    let delete = || -> Result<reqwest::StatusCode> {
+        Ok(client
+            .post(format!("http://{}/delete", adapter.http_addr))
+            .json(&serde_json::json!({ "conversation": conversation }))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .context("POST /delete failed")?
+            .status())
+    };
+
+    let pid = std::process::id();
+    post("first words", &format!("delete-1-{pid}"), true)?;
+    let before = history(reqwest::StatusCode::OK)?;
+    let sha = before["messages"][0]["attachments"][0]["sha256"]
+        .as_str()
+        .context("the user message must carry the attachment sha256")?
+        .to_string();
+    assert_eq!(sha, sha256_hex(ONE_PIXEL_PNG));
+    assert_eq!(
+        blob_status(&sha)?,
+        reqwest::StatusCode::OK,
+        "the blob is fetchable before the delete"
+    );
+
+    assert_eq!(delete()?, reqwest::StatusCode::NO_CONTENT);
+    history(reqwest::StatusCode::NOT_FOUND)?;
+    assert_eq!(
+        blob_status(&sha)?,
+        reqwest::StatusCode::NOT_FOUND,
+        "the unreferenced bytes are erased with the conversation"
+    );
+    assert_eq!(
+        delete()?,
+        reqwest::StatusCode::NOT_FOUND,
+        "a second delete is NOT_FOUND, not an error"
+    );
+
+    post("second words", &format!("delete-2-{pid}"), false)?;
+    let after = history(reqwest::StatusCode::OK)?;
+    let msgs = after["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(msgs.len(), 2, "only the new exchange: {after:#}");
+    assert_eq!(msgs[0]["text"], "second words");
+    assert!(msgs[0]["attachments"]
+        .as_array()
+        .map(|a| a.is_empty())
+        .unwrap_or(true));
     Ok(())
 }
 

@@ -786,6 +786,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/unsolicited", get(get_unsolicited))
         .route("/history", get(get_history))
+        .route("/delete", post(post_delete))
         .with_state(state)
 }
 
@@ -883,6 +884,68 @@ async fn get_history(
     match ChannelServiceClient::new(channel).history(req).await {
         Ok(r) => Ok(Json(history_json(r.into_inner()))),
         Err(s) => Err((history_status(s.code()), s.message().to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteBody {
+    conversation: String,
+}
+
+/// The HTTP status a `DeleteConversation` rpc failure is reported with.
+fn delete_status(code: tonic::Code) -> StatusCode {
+    match code {
+        tonic::Code::NotFound => StatusCode::NOT_FOUND,
+        tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        tonic::Code::Aborted => StatusCode::CONFLICT,
+        tonic::Code::Unimplemented => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// `POST /delete` `{"conversation": "<ref>"}`: erases the conversation over the coordinator's `DeleteConversation` rpc with
+/// this adapter's own credential (re-read from the file each call, like `get_history`). 204 on success.
+///
+/// UNAUTHENTICATED test vehicle: it lets any caller erase any conversation of this instance. It exists so the e2e suite can
+/// observe `DeleteConversation`; never expose this adapter's port to untrusted peers and do not copy it.
+async fn post_delete(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DeleteBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let bad_gateway = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, "{what}");
+        (StatusCode::BAD_GATEWAY, what.to_string())
+    };
+    let credential = std::fs::read_to_string(&state.cfg.credential_file)
+        .map_err(|e| bad_gateway("reading the channel credential failed", &e))?
+        .trim()
+        .to_string();
+    let channel = coordinator_endpoint(&state.cfg.coordinator_addr)
+        .map_err(|e| bad_gateway("coordinator address is invalid", &e))?
+        .connect()
+        .await
+        .map_err(|e| bad_gateway("connecting to the coordinator failed", &e))?;
+    let mut req = Request::new(kubeclaw_proto::channel::DeleteConversationRequest {
+        conversation_ref: body.conversation,
+    });
+    let md = req.metadata_mut();
+    md.insert(
+        CRED_HEADER,
+        MetadataValue::try_from(credential.as_str())
+            .map_err(|e| bad_gateway("the channel credential is not valid metadata", &e))?,
+    );
+    md.insert(
+        INSTANCE_HEADER,
+        MetadataValue::try_from(state.cfg.instance_id.as_str())
+            .map_err(|e| bad_gateway("the instance id is not valid metadata", &e))?,
+    );
+    match ChannelServiceClient::new(channel)
+        .delete_conversation(req)
+        .await
+    {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(s) => Err((delete_status(s.code()), s.message().to_string())),
     }
 }
 
@@ -1407,6 +1470,28 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_status_maps_the_rpc_codes_an_adapter_must_distinguish() {
+        assert_eq!(delete_status(tonic::Code::NotFound), StatusCode::NOT_FOUND);
+        assert_eq!(
+            delete_status(tonic::Code::Unauthenticated),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(delete_status(tonic::Code::Aborted), StatusCode::CONFLICT);
+        assert_eq!(
+            delete_status(tonic::Code::Unimplemented),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            delete_status(tonic::Code::InvalidArgument),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            delete_status(tonic::Code::Internal),
+            StatusCode::BAD_GATEWAY
+        );
+    }
 
     #[test]
     fn history_statuses_and_json_shape() {
