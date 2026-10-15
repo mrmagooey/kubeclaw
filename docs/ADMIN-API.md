@@ -52,7 +52,7 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `verifier_not_configured` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
