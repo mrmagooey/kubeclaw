@@ -874,3 +874,189 @@ async fn a_non_owner_cancel_on_an_owned_ref_with_a_running_turn_is_nothing_to_ca
             .unwrap();
     assert_eq!(n, 0, "a CANCEL never creates a conversation");
 }
+
+#[tokio::test]
+async fn non_oidc_principal_on_oidc_owned_ref_after_scheme_change_is_refused() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-sc", "cred").await;
+    link_identity_with_grants(&pool, "chan-sc", "bob-n", &[]).await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        scripted(&["a", "never"]),
+        HashMap::new(),
+        Some(verifier),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-sc", "cred").await;
+    let tok = oidc_sign(&private, "kid-a", &oidc_good_claims("alice"));
+    let first =
+        send_inbound_and_await_end(&tx, &mut stream, from_user(tok, "dm", "k1", "mine")).await;
+    assert!(
+        first.error.is_none(),
+        "control: alice's oidc turn owns the ref"
+    );
+    let before = message_count(&pool, "dm").await;
+
+    // The operator changes the instance's scheme; bob now resolves through the non-oidc (none) path.
+    sqlx::query("UPDATE channel_manifest SET verification = 'none' WHERE type = 'chan-sc-type'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut bob = test_inbound("bob-n", Vec::new());
+    bob.conversation_ref = "dm".into();
+    bob.idempotency_key = "k2".into();
+    let e = send_inbound_and_await_end(&tx, &mut stream, bob)
+        .await
+        .error
+        .expect("refused");
+    assert_eq!(e.code, "conversation_not_owned");
+    assert_eq!(
+        message_count(&pool, "dm").await,
+        before,
+        "nothing of bob's is stored"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_two_principals_one_new_ref_one_owner_loser_not_stored() {
+    use kubeclaw_coordinator::turn::control::{Admission, Owner, SlotKey};
+    let (pool, _c) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-race", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let (deps, _r, addr) = spawn_server_with(
+        pool.clone(),
+        Arc::new(scripted(&["never"])),
+        HashMap::new(),
+        Some(verifier),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-race", "cred").await;
+    let tok = |sub: &str| oidc_sign(&private, "kid-a", &oidc_good_claims(sub));
+
+    // Hold the conversation's slot so bob's message passes the admission fast path (no owner yet) and queues.
+    let held = deps
+        .turn_control
+        .try_start(
+            SlotKey::new("chan-race", "new-ref"),
+            Admission {
+                turn_id: "held".into(),
+                owner: Owner::new(kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()), ""),
+                idempotency_key: None,
+            },
+        )
+        .expect("the slot starts idle");
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(from_user(
+            tok("bob"),
+            "new-ref",
+            "kb",
+            "bob first",
+        ))),
+    })
+    .await
+    .unwrap();
+    // bob's Start (queued) proves he was admitted.
+    loop {
+        let m = stream.message().await.unwrap().unwrap();
+        if matches!(m.payload, Some(coordinator_msg::Payload::OutboundStart(_))) {
+            break;
+        }
+    }
+    // alice wins the claim in the store before bob's run_accepted.
+    let alice: uuid::Uuid = {
+        // provision alice's principal the way an oidc turn would: a user row linked to her subject
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            r#"INSERT INTO "user" (id, username, status) VALUES ($1, 'alice-r', 'active')"#,
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        id
+    };
+    match kubeclaw_store::conversation::claim_or_load(&pool, "chan-race", "new-ref", alice, true)
+        .await
+        .unwrap()
+    {
+        kubeclaw_store::conversation::Claimed::Owned(_) => {}
+        other => panic!("{other:?}"),
+    }
+    drop(held);
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let m = stream.message().await.unwrap().unwrap();
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("bob's End");
+    assert_eq!(end.error.expect("refused").code, "conversation_not_owned");
+    assert_eq!(
+        message_count(&pool, "new-ref").await,
+        0,
+        "the loser's message is not stored"
+    );
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inbound_seen WHERE channel_instance_id = 'chan-race'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seen, 0, "the loser's idempotency key was released");
+    // A retry with the same key is refused afresh, not swallowed as a duplicate.
+    let again = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        from_user(tok("bob"), "new-ref", "kb", "bob again"),
+    )
+    .await;
+    assert_eq!(again.error.expect("refused").code, "conversation_not_owned");
+}
+
+#[tokio::test]
+async fn legacy_null_owner_conversation_not_claimed_by_oidc_turn() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-leg", "cred").await;
+    sqlx::query("INSERT INTO conversation (channel_instance_id, conversation_ref) VALUES ('chan-leg', 'old')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        scripted(&["a", "b"]),
+        HashMap::new(),
+        Some(verifier),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-leg", "cred").await;
+    let tok = |sub: &str| oidc_sign(&private, "kid-a", &oidc_good_claims(sub));
+    assert!(send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        from_user(tok("alice"), "old", "k1", "hi")
+    )
+    .await
+    .error
+    .is_none());
+    assert!(
+        send_inbound_and_await_end(&tx, &mut stream, from_user(tok("bob"), "old", "k2", "hi"))
+            .await
+            .error
+            .is_none()
+    );
+    let owner: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT owner_principal FROM conversation WHERE conversation_ref = 'old'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(owner.is_none(), "a legacy conversation stays shared");
+}
