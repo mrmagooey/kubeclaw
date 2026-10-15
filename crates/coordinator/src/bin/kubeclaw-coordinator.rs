@@ -622,11 +622,16 @@ async fn run_server_inner(
         ))
     });
 
-    let channel_verifiers = kubeclaw_coordinator::admin::ChannelVerifiers {
-        oidc: oidc.is_some(),
-        matrix: matrix.is_some(),
-        signed_webhook: signed_webhook.is_some(),
-    };
+    let channel_verifiers = kubeclaw_coordinator::admin::ChannelVerifiers::from_settings(
+        config.oidc_issuer.as_deref(),
+        config.oidc_audience.as_deref(),
+        config.broker_oidc_jwks_url.as_deref(),
+        config.broker_matrix_verify_url.as_deref(),
+        config.broker_verify_base_url.as_deref(),
+    );
+    debug_assert_eq!(channel_verifiers.oidc, oidc.is_some());
+    debug_assert_eq!(channel_verifiers.matrix, matrix.is_some());
+    debug_assert_eq!(channel_verifiers.signed_webhook, signed_webhook.is_some());
     tracing::info!("{}", channel_verifiers.oidc_startup_line());
     for line in channel_verifiers.other_startup_lines() {
         tracing::info!("{line}");
@@ -902,6 +907,7 @@ async fn run_server_inner(
             registry_for_admin,
             keyring.clone(),
             turn_control.clone(),
+            channel_verifiers,
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
@@ -912,8 +918,7 @@ async fn run_server_inner(
         })
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
-        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
-        .with_channel_verifiers(channel_verifiers),
+        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
     );
     let admin_bind = config.admin_bind;
     let admin_shutdown = shutdown.clone();

@@ -362,7 +362,7 @@ pub struct AdminState {
     /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
     pub channel_token_max_ttl_secs: u64,
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
-    /// a verifier that is absent is refused. `new` assumes all present; `main` sets the real set.
+    /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
 }
 
@@ -380,6 +380,7 @@ impl AdminState {
         connections: Arc<ConnectionRegistry>,
         keyring: KeyRing,
         turns: Arc<crate::turn::control::TurnControl>,
+        channel_verifiers: channel_instance_routes::ChannelVerifiers,
     ) -> Self {
         Self {
             authenticator,
@@ -399,14 +400,8 @@ impl AdminState {
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
             admin_oidc_audience: None,
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
-            channel_verifiers: channel_instance_routes::ChannelVerifiers::all(),
+            channel_verifiers,
         }
-    }
-
-    /// Sets which install-wide channel verifiers exist (see the field's doc).
-    pub fn with_channel_verifiers(mut self, v: channel_instance_routes::ChannelVerifiers) -> Self {
-        self.channel_verifiers = v;
-        self
     }
 
     /// The configured admin OIDC audience (see the field's doc).

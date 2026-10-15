@@ -36,11 +36,33 @@ pub struct ChannelVerifiers {
 }
 
 impl ChannelVerifiers {
-    pub fn all() -> Self {
+    /// Every verifier present. For test fixtures only: a production caller must derive the set from its
+    /// configuration with [`Self::from_settings`].
+    #[doc(hidden)]
+    pub fn all_for_tests() -> Self {
         Self {
             oidc: true,
             matrix: true,
             signed_webhook: true,
+        }
+    }
+
+    /// The set a coordinator with this configuration wires: the OIDC verifier needs all three of issuer, audience and
+    /// JWKS URL; the Matrix and signed-webhook verifiers each need their one URL. `main` builds the verifiers under
+    /// the same rules.
+    pub fn from_settings(
+        oidc_issuer: Option<&str>,
+        oidc_audience: Option<&str>,
+        broker_oidc_jwks_url: Option<&str>,
+        broker_matrix_verify_url: Option<&str>,
+        broker_verify_base_url: Option<&str>,
+    ) -> Self {
+        Self {
+            oidc: oidc_issuer.is_some()
+                && oidc_audience.is_some()
+                && broker_oidc_jwks_url.is_some(),
+            matrix: broker_matrix_verify_url.is_some(),
+            signed_webhook: broker_verify_base_url.is_some(),
         }
     }
 
@@ -557,7 +579,7 @@ mod tests {
     #[test]
     fn verifier_check_decision_table() {
         let none = verifiers(false, false, false);
-        let all = ChannelVerifiers::all();
+        let all = ChannelVerifiers::all_for_tests();
         for scheme in ["oidc_jwt", "matrix_event", "signed_webhook"] {
             assert!(
                 check_verifier_configured(scheme, false, &all).is_ok(),
@@ -594,6 +616,33 @@ mod tests {
     }
 
     #[test]
+    fn from_settings_marks_each_absent_input_as_an_absent_verifier() {
+        let s = Some("x");
+        assert_eq!(
+            ChannelVerifiers::from_settings(s, s, s, s, s),
+            ChannelVerifiers::all_for_tests()
+        );
+        assert_eq!(
+            ChannelVerifiers::from_settings(None, None, None, None, None),
+            verifiers(false, false, false)
+        );
+        // OIDC needs all three of its inputs.
+        assert!(!ChannelVerifiers::from_settings(None, s, s, s, s).oidc);
+        assert!(!ChannelVerifiers::from_settings(s, None, s, s, s).oidc);
+        assert!(!ChannelVerifiers::from_settings(s, s, None, s, s).oidc);
+        assert!(ChannelVerifiers::from_settings(s, s, s, None, None).oidc);
+        // Matrix and signed_webhook each depend on their own URL only.
+        assert_eq!(
+            ChannelVerifiers::from_settings(s, s, s, None, s),
+            verifiers(true, false, true)
+        );
+        assert_eq!(
+            ChannelVerifiers::from_settings(s, s, s, s, None),
+            verifiers(true, true, false)
+        );
+    }
+
+    #[test]
     fn verifier_error_message_names_the_variables() {
         let none = verifiers(false, false, false);
         let m = check_verifier_configured("oidc_jwt", false, &none).unwrap_err();
@@ -614,7 +663,7 @@ mod tests {
     #[test]
     fn startup_lines_report_configured_and_not_configured() {
         assert_eq!(
-            ChannelVerifiers::all().oidc_startup_line(),
+            ChannelVerifiers::all_for_tests().oidc_startup_line(),
             "channel OIDC verification: configured"
         );
         assert_eq!(

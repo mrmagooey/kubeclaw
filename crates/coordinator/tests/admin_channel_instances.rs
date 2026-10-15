@@ -98,6 +98,7 @@ async fn spawn_admin_server(
         connections,
         KeyRing::generate("k1"),
         Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1821,6 +1822,7 @@ async fn put_refuses_an_override_audience_equal_to_the_admin_oidc_audience() {
             Arc::new(ConnectionRegistry::new()),
             KeyRing::generate("k1"),
             Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
         )
         .with_admin_oidc_audience(Some("kubeclaw-admin".to_string())),
     );
@@ -1885,22 +1887,20 @@ async fn setup_without_verifiers(
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, user, "correct-horse-battery-v61").await;
     grant(&pool, &principal, "admin", "admin:channel_instances").await;
-    let state = Arc::new(
-        AdminState::new(
-            Arc::new(LocalAuthenticator::new(pool.clone())),
-            Arc::new(SqlPolicyEngine::new(pool.clone())),
-            pool.clone(),
-            Arc::new(Catalog { entries: vec![] }),
-            Arc::new(ConnectionRegistry::new()),
-            KeyRing::generate("k1"),
-            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
-        )
-        .with_channel_verifiers(kubeclaw_coordinator::admin::ChannelVerifiers {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool.clone(),
+        Arc::new(Catalog { entries: vec![] }),
+        Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        kubeclaw_coordinator::admin::ChannelVerifiers {
             oidc: false,
             matrix: false,
             signed_webhook: false,
-        }),
-    );
+        },
+    ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
