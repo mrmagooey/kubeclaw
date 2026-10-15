@@ -1621,8 +1621,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("272. **")),
-        "unexpected risk 272: update this test when a risk is added deliberately"
+        !doc.lines().any(|l| l.starts_with("281. **")),
+        "unexpected risk 281: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs)"
     );
 }
 
