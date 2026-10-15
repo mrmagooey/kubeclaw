@@ -1,3 +1,7 @@
+# NOTE (#84): this base is not installable on its own. It carries the e2e namespace values
+# (KUBECLAW_NAMESPACE=kubeclaw-e2e and the *.kubeclaw-e2e.svc.cluster.local service URLs in
+# coordinator.yaml) while namespace.yaml declares `kubeclaw`. Consume it through
+# deploy/overlays/production, whose replacements rewrite those values to the overlay namespace.
 resources:
   - namespace.yaml
   - broker.yaml
