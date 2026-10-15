@@ -48,6 +48,11 @@ fn dummy_hash() -> &'static str {
 
 #[async_trait::async_trait]
 impl Authenticator for LocalAuthenticator {
+    /// A local-only authenticator can never verify an OIDC credential.
+    fn supports_oidc(&self) -> bool {
+        false
+    }
+
     async fn authenticate(&self, creds: &Credentials) -> anyhow::Result<Principal> {
         let Credentials::Local { username, password } = creds else {
             // Not this task's job -- Task 3's OIDC authenticator handles

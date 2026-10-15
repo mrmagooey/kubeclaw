@@ -2062,7 +2062,7 @@ async fn none_and_adapter_attested_instances_need_no_verifier() {
     }
 }
 
-/// With every verifier present (the default `AdminState::new`, and what main wires on a configured install) the same
+/// With every verifier present (`ChannelVerifiers::all_for_tests()`, standing in for a fully configured install) the same
 /// registrations succeed.
 #[tokio::test]
 async fn verifier_dependent_instances_succeed_when_the_verifiers_are_configured() {

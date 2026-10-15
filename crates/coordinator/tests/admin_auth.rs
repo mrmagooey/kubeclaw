@@ -1213,7 +1213,6 @@ async fn parallel_bad_logins_for_one_username_reach_the_authenticator_at_most_fi
 
 // ---- #89: a disabled admin OIDC login is a distinct 501, decided before the limiter ----
 
-/// A server whose authenticator has no OIDC half (admin OIDC disabled).
 async fn oidc_post(client: &reqwest::Client, addr: std::net::SocketAddr) -> reqwest::Response {
     client
         .post(format!("http://{addr}/authenticate"))
@@ -1223,6 +1222,7 @@ async fn oidc_post(client: &reqwest::Client, addr: std::net::SocketAddr) -> reqw
         .expect("send /authenticate")
 }
 
+/// A server whose authenticator has no OIDC half (admin OIDC disabled).
 #[tokio::test]
 async fn oidc_login_with_no_admin_verifier_is_501_admin_oidc_disabled_unaudited_and_uncounted() {
     use kubeclaw_coordinator::auth::CompositeAuthenticator;

@@ -629,9 +629,9 @@ async fn run_server_inner(
         config.broker_matrix_verify_url.as_deref(),
         config.broker_verify_base_url.as_deref(),
     );
-    debug_assert_eq!(channel_verifiers.oidc, oidc.is_some());
-    debug_assert_eq!(channel_verifiers.matrix, matrix.is_some());
-    debug_assert_eq!(channel_verifiers.signed_webhook, signed_webhook.is_some());
+    assert_eq!(channel_verifiers.oidc, oidc.is_some());
+    assert_eq!(channel_verifiers.matrix, matrix.is_some());
+    assert_eq!(channel_verifiers.signed_webhook, signed_webhook.is_some());
     tracing::info!("{}", channel_verifiers.oidc_startup_line());
     for line in channel_verifiers.other_startup_lines() {
         tracing::info!("{line}");
