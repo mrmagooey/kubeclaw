@@ -223,6 +223,7 @@ impl OidcVerifier {
     }
 
     /// Replaces the time source (tests drive cache expiry with a fake clock).
+    #[doc(hidden)]
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
@@ -302,9 +303,13 @@ impl OidcVerifier {
     /// `KEYLESS_REFETCH_MIN_INTERVAL`.
     async fn key_for(&self, kid: Option<&str>) -> Result<(Jwk, bool), OidcVerifyError> {
         let mut fresh_miss = None;
+        // `fetched_at` of the cache as first seen: after the lock, a newer cache
+        // means another caller refreshed while we waited.
+        let mut seen_fetched_at = None;
         {
             let cached = self.jwks.read().await;
             if let Some(c) = cached.as_ref() {
+                seen_fetched_at = Some(c.fetched_at);
                 if self.now().saturating_duration_since(c.fetched_at) < JWKS_TTL {
                     match select_jwk(&c.set, kid) {
                         Ok(jwk) => return Ok((jwk.clone(), true)),
@@ -314,7 +319,9 @@ impl OidcVerifier {
             }
         }
         // The cache is fresh but cannot resolve this kid: refetch at most once
-        // per interval. Throttled callers are refused as an unknown key here,
+        // per interval. The slot is consumed even if the fetch then fails, and
+        // unknown-kid traffic can keep the window occupied, so a legitimately
+        // rotated kid can wait up to `JWKS_TTL` for the TTL refetch. Throttled callers are refused as an unknown key here,
         // before the lock, so they neither fetch nor queue behind a fetch.
         if let Some(miss) = fresh_miss {
             let now = self.now();
@@ -334,8 +341,11 @@ impl OidcVerifier {
                 Some(c) => {
                     let age = self.now().saturating_duration_since(c.fetched_at);
                     if age < JWKS_TTL {
-                        if let Ok(jwk) = select_jwk(&c.set, kid) {
-                            return Ok((jwk.clone(), true));
+                        let refreshed_while_waiting = seen_fetched_at != Some(c.fetched_at);
+                        if refreshed_while_waiting || select_jwk(&c.set, kid).is_ok() {
+                            // Another caller's fetch already answered for us; a
+                            // miss stays an unknown-key refusal, not a new fetch.
+                            return select_jwk(&c.set, kid).map(|j| (j.clone(), true));
                         }
                         None
                     } else {
@@ -367,11 +377,13 @@ impl OidcVerifier {
                     *self.last_failed_refetch.lock().unwrap() = Some(self.now());
                     if age < JWKS_HARD_MAX_AGE {
                         tracing::warn!(
+                            cause = %e,
                             cache_age_secs = age.as_secs(),
                             "JWKS refetch failed; serving the stale key set until the hard cap"
                         );
                     } else {
                         tracing::warn!(
+                            cause = %e,
                             cache_age_secs = age.as_secs(),
                             "JWKS refetch failed and the key set is past the hard cap; failing closed"
                         );
@@ -402,15 +414,44 @@ impl OidcVerifier {
             .send()
             .await
             .map_err(|e| {
-                OidcVerifyError::Unavailable(format!("fetching JWKS through the broker: {e}"))
+                OidcVerifyError::Unavailable(format!(
+                    "fetching JWKS through the broker: {}",
+                    fetch_failure_class(&e)
+                ))
             })?
             .error_for_status()
             .map_err(|e| {
-                OidcVerifyError::Unavailable(format!("broker rejected the JWKS fetch: {e}"))
+                OidcVerifyError::Unavailable(format!(
+                    "broker rejected the JWKS fetch: {}",
+                    fetch_failure_class(&e)
+                ))
             })?
             .json::<JwkSet>()
             .await
-            .map_err(|e| OidcVerifyError::Unavailable(format!("parsing JWKS response: {e}")))
+            .map_err(|e| {
+                OidcVerifyError::Unavailable(format!(
+                    "parsing JWKS response: {}",
+                    fetch_failure_class(&e)
+                ))
+            })
+    }
+}
+
+/// A URL-free description of a failed fetch (reqwest's `Display` embeds the
+/// broker URL, and callers log these messages).
+fn fetch_failure_class(e: &reqwest::Error) -> String {
+    if let Some(status) = e.status() {
+        format!("HTTP status {}", status.as_u16())
+    } else if e.is_timeout() {
+        "timeout".to_string()
+    } else if e.is_connect() {
+        "connect error".to_string()
+    } else if e.is_decode() || e.is_body() {
+        "invalid response body".to_string()
+    } else if e.is_redirect() {
+        "redirect refused".to_string()
+    } else {
+        "request error".to_string()
     }
 }
 
@@ -1100,11 +1141,55 @@ mod tests {
         let stranger = token_for(&rsa_key(), "nope");
         let v2 = v.clone();
         let slow = tokio::spawn(async move { v2.verify(&stranger).await.map(|_| ()) });
-        tokio::time::sleep(Duration::from_millis(300)).await; // let the fetch start
+        // Wait (bounded) until the slow fetch has reached the server.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fetches(&server).await < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unknown-kid fetch never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         tokio::time::timeout(Duration::from_millis(1000), v.verify(&known))
             .await
             .expect("known-kid verification must not queue behind the slow fetch")
             .unwrap();
         assert!(slow.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_unknown_kid_verifies_at_expiry_cause_one_refresh() {
+        let (server, v, clock, key) = fixture().await;
+        let v = Arc::new(v);
+        v.verify(&token_for(&key, "k1")).await.unwrap();
+        // The IdP revoked k1; its endpoint is slow so every caller queues on the lock.
+        let other = rsa_key();
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(500))
+                    .set_body_json(
+                        serde_json::json!({ "keys": [rsa_jwk(&other, Some("k2"), Some("RS256"))] }),
+                    ),
+            )
+            .mount(&server)
+            .await;
+        clock.advance(JWKS_TTL);
+        let t = token_for(&key, "k1");
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (v, t) = (v.clone(), t.clone());
+                tokio::spawn(async move { v.verify(&t).await })
+            })
+            .collect();
+        for h in tasks {
+            assert!(matches!(h.await.unwrap(), Err(OidcVerifyError::Invalid(_))));
+        }
+        // All eight saw the expired set and queued; the first refreshed it, the
+        // other seven reused that refresh (stale-path waiters never take an
+        // unknown-kid slot). fetches() counts since the reset: exactly one.
+        assert_eq!(fetches(&server).await, 1);
     }
 }
