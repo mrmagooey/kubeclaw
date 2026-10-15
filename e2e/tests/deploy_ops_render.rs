@@ -96,3 +96,116 @@ fn base_kustomization_says_it_is_not_installable_alone() {
         "missing header comment"
     );
 }
+
+// ---- #53 interactive-channel ingress and #87 network-policy probe references ----
+
+fn reference(name: &str) -> String {
+    std::fs::read_to_string(repo_root().join("deploy/reference").join(name))
+        .unwrap_or_else(|e| panic!("deploy/reference/{name}: {e}"))
+}
+
+/// Non-comment lines, trimmed.
+fn code_lines(doc: &str) -> Vec<String> {
+    doc.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn interactive_channel_ingress_selects_t1_for_ingress_only() {
+    let doc = reference("interactive-channel-ingress.yaml");
+    let code = code_lines(&doc);
+    assert!(
+        code.contains(&"kind: NetworkPolicy".to_string()),
+        "{code:?}"
+    );
+    let sel = block(&doc, "matchLabels");
+    assert!(
+        sel.contains(&"kubeclaw.io/workload: \"true\"".to_string()),
+        "{sel:?}"
+    );
+    assert!(sel.contains(&"kubeclaw.io/tier: t1".to_string()), "{sel:?}");
+    assert!(
+        code.contains(&"policyTypes: [Ingress]".to_string()),
+        "{code:?}"
+    );
+    // Additive and ingress-only: no egress rule of any kind, one source, one port.
+    assert!(!code.iter().any(|l| l.starts_with("egress")), "{code:?}");
+    assert_eq!(
+        code.iter().filter(|l| l.starts_with("- from:")).count(),
+        1,
+        "{code:?}"
+    );
+    assert!(code.contains(&"port: ADAPTER_PORT".to_string()), "{code:?}");
+    assert!(
+        code.contains(&"kubernetes.io/metadata.name: INGRESS_CONTROLLER_NS".to_string()),
+        "{code:?}"
+    );
+    assert!(
+        doc.contains("ADDITIVE") && doc.contains("NO egress is widened"),
+        "the header must state the additive / no-egress-widening contract"
+    );
+}
+
+#[test]
+fn netpol_probe_has_t1_job_and_unlabelled_control_with_pass_fail_output() {
+    let doc = reference("netpol-probe.yaml");
+    let docs: Vec<&str> = doc.split("\n---\n").collect();
+    assert_eq!(docs.len(), 2, "one Job and one control Pod");
+    let (job, control) = (docs[0], docs[1]);
+    assert!(job.contains("kind: Job"), "{job}");
+    assert!(job.contains("kubeclaw.io/workload: \"true\"") && job.contains("kubeclaw.io/tier: t1"));
+    assert!(control.contains("kind: Pod"), "{control}");
+    assert!(
+        !control.contains("kubeclaw.io/workload") && !control.contains("kubeclaw.io/tier"),
+        "the control must not carry workload labels"
+    );
+    assert!(control.contains("control-coordinator-9002"));
+    for name in [
+        "broker-8443",
+        "restricted-dns",
+        "coordinator-9000",
+        "coordinator-9001",
+        "coordinator-9002",
+        "coordinator-9003",
+        "broker-8444",
+        "postgres-5432",
+        "external-ip",
+        "kube-dns",
+        "internet",
+    ] {
+        assert!(job.contains(&format!(" {name} ")), "probe {name} missing");
+    }
+    for d in [job, control] {
+        assert!(
+            d.contains("echo \"PASS $1\"") && d.contains("echo \"FAIL $1\""),
+            "{d}"
+        );
+        assert!(
+            d.contains("[ \"$fails\" = 0 ]"),
+            "must exit non-zero on a FAIL"
+        );
+        assert!(d.contains("curlimages/curl:8.10.1"));
+    }
+    assert!(
+        std::fs::read_to_string(repo_root().join("docs/INSTALL.md"))
+            .unwrap()
+            .contains("curlimages/curl:8.10.1"),
+        "the probe image must be the one INSTALL.md uses"
+    );
+}
+
+#[test]
+fn reference_policies_are_not_in_the_base_kustomization() {
+    let k = std::fs::read_to_string(repo_root().join("deploy/base/kustomization.yaml")).unwrap();
+    for f in ["interactive-channel-ingress", "netpol-probe", "reference/"] {
+        assert!(!k.contains(f), "base must not include {f}");
+    }
+    for overlay in ["production"] {
+        let rendered = kustomize(&format!("deploy/overlays/{overlay}"));
+        assert!(!rendered.contains("kubeclaw-interactive-channel-ingress"));
+        assert!(!rendered.contains("kubeclaw-netpol-probe"));
+    }
+}

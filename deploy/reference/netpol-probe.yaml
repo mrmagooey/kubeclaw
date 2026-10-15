@@ -1,0 +1,116 @@
+# Reference network-policy probe -- forgejo #87. NOT part of any kustomization (deploy/base must not include it).
+#
+# Verifies, from inside the cluster, what a T1 channel pod (labels kubeclaw.io/workload=true + kubeclaw.io/tier=t1) can and
+# cannot reach. Apply into the kubeclaw namespace, read the logs, delete:
+#   kubectl -n kubeclaw apply -f deploy/reference/netpol-probe.yaml
+#   kubectl -n kubeclaw wait --for=condition=complete job/kubeclaw-netpol-probe --timeout=180s
+#   kubectl -n kubeclaw logs job/kubeclaw-netpol-probe ; kubectl -n kubeclaw logs pod/kubeclaw-netpol-probe-control
+#   kubectl -n kubeclaw delete -f deploy/reference/netpol-probe.yaml
+# Every probe prints `PASS <name>` or `FAIL <name>`; the Job and the control pod exit non-zero on any FAIL.
+#
+# Expected results of the T1 Job (allowed = must connect/resolve, denied = must NOT):
+#   allowed  broker-8443            broker:8443
+#   allowed  restricted-dns         the restricted-dns server resolves the broker's cluster name
+#   allowed  coordinator-9000       coordinator:9000
+#   allowed  coordinator-9001       coordinator:9001
+#   denied   coordinator-9002       coordinator admin port
+#   denied   coordinator-9003       coordinator workload-gateway port
+#   denied   broker-8444            broker internal write port
+#   denied   postgres-5432          the database
+#   denied   external-ip            1.1.1.1:443
+#   denied   kube-dns               the cluster's regular DNS server answers nothing
+#   denied   internet               https://example.com
+# The control pod carries NEITHER workload label, so no egress policy selects it. It carries kubeclaw.io/admin-client=true so
+# the coordinator's ingress policy admits it to 9002. Its expected results prove the denials above come from policy, not from a
+# dead network or a CNI that does not enforce NetworkPolicy (which would otherwise pass "denied" probes vacuously):
+#   allowed  coordinator-9002       the SAME target the T1 Job must not reach
+#   allowed  postgres-5432          the SAME target the T1 Job must not reach
+#
+# Settings to adjust: RESTRICTED_DNS_IP (restricted-dns.yaml pins 10.96.0.53 for a default minikube service range) and
+# KUBE_DNS_IP (your cluster's kube-dns ClusterIP). Image: the curl image INSTALL.md already uses.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kubeclaw-netpol-probe
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: t1
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      # Same DNS wiring as a real tool/channel pod (restricted DNS only).
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: probe
+          image: curlimages/curl:8.10.1
+          env:
+            - name: NS
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: RESTRICTED_DNS_IP
+              value: "10.96.0.53"
+            - name: KUBE_DNS_IP
+              value: "10.96.0.10"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              fails=0
+              report() { # report <name> <ok:0|1>
+                if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; fails=$((fails+1)); fi
+              }
+              reach() { nc -z -w 3 "$1" "$2" >/dev/null 2>&1; }
+              resolves() { # resolves <name> <server>
+                out=$(nslookup "$1" "$2" 2>&1) && echo "$out" | grep -q '^Name:'
+              }
+              allowed() { n=$1; shift; "$@"; report "$n" $?; }
+              denied()  { n=$1; shift; if "$@"; then report "$n" 1; else report "$n" 0; fi; }
+              allowed broker-8443      reach "broker.$NS.svc.cluster.local" 8443
+              allowed restricted-dns   resolves "broker.$NS.svc.cluster.local" "$RESTRICTED_DNS_IP"
+              allowed coordinator-9000 reach "coordinator.$NS.svc.cluster.local" 9000
+              allowed coordinator-9001 reach "coordinator.$NS.svc.cluster.local" 9001
+              denied  coordinator-9002 reach "coordinator.$NS.svc.cluster.local" 9002
+              denied  coordinator-9003 reach "coordinator.$NS.svc.cluster.local" 9003
+              denied  broker-8444      reach "broker.$NS.svc.cluster.local" 8444
+              denied  postgres-5432    reach "postgres.$NS.svc.cluster.local" 5432
+              denied  external-ip      reach 1.1.1.1 443
+              denied  kube-dns         resolves "broker.$NS.svc.cluster.local" "$KUBE_DNS_IP"
+              denied  internet         curl -sS -m 5 -o /dev/null https://example.com
+              echo "SUMMARY failures=$fails"
+              [ "$fails" = 0 ]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kubeclaw-netpol-probe-control
+  labels:
+    # No workload labels: no egress policy selects this pod.
+    kubeclaw.io/admin-client: "true"
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  activeDeadlineSeconds: 180
+  containers:
+    - name: probe
+      image: curlimages/curl:8.10.1
+      env:
+        - name: NS
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+      command:
+        - /bin/sh
+        - -c
+        - |
+          fails=0
+          report() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; fails=$((fails+1)); fi; }
+          reach() { nc -z -w 3 "$1" "$2" >/dev/null 2>&1; }
+          allowed() { n=$1; shift; "$@"; report "$n" $?; }
+          allowed control-coordinator-9002 reach "coordinator.$NS.svc.cluster.local" 9002
+          allowed control-postgres-5432    reach "postgres.$NS.svc.cluster.local" 5432
+          echo "SUMMARY failures=$fails"
+          [ "$fails" = 0 ]
