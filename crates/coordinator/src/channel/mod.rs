@@ -1028,7 +1028,12 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         Err(e) => return Admit::refuse(e.code(), e.message()),
     };
     let owner = Owner::new(verified.principal, &inbound.native_identity);
-    let idem = match dedupe_key(verification, inbound, verified.signed_webhook.as_ref()) {
+    let idem = match dedupe_key(
+        verification,
+        inbound,
+        verified.principal,
+        verified.signed_webhook.as_ref(),
+    ) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, instance_id = %instance_id, "computing the inbound dedupe key failed");
@@ -1892,6 +1897,31 @@ async fn verify_and_resolve_oidc_principal(
     Ok(principal)
 }
 
+/// Issue #66: the stored dedupe key for `none`/`oidc_jwt`/`adapter_attested` is
+/// `hex(sha256("kc-dedupe-v2" || len-prefixed conversation_ref, principal id, native identity, raw key))`,
+/// so a key chosen by one sender cannot suppress another conversation's or sender's message.
+/// Always 64 hex chars. Fields are u64-BE length-prefixed so `("ab","c")` and `("a","bc")` differ.
+/// The wire echo (`OutboundStart.idempotency_key`) stays the adapter's RAW key.
+/// `principal` is `Some` only for `oidc_jwt`. On `none`/`adapter_attested` the principal is a
+/// function of `native_identity` and CHANGES when that identity is linked (a link-code `YES` links
+/// it mid-conversation), so including it would make a redelivery after the link miss its own row.
+pub fn scoped_dedupe_key(
+    conversation_ref: &str,
+    principal: Option<kubeclaw_store::PrincipalId>,
+    native_identity: &str,
+    raw_key: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"kc-dedupe-v2");
+    let principal = principal.map(|p| p.0.to_string()).unwrap_or_default();
+    for f in [conversation_ref, principal.as_str(), native_identity, raw_key] {
+        h.update((f.len() as u64).to_be_bytes());
+        h.update(f.as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
 /// The key `mark_inbound_seen` gates on for this delivery (M2d spec §3-§4,
 /// M7): for `matrix_event`, the *verified* event_id -- `signed_payload` as
 /// UTF-8, ignoring the adapter's own `idempotency_key` entirely, so a
@@ -1906,7 +1936,8 @@ async fn verify_and_resolve_oidc_principal(
 /// of being refused. Unreachable once Task 4 lands, for the same reason
 /// it's unreachable today (`matrix_event` fails closed before this runs).
 ///
-/// For every other scheme, `Ok` of the adapter's own `idempotency_key` --
+/// For `none`/`oidc_jwt`/`adapter_attested`, `Ok` of `scoped_dedupe_key` over the adapter's
+/// `idempotency_key` (issue #66) --
 /// except when it's empty, which is `Ok(None)`, not `Ok(Some(""))`: an
 /// empty string is not a real key, and every adapter that has never sent
 /// one must keep behaving exactly as it did before M7 (no dedupe at all),
@@ -1915,6 +1946,7 @@ async fn verify_and_resolve_oidc_principal(
 fn dedupe_key(
     verification: kubeclaw_store::Verification,
     inbound: &Inbound,
+    principal: kubeclaw_store::PrincipalId,
     signed_webhook: Option<&crate::auth::signed_webhook::VerifiedSignedWebhook>,
 ) -> anyhow::Result<Option<String>> {
     match verification {
@@ -1927,7 +1959,19 @@ fn dedupe_key(
             if inbound.idempotency_key.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(inbound.idempotency_key.clone()))
+                // `native_identity` is unverified on `none`/`adapter_attested` (it is what
+                // distinguishes senders there) and unused on `oidc_jwt` (the verified principal
+                // already scopes it, and an adapter may send anything in that field).
+                let (principal, native) = match verification {
+                    kubeclaw_store::Verification::OidcJwt => (Some(principal), ""),
+                    _ => (None, inbound.native_identity.as_str()),
+                };
+                Ok(Some(scoped_dedupe_key(
+                    &inbound.conversation_ref,
+                    principal,
+                    native,
+                    &inbound.idempotency_key,
+                )))
             }
         }
         // V16 (replaces V5): `sha256_hex(verification_credential ‖
@@ -2104,49 +2148,109 @@ mod dedupe_key_tests {
         }
     }
 
+    fn pid(n: u128) -> kubeclaw_store::PrincipalId {
+        kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(n))
+    }
+
+    fn key(v: Verification, i: &Inbound, p: u128) -> Option<String> {
+        dedupe_key(v, i, pid(p), None).unwrap()
+    }
+
+    fn in_conv(conv: &str, native: &str, k: &str) -> Inbound {
+        let mut i = inbound(k, &[]);
+        i.conversation_ref = conv.to_string();
+        i.native_identity = native.to_string();
+        i
+    }
+
+    const SCOPED: [Verification; 3] = [
+        Verification::None,
+        Verification::OidcJwt,
+        Verification::AdapterAttested,
+    ];
+
     #[test]
-    fn adapter_attested_dedupes_on_the_adapters_idempotency_key() {
-        assert_eq!(
-            dedupe_key(Verification::AdapterAttested, &inbound("k3", &[]), None).unwrap(),
-            Some("k3".to_string())
-        );
-        assert_eq!(
-            dedupe_key(Verification::AdapterAttested, &inbound("", &[]), None).unwrap(),
-            None,
-            "an empty key is not a key"
+    fn same_raw_key_in_different_conversations_gives_different_stored_keys() {
+        for v in SCOPED {
+            assert_ne!(
+                key(v, &in_conv("c1", "n", "k"), 1),
+                key(v, &in_conv("c2", "n", "k"), 1),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_jwt_different_principals_in_one_conversation_give_different_keys() {
+        let i = in_conv("c", "n", "k");
+        assert_ne!(
+            key(Verification::OidcJwt, &i, 1),
+            key(Verification::OidcJwt, &i, 2)
         );
     }
 
     #[test]
-    fn none_scheme_uses_the_idempotency_key_when_present() {
+    fn none_and_adapter_attested_ignore_the_principal_so_linking_mid_flight_keeps_the_key() {
+        for v in [Verification::None, Verification::AdapterAttested] {
+            let i = in_conv("c", "alice", "k");
+            assert_eq!(key(v, &i, 1), key(v, &i, 2), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn none_and_adapter_attested_scope_by_native_identity() {
+        for v in [Verification::None, Verification::AdapterAttested] {
+            assert_ne!(
+                key(v, &in_conv("c", "alice", "k"), 1),
+                key(v, &in_conv("c", "bob", "k"), 1),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_jwt_ignores_native_identity() {
         assert_eq!(
-            dedupe_key(Verification::None, &inbound("k1", &[]), None).unwrap(),
-            Some("k1".to_string())
+            key(Verification::OidcJwt, &in_conv("c", "alice", "k"), 1),
+            key(Verification::OidcJwt, &in_conv("c", "anything", "k"), 1)
         );
     }
 
     #[test]
-    fn none_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
-        assert_eq!(
-            dedupe_key(Verification::None, &inbound("", &[]), None).unwrap(),
-            None
-        );
+    fn the_scoped_key_is_stable_and_always_64_hex_chars() {
+        for v in SCOPED {
+            let i = in_conv("c", "n", "k");
+            assert_eq!(key(v, &i, 1), key(v, &i, 1));
+            for raw in ["k", &"x".repeat(5000)] {
+                let k = key(v, &in_conv("c", "n", raw), 1).unwrap();
+                assert_eq!(k.len(), 64);
+                assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
     }
 
     #[test]
-    fn oidc_jwt_scheme_uses_the_idempotency_key_when_present() {
-        assert_eq!(
-            dedupe_key(Verification::OidcJwt, &inbound("k2", &[]), None).unwrap(),
-            Some("k2".to_string())
-        );
+    fn field_encoding_is_unambiguous() {
+        let a = key(Verification::None, &in_conv("ab", "n", "c"), 1);
+        let b = key(Verification::None, &in_conv("a", "n", "bc"), 1);
+        assert_ne!(a, b);
+        let a = key(Verification::None, &in_conv("c", "ab", "c"), 1);
+        let b = key(Verification::None, &in_conv("c", "a", "bc"), 1);
+        assert_ne!(a, b);
     }
 
     #[test]
-    fn oidc_jwt_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
-        assert_eq!(
-            dedupe_key(Verification::OidcJwt, &inbound("", &[]), None).unwrap(),
-            None
-        );
+    fn an_empty_raw_key_is_no_dedupe_on_every_scoped_scheme() {
+        for v in SCOPED {
+            assert_eq!(key(v, &inbound("", &[]), 1), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_stored_key_is_never_the_raw_key() {
+        for v in SCOPED {
+            assert_ne!(key(v, &inbound("k1", &[]), 1), Some("k1".to_string()));
+        }
     }
 
     #[test]
@@ -2155,6 +2259,7 @@ mod dedupe_key_tests {
             dedupe_key(
                 Verification::MatrixEvent,
                 &inbound("adapter-sent-this-ignored", b"$event-id-123"),
+                pid(1),
                 None
             )
             .unwrap(),
@@ -2170,6 +2275,7 @@ mod dedupe_key_tests {
         assert!(dedupe_key(
             Verification::MatrixEvent,
             &inbound("k3", &[0xff, 0xfe]),
+            pid(1),
             None
         )
         .is_err());
@@ -2186,12 +2292,14 @@ mod dedupe_key_tests {
         let key1 = dedupe_key(
             Verification::SignedWebhook,
             &inbound("adapter-claim-ignored", &[]),
+            pid(1),
             Some(&ctx),
         )
         .unwrap();
         let key2 = dedupe_key(
             Verification::SignedWebhook,
             &inbound("different-claim", &[]),
+            pid(1),
             Some(&ctx),
         )
         .unwrap();
@@ -2207,7 +2315,7 @@ mod dedupe_key_tests {
         // Fail-closed positive control: dedupe_key must never silently skip
         // dedupe for signed_webhook just because the caller forgot to pass
         // the verified context.
-        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), None).is_err());
+        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), pid(1), None).is_err());
     }
 }
 

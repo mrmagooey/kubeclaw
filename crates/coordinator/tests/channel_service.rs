@@ -1997,11 +1997,38 @@ async fn a_rejected_delivery_never_burns_its_idempotency_key() {
 /// Whether an `inbound_seen` row exists for this key -- a DB-level check of
 /// exactly the state `mark_inbound_seen`/`release_inbound_seen` manage,
 /// independent of anything observable on the wire.
+/// The stored (scoped, issue #66) dedupe key for a message on a `none` channel (scope: conversation
+/// and native identity; the principal is not part of the weak schemes' key).
+async fn scoped_key(
+    _pool: &PgPool,
+    _channel_instance_id: &str,
+    conversation_ref: &str,
+    native_identity: &str,
+    raw_key: &str,
+) -> String {
+    kubeclaw_coordinator::channel::scoped_dedupe_key(
+        conversation_ref,
+        None,
+        native_identity,
+        raw_key,
+    )
+}
+
 async fn inbound_seen_row_exists(
     pool: &PgPool,
     channel_instance_id: &str,
-    dedupe_key: &str,
+    conversation_ref: &str,
+    native_identity: &str,
+    raw_key: &str,
 ) -> bool {
+    let dedupe_key = scoped_key(
+        pool,
+        channel_instance_id,
+        conversation_ref,
+        native_identity,
+        raw_key,
+    )
+    .await;
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2",
     )
@@ -2073,7 +2100,7 @@ async fn a_pre_turn_failure_releases_the_dedupe_key_so_redelivery_succeeds() {
     assert!(poisoned.text.is_empty(), "the turn must never have run");
 
     assert!(
-        !inbound_seen_row_exists(&pool, "chan-release-conv", "pre-turn-key").await,
+        !inbound_seen_row_exists(&pool, "chan-release-conv", "poison-conv-ref", "alice-native", "pre-turn-key").await,
         "a pre-turn failure must release its dedupe key, not leave it burned"
     );
     assert_eq!(
@@ -2146,7 +2173,7 @@ async fn a_turn_that_errors_never_releases_its_dedupe_key() {
     assert_eq!(err.message, kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE);
 
     assert!(
-        inbound_seen_row_exists(&pool, "chan-turn-error-key", "turn-err-key").await,
+        inbound_seen_row_exists(&pool, "chan-turn-error-key", "conv-turn-err", "alice-native", "turn-err-key").await,
         "a turn that started must never have its dedupe key released, even though it errored"
     );
 
@@ -2466,9 +2493,9 @@ async fn the_per_owner_cap_and_the_key_cap_refuse_with_conversation_busy_and_rec
     );
 
     // A refused message's key is NOT recorded (the identical key may be resent); the running one is.
-    assert!(inbound_seen_row_exists(&pool, "chan-busy", "k-a0").await);
-    assert!(!inbound_seen_row_exists(&pool, "chan-busy", "k-a5").await);
-    assert!(!inbound_seen_row_exists(&pool, "chan-busy", "k-c0").await);
+    assert!(inbound_seen_row_exists(&pool, "chan-busy", "conv", "alice-native", "k-a0").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-busy", "conv", "alice-native", "k-a5").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-busy", "conv", "carol-native", "k-c0").await);
 
     // Positive control: once the running turn ends there is room again, and Carol's resend queues.
     release.add_permits(1);
@@ -2493,7 +2520,8 @@ async fn duplicates_get_start_and_duplicate_end_and_never_hold_a_slot() {
     let (tx, mut stream) = connect_and_register(addr, "chan-dup", "cred").await;
 
     // A key already recorded by an earlier delivery (as after a replay).
-    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", "k-db")
+    let k_db = scoped_key(&pool, "chan-dup", "conv-1", "alice-native", "k-db").await;
+    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", &k_db)
         .await
         .unwrap();
 
@@ -2555,7 +2583,8 @@ async fn duplicates_get_start_and_duplicate_end_and_never_hold_a_slot() {
 
     // (3) A QUEUED message whose key was recorded meanwhile: Start (at accept), then End
     // `duplicate_delivery` at dequeue; the next message still runs.
-    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", "q1")
+    let q1 = scoped_key(&pool, "chan-dup", "conv-2", "alice-native", "q1").await;
+    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", &q1)
         .await
         .unwrap();
     release.add_permits(1); // r1 finishes
@@ -2587,8 +2616,8 @@ async fn a_queued_message_is_not_recorded_seen_so_a_replay_after_a_restart_runs_
     recv_start(&mut stream1).await;
     assert_eq!(started.recv().await, Some(1));
     // k1's turn started: recorded. k2 is only queued: NOT recorded.
-    assert!(inbound_seen_row_exists(&pool, "chan-restart", "k1").await);
-    assert!(!inbound_seen_row_exists(&pool, "chan-restart", "k2").await);
+    assert!(inbound_seen_row_exists(&pool, "chan-restart", "conv", "alice-native", "k1").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-restart", "conv", "alice-native", "k2").await);
 
     // "Restart": a new server (empty TurnControl) on the same database; the adapter
     // replays both unacknowledged messages.
@@ -2672,11 +2701,11 @@ async fn a_cancelled_queued_message_consumes_no_quota_and_its_key_is_recorded_se
         "a cancelled queued message consumes no quota: {before} -> {after}"
     );
     assert!(
-        inbound_seen_row_exists(&pool, "chan-qc", "k2").await,
+        inbound_seen_row_exists(&pool, "chan-qc", "conv", "alice-native", "k2").await,
         "R5: the cancelled key is recorded"
     );
     assert!(
-        !inbound_seen_row_exists(&pool, "chan-qc", "k3").await,
+        !inbound_seen_row_exists(&pool, "chan-qc", "conv", "alice-native", "k3").await,
         "k3 is still only queued"
     );
     let audit: i64 = sqlx::query_scalar(
@@ -2881,7 +2910,7 @@ async fn cancel_ends_only_the_owners_turns_a_stranger_gets_nothing_to_cancel_and
     // Alice's keys are recorded (a replay is dropped). (b2's own key is deliberately not
     // asserted here: it is recorded the moment b2 is promoted, which races this line.)
     for k in ["m1", "m2", "m3"] {
-        assert!(inbound_seen_row_exists(&pool, "chan-cx", k).await, "{k}");
+        assert!(inbound_seen_row_exists(&pool, "chan-cx", "conv", "alice-native", k).await, "{k}");
     }
 
     // (4) The survivor RUNS (it is promoted when alice's running turn is cleaned up) and finishes.
@@ -2891,7 +2920,7 @@ async fn cancel_ends_only_the_owners_turns_a_stranger_gets_nothing_to_cancel_and
     assert_eq!(b2_end.turn_id, b2_start.turn_id);
     assert!(b2_end.error.is_none());
     assert!(
-        inbound_seen_row_exists(&pool, "chan-cx", "b2").await,
+        inbound_seen_row_exists(&pool, "chan-cx", "conv", "bob-native", "b2").await,
         "b2 started, so it is recorded"
     );
     tokio::time::timeout(
@@ -3159,7 +3188,7 @@ async fn queued_behind_running_then(
     let e1 = take(&mut ends, &s1.turn_id);
     let e2 = take(&mut ends, &s2.turn_id);
     let extra_llm_call = started.try_recv().is_ok();
-    let seen = inbound_seen_row_exists(&pool, "chan-rv", "k2").await;
+    let seen = inbound_seen_row_exists(&pool, "chan-rv", "conv", "alice-native", "k2").await;
     let roles = conv_roles(&pool, "chan-rv", "conv").await;
     (e1, e2, seen, roles, extra_llm_call)
 }
@@ -3250,7 +3279,7 @@ async fn cancel_twice(
     assert_eq!(m2_end.as_ref().unwrap().turn_id, m2.turn_id);
     let m2_end =
         m2_end.filter(|e| e.error.as_ref().map(|x| x.code.as_str()) != Some(TURN_CANCELLED_CODE));
-    let c1_recorded = inbound_seen_row_exists(&pool, "chan-cd", "c1").await;
+    let c1_recorded = inbound_seen_row_exists(&pool, "chan-cd", "conv", "alice-native", "c1").await;
     (reply, m2_end, c1_recorded)
 }
 
