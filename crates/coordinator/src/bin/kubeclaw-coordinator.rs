@@ -954,7 +954,7 @@ async fn run_server_inner(
         .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
         .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
         .add_service(health_service)
-        .add_service(ChannelServiceServer::new(service))
+        .add_service(kubeclaw_coordinator::channel::channel_server(service))
         .serve_with_shutdown(config.grpc_bind, shutdown.clone().wait());
     match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
     {

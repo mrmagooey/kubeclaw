@@ -351,11 +351,21 @@ async fn await_pending(p: Arc<PendingResult>) -> DonePayload {
 
 const IDEMPOTENCY_CACHE_CAP: usize = 1024;
 
-/// The reply cache is keyed by (conversation, idempotency_key), matching the coordinator's scoping
-/// (issue #66): the same key in two conversations is two messages. Length-prefixed so the pair is
-/// unambiguous. The wire `idempotency_key` stays the client's raw key.
-fn cache_key(conversation: &str, key: &str) -> String {
-    format!("{}:{conversation}{key}", conversation.len())
+/// Length-prefixed join, so a tuple of parts is unambiguous (`("a","bc")` differs from `("ab","c")`).
+fn scoped(parts: &[&str]) -> String {
+    parts.iter().map(|p| format!("{}:{p}", p.len())).collect()
+}
+
+/// The reply cache is keyed by (conversation, sender, idempotency_key), matching the coordinator's scoping
+/// (issues #66, #63): the same key in two conversations, or from two senders, is two messages. The wire
+/// `idempotency_key` stays the client's raw key.
+fn cache_key(conversation: &str, user: &str, key: &str) -> String {
+    scoped(&[conversation, user, key])
+}
+
+/// The in-flight (replay) key: (conversation, idempotency_key), the pair a reply's Start names.
+fn inflight_key(conversation: &str, key: &str) -> String {
+    scoped(&[conversation, key])
 }
 
 #[derive(Default)]
@@ -474,8 +484,8 @@ impl From<&Config> for Declared {
 /// was never seen falls back to the legacy rule of claiming the oldest waiter.
 #[derive(Default)]
 struct TurnBinder {
-    /// Requests awaiting their reply, oldest first, with the idempotency_key each sent.
-    waiting: Mutex<VecDeque<(String, mpsc::Sender<TurnEvent>)>>,
+    /// Requests awaiting their reply, oldest first, with the (conversation, idempotency_key) each sent.
+    waiting: Mutex<VecDeque<(String, String, mpsc::Sender<TurnEvent>)>>,
     /// Turns whose Start was seen but matched no waiter (UNSOLICITED, or a REPLY whose request is gone).
     unclaimed: Mutex<HashSet<String>>,
     bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
@@ -546,24 +556,27 @@ impl TurnBinder {
         let mut waiting = self.waiting.lock().unwrap();
         inflight
             .iter()
-            .map(|(key, (inbound, tx, _))| {
-                waiting.retain(|(k, _)| k != key);
-                waiting.push_back((key.clone(), tx.clone()));
+            .map(|(_, (inbound, tx, _))| {
+                let (conv, key) = (&inbound.conversation_ref, &inbound.idempotency_key);
+                waiting.retain(|(c, k, _)| c != conv || k != key);
+                waiting.push_back((conv.clone(), key.clone(), tx.clone()));
                 inbound.clone()
             })
             .collect()
     }
 
-    fn register_waiter(&self, idempotency_key: &str, tx: mpsc::Sender<TurnEvent>) {
-        self.waiting
-            .lock()
-            .unwrap()
-            .push_back((idempotency_key.to_string(), tx));
+    fn register_waiter(&self, conversation: &str, idempotency_key: &str, tx: mpsc::Sender<TurnEvent>) {
+        self.waiting.lock().unwrap().push_back((
+            conversation.to_string(),
+            idempotency_key.to_string(),
+            tx,
+        ));
     }
 
-    /// Handles an `OutboundStart`: a REPLY binds `turn_id` to the waiter that sent `idempotency_key`; an
+    /// Handles an `OutboundStart`: a REPLY binds `turn_id` to the waiter that sent `idempotency_key` in
+    /// `conversation` (the same key in two conversations is two messages, issue #66); an
     /// UNSOLICITED one (or a REPLY matching no waiter) binds nothing and marks the turn unclaimed.
-    fn on_start(&self, turn_id: &str, idempotency_key: &str, origin: i32) {
+    fn on_start(&self, turn_id: &str, conversation: &str, idempotency_key: &str, origin: i32) {
         use kubeclaw_proto::channel::OutboundOrigin;
         if origin == OutboundOrigin::OriginUnspecified as i32 {
             // Legacy coordinator: no correlation fields, arrival order is all there is.
@@ -579,13 +592,13 @@ impl TurnBinder {
             let mut waiting = self.waiting.lock().unwrap();
             waiting
                 .iter()
-                .position(|(k, _)| k == idempotency_key)
+                .position(|(c, k, _)| c == conversation && k == idempotency_key)
                 .and_then(|i| waiting.remove(i))
         } else {
             None
         };
         match claimed {
-            Some((_, tx)) => {
+            Some((_, _, tx)) => {
                 bound.insert(turn_id.to_string(), tx);
             }
             None => {
@@ -604,7 +617,7 @@ impl TurnBinder {
         if self.unclaimed.lock().unwrap().contains(turn_id) {
             return None;
         }
-        let (_, tx) = self.waiting.lock().unwrap().pop_front()?;
+        let (_, _, tx) = self.waiting.lock().unwrap().pop_front()?;
         bound.insert(turn_id.to_string(), tx.clone());
         Some(tx)
     }
@@ -648,7 +661,7 @@ impl TurnBinder {
         self.waiting
             .lock()
             .unwrap()
-            .retain(|(_, w)| !w.same_channel(tx));
+            .retain(|(_, _, w)| !w.same_channel(tx));
     }
 }
 
@@ -695,7 +708,7 @@ async fn post_cancel(
     let cancel = build_cancel(&req.conversation, &req.user);
     state
         .turns
-        .register_waiter(&cancel.idempotency_key, tx.clone());
+        .register_waiter(&cancel.conversation_ref, &cancel.idempotency_key, tx.clone());
     state
         .outbox_tx
         .send(Outbox::Inbound(Box::new(cancel)))
@@ -970,7 +983,7 @@ async fn post_message(
         ));
     }
 
-    let ckey = cache_key(&req.conversation, &req.idempotency_key);
+    let ckey = cache_key(&req.conversation, &req.user, &req.idempotency_key);
     match state.idempotency.check_or_reserve(&ckey) {
         IdemState::Done(p) => return Ok(final_only_stream(p)),
         IdemState::Pending(p) => return Ok(final_only_stream(await_pending(p).await)),
@@ -1009,7 +1022,7 @@ async fn post_message(
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
     state
         .turns
-        .register_waiter(&req.idempotency_key, tx.clone());
+        .register_waiter(&req.conversation, &req.idempotency_key, tx.clone());
 
     let inbound = build_inbound(
         &req.conversation,
@@ -1020,13 +1033,19 @@ async fn post_message(
     );
     state
         .turns
-        .track_inflight(&req.idempotency_key, inbound.clone(), tx);
+        .track_inflight(
+            &inflight_key(&req.conversation, &req.idempotency_key),
+            inbound.clone(),
+            tx,
+        );
     state
         .outbox_tx
         .send(Outbox::Inbound(Box::new(inbound)))
         .await
         .map_err(|_| {
-            state.turns.untrack_inflight(&req.idempotency_key);
+            state
+                .turns
+                .untrack_inflight(&inflight_key(&req.conversation, &req.idempotency_key));
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "coordinator link down".to_string(),
@@ -1034,6 +1053,7 @@ async fn post_message(
         })?;
 
     let idem = req.idempotency_key.clone();
+    let inflight = inflight_key(&req.conversation, &req.idempotency_key);
     let idem_cache = state.idempotency.clone();
     let outbox_tx = state.outbox_tx.clone();
     let turns = state.turns.clone();
@@ -1079,7 +1099,7 @@ async fn post_message(
                         },
                     );
                     turns.release(&turn_id);
-                    turns.untrack_inflight(&idem);
+                    turns.untrack_inflight(&inflight);
                     let _ = outbox_tx
                         .send(Outbox::Ack(Ack {
                             turn_id: turn_id.clone(),
@@ -1129,7 +1149,7 @@ fn is_duplicate_delivery(e: &kubeclaw_proto::channel::OutboundEnd) -> bool {
 async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
-            turns.on_start(&s.turn_id, &s.idempotency_key, s.origin);
+            turns.on_start(&s.turn_id, &s.conversation_ref, &s.idempotency_key, s.origin);
         }
         Some(coordinator_msg::Payload::OutboundChunk(c)) => {
             if let Some(tx) = turns.resolve(&c.turn_id) {
@@ -1560,13 +1580,13 @@ mod tests {
         let (tx2, _rx2) = mpsc::channel::<TurnEvent>(1);
         // Positive control: without forgetting, the FIFO head claims the first message.
         let kept = TurnBinder::default();
-        kept.register_waiter("k1", tx1.clone());
-        kept.register_waiter("k2", tx2.clone());
+        kept.register_waiter("", "k1", tx1.clone());
+        kept.register_waiter("", "k2", tx2.clone());
         assert!(kept.resolve("t").unwrap().same_channel(&tx1));
         // A waiter that will never be served (a cancel that timed out) is removed.
         let binder = TurnBinder::default();
-        binder.register_waiter("k1", tx1.clone());
-        binder.register_waiter("k2", tx2.clone());
+        binder.register_waiter("", "k1", tx1.clone());
+        binder.register_waiter("", "k2", tx2.clone());
         binder.forget_waiter(&tx1);
         assert!(binder.resolve("t").unwrap().same_channel(&tx2));
     }
@@ -2000,18 +2020,18 @@ mod tests {
     fn the_reply_cache_is_scoped_by_conversation() {
         let cache = IdempotencyCache::default();
         assert!(matches!(
-            cache.check_or_reserve(&cache_key("c1", "1")),
+            cache.check_or_reserve(&cache_key("c1", "u", "1")),
             IdemState::New
         ));
         assert!(
-            matches!(cache.check_or_reserve(&cache_key("c2", "1")), IdemState::New),
+            matches!(cache.check_or_reserve(&cache_key("c2", "u", "1")), IdemState::New),
             "the same key in another conversation is a new message"
         );
         assert!(matches!(
-            cache.check_or_reserve(&cache_key("c1", "1")),
+            cache.check_or_reserve(&cache_key("c1", "u", "1")),
             IdemState::Pending(_)
         ));
-        assert_ne!(cache_key("a", "bc"), cache_key("ab", "c"));
+        assert_ne!(cache_key("a", "u", "bc"), cache_key("ab", "u", "c"));
     }
 
     #[tokio::test]
@@ -2217,7 +2237,7 @@ mod tests {
         use kubeclaw_proto::channel::OutboundOrigin;
         let binder = TurnBinder::default();
         let (tx, _rx) = mpsc::channel(4);
-        binder.register_waiter("k1", tx.clone());
+        binder.register_waiter("", "k1", tx.clone());
         let inbound = Inbound {
             idempotency_key: "k1".into(),
             text: "hi".into(),
@@ -2225,12 +2245,12 @@ mod tests {
         };
         binder.track_inflight("k1", inbound.clone(), tx.clone());
         // The first session: a Start binds the waiter to a turn that never ends.
-        binder.on_start("cut-off", "k1", OutboundOrigin::OriginReply as i32);
+        binder.on_start("cut-off", "", "k1", OutboundOrigin::OriginReply as i32);
         assert!(binder.resolve("cut-off").is_some());
         // After the reconnect the message is replayed, unchanged, and its waiter is back.
         let replay = binder.replay_inflight();
         assert_eq!(replay, vec![inbound]);
-        binder.on_start("replayed", "k1", OutboundOrigin::OriginReply as i32);
+        binder.on_start("replayed", "", "k1", OutboundOrigin::OriginReply as i32);
         assert!(
             binder.resolve("replayed").unwrap().same_channel(&tx),
             "the replay's reply reaches the original request"
@@ -2244,7 +2264,7 @@ mod tests {
     fn turn_binder_binds_on_first_sight_regardless_of_message_kind() {
         let binder = TurnBinder::default();
         let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
-        binder.register_waiter("k", tx);
+        binder.register_waiter("", "k", tx);
         // Simulates a coordinator that skips OutboundStart and sends only
         // OutboundEnd: the first sighting of "turn-9" must still claim the
         // sole registered waiter.
@@ -2320,6 +2340,7 @@ mod tests {
                         uri: "https://example.com/s".into(),
                         title: "S".into(),
                     }],
+                    conversation_ref: String::new(),
                 },
             )),
         };
@@ -2359,7 +2380,7 @@ mod tests {
         ] {
             let binder = TurnBinder::default();
             let (tx, mut rx) = mpsc::channel(4);
-            binder.register_waiter("k", tx);
+            binder.register_waiter("", "k", tx);
             dispatch(end(), &binder, &declared).await;
             match rx.recv().await {
                 Some(TurnEvent::Done {
@@ -2421,6 +2442,7 @@ mod tests {
                     attachments: vec![],
                     error: None,
                     consulted_links: vec![],
+                    conversation_ref: String::new(),
                 },
             )),
         }
@@ -2452,7 +2474,7 @@ mod tests {
         );
         // Positive control: with a waiter registered the End goes to the waiter and is NOT recorded.
         let (tx, mut rx) = mpsc::channel(4);
-        binder.register_waiter("k", tx);
+        binder.register_waiter("", "k", tx);
         dispatch(end_msg("t-asked", "answer"), &binder, &declared).await;
         assert!(matches!(rx.recv().await, Some(TurnEvent::Done { .. })));
         assert_eq!(
@@ -2507,11 +2529,20 @@ mod tests {
         key: &str,
         origin: kubeclaw_proto::channel::OutboundOrigin,
     ) -> CoordinatorMsg {
+        start_msg_in(turn, "", key, origin)
+    }
+
+    fn start_msg_in(
+        turn: &str,
+        conversation: &str,
+        key: &str,
+        origin: kubeclaw_proto::channel::OutboundOrigin,
+    ) -> CoordinatorMsg {
         CoordinatorMsg {
             payload: Some(coordinator_msg::Payload::OutboundStart(
                 kubeclaw_proto::channel::OutboundStart {
                     turn_id: turn.into(),
-                    conversation_ref: "c".into(),
+                    conversation_ref: conversation.into(),
                     idempotency_key: key.into(),
                     origin: origin as i32,
                     ..Default::default()
@@ -2530,8 +2561,8 @@ mod tests {
         let binder = TurnBinder::default();
         let (tx_a, mut rx_a) = mpsc::channel(4);
         let (tx_b, mut rx_b) = mpsc::channel(4);
-        binder.register_waiter("key-a", tx_a);
-        binder.register_waiter("key-b", tx_b);
+        binder.register_waiter("", "key-a", tx_a);
+        binder.register_waiter("", "key-b", tx_b);
         // B's turn is announced first: arrival order would hand it to A.
         dispatch(start_msg("t-b", "key-b", OriginReply), &binder, &declared).await;
         dispatch(start_msg("t-a", "key-a", OriginReply), &binder, &declared).await;
@@ -2547,6 +2578,60 @@ mod tests {
         }
     }
 
+    /// Issue #66: two concurrent sends with the SAME key in different conversations each get their own reply,
+    /// whichever Start arrives first (a Start names its conversation).
+    #[tokio::test]
+    async fn the_same_key_in_two_conversations_binds_each_reply_to_its_own_request() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let declared = Declared {
+            attachments: false,
+            consulted_links: false,
+        };
+        let binder = TurnBinder::default();
+        let (tx_1, mut rx_1) = mpsc::channel(4);
+        let (tx_2, mut rx_2) = mpsc::channel(4);
+        binder.register_waiter("conv-1", "1", tx_1);
+        binder.register_waiter("conv-2", "1", tx_2);
+        // conv-2's turn is announced first: raw-key binding would hand it to conv-1's request.
+        dispatch(start_msg_in("t-2", "conv-2", "1", OriginReply), &binder, &declared).await;
+        dispatch(start_msg_in("t-1", "conv-1", "1", OriginReply), &binder, &declared).await;
+        dispatch(end_msg("t-2", "for conv-2"), &binder, &declared).await;
+        dispatch(end_msg("t-1", "for conv-1"), &binder, &declared).await;
+        match rx_1.recv().await {
+            Some(TurnEvent::Done { text, .. }) => assert_eq!(text, "for conv-1"),
+            _ => panic!("conv-1 expected its own reply"),
+        }
+        match rx_2.recv().await {
+            Some(TurnEvent::Done { text, .. }) => assert_eq!(text, "for conv-2"),
+            _ => panic!("conv-2 expected its own reply"),
+        }
+    }
+
+    #[test]
+    fn two_senders_in_one_conversation_with_the_same_key_do_not_share_a_cached_reply() {
+        let cache = IdempotencyCache::default();
+        let alice = cache_key("c", "alice", "1");
+        let bob = cache_key("c", "bob", "1");
+        assert_ne!(alice, bob);
+        assert!(matches!(cache.check_or_reserve(&alice), IdemState::New));
+        cache.complete(
+            &alice,
+            DonePayload {
+                text: "alice's reply".into(),
+                attachments: vec![],
+                consulted_links: vec![],
+            },
+        );
+        assert!(
+            matches!(cache.check_or_reserve(&bob), IdemState::New),
+            "bob's message is not served from alice's cache entry"
+        );
+        assert!(matches!(
+            cache.check_or_reserve(&alice),
+            IdemState::Done(_)
+        ));
+    }
+
     #[tokio::test]
     async fn an_unsolicited_start_never_claims_a_waiting_request() {
         use kubeclaw_proto::channel::OutboundOrigin::{OriginReply, OriginUnsolicited};
@@ -2556,7 +2641,7 @@ mod tests {
         };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
-        binder.register_waiter("key-a", tx);
+        binder.register_waiter("", "key-a", tx);
         // A follow-up arrives while A's request is still waiting: it must not steal A's slot.
         dispatch(
             start_msg("t-followup", "", OriginUnsolicited),
@@ -2592,7 +2677,7 @@ mod tests {
         };
         let binder = TurnBinder::default();
         let (tx, mut rx) = mpsc::channel(4);
-        binder.register_waiter("replayed", tx.clone());
+        binder.register_waiter("", "replayed", tx.clone());
         binder.track_inflight("replayed", Inbound::default(), tx);
         // The original turn T1 is running; the link blips and the message is replayed.
         dispatch(start_msg("t1", "replayed", OriginReply), &binder, &declared).await;
@@ -2645,8 +2730,8 @@ mod tests {
         use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
         let binder = TurnBinder::default();
         let (tx, _rx) = mpsc::channel::<TurnEvent>(1);
-        binder.register_waiter("key-a", tx);
-        binder.on_start("t-x", "key-other", OriginReply as i32);
+        binder.register_waiter("", "key-a", tx);
+        binder.on_start("t-x", "", "key-other", OriginReply as i32);
         assert!(binder.resolve("t-x").is_none());
         assert!(
             binder.resolve("t-y").is_some(),

@@ -119,6 +119,60 @@ impl From<&crate::auth::signed_webhook::SignedWebhookReject> for VerifyError {
         }
     }
 }
+/// Largest `Inbound.text`, in UTF-8 bytes (checked when `control` is NONE). Advertised in `Registered.limits`.
+pub const MAX_INBOUND_TEXT_BYTES: usize = 262_144;
+/// Largest `conversation_ref`, in bytes. Advertised in `Registered.limits`.
+pub const MAX_CONVERSATION_REF_BYTES: usize = 512;
+/// The decode ceiling for one gRPC message on the channel stream (tonic's own default is 4 MiB; stated here so it is a constant).
+/// An oversized frame ends the stream with `OutOfRange` before it reaches admission.
+pub const MAX_INBOUND_FRAME_BYTES: usize = 1024 * 1024;
+pub const MESSAGE_TOO_LARGE_CODE: &str = "message_too_large";
+pub const INVALID_CONVERSATION_REF_CODE: &str = "invalid_conversation_ref";
+
+/// The channel service wrapped with the explicit frame ceiling; the one way the server is built.
+pub fn channel_server<S: kubeclaw_proto::channel::channel_service_server::ChannelService>(
+    service: S,
+) -> kubeclaw_proto::channel::channel_service_server::ChannelServiceServer<S> {
+    kubeclaw_proto::channel::channel_service_server::ChannelServiceServer::new(service)
+        .max_decoding_message_size(MAX_INBOUND_FRAME_BYTES)
+}
+
+/// `conversation_ref` must be 1..=MAX bytes with no NUL (Postgres TEXT rejects NUL). `Err` carries the wire message.
+pub(crate) fn check_conversation_ref(conversation_ref: &str) -> Result<(), String> {
+    if conversation_ref.is_empty()
+        || conversation_ref.len() > MAX_CONVERSATION_REF_BYTES
+        || conversation_ref.contains('\0')
+    {
+        return Err(format!(
+            "conversation_ref must be 1 to {MAX_CONVERSATION_REF_BYTES} bytes with no NUL character"
+        ));
+    }
+    Ok(())
+}
+
+/// `Inbound.text` must be at most MAX bytes (UTF-8 bytes, not characters). `Err` carries the wire message.
+pub(crate) fn check_inbound_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_INBOUND_TEXT_BYTES {
+        return Err(format!(
+            "message text is over the {MAX_INBOUND_TEXT_BYTES} byte limit"
+        ));
+    }
+    Ok(())
+}
+
+/// The size/shape refusal for one Inbound, decided from the frame alone: before any lookup, broker call or write, so
+/// it is identical for every caller (no oracle). Text is ignored on a CANCEL, so it is not limited there.
+fn limit_refusal(inbound: &Inbound, control: Control) -> Option<Admit> {
+    if let Err(m) = check_conversation_ref(&inbound.conversation_ref) {
+        return Some(Admit::refuse(INVALID_CONVERSATION_REF_CODE, &m));
+    }
+    if control != Control::Cancel {
+        if let Err(m) = check_inbound_text(&inbound.text) {
+            return Some(Admit::refuse(MESSAGE_TOO_LARGE_CODE, &m));
+        }
+    }
+    None
+}
 pub const CONVERSATION_BUSY_CODE: &str = "conversation_busy";
 pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pending messages; wait for the current turn to finish and try again";
 /// The wire text when one message's PREPARE phase exceeded `TurnControl::prepare_timeout`.
@@ -391,6 +445,8 @@ fn build_registered(
                     max_attachment_bytes: crate::blob::MAX_ATTACHMENT_BYTES as u32,
                     max_pending_per_conversation: crate::turn::control::MAX_QUEUED_PER_KEY as u32,
                     outbound_buffer_frames: registry::MAX_PENDING_PER_INSTANCE as u32,
+                    max_inbound_text_bytes: MAX_INBOUND_TEXT_BYTES as u32,
+                    max_conversation_ref_bytes: MAX_CONVERSATION_REF_BYTES as u32,
                 }),
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 config_json: config.to_string(),
@@ -632,7 +688,15 @@ async fn handle_connection_body(
                             _ => {}
                         }
                     }
-                    _ => break, // stream error or clean EOF from the peer
+                    // A stream error is told to the adapter, not swallowed: an oversized frame (tonic's decode limit,
+                    // `MAX_INBOUND_FRAME_BYTES`) arrives here as `OutOfRange`, and a clean close would look to the adapter
+                    // like a dropped connection. Best-effort: the peer may already be gone.
+                    Some(Err(status)) => {
+                        tracing::warn!(instance_id = %instance_id, code = ?status.code(), "channel stream error; ending the session");
+                        let _ = tx.try_send(Err(status));
+                        break;
+                    }
+                    None => break, // clean EOF from the peer
                 }
             }
         }
@@ -1004,6 +1068,9 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         Ok(c) => c,
         Err(_) => return unsupported_control(instance_id, inbound.control),
     };
+    if let Some(refusal) = limit_refusal(inbound, control) {
+        return refusal;
+    }
     let verification = match kubeclaw_store::channel_verification(&deps.pool, instance_id).await {
         Ok(v) => v,
         Err(e) => {
@@ -2669,6 +2736,54 @@ mod registered_tests {
         );
         assert_eq!(r.config_json, r#"{"a":1}"#);
         assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(l.max_inbound_text_bytes, 262_144);
+        assert_eq!(l.max_conversation_ref_bytes, 512);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn text_is_limited_in_bytes_at_the_boundary() {
+        assert!(check_inbound_text("").is_ok());
+        assert!(check_inbound_text(&"a".repeat(262_144)).is_ok());
+        assert!(check_inbound_text(&"a".repeat(262_145)).is_err());
+        // 131073 two-byte characters: few characters, 262146 bytes.
+        assert!(check_inbound_text(&"\u{e9}".repeat(131_072)).is_ok());
+        assert!(check_inbound_text(&"\u{e9}".repeat(131_073)).is_err());
+    }
+
+    #[test]
+    fn conversation_ref_must_be_1_to_512_bytes_without_nul() {
+        assert!(check_conversation_ref("").is_err());
+        assert!(check_conversation_ref("a").is_ok());
+        assert!(check_conversation_ref(&"a".repeat(512)).is_ok());
+        assert!(check_conversation_ref(&"a".repeat(513)).is_err());
+        assert!(check_conversation_ref("a\0b").is_err());
+        // Bytes, not characters: 257 two-byte characters is 514 bytes.
+        assert!(check_conversation_ref(&"\u{e9}".repeat(256)).is_ok());
+        assert!(check_conversation_ref(&"\u{e9}".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn a_cancel_is_not_text_limited_but_is_ref_limited() {
+        let mut i = Inbound {
+            conversation_ref: "c".into(),
+            text: "a".repeat(262_145),
+            ..Default::default()
+        };
+        assert!(matches!(
+            limit_refusal(&i, Control::None),
+            Some(Admit::Refuse { code: MESSAGE_TOO_LARGE_CODE, .. })
+        ));
+        assert!(limit_refusal(&i, Control::Cancel).is_none());
+        i.conversation_ref = String::new();
+        assert!(matches!(
+            limit_refusal(&i, Control::Cancel),
+            Some(Admit::Refuse { code: INVALID_CONVERSATION_REF_CODE, .. })
+        ));
     }
 }
 

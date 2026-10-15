@@ -3424,6 +3424,8 @@ async fn a_good_register_is_answered_first_with_registered_carrying_the_session_
         kubeclaw_coordinator::turn::control::MAX_QUEUED_PER_KEY as u32
     );
     assert_eq!(limits.outbound_buffer_frames, 256);
+    assert_eq!(limits.max_inbound_text_bytes, 262_144);
+    assert_eq!(limits.max_conversation_ref_bytes, 512);
     assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
     let config: serde_json::Value = serde_json::from_str(&r.config_json).unwrap();
     assert_eq!(config, serde_json::json!({"room": "ops"}));

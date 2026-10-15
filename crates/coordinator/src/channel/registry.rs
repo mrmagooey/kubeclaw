@@ -687,7 +687,9 @@ mod tests {
         registry.disconnect("chan-1", &token);
         drop(rx); // the old stream is really gone
 
-        let outcome = registry.route_end("chan-1", end("t1"));
+        let mut buffered = end("t1");
+        buffered.conversation_ref = "conv-9".to_string();
+        let outcome = registry.route_end("chan-1", buffered);
         assert_eq!(outcome, RouteOutcome::Buffered);
 
         // Reconnect: a fresh sender for the same instance_id.
@@ -703,7 +705,10 @@ mod tests {
             .try_recv()
             .expect("the buffered OutboundEnd must be redelivered on reconnect");
         match msg.unwrap().payload {
-            Some(CoordinatorPayload::OutboundEnd(e)) => assert_eq!(e.turn_id, "t1"),
+            Some(CoordinatorPayload::OutboundEnd(e)) => {
+                assert_eq!(e.turn_id, "t1");
+                assert_eq!(e.conversation_ref, "conv-9", "a replayed End keeps its ref");
+            }
             other => panic!("expected OutboundEnd, got {other:?}"),
         }
     }
