@@ -132,7 +132,12 @@ async fn login_with_the_right_password_works_end_to_end_and_the_wrong_password_i
         "whoami with a freshly issued token must exit 0: {}",
         whoami.stderr
     );
-    assert_eq!(whoami.stdout, format!("{}\talice", alice.0));
+    let who: serde_json::Value = serde_json::from_str(&whoami.stdout)
+        .unwrap_or_else(|e| panic!("whoami must print JSON ({e}): {}", whoami.stdout));
+    assert_eq!(
+        who,
+        serde_json::json!({"user_id": alice.0.to_string(), "username": "alice"})
+    );
 
     // The assertion under test: the SAME username, wrong password.
     let wrong = run_cli(
@@ -224,9 +229,22 @@ async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added(
         "the same token must list users once the grant exists: {}",
         after.stderr
     );
+    let listed: serde_json::Value = serde_json::from_str(&after.stdout)
+        .unwrap_or_else(|e| panic!("users must print JSON ({e}): {}", after.stdout));
     assert!(
-        after.stdout.contains("alice"),
+        listed
+            .as_array()
+            .expect("users prints a JSON array")
+            .iter()
+            .any(|u| u["username"] == "alice"
+                && u["status"] == "active"
+                && u["user_id"].is_string()),
         "the seeded user must appear in `users` output: {}",
+        after.stdout
+    );
+    assert!(
+        !after.stdout.contains('\t'),
+        "no tab-separated rendering: {}",
         after.stdout
     );
 }
@@ -1491,11 +1509,15 @@ async fn user_disable_and_enable_work_end_to_end_through_the_cli() {
     // Positive control: `users` shows the target active before disable.
     let users_before = run_cli(&["--url", &url, "users", "--token", &token], None);
     assert!(users_before.status_ok);
+    let user_status = |out: &str, name: &str| -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(out).ok()?;
+        v.as_array()?
+            .iter()
+            .find(|u| u["username"] == name)
+            .map(|u| u["status"].as_str().unwrap_or_default().to_string())
+    };
     assert!(
-        users_before
-            .stdout
-            .lines()
-            .any(|l| l.contains("cli-disable-target") && l.contains("active")),
+        user_status(&users_before.stdout, "cli-disable-target").as_deref() == Some("active"),
         "target must show active before disable: {}",
         users_before.stdout
     );
@@ -1521,10 +1543,7 @@ async fn user_disable_and_enable_work_end_to_end_through_the_cli() {
     let users_after = run_cli(&["--url", &url, "users", "--token", &token], None);
     assert!(users_after.status_ok);
     assert!(
-        users_after
-            .stdout
-            .lines()
-            .any(|l| l.contains("cli-disable-target") && l.contains("disabled")),
+        user_status(&users_after.stdout, "cli-disable-target").as_deref() == Some("disabled"),
         "target must show disabled after disable: {}",
         users_after.stdout
     );

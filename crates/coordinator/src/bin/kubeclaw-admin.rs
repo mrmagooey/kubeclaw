@@ -1282,15 +1282,18 @@ fn quota_item_segments(subject: &QuotaSubjectArg, kind: &str) -> [String; 3] {
     }
 }
 
-/// Renders a `GET /admin/users` response body as one `id\tusername\tstatus`
-/// line per entry, in the order given (the server already sorts by
-/// username -- this must not re-sort). An empty slice renders no lines and
-/// must not panic.
+/// Renders the `GET /admin/users` items as pretty JSON, in the order given
+/// (the server already sorts by username -- this must not re-sort), the same
+/// bare-array rendering every other list command prints. An empty slice
+/// renders `[]`. The `username` of an OIDC principal is
+/// `oidc:<issuer>:<sub>`.
 fn render_users(users: &[UserSummary]) -> String {
-    users
-        .iter()
-        .map(|u| format!("{}\t{}\t{}\n", u.user_id, u.username, u.status))
-        .collect()
+    render_manifest_json(&serde_json::to_value(users).unwrap_or_default())
+}
+
+/// Renders `GET /admin/whoami` as pretty JSON `{"user_id","username"}`.
+fn render_whoami(who: &WhoamiResponse) -> String {
+    render_manifest_json(&serde_json::to_value(who).unwrap_or_default())
 }
 
 /// The `POST /admin/users/:username/api-keys` body.
@@ -1502,14 +1505,14 @@ fn service_add_request(
     body
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct UserSummary {
     user_id: String,
     username: String,
     status: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct WhoamiResponse {
     user_id: String,
     username: String,
@@ -1819,10 +1822,7 @@ async fn run() -> anyhow::Result<()> {
                 anyhow::bail!(authenticated_error_message(status, &body));
             }
             let who: WhoamiResponse = resp.json().await?;
-            // id first, matching `render_users`' `id\tusername\tstatus`.
-            // An operator scripting against both commands should not have
-            // to remember that the columns swap between them.
-            println!("{}\t{}", who.user_id, who.username);
+            println!("{}", render_whoami(&who));
         }
         Command::Users(TokenArg { token }) => {
             let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
@@ -1830,7 +1830,7 @@ async fn run() -> anyhow::Result<()> {
             let all =
                 list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
             let users: Vec<UserSummary> = serde_json::from_value(all)?;
-            print!("{}", render_users(&users));
+            println!("{}", render_users(&users));
         }
         Command::LinkIdentity(LinkIdentityArgs {
             provider,
@@ -3493,7 +3493,7 @@ mod tests {
     }
 
     #[test]
-    fn render_users_emits_one_tab_separated_line_per_entry_in_order() {
+    fn render_users_is_a_json_array_of_the_api_items_in_order() {
         let users = vec![
             UserSummary {
                 user_id: "id-1".into(),
@@ -3502,19 +3502,52 @@ mod tests {
             },
             UserSummary {
                 user_id: "id-2".into(),
-                username: "bob".into(),
-                status: "active".into(),
+                username: "oidc:https://idp.example:sub-9".into(),
+                status: "disabled".into(),
             },
         ];
+        let v: serde_json::Value = serde_json::from_str(&render_users(&users)).unwrap();
         assert_eq!(
-            render_users(&users),
-            "id-1\talice\tactive\nid-2\tbob\tactive\n"
+            v,
+            serde_json::json!([
+                {"user_id": "id-1", "username": "alice", "status": "active"},
+                {"user_id": "id-2", "username": "oidc:https://idp.example:sub-9", "status": "disabled"},
+            ])
         );
     }
 
     #[test]
-    fn render_users_on_an_empty_list_renders_no_lines_and_does_not_panic() {
-        assert_eq!(render_users(&[]), "");
+    fn render_users_on_an_empty_list_renders_an_empty_json_array() {
+        assert_eq!(render_users(&[]), "[]");
+    }
+
+    #[test]
+    fn render_whoami_is_json_with_user_id_and_username() {
+        let who = WhoamiResponse {
+            user_id: "id-1".into(),
+            username: "alice".into(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&render_whoami(&who)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"user_id": "id-1", "username": "alice"})
+        );
+    }
+
+    #[test]
+    fn users_and_whoami_no_longer_render_tab_separated_text() {
+        let src = include_str!("kubeclaw-admin.rs");
+        let old_users = ["{}\\t{}", "\\t{}\\n"].concat();
+        let old_whoami = ["println!(\"{}", "\\t{}\""].concat();
+        let body = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !body.contains(&old_users),
+            "tab format string for users remains"
+        );
+        assert!(
+            !body.contains(&old_whoami),
+            "tab format string for whoami remains"
+        );
     }
 
     #[test]

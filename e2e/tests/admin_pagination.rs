@@ -49,7 +49,8 @@ fn a_paged_list_visits_every_row_once_and_the_cli_follows_the_cursor() -> Result
     // The CLI fetches every page by default; `--limit` caps the rows it prints.
     let (ok, all, err) = run_admin_cli(&admin.binary, &admin.addr, &["users", "--token", &admin.token], None)?;
     ensure!(ok, "users failed: {err}");
-    ensure!(all.lines().count() == seen.len(), "the CLI lists every user: {all}");
+    let all: serde_json::Value = serde_json::from_str(&all)?;
+    ensure!(all.as_array().map(Vec::len) == Some(seen.len()), "the CLI lists every user: {all}");
     let (ok, one, err) = run_admin_cli(
         &admin.binary,
         &admin.addr,
@@ -57,7 +58,8 @@ fn a_paged_list_visits_every_row_once_and_the_cli_follows_the_cursor() -> Result
         None,
     )?;
     ensure!(ok, "users --limit failed: {err}");
-    ensure!(one.lines().count() == 1, "--limit 1 prints one row: {one}");
+    let one: serde_json::Value = serde_json::from_str(&one)?;
+    ensure!(one.as_array().map(Vec::len) == Some(1), "--limit 1 prints one row: {one}");
 
     // Out-of-range limits are a JSON 400 naming the field.
     let bad = client
