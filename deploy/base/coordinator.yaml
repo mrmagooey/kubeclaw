@@ -195,6 +195,17 @@ spec:
           # GET /healthz (9001) is the probe for both; httpGet needs no Kubernetes beyond 1.22. With
           # KUBECLAW_LISTENER_TLS_* set, add `scheme: HTTPS` to both probes (docs/INSTALL.md). The gRPC
           # listener also answers grpc.health.v1 for clients that want it.
+          # #57: nothing answers on 9001 until first-boot migrations finish (listeners bind after
+          # run_migrations). Liveness/readiness are held off until this succeeds; 60 x 5 s = 5 min
+          # budget so a slow disk or a long migration is not killed at ~30 s. Add `scheme: HTTPS`
+          # here too when listener TLS is on.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 9001
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 2
           readinessProbe:
             httpGet:
               path: /healthz
