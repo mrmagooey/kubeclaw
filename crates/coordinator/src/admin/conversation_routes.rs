@@ -1,0 +1,184 @@
+//! `GET /admin/conversations`, `DELETE /admin/conversations/:id`, `PUT /admin/conversations/:id/owner`
+//! (docs/specs/2026-10-15-v2-deferred-adapter-issues.md S1, D16, D20). Grant resource `admin:conversations`.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use kubeclaw_policy::Verb;
+use kubeclaw_store::conversation::{self, OwnerFilter, SetOwner};
+use serde::Deserialize;
+
+use super::error::AdminError;
+use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::{authenticated_principal, require_admin_grant, AdminState};
+use crate::channel::delete::{acquire_slot, BUSY_POLL};
+use crate::turn::control::{Canceller, SlotKey};
+
+pub const GRANT: &str = "admin:conversations";
+
+fn internal(e: impl std::fmt::Display) -> AdminError {
+    tracing::error!(error = %format!("{e:#}"), "admin conversation route failed");
+    AdminError::from(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn parse_id(id: &str) -> Result<uuid::Uuid, AdminError> {
+    uuid::Uuid::parse_str(id).map_err(|_| {
+        AdminError::bad_request("invalid_id", "conversation id must be a UUID").with_field("id")
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListQuery {
+    instance: Option<String>,
+    owner: Option<String>,
+    #[serde(rename = "ref")]
+    conversation_ref: Option<String>,
+}
+
+pub async fn list_conversations_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminQuery(q): AdminQuery<ListQuery>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let page = page.resolve()?;
+    let after = parse_ts_id(&page.after)?;
+    let owner = match q.owner.as_deref() {
+        None => OwnerFilter::Any,
+        Some("none") => OwnerFilter::None,
+        Some(name) => match sqlx::query_scalar::<_, uuid::Uuid>(
+            r#"SELECT id FROM "user" WHERE username = $1"#,
+        )
+        .bind(name)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?
+        {
+            Some(u) => OwnerFilter::User(u),
+            // An unknown owner matches nothing: an empty page, not an error.
+            None => {
+                return Ok(Json(Page {
+                    items: vec![],
+                    next_cursor: None,
+                }))
+            }
+        },
+    };
+    let rows = conversation::list_conversations(
+        &state.pool,
+        q.instance.as_deref(),
+        &owner,
+        q.conversation_ref.as_deref(),
+        after,
+        page.limit + 1,
+    )
+    .await
+    .map_err(internal)?;
+    let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
+    Ok(Json(page.map(|r| {
+        serde_json::json!({
+            "id": r.id.to_string(),
+            "instance": r.instance,
+            "ref": r.conversation_ref,
+            "owner": r.owner_username,
+            "created_at": r.created_at.to_rfc3339(),
+        })
+    })))
+}
+
+pub async fn delete_conversation_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
+    let id = parse_id(&id)?;
+    let not_found = || AdminError::not_found(format!("no conversation `{id}`")).with_field("id");
+    let Some((instance, conv_ref)) = conversation::conversation_slot(&state.pool, id)
+        .await
+        .map_err(internal)?
+    else {
+        return Err(not_found());
+    };
+    let key = SlotKey::new(&instance, &conv_ref);
+    let Some(_slot) = acquire_slot(
+        &state.turns,
+        &key,
+        Canceller::Admin(principal),
+        state.conversation_busy_wait,
+        BUSY_POLL,
+    )
+    .await
+    else {
+        return Err(AdminError::conflict(
+            "conversation_busy",
+            "the conversation's turn slot could not be taken; retry",
+        )
+        .with_field("id"));
+    };
+    match conversation::erase_by_id(&state.pool, id, principal)
+        .await
+        .map_err(internal)?
+    {
+        Some(c) => {
+            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, "admin conversation erase");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        None => Err(not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetOwnerBody {
+    username: String,
+}
+
+pub async fn set_conversation_owner_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SetOwnerBody>,
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
+    let id = parse_id(&id)?;
+    let target: Option<(uuid::Uuid, String, String)> =
+        sqlx::query_as(r#"SELECT id, kind, status FROM "user" WHERE username = $1"#)
+            .bind(&body.username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    let Some((owner, kind, status)) = target else {
+        return Err(
+            AdminError::not_found(format!("no user named `{}`", body.username))
+                .with_field("username"),
+        );
+    };
+    if owner == kubeclaw_store::ANONYMOUS_PRINCIPAL || kind != "human" || status != "active" {
+        return Err(AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "owner_not_allowed",
+            "the anonymous principal, service principals and disabled users cannot own a conversation",
+        )
+        .with_field("username"));
+    }
+    match conversation::set_owner(&state.pool, id, owner, principal.0)
+        .await
+        .map_err(internal)?
+    {
+        SetOwner::Set => Ok(StatusCode::NO_CONTENT),
+        SetOwner::AlreadyOwned => Err(AdminError::conflict(
+            "conversation_already_owned",
+            "the conversation already has an owner",
+        )
+        .with_field("id")),
+        SetOwner::NotFound => {
+            Err(AdminError::not_found(format!("no conversation `{id}`")).with_field("id"))
+        }
+    }
+}
