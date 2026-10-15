@@ -19,9 +19,11 @@ use support::*;
 fn a_message_over_256_kib_is_refused_with_a_code_and_the_next_message_works() -> Result<()> {
     ensure_control_plane()?;
     let _ring = shared_ring();
+    // seed_e2e_fixture links exactly one native identity, fixed to "e2e-user" (the principal username is
+    // only the user row's name), so every message must be sent as "e2e-user" or it resolves to anonymous.
     let credential = seed_e2e_fixture(
         "http-e2e-limits",
-        "limits-user",
+        "e2e-user",
         &["http_get"],
         &[("http_get", "tool-http-get:e2e", "echo-passthrough")],
     )?;
@@ -38,7 +40,7 @@ fn a_message_over_256_kib_is_refused_with_a_code_and_the_next_message_works() ->
 
     let conversation = unique("conv-limits");
     let big = "a".repeat(262_145);
-    let refused = adapter.say("limits-user", &conversation, &big, &unique("k-big"))?;
+    let refused = adapter.say("e2e-user", &conversation, &big, &unique("k-big"))?;
     assert!(
         refused.contains("message_too_large"),
         "an oversized message must get the coded refusal, got: {refused}"
@@ -46,7 +48,7 @@ fn a_message_over_256_kib_is_refused_with_a_code_and_the_next_message_works() ->
 
     let token = unique("ok");
     let reply = adapter.say(
-        "limits-user",
+        "e2e-user",
         &conversation,
         &format!("hello {token}"),
         &unique("k-ok"),
