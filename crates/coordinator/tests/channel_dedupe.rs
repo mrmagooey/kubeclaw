@@ -378,21 +378,26 @@ async fn two_oidc_principals_in_one_conversation_with_the_same_key_both_run() {
     let addr = spawn(pool.clone(), Arc::new(scripted(2)), Some(verifier)).await;
     let (tx, mut s) = connect(addr, "chan-xprin").await;
 
+    // S1: a non-group oidc conversation belongs to its first user, so the shared conversation is a GROUP room (shared, D7).
+    let group = |mut i: Inbound| {
+        i.conversation_kind = kubeclaw_proto::channel::ConversationKind::Group as i32;
+        i
+    };
     let alice = sign(&private, &claims("alice-sub", now() + 3600));
     let bob = sign(&private, &claims("bob-sub", now() + 3600));
     assert!(ran(&run(
         &tx,
         &mut s,
-        inbound("n", "shared", "1", alice.clone())
+        group(inbound("n", "shared", "1", alice.clone()))
     )
     .await));
     assert!(
-        ran(&run(&tx, &mut s, inbound("n", "shared", "1", bob)).await),
+        ran(&run(&tx, &mut s, group(inbound("n", "shared", "1", bob))).await),
         "one user's key must not suppress another user's message"
     );
     assert_eq!(user_messages(&pool, "chan-xprin", "shared").await, 2);
     // Control: the same principal resending the same key is a duplicate (raw key echoed).
-    expect_duplicate(&tx, &mut s, inbound("n", "shared", "1", alice)).await;
+    expect_duplicate(&tx, &mut s, group(inbound("n", "shared", "1", alice))).await;
 }
 
 #[tokio::test]

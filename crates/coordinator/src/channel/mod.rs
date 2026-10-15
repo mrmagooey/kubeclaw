@@ -201,6 +201,22 @@ pub const DUPLICATE_DELIVERY_CODE: &str = "duplicate_delivery";
 pub const DUPLICATE_DELIVERY_MESSAGE: &str = "duplicate delivery ignored";
 pub const NOTHING_TO_CANCEL_CODE: &str = "nothing_to_cancel";
 pub const NOTHING_TO_CANCEL_MESSAGE: &str = "there is nothing to cancel";
+/// S1 (#51): the conversation is owned by a different principal. The text never names the owner and is the same whatever the reason.
+pub const CONVERSATION_NOT_OWNED_CODE: &str = "conversation_not_owned";
+pub const CONVERSATION_NOT_OWNED_MESSAGE: &str = "this conversation belongs to another user";
+
+/// D7: only a verified oidc_jwt Inbound that is not a GROUP may claim a NEW conversation. Exhaustive on purpose.
+fn may_claim(verification: kubeclaw_store::Verification, raw_kind: i32) -> bool {
+    match verification {
+        kubeclaw_store::Verification::OidcJwt => {
+            raw_kind != kubeclaw_proto::channel::ConversationKind::Group as i32
+        }
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::AdapterAttested
+        | kubeclaw_store::Verification::MatrixEvent
+        | kubeclaw_store::Verification::SignedWebhook => false,
+    }
+}
 pub const UNSUPPORTED_CONTROL_CODE: &str = "unsupported_control";
 pub const UNSUPPORTED_CONTROL_MESSAGE: &str = "unsupported control request";
 pub const CANCEL_NOT_SUPPORTED_CODE: &str = "cancel_not_supported";
@@ -989,6 +1005,8 @@ struct Accepted {
     direct: bool,
     /// The Inbound's `native_identity` verbatim; becomes `TurnContext::native_identity` (what `History` reports).
     native_identity: String,
+    /// D7: may create a NEW conversation owned by `principal` (`may_claim`).
+    claim: bool,
 }
 
 impl Admit {
@@ -1122,6 +1140,27 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         principal_id = %verified.principal.0,
         "inbound verified"
     );
+    // D8/D10: the owner fast path, BEFORE record_seen, LINK/YES, `/secret`, dm_only and any Redact. Skipped for CANCEL (D11: a
+    // stranger's cancel stays "nothing to cancel" via the non-creating `cancel_for_owner` lookup). A refused message is not recorded
+    // as seen and is never intercepted, so nothing of it is stored or redacted. `run_accepted` re-decides authoritatively.
+    if control != Control::Cancel {
+        match kubeclaw_store::conversation::conversation_owner(
+            &deps.pool,
+            instance_id,
+            &inbound.conversation_ref,
+        )
+        .await
+        {
+            Ok(Some(o)) if o != verified.principal.0 => {
+                return Admit::refuse(CONVERSATION_NOT_OWNED_CODE, CONVERSATION_NOT_OWNED_MESSAGE);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(error = %e, instance_id = %instance_id, "owner check failed");
+                return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
+            }
+        }
+    }
     let owner = Owner::new(verified.principal, &inbound.native_identity);
     let idem = match dedupe_key(
         verification,
@@ -1213,6 +1252,7 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         weak_sender: verified.weak_sender,
         direct: origin_for_conversation_kind(inbound.conversation_kind).direct,
         native_identity: inbound.native_identity.clone(),
+        claim: may_claim(verification, inbound.conversation_kind),
     })
 }
 
@@ -1823,14 +1863,41 @@ async fn run_accepted(
     guard: SlotGuard,
 ) {
     let _slot = guard;
-    let conversation = match kubeclaw_store::conversation::load_or_create_conversation(
+    // Only this admitted-message path creates a conversation; originated turns (schedules, task deliveries) use the
+    // non-creating `load_conversation` (spec D44) and can never produce a NULL-owner re-creation.
+    let conversation = match kubeclaw_store::conversation::claim_or_load(
         &deps.pool,
         instance_id,
         &conversation_ref,
+        m.principal.0,
+        m.claim,
     )
     .await
     {
-        Ok(c) => c,
+        Ok(kubeclaw_store::conversation::Claimed::Owned(row)) => row.id,
+        Ok(kubeclaw_store::conversation::Claimed::NotOwned) => {
+            // Authoritative (the admission fast path can lose a race): the turn never started, so release the key and refuse.
+            if let Some(key) = &m.idem {
+                if let Err(release_err) =
+                    kubeclaw_store::inbound::release_inbound_seen(&deps.pool, instance_id, key)
+                        .await
+                {
+                    tracing::error!(
+                        error = %release_err,
+                        instance_id = %instance_id,
+                        "releasing the inbound dedupe key after an owner refusal failed"
+                    );
+                }
+            }
+            end_coded(
+                sink,
+                turn_id,
+                CONVERSATION_NOT_OWNED_CODE,
+                CONVERSATION_NOT_OWNED_MESSAGE,
+            )
+            .await;
+            return;
+        }
         Err(e) => {
             // (a) pre-turn failure: release the key so a legitimate redelivery is not
             // permanently dropped. A failed release is logged, never masks the error.
@@ -2018,7 +2085,12 @@ pub fn scoped_dedupe_key(
     let mut h = Sha256::new();
     h.update(b"kc-dedupe-v2");
     let principal = principal.map(|p| p.0.to_string()).unwrap_or_default();
-    for f in [conversation_ref, principal.as_str(), native_identity, raw_key] {
+    for f in [
+        conversation_ref,
+        principal.as_str(),
+        native_identity,
+        raw_key,
+    ] {
         h.update((f.len() as u64).to_be_bytes());
         h.update(f.as_bytes());
     }
@@ -2422,7 +2494,13 @@ mod dedupe_key_tests {
         // Fail-closed positive control: dedupe_key must never silently skip
         // dedupe for signed_webhook just because the caller forgot to pass
         // the verified context.
-        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), pid(1), None).is_err());
+        assert!(dedupe_key(
+            Verification::SignedWebhook,
+            &inbound("k", &[]),
+            pid(1),
+            None
+        )
+        .is_err());
     }
 }
 
@@ -2610,6 +2688,103 @@ mod prepare_admit_tests {
         assert_eq!(
             ordinary.text, "hello there",
             "an ordinary message is untouched"
+        );
+    }
+
+    /// The owner check precedes `/secret` interception: a non-owner's `/secret` is refused, never `Admit::Secret`.
+    #[tokio::test]
+    async fn a_non_owners_secret_is_refused_not_intercepted_and_the_owners_is() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        insert_channel(&pool, "chan", "none").await;
+        let alice = insert_user(&pool, "alice", None, "active").await;
+        let bob = insert_user(&pool, "bob", None, "active").await;
+        sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:chan', 'alice-native', $1)")
+            .bind(alice)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ('chan', 'c1', $1)")
+            .bind(bob)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let d = deps(&pool);
+        let mut theirs = inbound("/secret acme sk-live-9");
+        match prepare_admit(&d, "chan", &mut theirs).await {
+            Admit::Refuse { code, .. } => assert_eq!(code, super::CONVERSATION_NOT_OWNED_CODE),
+            _ => panic!("a non-owner's /secret must be refused before interception"),
+        }
+        sqlx::query("UPDATE conversation SET owner_principal = $1")
+            .bind(alice)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut mine = inbound("/secret acme sk-live-9");
+        assert!(
+            matches!(prepare_admit(&d, "chan", &mut mine).await, Admit::Secret(_)),
+            "control: the owner's /secret is intercepted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::{may_claim, CONVERSATION_NOT_OWNED_CODE, CONVERSATION_NOT_OWNED_MESSAGE};
+
+    #[test]
+    fn the_owner_refusal_text_is_fixed_and_never_names_an_owner() {
+        assert_eq!(CONVERSATION_NOT_OWNED_CODE, "conversation_not_owned");
+        assert_eq!(
+            CONVERSATION_NOT_OWNED_MESSAGE,
+            "this conversation belongs to another user"
+        );
+    }
+
+    #[test]
+    fn only_a_non_group_oidc_inbound_may_claim() {
+        use kubeclaw_store::Verification as V;
+        let group = kubeclaw_proto::channel::ConversationKind::Group as i32;
+        assert!(may_claim(V::OidcJwt, 0));
+        assert!(!may_claim(V::OidcJwt, group));
+        for v in [
+            V::None,
+            V::AdapterAttested,
+            V::MatrixEvent,
+            V::SignedWebhook,
+        ] {
+            assert!(!may_claim(v, 0), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn only_run_accepted_creates_conversations_and_it_goes_through_claim_or_load() {
+        // Built from parts so this test's own source never matches.
+        let needle = format!("{}{}", "load_or_create_conversation", "(");
+        fn walk(dir: &std::path::Path, needle: &str, hits: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, needle, hits);
+                    continue;
+                }
+                if p.extension().is_some_and(|x| x == "rs") {
+                    for (n, l) in std::fs::read_to_string(&p).unwrap().lines().enumerate() {
+                        if l.contains(needle) && !l.trim_start().starts_with("//") {
+                            hits.push(format!("{}:{}", p.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &needle,
+            &mut hits,
+        );
+        assert!(
+            hits.is_empty(),
+            "production code must create conversations only via claim_or_load: {hits:?}"
         );
     }
 }
@@ -2844,13 +3019,19 @@ mod limit_tests {
         };
         assert!(matches!(
             limit_refusal(&i, Control::None),
-            Some(Admit::Refuse { code: MESSAGE_TOO_LARGE_CODE, .. })
+            Some(Admit::Refuse {
+                code: MESSAGE_TOO_LARGE_CODE,
+                ..
+            })
         ));
         assert!(limit_refusal(&i, Control::Cancel).is_none());
         i.conversation_ref = String::new();
         assert!(matches!(
             limit_refusal(&i, Control::Cancel),
-            Some(Admit::Refuse { code: INVALID_CONVERSATION_REF_CODE, .. })
+            Some(Admit::Refuse {
+                code: INVALID_CONVERSATION_REF_CODE,
+                ..
+            })
         ));
     }
 }
