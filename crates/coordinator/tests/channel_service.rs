@@ -4754,17 +4754,21 @@ async fn a_disabled_linked_principal_is_refused_on_a_none_channel() {
         ];
         2
     ]);
-    let (_registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let llm = Arc::new(llm);
+    let (_deps, _registry, addr) =
+        spawn_server_with(pool.clone(), llm.clone(), HashMap::new(), None).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-dis-none", "cred").await;
     let first = send_inbound_and_await_end(&tx, &mut stream, test_inbound("u-dis", Vec::new())).await;
     assert!(first.error.is_none(), "control: an active linked principal runs: {:?}", first.error);
     assert_eq!(first.text, "MODEL REPLY");
+    let after_control = llm.requests().len();
     disable(&pool, user).await;
     let mut again = test_inbound("u-dis", Vec::new());
     again.idempotency_key = "k2".into();
     let end = send_inbound_and_await_end(&tx, &mut stream, again).await;
     assert!(end.error.is_some(), "a disabled principal must be refused");
     assert!(end.text.is_empty(), "the model must not have run");
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }
 
 /// S1.0: a disabled `oidc_jwt` principal is refused with `identity_invalid` (channel/mod.rs "resolved principal is disabled").
@@ -4783,7 +4787,9 @@ async fn a_disabled_oidc_principal_is_refused_with_identity_invalid() {
         ];
         2
     ]);
-    let (_registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    let llm = Arc::new(llm);
+    let (_deps, _registry, addr) =
+        spawn_server_with(pool.clone(), llm.clone(), HashMap::new(), Some(verifier)).await;
     let (tx, mut stream) = connect_and_register(addr, "chan-dis-oidc", "cred").await;
     let token = oidc_sign(&private, "kid-a", &oidc_good_claims("dis-sub"));
     let first = send_inbound_and_await_end(&tx, &mut stream, test_inbound("x", token.into_bytes())).await;
@@ -4792,10 +4798,12 @@ async fn a_disabled_oidc_principal_is_refused_with_identity_invalid() {
         .fetch_one(&pool)
         .await
         .unwrap();
+    let after_control = llm.requests().len();
     disable(&pool, uid).await;
     let mut again = test_inbound("x", oidc_sign(&private, "kid-a", &oidc_good_claims("dis-sub")).into_bytes());
     again.idempotency_key = "k2".into();
     let end = send_inbound_and_await_end(&tx, &mut stream, again).await;
     assert_eq!(end.error.as_ref().map(|e| e.code.as_str()), Some("identity_invalid"));
     assert!(end.text.is_empty());
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }

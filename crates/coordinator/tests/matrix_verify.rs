@@ -120,7 +120,7 @@ async fn link_matrix_identity(pool: &PgPool, channel_instance_id: &str, mxid: &s
 /// jobs parameters this file's tests never need.
 async fn spawn_server(
     pool: PgPool,
-    llm: FakeLlm,
+    llm: impl kubeclaw_coordinator::LlmProvider + 'static,
     matrix: Option<Arc<MatrixVerifier>>,
 ) -> (Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
@@ -856,8 +856,8 @@ async fn a_disabled_linked_mxid_is_refused() {
     let server = MockServer::start().await;
     mount_matrix_event(&server, genuine_event()).await;
     let matrix = Arc::new(MatrixVerifier::new(server.uri(), None));
-    let (_registry, addr) =
-        spawn_server(pool.clone(), two_replies("MODEL REPLY"), Some(matrix)).await;
+    let llm = Arc::new(two_replies("MODEL REPLY"));
+    let (_registry, addr) = spawn_server(pool.clone(), SharedLlm(llm.clone()), Some(matrix)).await;
     let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
     let first =
         send_inbound_and_await_end(&tx, &mut stream, matrix_inbound("$event-disabled", "k1")).await;
@@ -866,6 +866,7 @@ async fn a_disabled_linked_mxid_is_refused() {
         "control: active linked mxid runs: {:?}",
         first.error
     );
+    let after_control = llm.requests().len();
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
         .bind(user)
         .execute(&pool)
@@ -880,6 +881,23 @@ async fn a_disabled_linked_mxid_is_refused() {
         end.text
     );
     assert!(end.text.is_empty(), "the model must not have run");
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
+}
+
+/// Lets a test keep a handle on the `FakeLlm` it hands to `spawn_server`, to inspect the requests it received.
+struct SharedLlm(Arc<FakeLlm>);
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for SharedLlm {
+    fn supports_images(&self) -> bool {
+        self.0.supports_images()
+    }
+    async fn complete(
+        &self,
+        req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        self.0.complete(req).await
+    }
 }
 
 /// Two identical scripted replies: the control turn consumes one, so a turn wrongly admitted after the disable would

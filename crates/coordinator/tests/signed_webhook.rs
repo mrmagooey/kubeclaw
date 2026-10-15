@@ -1409,12 +1409,8 @@ async fn a_disabled_linked_signed_webhook_sender_is_refused() {
     let server = MockServer::start().await;
     mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
     let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
-    let (_registry, addr) = spawn_server(
-        pool.clone(),
-        Arc::new(two_replies("MODEL REPLY")),
-        Some(verifier),
-    )
-    .await;
+    let llm = Arc::new(two_replies("MODEL REPLY"));
+    let (_registry, addr) = spawn_server(pool.clone(), llm.clone(), Some(verifier)).await;
     let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
     let ok = signed_slack_event(
         "U1",
@@ -1432,6 +1428,7 @@ async fn a_disabled_linked_signed_webhook_sender_is_refused() {
         "control: active linked sender runs: {:?}",
         first.error
     );
+    let after_control = llm.requests().len();
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
         .bind(uid)
         .execute(&pool)
@@ -1454,6 +1451,7 @@ async fn a_disabled_linked_signed_webhook_sender_is_refused() {
         end.text
     );
     assert!(end.text.is_empty(), "the model must not have run");
+    assert_eq!(llm.requests().len(), after_control, "the model saw nothing beyond the control turn");
 }
 
 /// Two identical scripted replies so a wrongly admitted post-disable turn gets a reply instead of an exhausted script.
