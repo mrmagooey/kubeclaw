@@ -2212,9 +2212,6 @@ mod tests {
         assert!(parse_register_capability("name:endpoint-no-hooks-separator").is_err());
     }
 
-    /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in
-    /// this binary touches it, so this is safe without a lock (unlike
-    /// `config.rs`'s tests, which share eight vars across several tests).
     #[derive(Clone, Default)]
     struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Buf {
@@ -2252,6 +2249,9 @@ mod tests {
         assert!(logged(true).contains('\x1b'));
     }
 
+    /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in
+    /// this binary touches it, so this is safe without a lock (unlike
+    /// `config.rs`'s tests, which share eight vars across several tests).
     #[test]
     fn seed_fixture_allowed_requires_exactly_the_opt_in_value() {
         std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
