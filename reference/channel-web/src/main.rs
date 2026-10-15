@@ -29,15 +29,16 @@
 //! This adapter is a reference implementation of the OIDC protocol surface,
 //! not a production pattern. It deliberately omits:
 //!
-//! - **Session handling**: no session state, no cookies, no refresh flow.
+//! - **Session handling**: conversation state does not persist across requests
+//!   (see `LoginStore` for single-use state).
 //! - **Token refresh**: does not handle token expiry or request a refresh token.
 //! - **Conversation ownership check**: does not verify the caller owns the
-//!   conversation they are writing to (see #51).
-//! - **`conversation_kind`**: never set (remains 0), so `/secret` endpoints are
-//!   always refused.
-//! - **Attachments**: not declared in Features, not handled by the adapter.
-//! - **Error rendering**: errors are rendered from the protocol-level `code` and
-//!   `message` fields, not from Debug-formatted structures.
+//!   conversation they are writing to (see `build_inbound`, line 189).
+//! - **`conversation_kind`**: never set (remains 0, see `build_inbound`).
+//! - **Attachments**: not declared in Features (see `register`), not accepted in
+//!   `post_message`.
+//! - **Error rendering**: no typed error codes or localized user-facing messages
+//!   (see `render_error`) — only protocol-level `code` and `message` fields.
 
 use axum::{
     extract::{Query, State},
