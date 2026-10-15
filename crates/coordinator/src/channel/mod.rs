@@ -1959,6 +1959,10 @@ fn dedupe_key(
             if inbound.idempotency_key.is_empty() {
                 Ok(None)
             } else {
+                // Scope rule (Decision 3): conversation_ref + raw key, plus the verified principal
+                // (oidc_jwt only) OR native_identity (none/adapter_attested only). Never both: on the
+                // weak schemes the principal is derived from native_identity and changes when that
+                // identity is linked mid-conversation, which would orphan the row of a redelivery.
                 // `native_identity` is unverified on `none`/`adapter_attested` (it is what
                 // distinguishes senders there) and unused on `oidc_jwt` (the verified principal
                 // already scopes it, and an adapter may send anything in that field).

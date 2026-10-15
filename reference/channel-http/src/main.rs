@@ -351,6 +351,13 @@ async fn await_pending(p: Arc<PendingResult>) -> DonePayload {
 
 const IDEMPOTENCY_CACHE_CAP: usize = 1024;
 
+/// The reply cache is keyed by (conversation, idempotency_key), matching the coordinator's scoping
+/// (issue #66): the same key in two conversations is two messages. Length-prefixed so the pair is
+/// unambiguous. The wire `idempotency_key` stays the client's raw key.
+fn cache_key(conversation: &str, key: &str) -> String {
+    format!("{}:{conversation}{key}", conversation.len())
+}
+
 #[derive(Default)]
 struct IdempotencyCache {
     pending: Mutex<HashMap<String, Arc<PendingResult>>>,
@@ -963,7 +970,8 @@ async fn post_message(
         ));
     }
 
-    match state.idempotency.check_or_reserve(&req.idempotency_key) {
+    let ckey = cache_key(&req.conversation, &req.idempotency_key);
+    match state.idempotency.check_or_reserve(&ckey) {
         IdemState::Done(p) => return Ok(final_only_stream(p)),
         IdemState::Pending(p) => return Ok(final_only_stream(await_pending(p).await)),
         IdemState::New => {}
@@ -973,7 +981,7 @@ async fn post_message(
         .map_err(|e| {
             release_idempotency_reservation(
                 &state.idempotency,
-                &req.idempotency_key,
+                &ckey,
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("reading credential file failed: {e}"),
@@ -993,7 +1001,7 @@ async fn post_message(
         )
         .await
         .map_err(|e| {
-            release_idempotency_reservation(&state.idempotency, &req.idempotency_key, e)
+            release_idempotency_reservation(&state.idempotency, &ckey, e)
         })?;
         attachment_refs.push(a);
     }
@@ -1063,7 +1071,7 @@ async fn post_message(
                     };
                     let shown = error.unwrap_or(text);
                     idem_cache.complete(
-                        &idem,
+                        &ckey,
                         DonePayload {
                             text: shown.clone(),
                             attachments: attachments.clone(),
@@ -1986,6 +1994,24 @@ mod tests {
             outbox_rx.try_recv().is_err(),
             "exactly one Inbound must be sent, never more"
         );
+    }
+
+    #[test]
+    fn the_reply_cache_is_scoped_by_conversation() {
+        let cache = IdempotencyCache::default();
+        assert!(matches!(
+            cache.check_or_reserve(&cache_key("c1", "1")),
+            IdemState::New
+        ));
+        assert!(
+            matches!(cache.check_or_reserve(&cache_key("c2", "1")), IdemState::New),
+            "the same key in another conversation is a new message"
+        );
+        assert!(matches!(
+            cache.check_or_reserve(&cache_key("c1", "1")),
+            IdemState::Pending(_)
+        ));
+        assert_ne!(cache_key("a", "bc"), cache_key("ab", "c"));
     }
 
     #[tokio::test]
