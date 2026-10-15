@@ -510,6 +510,25 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
         "the capability must have verified the OIDC-provisioned principal ({principal_id}): {done:?}"
     );
 
+    // Issue #71: the coordinator's default-level log shows the accepted turn's lifecycle (ids only) and never the ID token.
+    let coordinator_log = kubectl(&["-n", NAMESPACE, "logs", "deployment/coordinator"])
+        .context("reading the coordinator log")?;
+    assert!(
+        coordinator_log.lines().any(|l| l.contains("turn finished")
+            && l.contains("outcome=\"completed\"")
+            && l.contains(&format!("principal_id={principal_id}"))
+            && l.contains("turn_id=")),
+        "no `turn finished` line for the verified principal {principal_id} in the coordinator log"
+    );
+    assert!(
+        coordinator_log.lines().any(|l| l.contains("turn started") && l.contains("turn_id=")),
+        "no `turn started` line in the coordinator log"
+    );
+    assert!(
+        !coordinator_log.contains(&id_token),
+        "the coordinator log must never contain the ID token"
+    );
+
     // Positive control, in the SAME test: a token that fails verification
     // must reject the turn outright, never downgrade to anonymous (spec
     // §2's binding rule) -- proving the acceptance above is because the

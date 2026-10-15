@@ -146,10 +146,28 @@ fn outbound_end_with_links_and_attachments_survives_a_roundtrip() {
                     title: String::new(),
                 },
             ],
+            conversation_ref: "conv-9".into(),
         })),
     };
     let back = CoordinatorMsg::decode(&msg.encode_to_vec()[..]).expect("decode");
     assert_eq!(msg, back);
+}
+
+/// #58: an `OutboundEnd` from a coordinator older than field 6 (hand-built bytes: turn_id="t", text="x") decodes with an
+/// empty `conversation_ref`; and `Limits` from before fields 4-5 decode with both at 0 ("not stated").
+#[test]
+fn old_end_and_limits_decode_with_the_new_fields_empty() {
+    let old_end: [u8; 6] = [0x0a, 0x01, b't', 0x12, 0x01, b'x'];
+    let e = OutboundEnd::decode(&old_end[..]).expect("decode old End");
+    assert_eq!((e.turn_id.as_str(), e.text.as_str()), ("t", "x"));
+    assert!(e.conversation_ref.is_empty());
+    let old_limits: [u8; 2] = [0x08, 0x05];
+    let l = kubeclaw_proto::channel::Limits::decode(&old_limits[..]).expect("decode old Limits");
+    assert_eq!(l.max_attachment_bytes, 5);
+    assert_eq!(
+        (l.max_inbound_text_bytes, l.max_conversation_ref_bytes),
+        (0, 0)
+    );
 }
 
 /// G3: an OLD adapter's `Features` (fields 1-5 only, no field 6) decodes with

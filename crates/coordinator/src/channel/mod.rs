@@ -119,6 +119,80 @@ impl From<&crate::auth::signed_webhook::SignedWebhookReject> for VerifyError {
         }
     }
 }
+/// Largest `Inbound.text`, in UTF-8 bytes (checked when `control` is NONE). Advertised in `Registered.limits`.
+pub const MAX_INBOUND_TEXT_BYTES: usize = 262_144;
+/// Largest `conversation_ref`, in bytes. Advertised in `Registered.limits`.
+pub const MAX_CONVERSATION_REF_BYTES: usize = 512;
+/// The decode ceiling for one gRPC message on the channel stream (tonic's own default is 4 MiB; stated here so it is a constant).
+/// An oversized frame ends the stream with `OutOfRange` before it reaches admission.
+pub const MAX_INBOUND_FRAME_BYTES: usize = 1024 * 1024;
+pub const MESSAGE_TOO_LARGE_CODE: &str = "message_too_large";
+pub const INVALID_CONVERSATION_REF_CODE: &str = "invalid_conversation_ref";
+
+/// The channel service wrapped with the explicit frame ceiling; the one way the server is built.
+pub fn channel_server<S: kubeclaw_proto::channel::channel_service_server::ChannelService>(
+    service: S,
+) -> kubeclaw_proto::channel::channel_service_server::ChannelServiceServer<S> {
+    kubeclaw_proto::channel::channel_service_server::ChannelServiceServer::new(service)
+        .max_decoding_message_size(MAX_INBOUND_FRAME_BYTES)
+}
+
+/// What an adapter is told when its inbound stream failed. Fixed texts only: the original error is logged, never
+/// forwarded. A frame over the decode limit is `OutOfRange`; a protobuf decode failure (tonic reports it as
+/// `Internal` with prost's "failed to decode Protobuf message" text) is `InvalidArgument`; anything else (peer
+/// reset, cancel, transport) forwards nothing.
+pub(crate) fn forwardable_stream_error(status: &Status) -> Option<Status> {
+    match status.code() {
+        tonic::Code::OutOfRange => Some(Status::out_of_range(format!(
+            "inbound frame is over the {MAX_INBOUND_FRAME_BYTES} byte (1 MiB) limit"
+        ))),
+        tonic::Code::Internal
+            if status
+                .message()
+                .starts_with("failed to decode Protobuf message") =>
+        {
+            Some(Status::invalid_argument("malformed inbound frame"))
+        }
+        _ => None,
+    }
+}
+
+/// `conversation_ref` must be 1..=MAX bytes with no NUL (Postgres TEXT rejects NUL). `Err` carries the wire message.
+pub(crate) fn check_conversation_ref(conversation_ref: &str) -> Result<(), String> {
+    if conversation_ref.is_empty()
+        || conversation_ref.len() > MAX_CONVERSATION_REF_BYTES
+        || conversation_ref.contains('\0')
+    {
+        return Err(format!(
+            "conversation_ref must be 1 to {MAX_CONVERSATION_REF_BYTES} bytes with no NUL character"
+        ));
+    }
+    Ok(())
+}
+
+/// `Inbound.text` must be at most MAX bytes (UTF-8 bytes, not characters). `Err` carries the wire message.
+pub(crate) fn check_inbound_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_INBOUND_TEXT_BYTES {
+        return Err(format!(
+            "message text is over the {MAX_INBOUND_TEXT_BYTES} byte limit"
+        ));
+    }
+    Ok(())
+}
+
+/// The size/shape refusal for one Inbound, decided from the frame alone: before any lookup, broker call or write, so
+/// it is identical for every caller (no oracle). Text is ignored on a CANCEL, so it is not limited there.
+fn limit_refusal(inbound: &Inbound, control: Control) -> Option<Admit> {
+    if let Err(m) = check_conversation_ref(&inbound.conversation_ref) {
+        return Some(Admit::refuse(INVALID_CONVERSATION_REF_CODE, &m));
+    }
+    if control != Control::Cancel {
+        if let Err(m) = check_inbound_text(&inbound.text) {
+            return Some(Admit::refuse(MESSAGE_TOO_LARGE_CODE, &m));
+        }
+    }
+    None
+}
 pub const CONVERSATION_BUSY_CODE: &str = "conversation_busy";
 pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pending messages; wait for the current turn to finish and try again";
 /// The wire text when one message's PREPARE phase exceeded `TurnControl::prepare_timeout`.
@@ -391,6 +465,8 @@ fn build_registered(
                     max_attachment_bytes: crate::blob::MAX_ATTACHMENT_BYTES as u32,
                     max_pending_per_conversation: crate::turn::control::MAX_QUEUED_PER_KEY as u32,
                     outbound_buffer_frames: registry::MAX_PENDING_PER_INSTANCE as u32,
+                    max_inbound_text_bytes: MAX_INBOUND_TEXT_BYTES as u32,
+                    max_conversation_ref_bytes: MAX_CONVERSATION_REF_BYTES as u32,
                 }),
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 config_json: config.to_string(),
@@ -632,7 +708,16 @@ async fn handle_connection_body(
                             _ => {}
                         }
                     }
-                    _ => break, // stream error or clean EOF from the peer
+                    // A failed inbound frame is told to the adapter (a clean close would look like a dropped
+                    // connection), but only as a fixed, mapped status: never tonic/h2 error text.
+                    Some(Err(status)) => {
+                        tracing::warn!(instance_id = %instance_id, code = ?status.code(), error = %status.message(), "channel stream error; ending the session");
+                        if let Some(forward) = forwardable_stream_error(&status) {
+                            let _ = tx.try_send(Err(forward));
+                        }
+                        break;
+                    }
+                    None => break, // clean EOF from the peer
                 }
             }
         }
@@ -1004,6 +1089,9 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         Ok(c) => c,
         Err(_) => return unsupported_control(instance_id, inbound.control),
     };
+    if let Some(refusal) = limit_refusal(inbound, control) {
+        return refusal;
+    }
     let verification = match kubeclaw_store::channel_verification(&deps.pool, instance_id).await {
         Ok(v) => v,
         Err(e) => {
@@ -1027,8 +1115,20 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
         Ok(v) => v,
         Err(e) => return Admit::refuse(e.code(), e.message()),
     };
+    // Issue #71: never the token, signed payload, native identity or conversation_ref.
+    tracing::debug!(
+        instance_id = %instance_id,
+        scheme = ?verification,
+        principal_id = %verified.principal.0,
+        "inbound verified"
+    );
     let owner = Owner::new(verified.principal, &inbound.native_identity);
-    let idem = match dedupe_key(verification, inbound, verified.signed_webhook.as_ref()) {
+    let idem = match dedupe_key(
+        verification,
+        inbound,
+        verified.principal,
+        verified.signed_webhook.as_ref(),
+    ) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, instance_id = %instance_id, "computing the inbound dedupe key failed");
@@ -1327,6 +1427,14 @@ async fn handle_inbound_body(
     slot.wait_turn().await;
     let m = match admit {
         Admit::Refuse { code, message } => {
+            // Issue #71: a frame refused at admission never reaches `run_turn`, so its one lifecycle line is here.
+            // A rejected control frame (cancel unsupported / unsupported control) is not a turn: no lifecycle line.
+            if code != CANCEL_NOT_SUPPORTED_CODE && code != UNSUPPORTED_CONTROL_CODE {
+                tracing::info!(
+                    turn_id = %turn_id, instance_id = %instance_id, outcome = "refused", refusal = code,
+                    "turn finished"
+                );
+            }
             respond(
                 &sink,
                 &instance_id,
@@ -1892,6 +2000,31 @@ async fn verify_and_resolve_oidc_principal(
     Ok(principal)
 }
 
+/// Issue #66: the stored dedupe key for `none`/`oidc_jwt`/`adapter_attested` is
+/// `hex(sha256("kc-dedupe-v2" || len-prefixed conversation_ref, principal id, native identity, raw key))`,
+/// so a key chosen by one sender cannot suppress another conversation's or sender's message.
+/// Always 64 hex chars. Fields are u64-BE length-prefixed so `("ab","c")` and `("a","bc")` differ.
+/// The wire echo (`OutboundStart.idempotency_key`) stays the adapter's RAW key.
+/// `principal` is `Some` only for `oidc_jwt`. On `none`/`adapter_attested` the principal is a
+/// function of `native_identity` and CHANGES when that identity is linked (a link-code `YES` links
+/// it mid-conversation), so including it would make a redelivery after the link miss its own row.
+pub fn scoped_dedupe_key(
+    conversation_ref: &str,
+    principal: Option<kubeclaw_store::PrincipalId>,
+    native_identity: &str,
+    raw_key: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"kc-dedupe-v2");
+    let principal = principal.map(|p| p.0.to_string()).unwrap_or_default();
+    for f in [conversation_ref, principal.as_str(), native_identity, raw_key] {
+        h.update((f.len() as u64).to_be_bytes());
+        h.update(f.as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
 /// The key `mark_inbound_seen` gates on for this delivery (M2d spec §3-§4,
 /// M7): for `matrix_event`, the *verified* event_id -- `signed_payload` as
 /// UTF-8, ignoring the adapter's own `idempotency_key` entirely, so a
@@ -1906,7 +2039,8 @@ async fn verify_and_resolve_oidc_principal(
 /// of being refused. Unreachable once Task 4 lands, for the same reason
 /// it's unreachable today (`matrix_event` fails closed before this runs).
 ///
-/// For every other scheme, `Ok` of the adapter's own `idempotency_key` --
+/// For `none`/`oidc_jwt`/`adapter_attested`, `Ok` of `scoped_dedupe_key` over the adapter's
+/// `idempotency_key` (issue #66) --
 /// except when it's empty, which is `Ok(None)`, not `Ok(Some(""))`: an
 /// empty string is not a real key, and every adapter that has never sent
 /// one must keep behaving exactly as it did before M7 (no dedupe at all),
@@ -1915,6 +2049,7 @@ async fn verify_and_resolve_oidc_principal(
 fn dedupe_key(
     verification: kubeclaw_store::Verification,
     inbound: &Inbound,
+    principal: kubeclaw_store::PrincipalId,
     signed_webhook: Option<&crate::auth::signed_webhook::VerifiedSignedWebhook>,
 ) -> anyhow::Result<Option<String>> {
     match verification {
@@ -1927,7 +2062,23 @@ fn dedupe_key(
             if inbound.idempotency_key.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(inbound.idempotency_key.clone()))
+                // Scope rule (Decision 3): conversation_ref + raw key, plus the verified principal
+                // (oidc_jwt only) OR native_identity (none/adapter_attested only). Never both: on the
+                // weak schemes the principal is derived from native_identity and changes when that
+                // identity is linked mid-conversation, which would orphan the row of a redelivery.
+                // `native_identity` is unverified on `none`/`adapter_attested` (it is what
+                // distinguishes senders there) and unused on `oidc_jwt` (the verified principal
+                // already scopes it, and an adapter may send anything in that field).
+                let (principal, native) = match verification {
+                    kubeclaw_store::Verification::OidcJwt => (Some(principal), ""),
+                    _ => (None, inbound.native_identity.as_str()),
+                };
+                Ok(Some(scoped_dedupe_key(
+                    &inbound.conversation_ref,
+                    principal,
+                    native,
+                    &inbound.idempotency_key,
+                )))
             }
         }
         // V16 (replaces V5): `sha256_hex(verification_credential ‖
@@ -2104,49 +2255,109 @@ mod dedupe_key_tests {
         }
     }
 
+    fn pid(n: u128) -> kubeclaw_store::PrincipalId {
+        kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(n))
+    }
+
+    fn key(v: Verification, i: &Inbound, p: u128) -> Option<String> {
+        dedupe_key(v, i, pid(p), None).unwrap()
+    }
+
+    fn in_conv(conv: &str, native: &str, k: &str) -> Inbound {
+        let mut i = inbound(k, &[]);
+        i.conversation_ref = conv.to_string();
+        i.native_identity = native.to_string();
+        i
+    }
+
+    const SCOPED: [Verification; 3] = [
+        Verification::None,
+        Verification::OidcJwt,
+        Verification::AdapterAttested,
+    ];
+
     #[test]
-    fn adapter_attested_dedupes_on_the_adapters_idempotency_key() {
-        assert_eq!(
-            dedupe_key(Verification::AdapterAttested, &inbound("k3", &[]), None).unwrap(),
-            Some("k3".to_string())
-        );
-        assert_eq!(
-            dedupe_key(Verification::AdapterAttested, &inbound("", &[]), None).unwrap(),
-            None,
-            "an empty key is not a key"
+    fn same_raw_key_in_different_conversations_gives_different_stored_keys() {
+        for v in SCOPED {
+            assert_ne!(
+                key(v, &in_conv("c1", "n", "k"), 1),
+                key(v, &in_conv("c2", "n", "k"), 1),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_jwt_different_principals_in_one_conversation_give_different_keys() {
+        let i = in_conv("c", "n", "k");
+        assert_ne!(
+            key(Verification::OidcJwt, &i, 1),
+            key(Verification::OidcJwt, &i, 2)
         );
     }
 
     #[test]
-    fn none_scheme_uses_the_idempotency_key_when_present() {
+    fn none_and_adapter_attested_ignore_the_principal_so_linking_mid_flight_keeps_the_key() {
+        for v in [Verification::None, Verification::AdapterAttested] {
+            let i = in_conv("c", "alice", "k");
+            assert_eq!(key(v, &i, 1), key(v, &i, 2), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn none_and_adapter_attested_scope_by_native_identity() {
+        for v in [Verification::None, Verification::AdapterAttested] {
+            assert_ne!(
+                key(v, &in_conv("c", "alice", "k"), 1),
+                key(v, &in_conv("c", "bob", "k"), 1),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_jwt_ignores_native_identity() {
         assert_eq!(
-            dedupe_key(Verification::None, &inbound("k1", &[]), None).unwrap(),
-            Some("k1".to_string())
+            key(Verification::OidcJwt, &in_conv("c", "alice", "k"), 1),
+            key(Verification::OidcJwt, &in_conv("c", "anything", "k"), 1)
         );
     }
 
     #[test]
-    fn none_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
-        assert_eq!(
-            dedupe_key(Verification::None, &inbound("", &[]), None).unwrap(),
-            None
-        );
+    fn the_scoped_key_is_stable_and_always_64_hex_chars() {
+        for v in SCOPED {
+            let i = in_conv("c", "n", "k");
+            assert_eq!(key(v, &i, 1), key(v, &i, 1));
+            for raw in ["k", &"x".repeat(5000)] {
+                let k = key(v, &in_conv("c", "n", raw), 1).unwrap();
+                assert_eq!(k.len(), 64);
+                assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
     }
 
     #[test]
-    fn oidc_jwt_scheme_uses_the_idempotency_key_when_present() {
-        assert_eq!(
-            dedupe_key(Verification::OidcJwt, &inbound("k2", &[]), None).unwrap(),
-            Some("k2".to_string())
-        );
+    fn field_encoding_is_unambiguous() {
+        let a = key(Verification::None, &in_conv("ab", "n", "c"), 1);
+        let b = key(Verification::None, &in_conv("a", "n", "bc"), 1);
+        assert_ne!(a, b);
+        let a = key(Verification::None, &in_conv("c", "ab", "c"), 1);
+        let b = key(Verification::None, &in_conv("c", "a", "bc"), 1);
+        assert_ne!(a, b);
     }
 
     #[test]
-    fn oidc_jwt_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
-        assert_eq!(
-            dedupe_key(Verification::OidcJwt, &inbound("", &[]), None).unwrap(),
-            None
-        );
+    fn an_empty_raw_key_is_no_dedupe_on_every_scoped_scheme() {
+        for v in SCOPED {
+            assert_eq!(key(v, &inbound("", &[]), 1), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_stored_key_is_never_the_raw_key() {
+        for v in SCOPED {
+            assert_ne!(key(v, &inbound("k1", &[]), 1), Some("k1".to_string()));
+        }
     }
 
     #[test]
@@ -2155,6 +2366,7 @@ mod dedupe_key_tests {
             dedupe_key(
                 Verification::MatrixEvent,
                 &inbound("adapter-sent-this-ignored", b"$event-id-123"),
+                pid(1),
                 None
             )
             .unwrap(),
@@ -2170,6 +2382,7 @@ mod dedupe_key_tests {
         assert!(dedupe_key(
             Verification::MatrixEvent,
             &inbound("k3", &[0xff, 0xfe]),
+            pid(1),
             None
         )
         .is_err());
@@ -2186,12 +2399,14 @@ mod dedupe_key_tests {
         let key1 = dedupe_key(
             Verification::SignedWebhook,
             &inbound("adapter-claim-ignored", &[]),
+            pid(1),
             Some(&ctx),
         )
         .unwrap();
         let key2 = dedupe_key(
             Verification::SignedWebhook,
             &inbound("different-claim", &[]),
+            pid(1),
             Some(&ctx),
         )
         .unwrap();
@@ -2207,7 +2422,7 @@ mod dedupe_key_tests {
         // Fail-closed positive control: dedupe_key must never silently skip
         // dedupe for signed_webhook just because the caller forgot to pass
         // the verified context.
-        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), None).is_err());
+        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), pid(1), None).is_err());
     }
 }
 
@@ -2557,6 +2772,86 @@ mod registered_tests {
         );
         assert_eq!(r.config_json, r#"{"a":1}"#);
         assert_eq!(r.server_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(l.max_inbound_text_bytes, 262_144);
+        assert_eq!(l.max_conversation_ref_bytes, 512);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn stream_errors_map_to_fixed_statuses_or_nothing() {
+        use tonic::{Code, Status};
+        let over = forwardable_stream_error(&Status::out_of_range(
+            "Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes",
+        ))
+        .expect("forwarded");
+        assert_eq!(over.code(), Code::OutOfRange);
+        assert_eq!(
+            over.message(),
+            "inbound frame is over the 1048576 byte (1 MiB) limit"
+        );
+        // The real prost text, taken from an actual decode failure.
+        let real = {
+            use kubeclaw_proto::prost::Message;
+            kubeclaw_proto::channel::ChannelMsg::decode(&[0x0a, 0x05, 0x01][..])
+                .unwrap_err()
+                .to_string()
+        };
+        let bad = forwardable_stream_error(&Status::internal(real)).expect("forwarded");
+        assert_eq!(bad.code(), Code::InvalidArgument);
+        assert_eq!(bad.message(), "malformed inbound frame");
+        for other in [
+            Status::internal("h2 protocol error: stream reset"),
+            Status::cancelled("client cancelled"),
+            Status::unavailable("transport error"),
+            Status::unknown("x"),
+        ] {
+            assert!(forwardable_stream_error(&other).is_none(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn text_is_limited_in_bytes_at_the_boundary() {
+        assert!(check_inbound_text("").is_ok());
+        assert!(check_inbound_text(&"a".repeat(262_144)).is_ok());
+        assert!(check_inbound_text(&"a".repeat(262_145)).is_err());
+        // 131073 two-byte characters: few characters, 262146 bytes.
+        assert!(check_inbound_text(&"\u{e9}".repeat(131_072)).is_ok());
+        assert!(check_inbound_text(&"\u{e9}".repeat(131_073)).is_err());
+    }
+
+    #[test]
+    fn conversation_ref_must_be_1_to_512_bytes_without_nul() {
+        assert!(check_conversation_ref("").is_err());
+        assert!(check_conversation_ref("a").is_ok());
+        assert!(check_conversation_ref(&"a".repeat(512)).is_ok());
+        assert!(check_conversation_ref(&"a".repeat(513)).is_err());
+        assert!(check_conversation_ref("a\0b").is_err());
+        // Bytes, not characters: 257 two-byte characters is 514 bytes.
+        assert!(check_conversation_ref(&"\u{e9}".repeat(256)).is_ok());
+        assert!(check_conversation_ref(&"\u{e9}".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn a_cancel_is_not_text_limited_but_is_ref_limited() {
+        let mut i = Inbound {
+            conversation_ref: "c".into(),
+            text: "a".repeat(262_145),
+            ..Default::default()
+        };
+        assert!(matches!(
+            limit_refusal(&i, Control::None),
+            Some(Admit::Refuse { code: MESSAGE_TOO_LARGE_CODE, .. })
+        ));
+        assert!(limit_refusal(&i, Control::Cancel).is_none());
+        i.conversation_ref = String::new();
+        assert!(matches!(
+            limit_refusal(&i, Control::Cancel),
+            Some(Admit::Refuse { code: INVALID_CONVERSATION_REF_CODE, .. })
+        ));
     }
 }
 

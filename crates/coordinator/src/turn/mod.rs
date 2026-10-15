@@ -1612,6 +1612,13 @@ async fn run_turn_body(
 /// Handled anyway so this function's own contract ("every attachment
 /// error gets a clear wire message, never `TURN_ERROR_MESSAGE`") holds
 /// regardless of which layer a `BlobGone` happens to surface at.
+/// A turn the policy layer declined to run (quota, anonymous, disabled principal), as opposed to one that broke.
+fn is_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<QuotaExceeded>().is_some()
+        || err.downcast_ref::<AnonymousQuotaDenied>().is_some()
+        || err.downcast_ref::<PrincipalDisabled>().is_some()
+}
+
 fn wire_error_text(err: &anyhow::Error) -> String {
     if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
         q.to_string()
@@ -1701,6 +1708,19 @@ async fn run_turn_inner(
     attachments: Vec<AttachmentRef>,
     injection: Option<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
+    // Issue #71 (Decision 19): one info line at start and one at end; ids only, never a token, name or text.
+    let started = std::time::Instant::now();
+    let log_finished = |outcome: &'static str| {
+        tracing::info!(
+            turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
+            outcome, duration_ms = started.elapsed().as_millis() as u64,
+            "turn finished"
+        );
+    };
+    tracing::info!(
+        turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
+        "turn started"
+    );
     // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
     // (the guard drops at function end -- every exit path, incl. panic).
     // A duplicate id (a bug upstream) is REFUSED: the gateway's liveness check is
@@ -1711,6 +1731,7 @@ async fn run_turn_inner(
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
+            log_finished("refused");
             return deps
                 .outbound
                 .send_end(
@@ -1760,6 +1781,7 @@ async fn run_turn_inner(
     let step = match raced {
         Ok(step) => step,
         Err(panic) => {
+            log_finished("failed");
             if let Err(e) =
                 reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
             {
@@ -1774,7 +1796,15 @@ async fn run_turn_inner(
     // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
-    let outcome = match resolve_end(step, decision) {
+    let ending = resolve_end(step, decision);
+    log_finished(match &ending {
+        Ending::Finished(Ok(_)) => "completed",
+        Ending::Finished(Err(e)) if is_refusal(e) => "refused",
+        Ending::Finished(Err(_)) => "failed",
+        Ending::Interrupted(Interrupt::Cancelled(_)) => "cancelled",
+        Ending::Interrupted(Interrupt::TimedOut) => "failed",
+    });
+    let outcome = match ending {
         Ending::Finished(Ok(out)) => {
             deps.outbound
                 .send_end(&ctx.turn_id.0, &out.text, None, out.rich)
