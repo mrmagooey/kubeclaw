@@ -265,12 +265,18 @@ fn disable_then_erase_then_signing_in_again_is_refused_and_provisions_nothing() 
     let session = web_session(&conv)?;
     session.say("hello", &format!("er-warm-{pid}"))?;
     let (principal_id, username) = find_oidc_provisioned_user()?;
-    assert_eq!(
+    let conv_id = psql_scalar(&format!(
+        "SELECT id FROM conversation WHERE conversation_ref = '{conv}'"
+    ))?;
+    let owned_by_ref = |r: &str| {
         psql_scalar(&format!(
-            "SELECT count(*) FROM conversation WHERE owner_principal = '{principal_id}'"
-        ))?,
+            "SELECT count(*) FROM conversation WHERE conversation_ref = '{r}' AND owner_principal = '{principal_id}'"
+        ))
+    };
+    assert_eq!(
+        owned_by_ref(&conv)?,
         "1",
-        "precondition: the oidc user owns the conversation it just opened"
+        "precondition: the oidc user owns the conversation this test created"
     );
     let (ok, _o, e) = admin.run(&["user", "erase", &username])?;
     assert!(
@@ -283,9 +289,19 @@ fn disable_then_erase_then_signing_in_again_is_refused_and_provisions_nothing() 
     let (ok, out, e) = admin.run(&["user", "erase", &username])?;
     assert!(ok, "{e}");
     assert!(out.contains("conversations_erased"), "{out}");
+    assert_eq!(owned_by_ref(&conv)?, "0");
+    // History answers NOT_FOUND for a ref with no conversation row (web has no history vehicle route, so the
+    // lookup History performs is asserted directly): the erased ref is gone, messages included.
     assert_eq!(
         psql_scalar(&format!(
-            "SELECT count(*) FROM conversation WHERE owner_principal = '{principal_id}'"
+            "SELECT count(*) FROM conversation WHERE channel_instance_id = 'web-e2e' AND conversation_ref = '{conv}'"
+        ))?,
+        "0",
+        "History for the erased ref has nothing to find (NOT_FOUND)"
+    );
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM message WHERE conversation_id = '{conv_id}'"
         ))?,
         "0"
     );
@@ -323,6 +339,16 @@ fn re_seeding_the_web_fixture_succeeds_while_its_user_owns_a_conversation() -> R
     let session = web_session(&format!("conv-reseed-{pid}"))?;
     session.say("hello", &format!("rs-1-{pid}"))?; // the oidc user now owns a conversation
     // seed_e2e_fixture deletes the user before the channel instance; a RESTRICT owner FK would fail here (D15).
+    // The user seed_e2e_fixture deletes is its principal_username fixture user ("web-native-unused"), not the Dex
+    // user: make THAT user own a conversation with a message, so the owner FK is genuinely exercised.
+    let ref_ = format!("conv-reseed-fixture-{pid}");
+    let created = psql_scalar(&format!(
+        "WITH c AS (INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
+         VALUES ('web-e2e', '{ref_}', (SELECT id FROM \"user\" WHERE username = 'web-native-unused')) RETURNING id), \
+         m AS (INSERT INTO message (conversation_id, role, content) SELECT id, 'user', '\"x\"'::jsonb FROM c RETURNING 1) \
+         SELECT count(*) FROM c, m"
+    ))?;
+    assert_eq!(created, "1", "the fixture user now owns a conversation with a message");
     seed_e2e_fixture_with_capability_and_type(
         "web-e2e",
         "web",
@@ -332,5 +358,16 @@ fn re_seeding_the_web_fixture_succeeds_while_its_user_owns_a_conversation() -> R
         &[],
     )
     .context("re-seeding with an owned conversation present")?;
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM conversation WHERE conversation_ref = '{ref_}'"
+        ))?,
+        "0",
+        "the re-seed cascaded the owned conversation away (D15)"
+    );
+    assert_eq!(
+        psql_scalar("SELECT count(*) FROM message WHERE conversation_id NOT IN (SELECT id FROM conversation)")?,
+        "0"
+    );
     Ok(())
 }
