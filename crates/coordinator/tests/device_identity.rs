@@ -2026,3 +2026,21 @@ async fn a_direct_inbound_reaches_the_turn_as_a_direct_origin() {
         "a DIRECT inbound passed the DIRECT gate: {result}"
     );
 }
+
+/// S1.0: a disabled attested principal is refused and the model never runs.
+#[tokio::test]
+async fn a_disabled_attested_principal_is_refused() {
+    let mut h = H::start("adapter_attested").await;
+    h.link(ACI_A, "alice").await;
+    h.send(H::inb(ACI_A, "c1", "k1", "hi")).await;
+    assert!(h.end().await.error.is_none(), "control: a linked, active sender is served");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = (SELECT user_id FROM identity WHERE subject = $1)"#)
+        .bind(ACI_A)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(H::inb(ACI_A, "c1", "k2", "hi again")).await;
+    let end = h.end().await;
+    assert!(end.error.is_some(), "a disabled principal must be refused");
+    assert!(end.text.is_empty(), "the model must not have run");
+}

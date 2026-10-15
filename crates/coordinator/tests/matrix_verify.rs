@@ -845,3 +845,39 @@ async fn a_matrix_event_channel_with_no_verifier_configured_is_rejected() {
     let _ = registry;
     drop(tx);
 }
+
+/// S1.0: a disabled linked mxid is refused and the model never runs. Control: the same genuine event ran while active.
+#[tokio::test]
+async fn a_disabled_linked_mxid_is_refused() {
+    let (pool, _container) = test_pool().await;
+    let chan = "chan-matrix-disabled";
+    insert_channel_requiring_matrix_event(&pool, chan, "cred").await;
+    let user = link_matrix_identity(&pool, chan, SENDER).await;
+    let server = MockServer::start().await;
+    mount_matrix_event(&server, genuine_event()).await;
+    let matrix = Arc::new(MatrixVerifier::new(server.uri(), None));
+    let (_registry, addr) =
+        spawn_server(pool.clone(), scripted_reply("MODEL REPLY"), Some(matrix)).await;
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+    let first =
+        send_inbound_and_await_end(&tx, &mut stream, matrix_inbound("$event-disabled", "k1")).await;
+    assert_eq!(
+        first.text, "MODEL REPLY",
+        "control: active linked mxid runs: {:?}",
+        first.error
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let end =
+        send_inbound_and_await_end(&tx, &mut stream, matrix_inbound("$event-disabled-2", "k2"))
+            .await;
+    assert!(
+        end.error.is_some(),
+        "a disabled principal must be refused: {:?}",
+        end.text
+    );
+    assert!(end.text.is_empty(), "the model must not have run");
+}

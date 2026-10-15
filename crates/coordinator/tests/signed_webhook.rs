@@ -1383,3 +1383,75 @@ async fn an_adapter_claimed_secret_command_in_a_signed_webhook_is_ignored() {
     assert_eq!(last_user_message_text(&pool, chan, "C1").await, "hello");
     let _ = registry;
 }
+
+/// S1.0: a disabled linked signed_webhook sender is refused and the model never runs. The sender's native identity is
+/// `<NAMESPACE>:<subject>` under provider `channel:<instance>`. Control: the same linked user is served while active.
+#[tokio::test]
+async fn a_disabled_linked_signed_webhook_sender_is_refused() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-dis";
+    insert_channel_requiring_signed_webhook(&pool, chan, ENTRY_ID, NAMESPACE).await;
+    insert_channel_llm_turn_bucket(&pool, chan).await;
+    let uid = uuid::Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
+        .bind(uid)
+        .bind(format!("user-{uid}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(format!("channel:{chan}"))
+        .bind(format!("{NAMESPACE}:U1"))
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    mount_hmac_verify(&server, ENTRY_ID, SECRET.to_string()).await;
+    let verifier = Arc::new(SignedWebhookVerifier::new(server.uri(), None));
+    let (_registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(scripted_reply("MODEL REPLY")),
+        Some(verifier),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+    let ok = signed_slack_event(
+        "U1",
+        NAMESPACE,
+        "C1",
+        "hello",
+        SECRET,
+        now_secs(),
+        None,
+        None,
+    );
+    let first = send_inbound_and_await_end(&tx, &mut stream, ok.inbound).await;
+    assert_eq!(
+        first.text, "MODEL REPLY",
+        "control: active linked sender runs: {:?}",
+        first.error
+    );
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let again = signed_slack_event(
+        "U1",
+        NAMESPACE,
+        "C1",
+        "hello again",
+        SECRET,
+        now_secs(),
+        None,
+        None,
+    );
+    let end = send_inbound_and_await_end(&tx, &mut stream, again.inbound).await;
+    assert!(
+        end.error.is_some(),
+        "a disabled principal must be refused: {:?}",
+        end.text
+    );
+    assert!(end.text.is_empty(), "the model must not have run");
+}

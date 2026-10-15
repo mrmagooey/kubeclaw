@@ -95,9 +95,22 @@ this section, whichever way it comes out (the spec is amended and the amendment 
    refusal (a pre-existing gap fixed here, with tests) and the gap and fix are recorded below. If every scheme already refuses,
    that is recorded below too.**
 
-**Task 0 result.** *(Recorded at the start of S1 implementation, appended here in the S1 merge: workspace volumes — ; delegation
-tokens — ; admin sessions — ; disabled-principal refusal per scheme — .)* The docs' erased and retained lists (S1.8) are finalised
-from this result; they are never written as "everything".
+**Task 0 result.** (Recorded by S1.0.) **Workspace volumes** - no per-principal data is kept: `needs_workspace` is a manifest flag;
+the workspace is a per-Job `emptyDir` volume (`jobs/k8s.rs`) fed by `workspace_frame.rs` / `turn/workspace.rs` from the turn's own
+attachments, with no table or persistent volume keyed by principal, so nothing is added to the erased list and the retained list
+needs no workspace entry. **Delegation tokens** - signed and stateless (`keyring.mint_delegation`, claims `sub`/`via`/`mode`/
+`turn_id`/`task_id`/`epoch`, no secret material); `token_epoch` exists only for SERVICE principals (migration 0025) and is not
+consulted for human principals. Gateway admission (`gateway/mod.rs` `admit_session`) refuses a disabled principal for job-task
+tokens (`principal_is_active`) and service tokens (status + epoch); a turn-mode token is admitted only while its turn is live
+(`live_turns.is_live`) and the turn itself is refused at admission once the principal is disabled (below), so a disabled human's
+token survives at most the in-flight turn's lifetime. No `token_epoch` bump is needed in the erase (S1.6 step 4 stays as written)
+and no S1.4 item 10 entry is added for tokens; the in-flight-turn window is documented as retained-until-turn-end. **Admin
+sessions** - confirmed stateless and `status_changed_at`-gated (`admin/mod.rs` ~799-814); no per-principal session row. Embeddings
+(migration 0028) are `quota_bucket`-keyed only. **Disabled-principal refusal per scheme** (each pinned by a test with an
+active-user control turn first, so the refusal is not vacuous) - none: pass, adapter_attested: pass, matrix_event: pass,
+signed_webhook: pass, oidc_jwt: pass (`identity_invalid`). Every scheme already refuses (the universal chokepoint is
+`run_turn_body`'s status check, `turn/mod.rs` S3-T4), so **S1.10 is skipped**. The docs' erased and retained lists (S1.8) are
+finalised from this result; they are never written as "everything".
 
 ## S1.3 Decisions
 
