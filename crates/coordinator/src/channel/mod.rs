@@ -2085,12 +2085,7 @@ pub fn scoped_dedupe_key(
     let mut h = Sha256::new();
     h.update(b"kc-dedupe-v2");
     let principal = principal.map(|p| p.0.to_string()).unwrap_or_default();
-    for f in [
-        conversation_ref,
-        principal.as_str(),
-        native_identity,
-        raw_key,
-    ] {
+    for f in [conversation_ref, principal.as_str(), native_identity, raw_key] {
         h.update((f.len() as u64).to_be_bytes());
         h.update(f.as_bytes());
     }
@@ -2494,13 +2489,7 @@ mod dedupe_key_tests {
         // Fail-closed positive control: dedupe_key must never silently skip
         // dedupe for signed_webhook just because the caller forgot to pass
         // the verified context.
-        assert!(dedupe_key(
-            Verification::SignedWebhook,
-            &inbound("k", &[]),
-            pid(1),
-            None
-        )
-        .is_err());
+        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), pid(1), None).is_err());
     }
 }
 
@@ -3019,19 +3008,13 @@ mod limit_tests {
         };
         assert!(matches!(
             limit_refusal(&i, Control::None),
-            Some(Admit::Refuse {
-                code: MESSAGE_TOO_LARGE_CODE,
-                ..
-            })
+            Some(Admit::Refuse { code: MESSAGE_TOO_LARGE_CODE, .. })
         ));
         assert!(limit_refusal(&i, Control::Cancel).is_none());
         i.conversation_ref = String::new();
         assert!(matches!(
             limit_refusal(&i, Control::Cancel),
-            Some(Admit::Refuse {
-                code: INVALID_CONVERSATION_REF_CODE,
-                ..
-            })
+            Some(Admit::Refuse { code: INVALID_CONVERSATION_REF_CODE, .. })
         ));
     }
 }

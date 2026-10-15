@@ -959,12 +959,16 @@ async fn concurrent_two_principals_one_new_ref_one_owner_loser_not_stored() {
     .await
     .unwrap();
     // bob's Start (queued) proves he was admitted.
-    loop {
-        let m = stream.message().await.unwrap().unwrap();
-        if matches!(m.payload, Some(coordinator_msg::Payload::OutboundStart(_))) {
-            break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let m = stream.message().await.unwrap().unwrap();
+            if matches!(m.payload, Some(coordinator_msg::Payload::OutboundStart(_))) {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("bob's queued Start");
     // alice wins the claim in the store before bob's run_accepted.
     let alice: uuid::Uuid = {
         // provision alice's principal the way an oidc turn would: a user row linked to her subject
