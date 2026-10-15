@@ -644,6 +644,20 @@ fn delete_conversation_erases_the_transcript_and_the_attachment_and_a_new_messag
 
     let client = reqwest::blocking::Client::new();
     let conversation = format!("conv-delete-{}", std::process::id());
+    // Blobs dedupe per (instance, sha256) and the instance id is fixed, so the bytes are unique per run (a trailer after IEND;
+    // the coordinator trusts the declared mime and does not decode): a conversation left by an earlier failed run can never
+    // keep this run's blob alive.
+    let mut png = ONE_PIXEL_PNG.to_vec();
+    png.extend_from_slice(
+        format!(
+            "kubeclaw-delete-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        )
+        .as_bytes(),
+    );
     let post = |text: &str, key: &str, with_png: bool| -> Result<()> {
         let mut body = serde_json::json!({
             "user": "e2e-user", "conversation": conversation, "text": text, "idempotency_key": key,
@@ -651,7 +665,7 @@ fn delete_conversation_erases_the_transcript_and_the_attachment_and_a_new_messag
         if with_png {
             body["attachments"] = serde_json::json!([{
                 "mime": "image/png",
-                "data_base64": base64::engine::general_purpose::STANDARD.encode(ONE_PIXEL_PNG),
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&png),
             }]);
         }
         let resp = client
@@ -712,7 +726,7 @@ fn delete_conversation_erases_the_transcript_and_the_attachment_and_a_new_messag
         .as_str()
         .context("the user message must carry the attachment sha256")?
         .to_string();
-    assert_eq!(sha, sha256_hex(ONE_PIXEL_PNG));
+    assert_eq!(sha, sha256_hex(&png));
     assert_eq!(
         blob_status(&sha)?,
         reqwest::StatusCode::OK,
@@ -737,6 +751,8 @@ fn delete_conversation_erases_the_transcript_and_the_attachment_and_a_new_messag
     let msgs = after["messages"].as_array().cloned().unwrap_or_default();
     assert_eq!(msgs.len(), 2, "only the new exchange: {after:#}");
     assert_eq!(msgs[0]["text"], "second words");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["text"], "echo: second words");
     assert!(msgs[0]["attachments"]
         .as_array()
         .map(|a| a.is_empty())
