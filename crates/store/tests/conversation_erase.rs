@@ -549,3 +549,25 @@ async fn a_task_linked_only_by_conversation_id_is_scrubbed() {
         ("cancelled", "[erased]", format!("erased:{conv}").as_str())
     );
 }
+
+#[tokio::test]
+async fn lease_delivery_refuses_a_task_whose_conversation_was_erased() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let id = insert_task(&pool, "t-lease", "chan-a", REF, Some(conv), "completed").await;
+    let tid = kubeclaw_store::task::TaskId(id);
+    // Due, so only the erased conversation can make the lease fail (a NULL next_attempt_at never leases).
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert!(
+        !kubeclaw_store::task::lease_delivery(&pool, tid, 600)
+            .await
+            .unwrap(),
+        "an erased conversation's task must not be leased"
+    );
+}
