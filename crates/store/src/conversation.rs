@@ -662,6 +662,62 @@ pub async fn erase(
     instance: &str,
     conversation_ref: &str,
 ) -> anyhow::Result<Option<EraseCounts>> {
+    erase_core(pool, instance, EraseTarget::Ref(conversation_ref), EraseBy::Channel).await
+}
+
+/// `erase` for an operator: addresses the conversation by id and audits the admin actor (`principal = actor`,
+/// `via = 'admin'`), never the ref. `Ok(None)` = unknown id. Same turn-slot precondition as [`erase`].
+pub async fn erase_by_id(
+    pool: &PgPool,
+    id: uuid::Uuid,
+    actor: crate::PrincipalId,
+) -> anyhow::Result<Option<EraseCounts>> {
+    let Some((instance, _ref)) = conversation_slot(pool, id).await? else {
+        return Ok(None);
+    };
+    erase_core(pool, &instance, EraseTarget::Id(id), EraseBy::Admin(actor.0)).await
+}
+
+/// `(channel_instance_id, conversation_ref)` of a conversation id (the admin route needs it for the turn-slot key).
+pub async fn conversation_slot(
+    pool: &PgPool,
+    id: uuid::Uuid,
+) -> anyhow::Result<Option<(String, String)>> {
+    sqlx::query_as("SELECT channel_instance_id, conversation_ref FROM conversation WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("conversation_slot")
+}
+
+/// Ids of the conversations a principal owns, oldest first.
+pub async fn owned_conversation_ids(
+    pool: &PgPool,
+    owner: uuid::Uuid,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    sqlx::query_scalar("SELECT id FROM conversation WHERE owner_principal = $1 ORDER BY created_at, id")
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+        .context("owned_conversation_ids")
+}
+
+enum EraseTarget<'a> {
+    Ref(&'a str),
+    Id(uuid::Uuid),
+}
+
+enum EraseBy {
+    Channel,
+    Admin(uuid::Uuid),
+}
+
+async fn erase_core(
+    pool: &PgPool,
+    instance: &str,
+    target: EraseTarget<'_>,
+    by: EraseBy,
+) -> anyhow::Result<Option<EraseCounts>> {
     let mut tx = pool.begin().await.context("erase: begin transaction")?;
     // Same key as create_schedule / put / delete / rotate of a channel instance: no live schedule can appear mid-erase.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -669,17 +725,31 @@ pub async fn erase(
         .execute(&mut *tx)
         .await
         .context("erase: take instance lock")?;
-    let conv: Option<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE",
-    )
-    .bind(instance)
-    .bind(conversation_ref)
-    .fetch_optional(&mut *tx)
-    .await
+    let found: Option<(uuid::Uuid, String)> = match target {
+        EraseTarget::Ref(r) => {
+            sqlx::query_as(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE",
+            )
+            .bind(instance)
+            .bind(r)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+        EraseTarget::Id(id) => {
+            sqlx::query_as(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(instance)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+    }
     .context("erase: look up conversation")?;
-    let Some(conv) = conv else {
+    let Some((conv, conversation_ref)) = found else {
         return Ok(None); // dropping `tx` rolls back; nothing was written
     };
+    let conversation_ref = conversation_ref.as_str();
     let placeholder = format!("erased:{conv}");
 
     let messages: i64 =
@@ -798,16 +868,25 @@ pub async fn erase(
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.
+    let (principal, via, who): (Option<uuid::Uuid>, String, String) = match by {
+        EraseBy::Channel => (
+            None,
+            format!("channel:{instance}"),
+            format!("channel instance {instance}"),
+        ),
+        EraseBy::Admin(a) => (Some(a), "admin".to_string(), "admin".to_string()),
+    };
     sqlx::query(
         "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
-         VALUES (NULL, 'admin', $1, 'allow', $2, $3, now())",
+         VALUES ($1, 'admin', $2, 'allow', $3, $4, now())",
     )
+    .bind(principal)
     .bind(format!("conversation:{conv}"))
     .bind(format!(
-        "conversation erased by channel instance {instance}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
+        "conversation erased by {who}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
         counts.messages, counts.attachments, counts.blobs, counts.tasks_scrubbed, counts.schedules_cancelled
     ))
-    .bind(format!("channel:{instance}"))
+    .bind(via)
     .execute(&mut *tx)
     .await
     .context("erase: write audit row")?;
