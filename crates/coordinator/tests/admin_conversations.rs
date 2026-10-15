@@ -1,0 +1,494 @@
+//! Operator conversation routes (S1.5).
+
+use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::conversation::{claim_or_load, Claimed};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+async fn spawn_admin(
+    pool: PgPool,
+    turns: Arc<TurnControl>,
+    busy: Duration,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(Catalog { entries: vec![] }),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            turns,
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+        )
+        .with_conversation_busy_wait(busy),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, admin_router(state)).await.unwrap() });
+    addr
+}
+
+async fn insert_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)")
+        .bind(&ty).bind(format!("registry.example/chan@sha256:{}", "0".repeat(64))).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
+        .bind(id).bind(&ty).execute(pool).await.unwrap();
+}
+
+/// A conversation in instance `c1`; `owner` Some = created by that principal with claim, None = a shared (legacy) one.
+async fn conv(pool: &PgPool, r: &str, owner: Option<PrincipalId>) -> Uuid {
+    let (p, claim) = match owner {
+        Some(o) => (o.0, true),
+        None => (kubeclaw_store::ANONYMOUS_PRINCIPAL, false),
+    };
+    let Claimed::Owned(row) = claim_or_load(pool, "c1", r, p, claim).await.unwrap() else {
+        panic!("owned")
+    };
+    row.id.0
+}
+
+async fn root_token(pool: &PgPool, addr: std::net::SocketAddr, client: &reqwest::Client) -> String {
+    let root = seed_local_user(pool, "conv-root", "correct-horse-battery-300").await;
+    grant(pool, &root, "admin", "admin:*").await;
+    login(client, addr, "conv-root", "correct-horse-battery-300").await
+}
+
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
+}
+
+async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert local user");
+    PrincipalId(id)
+}
+
+async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(principal.0.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn login(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    username: &str,
+    password: &str,
+) -> String {
+    client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&json!({ "type": "local", "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn list_filters_by_instance_owner_none_and_ref_and_pages() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let alice = seed_local_user(&pool, "alice", "correct-horse-battery-301").await;
+    let bob = seed_local_user(&pool, "bob", "correct-horse-battery-302").await;
+    conv(&pool, "r-alice", Some(alice)).await;
+    conv(&pool, "r-bob", Some(bob)).await;
+    conv(&pool, "r-shared", None).await;
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let get = |q: String| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            let r = client
+                .get(format!("http://{addr}/admin/conversations?{q}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "{q}");
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let none = get("owner=none".into()).await;
+    assert_eq!(none["items"].as_array().unwrap().len(), 1);
+    assert!(none["items"][0]["owner"].is_null());
+    assert_eq!(none["items"][0]["ref"], "r-shared");
+    let a = get("owner=alice".into()).await;
+    assert_eq!(
+        (
+            a["items"].as_array().unwrap().len(),
+            a["items"][0]["owner"].as_str()
+        ),
+        (1, Some("alice"))
+    );
+    assert!(
+        get("owner=nobody".into()).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "unknown owner: empty page"
+    );
+    assert_eq!(
+        get("ref=r-bob".into()).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get("instance=c1".into()).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(get("instance=other".into()).await["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let p1 = get("limit=2".into()).await;
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    let cursor = p1["next_cursor"].as_str().expect("more pages").to_string();
+    let p2 = get(format!("limit=2&cursor={cursor}")).await;
+    assert_eq!(
+        p2["items"].as_array().unwrap().len(),
+        1,
+        "the remaining row, no repeats"
+    );
+    assert!(p2["next_cursor"].is_null());
+    let seen: std::collections::HashSet<&str> = p1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(p2["items"].as_array().unwrap())
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(seen.len(), 3);
+    let bad = client
+        .get(format!("http://{addr}/admin/conversations?cursor=%%%"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn list_needs_read_and_delete_and_set_owner_need_admin() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let id = conv(&pool, "r1", None).await;
+    let reader = seed_local_user(&pool, "reader", "correct-horse-battery-303").await;
+    grant(&pool, &reader, "read", "admin:conversations").await;
+    let nobody = seed_local_user(&pool, "nobody", "correct-horse-battery-304").await;
+    let _ = nobody;
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let rt = login(&client, addr, "reader", "correct-horse-battery-303").await;
+    let nt = login(&client, addr, "nobody", "correct-horse-battery-304").await;
+    let status = |m: reqwest::Method, path: String, t: String, body: Option<Value>| {
+        let client = client.clone();
+        async move {
+            let mut rb = client
+                .request(m, format!("http://{addr}{path}"))
+                .bearer_auth(&t);
+            if let Some(b) = body {
+                rb = rb.json(&b);
+            }
+            rb.send().await.unwrap().status()
+        }
+    };
+    assert_eq!(
+        status(
+            reqwest::Method::GET,
+            "/admin/conversations".into(),
+            rt.clone(),
+            None
+        )
+        .await,
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        status(
+            reqwest::Method::GET,
+            "/admin/conversations".into(),
+            nt,
+            None
+        )
+        .await,
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(
+            reqwest::Method::DELETE,
+            format!("/admin/conversations/{id}"),
+            rt.clone(),
+            None
+        )
+        .await,
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(
+            reqwest::Method::PUT,
+            format!("/admin/conversations/{id}/owner"),
+            rt,
+            Some(json!({"username": "reader"}))
+        )
+        .await,
+        reqwest::StatusCode::FORBIDDEN
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "a read-only caller erased nothing");
+}
+
+#[tokio::test]
+async fn delete_erases_through_erase_by_id_and_a_second_delete_is_404() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let id = conv(&pool, "r1", None).await;
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let del = || {
+        client
+            .delete(format!("http://{addr}/admin/conversations/{id}"))
+            .bearer_auth(&token)
+            .send()
+    };
+    assert_eq!(
+        del().await.unwrap().status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let admin_audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND via = 'admin' AND principal IS NOT NULL")
+        .bind(format!("conversation:{id}")).fetch_one(&pool).await.unwrap();
+    assert_eq!(admin_audit, 1, "audited against the admin principal");
+    let again = del().await.unwrap();
+    assert_eq!(again.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(again.json::<Value>().await.unwrap()["field"], "id");
+    let bad = client
+        .delete(format!("http://{addr}/admin/conversations/not-a-uuid"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn delete_cancels_a_running_turn_first() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let id = conv(&pool, "r1", None).await;
+    let turns = Arc::new(TurnControl::default());
+    let Entered::Running(guard) = turns.enter(
+        SlotKey::new("c1", "r1"),
+        Admission {
+            turn_id: "t-run".into(),
+            owner: Owner::new(PrincipalId(Uuid::new_v4()), ""),
+            idempotency_key: None,
+        },
+    ) else {
+        panic!("running")
+    };
+    let token_c = turns.running_token("t-run").unwrap();
+    tokio::spawn(async move {
+        token_c.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(guard);
+    });
+    let addr = spawn_admin(pool.clone(), turns.clone(), Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let r = client
+        .delete(format!("http://{addr}/admin/conversations/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(
+        turns.running_token("t-run").is_none()
+            || turns.running_token("t-run").unwrap().is_cancelled()
+    );
+}
+
+#[tokio::test]
+async fn delete_of_a_busy_conversation_is_409_conversation_busy_and_erases_nothing() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let id = conv(&pool, "r1", None).await;
+    let turns = Arc::new(TurnControl::default());
+    let Entered::Running(_never_released) = turns.enter(
+        SlotKey::new("c1", "r1"),
+        Admission {
+            turn_id: "t-stuck".into(),
+            owner: Owner::new(PrincipalId(Uuid::new_v4()), ""),
+            idempotency_key: None,
+        },
+    ) else {
+        panic!("running")
+    };
+    let addr = spawn_admin(pool.clone(), turns, Duration::from_millis(250)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let r = client
+        .delete(format!("http://{addr}/admin/conversations/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["code"],
+        "conversation_busy"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "nothing erased");
+}
+
+#[tokio::test]
+async fn set_owner_binds_a_null_conversation_once() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let id = conv(&pool, "r1", None).await;
+    let _alice = seed_local_user(&pool, "alice", "correct-horse-battery-305").await;
+    sqlx::query(
+        r#"INSERT INTO "user" (username, status, kind) VALUES ('svc:bot', 'active', 'service')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let put = |id: String, who: &'static str| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/conversations/{id}/owner"))
+                .bearer_auth(&token)
+                .json(&json!({"username": who}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        put(id.to_string(), "anonymous").await.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        put(id.to_string(), "svc:bot").await.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        put(id.to_string(), "ghost").await.status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(Uuid::new_v4().to_string(), "alice").await.status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(id.to_string(), "alice").await.status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_principal FROM conversation WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(owner.is_some());
+    let audit: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1")
+        .bind(format!("conversation:{id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(audit.contains("old=NULL"), "{audit}");
+    let again = put(id.to_string(), "alice").await;
+    assert_eq!(again.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        again.json::<Value>().await.unwrap()["code"],
+        "conversation_already_owned"
+    );
+}

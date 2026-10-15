@@ -32,13 +32,13 @@ pub const BUSY_POLL: Duration = Duration::from_millis(100);
 pub(crate) async fn acquire_slot(
     control: &Arc<TurnControl>,
     key: &SlotKey,
-    instance: &str,
+    by: Canceller,
     busy_wait: Duration,
     poll: Duration,
 ) -> Option<SlotGuard> {
     let deadline = tokio::time::Instant::now() + busy_wait;
     loop {
-        control.cancel_key(key, Canceller::Channel(instance.to_string()));
+        control.cancel_key(key, by.clone());
         let admission = Admission {
             turn_id: format!("delete-{}", uuid::Uuid::new_v4()),
             owner: Owner::new(PrincipalId(ANONYMOUS_PRINCIPAL), ""),
@@ -65,7 +65,13 @@ pub async fn delete_conversation(
         return Err(Status::invalid_argument("conversation_ref is required"));
     }
     let key = SlotKey::new(&instance, &req.conversation_ref);
-    let Some(_slot) = acquire_slot(&deps.turn_control, &key, &instance, busy_wait, BUSY_POLL).await
+    let Some(_slot) = acquire_slot(
+        &deps.turn_control,
+        &key,
+        Canceller::Channel(instance.to_string()),
+        busy_wait,
+        BUSY_POLL,
+    ).await
     else {
         tracing::warn!(instance_id = ?instance, "DeleteConversation: the conversation's turn slot was not released in time");
         return Err(Status::aborted("conversation busy, retry"));
@@ -109,7 +115,7 @@ mod tests {
     #[tokio::test]
     async fn an_idle_key_is_acquired_at_once() {
         let c = Arc::new(TurnControl::default());
-        let g = acquire_slot(&c, &key(), "chan", Duration::from_secs(1), POLL).await;
+        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_secs(1), POLL).await;
         assert!(g.is_some());
         // While held, nobody else can start on the key.
         assert!(c.try_start(key(), adm("other")).is_none());
@@ -128,7 +134,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             drop(g1);
         });
-        let g = acquire_slot(&c, &key(), "chan", Duration::from_secs(2), POLL).await;
+        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_secs(2), POLL).await;
         assert!(
             g.is_some(),
             "slot acquired after the cancelled turn released it"
@@ -142,7 +148,7 @@ mod tests {
             panic!()
         };
         let started = std::time::Instant::now();
-        let g = acquire_slot(&c, &key(), "chan", Duration::from_millis(150), POLL).await;
+        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_millis(150), POLL).await;
         assert!(g.is_none());
         assert!(started.elapsed() >= Duration::from_millis(150));
     }
@@ -162,7 +168,7 @@ mod tests {
             drop(g1);
             w
         });
-        let g = acquire_slot(&c, &key(), "chan", Duration::from_secs(2), POLL).await;
+        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_secs(2), POLL).await;
         assert!(g.is_some());
         // Only a repeated cancel_key pass cancels t2; otherwise releasing t1 would have granted t2 the slot.
         let w = queued.await.unwrap();
