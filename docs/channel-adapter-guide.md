@@ -83,7 +83,7 @@ Minimal sequence:
 4. Receive `OutboundStart` (carries `conversation_ref`, and for a reply the
    `idempotency_key` of the `Inbound` it answers; section 3), zero or more
    `OutboundChunk`, then one `OutboundEnd`; render them. Bind each reply to its
-   message by that `idempotency_key`, never by arrival order.
+   message by that `idempotency_key`, never by arrival order (together with the `conversation_ref`: the key is only unique within a conversation and sender, section 3).
 
 `Ack`, `Error` and `Presence` are reserved: the coordinator discards what you send and sends nothing
 of its own, so they are not part of the sequence (section 3).
@@ -106,7 +106,7 @@ ignore any it receives anyway.
 | `attachments` | render `OutboundEnd.attachments` |
 | `threads` | support threaded conversations |
 | `reactions` | support reactions |
-| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. |
+| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 
@@ -115,7 +115,7 @@ An old adapter that never heard of field 6 simply does not declare it.
 `Register` is authoritative. The channel manifest's own `features` object
 (set by the operator at `registry put channel`) is optional and informational;
 if present it accepts the same flags (including `consulted_links` and
-`redaction`), every field optional, and `max_message_bytes: 0` means no limit.
+`redaction`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
 The manifest's `image` is optional too. A channel instance's `config` is
 optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
 `Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
@@ -291,11 +291,11 @@ costs the coordinator nothing.
 | Status | Meaning |
 |---|---|
 | `201` | stored; JSON `{uri, mime, size, sha256}` (`mime` is the normalised type) |
-| `400` | the request body could not be read (an interrupted or malformed body) |
-| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance |
-| `408` | the 120 second timeout |
-| `413` | the body is over 5 MiB |
-| `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`) |
+| `400` | the request body could not be read (interrupted or malformed). Retry once; if it repeats, the client is sending a bad body |
+| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance. Re-read your credential (it may have been rotated, section 16); do not retry with the same one |
+| `408` | the 120 second timeout. Retry once; split or shrink the upload on a slow link |
+| `413` | the body is over 5 MiB. Tell the user the file is too large; do not retry |
+| `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
 | `500` | the coordinator failed to verify the credential or store the blob; retry |
 | `503` | more than 16 requests are already in flight on the blob listener (uploads and fetches alike); retry with backoff |
 
@@ -412,16 +412,23 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
 - **Refresh tokens are the IdP's policy.** Request `offline_access` (and enable it for the client at the IdP) if you want a refresh
   token at all. Whether a refresh token rotates on use, how long it lives, and whether a user may hold more than one are decided
   by the IdP, not by KubeClaw. A refused refresh (revoked, expired, already used after rotation) means the session is over:
-  sign the user out and send them through the login again; do not retry it in a loop. `reference/channel-web` does not refresh at
+  sign the user out and send them through the login again; do not retry it in a loop. With an IdP that keeps one refresh token per
+  user and client (Dex did when this was tested), a second sign-in by the same user, for example from another browser, invalidates
+  the first session's refresh token, so that session ends at its next refresh; a refused refresh is exactly how that looks. `reference/channel-web` does not refresh at
   all.
 - **Nonce.** The coordinator reads no `nonce` claim and does not check one. Protect the login with `state` (CSRF) and PKCE, as
   `reference/channel-web` does. **Never verify the ID token yourself and then assert the result**: always forward the raw token and
   let the coordinator verify it. An adapter that verified and then claimed an identity would put the coordinator back to trusting
   an unverified claim.
-- **Multiple audiences.** A token's `aud` may be an array, and each verifier accepts a token that CONTAINS its audience. A token
-  whose `aud` lists both the channel's audience and the admin API's audience is therefore valid as an admin login and as a channel
-  message. Keep the two separate: register a separate client at the IdP for the channel and for admin sign-in, and never request
-  or accept multi-audience tokens unless you intentionally share a trust domain between them (INSTALL, "OIDC requirements").
+- **Multiple audiences (a web product that is both the admin UI and a chat channel).** `aud` may be an array, and each verifier
+  accepts a token that CONTAINS its audience. The admin audience and the channel's audience must be different values (the
+  coordinator refuses to start, and refuses an instance `oidc.audience`, equal to the admin one). You therefore have two supported
+  shapes. (1) **Two clients, two sign-ins**: register a separate client at the IdP for the channel and one for admin sign-in, and
+  send each token only to the API it is for. This is the default: a channel token is never an admin login. (2) **One
+  multi-audience token**: configure the IdP to put both audiences in `aud` (how is IdP-specific; check your IdP's audience
+  or resource settings). It works and is supported, but that single token is then valid as an admin login AND as a channel
+  message, so anything that can read the ID token (including a channel pod that sees `signed_payload`) holds an admin credential
+  for that user. Choose (2) only when one party operates both and you accept that. (INSTALL, "OIDC requirements".)
 - **The issuer must be reachable the way the token names it.** `iss` is compared as an exact string, and the issuer URL has to be
   reachable by both the user's browser and the coordinator's JWKS path. See INSTALL, "OIDC issuer reachability".
 - **No cancel.** An `oidc_jwt` channel refuses `CONTROL_CANCEL` with `cancel_not_supported` (section 10).
@@ -534,7 +541,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 - **`OutboundStart` means "accepted", not "running".** It is sent when a message is accepted,
   in the order you sent your messages, so a queued message's Start can arrive long before its
   first chunk (`queued = true` tells you it is waiting). Bind each reply to its message by the
-  Start's `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
+  Start's `conversation_ref` and `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
   does, and by `turn_id` afterwards. Do not bind by arrival order, and do not start a typing
   indicator at Start and assume it is short. A queued message can still end without running
   (`turn_cancelled`, `duplicate_delivery`, `session_revoked`); there is no separate "discard"
@@ -808,8 +815,10 @@ keep the pasted message anyway (accepted risk 251), so tell users to treat any k
 
 **Retention.** Nothing here expires on its own. Transcripts, summaries, attachment links and the attachment blobs they reference
 are kept indefinitely (risk 33), until you call `DeleteConversation` for a conversation (below) or the operator deletes the
-whole channel instance, which removes its conversations (their blobs are then unreferenced and fall to the sweep). The exceptions are blobs that no message references (reclaimed
-after one hour, section 4) and the raw results of background tasks that could not be delivered, which keep their text until a
+whole channel instance, which removes its conversations (their blobs are then unreferenced and are reclaimed after an hour,
+section 4).
+
+The exceptions are blobs that no message references and the raw results of background tasks that could not be delivered, which keep their text until a
 conversation deletion erases it. Erasing everything about one PERSON (a principal across all their conversations) is not provided;
 neither is operator-initiated erasure of a single conversation (see "Operators" below). Tell users who ask for deletion that
 deleting their chat is what you can offer. Retention for operators is in `docs/INSTALL.md`, "Retention".
