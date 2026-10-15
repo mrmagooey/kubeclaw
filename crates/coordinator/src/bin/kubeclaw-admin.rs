@@ -151,6 +151,8 @@ enum Command {
     /// task becomes cancelled (the capability is told best-effort, a later completion is a final 409);
     /// anything else is reported as it is.
     Task(TaskArgs),
+    /// List, erase or bind conversations (#51/#52). Requires admin:conversations.
+    Conversation(ConversationArgs),
 }
 
 #[derive(Args)]
@@ -316,6 +318,13 @@ enum UserAction {
     /// Re-enable a previously disabled local user (S3-T4). Same guards as
     /// `disable`.
     Enable {
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Erase a disabled user's data (#52): their conversations and personal data. The user must already
+    /// be disabled (409 user_not_disabled otherwise). Prints the counts erased. Escalation-guarded.
+    Erase {
         username: String,
         #[command(flatten)]
         token: TokenArg,
@@ -1023,6 +1032,93 @@ enum TaskAction {
         #[command(flatten)]
         token: TokenArg,
     },
+}
+
+#[derive(Args)]
+struct ConversationArgs {
+    #[command(subcommand)]
+    action: ConversationAction,
+}
+
+#[derive(Subcommand)]
+enum ConversationAction {
+    /// List conversations. Requires `read admin:conversations`. The global `--limit` caps the rows.
+    Ls {
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long, conflicts_with = "unowned")]
+        owner: Option<String>,
+        /// Only shared (NULL-owner) conversations, i.e. legacy ones an operator can bind with `set-owner`.
+        #[arg(long)]
+        unowned: bool,
+        #[arg(long = "ref")]
+        conversation_ref: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Erase one conversation (the #50 erase). Requires `admin admin:conversations`.
+    Rm {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Bind a shared conversation to a user (never a transfer). Requires `admin admin:conversations`.
+    SetOwner {
+        id: String,
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+/// The `conversation ls` query string (no leading `?`); `--unowned` is `owner=none`.
+fn conversation_ls_query(
+    instance: Option<&str>,
+    owner: Option<&str>,
+    unowned: bool,
+    conversation_ref: Option<&str>,
+    limit: Option<u32>,
+) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    let enc = |v: &str| utf8_percent_encode(v, NON_ALPHANUMERIC).to_string();
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(i) = instance {
+        parts.push(format!("instance={}", enc(i)));
+    }
+    if unowned {
+        parts.push("owner=none".into());
+    } else if let Some(o) = owner {
+        parts.push(format!("owner={}", enc(o)));
+    }
+    if let Some(r) = conversation_ref {
+        parts.push(format!("ref={}", enc(r)));
+    }
+    if let Some(l) = limit {
+        parts.push(format!("limit={l}"));
+    }
+    parts.join("&")
+}
+
+/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`.
+fn render_conversation_rows(items: &serde_json::Value) -> String {
+    let field = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("-").to_string();
+    items
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                field(c, "id"),
+                field(c, "instance"),
+                field(c, "ref"),
+                field(c, "owner"),
+                field(c, "created_at")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Args)]
@@ -2013,6 +2109,25 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
             }
+            UserAction::Erase {
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "erase"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(v) => println!("{}", render_manifest_json(&v)),
+                    Err(_) => println!("erased {username}"),
+                }
+            }
         },
         Command::Role(RoleArgs { action }) => match action {
             RoleAction::Put {
@@ -2981,6 +3096,66 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(st, &body));
                 }
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
+        Command::Conversation(ConversationArgs { action }) => match action {
+            ConversationAction::Ls {
+                instance,
+                owner,
+                unowned,
+                conversation_ref,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["conversations"])?;
+                let q = conversation_ls_query(
+                    instance.as_deref(),
+                    owner.as_deref(),
+                    unowned,
+                    conversation_ref.as_deref(),
+                    None,
+                );
+                if !q.is_empty() {
+                    url.set_query(Some(&q));
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                let rows = render_conversation_rows(&all);
+                if !rows.is_empty() {
+                    println!("{rows}");
+                }
+            }
+            ConversationAction::Rm {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["conversations", &id])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                if !st.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("erased {id}");
+            }
+            ConversationAction::SetOwner {
+                id,
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .put(admin_url(&cli.url, &["conversations", &id, "owner"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "username": username }))
+                    .send()
+                    .await?;
+                let st = resp.status();
+                if !st.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                println!("conversation {id} is now owned by {username}");
             }
         },
     }
@@ -4228,6 +4403,46 @@ mod tests {
                 "kind": "llm_turn",
             })
         );
+    }
+
+    #[test]
+    fn conversation_ls_rm_set_owner_and_user_erase_parse() {
+        let id = "3f2c1d0e-0000-0000-0000-000000000000";
+        let ok = |a: &[&str]| {
+            let mut full = vec!["kubeclaw-admin", "--url", "http://x"];
+            full.extend(a);
+            Cli::try_parse_from(full).is_ok()
+        };
+        let c = Cli::try_parse_from([
+            "kubeclaw-admin", "--url", "http://x", "conversation", "ls", "--unowned", "--instance",
+            "web", "--limit", "5", "--token", "t",
+        ])
+        .unwrap();
+        assert!(matches!(c.command, Command::Conversation(_)));
+        assert_eq!(c.limit, Some(5));
+        assert!(!ok(&["conversation", "ls", "--unowned", "--owner", "alice", "--token", "t"]));
+        assert!(ok(&["conversation", "rm", id, "--token", "t"]));
+        assert!(ok(&["conversation", "set-owner", id, "alice", "--token", "t"]));
+        assert!(ok(&["user", "erase", "alice", "--token", "t"]));
+        assert!(!ok(&["conversation", "set-owner", id, "--token", "t"]));
+    }
+
+    #[test]
+    fn conversation_ls_query_encodes_unowned_as_owner_none() {
+        assert_eq!(
+            conversation_ls_query(Some("web"), None, true, None, Some(5)),
+            "instance=web&owner=none&limit=5"
+        );
+        assert_eq!(
+            conversation_ls_query(None, Some("alice"), false, Some("r e"), None),
+            "owner=alice&ref=r%20e"
+        );
+    }
+
+    #[test]
+    fn conversation_rows_render_dash_for_a_missing_owner() {
+        let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t"}]);
+        assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt");
     }
 
     #[test]
