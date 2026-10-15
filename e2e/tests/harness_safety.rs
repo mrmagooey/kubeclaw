@@ -14,31 +14,52 @@ fn e2e_root() -> PathBuf {
 }
 
 const SHIM: &str = r#"#!/bin/sh
+# Answers ONLY the subcommands the harness is expected to use; anything else is logged as UNEXPECTED and fails.
 name="$(basename "$0")"
 echo "$name $*" >> "$SHIM_LOG"
+unexpected() { echo "UNEXPECTED $name $*" >> "$SHIM_LOG"; echo "shim: unexpected $name $*" >&2; exit 99; }
 case "$name" in
   minikube)
-    if [ "$1 $2" = "profile list" ] && [ -n "$SHIM_PROFILE" ]; then
-      echo "{\"invalid\":[],\"valid\":[{\"Name\":\"$SHIM_PROFILE\",\"Status\":\"Running\"}]}"
-    fi ;;
+    case "$1" in
+      profile)
+        [ "$2" = list ] || unexpected "$@"
+        [ -z "$SHIM_PROFILE_LIST_FAIL" ] || { echo "minikube: profile list failed" >&2; exit 1; }
+        [ -z "$SHIM_PROFILE" ] || echo "{\"invalid\":[],\"valid\":[{\"Name\":\"$SHIM_PROFILE\",\"Status\":\"Running\"}]}" ;;
+      status)
+        if [ -e "$SHIM_API_DOWN" ]; then echo Stopped; exit 7; else echo Running; fi ;;
+      start)
+        [ -z "$SHIM_START_FAIL" ] || exit 1
+        rm -f "$SHIM_API_DOWN" ;;
+      delete) ;;
+      *) unexpected "$@" ;;
+    esac ;;
   kubectl)
-    # kubectl --context P get namespaces -o (name|jsonpath=...)
-    if [ "$3 $4" = "get namespaces" ]; then
-      for ns in $SHIM_NAMESPACES; do
-        case "$6" in name) echo "namespace/$ns" ;; *) echo "$ns" ;; esac
-      done
-    fi ;;
+    # kubectl --context P <verb> ...
+    case "$3 $4 $5 $6" in
+      "get namespaces -o name")
+        [ -z "$SHIM_KUBECTL_FAIL" ] || { echo "kubectl: connection refused" >&2; exit 1; }
+        [ ! -e "$SHIM_API_DOWN" ] || { echo "kubectl: connection refused" >&2; exit 1; }
+        for ns in $SHIM_NAMESPACES; do echo "namespace/$ns"; done ;;
+      "delete namespace "*) ;;
+      *) unexpected "$@" ;;
+    esac ;;
   docker)
-    if [ "$1" = inspect ]; then
-      for last; do :; done
-      for entry in $SHIM_CONTAINERS; do
-        if [ "${entry%%=*}" = "$last" ]; then echo "${entry#*=}"; exit 0; fi
-      done
-      exit 1
-    fi ;;
+    case "$1" in
+      inspect)
+        for last; do :; done
+        for entry in $SHIM_CONTAINERS; do
+          if [ "${entry%%=*}" = "$last" ]; then echo "${entry#*=}"; exit 0; fi
+        done
+        exit 1 ;;
+      rm) ;;
+      *) unexpected "$@" ;;
+    esac ;;
+  *) unexpected "$@" ;;
 esac
 exit 0
 "#;
+
+const SHIMMED: [&str; 8] = ["minikube", "docker", "kubectl", "pkill", "pgrep", "helm", "podman", "kind"];
 
 const HARNESS_NS: &str =
     "default kube-system kube-public kube-node-lease cilium-secrets kubeclaw-e2e kubeclaw-secrets kubeclaw-secrets-external";
@@ -57,7 +78,7 @@ impl Sandbox {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        for name in ["minikube", "docker", "kubectl", "pkill"] {
+        for name in SHIMMED {
             let p = dir.join("bin").join(name);
             std::fs::write(&p, SHIM).unwrap();
             use std::os::unix::fs::PermissionsExt;
@@ -66,8 +87,15 @@ impl Sandbox {
         Sandbox { dir }
     }
 
+    /// The shim log; fails the calling test if any shim saw a subcommand the harness is not expected to use.
     fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("shim.log")).unwrap_or_default()
+        let log = std::fs::read_to_string(self.dir.join("shim.log")).unwrap_or_default();
+        assert!(!log.contains("UNEXPECTED"), "{log}");
+        log
+    }
+
+    fn path(&self) -> String {
+        format!("{}:/usr/bin:/bin", self.dir.join("bin").display())
     }
 
     fn run_dir(&self) -> PathBuf {
@@ -87,6 +115,7 @@ impl Sandbox {
             .env("KUBECONFIG", self.dir.join("kubeconfig"))
             .env("SHIM_LOG", self.dir.join("shim.log"))
             .env("KUBECLAW_E2E_RUN_DIR", self.run_dir())
+            .env("SHIM_API_DOWN", self.dir.join("api-down"))
             .env("SHIM_PROFILE", "kubeclaw-v2")
             .env("SHIM_NAMESPACES", HARNESS_NS)
             .env("SHIM_CONTAINERS", "");
@@ -210,6 +239,7 @@ fn a_profile_that_does_not_exist_needs_no_ownership_check() {
         &[("SHIM_PROFILE", ""), ("SHIM_NAMESPACES", "team-b-prod")],
     );
     assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!sb.log().contains("get namespaces"));
 }
 
 #[test]
@@ -408,4 +438,179 @@ fn the_scripts_and_the_support_code_agree_on_the_pid_file() {
         Path::new(&stdout(&out)),
         support::port_forward_pid_file().as_path()
     );
+}
+
+#[test]
+fn a_failing_profile_probe_refuses_instead_of_reading_as_absent() {
+    for script in ["cluster-down.sh", "cluster-up.sh"] {
+        let sb = Sandbox::new();
+        let out = sb.run(
+            script,
+            &[("SHIM_PROFILE_LIST_FAIL", "1"), ("KUBECLAW_E2E_DRY_RUN", "1")],
+        );
+        assert!(!out.status.success(), "{script}: {}", stdout(&out));
+        assert!(stderr(&out).contains("profile list"), "{script}: {}", stderr(&out));
+        let log = sb.log();
+        assert!(!log.contains("minikube delete") && !log.contains("docker rm"), "{script}: {log}");
+    }
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-down.sh", &[("SHIM_PROFILE_LIST_FAIL", "1")]);
+    assert!(!out.status.success());
+    let log = sb.log();
+    assert!(!log.contains("minikube delete") && !log.contains("delete namespace"), "{log}");
+    // The explicit override still works.
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-down.sh",
+        &[("SHIM_PROFILE_LIST_FAIL", "1"), ("KUBECLAW_E2E_FORCE_RECREATE", "1")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("minikube delete -p kubeclaw-v2"));
+}
+
+#[test]
+fn a_failing_namespace_listing_refuses() {
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-down.sh", &[("SHIM_KUBECTL_FAIL", "1")]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("cannot be listed"), "{}", stderr(&out));
+    let log = sb.log();
+    assert!(!log.contains("minikube delete") && !log.contains("delete namespace") && !log.contains("docker rm"), "{log}");
+    // The listing is read exactly once (no unchecked second read).
+    assert_eq!(log.matches("get namespaces").count(), 1, "{log}");
+}
+
+#[test]
+fn a_stopped_profile_is_started_non_destructively_then_checked() {
+    let sb = Sandbox::new();
+    std::fs::write(sb.dir.join("api-down"), "").unwrap();
+    let out = sb.run("cluster-down.sh", &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = sb.log();
+    let start = log.find("minikube start -p kubeclaw-v2").expect(&log);
+    let delete = log.find("minikube delete -p kubeclaw-v2").expect(&log);
+    assert!(start < delete, "{log}");
+    assert!(log.contains("--subnet=192.168.58.0/24"), "{log}");
+    assert_eq!(log.matches("get namespaces").count(), 2, "one failed read, one after the start: {log}");
+
+    // Started, then a foreign namespace is found: refuse, and the profile is not deleted.
+    let sb = Sandbox::new();
+    std::fs::write(sb.dir.join("api-down"), "").unwrap();
+    let out = sb.run(
+        "cluster-down.sh",
+        &[("SHIM_NAMESPACES", &format!("{HARNESS_NS} team-b-prod"))],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("team-b-prod"), "{}", stderr(&out));
+    assert!(!sb.log().contains("minikube delete"));
+
+    // Start fails: refuse.
+    let sb = Sandbox::new();
+    std::fs::write(sb.dir.join("api-down"), "").unwrap();
+    let out = sb.run("cluster-down.sh", &[("SHIM_START_FAIL", "1")]);
+    assert!(!out.status.success());
+    assert!(!sb.log().contains("minikube delete"));
+
+    // A dry run never starts it: it refuses.
+    let sb = Sandbox::new();
+    std::fs::write(sb.dir.join("api-down"), "").unwrap();
+    let out = sb.run("cluster-up.sh", &[("KUBECLAW_E2E_DRY_RUN", "1")]);
+    assert!(!out.status.success());
+    assert!(!sb.log().contains("minikube start"));
+}
+
+#[test]
+fn a_symlinked_or_foreign_run_dir_is_refused_and_nothing_is_killed() {
+    let sb = Sandbox::new();
+    let target = sb.dir.join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, sb.run_dir()).unwrap();
+    let out = sb.run("cluster-down.sh", &[]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    let log = sb.log();
+    assert!(!log.contains("minikube delete") && !log.contains("docker rm"), "{log}");
+}
+
+#[test]
+fn a_foreign_port_forward_recorded_in_the_file_survives() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.run_dir()).unwrap();
+    // The developer's own port-forward in ANOTHER context: alive, same uid, recorded by a stale entry.
+    let mut other = Command::new("bash")
+        .args(["-c", "exec -a 'kubectl --context dev-cluster port-forward -n x svc/y 1:2' sleep 120"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(sb.run_dir().join("port-forward.pids"), format!("{}\n99999999\n", other.id())).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let out = sb.run("cluster-down.sh", &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(other.try_wait().unwrap().is_none(), "a port-forward in another context was killed");
+    let _ = other.kill();
+    let _ = other.wait();
+    sb.log();
+}
+
+#[test]
+fn the_run_dir_derivation_matches_the_shell_for_empty_and_set_variables() {
+    let cases: [(Option<&str>, Option<&str>, Option<&str>); 5] = [
+        (None, None, None),
+        (Some(""), Some(""), None),
+        (None, Some("/var/t"), None),
+        (Some("/run/user/7"), Some("/var/t"), None),
+        (None, None, Some("/explicit")),
+    ];
+    for (xdg, tmp, explicit) in cases {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "source \"$1/harness-lib.sh\"; printf %s \"$RUN_DIR\"", "_"])
+            .arg(e2e_root())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("KUBECLAW_E2E_PROFILE", "p1");
+        for (k, v) in [("XDG_RUNTIME_DIR", xdg), ("TMPDIR", tmp), ("KUBECLAW_E2E_RUN_DIR", explicit)] {
+            if let Some(v) = v {
+                cmd.env(k, v);
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let uid = unsafe { libc_getuid() };
+        let want = support::run_dir_for(
+            explicit.map(Into::into),
+            xdg.map(Into::into),
+            tmp.map(Into::into),
+            uid,
+            "p1",
+        );
+        assert_eq!(Path::new(&stdout(&out)), want.as_path(), "{xdg:?} {tmp:?} {explicit:?}");
+    }
+}
+
+extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
+}
+
+#[test]
+fn tests_can_only_reach_the_shims_never_a_real_cluster_tool() {
+    let sb = Sandbox::new();
+    let path = sb.path();
+    assert!(!path.contains("/usr/local"), "{path}");
+    let dirs: Vec<&str> = path.split(':').collect();
+    assert_eq!(dirs[1..], ["/usr/bin", "/bin"], "{path}: only the shim dir and minimal system dirs");
+    for name in SHIMMED {
+        let out = Command::new("bash")
+            .args(["-c", &format!("command -v {name}")])
+            .env_clear()
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let resolved = stdout(&out);
+        assert!(
+            resolved.trim().starts_with(&sb.dir.join("bin").display().to_string()),
+            "{name} resolves to {resolved}, not the shim"
+        );
+    }
 }

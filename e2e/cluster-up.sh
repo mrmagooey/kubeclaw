@@ -44,12 +44,7 @@ echo "== hygiene: deleting any pre-existing ${PROFILE} profile (every run starts
 harness_delete_profile 2>/dev/null || true
 
 echo "== bringing up a fresh minikube profile with Cilium =="
-minikube start -p "${PROFILE}" \
-  --driver=docker \
-  --cni=cilium \
-  --subnet=192.168.58.0/24 \
-  --memory=8192 \
-  --cpus=4
+minikube start -p "${PROFILE}" "${HARNESS_MINIKUBE_START_ARGS[@]}"
 
 echo "== waiting for Cilium to be ready =="
 # 600s, not 180s: Cilium's agent init runs six init containers and is

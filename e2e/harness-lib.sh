@@ -12,8 +12,8 @@
 
 PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-v2}"
 NAMESPACE="${KUBECLAW_E2E_NAMESPACE:-kubeclaw-e2e}"
-# Must equal std::env::temp_dir().join("kubeclaw-e2e-<profile>") in e2e/tests/support/mod.rs unless KUBECLAW_E2E_RUN_DIR is set.
-RUN_DIR="${KUBECLAW_E2E_RUN_DIR:-${TMPDIR:-/tmp}/kubeclaw-e2e-${PROFILE}}"
+# Per-uid; must equal support::run_dir_for() in e2e/tests/support/mod.rs (same derivation, empty variables count as unset).
+RUN_DIR="${KUBECLAW_E2E_RUN_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/kubeclaw-e2e-$(id -u)-${PROFILE}}"
 PID_FILE="${RUN_DIR}/port-forward.pids"
 HARNESS_LABEL="kubeclaw.e2e"
 HARNESS_CONTAINERS=(range-target-ext tcp-echo-ext ergo-ext acme-https-ext)
@@ -34,34 +34,61 @@ do_destructive() {
   if dry_run; then echo "DRY-RUN would: ${desc}"; else "$@"; fi
 }
 
-harness_profile_exists() {
-  local listing
-  listing="$(minikube profile list -o json 2>/dev/null)" || return 1
-  grep -Eq "\"Name\": *\"${PROFILE}\"" <<<"${listing}"
-}
+# The `minikube start` flags of a fresh profile (cluster-up.sh) and of restarting a stopped one (ownership check below).
+HARNESS_MINIKUBE_START_ARGS=(--driver=docker --cni=cilium --subnet=192.168.58.0/24 --memory=8192 --cpus=4)
 
-# Non-system namespaces of the profile that are not part of the harness. Prints one per line.
+# Non-system namespaces in a `kubectl get namespaces -o name` listing that are not part of the harness, one per line.
 harness_foreign_namespaces() {
   local ns
-  kubectl get namespaces -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | while IFS= read -r ns; do
+  while IFS= read -r ns; do
+    ns="${ns#namespace/}"
     case "${ns}" in
       "" | default | kube-* | cilium-secrets) ;;
       kubeclaw-e2e | kubeclaw-secrets | kubeclaw-secrets-external | "${NAMESPACE}") ;;
       *) echo "${ns}" ;;
     esac
-  done
+  done <<<"$1"
 }
 
+harness_refuse_profile() {
+  echo "REFUSING to delete minikube profile '${PROFILE}': $1" >&2
+  echo "  If it really is disposable, re-run with KUBECLAW_E2E_FORCE_RECREATE=1." >&2
+  return 1
+}
+
+# Refuses (non-zero) unless it can positively establish that the profile is absent or holds only harness namespaces.
+# A failed probe is never read as "absent" and a failed listing is never read as "empty".
 harness_check_profile_ownership() {
-  harness_profile_exists || return 0
   [ "${KUBECLAW_E2E_FORCE_RECREATE:-}" = 1 ] && return 0
-  local listing foreign
-  if ! listing="$(kubectl get namespaces -o name 2>&1)"; then
-    echo "REFUSING to delete minikube profile '${PROFILE}': its namespaces cannot be listed (${listing})." >&2
-    echo "  If it really is disposable, re-run with KUBECLAW_E2E_FORCE_RECREATE=1." >&2
+  local profiles status listing foreign
+  if ! profiles="$(minikube profile list -o json 2>&1)"; then
+    harness_refuse_profile "'minikube profile list' failed, so it cannot be told whether the profile exists (${profiles})."
     return 1
   fi
-  foreign="$(harness_foreign_namespaces)"
+  grep -Eq "\"Name\": *\"${PROFILE}\"" <<<"${profiles}" || return 0 # positively absent
+
+  if ! listing="$(kubectl get namespaces -o name 2>&1)"; then
+    status="$(minikube status -p "${PROFILE}" --format='{{.Host}}' 2>/dev/null || true)"
+    if [[ "${status}" == *Stopped* ]]; then
+      if dry_run; then
+        harness_refuse_profile "it is stopped, so its namespaces cannot be checked (a dry run does not start it)."
+        return 1
+      fi
+      echo "== profile ${PROFILE} is stopped: starting it (non-destructive) to check what it holds ==" >&2
+      if ! minikube start -p "${PROFILE}" "${HARNESS_MINIKUBE_START_ARGS[@]}" >&2; then
+        harness_refuse_profile "it is stopped and 'minikube start' failed."
+        return 1
+      fi
+      listing="$(kubectl get namespaces -o name 2>&1)" || {
+        harness_refuse_profile "its namespaces cannot be listed after starting it (${listing})."
+        return 1
+      }
+    else
+      harness_refuse_profile "its namespaces cannot be listed (${listing})."
+      return 1
+    fi
+  fi
+  foreign="$(harness_foreign_namespaces "${listing}")"
   if [ -n "${foreign}" ]; then
     echo "REFUSING to delete minikube profile '${PROFILE}': it holds namespaces that are not part of the e2e harness:" >&2
     echo "${foreign}" | sed 's/^/    /' >&2
@@ -97,6 +124,7 @@ harness_check_containers() {
 
 # All safety checks, run BEFORE anything is changed. Exits the calling script when one fails.
 harness_preflight() {
+  harness_check_run_dir || exit 1
   harness_check_profile_ownership || exit 1
   harness_check_containers || exit 1
 }
@@ -113,15 +141,30 @@ harness_rm_container() {
   do_destructive "docker rm -f ${name}" harness_docker_rm "${name}" || true
 }
 
-# Stops exactly the port-forwards the harness recorded in PID_FILE (and only while the PID still names a port-forward).
+# The PID directory must be ours alone: not a symlink, owned by this uid.
+harness_check_run_dir() {
+  [ -e "${RUN_DIR}" ] || [ -L "${RUN_DIR}" ] || return 0
+  if [ -L "${RUN_DIR}" ] || [ ! -d "${RUN_DIR}" ] || [ "$(stat -c %u "${RUN_DIR}")" != "$(id -u)" ] || [ -L "${PID_FILE}" ]; then
+    echo "REFUSING to use ${RUN_DIR}: it is a symlink or not a directory owned by uid $(id -u) (port-forward PID file)." >&2
+    return 1
+  fi
+}
+
+# Stops exactly the port-forwards the harness recorded in PID_FILE: a PID is killed only while it is alive, owned by this
+# uid, and its command line is still `kubectl --context <PROFILE> ... port-forward ...` (guards against PID reuse).
 harness_stop_port_forwards() {
+  harness_check_run_dir || exit 1
   [ -f "${PID_FILE}" ] || return 0
-  local pid
+  local pid cmdline
   while IFS= read -r pid; do
     case "${pid}" in "" | *[!0-9]*) continue ;; esac
-    if tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null | grep -q 'port-forward'; then
-      do_destructive "kill ${pid} (recorded port-forward)" kill "${pid}" 2>/dev/null || true
-    fi
+    [ -r "/proc/${pid}/cmdline" ] || continue # gone
+    [ "$(stat -c %u "/proc/${pid}" 2>/dev/null)" = "$(id -u)" ] || continue
+    cmdline="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null)" || continue
+    case "${cmdline}" in
+      *"--context ${PROFILE} "*port-forward* | *port-forward*"--context ${PROFILE} "*)
+        do_destructive "kill ${pid} (recorded port-forward)" kill "${pid}" 2>/dev/null || true ;;
+    esac
   done <"${PID_FILE}"
   dry_run || rm -f "${PID_FILE}"
 }

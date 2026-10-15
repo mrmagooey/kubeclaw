@@ -35,23 +35,63 @@ pub fn kube_context() -> String {
         .unwrap_or_else(|| DEFAULT_KUBE_CONTEXT.to_string())
 }
 
-/// The file the harness scripts read to stop the port-forwards a previous run left behind (`harness-lib.sh`
-/// `PID_FILE`): one PID per line, appended by [`PortForward::start_in`]. Same default dir as the scripts.
-pub fn port_forward_pid_file() -> std::path::PathBuf {
-    let dir = match std::env::var_os("KUBECLAW_E2E_RUN_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => std::path::PathBuf::from(d),
-        None => std::env::temp_dir().join(format!("kubeclaw-e2e-{}", kube_context())),
-    };
-    dir.join("port-forward.pids")
+/// The directory holding the port-forward PID file: `KUBECLAW_E2E_RUN_DIR`, else
+/// `${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/kubeclaw-e2e-<uid>-<profile>` -- the identical derivation as `harness-lib.sh`
+/// (an empty variable counts as unset). Pure so a test can compare it with the shell for any inputs.
+pub fn run_dir_for(
+    run_dir: Option<std::ffi::OsString>,
+    xdg_runtime_dir: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    uid: u32,
+    profile: &str,
+) -> std::path::PathBuf {
+    let nonempty = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty());
+    if let Some(d) = nonempty(run_dir) {
+        return std::path::PathBuf::from(d);
+    }
+    let base = nonempty(xdg_runtime_dir)
+        .or_else(|| nonempty(tmpdir))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    base.join(format!("kubeclaw-e2e-{uid}-{profile}"))
 }
 
+/// The file the harness scripts read to stop the port-forwards a previous run left behind (`harness-lib.sh`
+/// `PID_FILE`): one PID per line, appended by [`PortForward::start_in`].
+pub fn port_forward_pid_file() -> std::path::PathBuf {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    run_dir_for(
+        std::env::var_os("KUBECLAW_E2E_RUN_DIR"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("TMPDIR"),
+        uid,
+        &kube_context(),
+    )
+    .join("port-forward.pids")
+}
+
+/// Best effort (never fails a test): appends `pid\n` in ONE write to the PID file, in a 0700 directory that must not be a
+/// symlink and must be owned by this uid; the file is opened O_NOFOLLOW.
 fn record_port_forward_pid(pid: u32) {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     let file = port_forward_pid_file();
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let Some(dir) = file.parent() else { return };
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if md.is_dir() && md.uid() == uid => {}
+        _ => return,
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
-        let _ = writeln!(f, "{pid}");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&file)
+    {
+        let _ = f.write_all(format!("{pid}\n").as_bytes());
     }
 }
 
