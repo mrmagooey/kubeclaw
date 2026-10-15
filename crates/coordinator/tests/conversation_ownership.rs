@@ -813,3 +813,64 @@ async fn a_task_delivery_for_an_erased_conversation_creates_no_conversation() {
     assert_eq!(n, 0, "the delivery did not produce a conversation");
     assert!(llm.requests().is_empty() && sink.starts().is_empty());
 }
+
+/// No-oracle rule (D11): the owner check is skipped for CANCEL. A different linked principal cancelling an OWNED
+/// conversation with a turn running gets `nothing_to_cancel` (never `conversation_not_owned`), the owner's turn is
+/// untouched, and a CANCEL on an unknown ref creates no conversation row.
+#[tokio::test]
+async fn a_non_owner_cancel_on_an_owned_ref_with_a_running_turn_is_nothing_to_cancel() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-nc", "cred").await;
+    let alice = link_identity_with_grants(&pool, "chan-nc", "alice-n", &[]).await;
+    let _bob = link_identity_with_grants(&pool, "chan-nc", "bob-n", &[]).await;
+    match kubeclaw_store::conversation::claim_or_load(&pool, "chan-nc", "owned", alice, true)
+        .await
+        .unwrap()
+    {
+        kubeclaw_store::conversation::Claimed::Owned(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let (llm, mut started, _release) = common::gated();
+    let (deps, _r, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-nc", "cred").await;
+
+    let mut m1 = test_inbound("alice-n", Vec::new());
+    m1.conversation_ref = "owned".into();
+    m1.idempotency_key = "m1".into();
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(m1)),
+    })
+    .await
+    .unwrap();
+    assert_eq!(started.recv().await, Some(1), "alice's turn is running");
+
+    let cancel = |native: &str, conv: &str, key: &str| {
+        let mut c = test_inbound(native, Vec::new());
+        c.conversation_ref = conv.into();
+        c.control = kubeclaw_proto::channel::Control::Cancel as i32;
+        c.idempotency_key = key.into();
+        c
+    };
+    let end = send_inbound_and_await_end(&tx, &mut stream, cancel("bob-n", "owned", "c1")).await;
+    assert_eq!(
+        end.error.as_ref().map(|e| e.code.as_str()),
+        Some("nothing_to_cancel")
+    );
+    let snap = deps.turn_control.snapshot();
+    assert!(
+        snap.len() == 1 && snap.iter().all(|t| !t.cancelling),
+        "alice's turn is untouched"
+    );
+
+    let end = send_inbound_and_await_end(&tx, &mut stream, cancel("bob-n", "unknown", "c2")).await;
+    assert_eq!(
+        end.error.as_ref().map(|e| e.code.as_str()),
+        Some("nothing_to_cancel")
+    );
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation WHERE conversation_ref = 'unknown'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "a CANCEL never creates a conversation");
+}
