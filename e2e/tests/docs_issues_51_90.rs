@@ -22,8 +22,13 @@ fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
     assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
 }
 
+fn fold(s: &str) -> String {
+    s.replace('`', "").to_lowercase()
+}
+
 fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
-    let present: Vec<&&str> = needles.iter().filter(|n| doc.contains(**n)).collect();
+    let d = fold(doc);
+    let present: Vec<&&str> = needles.iter().filter(|n| d.contains(&fold(n))).collect();
     assert!(
         present.is_empty(),
         "{name} still contains stale text: {present:?}"
@@ -97,9 +102,11 @@ fn channel_adapter_guide_documents_limits_refs_idempotency_and_open_codes() {
         "docs/channel-adapter-guide.md",
         &doc,
         &[
-            "live `Connect` session",
-            "only honoured on `none` channels",
-            "honoured on `none` channels only",
+            "live connect session",
+            "only honoured on none channels",
+            "only honored on none channels",
+            "honoured on none channels only",
+            "honored on none channels only",
         ],
     );
 }
