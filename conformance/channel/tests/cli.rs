@@ -1,6 +1,7 @@
 //! The CLI path end to end: a conformant adapter (the reference channel-http, which replays its
 //! unanswered message after the forced drop) run through the real `kubeclaw-conformance-channel`
 //! binary exits 0, and `max_message_bytes_respected` is listed as not exercisable, not as a failure.
+//! `KUBECLAW_CONFORMANCE_CMD` overrides the harness process (release verification).
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
@@ -37,7 +38,18 @@ async fn a_conformant_adapter_exits_zero_through_the_cli_with_the_size_check_not
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let mut cli = Command::new(env!("CARGO_BIN_EXE_kubeclaw-conformance-channel"))
+    // KUBECLAW_CONFORMANCE_CMD lets the release check run the BUILT artifact (the static binary, or
+    // `docker run --rm --network host IMAGE`) through this same test; the bind address is appended.
+    let mut harness: Vec<String> = std::env::var("KUBECLAW_CONFORMANCE_CMD")
+        .ok()
+        .map(|s| s.split_whitespace().map(String::from).collect())
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec![env!("CARGO_BIN_EXE_kubeclaw-conformance-channel").to_string()]);
+    // Evidence for scripts/verify-release-artifacts.sh that the override (not a fallback) ran.
+    eprintln!("harness command: {}", harness.join(" "));
+    let program = harness.remove(0);
+    let mut cli = Command::new(program)
+        .args(harness)
         .arg(format!("127.0.0.1:{port}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

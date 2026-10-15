@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "kubeclaw-policy"
 edition.workspace = true
 version.workspace = true

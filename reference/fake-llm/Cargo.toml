@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "fake-llm"
 # Literal, not `.workspace = true` (Task 10 fix): this crate's own
 # Dockerfile deliberately builds with a *scoped* context
