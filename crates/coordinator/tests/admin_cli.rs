@@ -2467,3 +2467,68 @@ async fn a_failed_command_prints_the_servers_message() {
         bad.stderr
     );
 }
+
+/// S1.7: `conversation ls --unowned|rm|set-owner` drive the admin routes through the real binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:conversations").await;
+    insert_user(&pool, "alice", None, "active").await;
+    kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-c", "none").await;
+    let id = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan-c", "legacy-1")
+        .await
+        .unwrap()
+        .0
+        .to_string();
+    let odd_ref = "a/b?c d\u{e9}&x=1";
+    kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan-c", odd_ref)
+        .await
+        .unwrap();
+    let addr = common::spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &["--url", &url, "login", "--username", "admin", "--password", "admin password 123"],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+    let by_ref = run_cli(
+        &["--url", &url, "conversation", "ls", "--ref", odd_ref, "--token", &token],
+        None,
+    );
+    assert!(by_ref.status_ok, "{}", by_ref.stderr);
+    assert!(by_ref.stdout.contains(odd_ref) && !by_ref.stdout.contains("legacy-1"), "{}", by_ref.stdout);
+    let ls = run_cli(
+        &["--url", &url, "conversation", "ls", "--unowned", "--token", &token],
+        None,
+    );
+    assert!(ls.status_ok, "{}", ls.stderr);
+    assert!(ls.stdout.contains(&id) && ls.stdout.contains("legacy-1"), "{}", ls.stdout);
+    let bind = run_cli(
+        &["--url", &url, "conversation", "set-owner", &id, "alice", "--token", &token],
+        None,
+    );
+    assert!(bind.status_ok, "{}", bind.stderr);
+    let ls2 = run_cli(
+        &["--url", &url, "conversation", "ls", "--unowned", "--token", &token],
+        None,
+    );
+    assert!(ls2.status_ok && !ls2.stdout.contains(&id), "{}", ls2.stdout);
+    let owned = run_cli(
+        &["--url", &url, "conversation", "ls", "--owner", "alice", "--token", &token],
+        None,
+    );
+    assert!(owned.stdout.contains(&id) && owned.stdout.contains("alice"), "{}", owned.stdout);
+    let rm = run_cli(
+        &["--url", &url, "conversation", "rm", &id, "--token", &token],
+        None,
+    );
+    assert!(rm.status_ok, "{}", rm.stderr);
+    let again = run_cli(
+        &["--url", &url, "conversation", "rm", &id, "--token", &token],
+        None,
+    );
+    assert!(!again.status_ok);
+    assert!(again.stderr.contains("no conversation"), "{}", again.stderr);
+}
