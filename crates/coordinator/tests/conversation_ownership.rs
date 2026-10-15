@@ -1064,3 +1064,65 @@ async fn legacy_null_owner_conversation_not_claimed_by_oidc_turn() {
     .unwrap();
     assert!(owner.is_none(), "a legacy conversation stays shared");
 }
+
+/// Review I1: a turn that passed verify while the user was active but reaches `claim_or_load` after the
+/// disable (the erase race) must not leave an owned row behind.
+#[tokio::test]
+async fn a_claim_after_the_owner_is_disabled_creates_no_conversation() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-late", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let (_r, addr) = spawn_server(
+        pool.clone(),
+        scripted(&["first", "never"]),
+        HashMap::new(),
+        Some(verifier),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-late", "cred").await;
+    let tok = oidc_sign(&private, "kid-a", &oidc_good_claims("alice"));
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        from_user(tok.clone(), "first-ref", "k1", "hi"),
+    )
+    .await;
+    assert!(first.error.is_none());
+    let alice: uuid::Uuid = sqlx::query_scalar(
+        "SELECT owner_principal FROM conversation WHERE conversation_ref = 'first-ref'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The late claim (what run_accepted does after the disable committed).
+    let claimed = kubeclaw_store::conversation::claim_or_load(&pool, "chan-late", "late-ref", alice, true)
+        .await
+        .unwrap();
+    assert_eq!(claimed, kubeclaw_store::conversation::Claimed::PrincipalInactive);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation WHERE conversation_ref = 'late-ref'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0);
+    // And through the channel: refused, nothing created.
+    let refused = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        from_user(tok, "late-ref", "k2", "again"),
+    )
+    .await;
+    assert!(refused.error.is_some());
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation WHERE conversation_ref = 'late-ref'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0);
+}

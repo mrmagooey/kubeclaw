@@ -19,6 +19,14 @@ async fn insert_channel(pool: &PgPool, id: &str) {
         .bind(id).bind(&ty).execute(pool).await.unwrap();
 }
 
+async fn make_oidc(pool: &PgPool, id: &str) {
+    sqlx::query("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = $1")
+        .bind(format!("{id}-type"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn user(pool: &PgPool, name: &str) -> Uuid {
     sqlx::query_scalar(
         r#"INSERT INTO "user" (username, status) VALUES ($1, 'active') RETURNING id"#,
@@ -181,6 +189,7 @@ async fn deleting_the_owner_user_row_cascades_the_conversation_and_its_messages(
 async fn set_owner_only_on_null_and_audits() {
     let (pool, _g) = db().await;
     insert_channel(&pool, "c1").await;
+    make_oidc(&pool, "c1").await;
     let (a, admin) = (user(&pool, "a").await, user(&pool, "admin").await);
     let id = load_or_create_conversation(&pool, "c1", "legacy")
         .await
@@ -288,4 +297,47 @@ async fn list_filters_owner_none_user_and_ref_with_keyset_paging() {
         .map(|r| r.id)
         .collect();
     assert_eq!(paged, all.iter().map(|r| r.id).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn claim_by_a_disabled_principal_inserts_nothing() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let a = user(&pool, "a").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        claim_or_load(&pool, "c1", "ref", a, true).await.unwrap(),
+        Claimed::PrincipalInactive
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "no conversation row for an inactive claimant");
+    // An unknown principal is likewise inactive.
+    assert_eq!(
+        claim_or_load(&pool, "c1", "ref2", Uuid::new_v4(), true).await.unwrap(),
+        Claimed::PrincipalInactive
+    );
+}
+
+#[tokio::test]
+async fn set_owner_refuses_non_oidc_instances_and_inactive_targets() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let (a, admin) = (user(&pool, "a").await, user(&pool, "admin").await);
+    let id = load_or_create_conversation(&pool, "c1", "legacy").await.unwrap().0;
+    assert_eq!(set_owner(&pool, id, a, admin).await.unwrap(), SetOwner::NotOidc);
+    make_oidc(&pool, "c1").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(set_owner(&pool, id, a, admin).await.unwrap(), SetOwner::OwnerInactive);
+    assert_eq!(owner_of(&pool, "c1", "legacy").await, None);
 }

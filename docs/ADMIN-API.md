@@ -230,7 +230,8 @@ cannot be taken in 10 seconds (retry). `kubeclaw-admin conversation rm <id>`.
 Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** to that user; `204`. It is never a transfer:
 `409 conversation_already_owned` if the conversation already has an owner. `404 not_found` for an unknown conversation or username.
 `422 owner_not_allowed` if the target is the anonymous principal, a service principal, or any user that is not active (disabled, or
-an erased tombstone). `kubeclaw-admin conversation set-owner <id> <username>`.
+an erased tombstone), and `422 owner_not_allowed` (field `id`) if the conversation's channel instance does not verify with
+`oidc_jwt`: ownership never binds elsewhere, where it would lock out every sender in the room. `kubeclaw-admin conversation set-owner <id> <username>`.
 
 ## API keys
 

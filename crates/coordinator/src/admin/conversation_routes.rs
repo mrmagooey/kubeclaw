@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::control::{Canceller, SlotKey};
 
@@ -142,7 +142,7 @@ pub async fn set_conversation_owner_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<SetOwnerBody>,
+    AdminJson(body): AdminJson<SetOwnerBody>,
 ) -> Result<StatusCode, AdminError> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
@@ -180,5 +180,17 @@ pub async fn set_conversation_owner_route(
         SetOwner::NotFound => {
             Err(AdminError::not_found(format!("no conversation `{id}`")).with_field("id"))
         }
+        SetOwner::NotOidc => Err(AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "owner_not_allowed",
+            "ownership binds only on oidc_jwt channel instances; setting an owner elsewhere would lock out every sender",
+        )
+        .with_field("id")),
+        SetOwner::OwnerInactive => Err(AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "owner_not_allowed",
+            "the anonymous principal, service principals and disabled users cannot own a conversation",
+        )
+        .with_field("username")),
     }
 }

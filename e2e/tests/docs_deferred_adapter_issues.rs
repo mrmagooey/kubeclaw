@@ -50,6 +50,7 @@ fn s1_ownership_and_erasure_are_documented() {
         "## Conversations", "GET /admin/conversations", "DELETE /admin/conversations/:id",
         "PUT /admin/conversations/:id/owner", "POST /admin/users/:username/erase",
         "conversation_already_owned", "user_not_disabled", "conversation_busy",
+        "does not verify with `oidc_jwt`",
     ]);
     assert_absent("guide", &guide, &["operator-initiated erasure is not provided"]);
     assert_mentions("INSTALL", &install, &["created after the upgrade"]);

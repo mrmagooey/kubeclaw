@@ -1875,7 +1875,8 @@ async fn run_accepted(
     .await
     {
         Ok(kubeclaw_store::conversation::Claimed::Owned(row)) => row.id,
-        Ok(kubeclaw_store::conversation::Claimed::NotOwned) => {
+        Ok(claimed @ (kubeclaw_store::conversation::Claimed::NotOwned
+        | kubeclaw_store::conversation::Claimed::PrincipalInactive)) => {
             // Authoritative (the admission fast path can lose a race): the turn never started, so release the key and refuse.
             if let Some(key) = &m.idem {
                 if let Err(release_err) =
@@ -1889,13 +1890,13 @@ async fn run_accepted(
                     );
                 }
             }
-            end_coded(
-                sink,
-                turn_id,
-                CONVERSATION_NOT_OWNED_CODE,
-                CONVERSATION_NOT_OWNED_MESSAGE,
-            )
-            .await;
+            // An inactive (disabled/erased) principal gets the same refusal the verify-time disabled check gives.
+            let (code, message) = if claimed == kubeclaw_store::conversation::Claimed::PrincipalInactive {
+                (IDENTITY_INVALID_CODE, IDENTITY_INVALID_MESSAGE)
+            } else {
+                (CONVERSATION_NOT_OWNED_CODE, CONVERSATION_NOT_OWNED_MESSAGE)
+            };
+            end_coded(sink, turn_id, code, message).await;
             return;
         }
         Err(e) => {

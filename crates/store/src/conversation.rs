@@ -145,6 +145,8 @@ pub async fn load_conversation(
 pub enum Claimed {
     Owned(ConversationRow),
     NotOwned,
+    /// `claim` was requested for a NEW conversation but the principal is not `active` (disabled/erased): nothing was inserted.
+    PrincipalInactive,
 }
 
 /// Atomic create-or-load that enforces ownership (spec D9). One transaction: `INSERT ... ON CONFLICT DO NOTHING
@@ -161,16 +163,34 @@ pub async fn claim_or_load(
     // A concurrent erase can delete the row between our failed INSERT and our SELECT; retry the pair (bounded).
     for _ in 0..3 {
         let mut tx = pool.begin().await.context("claim_or_load: begin transaction")?;
-        let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
-            "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
-             VALUES ($1, $2, $3) ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
-        )
-        .bind(instance)
-        .bind(conversation_ref)
-        .bind(if claim { Some(principal) } else { None })
-        .fetch_optional(&mut *tx)
-        .await
-        .context("claim_or_load: insert conversation")?;
+        // A claim may bind an owner only while the principal is active. FOR SHARE on the user row serialises with
+        // the erase's disable (UPDATE): the claim either commits first (and the erase's owned snapshot, taken after
+        // the disable, sees it) or sees a non-active user and inserts nothing.
+        let claim_ok = if claim {
+            let status: Option<String> =
+                sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+                    .bind(principal)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .context("claim_or_load: check principal status")?;
+            status.as_deref() == Some("active")
+        } else {
+            true
+        };
+        let inserted: Option<uuid::Uuid> = if claim_ok {
+            sqlx::query_scalar(
+                "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
+                 VALUES ($1, $2, $3) ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
+            )
+            .bind(instance)
+            .bind(conversation_ref)
+            .bind(if claim { Some(principal) } else { None })
+            .fetch_optional(&mut *tx)
+            .await
+            .context("claim_or_load: insert conversation")?
+        } else {
+            None
+        };
         let (id, owner) = match inserted {
             Some(id) => (id, if claim { Some(principal) } else { None }),
             None => {
@@ -185,6 +205,7 @@ pub async fn claim_or_load(
                 .context("claim_or_load: load existing conversation")?;
                 match existing {
                     Some(x) => x,
+                    None if !claim_ok => return Ok(Claimed::PrincipalInactive),
                     None => continue, // deleted in between: try the insert again
                 }
             }
@@ -286,20 +307,37 @@ pub enum SetOwner {
     Set,
     AlreadyOwned,
     NotFound,
+    /// The conversation's channel instance does not verify with `oidc_jwt`: ownership never binds there.
+    NotOidc,
+    /// The target user is no longer `active` (disabled/erased between the route's check and the bind).
+    OwnerInactive,
 }
 
 /// Binds a NULL-owner conversation to `owner` (D16): never a transfer. Audited with the old (NULL) and new owner.
 pub async fn set_owner(pool: &PgPool, id: uuid::Uuid, owner: uuid::Uuid, actor: uuid::Uuid) -> anyhow::Result<SetOwner> {
     let mut tx = pool.begin().await?;
-    let row: Option<Option<uuid::Uuid>> =
-        sqlx::query_scalar("SELECT owner_principal FROM conversation WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let row: Option<(Option<uuid::Uuid>, String)> = sqlx::query_as(
+        "SELECT c.owner_principal, m.verification FROM conversation c \
+         JOIN channel_instance i ON i.id = c.channel_instance_id \
+         JOIN channel_manifest m ON m.type = i.type \
+         WHERE c.id = $1 FOR UPDATE OF c",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     match row {
         None => return Ok(SetOwner::NotFound),
-        Some(Some(_)) => return Ok(SetOwner::AlreadyOwned),
-        Some(None) => {}
+        Some((Some(_), _)) => return Ok(SetOwner::AlreadyOwned),
+        Some((None, v)) if v != "oidc_jwt" => return Ok(SetOwner::NotOidc),
+        Some((None, _)) => {}
+    }
+    // Checked under FOR SHARE in this transaction so a concurrent disable+erase cannot slip between check and bind.
+    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if status.as_deref() != Some("active") {
+        return Ok(SetOwner::OwnerInactive);
     }
     sqlx::query("UPDATE conversation SET owner_principal = $2 WHERE id = $1")
         .bind(id)

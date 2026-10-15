@@ -438,6 +438,10 @@ async fn delete_of_a_busy_conversation_is_409_conversation_busy_and_erases_nothi
 async fn set_owner_binds_a_null_conversation_once() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "c1").await;
+    sqlx::query("UPDATE channel_manifest SET verification = 'oidc_jwt'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let id = conv(&pool, "r1", None).await;
     let _alice = seed_local_user(&pool, "alice", "correct-horse-battery-305").await;
     sqlx::query(
@@ -516,4 +520,50 @@ async fn set_owner_binds_a_null_conversation_once() {
         again.json::<Value>().await.unwrap()["code"],
         "conversation_already_owned"
     );
+}
+
+#[tokio::test]
+async fn set_owner_refuses_a_non_oidc_channel_and_a_malformed_body() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await; // verification = none
+    let id = conv(&pool, "r1", None).await;
+    let _alice = seed_local_user(&pool, "alice", "correct-horse-battery-305").await;
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let url = format!("http://{addr}/admin/conversations/{id}/owner");
+    let resp = client
+        .put(&url)
+        .bearer_auth(&token)
+        .json(&json!({"username": "alice"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let body = resp.json::<Value>().await.unwrap();
+    assert_eq!(body["code"], "owner_not_allowed");
+    assert_eq!(body["field"], "id");
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_principal FROM conversation WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(owner.is_none());
+    // Malformed body: the standard error envelope, not axum's plain-text rejection.
+    let bad = client
+        .put(&url)
+        .bearer_auth(&token)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert!(bad.status().is_client_error());
+    assert!(bad.json::<Value>().await.unwrap()["code"].is_string());
 }
