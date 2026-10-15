@@ -2180,14 +2180,9 @@ pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control:
         control::Canceller::Channel(instance) => {
             format!("turn cancelled by channel {instance} (conversation deleted)")
         }
-        other => format!(
-            "turn cancelled by {} {}",
-            other.kind(),
-            other
-                .principal()
-                .map(|p| p.0.to_string())
-                .unwrap_or_default()
-        ),
+        control::Canceller::Principal(p) | control::Canceller::Admin(p) => {
+            format!("turn cancelled by {} {}", by.kind(), p.0)
+        }
     };
     if let Err(e) = sqlx::query(
         "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \

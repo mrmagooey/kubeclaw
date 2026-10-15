@@ -1011,6 +1011,13 @@ mod tests {
         );
         assert!(token.is_cancelled());
         assert!(!other_token.is_cancelled(), "another key is untouched");
+        for id in ["t2", "t3"] {
+            assert!(c.running_token(id).is_none(), "{id} left the registry");
+        }
+        assert!(
+            c.running_token("t1").is_some(),
+            "the running turn stays registered"
+        );
         for w in [w2, w3] {
             assert!(
                 matches!(w.wait().await, Err(Denied::Cancelled(Canceller::Channel(i))) if i == "chan")
