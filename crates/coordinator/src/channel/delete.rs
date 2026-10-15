@@ -92,7 +92,7 @@ pub async fn delete_conversation(
 mod tests {
     use super::*;
     use crate::turn::control::{Admission, Denied, Entered, Owner};
-    use kubeclaw_store::{PrincipalId, ANONYMOUS_PRINCIPAL};
+    use kubeclaw_store::PrincipalId;
 
     fn key() -> SlotKey {
         SlotKey::new("chan", "conv")
@@ -150,30 +150,21 @@ mod tests {
     #[tokio::test]
     async fn a_message_that_queues_between_passes_is_cancelled_by_a_later_pass() {
         let c = Arc::new(TurnControl::default());
-        let Entered::Running(g1) = c.enter(key(), adm("t1")) else {
-            panic!()
-        };
+        let Entered::Running(g1) = c.enter(key(), adm("t1")) else { panic!() };
         let token = c.running_token("t1").unwrap();
         let c2 = c.clone();
-        tokio::spawn(async move {
+        let queued = tokio::spawn(async move {
             token.cancelled().await;
-            // A new inbound slips into the queue AFTER the first cancel_key pass, then the running turn ends.
-            let Entered::Queued(w) = c2.enter(key(), adm("t2")) else {
-                panic!("expected to queue")
-            };
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // A new inbound slips into the queue AFTER the first cancel_key pass, while t1 still holds the slot.
+            let Entered::Queued(w) = c2.enter(key(), adm("t2")) else { panic!("expected to queue") };
+            tokio::time::sleep(Duration::from_millis(80)).await;
             drop(g1);
-            // The queued message was granted the slot by `release` OR cancelled by the next pass; either way it
-            // must never be left running on the key once acquire_slot returns.
-            let _ = w;
+            w
         });
         let g = acquire_slot(&c, &key(), "chan", Duration::from_secs(2), POLL).await;
         assert!(g.is_some());
-    }
-
-    #[test]
-    fn the_anonymous_principal_admission_owner_is_constructible() {
-        let _ = Owner::new(PrincipalId(ANONYMOUS_PRINCIPAL), "");
-        let _ = Denied::Shutdown;
+        // Only a repeated cancel_key pass cancels t2; otherwise releasing t1 would have granted t2 the slot.
+        let w = queued.await.unwrap();
+        assert!(matches!(w.wait().await, Err(Denied::Cancelled(Canceller::Channel(i))) if i == "chan"));
     }
 }
