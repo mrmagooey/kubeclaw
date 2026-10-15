@@ -156,7 +156,9 @@ fn channel_adapter_guide_pins_what_an_adapter_may_hold_and_serve() {
         "docs/channel-adapter-guide.md",
         &doc,
         &[
-            "T1 means \"no platform secret in the pod\", not \"no user data\".",
+            "no platform secret in the pod",
+            "An adapter must never hold a long-lived platform secret",
+            "so the coordinator's copy goes too",
             "An adapter may serve its own user-facing UI.",
             "encrypt refresh tokens at rest",
         ],
