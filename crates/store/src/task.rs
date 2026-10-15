@@ -1023,10 +1023,13 @@ pub async fn defer_delivery(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<
 /// fails before the injection defers the row itself (`defer_delivery`), which replaces this lease.
 /// A compare-and-set: it only takes a row that is STILL due (`next_attempt_at <= now()`), so a worker holding a
 /// stale batch cannot lease (and start a second follow-up for) a row another worker already leased.
+/// It also refuses a row whose conversation is gone (`conversation_id` NULL after an erase, #50): `attempt` ends such
+/// a row `conversation_gone` on the next tick instead of starting a follow-up into an erased conversation.
 pub async fn lease_delivery(pool: &PgPool, id: TaskId, secs: i64) -> anyhow::Result<bool> {
     Ok(sqlx::query(
         "UPDATE task SET next_attempt_at = now() + $2::bigint * interval '1 second' \
-         WHERE id = $1 AND delivery_status = 'pending' AND next_attempt_at <= now()",
+         WHERE id = $1 AND delivery_status = 'pending' AND next_attempt_at <= now() \
+               AND conversation_id IS NOT NULL",
     )
     .bind(id.0)
     .bind(secs)

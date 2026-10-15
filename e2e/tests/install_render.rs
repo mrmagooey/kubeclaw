@@ -1600,10 +1600,29 @@ fn docs_project_state_records_the_milestone_and_accepted_risks_247_to_263() {
         );
     }
     // Spec section 8 lists ten, section 10 A1 an eleventh (257); 258-262 are the residuals found during implementation and 263 came
-    // from the final review (hostile upstream can trigger the `/secret` hint).
+    // from the final review (hostile upstream can trigger the `/secret` hint). 264 onward belong to the next milestone's test.
+}
+
+#[test]
+fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_271() {
+    let doc = read_doc("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &doc,
+        &[
+            "docs/specs/2026-10-14-v2-conversation-deletion.md",
+            "feat/conversation-deletion",
+        ],
+    );
+    for n in 264..=271 {
+        assert!(
+            doc.lines().any(|l| l.starts_with(&format!("{n}. **"))),
+            "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}"
+        );
+    }
     assert!(
-        !doc.lines().any(|l| l.starts_with("264. **")),
-        "unexpected risk 264: update this test when a risk is added deliberately"
+        !doc.lines().any(|l| l.starts_with("272. **")),
+        "unexpected risk 272: update this test when a risk is added deliberately"
     );
 }
 

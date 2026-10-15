@@ -11,7 +11,27 @@ service ChannelService {
   // either missing or not matching -> UNAUTHENTICATED. A conversation that does not exist for this instance, or that
   // belongs to another instance, -> NOT_FOUND (the same status, so existence is not an oracle).
   rpc History(HistoryRequest) returns (HistoryResponse);
+
+  // Erases one of this instance's conversations: the transcript, the attachment bytes no other message of this instance
+  // references, background-task and schedule content that points at it, and every surviving copy of `conversation_ref`.
+  // Unary. Metadata is exactly as for `History` (`x-kubeclaw-channel-credential` AND `x-kubeclaw-channel-instance`;
+  // missing or not matching -> UNAUTHENTICATED). A conversation that does not exist for this instance, or that belongs to
+  // another instance, -> NOT_FOUND with the same text (existence is not an oracle); a second call for the same ref is
+  // therefore NOT_FOUND, which an adapter treats as "already gone". Running and queued turns of the conversation are
+  // cancelled first; if the coordinator cannot take the conversation's turn slot within 10 seconds the call is ABORTED and
+  // nothing is erased (retry). A message that arrives afterwards starts a fresh conversation. An older coordinator
+  // answers UNIMPLEMENTED. Additive: no Features flag.
+  rpc DeleteConversation(DeleteConversationRequest) returns (DeleteConversationResponse);
 }
+
+// new, additive
+message DeleteConversationRequest {
+  // The adapter's own conversation_ref, as sent on `Inbound`. Must be non-empty (INVALID_ARGUMENT otherwise).
+  string conversation_ref = 1;
+}
+
+// new, additive. Empty on purpose: counts or a tombstone id can be added later without breaking callers.
+message DeleteConversationResponse {}
 
 message HistoryRequest {
   // The adapter's own conversation_ref, as sent on `Inbound`.

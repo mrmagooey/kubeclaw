@@ -340,10 +340,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// A7: deletes every blob older than the 1 hour orphan grace with no
 /// surviving `message_attachment` reference. One `DELETE`, run
 /// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --
-/// this crate adds no scheduler. Honest ceiling (accepted risk R5): no
-/// code path deletes a `conversation` today, so in practice a referenced
-/// blob lives exactly as long as its message history does; this sweep
-/// only reclaims what is ALREADY unreferenced.
+/// this crate adds no scheduler. `DeleteConversation` (#50) deletes the
+/// blobs this conversation referenced that nothing else references now, in the erase transaction; this sweep
+/// remains the only reclaim path for blobs orphaned any other way (accepted
+/// risk R5), and message deletion still does not exist.
 pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
     let result = sqlx::query(
         "DELETE FROM blob b WHERE b.created_at < now() - interval '1 hour' \

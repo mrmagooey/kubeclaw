@@ -1,0 +1,573 @@
+//! #50: `conversation::erase` (docs/specs/2026-10-14-v2-conversation-deletion.md section 3.3 and the erasure inventory).
+
+use kubeclaw_store::attachment::insert_blob;
+use kubeclaw_store::conversation::{
+    append_message, append_user_message_with_attachments, erase, insert_summary_if_newer,
+    load_or_create_conversation,
+};
+use kubeclaw_store::schedule::{create_schedule, Trigger};
+use kubeclaw_store::{PrincipalId, ANONYMOUS_PRINCIPAL};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const REF: &str = "room-secret-+15551234567";
+
+fn sha(b: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(b))
+}
+
+async fn db() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(5))
+        .await
+}
+
+async fn insert_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
+        .bind(id)
+        .bind(&ty)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn count(pool: &PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+/// A message with one attachment in `(instance, conv_ref)`; returns (conversation uuid, sha256).
+async fn conv_with_attachment(
+    pool: &PgPool,
+    instance: &str,
+    conv_ref: &str,
+    bytes: &[u8],
+) -> (Uuid, String) {
+    let conv = load_or_create_conversation(pool, instance, conv_ref)
+        .await
+        .unwrap();
+    let s = sha(bytes);
+    insert_blob(pool, instance, &s, "image/png", bytes.len() as i64, bytes)
+        .await
+        .unwrap();
+    let content = serde_json::json!([
+        {"type": "text", "text": "secret words"},
+        {"type": "kubeclaw_attachment", "sha256": s, "mime": "image/png", "size": bytes.len()}
+    ]);
+    append_user_message_with_attachments(
+        pool,
+        conv,
+        &content,
+        instance,
+        &[s.clone()],
+        Some("alice"),
+    )
+    .await
+    .unwrap();
+    append_message(pool, conv, "assistant", &serde_json::json!("reply"), None)
+        .await
+        .unwrap();
+    (conv.0, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_task(
+    pool: &PgPool,
+    key: &str,
+    instance: &str,
+    conv_ref: &str,
+    conv: Option<Uuid>,
+    status: &str,
+) -> Uuid {
+    // Shapes per CHECKs task_ended_shape / task_cancel_shape / task_result_shape / task_delivery_shape.
+    let (ended, delivery, is_err, preview, content, cancelled_by): (
+        bool,
+        &str,
+        Option<bool>,
+        Option<&str>,
+        Option<serde_json::Value>,
+        Option<&str>,
+    ) = match status {
+        "running" => (false, "none", None, None, None, None),
+        "completed" => (
+            true,
+            "pending",
+            Some(false),
+            Some("secret preview"),
+            Some(serde_json::json!({"x": "secret"})),
+            None,
+        ),
+        "failed" => (
+            true,
+            "undeliverable",
+            Some(true),
+            Some("secret failure"),
+            Some(serde_json::json!({"x": "secret"})),
+            None,
+        ),
+        "cancelled" => (true, "none", None, None, None, Some("admin:x")),
+        other => panic!("{other}"),
+    };
+    sqlx::query_scalar(
+        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+                           conversation_id, origin_turn_id, description, status, delivery_status, deadline_at, ended_at, \
+                           cancelled_by, result_is_error, result_preview, result_content) \
+         VALUES ('capability', 'cap', $1, $1, $2, $3, $4, $5, 't0', 'summarise the secret thing', $6, $7, \
+                 now() + interval '1 hour', CASE WHEN $8 THEN now() END, $9, $10, $11, $12) RETURNING id",
+    )
+    .bind(key)
+    .bind(ANONYMOUS_PRINCIPAL)
+    .bind(instance)
+    .bind(conv_ref)
+    .bind(conv)
+    .bind(status)
+    .bind(delivery)
+    .bind(ended)
+    .bind(cancelled_by)
+    .bind(is_err)
+    .bind(preview)
+    .bind(content)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn erase_cascades_the_transcript_summary_and_attachment_links_and_counts_them() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _s) = conv_with_attachment(&pool, "chan-a", REF, b"png-bytes-1").await;
+    let first: i64 = count(&pool, "SELECT min(id) FROM message").await;
+    insert_summary_if_newer(
+        &pool,
+        kubeclaw_store::conversation::ConversationId(conv),
+        "summary",
+        first,
+        10,
+        &[first],
+    )
+    .await
+    .unwrap();
+    let counts = erase(&pool, "chan-a", REF).await.unwrap().expect("existed");
+    assert_eq!(counts.conversation_id, conv);
+    assert_eq!(
+        (counts.messages, counts.attachments, counts.blobs),
+        (2, 1, 1)
+    );
+    for t in [
+        "conversation",
+        "message",
+        "message_attachment",
+        "conversation_summary",
+        "blob",
+    ] {
+        assert_eq!(
+            count(&pool, &format!("SELECT count(*) FROM {t}")).await,
+            0,
+            "{t}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_blob_shared_with_a_surviving_conversation_is_kept_and_an_unshared_one_is_deleted() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (_c1, shared) = conv_with_attachment(&pool, "chan-a", REF, b"shared-bytes").await;
+    // A second conversation of the SAME instance references the same bytes plus a private blob.
+    let conv2 = load_or_create_conversation(&pool, "chan-a", "other-room")
+        .await
+        .unwrap();
+    let private = sha(b"private-bytes");
+    insert_blob(&pool, "chan-a", &private, "image/png", 13, b"private-bytes")
+        .await
+        .unwrap();
+    insert_blob(&pool, "chan-a", &shared, "image/png", 12, b"shared-bytes")
+        .await
+        .unwrap();
+    let content = serde_json::json!([
+        {"type": "kubeclaw_attachment", "sha256": shared, "mime": "image/png", "size": 12},
+        {"type": "kubeclaw_attachment", "sha256": private, "mime": "image/png", "size": 13}
+    ]);
+    append_user_message_with_attachments(
+        &pool,
+        conv2,
+        &content,
+        "chan-a",
+        &[shared.clone(), private.clone()],
+        None,
+    )
+    .await
+    .unwrap();
+    // Erase the OTHER conversation first: its private blob goes, the shared one stays for REF's conversation.
+    let c = erase(&pool, "chan-a", "other-room").await.unwrap().unwrap();
+    assert_eq!(c.blobs, 1);
+    let left: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM blob ORDER BY sha256")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![shared.clone()]);
+    // Now erase REF: the last reference goes, so does the blob.
+    assert_eq!(erase(&pool, "chan-a", REF).await.unwrap().unwrap().blobs, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM blob").await, 0);
+}
+
+#[tokio::test]
+async fn another_instances_conversation_with_the_same_ref_and_the_same_bytes_is_untouched() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    insert_channel(&pool, "chan-b").await;
+    conv_with_attachment(&pool, "chan-a", REF, b"same-bytes").await;
+    conv_with_attachment(&pool, "chan-b", REF, b"same-bytes").await;
+    assert!(erase(&pool, "chan-a", "never-existed")
+        .await
+        .unwrap()
+        .is_none());
+    erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM conversation WHERE channel_instance_id = 'chan-b'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM blob WHERE channel_instance_id = 'chan-b'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM message_attachment WHERE channel_instance_id = 'chan-b'"
+        )
+        .await,
+        1
+    );
+    // A second erase of the same ref is None (idempotent for the caller).
+    assert!(erase(&pool, "chan-a", REF).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn tasks_lose_their_content_but_keep_their_shape_and_running_ones_are_cancelled_and_audited()
+{
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    insert_channel(&pool, "chan-b").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let running = insert_task(&pool, "t-run", "chan-a", REF, Some(conv), "running").await;
+    let completed = insert_task(&pool, "t-done", "chan-a", REF, Some(conv), "completed").await;
+    let failed = insert_task(&pool, "t-fail", "chan-a", REF, Some(conv), "failed").await;
+    let cancelled = insert_task(&pool, "t-canc", "chan-a", REF, Some(conv), "cancelled").await;
+    // Matched by ref alone (conversation_id already NULL) and an unrelated instance's task with the same ref.
+    let by_ref = insert_task(&pool, "t-ref", "chan-a", REF, None, "completed").await;
+    let foreign = insert_task(&pool, "t-foreign", "chan-b", REF, None, "completed").await;
+    let counts = erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert_eq!(counts.tasks_scrubbed, 5);
+
+    let placeholder = format!("erased:{conv}");
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<serde_json::Value>,
+        String,
+        Option<String>,
+        bool,
+        Option<Uuid>,
+    );
+    let row = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, Row>(
+                "SELECT status, description, result_preview, result_content, conversation_ref, cancelled_by, \
+                        ended_at IS NOT NULL, conversation_id FROM task WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let r = row(running).await;
+    assert_eq!(
+        (r.0.as_str(), r.5.as_deref(), r.6, r.7),
+        ("cancelled", Some("system:conversation_deleted"), true, None)
+    );
+    assert_eq!(
+        (r.1.as_str(), r.2, r.3, r.4.as_str()),
+        ("[erased]", None, None, placeholder.as_str())
+    );
+    for id in [completed, failed, by_ref] {
+        let r = row(id).await;
+        assert!(
+            r.0 == "completed" || r.0 == "failed",
+            "status untouched: {}",
+            r.0
+        );
+        assert_eq!(
+            (r.1.as_str(), r.2.as_deref(), r.3, r.4.as_str()),
+            ("[erased]", Some("[erased]"), None, placeholder.as_str())
+        );
+        assert!(r.6, "ended_at untouched");
+    }
+    let c = row(cancelled).await;
+    assert_eq!(
+        (c.0.as_str(), c.5.as_deref()),
+        ("cancelled", Some("admin:x")),
+        "an already-cancelled row keeps its canceller"
+    );
+    assert_eq!(
+        (c.1.as_str(), c.4.as_str()),
+        ("[erased]", placeholder.as_str())
+    );
+    let f = row(foreign).await;
+    assert_eq!(
+        (f.1.as_str(), f.4.as_str()),
+        ("summarise the secret thing", REF),
+        "another instance's task is untouched"
+    );
+    assert_eq!(f.2.as_deref(), Some("secret preview"));
+    // The trigger audited the running task (and only it).
+    assert_eq!(
+        count(
+            &pool,
+            &format!("SELECT count(*) FROM authz_audit WHERE resource = 'task:{running}'")
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn schedules_are_cancelled_with_the_pair_their_prompt_cleared_and_the_ref_overwritten() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    insert_channel(&pool, "chan-b").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let at = chrono::Utc::now() + chrono::Duration::hours(1);
+    let p = PrincipalId(ANONYMOUS_PRINCIPAL);
+    let live = create_schedule(
+        &pool,
+        p,
+        "chan-a",
+        REF,
+        "remind me about the secret",
+        Trigger::OneShot(at),
+    )
+    .await
+    .unwrap();
+    let already = create_schedule(&pool, p, "chan-a", REF, "old prompt", Trigger::OneShot(at))
+        .await
+        .unwrap();
+    let foreign = create_schedule(&pool, p, "chan-b", REF, "keep me", Trigger::OneShot(at))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE schedule SET cancelled_at = now(), cancelled_by = 'admin:someone' WHERE id = $1",
+    )
+    .bind(already.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let counts = erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert_eq!(counts.schedules_cancelled, 1, "only the live one counts");
+    let get = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, bool, Option<String>)>(
+                "SELECT payload, conversation_ref, cancelled_at IS NOT NULL, cancelled_by FROM schedule WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let placeholder = format!("erased:{conv}");
+    let l = get(live.0).await;
+    assert_eq!(
+        (l.0.as_str(), l.1.as_str(), l.2, l.3.as_deref()),
+        (
+            "",
+            placeholder.as_str(),
+            true,
+            Some("system:conversation_deleted")
+        )
+    );
+    let a = get(already.0).await;
+    assert_eq!(
+        (a.0.as_str(), a.2, a.3.as_deref()),
+        ("", true, Some("admin:someone"))
+    );
+    let f = get(foreign.0).await;
+    assert_eq!((f.0.as_str(), f.1.as_str(), f.2), ("keep me", REF, false));
+}
+
+#[tokio::test]
+async fn service_origin_and_pending_link_code_refs_are_nulled() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let svc: Uuid = sqlx::query_scalar(
+        "INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, status, origin_instance, \
+                              origin_conversation, created_by, created_at, updated_at) \
+         VALUES (gen_random_uuid(), 'acme', NULL, 'per_user', 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, \
+                 'active', 'chan-a', $1, 'test', now(), now()) RETURNING id",
+    )
+    .bind(REF)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let code: Uuid = sqlx::query_scalar(
+        "INSERT INTO link_code (instance_id, target_native_identity, requester_user_id, requested_via, code_hash, \
+                                pending_conversation_ref, expires_at) \
+         VALUES ('chan-a', 'alice', $1, 'test', '\\x00', $2, now() + interval '1 hour') RETURNING id",
+    )
+    .bind(ANONYMOUS_PRINCIPAL)
+    .bind(REF)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    let (oi, oc): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT origin_instance, origin_conversation FROM service WHERE id = $1")
+            .bind(svc)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((oi.as_deref(), oc), (Some("chan-a"), None));
+    let pending: Option<String> =
+        sqlx::query_scalar("SELECT pending_conversation_ref FROM link_code WHERE id = $1")
+            .bind(code)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, None);
+}
+
+#[tokio::test]
+async fn the_audit_row_names_the_conversation_and_counts_and_no_audit_row_carries_the_ref() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    insert_task(&pool, "t-run", "chan-a", REF, Some(conv), "running").await;
+    erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    let (principal, verb, verdict, reason, via): (
+        Option<Uuid>,
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT principal, verb, verdict, reason, via FROM authz_audit WHERE resource = $1",
+    )
+    .bind(format!("conversation:{conv}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (principal, verb.as_str(), verdict.as_str(), via.as_deref()),
+        (None, "admin", "allow", Some("channel:chan-a"))
+    );
+    assert_eq!(
+        reason,
+        "conversation erased by channel instance chan-a: messages=2 attachments=1 blobs=1 tasks_scrubbed=1 schedules_cancelled=0"
+    );
+    assert_eq!(
+        count(&pool, &format!("SELECT count(*) FROM authz_audit WHERE reason LIKE '%{REF}%' OR resource LIKE '%{REF}%'")).await,
+        0,
+        "the ref is PII and must not reach the audit log"
+    );
+    // A failed lookup writes nothing.
+    let before = count(&pool, "SELECT count(*) FROM authz_audit").await;
+    assert!(erase(&pool, "chan-a", REF).await.unwrap().is_none());
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM authz_audit").await,
+        before
+    );
+}
+
+#[tokio::test]
+async fn erase_waits_for_the_channel_instance_advisory_lock() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("channel_instance:chan-a")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let p2 = pool.clone();
+    let handle = tokio::spawn(async move { erase(&p2, "chan-a", REF).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!handle.is_finished(), "erase must block on the instance lock (a concurrent create_schedule/delete/rotate holds it)");
+    tx.commit().await.unwrap();
+    assert!(handle.await.unwrap().unwrap().is_some());
+}
+
+/// Pins the "scrub BEFORE delete" ordering: a task linked only by `conversation_id` (its ref differs) is reachable
+/// solely while `conversation_id` is still set; after the DELETE the FK has nulled it.
+#[tokio::test]
+async fn a_task_linked_only_by_conversation_id_is_scrubbed() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let t = insert_task(
+        &pool,
+        "t-id-only",
+        "chan-a",
+        "some-other-ref",
+        Some(conv),
+        "running",
+    )
+    .await;
+    let counts = erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert_eq!(counts.tasks_scrubbed, 1);
+    let (status, desc, r): (String, String, String) =
+        sqlx::query_as("SELECT status, description, conversation_ref FROM task WHERE id = $1")
+            .bind(t)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), desc.as_str(), r.as_str()),
+        ("cancelled", "[erased]", format!("erased:{conv}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn lease_delivery_refuses_a_task_whose_conversation_was_erased() {
+    let (pool, _c) = db().await;
+    insert_channel(&pool, "chan-a").await;
+    let (conv, _) = conv_with_attachment(&pool, "chan-a", REF, b"x").await;
+    let id = insert_task(&pool, "t-lease", "chan-a", REF, Some(conv), "completed").await;
+    let tid = kubeclaw_store::task::TaskId(id);
+    // Due, so only the erased conversation can make the lease fail (a NULL next_attempt_at never leases).
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    erase(&pool, "chan-a", REF).await.unwrap().unwrap();
+    assert!(
+        !kubeclaw_store::task::lease_delivery(&pool, tid, 600)
+            .await
+            .unwrap(),
+        "an erased conversation's task must not be leased"
+    );
+}

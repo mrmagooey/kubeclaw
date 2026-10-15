@@ -2173,15 +2173,22 @@ pub const TOOL_CALL_INTERRUPTED_MESSAGE: &str =
 /// insert is logged and never blocks the turn's End.
 pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control::Canceller) {
     let verb = match by {
-        control::Canceller::Principal(_) => "invoke",
+        control::Canceller::Principal(_) | control::Canceller::Channel(_) => "invoke",
         control::Canceller::Admin(_) => "admin",
     };
-    let reason = format!("turn cancelled by {} {}", by.kind(), by.principal().0);
+    let reason = match by {
+        control::Canceller::Channel(instance) => {
+            format!("turn cancelled by channel {instance} (conversation deleted)")
+        }
+        control::Canceller::Principal(p) | control::Canceller::Admin(p) => {
+            format!("turn cancelled by {} {}", by.kind(), p.0)
+        }
+    };
     if let Err(e) = sqlx::query(
         "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \
          VALUES ($1, $2, $3, 'allow', $4, $5)",
     )
-    .bind(by.principal().0)
+    .bind(by.principal().map(|p| p.0))
     .bind(format!("turn:{turn_id}"))
     .bind(verb)
     .bind(reason)
@@ -2192,7 +2199,7 @@ pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control:
         tracing::error!(error = %e, turn_id = %turn_id, "writing the turn-cancel audit row failed");
     }
     tracing::info!(
-        turn_id = %turn_id, canceller = by.kind(), principal = %by.principal().0,
+        turn_id = %turn_id, canceller = by.kind(), principal = ?by.principal().map(|p| p.0),
         "turn cancelled"
     );
 }

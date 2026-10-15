@@ -1537,6 +1537,8 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   stay (their `external_id` must stay unique for ever); `result_content` is dropped once a result is delivered.
   There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
   until the user is deleted (risk 185).
+  An adapter can now erase a conversation (`DeleteConversation`, #50): that cancels its running tasks and scrubs the
+  `description`, `result_preview` and `result_content` of its tasks (the rows remain; risk 185 still holds for the shells).
 - **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
   memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
   not interleaving with the other replica's turns (risk 189).

@@ -529,6 +529,12 @@ type SessionStream = Pin<Box<dyn Stream<Item = Result<CoordinatorMsg, Status>> +
 impl ChannelService for FakeCoordinator {
     type SessionStream = SessionStream;
 
+    async fn delete_conversation(
+        &self,
+        _request: tonic::Request<kubeclaw_proto::channel::DeleteConversationRequest>,
+    ) -> Result<tonic::Response<kubeclaw_proto::channel::DeleteConversationResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("DeleteConversation is not part of this fake"))
+    }
     async fn history(
         &self,
         _request: tonic::Request<kubeclaw_proto::channel::HistoryRequest>,

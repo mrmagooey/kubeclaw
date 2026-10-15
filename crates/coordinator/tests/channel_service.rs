@@ -306,6 +306,18 @@ async fn spawn_server_configured(
     oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
     configure: impl FnOnce(&mut TurnDeps),
 ) -> (Arc<TurnDeps>, Arc<ConnectionRegistry>, SocketAddr) {
+    spawn_server_service_configured(pool, llm, canned_jobs, oidc, configure, |s| s).await
+}
+
+/// `spawn_server_configured`, also letting the test adjust the `ChannelServiceImpl` (e.g. the delete busy-wait).
+async fn spawn_server_service_configured(
+    pool: PgPool,
+    llm: Arc<dyn kubeclaw_coordinator::LlmProvider>,
+    canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
+    oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
+    configure: impl FnOnce(&mut TurnDeps),
+    configure_service: impl FnOnce(ChannelServiceImpl) -> ChannelServiceImpl,
+) -> (Arc<TurnDeps>, Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let mut deps = TurnDeps {
@@ -341,7 +353,7 @@ async fn spawn_server_configured(
     };
     configure(&mut deps);
     let deps = Arc::new(deps);
-    let service = ChannelServiceImpl::new(registry.clone(), deps.clone(), sink);
+    let service = configure_service(ChannelServiceImpl::new(registry.clone(), deps.clone(), sink));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind an ephemeral loopback port");
@@ -4065,6 +4077,327 @@ async fn a_real_turn_is_readable_via_history_with_the_senders_native_identity() 
     assert_eq!(texts(&r), ["hi there", "hello alice"]);
     assert_eq!(r.messages[0].native_identity, "alice-native");
     assert_eq!(r.messages[1].native_identity, "");
+    drop(tx);
+}
+
+// ---------- DeleteConversation rpc (issue #50) ----------
+
+use kubeclaw_coordinator::turn::control::{Admission, Denied, Entered, Owner, SlotKey};
+use kubeclaw_proto::channel::DeleteConversationRequest;
+
+fn delete_request(
+    instance: Option<&str>,
+    credential: Option<&str>,
+    conversation: &str,
+) -> Request<DeleteConversationRequest> {
+    let mut req = Request::new(DeleteConversationRequest {
+        conversation_ref: conversation.to_string(),
+    });
+    if let Some(i) = instance {
+        req.metadata_mut().insert(
+            kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
+            MetadataValue::try_from(i).unwrap(),
+        );
+    }
+    if let Some(c) = credential {
+        req.metadata_mut()
+            .insert(CRED_HEADER, MetadataValue::try_from(c).unwrap());
+    }
+    req
+}
+
+fn slot_adm(id: &str) -> Admission {
+    Admission {
+        turn_id: id.to_string(),
+        owner: Owner::new(
+            kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+            "n",
+        ),
+        idempotency_key: None,
+    }
+}
+
+async fn conversation_count(pool: &PgPool, instance: &str, conv: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(instance)
+    .bind(conv)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn delete_conversation_removes_the_transcript_and_a_second_call_is_not_found() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    seed_transcript(&pool, "chan-d", "room-1", 2).await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    client
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .history(history_request(Some("chan-d"), Some("cred-d"), "room-1", "", 0))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        client
+            .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(conversation_count(&pool, "chan-d", "room-1").await, 0);
+}
+
+#[tokio::test]
+async fn delete_conversation_requires_the_instance_and_a_matching_credential_and_a_ref() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    seed_transcript(&pool, "chan-d", "room-1", 1).await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    for (i, c) in [
+        (None, Some("cred-d")),
+        (Some("chan-d"), None),
+        (Some("chan-d"), Some("wrong")),
+        (Some("nope"), Some("cred-d")),
+    ] {
+        let e = client
+            .delete_conversation(delete_request(i, c, "room-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated, "{i:?} {c:?}");
+    }
+    let e = client
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), ""))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        conversation_count(&pool, "chan-d", "room-1").await,
+        1,
+        "nothing was erased by any refused call"
+    );
+}
+
+#[tokio::test]
+async fn deleting_another_instances_or_an_unknown_conversation_is_the_same_not_found_and_touches_nothing() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-a", "cred-a").await;
+    insert_channel(&pool, "chan-b", "cred-b").await;
+    seed_transcript(&pool, "chan-b", "shared-ref", 1).await;
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    let cross = client
+        .delete_conversation(delete_request(Some("chan-a"), Some("cred-a"), "shared-ref"))
+        .await
+        .unwrap_err();
+    let unknown = client
+        .delete_conversation(delete_request(Some("chan-a"), Some("cred-a"), "nope"))
+        .await
+        .unwrap_err();
+    assert_eq!(cross.code(), tonic::Code::NotFound);
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    assert_eq!(cross.message(), unknown.message(), "no existence oracle");
+    assert_eq!(conversation_count(&pool, "chan-b", "shared-ref").await, 1);
+    // Positive control: the owner can delete it.
+    client
+        .delete_conversation(delete_request(Some("chan-b"), Some("cred-b"), "shared-ref"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_running_turn_is_cancelled_and_the_delete_proceeds_once_it_releases_the_slot() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    seed_transcript(&pool, "chan-d", "room-1", 1).await;
+    let (deps, _r, addr) =
+        spawn_server_with(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), HashMap::new(), None).await;
+    let key = SlotKey::new("chan-d", "room-1");
+    let Entered::Running(guard) = deps.turn_control.enter(key, slot_adm("t-running")) else {
+        panic!("idle key")
+    };
+    let token = deps.turn_control.running_token("t-running").unwrap();
+    let observed = tokio::spawn(async move {
+        token.cancelled().await; // run_turn's race observes the cancel ...
+        tokio::time::sleep(Duration::from_millis(150)).await; // ... winds the turn down ...
+        drop(guard); // ... and releases the slot
+    });
+    let mut client = history_client(addr).await;
+    client
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+        .await
+        .unwrap();
+    observed.await.unwrap();
+    assert_eq!(conversation_count(&pool, "chan-d", "room-1").await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM authz_audit WHERE reason LIKE 'conversation erased by channel instance chan-d:%'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_queued_message_is_cancelled_and_does_not_recreate_the_conversation() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    seed_transcript(&pool, "chan-d", "room-1", 1).await;
+    let (deps, _r, addr) =
+        spawn_server_with(pool.clone(), Arc::new(FakeLlm::scripted(vec![])), HashMap::new(), None).await;
+    let key = SlotKey::new("chan-d", "room-1");
+    let Entered::Running(guard) = deps.turn_control.enter(key.clone(), slot_adm("t-running")) else {
+        panic!()
+    };
+    let token = deps.turn_control.running_token("t-running").unwrap();
+    let Entered::Queued(waiter) = deps.turn_control.enter(key, slot_adm("t-queued")) else {
+        panic!("busy key must queue")
+    };
+    tokio::spawn(async move {
+        token.cancelled().await;
+        drop(guard);
+    });
+    let mut client = history_client(addr).await;
+    client
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+        .await
+        .unwrap();
+    // The queued message was told it was cancelled; it never gets the slot, so it can never call
+    // load_or_create_conversation.
+    assert!(
+        matches!(waiter.wait().await, Err(Denied::Cancelled(Canceller::Channel(i))) if i == "chan-d")
+    );
+    assert_eq!(
+        conversation_count(&pool, "chan-d", "room-1").await,
+        0,
+        "no resurrection"
+    );
+}
+
+#[tokio::test]
+async fn a_slot_that_never_frees_aborts_the_delete_and_erases_nothing() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    seed_transcript(&pool, "chan-d", "room-1", 1).await;
+    let (deps, _r, addr) = spawn_server_service_configured(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![])),
+        HashMap::new(),
+        None,
+        |_| {},
+        |svc| svc.with_delete_busy_wait(Duration::from_millis(300)),
+    )
+    .await;
+    let Entered::Running(_stuck) = deps
+        .turn_control
+        .enter(SlotKey::new("chan-d", "room-1"), slot_adm("t-stuck"))
+    else {
+        panic!()
+    };
+    let mut client = history_client(addr).await;
+    let e = client
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::Aborted);
+    assert_eq!(e.message(), "conversation busy, retry");
+    assert_eq!(conversation_count(&pool, "chan-d", "room-1").await, 1);
+}
+
+#[tokio::test]
+async fn an_inbound_after_the_delete_creates_a_fresh_conversation_with_an_empty_history() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    seed_transcript(&pool, "chan-d", "room-1", 2).await;
+    let old: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM conversation WHERE conversation_ref = 'room-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (_r, addr) = spawn_server(pool.clone(), FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let mut client = history_client(addr).await;
+    client
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+        .await
+        .unwrap();
+    seed_transcript(&pool, "chan-d", "room-1", 1).await; // what the first inbound after the delete does: load_or_create + append
+    let fresh: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM conversation WHERE conversation_ref = 'room-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(old, fresh);
+    let h = client
+        .history(history_request(Some("chan-d"), Some("cred-d"), "room-1", "", 0))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        texts(&h),
+        ["u0", "a0"],
+        "only the new exchange; nothing from before the delete"
+    );
+}
+
+/// Real frames: a running turn and a queued one are both ended `turn_cancelled` by a delete, nothing recreates the
+/// conversation, and each cancel is audited as a channel cancel (principal NULL, verb invoke, reason names the instance).
+#[tokio::test]
+async fn a_running_and_a_queued_inbound_frame_get_turn_cancelled_when_their_conversation_is_deleted() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-d", "cred-d").await;
+    link_identity_with_grants(&pool, "chan-d", "alice-native", &[]).await;
+    let (llm, mut started, _release) = gated();
+    let (deps, _r, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-d", "cred-d").await;
+    let mut turn_ids = Vec::new();
+    for k in ["m1", "m2"] {
+        send_in(&tx, inbound_from("alice-native", "room-1", k)).await;
+        turn_ids.push(recv_start(&mut stream).await.turn_id);
+        if k == "m1" {
+            assert_eq!(started.recv().await, Some(1), "m1 is inside the LLM call");
+        }
+    }
+    assert_eq!(deps.turn_control.snapshot().len(), 2, "m1 running, m2 queued");
+    history_client(addr)
+        .await
+        .delete_conversation(delete_request(Some("chan-d"), Some("cred-d"), "room-1"))
+        .await
+        .unwrap();
+    let (_, ends) = collect(&mut stream, 0, 2).await;
+    for id in &turn_ids {
+        let end = ends.iter().find(|e| &e.turn_id == id).expect("an End per turn");
+        assert_eq!(coded(end).0, TURN_CANCELLED_CODE);
+    }
+    assert_eq!(conversation_count(&pool, "chan-d", "room-1").await, 0);
+    for id in &turn_ids {
+        let rows: Vec<(Option<uuid::Uuid>, String, String)> = sqlx::query_as(
+            "SELECT principal, verb, reason FROM authz_audit WHERE turn_id = $1 AND reason LIKE 'turn cancelled%'",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "one cancel audit row for {id}");
+        assert_eq!(rows[0].0, None, "a channel cancel has no principal");
+        assert_eq!(rows[0].1, "invoke");
+        assert_eq!(
+            rows[0].2,
+            "turn cancelled by channel chan-d (conversation deleted)"
+        );
+    }
     drop(tx);
 }
 

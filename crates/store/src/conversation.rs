@@ -1,4 +1,5 @@
 use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
+use anyhow::Context as _;
 use sqlx::PgPool;
 
 /// A conversation's identifier. `Copy` because `uuid::Uuid` is `Copy` and
@@ -453,4 +454,183 @@ pub async fn history_page(
         })
         .collect();
     Ok(Some((out, more)))
+}
+
+/// What one [`erase`] removed or rewrote (spec section 3.3). Counts only; never content or the ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseCounts {
+    pub conversation_id: uuid::Uuid,
+    pub messages: u64,
+    pub attachments: u64,
+    pub blobs: u64,
+    pub tasks_scrubbed: u64,
+    pub schedules_cancelled: u64,
+}
+
+/// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
+/// (docs/specs/2026-10-14-v2-conversation-deletion.md section 3.3; issue #50). `Ok(None)` = no such conversation FOR THIS
+/// INSTANCE (another instance's conversation with the same ref is indistinguishable from a missing one) and nothing changed.
+///
+/// The caller must hold the conversation's turn slot (a running turn would otherwise keep appending to a deleted
+/// conversation, and a queued one would recreate it); this function cannot see in-memory turn state.
+///
+/// Order is load-bearing: the task scrub runs BEFORE the conversation DELETE because the `conversation_cancels_tasks`
+/// trigger (migrations 0029/0030) matches `conversation_id = OLD.id AND status = 'running'` and the scrub leaves
+/// `conversation_id` alone; the blobs are deleted AFTER it because the `message_attachment` references must already be gone.
+pub async fn erase(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<EraseCounts>> {
+    let mut tx = pool.begin().await.context("erase: begin transaction")?;
+    // Same key as create_schedule / put / delete / rotate of a channel instance: no live schedule can appear mid-erase.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_instance:{instance}"))
+        .execute(&mut *tx)
+        .await
+        .context("erase: take instance lock")?;
+    let conv: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("erase: look up conversation")?;
+    let Some(conv) = conv else {
+        return Ok(None); // dropping `tx` rolls back; nothing was written
+    };
+    let placeholder = format!("erased:{conv}");
+
+    let messages: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1")
+            .bind(conv)
+            .fetch_one(&mut *tx)
+            .await
+            .context("erase: count messages")?;
+    let attachments: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message_attachment ma JOIN message m ON m.id = ma.message_id WHERE m.conversation_id = $1",
+    )
+    .bind(conv)
+    .fetch_one(&mut *tx)
+    .await
+    .context("erase: count attachments")?;
+    let shas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT ma.sha256 FROM message_attachment ma JOIN message m ON m.id = ma.message_id \
+         WHERE m.conversation_id = $1 AND ma.channel_instance_id = $2 ORDER BY ma.sha256",
+    )
+    .bind(conv)
+    .bind(instance)
+    .fetch_all(&mut *tx)
+    .await
+    .context("erase: list attachment blobs")?;
+
+    // Tasks: content out, shape kept. Must not touch status / ended_at / cancelled_by / delivery_status (CHECKs),
+    // keeps result_preview NULL-ness (task_result_shape), and leaves conversation_id for the trigger.
+    let tasks_scrubbed = sqlx::query(
+        "UPDATE task SET description = '[erased]', \
+                result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
+                result_content = NULL, conversation_ref = $3 \
+         WHERE (channel_instance_id = $1 AND conversation_ref = $2) OR conversation_id = $4",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(&placeholder)
+    .bind(conv)
+    .execute(&mut *tx)
+    .await
+    .context("erase: scrub tasks")?
+    .rows_affected();
+
+    // Schedules: soft cancel (both columns together: schedule_cancel_pair), prompt text cleared, ref overwritten.
+    // One statement: lock the rows, then count exactly those this erase moved from live to cancelled.
+    let schedules_cancelled: i64 = sqlx::query_scalar(
+        "WITH t AS (SELECT id, cancelled_at IS NULL AS live FROM schedule \
+                    WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE), \
+              u AS (UPDATE schedule s SET payload = '', conversation_ref = $3, \
+                           cancelled_at = COALESCE(s.cancelled_at, now()), \
+                           cancelled_by = COALESCE(s.cancelled_by, 'system:conversation_deleted') \
+                    FROM t WHERE s.id = t.id RETURNING t.live) \
+         SELECT count(*) FILTER (WHERE live) FROM u",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(&placeholder)
+    .fetch_one(&mut *tx)
+    .await
+    .context("erase: cancel schedules")?;
+
+    // Other plain refs. A NULL service origin means "no notice target"; a NULLed link code simply stops matching.
+    sqlx::query("UPDATE service SET origin_conversation = NULL WHERE origin_instance = $1 AND origin_conversation = $2")
+        .bind(instance)
+        .bind(conversation_ref)
+        .execute(&mut *tx)
+        .await
+    .context("erase: null service origin")?;
+    sqlx::query("UPDATE link_code SET pending_conversation_ref = NULL WHERE instance_id = $1 AND pending_conversation_ref = $2")
+        .bind(instance)
+        .bind(conversation_ref)
+        .execute(&mut *tx)
+        .await
+    .context("erase: null link code ref")?;
+
+    // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
+    // tasks; task.conversation_id becomes NULL.
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(conv)
+        .execute(&mut *tx)
+        .await
+        .context("erase: delete conversation")?;
+
+    // Blobs nobody references any more. Lock the candidates first, sorted (bind_attachments' lock order, so no deadlock
+    // cycle; waits for a concurrent bind to commit), then delete in a NEW statement so its snapshot sees that commit.
+    let blobs = if shas.is_empty() {
+        0
+    } else {
+        sqlx::query(
+            "SELECT sha256 FROM blob WHERE channel_instance_id = $1 AND sha256 = ANY($2) ORDER BY sha256 FOR UPDATE",
+        )
+        .bind(instance)
+        .bind(&shas)
+        .fetch_all(&mut *tx)
+        .await
+    .context("erase: lock blobs")?;
+        sqlx::query(
+            "DELETE FROM blob b WHERE b.channel_instance_id = $1 AND b.sha256 = ANY($2) AND NOT EXISTS ( \
+                 SELECT 1 FROM message_attachment ma \
+                 WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256)",
+        )
+        .bind(instance)
+        .bind(&shas)
+        .execute(&mut *tx)
+        .await
+    .context("erase: delete blobs")?
+        .rows_affected()
+    };
+
+    let counts = EraseCounts {
+        conversation_id: conv,
+        messages: messages as u64,
+        attachments: attachments as u64,
+        blobs,
+        tasks_scrubbed,
+        schedules_cancelled: schedules_cancelled as u64,
+    };
+    // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
+    // is not a principal); the instance rides in `via`, which the admin audit view already shows.
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES (NULL, 'admin', $1, 'allow', $2, $3, now())",
+    )
+    .bind(format!("conversation:{conv}"))
+    .bind(format!(
+        "conversation erased by channel instance {instance}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
+        counts.messages, counts.attachments, counts.blobs, counts.tasks_scrubbed, counts.schedules_cancelled
+    ))
+    .bind(format!("channel:{instance}"))
+    .execute(&mut *tx)
+    .await
+    .context("erase: write audit row")?;
+    tx.commit().await.context("erase: commit")?;
+    Ok(Some(counts))
 }
