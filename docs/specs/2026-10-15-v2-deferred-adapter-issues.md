@@ -163,7 +163,7 @@ row is NULL (legacy, shared).
 |---|---|---|
 | `GET /admin/conversations?instance=&owner=<username>\|none&ref=&limit=&cursor=` | `admin:conversations` Read | `Page<{id, instance, ref, owner (username or null), created_at}>`; `owner=none` lists NULL-owner conversations; unknown `owner` username → empty page. The `ref` is returned because the operator needs it to find a conversation; it is admin-only. |
 | `DELETE /admin/conversations/:id` | `admin:conversations` Admin | `204`; 404 unknown id; 409 `conversation_busy` if the slot cannot be taken in 10 s. Erases through `conversation::erase_by_id` (the #50 transaction, looked up by id), canceller `Admin(actor)`. |
-| `PUT /admin/conversations/:id/owner` | `admin:conversations` Admin | body `{"username": "…"}`; `204`; 409 `conversation_already_owned`; 404; 422 for ANONYMOUS or a service principal. |
+| `PUT /admin/conversations/:id/owner` | `admin:conversations` Admin | body `{"username": "…"}`; `204`; 409 `conversation_already_owned`; 404; 422 `owner_not_allowed` for ANONYMOUS, a service principal or any non-active user (disabled, erased tombstone). |
 | `POST /admin/users/:username/erase` | `admin:users` Admin | `200 {conversations_erased, native_identity_scrubbed, schedules_removed, tasks_scrubbed, services_removed, secrets_removed, role_bindings_removed}`; 409 `user_not_disabled`; 409 on self; 403 `escalation_refused`; 404. |
 
 `check_admin_resource` (`admin/grants.rs:30`) accepts `admin:conversations`; migration 0039 named the existing grants, and the
@@ -523,6 +523,7 @@ still land on one replica.
 | Erase target not disabled | Admin | 409 `user_not_disabled` |
 | Set owner on an owned conversation | Admin | 409 `conversation_already_owned` |
 | Conversation slot not obtainable in 10 s | Admin | 409 `conversation_busy` |
+| Set owner to ANONYMOUS, a service principal or any non-active user (disabled, erased tombstone) | Admin | 422 `owner_not_allowed` |
 
 ## Migration
 

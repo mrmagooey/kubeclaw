@@ -1,0 +1,58 @@
+//! Docs gate for the deferred adapter issues (#51 #52 #54 #59 #60 #64 #67). No cluster: string presence in the shipped
+//! docs, whitespace-normalised so a re-wrap does not break it.
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
+}
+fn read_norm(rel: &str) -> String {
+    let raw = std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"));
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
+    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
+    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
+}
+fn fold(s: &str) -> String { s.replace('`', "").to_lowercase() }
+fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
+    let d = fold(doc);
+    let present: Vec<&&str> = needles.iter().filter(|n| d.contains(&fold(n))).collect();
+    assert!(present.is_empty(), "{name} still contains stale text: {present:?}");
+}
+
+#[test]
+fn s1_ownership_and_erasure_are_documented() {
+    let guide = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions("guide", &guide, &[
+        "### Conversation ownership",
+        "conversation_not_owned",
+        "this conversation belongs to another user",
+        "Conversations that exist at upgrade stay shared",
+        "send `conversation_kind` GROUP for rooms",
+        "`History` and `DeleteConversation` stay scoped to the adapter",
+        "operator and principal erasure exist",
+    ]);
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions("INSTALL", &install, &[
+        "kubeclaw-admin conversation ls --unowned",
+        "kubeclaw-admin conversation set-owner",
+        "kubeclaw-admin conversation rm",
+        "kubeclaw-admin user erase",
+        "The erase keeps the account as a disabled tombstone",
+        "authz_audit rows are retained",
+        "messages in shared-room conversations are retained",
+        "A manual delete of the user row bypasses the erase path",
+        "admin:conversations",
+    ]);
+    assert_absent("INSTALL", &install, &["operator-initiated erasure", "principal-level erasure is not provided"]);
+    let api = read_norm("docs/ADMIN-API.md");
+    assert_mentions("ADMIN-API", &api, &[
+        "## Conversations", "GET /admin/conversations", "DELETE /admin/conversations/:id",
+        "PUT /admin/conversations/:id/owner", "POST /admin/users/:username/erase",
+        "conversation_already_owned", "user_not_disabled", "conversation_busy",
+    ]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions("PROJECT-STATE", &state, &["281", "282", "283", "284"]);
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions("CHANGELOG", &changelog, &["conversation_not_owned", "admin:conversations"]);
+}

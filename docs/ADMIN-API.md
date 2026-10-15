@@ -52,11 +52,12 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
-| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only` | the request conflicts with current state |
+| 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
+| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled` | the request conflicts with current state |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
@@ -176,6 +177,60 @@ administrator or the caller themself; `403 escalation_refused` as above. Returns
 ### POST /admin/users/:username/enable
 
 Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user.
+
+### POST /admin/users/:username/erase
+
+Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** and keeps the user row as a disabled
+tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
+user's running and queued turns and running tasks, erases each conversation the user owns (the `DeleteConversation` erase), deletes
+the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
+and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
+Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
+Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request.
+
+`200` with the counts:
+
+```json
+{"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
+ "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2}
+```
+
+| Status | `code` | When |
+|---|---|---|
+| 404 | `not_found` | no such user (`field` `username`) |
+| 409 | (none) | the caller is the target ("cannot erase your own account") |
+| 409 | `user_not_disabled` | the user is still active: `POST /admin/users/:username/disable` first |
+| 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
+| 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
+| 422 | `erase_not_allowed` | the target is the anonymous principal or a service principal |
+
+## Conversations
+
+Grant `admin:conversations` (Read for the list, Admin for the changes). Conversations are created by channel adapters; these routes
+let an operator find them, bind legacy ones to a user, and erase them. The `ref` returned is the adapter's `conversation_ref` and is
+visible to admins only.
+
+### GET /admin/conversations
+
+Read. Query: `instance` (channel instance id), `owner` (a username, or the literal `none`), `ref` (exact `conversation_ref`), plus
+the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at}`, where `owner` is a username or `null`.
+`owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
+user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
+`kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
+
+### DELETE /admin/conversations/:id
+
+Admin. `204` once the conversation is erased (the same erase as `ChannelService.DeleteConversation`: messages, summaries, attachment
+links, unreferenced blobs, conversation-derived task and schedule text), after cancelling its running and queued turns.
+`400 invalid_id` (field `id`) if the id is not a UUID; `404 not_found` for an unknown id; `409 conversation_busy` if the turn slot
+cannot be taken in 10 seconds (retry). `kubeclaw-admin conversation rm <id>`.
+
+### PUT /admin/conversations/:id/owner
+
+Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** to that user; `204`. It is never a transfer:
+`409 conversation_already_owned` if the conversation already has an owner. `404 not_found` for an unknown conversation or username.
+`422 owner_not_allowed` if the target is the anonymous principal, a service principal, or any user that is not active (disabled, or
+an erased tombstone). `kubeclaw-admin conversation set-owner <id> <username>`.
 
 ## API keys
 

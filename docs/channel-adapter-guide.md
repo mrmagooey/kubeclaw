@@ -450,6 +450,23 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
   reachable by both the user's browser and the coordinator's JWKS path. See INSTALL, "OIDC issuer reachability".
 - **No cancel.** An `oidc_jwt` channel refuses `CONTROL_CANCEL` with `cancel_not_supported` (section 10).
 
+### Conversation ownership
+
+The coordinator binds a conversation to the verified user who created it, but only on an `oidc_jwt` channel and only when the
+creating `Inbound` is not a room. A conversation created by an `oidc_jwt` `Inbound` whose `conversation_kind` is not GROUP records
+its creator as owner; every later `Inbound` that names the same `conversation_ref` from a different verified user is refused with
+the code `conversation_not_owned` (message: `this conversation belongs to another user`, the same text whatever the reason, never
+naming the owner). The check runs before deduplication, `/secret` and LINK handling, so a refused message consumes nothing and its
+idempotency key is not recorded.
+
+An adapter that hosts rooms on an `oidc_jwt` channel must send `conversation_kind` GROUP for rooms: UNSPECIFIED now means 1:1 and
+gets an owner (a behaviour change from earlier releases, where nothing was bound). Conversations that exist at upgrade stay shared:
+no owner was ever recorded for them, so they remain open to any verified user of the instance until an operator binds one with
+`kubeclaw-admin conversation set-owner` (INSTALL, "Retention"). A disabled user is refused on every verification scheme.
+
+`History` and `DeleteConversation` stay scoped to the adapter: they authenticate the channel credential, not an end user, so the
+adapter must check its own users on them before it asks for a ref. The coordinator does not check ownership on those two calls.
+
 ## 9. Conformance
 
 `kubeclaw-conformance-channel` is a fake coordinator: your adapter dials it instead of a real one, and it
@@ -586,6 +603,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
+  | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
   | `invalid_conversation_ref` | `conversation_ref` is empty, over 512 bytes, or contains NUL; section 3, "Inbound limits" | yes |
 
   **The set of codes is open.** This table is what the coordinator sends today, not a closed enum: a later release may add codes
@@ -836,8 +854,7 @@ whole channel instance, which removes its conversations (their blobs are then un
 section 4).
 
 The exceptions are blobs that no message references and the raw results of background tasks that could not be delivered, which keep their text until a
-conversation deletion erases it. Erasing everything about one PERSON (a principal across all their conversations) is not provided;
-neither is operator-initiated erasure of a single conversation (see "Operators" below). Tell users who ask for deletion that
+conversation deletion erases it. Since this release operator and principal erasure exist (see INSTALL, "Retention"): an operator erases one conversation with `kubeclaw-admin conversation rm`, and a disabled user's data with `kubeclaw-admin user erase`. Tell users who ask for deletion that
 deleting their chat is what you can offer. Retention for operators is in `docs/INSTALL.md`, "Retention".
 
 **The coordinator owns the transcript.** The conversation the model sees (its user and assistant messages, tool calls and
