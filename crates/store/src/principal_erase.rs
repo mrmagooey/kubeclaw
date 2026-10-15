@@ -16,6 +16,9 @@ pub struct PrincipalEraseCounts {
     pub link_codes_removed: u64,
     pub quota_buckets_removed: u64,
     pub group_memberships_removed: u64,
+    /// True iff this call wrote the erase audit row (it does when any count above is non-zero). The caller writes its own
+    /// row iff this is false.
+    pub audited: bool,
 }
 
 #[derive(Debug)]
@@ -126,6 +129,7 @@ pub async fn erase_principal_rows(
         .await?;
     // One audit row; the user's UUID only, never username or email. A no-op re-run writes none.
     if c != PrincipalEraseCounts::default() {
+        c.audited = true;
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
              VALUES ($1, 'admin', $2, 'allow', $3, 'admin', now())",

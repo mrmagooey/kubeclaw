@@ -320,9 +320,7 @@ pub async fn erase_user_route(
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     use crate::turn::control::{Canceller, SlotKey};
-    use kubeclaw_store::principal_erase::{
-        erase_principal_rows, PrincipalEraseCounts, PrincipalEraseError,
-    };
+    use kubeclaw_store::principal_erase::{erase_principal_rows, PrincipalEraseError};
 
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
@@ -504,8 +502,8 @@ pub async fn erase_user_route(
         Err(PrincipalEraseError::Protected) => return Err(not_allowed()),
         Err(PrincipalEraseError::Db(e)) => return Err(erase_internal(e)),
     };
-    // One audit row per accepted request: the store wrote it iff any of its counts is non-zero.
-    if c == PrincipalEraseCounts::default() {
+    // One audit row per accepted request: the store reports `audited` when it wrote one.
+    if !c.audited {
         kubeclaw_store::audit::insert_audit(
             &state.pool,
             principal.0,
