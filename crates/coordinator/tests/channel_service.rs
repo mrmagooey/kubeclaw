@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
-    ChannelServiceImpl, CANCEL_ACK_TEXT, CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE,
+    ChannelServiceImpl, CANCEL_ACK_TEXT, CANCEL_NOT_SUPPORTED_CODE,
     CONVERSATION_BUSY_CODE, CONVERSATION_BUSY_MESSAGE, DUPLICATE_DELIVERY_CODE,
     IDENTITY_UNAVAILABLE_CODE, NOTHING_TO_CANCEL_CODE, NOTHING_TO_CANCEL_MESSAGE,
     UNSUPPORTED_CONTROL_CODE, UNSUPPORTED_CONTROL_MESSAGE,
@@ -2993,40 +2993,14 @@ async fn insert_channel_requiring_signed_webhook(pool: &PgPool, id: &str, creden
 }
 
 #[tokio::test]
-async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survives() {
+async fn cancel_is_refused_on_matrix_event_and_signed_webhook_before_any_verifier_call() {
     let (pool, _g) = test_pool().await;
-    insert_channel_requiring_oidc_jwt(&pool, "chan-oidc-c", "cred").await;
     insert_channel_requiring_matrix_event(&pool, "chan-mx-c", "cred").await;
     insert_channel_requiring_signed_webhook(&pool, "chan-sw-c", "cred").await;
-    let (private, public) = oidc_rsa_keypair();
-    let (_jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
-    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("subject-1")).into_bytes();
-    let (llm, mut started, release) = gated();
-    let (deps, _registry, addr) =
-        spawn_server_with(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    let (llm, _started, _release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
 
-    // oidc_jwt: a valid message runs (positive control) and blocks in the LLM.
-    let (tx, mut stream) = connect_and_register(addr, "chan-oidc-c", "cred").await;
-    send_in(&tx, dedupe_test_inbound("conv", "m1", token.clone())).await;
-    recv_start(&mut stream).await;
-    assert_eq!(started.recv().await, Some(1));
-
-    // The SAME valid token replayed with `control` flipped to CANCEL is refused: the scheme does
-    // not cover `control`, so a captured signed message must not be replayable as a cancel.
-    send_in(&tx, cancel_inbound("conv", "alice-native", token.clone())).await;
-    let refused = collect(&mut stream, 1, 1).await.1.remove(0);
-    assert_eq!(
-        coded(&refused),
-        (
-            CANCEL_NOT_SUPPORTED_CODE.to_string(),
-            CANCEL_NOT_SUPPORTED_MESSAGE.to_string()
-        )
-    );
-    assert!(
-        deps.turn_control.snapshot().iter().all(|t| !t.cancelling),
-        "the running turn was not cancelled"
-    );
-
+    // (oidc_jwt honours CANCEL since S3: see the oidc CANCEL tests.)
     // matrix_event and signed_webhook: refused as well, decided from the scheme alone. For EACH,
     // the positive control is the same Inbound with `control = NONE`: it is not refused as a cancel,
     // it reaches verification and fails closed there (`identity_unavailable`: no matrix verifier is
@@ -3077,9 +3051,7 @@ async fn cancel_is_refused_on_every_verified_scheme_and_the_running_turn_survive
         assert_eq!(coded(&end).0, CANCEL_NOT_SUPPORTED_CODE, "{instance}");
     }
 
-    // The turn finishes normally once released.
-    release.add_permits(1);
-    assert!(recv_end(&mut stream).await.error.is_none());
+    assert!(deps.turn_control.snapshot().is_empty(), "no turn was touched");
 }
 
 #[tokio::test]

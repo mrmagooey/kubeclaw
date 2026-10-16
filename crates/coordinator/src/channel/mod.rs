@@ -1044,22 +1044,19 @@ fn refuse_for_dm_only(verification: kubeclaw_store::Verification, raw_kind: i32)
     }
 }
 
-/// May a CANCEL be honoured on a channel with this verification scheme? Only where `control`
-/// is bound to what the scheme authenticates (spec D8, §7). Exhaustive on purpose: a new
-/// scheme is a compile error here, never a silent default.
+/// May a CANCEL be honoured on a channel with this verification scheme? Only where a replayed CANCEL is harmless or `control`
+/// is bound to what the scheme authenticates (spec D8, S3). Exhaustive on purpose: a new scheme is a compile error here.
 fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     match verification {
-        // No signed message exists to capture and replay; the adapter is already the authority
-        // for identity and text on a `none` channel.
-        // adapter_attested: no signed artefact exists to capture and replay (same reasoning as none).
-        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested => true,
-        // oidc_jwt: the ID token authenticates identity only; matrix_event: the event id
-        // authenticates room, sender and body; signed_webhook: the HMAC covers the signed
-        // request body. `control` is part of none of them, so a captured signed message could
-        // be replayed as a cancel.
-        kubeclaw_store::Verification::OidcJwt
-        | kubeclaw_store::Verification::MatrixEvent
-        | kubeclaw_store::Verification::SignedWebhook => false,
+        // No signed message exists to capture and replay; the adapter is already the authority for identity and text.
+        kubeclaw_store::Verification::None
+        | kubeclaw_store::Verification::AdapterAttested
+        // oidc_jwt (S3, D23-D25): the ID token proves identity only and is presented fresh on every Inbound, so a captured
+        // token can already send arbitrary messages; a replayed CANCEL can only cancel that principal's OWN turn. An oidc
+        // CANCEL therefore runs the full verifier (expired/invalid/disabled refuse like a message).
+        | kubeclaw_store::Verification::OidcJwt => true,
+        // matrix_event / signed_webhook: `control` is bound by neither scheme's artefact; refused before any verifier call.
+        kubeclaw_store::Verification::MatrixEvent | kubeclaw_store::Verification::SignedWebhook => false,
     }
 }
 
@@ -1124,8 +1121,8 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
         }
     };
-    // Spec D8, §7: decided from the scheme alone, before any broker call and before any lookup
-    // of turns, so the refusal is identical for every caller and cannot be used to probe turns.
+    // Spec D8, S3: for the schemes that still refuse (matrix_event, signed_webhook) this is decided from the scheme alone,
+    // before any verifier call or lookup of turns, so the refusal is identical for every caller and cannot probe turns.
     if control == Control::Cancel && !cancel_covered(verification) {
         return Admit::refuse(CANCEL_NOT_SUPPORTED_CODE, CANCEL_NOT_SUPPORTED_MESSAGE);
     }
@@ -2858,30 +2855,12 @@ mod control_tests {
     }
 
     #[test]
-    fn cancel_is_covered_on_adapter_attested_and_on_none_but_on_no_verified_scheme() {
-        assert!(
-            cancel_covered(Verification::AdapterAttested),
-            "no signed artefact exists to capture and replay"
-        );
-        assert!(cancel_covered(Verification::None), "control");
-        for v in [
-            Verification::OidcJwt,
-            Verification::MatrixEvent,
-            Verification::SignedWebhook,
-        ] {
-            assert!(!cancel_covered(v), "{v:?}");
+    fn cancel_is_covered_on_none_adapter_attested_and_oidc_jwt_but_not_on_signed_event_schemes() {
+        for v in [Verification::None, Verification::AdapterAttested, Verification::OidcJwt] {
+            assert!(cancel_covered(v), "{v:?} honours CANCEL");
         }
-    }
-
-    #[test]
-    fn only_a_none_channel_covers_cancel() {
-        assert!(cancel_covered(Verification::None));
-        for v in [
-            Verification::OidcJwt,
-            Verification::MatrixEvent,
-            Verification::SignedWebhook,
-        ] {
-            assert!(!cancel_covered(v), "{v:?} must refuse CANCEL");
+        for v in [Verification::MatrixEvent, Verification::SignedWebhook] {
+            assert!(!cancel_covered(v), "{v:?} must still refuse CANCEL before any verifier call");
         }
     }
 
