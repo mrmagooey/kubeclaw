@@ -61,8 +61,10 @@ fn two_adapter_processes_on_one_instance_each_get_their_own_replies() -> Result<
     };
     let (ta, tb) = (texts_of(&ma), texts_of(&mb));
 
-    // Without the pin, A's reply would be delivered to B and A's request would fail at its timeout.
-    // Alternate to cover both orders and further rounds on the older session.
+    // start() waits only on /healthz, not on coordinator attach, so the first A message may go out before B
+    // attaches and prove little. The discriminating cases are A's later rounds: they run after B's first reply,
+    // when B is guaranteed attached and "current" under the old rule, so without the pin A's reply would be
+    // delivered to B and A's request would fail at its timeout.
     for (x, y) in ta.iter().zip(&tb) {
         say_echoed(&a, "A", &conv_a, x)?;
         say_echoed(&b, "B", &conv_b, y)?;
