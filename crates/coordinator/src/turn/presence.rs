@@ -35,6 +35,8 @@ impl PresenceGuard {
                 tokio::time::Instant::now() + PRESENCE_REFRESH,
                 PRESENCE_REFRESH,
             );
+            // a stalled runtime must not fire a burst of catch-up typing frames
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
                 let _ = s.send_presence(&t, true).await;
@@ -50,12 +52,14 @@ impl PresenceGuard {
 
     /// Stops the refresher and sends the one `typing = false`, awaited.
     pub async fn finish(mut self) {
-        self.finished = true;
         if let Some(h) = self.refresher.take() {
             h.abort();
             let _ = h.await;
         }
+        // `finished` flips only after the false was sent: a future dropped while awaiting the send leaves it false, so
+        // `Drop` still sends the false (never zero; the send is a non-suspending live route, so never a duplicate in practice).
         let _ = self.sink.send_presence(&self.turn_id, false).await;
+        self.finished = true;
     }
 }
 

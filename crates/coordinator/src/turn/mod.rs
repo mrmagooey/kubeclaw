@@ -2166,26 +2166,26 @@ pub struct TaskInjection {
 /// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own
 /// `tool_use`s (never another turn's on the same conversation, e.g. a slot-less scheduled turn).
 #[derive(Default)]
-struct TurnTrail(
-    std::sync::Mutex<Vec<i64>>,
-    std::sync::Mutex<Option<presence::PresenceGuard>>,
-);
+struct TurnTrail {
+    rows: std::sync::Mutex<Vec<i64>>,
+    presence: std::sync::Mutex<Option<presence::PresenceGuard>>,
+}
 
 impl TurnTrail {
     fn set_presence(&self, g: Option<presence::PresenceGuard>) {
-        *self.1.lock().unwrap_or_else(|p| p.into_inner()) = g;
+        *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = g;
     }
     fn take_presence(&self) -> Option<presence::PresenceGuard> {
-        self.1.lock().unwrap_or_else(|p| p.into_inner()).take()
+        self.presence.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
     fn record(&self, assistant_row: i64) {
-        self.0
+        self.rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(assistant_row);
     }
     fn rows(&self) -> Vec<i64> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.rows.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 

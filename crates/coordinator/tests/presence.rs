@@ -279,8 +279,42 @@ async fn tags_until_ends(
     stream: &mut tonic::Streaming<CoordinatorMsg>,
     ends: usize,
 ) -> Vec<String> {
+    tags_until_ends_from(stream, Vec::new(), ends).await
+}
+
+/// Reads (bounded) until the first `Presence(true)` frame has arrived: the turn is then provably running.
+async fn tags_until_presence_true(stream: &mut tonic::Streaming<CoordinatorMsg>) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seen = 0;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while !out
+            .iter()
+            .any(|t: &String| t.ends_with(":true") && t.starts_with("presence:"))
+        {
+            let m = stream.message().await.unwrap().expect("open");
+            match m.payload {
+                Some(coordinator_msg::Payload::OutboundStart(s)) => out.push(format!(
+                    "start:{}:{}:{}",
+                    s.idempotency_key, s.turn_id, s.queued
+                )),
+                Some(coordinator_msg::Payload::Presence(p)) => {
+                    out.push(format!("presence:{}:{}", p.turn_id, p.typing))
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no Presence(true) arrived");
+    out
+}
+
+/// `tags_until_ends`, continuing a prefix already read.
+async fn tags_until_ends_from(
+    stream: &mut tonic::Streaming<CoordinatorMsg>,
+    mut out: Vec<String>,
+    ends: usize,
+) -> Vec<String> {
+    let mut seen = out.iter().filter(|t| t.starts_with("end:")).count();
     tokio::time::timeout(Duration::from_secs(25), async {
         while seen < ends {
             let m = stream.message().await.unwrap().expect("open");
@@ -406,11 +440,11 @@ async fn a_cancelled_turn_clears_the_indicator_and_the_cancel_itself_emits_no_pr
     )))
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    let head = tags_until_presence_true(&mut stream).await;
     let mut cancel = msg("u1", "conv", "cancel-1", "");
     cancel.control = kubeclaw_proto::channel::Control::Cancel as i32;
     tx.send(inbound_msg(cancel)).await.unwrap();
-    let tags = tags_until_ends(&mut stream, 2).await;
+    let tags = tags_until_ends_from(&mut stream, head, 2).await;
     let (slow_turn, cancel_turn) = (turn_of(&tags, "slow"), turn_of(&tags, "cancel-1"));
     assert!(
         pos(&tags, &format!("presence:{slow_turn}:true"))
@@ -439,11 +473,11 @@ async fn a_queued_turn_emits_no_presence_until_it_runs() {
     tx.send(inbound_msg(msg("u1", "conv", "m1", "DELAY_MS:1500 hold")))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let head = tags_until_presence_true(&mut stream).await;
     tx.send(inbound_msg(msg("u1", "conv", "m2", "hello")))
         .await
         .unwrap();
-    let tags = tags_until_ends(&mut stream, 2).await;
+    let tags = tags_until_ends_from(&mut stream, head, 2).await;
     let (t1, t2) = (turn_of(&tags, "m1"), turn_of(&tags, "m2"));
     assert!(
         tags.iter().any(|t| t == &format!("start:m2:{t2}:true")),
@@ -600,11 +634,11 @@ async fn on_cancel_the_false_is_observed_before_the_terminal_message_even_when_i
     )))
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    let head = tags_until_presence_true(&mut stream).await;
     let mut cancel = msg("u1", "conv", "cancel-1", "");
     cancel.control = kubeclaw_proto::channel::Control::Cancel as i32;
     tx.send(inbound_msg(cancel)).await.unwrap();
-    let tags = tags_until_ends(&mut stream, 2).await;
+    let tags = tags_until_ends_from(&mut stream, head, 2).await;
     let slow_turn = turn_of(&tags, "slow");
     let seen: Vec<&str> = log
         .lock()
