@@ -76,6 +76,10 @@ pub trait OutboundSink: Send + Sync {
     /// Whether `instance_id` has a live adapter session RIGHT NOW. Task follow-ups ask this before spending an LLM
     /// call: with no session (a coordinator restart whose adapters have not re-attached) the reply would reach
     /// nobody, so the delivery waits. The default is `true` (sinks that do not model sessions).
+    /// Pins `turn_id` to the adapter session its Inbound arrived on (S6, #54); the default does nothing so test sinks need no change.
+    fn pin_turn(&self, turn_id: &str, session: u64) {
+        let _ = (turn_id, session);
+    }
     fn has_session(&self, instance_id: &str) -> bool {
         let _ = instance_id;
         true
