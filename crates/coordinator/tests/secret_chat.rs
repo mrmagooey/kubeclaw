@@ -361,6 +361,7 @@ async fn connect(
             features: Some(Features {
                 max_message_bytes: 65_536,
                 redaction,
+                presence: true,
                 ..Default::default()
             }),
         })),
@@ -1012,7 +1013,8 @@ async fn a_consumed_secret_flags_start_and_end_and_a_plain_message_does_not() {
 }
 
 #[tokio::test]
-async fn a_refused_secret_is_flagged_but_a_duplicate_and_an_ordinary_message_are_not() {
+async fn a_refused_secret_and_a_duplicate_secret_are_flagged_but_an_ordinary_message_and_its_duplicate_are_not(
+) {
     let mut h = H::start(true, true).await;
     h.send(H::inb(NATIVE, "c1", "k1", "/secret nosuch sk-1"))
         .await;
@@ -1030,11 +1032,20 @@ async fn a_refused_secret_is_flagged_but_a_duplicate_and_an_ordinary_message_are
     assert!(first.inbound_consumed_secret);
     h.send(H::inb(NATIVE, "c1", "dup", "/secret acme sk-1"))
         .await;
-    let (s, redacts, dup) = h.next_full().await;
+    let (s, _redacts, dup) = h.next_full().await;
     assert_eq!(dup.error.as_ref().unwrap().code, "duplicate_delivery");
     assert!(
-        !s.unwrap().inbound_consumed_secret && !dup.inbound_consumed_secret && redacts.is_empty()
+        s.unwrap().inbound_consumed_secret && dup.inbound_consumed_secret,
+        "a duplicate /secret is still a /secret message: the retried copy must be deleted too"
     );
+    // An ordinary message and its duplicate stay unflagged.
+    h.send(H::inb(NATIVE, "c1", "plain", "hello")).await;
+    let (s, _r, e) = h.next_full().await;
+    assert!(!s.unwrap().inbound_consumed_secret && !e.inbound_consumed_secret);
+    h.send(H::inb(NATIVE, "c1", "plain", "hello")).await;
+    let (s, _r, dup) = h.next_full().await;
+    assert_eq!(dup.error.as_ref().unwrap().code, "duplicate_delivery");
+    assert!(!s.unwrap().inbound_consumed_secret && !dup.inbound_consumed_secret);
 }
 
 #[tokio::test]
@@ -1063,4 +1074,42 @@ async fn a_secret_whose_dedupe_check_fails_is_still_flagged() {
         s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret,
         "the stored copy holds the attempted secret even when the dedupe check failed"
     );
+}
+
+#[tokio::test]
+async fn a_secret_with_an_attachment_stores_nothing_and_emits_no_presence() {
+    let mut h = H::start(true, true).await;
+    h.own_service("acme", "active").await;
+    h.say(NATIVE, "c1", "k0", "/secret acme").await; // the preview that arms the store
+    let mut i = H::inb(NATIVE, "c1", "k1", "/secret acme sk-1");
+    i.attachments = vec![kubeclaw_proto::channel::AttachmentRef {
+        uri: format!("blob:sha256:{}", "a".repeat(64)),
+        name: "x.png".into(),
+        mime: "image/png".into(),
+        size: 4,
+        sha256: "a".repeat(64),
+    }];
+    h.send(i).await;
+    // Presence is declared; collect every frame up to the End.
+    let mut presence = 0;
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let m = h.stream.message().await.unwrap().unwrap();
+            match m.payload {
+                Some(coordinator_msg::Payload::Presence(_)) => presence += 1,
+                Some(coordinator_msg::Payload::OutboundEnd(e)) => return e,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no End");
+    assert!(end.error.is_none(), "{end:?}");
+    assert_eq!(presence, 0, "a /secret never runs a turn, so no Presence");
+    assert_eq!(h.user_messages().await, 0, "no message row");
+    let atts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_attachment")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(atts, 0, "no attachment binding");
 }

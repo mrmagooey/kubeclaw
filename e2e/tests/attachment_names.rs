@@ -140,16 +140,16 @@ fn a_consumed_secret_leaves_no_stored_copy_and_an_ordinary_message_keeps_its_own
         reqwest::StatusCode::OK,
         "positive control: an ordinary message's copy is kept"
     );
-    // A restarted adapter that re-sends the same key is answered `duplicate_delivery` (D36: a duplicate carries no flag),
-    // so it keeps a fresh copy of the re-sent text.
+    // A restarted adapter that re-sends the same key is answered `duplicate_delivery` (ruling: a duplicate /secret is still
+    // flagged), so the restarted adapter deletes the fresh copy of the re-sent text too.
     drop(env);
     let env2 = make_env("attsecret-http")?;
     let again = post_json(&env2, serde_json::json!({"user": NATIVE_USER, "conversation": conv, "text": "/secret", "idempotency_key": k_secret}))?;
     assert!(!again.contains("Stored"), "{again}");
     assert_eq!(
         sent_status(&env2, &conv, &k_secret)?,
-        reqwest::StatusCode::OK,
-        "a duplicate delivery carries no flag, so the restarted adapter keeps the new copy"
+        reqwest::StatusCode::NOT_FOUND,
+        "a duplicate /secret delivery is flagged too, so the restarted adapter deletes the new copy"
     );
     Ok(())
 }

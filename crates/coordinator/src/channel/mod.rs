@@ -1585,6 +1585,9 @@ async fn handle_inbound_body(
             // Sequenced, after record_seen on the message's own key (a duplicate delivery gets Start + End `duplicate_delivery`).
             match record_seen(&deps, &instance_id, &attempt.idem).await {
                 Seen::Duplicate => {
+                    // #67 (ruling): a duplicate is still a /secret message (interception precedes dedupe); a retried
+                    // delivery may have re-stored the text, so it must be deleted too.
+                    sink.mark_consumed_secret(&turn_id);
                     respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
                         .await;
                     return;
