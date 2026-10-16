@@ -893,7 +893,7 @@ Order of operations (each step needs the one before):
      --from-file=credential=cred.txt --from-file=token=token.txt   # omit token if the adapter spends no entries
    ```
 
-Because replies to an Inbound are delivered to the session that sent it, reply routing no longer forces a web adapter to run a single replica (an adapter's own state may: the reference `channel-web` adapter keeps its login state in memory and must run a single replica); unsolicited turns (schedules, task deliveries) go to the most recently attached session.
+Because replies to an Inbound are delivered to the session that sent it, reply routing no longer forces a single replica; unsolicited turns (schedules, task deliveries) still go to the most recently attached session. Run one replica of any adapter that keeps per-user state in process, with `strategy: Recreate`; the reference `channel-web` is one such adapter.
 
 A minimal Deployment (derived from `e2e/manifests/channel-web.yaml`; the environment variable names are those the reference
 adapters read, yours may differ; the image should be pinned by digest like every other image):
