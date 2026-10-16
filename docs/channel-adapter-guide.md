@@ -16,7 +16,7 @@ Never expose it to untrusted peers.
 
 `reference/channel-web` is likewise a protocol vehicle, for the `oidc_jwt` scheme (Authorization Code + PKCE, forwarding the ID
 token in `Inbound.signed_payload`). It is not a production pattern: it has no session handling, does not refresh tokens, and
-**does no conversation-ownership check** (a caller who can present a valid token can write to any `conversation_ref` it names;
+**does no conversation-ownership check on the adapter side** (the coordinator enforces ownership for new `oidc_jwt` conversations, section 8a, so this is true in practice only for legacy and GROUP conversations; a caller who can present a valid token can write to any `conversation_ref` it names;
 its module doc lists every omission). Section 8a is the contract for an `oidc_jwt` adapter.
 
 New here: section 17 says how to get the proto and the conformance harness, section 18 lists the environment variables and
@@ -450,6 +450,23 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
   reachable by both the user's browser and the coordinator's JWKS path. See INSTALL, "OIDC issuer reachability".
 - **No cancel.** An `oidc_jwt` channel refuses `CONTROL_CANCEL` with `cancel_not_supported` (section 10).
 
+### Conversation ownership
+
+The coordinator binds a conversation to the verified user who created it, but only on an `oidc_jwt` channel and only when the
+creating `Inbound` is not a room. A conversation created by an `oidc_jwt` `Inbound` whose `conversation_kind` is not GROUP records
+its creator as owner; every later `Inbound` that names the same `conversation_ref` from a different verified user is refused with
+the code `conversation_not_owned` (message: `this conversation belongs to another user`, the same text whatever the reason, never
+naming the owner). The check runs before deduplication, `/secret` and LINK handling, so a refused message consumes nothing and its
+idempotency key is not recorded.
+
+An adapter that hosts rooms on an `oidc_jwt` channel must send `conversation_kind` GROUP for rooms: UNSPECIFIED now means 1:1 and
+gets an owner (a behaviour change from earlier releases, where nothing was bound). Conversations that exist at upgrade stay shared:
+no owner was ever recorded for them, so they remain open to any verified user of the instance until an operator binds one with
+`kubeclaw-admin conversation set-owner` (INSTALL, "Retention"). A disabled user is refused on every verification scheme.
+
+`History` and `DeleteConversation` stay scoped to the adapter: they authenticate the channel credential, not an end user, so the
+adapter must check its own users on them before it asks for a ref. The coordinator does not check ownership on those two calls.
+
 ## 9. Conformance
 
 `kubeclaw-conformance-channel` is a fake coordinator: your adapter dials it instead of a real one, and it
@@ -586,6 +603,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
+  | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
   | `invalid_conversation_ref` | `conversation_ref` is empty, over 512 bytes, or contains NUL; section 3, "Inbound limits" | yes |
 
   **The set of codes is open.** This table is what the coordinator sends today, not a closed enum: a later release may add codes
@@ -836,9 +854,11 @@ whole channel instance, which removes its conversations (their blobs are then un
 section 4).
 
 The exceptions are blobs that no message references and the raw results of background tasks that could not be delivered, which keep their text until a
-conversation deletion erases it. Erasing everything about one PERSON (a principal across all their conversations) is not provided;
-neither is operator-initiated erasure of a single conversation (see "Operators" below). Tell users who ask for deletion that
-deleting their chat is what you can offer. Retention for operators is in `docs/INSTALL.md`, "Retention".
+conversation deletion erases it. Since this release operator and principal
+erasure exist (see INSTALL, "Retention"): an operator erases one conversation with `kubeclaw-admin conversation rm`, and a
+disabled user's data with `kubeclaw-admin user erase` (`POST /admin/users/:username/erase`). An adapter can still offer only
+`DeleteConversation` for a conversation; person-level erasure is an operator action, so tell users who ask for everything to be
+deleted to contact the operator. Retention for operators is in `docs/INSTALL.md`, "Retention".
 
 **The coordinator owns the transcript.** The conversation the model sees (its user and assistant messages, tool calls and
 results, summaries) lives in the coordinator's database, keyed by `(instance, conversation_ref)`. An adapter may cache what it
@@ -901,8 +921,9 @@ never calls it needs nothing. An older coordinator answers `UNIMPLEMENTED`; hand
 - **Ref with no conversation row.** If the conversation row does not exist (for example its first turn never persisted), the call answers `NOT_FOUND`
   and nothing is scrubbed: task, schedule and link-code rows that mention the ref keep it.
 - **Lock contention.** The erase briefly holds the channel instance's advisory lock; instance put/delete/rotate and schedule creation for that instance wait for it.
-- **Operators.** Operator-initiated erasure is not provided; it needs an admin conversation listing first. Until then an operator cannot erase a
-  conversation on a user's behalf except by deleting the whole channel instance.
+- **Operators.** An operator can list conversations and erase one on a user's behalf with `kubeclaw-admin conversation rm <id>`
+  (`DELETE /admin/conversations/:id`, the same erase as this call), and can erase a disabled person's data with
+  `kubeclaw-admin user erase <username>`. See INSTALL, "Retention".
 
 The reference `channel-http` adapter exposes `GET /history?conversation=<ref>&before=&limit=` and `POST /delete` (`{"conversation": "<ref>"}`) as **test vehicles** for the e2e
 suite. They are unauthenticated (they answer, or erase, for any caller on the instance's conversations); do not expose it to untrusted peers and do
@@ -1004,7 +1025,7 @@ options are in section 9. A Rust adapter can also call `run_channel_suite` from 
 ## 18. Reference adapter conventions (recommended, not required)
 
 `reference/channel-web` is a vehicle for the `oidc_jwt` protocol surface, not a production pattern: it has no session handling or
-token refresh and does no conversation-ownership check (section 8a, and its module doc). `reference/channel-http` trusts the user
+token refresh and does no adapter-side conversation-ownership check (the coordinator enforces it for owned conversations, section 8a, and its module doc). `reference/channel-http` trusts the user
 named in the request. Copy their protocol handling, not their HTTP surface.
 
 The reference adapters in `reference/` share a few conventions. Nothing in the coordinator depends on them: a production adapter may

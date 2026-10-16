@@ -1189,13 +1189,51 @@ the broker.
 
 Nothing prunes conversation data. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
 are kept **indefinitely** (PROJECT-STATE risk 33) until an adapter erases the conversation with `ChannelService.DeleteConversation`
-(see the channel adapter guide, "Deleting a conversation") or you delete the channel instance. Operator-initiated erasure of one
-user's or one conversation's data is not provided; neither is principal-level erasure.
+(see the channel adapter guide, "Deleting a conversation"), an operator erases it (below), or you delete the channel instance.
+
+**Conversation ownership.** On an `oidc_jwt` channel the coordinator records the verified user who creates a (non-room)
+conversation as its owner and refuses any other user with `conversation_not_owned`. This protects only conversations created after
+the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
+`kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
+`kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`. All three need the grant
+`admin:conversations`: Read for `ls`, Admin for `rm` and `set-owner`.
+
+**Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
+`kubeclaw-admin user disable`; you cannot erase yourself, the anonymous principal or a service principal) cancels the user's running
+and queued turns and running tasks, then erases:
+
+- every conversation the user owns: transcript, summaries, attachment links, blobs no one else references, and conversation-derived
+  text on tasks and schedules (the same erase as `DeleteConversation`);
+- the user's schedules, the content of the user's tasks (the rows are kept as shells), API keys, link codes, quota buckets, group
+  memberships and role bindings;
+- the user's per-user services, secret metadata and secret values in the backend;
+- the account's email address and password hash;
+- `message.native_identity` labels that match the user's linked identities (equality with the linked subjects; the label is
+  adapter-asserted).
+
+The erase keeps the account as a disabled tombstone, together with its identity rows, so the erased person's next sign-in resolves to
+the tombstone and is refused rather than provisioned afresh. It is re-runnable: if an owned conversation is busy the request answers
+`409 conversation_busy`; run it again. Each accepted request writes one `authz_audit` row. What is retained, by design:
+
+- authz_audit rows are retained (they hold a UUID, the security record);
+- messages in shared-room conversations are retained (room content belongs to the room);
+- messages in conversations with no owner are retained (legacy conversations and non-`oidc_jwt` schemes); only the
+  `native_identity` label is scrubbed there. Erase or bind them with `conversation ls --unowned`;
+- the identity rows and the username, and the tombstone itself (there is no supported purge);
+- task shells (status and timings; the content is scrubbed);
+- the turn already in flight when the erase starts is cancelled, but a delegation token it holds lives until that turn ends.
+
+A manual delete of the user row bypasses the erase path: it cascades to the conversations the user owns, but there is no turn-slot or
+in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
+`user erase`.
+
+Other retention behaviour, unrelated to the erase lists above:
 
 - **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
   older than that. A blob that has been attached to a message is not swept; it is removed with its conversation.
 - **Undeliverable task results** keep their existing behaviour (see "Operating background tasks"): there is no retention job, and
-  such rows keep their raw result until the user is deleted.
+  such rows keep their raw result until the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results).
 - The database is the only store, so its backup and disk-growth planning is yours: size the Postgres volume for unbounded growth.
 
 ## Upgrading to capability composition (migration 0025)
@@ -2611,6 +2649,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
 | `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
 | `admin:channels` | channel manifests in the registry |
+| `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
 | `admin:groups` | groups and their membership |
 | `admin:quota` | quota buckets |
 | `admin:roles` | roles and role bindings |

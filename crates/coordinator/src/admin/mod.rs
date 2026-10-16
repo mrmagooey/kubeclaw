@@ -8,7 +8,7 @@
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -30,6 +30,7 @@ mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
+mod conversation_routes;
 pub(crate) use channel_token_routes::{
     audit_mint as audit_channel_token_mint, check_ttl, expires_at as channel_token_expires_at,
     mint_for_entries,
@@ -345,6 +346,8 @@ pub struct AdminState {
     /// always sets the production default; only `with_request_timeout`
     /// (test-only) changes it.
     pub request_timeout: Duration,
+    /// How long `DELETE /admin/conversations/:id` waits for the conversation's turn slot (test hook below).
+    pub conversation_busy_wait: Duration,
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub background_max_seconds: u64,
     /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
@@ -393,6 +396,7 @@ impl AdminState {
             sessions: SessionStore::default(),
             login_limiter: login_limiter::LoginLimiter::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            conversation_busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
@@ -451,6 +455,12 @@ impl AdminState {
         self.request_timeout = request_timeout;
         self
     }
+
+    /// Test-only override of the conversation-delete slot wait.
+    pub fn with_conversation_busy_wait(mut self, d: Duration) -> Self {
+        self.conversation_busy_wait = d;
+        self
+    }
 }
 
 pub fn router(state: Arc<AdminState>) -> Router {
@@ -480,6 +490,10 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route(
             "/admin/users/:username/disable",
             post(user_routes::disable_user_route),
+        )
+        .route(
+            "/admin/users/:username/erase",
+            post(user_routes::erase_user_route),
         )
         .route(
             "/admin/users/:username/enable",
@@ -622,6 +636,18 @@ fn router_routes() -> Router<Arc<AdminState>> {
         .route(
             "/admin/schedules/:id",
             get(schedule_routes::get_schedule_route).delete(schedule_routes::cancel_schedule_route),
+        )
+        .route(
+            "/admin/conversations",
+            get(conversation_routes::list_conversations_route),
+        )
+        .route(
+            "/admin/conversations/:id",
+            delete(conversation_routes::delete_conversation_route),
+        )
+        .route(
+            "/admin/conversations/:id/owner",
+            put(conversation_routes::set_conversation_owner_route),
         )
         .route("/admin/tasks", get(task_routes::list_tasks_route))
         .route(

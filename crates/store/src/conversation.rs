@@ -7,6 +7,7 @@ use sqlx::PgPool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConversationId(pub uuid::Uuid);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRow {
     pub id: ConversationId,
     pub channel_instance: String,
@@ -137,6 +138,223 @@ pub async fn load_conversation(
     .fetch_optional(pool)
     .await?;
     Ok(id.map(ConversationId))
+}
+
+/// Outcome of [`claim_or_load`]: the conversation, or a refusal because another principal owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claimed {
+    Owned(ConversationRow),
+    NotOwned,
+    /// `claim` was requested for a NEW conversation but the principal is not `active` (disabled/erased): nothing was inserted.
+    PrincipalInactive,
+}
+
+/// Atomic create-or-load that enforces ownership (spec D9). One transaction: `INSERT ... ON CONFLICT DO NOTHING
+/// RETURNING` with `owner_principal = principal` only when `claim`; if no row came back, `SELECT ... FOR SHARE` the
+/// existing row; then compare. It sets the owner ONLY on insert and never rewrites an existing row's owner. A non-NULL
+/// owner different from `principal` is `NotOwned` whether or not `claim` is set.
+pub async fn claim_or_load(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+    principal: uuid::Uuid,
+    claim: bool,
+) -> anyhow::Result<Claimed> {
+    // A concurrent erase can delete the row between our failed INSERT and our SELECT; retry the pair (bounded).
+    for _ in 0..3 {
+        let mut tx = pool.begin().await.context("claim_or_load: begin transaction")?;
+        // A claim may bind an owner only while the principal is active. FOR SHARE on the user row serialises with
+        // the erase's disable (UPDATE): the claim either commits first (and the erase's owned snapshot, taken after
+        // the disable, sees it) or sees a non-active user and inserts nothing.
+        let claim_ok = if claim {
+            let status: Option<String> =
+                sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+                    .bind(principal)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .context("claim_or_load: check principal status")?;
+            status.as_deref() == Some("active")
+        } else {
+            true
+        };
+        let inserted: Option<uuid::Uuid> = if claim_ok {
+            sqlx::query_scalar(
+                "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) \
+                 VALUES ($1, $2, $3) ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
+            )
+            .bind(instance)
+            .bind(conversation_ref)
+            .bind(if claim { Some(principal) } else { None })
+            .fetch_optional(&mut *tx)
+            .await
+            .context("claim_or_load: insert conversation")?
+        } else {
+            None
+        };
+        let (id, owner) = match inserted {
+            Some(id) => (id, if claim { Some(principal) } else { None }),
+            None => {
+                let existing: Option<(uuid::Uuid, Option<uuid::Uuid>)> = sqlx::query_as(
+                    "SELECT id, owner_principal FROM conversation \
+                     WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR SHARE",
+                )
+                .bind(instance)
+                .bind(conversation_ref)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("claim_or_load: load existing conversation")?;
+                match existing {
+                    Some(x) => x,
+                    None if !claim_ok => return Ok(Claimed::PrincipalInactive),
+                    None => continue, // deleted in between: try the insert again
+                }
+            }
+        };
+        tx.commit().await.context("claim_or_load: commit")?;
+        return Ok(match owner {
+            Some(o) if o != principal => Claimed::NotOwned,
+            _ => Claimed::Owned(ConversationRow {
+                id: ConversationId(id),
+                channel_instance: instance.to_string(),
+                conversation_ref: conversation_ref.to_string(),
+            }),
+        });
+    }
+    anyhow::bail!(
+        "claim_or_load: gave up after 3 attempts: the conversation was deleted between the insert conflict and the lookup each time"
+    )
+}
+
+/// Read-only owner lookup for the admission fast path. `None` = no such conversation, or a shared (NULL-owner) one.
+pub async fn conversation_owner(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<Option<uuid::Uuid>> {
+    let owner: Option<Option<uuid::Uuid>> = sqlx::query_scalar(
+        "SELECT owner_principal FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .fetch_optional(pool)
+    .await?;
+    Ok(owner.flatten())
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationAdminRow {
+    pub id: uuid::Uuid,
+    pub instance: String,
+    pub conversation_ref: String,
+    pub owner_username: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerFilter {
+    Any,
+    None,
+    User(uuid::Uuid),
+}
+
+/// Admin listing ordered `(created_at, id)` ascending; keyset-paged by `after`. Returns up to `limit` rows.
+pub async fn list_conversations(
+    pool: &PgPool,
+    instance: Option<&str>,
+    owner: &OwnerFilter,
+    conversation_ref: Option<&str>,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ConversationAdminRow>> {
+    let (owner_null, owner_id) = match owner {
+        OwnerFilter::Any => (None, None),
+        OwnerFilter::None => (Some(true), None),
+        OwnerFilter::User(u) => (Some(false), Some(*u)),
+    };
+    let rows: Vec<(uuid::Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           WHERE ($1::text IS NULL OR c.channel_instance_id = $1)
+             AND ($2::bool IS NULL OR (c.owner_principal IS NULL) = $2)
+             AND ($3::uuid IS NULL OR c.owner_principal = $3)
+             AND ($4::text IS NULL OR c.conversation_ref = $4)
+             AND ($5::timestamptz IS NULL OR (c.created_at, c.id) > ($5, $6))
+           ORDER BY c.created_at, c.id LIMIT $7"#,
+    )
+    .bind(instance)
+    .bind(owner_null)
+    .bind(owner_id)
+    .bind(conversation_ref)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+            id,
+            instance,
+            conversation_ref,
+            owner_username,
+            created_at,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOwner {
+    Set,
+    AlreadyOwned,
+    NotFound,
+    /// The conversation's channel instance does not verify with `oidc_jwt`: ownership never binds there.
+    NotOidc,
+    /// The target user is no longer `active` (disabled/erased between the route's check and the bind).
+    OwnerInactive,
+}
+
+/// Binds a NULL-owner conversation to `owner` (D16): never a transfer. Audited with the old (NULL) and new owner.
+pub async fn set_owner(pool: &PgPool, id: uuid::Uuid, owner: uuid::Uuid, actor: uuid::Uuid) -> anyhow::Result<SetOwner> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<uuid::Uuid>, String)> = sqlx::query_as(
+        "SELECT c.owner_principal, m.verification FROM conversation c \
+         JOIN channel_instance i ON i.id = c.channel_instance_id \
+         JOIN channel_manifest m ON m.type = i.type \
+         WHERE c.id = $1 FOR UPDATE OF c",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match row {
+        None => return Ok(SetOwner::NotFound),
+        Some((Some(_), _)) => return Ok(SetOwner::AlreadyOwned),
+        Some((None, v)) if v != "oidc_jwt" => return Ok(SetOwner::NotOidc),
+        Some((None, _)) => {}
+    }
+    // Checked under FOR SHARE in this transaction so a concurrent disable+erase cannot slip between check and bind.
+    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if status.as_deref() != Some("active") {
+        return Ok(SetOwner::OwnerInactive);
+    }
+    sqlx::query("UPDATE conversation SET owner_principal = $2 WHERE id = $1")
+        .bind(id)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'admin', $2, 'allow', $3, 'admin', now())",
+    )
+    .bind(actor)
+    .bind(format!("conversation:{id}"))
+    .bind(format!("conversation owner set: old=NULL new={owner}"))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(SetOwner::Set)
 }
 
 /// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.
@@ -482,6 +700,62 @@ pub async fn erase(
     instance: &str,
     conversation_ref: &str,
 ) -> anyhow::Result<Option<EraseCounts>> {
+    erase_core(pool, instance, EraseTarget::Ref(conversation_ref), EraseBy::Channel).await
+}
+
+/// `erase` for an operator: addresses the conversation by id and audits the admin actor (`principal = actor`,
+/// `via = 'admin'`), never the ref. `Ok(None)` = unknown id. Same turn-slot precondition as [`erase`].
+pub async fn erase_by_id(
+    pool: &PgPool,
+    id: uuid::Uuid,
+    actor: crate::PrincipalId,
+) -> anyhow::Result<Option<EraseCounts>> {
+    let Some((instance, _ref)) = conversation_slot(pool, id).await? else {
+        return Ok(None);
+    };
+    erase_core(pool, &instance, EraseTarget::Id(id), EraseBy::Admin(actor.0)).await
+}
+
+/// `(channel_instance_id, conversation_ref)` of a conversation id (the admin route needs it for the turn-slot key).
+pub async fn conversation_slot(
+    pool: &PgPool,
+    id: uuid::Uuid,
+) -> anyhow::Result<Option<(String, String)>> {
+    sqlx::query_as("SELECT channel_instance_id, conversation_ref FROM conversation WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("conversation_slot")
+}
+
+/// Ids of the conversations a principal owns, oldest first.
+pub async fn owned_conversation_ids(
+    pool: &PgPool,
+    owner: uuid::Uuid,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    sqlx::query_scalar("SELECT id FROM conversation WHERE owner_principal = $1 ORDER BY created_at, id")
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+        .context("owned_conversation_ids")
+}
+
+enum EraseTarget<'a> {
+    Ref(&'a str),
+    Id(uuid::Uuid),
+}
+
+enum EraseBy {
+    Channel,
+    Admin(uuid::Uuid),
+}
+
+async fn erase_core(
+    pool: &PgPool,
+    instance: &str,
+    target: EraseTarget<'_>,
+    by: EraseBy,
+) -> anyhow::Result<Option<EraseCounts>> {
     let mut tx = pool.begin().await.context("erase: begin transaction")?;
     // Same key as create_schedule / put / delete / rotate of a channel instance: no live schedule can appear mid-erase.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -489,17 +763,31 @@ pub async fn erase(
         .execute(&mut *tx)
         .await
         .context("erase: take instance lock")?;
-    let conv: Option<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE",
-    )
-    .bind(instance)
-    .bind(conversation_ref)
-    .fetch_optional(&mut *tx)
-    .await
+    let found: Option<(uuid::Uuid, String)> = match target {
+        EraseTarget::Ref(r) => {
+            sqlx::query_as(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2 FOR UPDATE",
+            )
+            .bind(instance)
+            .bind(r)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+        EraseTarget::Id(id) => {
+            sqlx::query_as(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(instance)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+        }
+    }
     .context("erase: look up conversation")?;
-    let Some(conv) = conv else {
+    let Some((conv, conversation_ref)) = found else {
         return Ok(None); // dropping `tx` rolls back; nothing was written
     };
+    let conversation_ref = conversation_ref.as_str();
     let placeholder = format!("erased:{conv}");
 
     let messages: i64 =
@@ -618,16 +906,25 @@ pub async fn erase(
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.
+    let (principal, via, who): (Option<uuid::Uuid>, String, String) = match by {
+        EraseBy::Channel => (
+            None,
+            format!("channel:{instance}"),
+            format!("channel instance {instance}"),
+        ),
+        EraseBy::Admin(a) => (Some(a), "admin".to_string(), "admin".to_string()),
+    };
     sqlx::query(
         "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
-         VALUES (NULL, 'admin', $1, 'allow', $2, $3, now())",
+         VALUES ($1, 'admin', $2, 'allow', $3, $4, now())",
     )
+    .bind(principal)
     .bind(format!("conversation:{conv}"))
     .bind(format!(
-        "conversation erased by channel instance {instance}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
+        "conversation erased by {who}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
         counts.messages, counts.attachments, counts.blobs, counts.tasks_scrubbed, counts.schedules_cancelled
     ))
-    .bind(format!("channel:{instance}"))
+    .bind(via)
     .execute(&mut *tx)
     .await
     .context("erase: write audit row")?;

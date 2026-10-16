@@ -6,6 +6,17 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 
 ## [Unreleased]
 
+### Added
+- Conversation ownership on `oidc_jwt` channels: the coordinator records the verified creator of a conversation (migration
+  `0045_conversation_owner.sql`) and refuses any other user with the new refusal code `conversation_not_owned`
+  (`this conversation belongs to another user`). Conversations that existed before the upgrade stay shared until an operator binds them.
+- Admin routes `GET /admin/conversations`, `DELETE /admin/conversations/:id`, `PUT /admin/conversations/:id/owner` and
+  `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
+  `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
+
+### Changed
+- An `oidc_jwt` adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations and must send GROUP for rooms.
+
 ## [0.1.0] - 2026-10-14
 
 First tagged release. One repo-wide tag covers the proto and the harness built from the same commit.

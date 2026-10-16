@@ -571,3 +571,71 @@ async fn lease_delivery_refuses_a_task_whose_conversation_was_erased() {
         "an erased conversation's task must not be leased"
     );
 }
+
+#[tokio::test]
+async fn erase_by_id_erases_like_erase_and_audits_the_admin_actor_not_the_ref() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let admin: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('adm','active') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (conv, _sha) = conv_with_attachment(&pool, "c1", REF, b"bytes").await;
+    assert_eq!(
+        kubeclaw_store::conversation::conversation_slot(&pool, conv).await.unwrap(),
+        Some(("c1".to_string(), REF.to_string()))
+    );
+    let c = kubeclaw_store::conversation::erase_by_id(&pool, conv, PrincipalId(admin))
+        .await
+        .unwrap()
+        .expect("found");
+    assert_eq!((c.messages, c.blobs), (2, 1));
+    assert_eq!(count(&pool, "SELECT count(*) FROM conversation").await, 0);
+    let (principal, via, reason): (Option<Uuid>, String, String) = sqlx::query_as(
+        "SELECT principal, via, reason FROM authz_audit WHERE resource = $1",
+    )
+    .bind(format!("conversation:{conv}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((principal, via.as_str()), (Some(admin), "admin"));
+    assert!(!reason.contains(REF) && reason.starts_with("conversation erased by admin"));
+    assert!(
+        kubeclaw_store::conversation::erase_by_id(&pool, conv, PrincipalId(admin))
+            .await
+            .unwrap()
+            .is_none(),
+        "second call: unknown id"
+    );
+}
+
+#[tokio::test]
+async fn owned_conversation_ids_lists_only_that_owners_conversations() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let mk = |n: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                r#"INSERT INTO "user" (username, status) VALUES ($1,'active') RETURNING id"#,
+            )
+            .bind(n)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (a, b) = (mk("a").await, mk("b").await);
+    let kubeclaw_store::conversation::Claimed::Owned(r1) =
+        kubeclaw_store::conversation::claim_or_load(&pool, "c1", "r1", a, true).await.unwrap()
+    else {
+        panic!()
+    };
+    kubeclaw_store::conversation::claim_or_load(&pool, "c1", "r2", b, true).await.unwrap();
+    assert_eq!(
+        kubeclaw_store::conversation::owned_conversation_ids(&pool, a).await.unwrap(),
+        vec![r1.id.0]
+    );
+}

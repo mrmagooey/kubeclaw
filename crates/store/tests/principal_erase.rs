@@ -1,0 +1,273 @@
+//! #52: `principal_erase::erase_principal_rows` (spec S1.4 steps 4, 5, 7, 8, 9).
+
+use kubeclaw_store::conversation::{append_message_from, claim_or_load, Claimed};
+use kubeclaw_store::principal_erase::{
+    erase_principal_rows, PrincipalEraseCounts, PrincipalEraseError,
+};
+use kubeclaw_store::schedule::{create_schedule, Trigger};
+use kubeclaw_store::task::{self, CreateOutcome, NewTask};
+use kubeclaw_store::{PrincipalId, ANONYMOUS_PRINCIPAL};
+use kubeclaw_test_support::fixtures::{add_member, grant_role_verb, insert_channel, insert_user};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// A schedule, a running and a completed task, an api key, a link code, a quota bucket, a group membership, a user
+/// role binding and (when `identity_subject` is set) a channel identity for `u`.
+async fn populate(pool: &PgPool, u: Uuid, conv: Uuid, tag: &str, identity_subject: Option<&str>) {
+    create_schedule(
+        pool,
+        PrincipalId(u),
+        "c1",
+        "room",
+        "remind me about the secret",
+        Trigger::Cron("0 0 9 * * *".into()),
+    )
+    .await
+    .unwrap();
+    for (ext, complete) in [("run-1", false), ("done-1", true)] {
+        let ext = format!("{tag}-{ext}");
+        let nt = NewTask {
+            source: "capability",
+            id: None,
+            global_cap: None,
+            capability: "echo",
+            external_id: &ext,
+            principal: PrincipalId(u),
+            channel_instance: "c1",
+            conversation_ref: "room",
+            conversation_id: conv,
+            origin_turn_id: "turn-1",
+            description: "scan example.org",
+            deadline_seconds: 3600,
+            refuse: None,
+        };
+        assert!(matches!(
+            task::create_task(pool, &nt).await.unwrap(),
+            CreateOutcome::Created(_)
+        ));
+        if complete {
+            task::complete_task(
+                pool,
+                "capability",
+                "echo",
+                &ext,
+                &serde_json::json!("result text"),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO admin_api_key (user_id, name, key_hash, prefix) VALUES ($1, 'k', $2, 'p')",
+    )
+    .bind(u)
+    .bind(format!("hash-{tag}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO link_code (instance_id, target_native_identity, requester_user_id, requested_via, code_hash, expires_at) VALUES ('c1', 'x', $1, 'admin', $2, now() + interval '1 hour')")
+        .bind(u).bind(tag.as_bytes()).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'llm_turn', 1, 1, 1)")
+        .bind(u).execute(pool).await.unwrap();
+    add_member(pool, u, &format!("g-{tag}"), "manual").await;
+    grant_role_verb(pool, "user", &u.to_string(), "invoke", "tool:echo").await;
+    if let Some(sub) = identity_subject {
+        sqlx::query(
+            "INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c1', $1, $2)",
+        )
+        .bind(sub)
+        .bind(u)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// Returns (pool, guard, victim [disabled], bystander, shared conversation).
+async fn populated() -> (PgPool, kubeclaw_test_support::Guard, Uuid, Uuid, Uuid) {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "c1", "none").await;
+    let victim = insert_user(&pool, "victim", Some("v@example.org"), "active").await;
+    sqlx::query(r#"UPDATE "user" SET password_hash = 'x' WHERE id = $1"#)
+        .bind(victim)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let bystander = insert_user(&pool, "bystander", None, "active").await;
+    let Claimed::Owned(row) = claim_or_load(&pool, "c1", "room", victim, false)
+        .await
+        .unwrap()
+    else {
+        panic!("shared room")
+    };
+    let shared = row.id.0;
+    populate(&pool, victim, shared, "v", Some("U9")).await;
+    populate(&pool, bystander, shared, "b", Some("U8")).await;
+    // the shared-room message of the victim, and one of the bystander
+    append_message_from(
+        &pool,
+        row.id,
+        "user",
+        &serde_json::json!("hi"),
+        None,
+        Some("U9"),
+    )
+    .await
+    .unwrap();
+    append_message_from(
+        &pool,
+        row.id,
+        "user",
+        &serde_json::json!("yo"),
+        None,
+        Some("U8"),
+    )
+    .await
+    .unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(victim)
+        .execute(&pool)
+        .await
+        .unwrap();
+    (pool, g, victim, bystander, shared)
+}
+
+#[tokio::test]
+async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_and_scrubs_labels() {
+    let (pool, _g, victim, bystander, shared_conv) = populated().await;
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander))
+        .await
+        .unwrap();
+    assert_eq!(c.schedules_removed, 1);
+    assert_eq!(c.tasks_cancelled, 1);
+    assert_eq!(c.tasks_scrubbed, 2);
+    assert_eq!(c.native_identity_scrubbed, 1);
+    assert_eq!(
+        (
+            c.role_bindings_removed,
+            c.api_keys_removed,
+            c.link_codes_removed,
+            c.quota_buckets_removed,
+            c.group_memberships_removed
+        ),
+        (1, 1, 1, 1, 1)
+    );
+    for (sql, want) in [
+        ("SELECT count(*) FROM schedule WHERE principal = $1", 0),
+        ("SELECT count(*) FROM admin_api_key WHERE user_id = $1", 0),
+        ("SELECT count(*) FROM link_code WHERE requester_user_id = $1", 0),
+        ("SELECT count(*) FROM quota_bucket WHERE principal = $1", 0),
+        ("SELECT count(*) FROM group_member WHERE user_id = $1", 0),
+        ("SELECT count(*) FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1::text", 0),
+        // retained by design:
+        ("SELECT count(*) FROM identity WHERE user_id = $1", 1),
+        ("SELECT count(*) FROM task WHERE principal = $1", 2),
+    ] {
+        let n: i64 = sqlx::query_scalar(sql).bind(victim).fetch_one(&pool).await.unwrap();
+        assert_eq!(n, want, "{sql}");
+    }
+    // task shells: content scrubbed, rows kept, the running one cancelled by the system reason
+    let tasks: Vec<(String, String, Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT description, status, cancelled_by, conversation_ref, result_preview FROM task WHERE principal = $1 ORDER BY created_at",
+    ).bind(victim).fetch_all(&pool).await.unwrap();
+    assert!(tasks
+        .iter()
+        .all(|t| t.0 == "[erased]" && t.3 == "erased:principal"));
+    assert!(tasks
+        .iter()
+        .any(|t| t.2.as_deref() == Some("system:principal_erased") && t.1 == "cancelled"));
+    assert!(tasks
+        .iter()
+        .any(|t| t.1 == "completed" && t.4.as_deref() == Some("[erased]")));
+    // the victim's shared-room message stays, only its label is gone; the bystander's label is intact
+    let msgs: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT native_identity FROM message WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(shared_conv)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(msgs, vec![None, Some("U8".to_string())]);
+    // tombstone
+    let (status, email, pw): (String, Option<String>, Option<String>) =
+        sqlx::query_as(r#"SELECT status, email, password_hash FROM "user" WHERE id = $1"#)
+            .bind(victim)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), email, pw), ("disabled", None, None));
+    // bystander untouched
+    for sql in [
+        "SELECT count(*) FROM schedule WHERE principal = $1",
+        "SELECT count(*) FROM admin_api_key WHERE user_id = $1",
+        "SELECT count(*) FROM quota_bucket WHERE principal = $1",
+        "SELECT count(*) FROM group_member WHERE user_id = $1",
+    ] {
+        let n: i64 = sqlx::query_scalar(sql)
+            .bind(bystander)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "{sql}");
+    }
+    let (d, st): (String, String) = sqlx::query_as(
+        "SELECT description, status FROM task WHERE principal = $1 AND status = 'running'",
+    )
+    .bind(bystander)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((d.as_str(), st.as_str()), ("scan example.org", "running"));
+    // one audit row, UUID only, actor recorded
+    let (principal, reason): (Option<Uuid>, String) =
+        sqlx::query_as("SELECT principal, reason FROM authz_audit WHERE resource = $1")
+            .bind(format!("user:{victim}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(principal, Some(bystander));
+    assert!(reason.contains("schedules_removed=1"));
+    assert!(!reason.contains("victim") && !reason.contains("example.org"));
+}
+
+#[tokio::test]
+async fn erase_keeps_a_disabled_tombstone_and_is_idempotent() {
+    let (pool, _g, victim, bystander, _c) = populated().await;
+    erase_principal_rows(&pool, victim, PrincipalId(bystander))
+        .await
+        .unwrap();
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander))
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        PrincipalEraseCounts::default(),
+        "a re-run finds nothing left"
+    );
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1")
+        .bind(format!("user:{victim}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audits, 1, "a no-op re-run writes no second audit row");
+    assert!(matches!(
+        erase_principal_rows(&pool, bystander, PrincipalId(victim)).await,
+        Err(PrincipalEraseError::NotDisabled)
+    ));
+    assert!(matches!(
+        erase_principal_rows(&pool, Uuid::new_v4(), PrincipalId(victim)).await,
+        Err(PrincipalEraseError::NotFound)
+    ));
+    assert!(matches!(
+        erase_principal_rows(&pool, ANONYMOUS_PRINCIPAL, PrincipalId(victim)).await,
+        Err(PrincipalEraseError::Protected)
+    ));
+    // a service principal is protected even when disabled
+    let svc: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status, kind) VALUES ('svc:x', 'disabled', 'service') RETURNING id"#)
+        .fetch_one(&pool).await.unwrap();
+    assert!(matches!(
+        erase_principal_rows(&pool, svc, PrincipalId(victim)).await,
+        Err(PrincipalEraseError::Protected)
+    ));
+}
