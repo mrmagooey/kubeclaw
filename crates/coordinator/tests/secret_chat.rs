@@ -304,6 +304,24 @@ impl H {
         .expect("no OutboundEnd within 10 s")
     }
 
+    /// Everything up to the next OutboundEnd: (count of Presence(typing=true) frames, the End).
+    async fn next_presence(&mut self) -> (usize, OutboundEnd) {
+        let mut typing = 0;
+        let end = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let m = self.stream.message().await.unwrap().unwrap();
+                match m.payload {
+                    Some(coordinator_msg::Payload::Presence(p)) if p.typing => typing += 1,
+                    Some(coordinator_msg::Payload::OutboundEnd(e)) => return e,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no OutboundEnd within 10 s");
+        (typing, end)
+    }
+
     async fn say(&mut self, native: &str, conv: &str, key: &str, text: &str) -> OutboundEnd {
         self.send(Self::inb(native, conv, key, text)).await;
         self.next().await.1
@@ -1032,7 +1050,8 @@ async fn a_refused_secret_and_a_duplicate_secret_are_flagged_but_an_ordinary_mes
     assert!(first.inbound_consumed_secret);
     h.send(H::inb(NATIVE, "c1", "dup", "/secret acme sk-1"))
         .await;
-    let (s, _redacts, dup) = h.next_full().await;
+    let (s, redacts, dup) = h.next_full().await;
+    assert!(redacts.is_empty(), "a duplicate sends no Redact");
     assert_eq!(dup.error.as_ref().unwrap().code, "duplicate_delivery");
     assert!(
         s.unwrap().inbound_consumed_secret && dup.inbound_consumed_secret,
@@ -1091,19 +1110,7 @@ async fn a_secret_with_an_attachment_stores_nothing_and_emits_no_presence() {
     }];
     h.send(i).await;
     // Presence is declared; collect every frame up to the End.
-    let mut presence = 0;
-    let end = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let m = h.stream.message().await.unwrap().unwrap();
-            match m.payload {
-                Some(coordinator_msg::Payload::Presence(_)) => presence += 1,
-                Some(coordinator_msg::Payload::OutboundEnd(e)) => return e,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("no End");
+    let (presence, end) = h.next_presence().await;
     assert!(end.error.is_none(), "{end:?}");
     assert_eq!(presence, 0, "a /secret never runs a turn, so no Presence");
     assert_eq!(h.user_messages().await, 0, "no message row");
@@ -1112,4 +1119,12 @@ async fn a_secret_with_an_attachment_stores_nothing_and_emits_no_presence() {
         .await
         .unwrap();
     assert_eq!(atts, 0, "no attachment binding");
+    // Positive control: an ordinary turn on the same harness does surface Presence(typing=true).
+    h.send(H::inb(NATIVE, "c1", "k2", "hello")).await;
+    let (typing, end) = h.next_presence().await;
+    assert!(end.error.is_none(), "{end:?}");
+    assert!(
+        typing > 0,
+        "an ordinary turn emits Presence, so the zero above is meaningful"
+    );
 }
