@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, CoordinatorMsg, Features, OutboundChunk,
-    OutboundEnd, OutboundStart, Redact,
+    OutboundEnd, OutboundStart, Presence, Redact,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -534,6 +534,28 @@ impl ConnectionRegistry {
             Some(sender) => {
                 let payload = CoordinatorMsg {
                     payload: Some(CoordinatorPayload::Redact(msg)),
+                };
+                if sender.try_send(Ok(payload)).is_ok() {
+                    RouteOutcome::Delivered
+                } else {
+                    RouteOutcome::Dropped
+                }
+            }
+            None => RouteOutcome::Dropped,
+        }
+    }
+
+    /// `Presence` (typing indicator): live-only, exactly like `route_redact` -- sent to the current session or dropped, never
+    /// buffered, never replayed after a reconnect.
+    pub fn route_presence(&self, instance_id: &str, msg: Presence) -> RouteOutcome {
+        let instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get(instance_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        match &state.sender {
+            Some(sender) => {
+                let payload = CoordinatorMsg {
+                    payload: Some(CoordinatorPayload::Presence(msg)),
                 };
                 if sender.try_send(Ok(payload)).is_ok() {
                     RouteOutcome::Delivered
@@ -1401,6 +1423,36 @@ mod tests {
         let instances = registry.instances.lock().unwrap();
         let st = instances.get("chan-1").unwrap();
         assert!(st.cancel.is_none() && st.sender.is_none());
+    }
+
+    #[test]
+    fn presence_is_delivered_live_never_buffered_and_dropped_without_a_session() {
+        let registry = ConnectionRegistry::new();
+        let p = Presence {
+            conversation_ref: "c".into(),
+            typing: true,
+            turn_id: "t".into(),
+        };
+        assert_eq!(
+            registry.route_presence("never", p.clone()),
+            RouteOutcome::UnknownInstance
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        let token = registry.attach("chan-1".into(), features(), tx, "h".into());
+        assert_eq!(
+            registry.route_presence("chan-1", p.clone()),
+            RouteOutcome::Delivered
+        );
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::Presence(got)) => assert_eq!(got, p),
+            other => panic!("expected Presence, got {other:?}"),
+        }
+        registry.disconnect("chan-1", &token);
+        assert_eq!(registry.route_presence("chan-1", p), RouteOutcome::Dropped);
+        // a reconnect does NOT replay it: a stale typing frame would be wrong
+        let (tx2, mut rx2) = mpsc::channel(4);
+        registry.attach("chan-1".into(), features(), tx2, "h".into());
+        assert!(rx2.try_recv().is_err(), "presence is never buffered");
     }
 
     #[tokio::test]

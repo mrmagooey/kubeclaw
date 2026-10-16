@@ -84,6 +84,9 @@ message Features {
   // The adapter can delete a message it relayed, by native id, when the coordinator sends `Redact`. A coordinator
   // never sends `Redact` to an adapter that did not declare this.
   bool redaction = 7;
+  // The adapter can render `Presence` (a typing indicator). A coordinator never sends `Presence` to an adapter that did not
+  // declare this.
+  bool presence = 8;
 }
 
 message Register {
@@ -250,8 +253,13 @@ message OutboundEnd {
   // a coordinator older than this field. `OutboundChunk` does not carry it: a chunk still needs its Start.
   string conversation_ref = 6;
 }
-// RESERVED: the coordinator never sends `Presence` today and an adapter may ignore it; no effect.
-message Presence { string conversation_ref = 1; bool typing = 2; }
+// A typing indicator for a running turn. Sent only to an adapter that declared `Features.presence`, live-only (never buffered
+// and never replayed after a reconnect: a stale typing frame would be wrong). `typing = true` when the turn starts running and
+// every 5 seconds while it runs; `typing = false` once when the turn ends, BEFORE its `OutboundEnd`. A `false` can be lost
+// (disconnect, failover): an adapter must expire a typing indicator locally (suggested: about 10 seconds without a refresh).
+// A turn queued behind another gets nothing until it runs. `turn_id` ties the frame to the turn (additive; empty from an older
+// coordinator).
+message Presence { string conversation_ref = 1; bool typing = 2; string turn_id = 3; }
 
 // Ask the adapter to delete one message it previously delivered as an Inbound. Best-effort; the coordinator never
 // waits for or depends on the outcome.

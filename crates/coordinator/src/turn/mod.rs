@@ -81,6 +81,17 @@ pub trait OutboundSink: Send + Sync {
     }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
+    /// A typing indicator for `turn_id` (S4, D27/D28): `true` = running, `false` = ended. Live-only and gated by the adapter's
+    /// declared `Features.presence`; the default does nothing so test sinks need no change.
+    async fn send_presence(&self, turn_id: &str, typing: bool) -> anyhow::Result<()> {
+        let _ = (turn_id, typing);
+        Ok(())
+    }
+    /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
+    fn presence_enabled(&self, turn_id: &str) -> bool {
+        let _ = turn_id;
+        false
+    }
     /// Returns the `RouteOutcome` of routing the turn's terminal message --
     /// `Delivered` means a live channel connection actually received it;
     /// anything else (`Buffered`, `Deduped`, `UnknownInstance`) means it did

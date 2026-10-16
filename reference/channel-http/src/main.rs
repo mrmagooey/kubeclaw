@@ -122,6 +122,7 @@ impl Config {
                 attachments: self.declare_attachments,
                 consulted_links: self.declare_consulted_links,
                 redaction: false,
+                presence: false,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,

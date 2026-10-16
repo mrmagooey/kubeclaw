@@ -104,6 +104,14 @@ impl RegistryOutboundSink {
             .unwrap_or(false)
     }
 
+    /// Did this instance's adapter declare `Features.presence`? No recorded features means not declared.
+    pub fn presence_declared(&self, instance_id: &str) -> bool {
+        self.registry
+            .features(instance_id)
+            .map(|f| f.presence)
+            .unwrap_or(false)
+    }
+
     /// Best-effort `Redact` of the message a `/secret` command arrived in. Declared-only (an adapter that did not declare the
     /// feature never receives the frame). The caller ignores the outcome: redaction never gates storage.
     pub fn send_redact(
@@ -166,6 +174,36 @@ impl OutboundSink for RegistryOutboundSink {
                 },
             );
         }
+        Ok(())
+    }
+
+    fn presence_enabled(&self, turn_id: &str) -> bool {
+        self.instance_for(turn_id)
+            .is_some_and(|i| self.presence_declared(&i))
+    }
+
+    async fn send_presence(&self, turn_id: &str, typing: bool) -> anyhow::Result<()> {
+        let Some(instance_id) = self.instance_for(turn_id) else {
+            return Ok(());
+        };
+        if !self.presence_declared(&instance_id) {
+            return Ok(());
+        }
+        let conversation_ref = self
+            .turn_conversations
+            .lock()
+            .unwrap()
+            .get(turn_id)
+            .cloned()
+            .unwrap_or_default();
+        self.registry.route_presence(
+            &instance_id,
+            kubeclaw_proto::channel::Presence {
+                conversation_ref,
+                typing,
+                turn_id: turn_id.to_string(),
+            },
+        );
         Ok(())
     }
 
@@ -703,6 +741,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next_end(&mut rx).error.unwrap().code, "turn_error");
+    }
+
+    #[tokio::test]
+    async fn presence_is_sent_only_to_an_adapter_that_declared_it() {
+        for declared in [false, true] {
+            let registry = Arc::new(ConnectionRegistry::new());
+            let (tx, mut rx) = mpsc::channel(8);
+            registry.attach(
+                "chan-1".into(),
+                Features {
+                    presence: declared,
+                    ..features()
+                },
+                tx,
+                "h".into(),
+            );
+            let sink = RegistryOutboundSink::new(registry);
+            sink.bind_turn("t1", "chan-1");
+            sink.send_start("t1", "conv-a").await.unwrap();
+            let _start = rx.try_recv().unwrap();
+            assert_eq!(sink.presence_enabled("t1"), declared);
+            sink.send_presence("t1", true).await.unwrap();
+            match rx.try_recv() {
+                Ok(Ok(m)) => {
+                    assert!(declared);
+                    match m.payload {
+                        Some(CoordinatorPayload::Presence(p)) => assert_eq!(
+                            (p.conversation_ref.as_str(), p.typing, p.turn_id.as_str()),
+                            ("conv-a", true, "t1")
+                        ),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                _ => assert!(!declared, "an undeclared adapter receives nothing"),
+            }
+        }
     }
 
     #[tokio::test]
