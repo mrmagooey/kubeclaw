@@ -60,3 +60,21 @@ fn s1_ownership_and_erasure_are_documented() {
     assert_mentions("CHANGELOG", &changelog, &["conversation_not_owned", "admin:conversations",
         "adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations"]);
 }
+
+// replaced by S6.4: this paragraph describes the routing rule BEFORE the session pin.
+#[test]
+fn s2_guide_and_install_state_the_one_session_routing_consequence() {
+    let guide = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions("guide", &guide, &[
+        "Replies go to one session per instance: the most recently attached",
+        "A stateful adapter, for example one that holds browser SSE connections, must run a single replica",
+        "or fan replies out itself",
+        "republishes it to the replica that holds the user's connection",
+        "A rolling update moves in-flight replies to the newest session",
+    ]);
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions("INSTALL", &install, &[
+        "Replies are delivered to one session per channel instance, the most recently attached",
+        "run a stateful web adapter as a single replica",
+    ]);
+}
