@@ -55,7 +55,7 @@ impl Drop for Cleanup {
 fn web_session(conv: &str) -> Result<OidcWebSession> {
     // A crashed earlier run may have left the Dex user as a disabled tombstone.
     let _ = psql_scalar(&format!(
-        "DELETE FROM \"user\" WHERE username LIKE 'oidc:{DEX_ISSUER}:%' AND NOT enabled"
+        "DELETE FROM \"user\" WHERE username LIKE 'oidc:{DEX_ISSUER}:%' AND status = 'disabled'"
     ));
     psql_scalar(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
