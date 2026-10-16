@@ -110,3 +110,23 @@ fn s3_oidc_cancel_is_documented_and_the_old_refusal_text_is_gone() {
     let changelog = read_norm("CHANGELOG.md");
     assert_mentions("CHANGELOG", &changelog, &["`oidc_jwt` CANCEL is now honoured"]);
 }
+
+#[test]
+fn s4_presence_is_documented_and_no_longer_reserved() {
+    let guide = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions("guide", &guide, &[
+        "`presence` (field 8)",
+        "`Presence` carries `turn_id` (field 3)",
+        "typing = true` when the turn starts running and every 5 seconds while it runs",
+        "`typing = false` once when the turn ends, before the `OutboundEnd`",
+        "Presence is live-only: it is never buffered and never replayed after a reconnect",
+        "expire a typing indicator locally (suggested: about 10 seconds without a refresh)",
+        "A turn queued behind another gets no Presence until it runs",
+        "KUBECLAW_CHANNEL_DECLARE_PRESENCE",
+    ]);
+    assert_absent("guide", &guide, &["`Presence` are reserved", "never sends `Presence`", "ignoring `Presence` is correct", "`Error` and `Presence` are reserved"]);
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions("CHANGELOG", &changelog, &["`Presence.turn_id`", "`Features.presence`"]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions("PROJECT-STATE", &state, &["Presence (typing indicator) is opt-in via `Features.presence`"]);
+}

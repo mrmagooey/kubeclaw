@@ -1871,6 +1871,9 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      a per-scheme binding exists. Residual on `oidc_jwt`: a captured unexpired ID
      token can cancel the victim's own running turn for `exp` plus 60 s; there is no
      `jti` replay cache.
+170a. **Presence (typing indicator) is opt-in via `Features.presence` (field 8)** (2026-10-15, deferred adapter issues S4, #59). Live-only
+     (never buffered or replayed, dropped when the adapter channel is full), so adapters expire the indicator locally. It follows the
+     most-recently-attached-session routing like other frames.
 171. **Cancellation is cooperative toward the outside world.** Dropping a tool
      future deletes the Job and drops capability HTTP, and a best-effort MCP
      `notifications/cancelled` is sent, but a capability or tool may ignore it, and
