@@ -143,7 +143,7 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
             LONG_TOOL,
             &format!("oc-long-{pid}"),
         )?)
-    }));
+    })));
     // The turn is now blocked inside its tool, so channel-web has already bound it to its waiter
     // (FIFO pairing is therefore unambiguous when the cancel registers its own waiter next).
     let _job = wait_for_new_job(&before, Duration::from_secs(90))?;
