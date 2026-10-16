@@ -20,7 +20,7 @@
 //! field at all, and reads no such value from its own config, because it
 //! never has one to send.
 //!
-//! This reference adapter holds per-process browser state and supports one replica only.
+//! This reference adapter keeps its login state in the in-process `LoginStore` and supports one replica only.
 //!
 //! Never logs a token, a code, or a verifier -- every error path below is
 //! careful to describe *why* something failed without embedding the

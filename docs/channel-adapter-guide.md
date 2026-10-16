@@ -382,11 +382,15 @@ deleting an instance promotes nothing. Features are taken from the session that
 is current at send time (risk 148): replicas of one instance should declare the
 same features.
 
-Replies go to one session per instance: the most recently attached. Earlier sessions stay live and keep handling Inbounds, but
-every reply (including the reply to a question that arrived on an older session) is delivered on the newest one. A stateful
-adapter, for example one that holds browser SSE connections, must run a single replica, or fan replies out itself: the session
-that receives a frame republishes it to the replica that holds the user's connection. A rolling update moves in-flight replies to
-the newest session.
+Replies go to one session per instance: the most recently attached. Earlier
+sessions stay live and keep handling Inbounds, but every reply (including the
+reply to a message that arrived on an older session) is delivered on the
+newest one. A stateful adapter, for example one that holds browser SSE
+connections, must run a single replica, or fan replies out itself: the session
+that receives a frame republishes it to the replica that holds the user's
+connection. A rolling update moves in-flight replies to the newest session, so
+a single-replica stateful adapter should use `strategy: Recreate` (as
+`e2e/manifests/channel-matrix.yaml` does).
 
 ## 8. Verification and trust
 
