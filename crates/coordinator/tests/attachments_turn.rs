@@ -249,6 +249,7 @@ fn test_deps_with_window(
 fn attachment_ref(sha256: &str, mime: &str, size: u64) -> AttachmentRef {
     AttachmentRef {
         uri: format!("blob:sha256:{sha256}"),
+        name: String::new(),
         mime: mime.to_string(),
         size,
         sha256: sha256.to_string(),

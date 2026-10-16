@@ -8,6 +8,7 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 
 ### Added
 - `Presence.turn_id` (field 3), `Features.presence` (field 8) and the Presence semantics: typing true at turn start, refreshed every 5 s, false before the End; opt-in, live-only (#59).
+- `AttachmentRef.name` (field 5), a coordinator-sanitised advisory filename on inbound and tool-produced outbound refs and in `History` (#64), and `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`, telling the adapter to delete its stored copy of a consumed `/secret` message (#67).
 - Conversation ownership on `oidc_jwt` channels: the coordinator records the verified creator of a conversation (migration
   `0045_conversation_owner.sql`) and refuses any other user with the new refusal code `conversation_not_owned`
   (`this conversation belongs to another user`). Conversations that existed before the upgrade stay shared until an operator binds them.

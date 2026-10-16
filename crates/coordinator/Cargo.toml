@@ -109,6 +109,7 @@ percent-encoding = "2"
 # Secret values are held only as `Zeroizing<String>` (spec section 5.2 / plan Global Constraints). `serde` lets
 # `/admin/secrets/:name`'s request body deserialize straight into a `Zeroizing<String>`.
 zeroize = { version = "1", features = ["serde"] }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 # Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).

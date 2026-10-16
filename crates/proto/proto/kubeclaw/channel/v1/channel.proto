@@ -70,6 +70,8 @@ message AttachmentRef {
   string mime = 2;
   uint64 size = 3;
   string sha256 = 4;
+  // Optional filename, advisory only. The coordinator sanitises it on Inbound and on every outbound ref; it never trusts the wire value. May be empty. Sanitise it again before using it on disk.
+  string name = 5;
 }
 
 message Features {
@@ -220,6 +222,8 @@ message OutboundStart {
   OutboundOrigin origin = 5;
   // True when the message was accepted but is waiting behind a running turn on the same conversation.
   bool queued = 6;
+  // True on the reply to an Inbound the coordinator consumed as a /secret command (the stored copy of that message must be deleted). Buffered and replayed with the frame; also set on the End in case the Start fell out of the outbound buffer. Redact is unchanged (live, best effort).
+  bool inbound_consumed_secret = 7;
 }
 message OutboundChunk { string turn_id = 1; string text_delta = 2; }
 // A web link a tool reported the turn consulted.
@@ -252,6 +256,8 @@ message OutboundEnd {
   // be routed without its Start (adapter restarted in between, or the Start fell out of the outbound buffer). Empty from
   // a coordinator older than this field. `OutboundChunk` does not carry it: a chunk still needs its Start.
   string conversation_ref = 6;
+  // True on the reply to an Inbound the coordinator consumed as a /secret command (the stored copy of that message must be deleted). Buffered and replayed with the frame; also set on the End in case the Start fell out of the outbound buffer. Redact is unchanged (live, best effort).
+  bool inbound_consumed_secret = 7;
 }
 // A typing indicator for a running turn. Sent only to an adapter that declared `Features.presence`, live-only (never buffered
 // and never replayed after a reconnect: a stale typing frame would be wrong). `typing = true` when the turn starts running and

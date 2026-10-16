@@ -33,9 +33,9 @@ users tool access.
 - **Serve fetched blobs as downloads**: `Content-Disposition: attachment`,
   `X-Content-Type-Options: nosniff`, the stored `Content-Type`; never render
   them inline in your own origin (risk 149).
-- **Sanitise any filename you show or save**: attachment refs carry no trusted
-  name; derive one yourself (for example from the sha256 and a mime-based
-  extension) and never use a path from a tool.
+- **Sanitise any filename you show or save**: the coordinator sanitises names
+  on Inbound and on every tool-produced outbound ref, but sanitise again before
+  using a name on disk (see section 4).
 - **Authorize per conversation**: a blob is instance-wide, not
   conversation-scoped (risk 150).
 - **Consulted links are untrusted**: re-check the scheme is `http` or `https`
@@ -300,6 +300,14 @@ use on the gRPC stream), `Content-Type` set to the attachment's mime, body at
 most 5 MiB. The response is `{uri, mime, size, sha256}`. Put the returned refs
 in `Inbound.attachments`.
 
+`AttachmentRef.name` (field 5) is an optional, advisory filename. The coordinator sanitises names on Inbound and on every
+tool-produced outbound ref (last path segment, no control or format characters, NFC, at most 200 characters; a name that cleans
+to nothing, and `.` or `..`, is dropped), shows the model `[attachment: <name>, <mime>, <size> bytes]` (square brackets in a name are shown as
+parentheses, so a name cannot forge a second placeholder), and returns the stored name in `History`, unchanged from the
+sanitised form. If one message carries the same file twice, the first name wins. Sanitise again before using a name on disk:
+the coordinator's sanitiser does not handle platform rules, so an adapter writing to disk must still handle Windows trailing
+dots and spaces and reserved device names (CON, NUL, and so on).
+
 ### Upload contract
 
 **Accepted types.** The `Content-Type` is reduced to its media type before matching: parameters are ignored (everything from
@@ -353,7 +361,8 @@ Adapter duty first. For each `AttachmentRef` in `OutboundEnd.attachments`
 3. **You MUST serve the bytes to the user as an attachment with
    `X-Content-Type-Options: nosniff` and the stored `Content-Type`, and MUST
    NOT render them inline in your own origin.** Proxy the bytes yourself; never
-   give the user the blob URL or the credential. Choose the filename yourself.
+   give the user the blob URL or the credential. For the filename use the ref's `name` (section 4), sanitised again before
+   you use it on disk; if it is empty, derive one yourself (for example from the sha256 and a mime-based extension).
 
 What the coordinator guarantees: only `image/png|jpeg|gif|webp`,
 `audio/mpeg|ogg|wav`, `application/pdf` and `text/plain` are produced, and it
@@ -885,6 +894,27 @@ The reference implementation is `reference/channel-matrix` (an `m.room.redaction
 bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
 
+**Delete your stored copy.** `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd` tells you to
+delete your stored copy of that message (a cache, a log, a UI row). The flag is set for every message the coordinator
+intercepts as a `/secret` command, whether the store succeeded, was refused (`secret_refused`) or the install is
+unconfigured, and also when the coordinator's dedupe check is unavailable (`identity_unavailable`). It is also set on the
+reply to a duplicate delivery of a `/secret` message (a retry after a lost reply), so a re-stored copy is deleted too. It is
+never set for a `conversation_not_owned` refusal, and messages refused before interception (size limit, rate limit,
+verification failure) are unflagged. The frame is buffered and replayed, and the End carries the flag
+too because an End may be the only frame that carries it (the Start can fall out of the outbound buffer). To act on it:
+
+- **Flagged Start.** Delete the stored copy whose idempotency key matches the Start's, and remember that you handled this
+  turn (a bounded set of handled `turn_id`s; keep it past the End, because a flagged End can be replayed after a reconnect).
+- **Flagged End.** If you already handled that turn's Start, do nothing: a second delete would remove a different,
+  unrelated copy. Use the idempotency key from that turn's Start if you saw it, flagged or not. Only when you never saw the
+  turn's Start, delete the oldest stored copy in that conversation. The End has no idempotency key, so an adapter that only
+  sees the End can identify the stored message by conversation and arrival order only; that is the documented limit.
+- **Idempotent.** A frame replayed after a reconnect, or a turn for which you hold no stored copy (a stateless adapter, or
+  the copy is already gone), is a no-op, not an error, as is a flagged frame for a handled turn. Deliver the reply as usual.
+
+The flag is the reliable signal for your own stored copy. Redact stays live and best effort for the platform's visible
+message; the two are independent, so do both.
+
 ## 15. Transcript ownership and `History`
 
 **Retention.** Nothing here expires on its own. Transcripts, summaries, attachment links and the attachment blobs they reference
@@ -914,8 +944,8 @@ that keeps nothing durable (a pod with no volume) loses nothing by restarting; i
   other instances' conversations cannot be probed.
 - **Content.** User and assistant messages only (`role` is `"user"` or `"assistant"`). Tool calls and results, summaries and
   assistant steps that only called tools are never returned. `text` is what the user sent or was shown; `ts` is Unix milliseconds on
-  the coordinator's clock; `attachments` are the user's `AttachmentRef`s (fetch bytes from the blob listener as for any
-  attachment). `native_identity` is the sender's `Inbound.native_identity` exactly as you supplied it (empty for assistant messages,
+  the coordinator's clock; `attachments` are the user's `AttachmentRef`s, each carrying its sanitised `name` when it had one
+  (fetch bytes from the blob listener as for any attachment). `native_identity` is the sender's `Inbound.native_identity` exactly as you supplied it (empty for assistant messages,
   for turns no user message started, such as schedules, and for messages stored before this field existed). It is adapter-supplied
   and on an unverified channel not a proof of who wrote it.
   A `user` row with an empty `native_identity` is not necessarily typed by a user: it is a scheduler- or system-originated prompt

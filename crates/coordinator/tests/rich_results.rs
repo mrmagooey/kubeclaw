@@ -1362,3 +1362,21 @@ async fn a_token_cancelled_turn_stores_nothing_and_ends_once_without_attachments
     assert!(ends[0].rich.attachments.is_empty());
     assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));
 }
+
+#[tokio::test]
+async fn a_delivered_resource_file_carries_a_sanitised_name_on_its_outbound_ref() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (_alice, ctx) = setup(&pool, "t-name").await;
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "rich__show", json!({})),
+        done(),
+    ]));
+    let block = json!({"type": "resource", "annotations": {"audience": ["user"]},
+        "resource": {"uri": "file:///var/../Quarterly Report.pdf", "mimeType": "application/pdf", "blob": b64(b"%PDF-1.7 quarterly")}});
+    let deps = rich_deps(pool.clone(), llm, capability_with(json!([block]), false), sink.clone());
+    run(&deps, ctx).await;
+    let end = sink.last_end();
+    assert_eq!(end.rich.attachments.len(), 1);
+    assert_eq!(end.rich.attachments[0].name, "Quarterly Report.pdf");
+}

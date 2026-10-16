@@ -77,6 +77,10 @@ fn attachments_of(content: &serde_json::Value) -> Vec<AttachmentRef> {
             let sha256 = b["sha256"].as_str()?.to_string();
             Some(AttachmentRef {
                 uri: format!("blob:sha256:{sha256}"),
+                name: b["name"]
+                    .as_str()
+                    .and_then(crate::turn::rich::sanitise_attachment_name)
+                    .unwrap_or_default(),
                 mime: b["mime"].as_str().unwrap_or_default().to_string(),
                 size: b["size"].as_u64().unwrap_or_default(),
                 sha256,
@@ -173,6 +177,17 @@ pub async fn history(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn history_attachments_carry_the_stored_name() {
+        let content = json!([{"type":"text","text":"hi"},{"type":"kubeclaw_attachment","sha256":"ab","mime":"image/png","size":3,"name":"photo.png"}]);
+        let a = attachments_of(&content);
+        assert_eq!((a[0].sha256.as_str(), a[0].name.as_str()), ("ab", "photo.png"));
+        let no_name = attachments_of(&json!([{"type":"kubeclaw_attachment","sha256":"ab"}]));
+        assert_eq!(no_name[0].name, "");
+        let hostile = attachments_of(&json!([{"type":"kubeclaw_attachment","sha256":"ab","name":"../../etc/passwd"}]));
+        assert_eq!(hostile[0].name, "passwd");
+    }
 
     fn row(id: i64, role: &str, content: serde_json::Value) -> HistoryRow {
         HistoryRow {

@@ -244,6 +244,7 @@ pub fn rich_extras_for(f: &Features) -> (Vec<AttachmentRef>, Vec<Link>) {
             mime: "image/png".to_string(),
             size: 12,
             sha256: HARNESS_ATTACHMENT_SHA256.to_string(),
+            name: String::new(),
         }]
     } else {
         vec![]
@@ -494,6 +495,7 @@ fn reply_start(turn_id: &str, inb: &Inbound) -> OutboundStart {
         native_message_id: inb.native_message_id.clone(),
         origin: OutboundOrigin::OriginReply as i32,
         queued: false,
+        inbound_consumed_secret: false,
     }
 }
 
@@ -951,6 +953,7 @@ async fn handle_inbound(
                 }),
                 consulted_links: vec![],
                 conversation_ref: inb.conversation_ref.clone(),
+                inbound_consumed_secret: false,
             }))))
             .await;
         return false;
@@ -994,6 +997,7 @@ async fn handle_inbound(
                 }),
                 consulted_links: vec![],
                 conversation_ref: inb.conversation_ref.clone(),
+                inbound_consumed_secret: false,
             }))))
             .await;
         return false;
@@ -1057,6 +1061,7 @@ async fn handle_inbound(
             error: None,
             consulted_links,
             conversation_ref: inb.conversation_ref.clone(),
+            inbound_consumed_secret: false,
         }))))
         .await
         .is_ok();

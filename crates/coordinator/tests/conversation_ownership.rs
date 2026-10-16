@@ -636,10 +636,30 @@ async fn non_owner_secret_is_refused_before_interception() {
         "/secret set GITHUB_TOKEN=ghp_xxx",
     );
     sec.native_message_id = "native-1".into();
-    let e = send_inbound_and_await_end(&tx, &mut stream, sec)
-        .await
-        .error
-        .expect("refused");
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(sec)),
+    })
+    .await
+    .unwrap();
+    let (mut start_flag, mut end) = (None, None);
+    while end.is_none() {
+        let m = tokio::time::timeout(Duration::from_secs(10), stream.message())
+            .await
+            .expect("no OutboundEnd within 10 s")
+            .expect("stream error")
+            .expect("stream ended");
+        match m.payload {
+            Some(coordinator_msg::Payload::OutboundStart(s)) => {
+                start_flag = Some(s.inbound_consumed_secret)
+            }
+            Some(coordinator_msg::Payload::OutboundEnd(e)) => end = Some(e),
+            _ => {}
+        }
+    }
+    let end = end.unwrap();
+    assert_eq!(start_flag, Some(false), "a refused-before-interception Start is not flagged");
+    assert!(!end.inbound_consumed_secret, "nor is its End");
+    let e = end.error.expect("refused");
     assert_eq!(e.code, "conversation_not_owned");
     let metas: i64 = sqlx::query_scalar("SELECT count(*) FROM secret_meta")
         .fetch_one(&pool)

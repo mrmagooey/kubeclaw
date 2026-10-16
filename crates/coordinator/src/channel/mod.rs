@@ -1585,11 +1585,16 @@ async fn handle_inbound_body(
             // Sequenced, after record_seen on the message's own key (a duplicate delivery gets Start + End `duplicate_delivery`).
             match record_seen(&deps, &instance_id, &attempt.idem).await {
                 Seen::Duplicate => {
+                    // #67 (ruling): a duplicate is still a /secret message (interception precedes dedupe); a retried
+                    // delivery may have re-stored the text, so it must be deleted too.
+                    sink.mark_consumed_secret(&turn_id);
                     respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
                         .await;
                     return;
                 }
                 Seen::Failed => {
+                    // #67: intercepted as /secret all the same; the adapter's stored copy holds the attempted secret.
+                    sink.mark_consumed_secret(&turn_id);
                     respond(
                         &sink,
                         &instance_id,
@@ -1604,7 +1609,11 @@ async fn handle_inbound_body(
                     .await;
                     return;
                 }
-                Seen::Proceed => {}
+                Seen::Proceed => {
+                    // #67 (D36): the adapter's stored copy of this message holds the attempted secret whether the
+                    // store succeeds, is refused (`secret_refused`) or the install is unconfigured.
+                    sink.mark_consumed_secret(&turn_id);
+                }
             }
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
             let declared = sink.redaction_declared(&instance_id);

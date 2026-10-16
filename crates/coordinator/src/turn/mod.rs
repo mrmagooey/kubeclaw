@@ -159,6 +159,10 @@ async fn finish_turn(
     state: rich::TurnRichState,
 ) -> anyhow::Result<TurnOutput> {
     let (blobs, links) = state.into_parts();
+    let names: HashMap<String, String> = blobs
+        .iter()
+        .filter_map(|b| Some((b.sha256.clone(), b.name.clone()?)))
+        .collect();
     let new: Vec<kubeclaw_store::attachment::NewOutboundBlob<'_>> = blobs
         .iter()
         .map(|b| kubeclaw_store::attachment::NewOutboundBlob {
@@ -211,6 +215,7 @@ async fn finish_turn(
                 .iter()
                 .map(|r| AttachmentRef {
                     uri: format!("blob:sha256:{}", r.sha256),
+                    name: names.get(&r.sha256).cloned().unwrap_or_default(),
                     mime: r.mime.clone(),
                     size: r.size as u64,
                     sha256: r.sha256.clone(),
@@ -219,6 +224,35 @@ async fn finish_turn(
             consulted_links,
         },
     })
+}
+
+/// The `kubeclaw_attachment` reference block stored in a user message. The name is
+/// per-message (never on the content-addressed blob) and absent when there is none.
+pub(crate) fn attachment_block(
+    blob: &kubeclaw_store::attachment::BlobRow,
+    name: Option<&str>,
+) -> serde_json::Value {
+    let mut block = serde_json::json!({
+        "type": "kubeclaw_attachment", "sha256": blob.sha256, "mime": blob.mime, "size": blob.size,
+    });
+    if let Some(n) = name {
+        block["name"] = serde_json::json!(n);
+    }
+    block
+}
+
+/// Sanitised wire names keyed by sha256; the first name for a repeated sha wins (as outbound `add_delivery`).
+pub(crate) fn inbound_names(attachments: &[AttachmentRef]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for a in attachments {
+        let Some(sha) = a.uri.strip_prefix("blob:sha256:") else {
+            continue;
+        };
+        if let Some(n) = rich::sanitise_attachment_name(&a.name) {
+            names.entry(sha.to_string()).or_insert(n);
+        }
+    }
+    names
 }
 
 pub struct TurnDeps {
@@ -1164,6 +1198,8 @@ async fn run_turn_body(
     // `AttachmentRef` cannot override the stored row: `fetch_owned_blob`
     // is looked up by `sha256` alone, and every value used from here on
     // (`owned_blobs`) is the DATABASE's row, not the inbound's claim.
+    // D31/D32: advisory wire names, sanitised, keyed by sha256 (the stored blob row, not the wire, stays authoritative).
+    let names = inbound_names(&attachments);
     let mut owned_blobs: Vec<kubeclaw_store::attachment::BlobRow> =
         Vec::with_capacity(attachments.len());
     for a in &attachments {
@@ -1290,12 +1326,10 @@ async fn run_turn_body(
                 blocks.push(serde_json::json!({"type": "text", "text": text}));
             }
             for blob in &owned_blobs {
-                blocks.push(serde_json::json!({
-                    "type": "kubeclaw_attachment",
-                    "sha256": blob.sha256,
-                    "mime": blob.mime,
-                    "size": blob.size,
-                }));
+                blocks.push(attachment_block(
+                    blob,
+                    names.get(&blob.sha256).map(String::as_str),
+                ));
             }
             let shas: Vec<String> = owned_blobs.iter().map(|b| b.sha256.clone()).collect();
             let id = kubeclaw_store::conversation::append_user_message_with_attachments(
@@ -2703,5 +2737,37 @@ mod end_path_tests {
             TOOL_CALL_INTERRUPTED_MESSAGE,
             "tool call interrupted before completing (the turn was cancelled or timed out)"
         );
+    }
+}
+
+#[cfg(test)]
+mod attachment_block_tests {
+    use super::{attachment_block, inbound_names, AttachmentRef};
+
+    #[test]
+    fn a_repeated_sha_keeps_its_first_sanitised_name() {
+        let r = |n: &str| AttachmentRef {
+            uri: "blob:sha256:ab".into(),
+            name: n.into(),
+            mime: String::new(),
+            size: 0,
+            sha256: "ab".into(),
+        };
+        let names = inbound_names(&[r("\u{0}"), r("first.png"), r("../second.png")]);
+        assert_eq!(names["ab"], "first.png");
+    }
+
+    #[test]
+    fn the_attachment_block_carries_a_name_only_when_there_is_one() {
+        let blob = kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "c".into(),
+            sha256: "ab".into(),
+            mime: "image/png".into(),
+            size: 3,
+        };
+        let with = attachment_block(&blob, Some("photo.png"));
+        assert_eq!(with["name"], "photo.png");
+        assert_eq!(with["type"], "kubeclaw_attachment");
+        assert!(attachment_block(&blob, None).get("name").is_none());
     }
 }

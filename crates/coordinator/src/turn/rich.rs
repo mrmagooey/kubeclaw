@@ -9,6 +9,7 @@
 //! fixed placeholder, never delivered and never echoed. No placeholder
 //! contains tool-supplied text, except the validated `uri` in `[link: …]`.
 
+use unicode_normalization::UnicodeNormalization;
 use std::collections::{BTreeSet, HashMap};
 
 use base64::Engine;
@@ -60,6 +61,8 @@ pub struct OutboundBlob {
     pub sha256: String,
     pub mime: String,
     pub bytes: Vec<u8>,
+    /// Sanitised file name from the MCP content (resource uri basename), if any.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +97,8 @@ pub struct TurnRichState {
     model_image_bytes: usize,
     model_image_count: usize,
     links: Vec<ConsultedLink>,
+    /// Name of the resource block being normalised; consumed by the next delivery, cleared after the block.
+    name_hint: Option<String>,
 }
 
 impl TurnRichState {
@@ -114,6 +119,7 @@ impl TurnRichState {
     /// `false` = refused by a cap (state unchanged). A repeat of bytes already
     /// queued this turn is `true` and queues nothing (R13).
     fn add_delivery(&mut self, mime: &str, bytes: &[u8]) -> bool {
+        let name = self.name_hint.take();
         let sha256 = format!("{:x}", Sha256::digest(bytes));
         if self.deliveries.iter().any(|d| d.sha256 == sha256) {
             return true;
@@ -128,6 +134,7 @@ impl TurnRichState {
             sha256,
             mime: mime.to_string(),
             bytes: bytes.to_vec(),
+            name,
         });
         true
     }
@@ -352,6 +359,26 @@ fn is_format_char(c: char) -> bool {
         | 0xE0001 | 0xE0020..=0xE007F)
 }
 
+pub const MAX_ATTACHMENT_NAME_CHARS: usize = 200;
+
+/// The ONE attachment-name sanitiser (D32), used for an inbound wire name and for every tool-produced outbound name. It is
+/// defence in depth: the guide still tells adapters to sanitise again before using a name on disk.
+pub fn sanitise_attachment_name(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c) && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .nfc()
+        .collect();
+    let capped: String = cleaned.trim().chars().take(MAX_ATTACHMENT_NAME_CHARS).collect();
+    let name = capped.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 /// Spec R10. No `url` crate: scheme, shape and authority only. Any control,
 /// whitespace or Unicode format character rejects the URI.
 pub fn valid_link_uri(u: &str) -> bool {
@@ -479,9 +506,21 @@ fn binary_block(
 }
 
 fn resource_block(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -> String {
+    let out = resource_block_inner(block, cx, state);
+    // A hint must never leak onto a later block.
+    state.name_hint = None;
+    out
+}
+
+fn resource_block_inner(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -> String {
     let Some(res) = block.get("resource").filter(|r| r.is_object()) else {
         return UNSUPPORTED_BLOCK_TEXT.to_string();
     };
+    state.name_hint = res
+        .get("uri")
+        .and_then(Value::as_str)
+        .map(|u| u.split(['?', '#']).next().unwrap_or(u))
+        .and_then(sanitise_attachment_name);
     let aud = audience_of(block);
     let mime = res.get("mimeType").and_then(Value::as_str);
     if let Some(blob) = res.get("blob").and_then(Value::as_str) {
@@ -618,6 +657,76 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn named_pdf(uri: &str, tail: &str) -> Value {
+        json!({"type": "resource", "annotations": {"audience": ["user"]},
+               "resource": {"uri": uri, "mimeType": "application/pdf", "blob": b64(format!("%PDF-1.7 {tail}").as_bytes())}})
+    }
+
+    #[test]
+    fn a_delivered_resource_blob_carries_a_sanitised_name_from_its_uri() {
+        let (_n, s) = norm(&res(vec![named_pdf("file:///tmp/out/../report.pdf?x=1#frag", "a")]));
+        assert_eq!(s.deliveries()[0].name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn a_hostile_tool_produced_name_is_sanitised() {
+        let (_n, s) = norm(&res(vec![named_pdf("file:///x/..%2F..%2Fetc%2Fpasswd\\..\\evil\u{202e}fdp.pdf", "h")]));
+        assert_eq!(s.deliveries()[0].name.as_deref(), Some("evilfdp.pdf"));
+    }
+
+    #[test]
+    fn unnameable_and_image_blocks_have_no_name_a_hint_never_leaks_and_a_repeat_keeps_the_first_name() {
+        let (_n, s) = norm(&res(vec![
+            named_pdf("file:///a/", "empty-last-segment"),
+            bin("image", "image/png", PNG, Some(json!(["user"]))),
+            named_pdf("file:///x/first.pdf", "same"),
+            named_pdf("file:///y/second.pdf", "same"),
+        ]));
+        let names: Vec<Option<&str>> = s.deliveries().iter().map(|d| d.name.as_deref()).collect();
+        assert_eq!(names, vec![None, None, Some("first.pdf")]);
+        let hidden = json!({"type": "resource", "resource": {"uri": "file:///z/hidden.pdf", "mimeType": "application/pdf", "blob": b64(b"%PDF-1.7 h")}});
+        let (_n2, s2) = norm(&res(vec![hidden, bin("image", "image/png", PNG, Some(json!(["user"])))]));
+        assert_eq!(s2.deliveries()[0].name, None, "the model-only resource's hint did not leak onto the image");
+    }
+
+    #[test]
+    fn sanitise_attachment_name_table() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("report.pdf", Some("report.pdf")),
+            ("../../etc/passwd", Some("passwd")),
+            ("C:\\x\\y.txt", Some("y.txt")),
+            ("a/b\\c.txt", Some("c.txt")),
+            ("evil\u{202e}fdp.exe", Some("evilfdp.exe")),
+            ("zero\u{200b}width.txt", Some("zerowidth.txt")),
+            ("line\nbreak\t.txt", Some("linebreak.txt")),
+            ("sep\u{2028}arator.txt", Some("separator.txt")),
+            ("e\u{301}.txt", Some("\u{e9}.txt")), // NFC
+            ("  padded.txt  ", Some("padded.txt")),
+            ("", None),
+            ("   ", None),
+            ("dir/", None),
+            (".", None),
+            ("..", None),
+            ("\u{0}\u{1}", None),
+            ("\u{202e}\u{200b}", None),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(sanitise_attachment_name(raw).as_deref(), *want, "{raw:?}");
+        }
+        let long = "a".repeat(500);
+        assert_eq!(sanitise_attachment_name(&long).unwrap().chars().count(), MAX_ATTACHMENT_NAME_CHARS);
+        let multibyte = "\u{e9}".repeat(201);
+        assert_eq!(sanitise_attachment_name(&multibyte).unwrap().chars().count(), MAX_ATTACHMENT_NAME_CHARS, "capped by chars, never mid-codepoint");
+    }
+
+    #[test]
+    fn sanitising_twice_changes_nothing() {
+        for raw in ["../../etc/passwd", "e\u{301}.txt", "a b.txt"] {
+            let once = sanitise_attachment_name(raw).unwrap();
+            assert_eq!(sanitise_attachment_name(&once).as_deref(), Some(once.as_str()));
+        }
+    }
 
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
 
