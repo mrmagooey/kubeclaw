@@ -321,6 +321,7 @@ async fn upload_attachment(
         mime: json["mime"].as_str().unwrap_or_default().to_string(),
         size: json["size"].as_u64().unwrap_or(0),
         sha256: json["sha256"].as_str().unwrap_or_default().to_string(),
+        name: String::new(),
     })
 }
 
@@ -2320,6 +2321,7 @@ mod tests {
     fn att() -> AttachmentRef {
         AttachmentRef {
             uri: format!("blob:sha256:{}", "a".repeat(64)),
+            name: String::new(),
             mime: "image/png".into(),
             size: 70,
             sha256: "a".repeat(64),
@@ -2371,6 +2373,7 @@ mod tests {
                         title: "S".into(),
                     }],
                     conversation_ref: String::new(),
+                    inbound_consumed_secret: false,
                 },
             )),
         };
@@ -2545,6 +2548,7 @@ mod tests {
                     error: None,
                     consulted_links: vec![],
                     conversation_ref: String::new(),
+                    inbound_consumed_secret: false,
                 },
             )),
         }

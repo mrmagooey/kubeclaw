@@ -211,6 +211,7 @@ async fn finish_turn(
                 .iter()
                 .map(|r| AttachmentRef {
                     uri: format!("blob:sha256:{}", r.sha256),
+                    name: String::new(),
                     mime: r.mime.clone(),
                     size: r.size as u64,
                     sha256: r.sha256.clone(),

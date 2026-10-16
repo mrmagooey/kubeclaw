@@ -1032,6 +1032,7 @@ async fn a_message_with_attachments_is_refused() {
     );
     fixture.inbound.attachments = vec![kubeclaw_proto::channel::AttachmentRef {
         uri: "blob:sha256:deadbeef".to_string(),
+        name: String::new(),
         mime: "image/png".to_string(),
         size: 1,
         sha256: "deadbeef".to_string(),

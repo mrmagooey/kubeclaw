@@ -131,6 +131,7 @@ fn outbound_end_with_links_and_attachments_survives_a_roundtrip() {
             text: "done".into(),
             attachments: vec![AttachmentRef {
                 uri: format!("blob:sha256:{}", "ab".repeat(32)),
+                name: String::new(),
                 mime: "image/png".into(),
                 size: 70,
                 sha256: "ab".repeat(32),
@@ -147,6 +148,7 @@ fn outbound_end_with_links_and_attachments_survives_a_roundtrip() {
                 },
             ],
             conversation_ref: "conv-9".into(),
+            inbound_consumed_secret: false,
         })),
     };
     let back = CoordinatorMsg::decode(&msg.encode_to_vec()[..]).expect("decode");
@@ -472,6 +474,7 @@ fn outbound_start_correlation_fields_survive_a_roundtrip_and_default_to_zero() {
             native_message_id: "$e".into(),
             origin: OutboundOrigin::OriginReply as i32,
             queued: true,
+            inbound_consumed_secret: false,
         })),
     };
     assert_eq!(
@@ -551,4 +554,21 @@ fn presence_carries_turn_id_and_features_carry_presence_and_unknown_fields_are_t
     // an old peer's Presence (fields 1-2 only) decodes with an empty turn_id
     let old = [0x0a, 0x01, b'c', 0x10, 0x01];
     assert_eq!(Presence::decode(&old[..]).unwrap().turn_id, "");
+}
+
+#[test]
+fn s5_fields_roundtrip_and_old_peers_decode_them_as_empty_or_false() {
+    let a = AttachmentRef { uri: "blob:sha256:ab".into(), mime: "image/png".into(), size: 3, sha256: "ab".into(), name: "photo.png".into() };
+    assert_eq!(AttachmentRef::decode(&a.encode_to_vec()[..]).unwrap(), a);
+    let s = OutboundStart { turn_id: "t".into(), inbound_consumed_secret: true, ..Default::default() };
+    assert!(OutboundStart::decode(&s.encode_to_vec()[..]).unwrap().inbound_consumed_secret);
+    let e = OutboundEnd { turn_id: "t".into(), inbound_consumed_secret: true, ..Default::default() };
+    assert!(OutboundEnd::decode(&e.encode_to_vec()[..]).unwrap().inbound_consumed_secret);
+    // an older peer's AttachmentRef (fields 1-4) decodes with an empty name
+    let old = AttachmentRef { uri: "u".into(), mime: "m".into(), size: 1, sha256: "s".into(), ..Default::default() };
+    let mut bytes = old.encode_to_vec();
+    assert_eq!(AttachmentRef::decode(&bytes[..]).unwrap().name, "");
+    // unknown trailing field is tolerated
+    bytes.extend_from_slice(&[0x48, 0x01]);
+    assert!(AttachmentRef::decode(&bytes[..]).is_ok());
 }

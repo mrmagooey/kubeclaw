@@ -89,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
                 native_identity: "U1".to_string(),
                 attachments: vec![AttachmentRef {
                     uri: "blob:sha256:aa".to_string(),
+                    name: String::new(),
                     mime: "text/plain".to_string(),
                     size: 1,
                     sha256: "aa".to_string(),

@@ -33,6 +33,7 @@ fn rich() -> OutboundRich {
     OutboundRich {
         attachments: vec![AttachmentRef {
             uri: format!("blob:sha256:{}", "a".repeat(64)),
+            name: String::new(),
             mime: "image/png".into(),
             size: 3,
             sha256: "a".repeat(64),

@@ -77,6 +77,7 @@ fn attachments_of(content: &serde_json::Value) -> Vec<AttachmentRef> {
             let sha256 = b["sha256"].as_str()?.to_string();
             Some(AttachmentRef {
                 uri: format!("blob:sha256:{sha256}"),
+                name: String::new(),
                 mime: b["mime"].as_str().unwrap_or_default().to_string(),
                 size: b["size"].as_u64().unwrap_or_default(),
                 sha256,

@@ -9,6 +9,7 @@
 //! fixed placeholder, never delivered and never echoed. No placeholder
 //! contains tool-supplied text, except the validated `uri` in `[link: …]`.
 
+use unicode_normalization::UnicodeNormalization;
 use std::collections::{BTreeSet, HashMap};
 
 use base64::Engine;
@@ -352,6 +353,26 @@ fn is_format_char(c: char) -> bool {
         | 0xE0001 | 0xE0020..=0xE007F)
 }
 
+pub const MAX_ATTACHMENT_NAME_CHARS: usize = 200;
+
+/// The ONE attachment-name sanitiser (D32), used for an inbound wire name and for every tool-produced outbound name. It is
+/// defence in depth: the guide still tells adapters to sanitise again before using a name on disk.
+pub fn sanitise_attachment_name(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c) && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .nfc()
+        .collect();
+    let capped: String = cleaned.trim().chars().take(MAX_ATTACHMENT_NAME_CHARS).collect();
+    let name = capped.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 /// Spec R10. No `url` crate: scheme, shape and authority only. Any control,
 /// whitespace or Unicode format character rejects the URI.
 pub fn valid_link_uri(u: &str) -> bool {
@@ -618,6 +639,44 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sanitise_attachment_name_table() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("report.pdf", Some("report.pdf")),
+            ("../../etc/passwd", Some("passwd")),
+            ("C:\\x\\y.txt", Some("y.txt")),
+            ("a/b\\c.txt", Some("c.txt")),
+            ("evil\u{202e}fdp.exe", Some("evilfdp.exe")),
+            ("zero\u{200b}width.txt", Some("zerowidth.txt")),
+            ("line\nbreak\t.txt", Some("linebreak.txt")),
+            ("sep\u{2028}arator.txt", Some("separator.txt")),
+            ("e\u{301}.txt", Some("\u{e9}.txt")), // NFC
+            ("  padded.txt  ", Some("padded.txt")),
+            ("", None),
+            ("   ", None),
+            ("dir/", None),
+            (".", None),
+            ("..", None),
+            ("\u{0}\u{1}", None),
+            ("\u{202e}\u{200b}", None),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(sanitise_attachment_name(raw).as_deref(), *want, "{raw:?}");
+        }
+        let long = "a".repeat(500);
+        assert_eq!(sanitise_attachment_name(&long).unwrap().chars().count(), MAX_ATTACHMENT_NAME_CHARS);
+        let multibyte = "\u{e9}".repeat(201);
+        assert_eq!(sanitise_attachment_name(&multibyte).unwrap().chars().count(), MAX_ATTACHMENT_NAME_CHARS, "capped by chars, never mid-codepoint");
+    }
+
+    #[test]
+    fn sanitising_twice_changes_nothing() {
+        for raw in ["../../etc/passwd", "e\u{301}.txt", "a b.txt"] {
+            let once = sanitise_attachment_name(raw).unwrap();
+            assert_eq!(sanitise_attachment_name(&once).as_deref(), Some(once.as_str()));
+        }
+    }
 
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
 

@@ -170,6 +170,7 @@ impl OutboundSink for RegistryOutboundSink {
                     idempotency_key: meta.idempotency_key,
                     native_message_id: meta.native_message_id,
                     origin: meta.origin as i32,
+                    inbound_consumed_secret: false,
                     queued: meta.queued,
                 },
             );
@@ -346,6 +347,7 @@ impl RegistryOutboundSink {
                 attachments,
                 error,
                 consulted_links,
+                inbound_consumed_secret: false,
                 conversation_ref,
             },
         )
@@ -553,12 +555,14 @@ mod tests {
             attachments: vec![
                 AttachmentRef {
                     uri: format!("blob:sha256:{}", "a".repeat(64)),
+                    name: String::new(),
                     mime: "image/png".into(),
                     size: 3,
                     sha256: "a".repeat(64),
                 },
                 AttachmentRef {
                     uri: format!("blob:sha256:{}", "b".repeat(64)),
+                    name: String::new(),
                     mime: "text/plain".into(),
                     size: 5,
                     sha256: "b".repeat(64),
