@@ -500,7 +500,7 @@ async fn handle_connection_body(
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
 ) {
-    let (instance_id, cancel, verified_hash) = match inbound.next().await {
+    let (instance_id, cancel, verified_hash, session_id) = match inbound.next().await {
         Some(Ok(ChannelMsg {
             payload: Some(ChannelPayload::Register(register)),
         })) => {
@@ -575,13 +575,13 @@ async fn handle_connection_body(
             // A peer that already hung up is not an error here: it still attaches, then its
             // session ends on the next read, exactly as before `Registered` existed.
             let _ = tx.send(Ok(registered)).await;
-            let token = registry.attach(
+            let (token, session_id) = registry.attach_session(
                 register.instance_id.clone(),
                 features,
                 tx.clone(),
                 verified_hash.clone(),
             );
-            (register.instance_id, token, verified_hash)
+            (register.instance_id, token, verified_hash, session_id)
         }
         _ => {
             // Not a bare `return`: that would drop `tx` and close the stream with an `Ok`
@@ -706,6 +706,7 @@ async fn handle_connection_body(
                                     instance_id: instance_id.clone(),
                                     verified_hash: verified_hash.clone(),
                                     secret_chat: secret_chat.clone(),
+                                    session_id,
                                 },
                                 inbound_msg,
                                 slot,
@@ -748,6 +749,8 @@ struct Origin {
     instance_id: String,
     verified_hash: String,
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    /// The registry session this Inbound arrived on; its turn's replies are pinned to it (S6, #54).
+    session_id: registry::SessionId,
 }
 
 /// What `verify_inbound` proved about an `Inbound`.
@@ -1388,6 +1391,7 @@ async fn handle_inbound(
         &turn_id,
         sink::StartMeta::reply(&inbound.idempotency_key, &inbound.native_message_id),
     );
+    sink.pin_turn(&turn_id, origin.session_id);
 
     let result = AssertUnwindSafe(handle_inbound_body(
         deps,
@@ -1438,6 +1442,7 @@ async fn handle_inbound_body(
         instance_id,
         verified_hash,
         secret_chat,
+        session_id: _,
     } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
@@ -1616,9 +1621,9 @@ async fn handle_inbound_body(
                 }
             }
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
-            let declared = sink.redaction_declared(&instance_id);
+            let declared = sink.redaction_declared_for_turn(&turn_id, &instance_id);
             if let Some(native_id) = attempt.native_message_id() {
-                let _ = sink.send_redact(&instance_id, &conversation_ref, native_id);
+                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id);
             }
             let reply = crate::secrets::chat::handle_attempt(
                 secret_chat.as_deref(),

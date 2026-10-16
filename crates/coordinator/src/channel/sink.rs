@@ -16,7 +16,7 @@ use kubeclaw_proto::channel::{
     Error as WireError, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
 };
 
-use super::registry::{ConnectionRegistry, RouteOutcome};
+use super::registry::{ConnectionRegistry, RouteOutcome, SessionId};
 use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
 
 /// The correlation fields of one turn's `OutboundStart` (everything but turn id and conversation ref).
@@ -60,6 +60,9 @@ pub struct RegistryOutboundSink {
     turn_conversations: Mutex<HashMap<String, String>>,
     /// Turns answering an Inbound intercepted as `/secret`; read by `send_start` and `finish`.
     consumed: Mutex<HashSet<String>>,
+    /// Per-turn originating session (S6, #54), set by the Inbound path. A turn with none recorded (scheduled, task delivery,
+    /// follow-up) follows the instance's current session. Released by `forget_turn`, which `finish` calls.
+    turn_sessions: Mutex<HashMap<String, SessionId>>,
 }
 
 impl RegistryOutboundSink {
@@ -70,6 +73,7 @@ impl RegistryOutboundSink {
             start_meta: Mutex::new(HashMap::new()),
             turn_conversations: Mutex::new(HashMap::new()),
             consumed: Mutex::new(Default::default()),
+            turn_sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -104,45 +108,45 @@ impl RegistryOutboundSink {
         self.start_meta.lock().unwrap().remove(turn_id);
         self.turn_conversations.lock().unwrap().remove(turn_id);
         self.consumed.lock().unwrap().remove(turn_id);
+        self.turn_sessions.lock().unwrap().remove(turn_id);
+    }
+
+    fn target_of(&self, turn_id: &str) -> Option<SessionId> {
+        self.turn_sessions.lock().unwrap().get(turn_id).copied()
+    }
+
+    /// Did the session this turn is pinned to (else the instance's current features) declare `Features.redaction`?
+    pub fn redaction_declared_for_turn(&self, turn_id: &str, instance_id: &str) -> bool {
+        self.registry
+            .features_for(instance_id, self.target_of(turn_id))
+            .map(|f| f.redaction)
+            .unwrap_or(false)
     }
 
     fn instance_for(&self, turn_id: &str) -> Option<String> {
         self.turn_instances.lock().unwrap().get(turn_id).cloned()
     }
 
-    /// Did this instance's adapter declare `Features.redaction`? No recorded features means not declared.
-    pub fn redaction_declared(&self, instance_id: &str) -> bool {
-        self.registry
-            .features(instance_id)
-            .map(|f| f.redaction)
-            .unwrap_or(false)
-    }
-
-    /// Did this instance's adapter declare `Features.presence`? No recorded features means not declared.
-    pub fn presence_declared(&self, instance_id: &str) -> bool {
-        self.registry
-            .features(instance_id)
-            .map(|f| f.presence)
-            .unwrap_or(false)
-    }
-
-    /// Best-effort `Redact` of the message a `/secret` command arrived in. Declared-only (an adapter that did not declare the
-    /// feature never receives the frame). The caller ignores the outcome: redaction never gates storage.
+    /// Best-effort `Redact` of the message a `/secret` command arrived in, to the turn's pinned session. Declared-only (an
+    /// adapter that did not declare the feature never receives the frame). The caller ignores the outcome: redaction never
+    /// gates storage.
     pub fn send_redact(
         &self,
+        turn_id: &str,
         instance_id: &str,
         conversation_ref: &str,
         native_message_id: &str,
     ) -> RouteOutcome {
-        if !self.redaction_declared(instance_id) {
+        if !self.redaction_declared_for_turn(turn_id, instance_id) {
             return RouteOutcome::Dropped;
         }
-        self.registry.route_redact(
+        self.registry.route_redact_to(
             instance_id,
             Redact {
                 conversation_ref: conversation_ref.to_string(),
                 native_message_id: native_message_id.to_string(),
             },
+            self.target_of(turn_id),
         )
     }
 }
@@ -157,6 +161,13 @@ impl OutboundSink for RegistryOutboundSink {
             .lock()
             .unwrap()
             .insert(turn_id.to_string(), instance_id.to_string());
+    }
+
+    fn pin_turn(&self, turn_id: &str, session: SessionId) {
+        self.turn_sessions
+            .lock()
+            .unwrap()
+            .insert(turn_id.to_string(), session);
     }
 
     fn has_session(&self, instance_id: &str) -> bool {
@@ -176,7 +187,7 @@ impl OutboundSink for RegistryOutboundSink {
                 .get(turn_id)
                 .cloned()
                 .unwrap_or_else(StartMeta::unsolicited);
-            self.registry.route_start(
+            self.registry.route_start_to(
                 &instance_id,
                 OutboundStart {
                     turn_id: turn_id.to_string(),
@@ -187,21 +198,30 @@ impl OutboundSink for RegistryOutboundSink {
                     inbound_consumed_secret: self.is_consumed_secret(turn_id),
                     queued: meta.queued,
                 },
+                self.target_of(turn_id),
             );
         }
         Ok(())
     }
 
     fn presence_enabled(&self, turn_id: &str) -> bool {
-        self.instance_for(turn_id)
-            .is_some_and(|i| self.presence_declared(&i))
+        self.instance_for(turn_id).is_some_and(|i| {
+            self.registry
+                .features_for(&i, self.target_of(turn_id))
+                .is_some_and(|f| f.presence)
+        })
     }
 
     async fn send_presence(&self, turn_id: &str, typing: bool) -> anyhow::Result<()> {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return Ok(());
         };
-        if !self.presence_declared(&instance_id) {
+        let target = self.target_of(turn_id);
+        if !self
+            .registry
+            .features_for(&instance_id, target)
+            .is_some_and(|f| f.presence)
+        {
             return Ok(());
         }
         let conversation_ref = self
@@ -211,13 +231,14 @@ impl OutboundSink for RegistryOutboundSink {
             .get(turn_id)
             .cloned()
             .unwrap_or_default();
-        self.registry.route_presence(
+        self.registry.route_presence_to(
             &instance_id,
             kubeclaw_proto::channel::Presence {
                 conversation_ref,
                 typing,
                 turn_id: turn_id.to_string(),
             },
+            target,
         );
         Ok(())
     }
@@ -238,9 +259,10 @@ impl OutboundSink for RegistryOutboundSink {
             // `ConnectionRegistry` recorded what every channel negotiated
             // and then no code ever asked. That is exactly how this stayed
             // dead through M2a while looking implemented.
+            let target = self.target_of(turn_id);
             let streams = self
                 .registry
-                .features(&instance_id)
+                .features_for(&instance_id, target)
                 .map(|f| f.streaming)
                 // An instance we have no features for is one we never saw a
                 // `Register` from. Defaulting to "stream" matches the
@@ -250,12 +272,13 @@ impl OutboundSink for RegistryOutboundSink {
             if !streams {
                 return Ok(());
             }
-            self.registry.route_chunk(
+            self.registry.route_chunk_to(
                 &instance_id,
                 OutboundChunk {
                     turn_id: turn_id.to_string(),
                     text_delta: text_delta.to_string(),
                 },
+                target,
             );
         }
         Ok(())
@@ -322,6 +345,8 @@ impl RegistryOutboundSink {
             .cloned()
             .unwrap_or_default();
         let consumed_secret = self.is_consumed_secret(turn_id);
+        // read BEFORE `forget_turn` releases the pin
+        let target = self.target_of(turn_id);
         self.forget_turn(turn_id);
         let Some(instance_id) = instance_id else {
             // Never bound (e.g. `bind_turn` was never called for this
@@ -340,7 +365,10 @@ impl RegistryOutboundSink {
         // Spec §6.3 / R8: the ONE place declared Features decide what extras a
         // channel receives. No recorded features == none declared (fail closed;
         // `send_chunk`'s legacy default is deliberately not shared).
-        let features = self.registry.features(&instance_id).unwrap_or_default();
+        let features = self
+            .registry
+            .features_for(&instance_id, target)
+            .unwrap_or_default();
         let (attachments, text) = match (rich.attachments.is_empty(), features.attachments) {
             (true, _) => (vec![], text.to_string()),
             (false, true) => (rich.attachments, text.to_string()),
@@ -354,7 +382,7 @@ impl RegistryOutboundSink {
         } else {
             vec![]
         };
-        self.registry.route_end(
+        self.registry.route_end_to(
             &instance_id,
             OutboundEnd {
                 turn_id: turn_id.to_string(),
@@ -365,6 +393,7 @@ impl RegistryOutboundSink {
                 inbound_consumed_secret: consumed_secret,
                 conversation_ref,
             },
+            target,
         )
     }
 }
@@ -876,11 +905,11 @@ mod tests {
         );
         registry.attach("no".to_string(), features(), tx_no, "h2".to_string());
         let sink = RegistryOutboundSink::new(registry);
-        assert!(sink.redaction_declared("yes"));
-        assert!(!sink.redaction_declared("no"));
-        assert!(!sink.redaction_declared("never-registered"));
+        assert!(sink.redaction_declared_for_turn("t", "yes"));
+        assert!(!sink.redaction_declared_for_turn("t", "no"));
+        assert!(!sink.redaction_declared_for_turn("t", "never-registered"));
         assert_eq!(
-            sink.send_redact("yes", "conv", "evt-1"),
+            sink.send_redact("t", "yes", "conv", "evt-1"),
             RouteOutcome::Delivered
         );
         assert!(matches!(
@@ -888,9 +917,156 @@ mod tests {
             Some(CoordinatorPayload::Redact(r)) if r.native_message_id == "evt-1" && r.conversation_ref == "conv"
         ));
         assert_eq!(
-            sink.send_redact("no", "conv", "evt-2"),
+            sink.send_redact("t", "no", "conv", "evt-2"),
             RouteOutcome::Dropped
         );
         assert!(rx_no.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_turn_is_routed_to_its_session_gated_by_that_sessions_features_and_an_unpinned_one_to_the_current(
+    ) {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (_ta, a) = registry.attach_session(
+            "chan".into(),
+            Features {
+                presence: true,
+                ..features()
+            },
+            tx_a,
+            "h".into(),
+        );
+        let (_tb, _b) = registry.attach_session("chan".into(), features(), tx_b, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("pinned", "chan");
+        sink.pin_turn("pinned", a);
+        sink.send_start("pinned", "conv").await.unwrap();
+        assert!(sink.presence_enabled("pinned"), "A declared presence");
+        sink.send_presence("pinned", true).await.unwrap();
+        sink.send_chunk("pinned", "hi").await.unwrap();
+        sink.send_end("pinned", "done", None, OutboundRich::default())
+            .await
+            .unwrap();
+        let kinds: Vec<&str> = std::iter::from_fn(|| rx_a.try_recv().ok())
+            .map(|m| match m.unwrap().payload {
+                Some(CoordinatorPayload::OutboundStart(_)) => "start",
+                Some(CoordinatorPayload::Presence(_)) => "presence",
+                Some(CoordinatorPayload::OutboundChunk(_)) => "chunk",
+                Some(CoordinatorPayload::OutboundEnd(_)) => "end",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["start", "presence", "chunk", "end"]);
+        assert!(
+            rx_b.try_recv().is_err(),
+            "nothing for the pinned turn reached the newest session"
+        );
+        sink.bind_turn("scheduled", "chan");
+        sink.send_start("scheduled", "conv").await.unwrap();
+        assert!(
+            rx_b.try_recv().is_ok(),
+            "an unsolicited turn keeps the current-session rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_gate_reads_the_pinned_sessions_features_not_the_instances() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, _rx_a) = mpsc::channel(8);
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        // A (pinned) does not declare presence; B (current) does.
+        let (_ta, a) = registry.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, _b) = registry.attach_session(
+            "chan".into(),
+            Features {
+                presence: true,
+                ..features()
+            },
+            tx_b,
+            "h".into(),
+        );
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan");
+        sink.pin_turn("t", a);
+        assert!(
+            !sink.presence_enabled("t"),
+            "the pinned session did not declare presence"
+        );
+        sink.bind_turn("u", "chan");
+        assert!(
+            sink.presence_enabled("u"),
+            "an unpinned turn reads the current session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dead_pin_drops_presence_and_chunks_but_the_end_falls_back() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, _rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let pres = Features {
+            presence: true,
+            ..features()
+        };
+        let (ta, a) = registry.attach_session("chan".into(), pres, tx_a, "h".into());
+        let (_tb, _b) = registry.attach_session("chan".into(), pres, tx_b, "h".into());
+        let sink = RegistryOutboundSink::new(registry.clone());
+        sink.bind_turn("t", "chan");
+        sink.pin_turn("t", a);
+        registry.disconnect("chan", &ta);
+        sink.send_presence("t", true).await.unwrap();
+        sink.send_chunk("t", "x").await.unwrap();
+        assert!(
+            rx_b.try_recv().is_err(),
+            "live-only frames are dropped, not redirected"
+        );
+        sink.send_end("t", "done", None, OutboundRich::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx_b.try_recv().unwrap().unwrap().payload,
+            Some(CoordinatorPayload::OutboundEnd(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_turn_session_map_is_empty_after_a_turn_ends_or_is_forgotten() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, _rx) = mpsc::channel(8);
+        let (_t, s) = registry.attach_session("chan".into(), features(), tx, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("ended", "chan");
+        sink.pin_turn("ended", s);
+        sink.send_end("ended", "done", None, OutboundRich::default())
+            .await
+            .unwrap();
+        sink.bind_turn("forgotten", "chan");
+        sink.pin_turn("forgotten", s);
+        sink.forget_turn("forgotten");
+        assert!(sink.turn_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redact_follows_the_inbounds_session() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let red = Features {
+            redaction: true,
+            ..features()
+        };
+        let (_ta, a) = registry.attach_session("chan".into(), red, tx_a, "h".into());
+        let (_tb, _b) = registry.attach_session("chan".into(), red, tx_b, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("t", "chan");
+        sink.pin_turn("t", a);
+        sink.send_redact("t", "chan", "conv", "native-1");
+        assert!(matches!(
+            rx_a.try_recv().unwrap().unwrap().payload,
+            Some(CoordinatorPayload::Redact(_))
+        ));
+        assert!(rx_b.try_recv().is_err());
     }
 }

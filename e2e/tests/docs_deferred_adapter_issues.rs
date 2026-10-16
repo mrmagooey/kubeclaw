@@ -61,22 +61,33 @@ fn s1_ownership_and_erasure_are_documented() {
         "adapter that sends `conversation_kind` UNSPECIFIED for rooms gets owned conversations"]);
 }
 
-// replaced by S6.4: this paragraph describes the routing rule BEFORE the session pin.
 #[test]
-fn s2_guide_and_install_state_the_one_session_routing_consequence() {
+fn s6_replies_go_to_the_originating_session_and_the_old_one_replica_rule_is_gone() {
     let guide = read_norm("docs/channel-adapter-guide.md");
     assert_mentions("guide", &guide, &[
-        "Replies go to one session per instance: the most recently attached",
-        "A stateful adapter, for example one that holds browser SSE connections, must run a single replica",
-        "or fan replies out itself",
-        "republishes it to the replica that holds the user's connection",
-        "A rolling update moves in-flight replies to the newest session",
+        "A reply to an Inbound goes to the session that sent that Inbound",
+        "Multi-replica adapters are supported for solicited replies",
+        "Unsolicited turns (schedules, task deliveries, background follow-ups) go to the most recently attached session",
+        "accept an `OutboundEnd` whose `OutboundStart` you never saw",
+        "If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped",
+        "Features are taken from the session that sent the Inbound",
+        "Redact goes to the session that sent the Inbound",
+        "falls back to the current session if that session is gone",
+        "Presence follows the turn's originating session",
+        "fan those replies out yourself",
+        "Use `strategy: Recreate`",
+        "the reference `channel-web` adapter keeps its login state in memory and must run a single replica",
     ]);
+    assert_absent("guide", &guide, &["must run a single replica, or fan replies out itself", "Replies go to one session per instance"]);
     let install = read_norm("docs/INSTALL.md");
-    assert_mentions("INSTALL", &install, &[
-        "Replies are delivered to one session per channel instance, the most recently attached",
-        "run a stateful web adapter as a single replica",
-    ]);
+    assert_mentions("INSTALL", &install, &["replies to an Inbound are delivered to the session that sent it", "Run one replica of any adapter that keeps per-user state in process, with `strategy: Recreate`"]);
+    assert_absent("INSTALL", &install, &["run a stateful web adapter as a single replica"]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions("PROJECT-STATE", &state, &["285", "the session pin is in memory and is lost on a coordinator restart"]);
+    assert_absent("PROJECT-STATE", &state, &["follows the most-recently-attached-session routing"]);
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions("CHANGELOG", &changelog, &["replies are routed to the session that sent the Inbound"]);
+    assert_absent("CHANGELOG", &changelog, &["### Known limitations"]);
 }
 
 #[test]

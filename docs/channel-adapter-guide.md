@@ -191,8 +191,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   runs. Typing also appears for turns the coordinator starts itself (schedules and task deliveries), because a reply is being prepared there too. On a panic or abort a best-effort `typing = false` may arrive after the `OutboundEnd`.
   Presence is live-only: it is never buffered and never replayed after a reconnect (clear all typing indicators when your session drops or reconnects), and it is dropped
   if your channel is full, so a `typing = false` can be lost: expire a typing indicator locally
-  (suggested: about 10 seconds without a refresh). Presence follows the same session routing as the
-  other outbound frames (the most recently attached session). A richer status frame (progress, tool
+  (suggested: about 10 seconds without a refresh). Presence follows the turn's originating session (the one that sent the Inbound) and is dropped if that session ends; for a turn the coordinator starts itself it goes to the most recently attached session. A richer status frame (progress, tool
   names) is not part of this contract. The reference `channel-http` surfaces it as an SSE `typing`
   event when `KUBECLAW_CHANNEL_DECLARE_PRESENCE=true`; that is a test vehicle, not a pattern to copy.
 - Inbound `reply_to` is carried on the wire but not used by the coordinator today. `Inbound.ts` is
@@ -398,24 +397,15 @@ show the host so a user can judge.
 
 ## 7. Multiple sessions and routing
 
-An instance may have several live sessions (replicas, rolling updates). Replies
-go to the most recently attached session. When it ends or is revoked, the
-coordinator promotes the most recently attached surviving session and flushes
-buffered replies to it, in order (a full channel keeps the remainder pending,
-order preserved). A revoked or cancelled session is never promoted, and
-deleting an instance promotes nothing. Features are taken from the session that
-is current at send time (risk 148): replicas of one instance should declare the
-same features.
+An instance may have several live sessions (replicas, rolling updates). A reply to an Inbound goes to the session that sent that Inbound: every frame of that turn (Start, Chunks, Presence, End, including the flagged ones) targets it while it is live. Features are taken from the session that sent the Inbound (risk 148), so replicas of one instance should still declare the same features. If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped (they are live-only). Redact goes to the session that sent the Inbound (that session holds the stored copy), is live-only, and falls back to the current session if that session is gone. A duplicate Inbound is always answered, on the session the duplicate arrived on: with a Start and an End carrying `duplicate_delivery`, or with an End alone when the Start already went out; a replayed CANCEL is answered `nothing_to_cancel` instead. A revoked or cancelled session is never routed to. Multi-replica adapters are supported for solicited replies: reply routing no longer forces a single replica.
 
-Replies go to one session per instance: the most recently attached. Earlier
-sessions stay live and keep handling Inbounds, but every reply (including the
-reply to a message that arrived on an older session) is delivered on the
-newest one. A stateful adapter, for example one that holds browser SSE
-connections, must run a single replica, or fan replies out itself: the session
-that receives a frame republishes it to the replica that holds the user's
-connection. A rolling update moves in-flight replies to the newest session, so
-a single-replica stateful adapter should use `strategy: Recreate` (as
-`e2e/manifests/channel-matrix.yaml` does).
+What your adapter still handles:
+
+- **Unsolicited turns.** Unsolicited turns (schedules, task deliveries, background follow-ups) go to the most recently attached session, so they land on one session only. When it ends or is revoked the coordinator promotes the most recently attached surviving session and flushes buffered frames to it in order. With several replicas, a reply for a user connected to replica A can arrive at replica B: fan those replies out yourself (a shared store or pub/sub that the session receiving the frame publishes to, so the replica holding the user's connection delivers it) or run one replica.
+- **An `OutboundEnd` without its Start.** Your session may have ended mid-turn, or the Start may have fallen out of the buffer: accept an `OutboundEnd` whose `OutboundStart` you never saw (the End carries the full text and the `conversation_ref`). Section 14 gives the flagged-End rule for that case.
+- **A replica dying mid-turn.** The rest of that turn's Chunks and Presence are dropped and the Start and End arrive on the current session. Clear typing indicators for sessions that drop (section 3, Presence).
+- **Your adapter's own state.** Logins and the stored message copies of section 14 must be shared between replicas, or you must run one replica. Note that the reference `channel-web` adapter keeps its login state in memory and must run a single replica.
+- **Single-replica adapters.** Use `strategy: Recreate` (as `e2e/manifests/channel-matrix.yaml` does) so a rolling update never runs two sessions at once.
 
 ## 8. Verification and trust
 
@@ -909,6 +899,7 @@ too because an End may be the only frame that carries it (the Start can fall out
   unrelated copy. Use the idempotency key from that turn's Start if you saw it, flagged or not. Only when you never saw the
   turn's Start, delete the oldest stored copy in that conversation. The End has no idempotency key, so an adapter that only
   sees the End can identify the stored message by conversation and arrival order only; that is the documented limit.
+  With several replicas, a dead session pin (section 7, "A replica dying mid-turn") sends the flagged End to the current session, which may be a replica that never saw the Start; that is why section 7 requires stored copies to be shared between replicas.
 - **Idempotent.** A frame replayed after a reconnect, or a turn for which you hold no stored copy (a stateless adapter, or
   the copy is already gone), is a no-op, not an error, as is a flagged frame for a handled turn. Deliver the reply as usual.
 
