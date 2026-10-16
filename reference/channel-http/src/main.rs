@@ -634,6 +634,11 @@ impl TurnBinder {
         Some(tx)
     }
 
+    /// The waiter already bound to `turn_id`, without claiming one (Presence must never bind a turn).
+    fn peek_bound(&self, turn_id: &str) -> Option<mpsc::Sender<TurnEvent>> {
+        self.bound.lock().unwrap().get(turn_id).cloned()
+    }
+
     /// Forgets an unclaimed turn once its End has been handled.
     fn forget_unclaimed(&self, turn_id: &str) {
         self.unclaimed.lock().unwrap().remove(turn_id);
@@ -1209,7 +1214,7 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
         }
         Some(coordinator_msg::Payload::Presence(p)) => {
-            if let Some(tx) = turns.resolve(&p.turn_id) {
+            if let Some(tx) = turns.peek_bound(&p.turn_id) {
                 let _ = tx
                     .send(TurnEvent::Typing {
                         conversation: p.conversation_ref,
@@ -2449,6 +2454,31 @@ mod tests {
         assert!(!cfg.register().features.unwrap().presence);
         cfg.declare_presence = true;
         assert!(cfg.register().features.unwrap().presence);
+    }
+
+    #[tokio::test]
+    async fn presence_for_an_unbound_turn_leaves_the_pending_waiter_unclaimed() {
+        let turns = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        turns.register_waiter("conv-1", "k1", tx);
+        let declared = Declared { attachments: true, consulted_links: true };
+        dispatch(
+            CoordinatorMsg {
+                payload: Some(coordinator_msg::Payload::Presence(
+                    kubeclaw_proto::channel::Presence {
+                        conversation_ref: "conv-1".into(),
+                        typing: true,
+                        turn_id: "unknown".into(),
+                    },
+                )),
+            },
+            &turns,
+            &declared,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(turns.waiting.lock().unwrap().len(), 1, "waiter still unclaimed");
+        assert!(turns.bound.lock().unwrap().is_empty());
     }
 
     #[test]
