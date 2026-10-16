@@ -902,13 +902,13 @@ duplicate delivery or a `conversation_not_owned` refusal. The frame is buffered 
 too because an End may be the only frame that carries it (the Start can fall out of the outbound buffer). To act on it:
 
 - **Flagged Start.** Delete the stored copy whose idempotency key matches the Start's, and remember that you handled this
-  turn (a set of `turn_id`s from the Start).
+  turn (a bounded set of handled `turn_id`s; keep it past the End, because a flagged End can be replayed after a reconnect).
 - **Flagged End.** If you already handled that turn's Start, do nothing: a second delete would remove a different,
-  unrelated copy. Only when you never saw the turn's Start, delete the oldest stored copy in that conversation. The End has
-  no idempotency key, so an adapter that only sees the End can identify the stored message by conversation and arrival
-  order only; that is the documented limit.
+  unrelated copy. Use the idempotency key from that turn's Start if you saw it, flagged or not. Only when you never saw the
+  turn's Start, delete the oldest stored copy in that conversation. The End has no idempotency key, so an adapter that only
+  sees the End can identify the stored message by conversation and arrival order only; that is the documented limit.
 - **Idempotent.** A frame replayed after a reconnect, or a turn for which you hold no stored copy (a stateless adapter, or
-  the copy is already gone), is a no-op, not an error. Deliver the reply as usual.
+  the copy is already gone), is a no-op, not an error, as is a flagged frame for a handled turn. Deliver the reply as usual.
 
 The flag is the reliable signal for your own stored copy. Redact stays live and best effort for the platform's visible
 message; the two are independent, so do both.
