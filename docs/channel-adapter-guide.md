@@ -899,6 +899,7 @@ too because an End may be the only frame that carries it (the Start can fall out
   unrelated copy. Use the idempotency key from that turn's Start if you saw it, flagged or not. Only when you never saw the
   turn's Start, delete the oldest stored copy in that conversation. The End has no idempotency key, so an adapter that only
   sees the End can identify the stored message by conversation and arrival order only; that is the documented limit.
+  With several replicas, a dead session pin (section 7, "A replica dying mid-turn") sends the flagged End to the current session, which may be a replica that never saw the Start; that is why section 7 requires stored copies to be shared between replicas.
 - **Idempotent.** A frame replayed after a reconnect, or a turn for which you hold no stored copy (a stateless adapter, or
   the copy is already gone), is a no-op, not an error, as is a flagged frame for a handled turn. Deliver the reply as usual.
 
