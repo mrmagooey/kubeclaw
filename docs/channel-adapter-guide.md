@@ -894,14 +894,24 @@ The reference implementation is `reference/channel-matrix` (an `m.room.redaction
 bot needs the room's redact power level, otherwise the redaction fails and is only logged). Platforms and third-party adapters may
 keep the pasted message anyway (accepted risk 251), so tell users to treat any key pasted in a chat as exposed to that platform.
 
-**Delete your stored copy.** `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd` tells you to delete your
-stored copy of that message (a cache, a log, a UI row). Rule: it is set for every message the coordinator intercepts as a `/secret`
-command, whether the store succeeded or was refused (`secret_refused`) or the install is unconfigured (never for a duplicate
-delivery or a `conversation_not_owned` refusal), and also when the coordinator's dedupe check is unavailable
-(`identity_unavailable`). It is buffered and replayed with the frame, and is also set on the End because an End may be the only
-frame that carries it (the Start can fall out of the outbound buffer). The End has no idempotency key, so an adapter that only
-sees the End can identify the stored message by conversation and arrival order only, and deletes by that. Redact stays live and
-best effort.
+**Delete your stored copy.** `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd` tells you to
+delete your stored copy of that message (a cache, a log, a UI row). The flag is set for every message the coordinator
+intercepts as a `/secret` command, whether the store succeeded, was refused (`secret_refused`) or the install is
+unconfigured, and also when the coordinator's dedupe check is unavailable (`identity_unavailable`). It is never set for a
+duplicate delivery or a `conversation_not_owned` refusal. The frame is buffered and replayed, and the End carries the flag
+too because an End may be the only frame that carries it (the Start can fall out of the outbound buffer). To act on it:
+
+- **Flagged Start.** Delete the stored copy whose idempotency key matches the Start's, and remember that you handled this
+  turn (a set of `turn_id`s from the Start).
+- **Flagged End.** If you already handled that turn's Start, do nothing: a second delete would remove a different,
+  unrelated copy. Only when you never saw the turn's Start, delete the oldest stored copy in that conversation. The End has
+  no idempotency key, so an adapter that only sees the End can identify the stored message by conversation and arrival
+  order only; that is the documented limit.
+- **Idempotent.** A frame replayed after a reconnect, or a turn for which you hold no stored copy (a stateless adapter, or
+  the copy is already gone), is a no-op, not an error. Deliver the reply as usual.
+
+The flag is the reliable signal for your own stored copy. Redact stays live and best effort for the platform's visible
+message; the two are independent, so do both.
 
 ## 15. Transcript ownership and `History`
 
