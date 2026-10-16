@@ -1046,3 +1046,21 @@ async fn an_unconfigured_install_flags_the_swallowed_secret() {
     assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
     assert!(s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret);
 }
+
+#[tokio::test]
+async fn a_secret_whose_dedupe_check_fails_is_still_flagged() {
+    let mut h = H::start(true, true).await;
+    // Force `record_seen` to fail (fail closed => identity_unavailable) by removing its table.
+    sqlx::query("DROP TABLE inbound_seen")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(H::inb(NATIVE, "c1", "k1", "/secret acme sk-1"))
+        .await;
+    let (s, _r, e) = h.next_full().await;
+    assert_eq!(e.error.as_ref().unwrap().code, "identity_unavailable");
+    assert!(
+        s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret,
+        "the stored copy holds the attempted secret even when the dedupe check failed"
+    );
+}

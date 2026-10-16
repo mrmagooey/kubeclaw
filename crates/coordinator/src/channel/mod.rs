@@ -1590,6 +1590,8 @@ async fn handle_inbound_body(
                     return;
                 }
                 Seen::Failed => {
+                    // #67: intercepted as /secret all the same; the adapter's stored copy holds the attempted secret.
+                    sink.mark_consumed_secret(&turn_id);
                     respond(
                         &sink,
                         &instance_id,
