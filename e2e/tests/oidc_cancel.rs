@@ -82,7 +82,7 @@ fn wait_for_new_job(baseline: &[String], budget: Duration) -> Result<String> {
         || {
             for n in job_names()?.into_iter().filter(|n| !baseline.contains(n)) {
                 // Only the slow tool's Job counts: a stray Job must not trigger the cancel early.
-                if job_image(&n)? == SLOW_IMAGE {
+                if job_image(&n).is_ok_and(|i| i == SLOW_IMAGE) {
                     return Ok(Some(n));
                 }
             }
