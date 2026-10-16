@@ -16,7 +16,7 @@ use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, ChannelMsg, ConversationKind, CoordinatorMsg, Features, Inbound,
-    OutboundEnd, Redact, Register,
+    OutboundEnd, OutboundStart, Redact, Register,
 };
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -273,6 +273,29 @@ impl H {
                 match m.payload {
                     Some(coordinator_msg::Payload::Redact(r)) => redacts.push(r),
                     Some(coordinator_msg::Payload::OutboundEnd(e)) => return (redacts, e),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no OutboundEnd within 10 s")
+    }
+
+    /// Like `next`, but also returns the Start that preceded the End.
+    async fn next_full(&mut self) -> (Option<OutboundStart>, Vec<Redact>, OutboundEnd) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut start, mut redacts) = (None, Vec::new());
+            loop {
+                let m = self
+                    .stream
+                    .message()
+                    .await
+                    .expect("stream error")
+                    .expect("stream ended");
+                match m.payload {
+                    Some(coordinator_msg::Payload::OutboundStart(s)) => start = Some(s),
+                    Some(coordinator_msg::Payload::Redact(r)) => redacts.push(r),
+                    Some(coordinator_msg::Payload::OutboundEnd(e)) => return (start, redacts, e),
                     _ => {}
                 }
             }
@@ -962,5 +985,82 @@ async fn a_hostile_legacy_position_row_previews_inert() {
         !p.text.contains("trusted.io") && !p.text.contains('\u{202e}'),
         "{}",
         p.text
+    );
+}
+
+#[tokio::test]
+async fn a_consumed_secret_flags_start_and_end_and_a_plain_message_does_not() {
+    let mut h = H::start(true, true).await;
+    h.own_service("acme", "active").await;
+    h.send(H::inb(NATIVE, "c1", "k1", "/secret acme")).await;
+    let (s, _r, e) = h.next_full().await;
+    assert!(e.error.is_none());
+    assert!(
+        s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret,
+        "a preview is a consumed /secret too"
+    );
+    h.send(H::inb(NATIVE, "c1", "k2", "/secret acme sk-1"))
+        .await;
+    let (s, _r, e) = h.next_full().await;
+    assert!(s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret);
+    h.send(H::inb(NATIVE, "c1", "k3", "hello")).await;
+    let (s, _r, e) = h.next_full().await;
+    assert!(
+        !s.unwrap().inbound_consumed_secret && !e.inbound_consumed_secret,
+        "an ordinary message is never flagged"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_secret_is_flagged_but_a_duplicate_and_an_ordinary_message_are_not() {
+    let mut h = H::start(true, true).await;
+    h.send(H::inb(NATIVE, "c1", "k1", "/secret nosuch sk-1"))
+        .await;
+    let (s, _r, e) = h.next_full().await;
+    assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert!(
+        s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret,
+        "a refused /secret is flagged too"
+    );
+    h.own_service("acme", "active").await;
+    h.say(NATIVE, "c1", "k2", "/secret acme").await;
+    h.send(H::inb(NATIVE, "c1", "dup", "/secret acme sk-1"))
+        .await;
+    let (_s, _r, first) = h.next_full().await;
+    assert!(first.inbound_consumed_secret);
+    h.send(H::inb(NATIVE, "c1", "dup", "/secret acme sk-1"))
+        .await;
+    let (s, redacts, dup) = h.next_full().await;
+    assert_eq!(dup.error.as_ref().unwrap().code, "duplicate_delivery");
+    assert!(
+        !s.unwrap().inbound_consumed_secret && !dup.inbound_consumed_secret && redacts.is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_unconfigured_install_flags_the_swallowed_secret() {
+    let mut h = H::start(true, false).await;
+    h.send(H::inb(NATIVE, "c1", "k1", "/secret acme sk-1"))
+        .await;
+    let (s, _r, e) = h.next_full().await;
+    assert_eq!(e.error.as_ref().unwrap().code, "secret_refused");
+    assert!(s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret);
+}
+
+#[tokio::test]
+async fn a_secret_whose_dedupe_check_fails_is_still_flagged() {
+    let mut h = H::start(true, true).await;
+    // Force `record_seen` to fail (fail closed => identity_unavailable) by removing its table.
+    sqlx::query("DROP TABLE inbound_seen")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.send(H::inb(NATIVE, "c1", "k1", "/secret acme sk-1"))
+        .await;
+    let (s, _r, e) = h.next_full().await;
+    assert_eq!(e.error.as_ref().unwrap().code, "identity_unavailable");
+    assert!(
+        s.unwrap().inbound_consumed_secret && e.inbound_consumed_secret,
+        "the stored copy holds the attempted secret even when the dedupe check failed"
     );
 }

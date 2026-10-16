@@ -9,7 +9,7 @@
 //! moment a turn starts, every `send_*` call resolves it back out, and
 //! `send_end` releases it once the turn is over.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
@@ -58,6 +58,8 @@ pub struct RegistryOutboundSink {
     start_meta: Mutex<HashMap<String, StartMeta>>,
     /// Per-turn conversation, recorded by `send_start` and stamped on the turn's End (`OutboundEnd.conversation_ref`).
     turn_conversations: Mutex<HashMap<String, String>>,
+    /// Turns answering an Inbound intercepted as `/secret`; read by `send_start` and `finish`.
+    consumed: Mutex<HashSet<String>>,
 }
 
 impl RegistryOutboundSink {
@@ -67,6 +69,7 @@ impl RegistryOutboundSink {
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
             turn_conversations: Mutex::new(HashMap::new()),
+            consumed: Mutex::new(Default::default()),
         }
     }
 
@@ -77,6 +80,16 @@ impl RegistryOutboundSink {
             .lock()
             .unwrap()
             .insert(turn_id.to_string(), meta);
+    }
+
+    /// Marks the turn as the reply to an Inbound intercepted as `/secret` (consumed, refused or unconfigured): its Start
+    /// and End carry `inbound_consumed_secret` so the adapter can delete its stored copy.
+    pub fn mark_consumed_secret(&self, turn_id: &str) {
+        self.consumed.lock().unwrap().insert(turn_id.to_string());
+    }
+
+    fn is_consumed_secret(&self, turn_id: &str) -> bool {
+        self.consumed.lock().unwrap().contains(turn_id)
     }
 
     /// Marks the turn's Start `queued` (accepted, waiting behind a running turn on its conversation).
@@ -90,6 +103,7 @@ impl RegistryOutboundSink {
     pub fn forget_turn(&self, turn_id: &str) {
         self.start_meta.lock().unwrap().remove(turn_id);
         self.turn_conversations.lock().unwrap().remove(turn_id);
+        self.consumed.lock().unwrap().remove(turn_id);
     }
 
     fn instance_for(&self, turn_id: &str) -> Option<String> {
@@ -170,7 +184,7 @@ impl OutboundSink for RegistryOutboundSink {
                     idempotency_key: meta.idempotency_key,
                     native_message_id: meta.native_message_id,
                     origin: meta.origin as i32,
-                    inbound_consumed_secret: false,
+                    inbound_consumed_secret: self.is_consumed_secret(turn_id),
                     queued: meta.queued,
                 },
             );
@@ -307,6 +321,7 @@ impl RegistryOutboundSink {
             .get(turn_id)
             .cloned()
             .unwrap_or_default();
+        let consumed_secret = self.is_consumed_secret(turn_id);
         self.forget_turn(turn_id);
         let Some(instance_id) = instance_id else {
             // Never bound (e.g. `bind_turn` was never called for this
@@ -347,7 +362,7 @@ impl RegistryOutboundSink {
                 attachments,
                 error,
                 consulted_links,
-                inbound_consumed_secret: false,
+                inbound_consumed_secret: consumed_secret,
                 conversation_ref,
             },
         )
@@ -420,6 +435,65 @@ mod tests {
         match rx.try_recv().unwrap().unwrap().payload {
             Some(CoordinatorPayload::OutboundStart(s)) => s,
             other => panic!("expected a Start, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_marked_turn_stamps_start_and_end_and_an_unmarked_turn_neither() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".into(), features(), tx, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        for (turn, marked) in [("t-secret", true), ("t-plain", false)] {
+            sink.bind_turn(turn, "chan-1");
+            sink.set_start_meta(turn, StartMeta::reply("k", "n"));
+            if marked {
+                sink.mark_consumed_secret(turn);
+            }
+            sink.send_start(turn, "conv").await.unwrap();
+            sink.send_end(turn, "ack", None, OutboundRich::default())
+                .await
+                .unwrap();
+            let start = first_start(&mut rx);
+            let end = match rx.try_recv().unwrap().unwrap().payload {
+                Some(CoordinatorPayload::OutboundEnd(e)) => e,
+                o => panic!("{o:?}"),
+            };
+            assert_eq!(
+                (start.inbound_consumed_secret, end.inbound_consumed_secret),
+                (marked, marked),
+                "{turn}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_flag_survives_buffering_while_the_adapter_is_away_and_is_replayed_on_both_frames()
+    {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx0, rx0) = mpsc::channel(1);
+        let token = registry.attach("chan-1".into(), features(), tx0, "h".into());
+        registry.disconnect("chan-1", &token);
+        drop(rx0);
+        let sink = RegistryOutboundSink::new(registry.clone());
+        sink.bind_turn("t1", "chan-1");
+        sink.set_start_meta("t1", StartMeta::reply("k", "n"));
+        sink.mark_consumed_secret("t1");
+        sink.send_start("t1", "conv").await.unwrap();
+        sink.send_end("t1", "ack", None, OutboundRich::default())
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        registry.attach("chan-1".into(), features(), tx, "h".into());
+        assert!(
+            first_start(&mut rx).inbound_consumed_secret,
+            "the replayed Start carries the flag"
+        );
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::OutboundEnd(e)) => {
+                assert!(e.inbound_consumed_secret, "the replayed End carries it too")
+            }
+            o => panic!("{o:?}"),
         }
     }
 

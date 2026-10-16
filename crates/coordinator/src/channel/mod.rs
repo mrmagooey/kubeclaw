@@ -1590,6 +1590,8 @@ async fn handle_inbound_body(
                     return;
                 }
                 Seen::Failed => {
+                    // #67: intercepted as /secret all the same; the adapter's stored copy holds the attempted secret.
+                    sink.mark_consumed_secret(&turn_id);
                     respond(
                         &sink,
                         &instance_id,
@@ -1604,7 +1606,11 @@ async fn handle_inbound_body(
                     .await;
                     return;
                 }
-                Seen::Proceed => {}
+                Seen::Proceed => {
+                    // #67 (D36): the adapter's stored copy of this message holds the attempted secret whether the
+                    // store succeeds, is refused (`secret_refused`) or the install is unconfigured.
+                    sink.mark_consumed_secret(&turn_id);
+                }
             }
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
             let declared = sink.redaction_declared(&instance_id);
