@@ -126,7 +126,7 @@ ignore any it receives anyway.
 | `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
-| `presence` | render a typing indicator (`presence` (field 8)); the coordinator sends `Presence` only to an adapter that declared it |
+| `presence` | render a typing indicator (`Features.presence`, field 8); the coordinator sends `Presence` only to an adapter that declared it |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -181,13 +181,15 @@ the secret backends, for anything sensitive). An instance may carry an optional
   undefined, so do not build on them; sending an `Ack` is harmless. (The `Error` inside
   `OutboundEnd` is a different thing and is honoured, section 10.)
 - `Presence` (coordinator to adapter, only if you declared `Features.presence`) carries
-  `conversation_ref`, `typing` and `turn_id`. `Presence` carries `turn_id` (field 3) so you
-  can match it to the turn. `typing = true` when the turn starts running and every 5 seconds while it
+  `conversation_ref`, `typing` and no idempotency key. `Presence` carries `turn_id` (field 3), the
+  same id you already received on that turn's `OutboundStart` (Start is always sent before the turn
+  runs): key the indicator by `turn_id` (learned from `OutboundStart`), and a `typing = false` clears
+  only the indicator of its own `turn_id` and `conversation_ref`. `typing = true` when the turn starts running and every 5 seconds while it
   runs; `typing = false` once when the turn ends, before the `OutboundEnd`, on every normal exit
   (complete, error, cancel). A turn that is refused before the model runs (quota, anonymous,
   disabled, ownership) gets no `typing = true`. A turn queued behind another gets no Presence until it
   runs. On a panic or abort a best-effort `typing = false` may arrive after the `OutboundEnd`.
-  Presence is live-only: it is never buffered and never replayed after a reconnect, and it is dropped
+  Presence is live-only: it is never buffered and never replayed after a reconnect (clear all typing indicators when your session drops or reconnects), and it is dropped
   if your channel is full, so a `typing = false` can be lost: expire a typing indicator locally
   (suggested: about 10 seconds without a refresh). Presence follows the same session routing as the
   other outbound frames (the most recently attached session). A richer status frame (progress, tool
@@ -612,7 +614,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   first chunk (`queued = true` tells you it is waiting). Bind each reply to its message by the
   Start's `conversation_ref` and `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
   does, and by `turn_id` afterwards. Do not bind by arrival order, and do not start a typing
-  indicator at Start and assume it is short. A queued message can still end without running
+  indicator at Start and assume it is short (use `Presence`, section 3, instead). A queued message can still end without running
   (`turn_cancelled`, `duplicate_delivery`, `session_revoked`); there is no separate "discard"
   frame, so un-render it on those Ends.
 - **Every Inbound you send gets a Start and exactly one End**, including refusals, cancels and

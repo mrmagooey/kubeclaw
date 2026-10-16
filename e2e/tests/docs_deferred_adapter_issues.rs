@@ -123,6 +123,8 @@ fn s4_presence_is_documented_and_no_longer_reserved() {
         "expire a typing indicator locally (suggested: about 10 seconds without a refresh)",
         "A turn queued behind another gets no Presence until it runs",
         "KUBECLAW_CHANNEL_DECLARE_PRESENCE",
+        "a `typing = false` clears only the indicator of its own `turn_id` and `conversation_ref`",
+        "clear all typing indicators when your session drops or reconnects",
     ]);
     assert_absent("guide", &guide, &["`Presence` are reserved", "never sends `Presence`", "ignoring `Presence` is correct", "`Error` and `Presence` are reserved"]);
     let changelog = read_norm("CHANGELOG.md");
