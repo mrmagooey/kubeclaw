@@ -514,6 +514,9 @@ struct TurnBinder {
     sent: Mutex<Vec<((String, String), String)>>,
     /// turn_id -> (conversation, key) from the Start, so a flagged End can name its copy.
     turn_keys: Mutex<HashMap<String, (String, String)>>,
+    /// Turns whose consumed-secret flag was already acted on (by Start or End), bounded at `INFLIGHT_CAP`: a replayed
+    /// flagged frame for one of them is a no-op, so it cannot fall back to deleting an unrelated copy.
+    handled: Mutex<(VecDeque<String>, HashSet<String>)>,
 }
 
 /// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
@@ -551,13 +554,28 @@ impl TurnBinder {
             .map(|(_, t)| t.clone())
     }
 
+    /// True the first time `turn_id`'s flag is acted on; false for a replay.
+    fn mark_handled(&self, turn_id: &str) -> bool {
+        let mut h = self.handled.lock().unwrap();
+        if !h.1.insert(turn_id.to_string()) {
+            return false;
+        }
+        h.0.push_back(turn_id.to_string());
+        if h.0.len() > INFLIGHT_CAP {
+            if let Some(old) = h.0.pop_front() {
+                h.1.remove(&old);
+            }
+        }
+        true
+    }
+
     fn on_start_flagged(&self, turn_id: &str, conv: &str, key: &str, flagged: bool) {
         let mut keys = self.turn_keys.lock().unwrap();
         if keys.len() >= INFLIGHT_CAP {
             keys.clear();
         }
         keys.insert(turn_id.to_string(), (conv.to_string(), key.to_string()));
-        if flagged {
+        if flagged && self.mark_handled(turn_id) {
             self.sent
                 .lock()
                 .unwrap()
@@ -568,7 +586,7 @@ impl TurnBinder {
     /// A flagged End names no idempotency key (spec gap G2): use the Start's, else the oldest copy in `conv`.
     fn on_end_flagged(&self, turn_id: &str, conv: &str, flagged: bool) {
         let remembered = self.turn_keys.lock().unwrap().remove(turn_id);
-        if !flagged {
+        if !flagged || !self.mark_handled(turn_id) {
             return;
         }
         let mut sent = self.sent.lock().unwrap();
@@ -2471,6 +2489,25 @@ mod tests {
         })), &turns, &declared).await;
         assert!(turns.sent("c", "k2").is_none(), "End-only flag deletes the oldest copy");
         assert!(turns.sent("c", "k3").is_some(), "an unflagged copy stays");
+    }
+
+    #[test]
+    fn a_replayed_flagged_frame_is_a_no_op_and_never_deletes_an_unrelated_copy() {
+        let turns = TurnBinder::default();
+        turns.store_sent("c", "a", "/secret a");
+        turns.store_sent("c", "b", "plain b");
+        turns.store_sent("c", "c1", "/secret c");
+        turns.on_start_flagged("A", "c", "a", true);
+        assert!(turns.sent("c", "a").is_none());
+        turns.on_end_flagged("A", "c", true);
+        turns.on_end_flagged("A", "c", true);
+        turns.on_start_flagged("A", "c", "a", true);
+        assert!(turns.sent("c", "b").is_some(), "B's copy survives replays of A");
+        // End-only path: unseen turn C deletes the oldest remaining copy once, its replay deletes nothing more.
+        turns.on_end_flagged("C", "c", true);
+        assert!(turns.sent("c", "b").is_none());
+        turns.on_end_flagged("C", "c", true);
+        assert!(turns.sent("c", "c1").is_some(), "the replay of C's End deletes nothing more");
     }
 
     #[tokio::test]
