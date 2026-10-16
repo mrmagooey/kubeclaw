@@ -482,13 +482,19 @@ async fn insert_channel_requiring_signed_webhook(
 /// A real AnthropicProvider against the in-process fake LLM, whose `DELAY_MS:<n>` prefix holds a reply open (see
 /// `turn_control.rs::cancelling_a_turn_held_open_by_fake_llm_delay_ms_ends_it`).
 async fn slow_llm() -> Arc<dyn kubeclaw_coordinator::LlmProvider> {
+    slow_llm_at().await.0
+}
+
+/// `slow_llm`, also returning the fake's base URL (for `/debug/calls`).
+async fn slow_llm_at() -> (Arc<dyn kubeclaw_coordinator::LlmProvider>, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, fake_llm::app()).await.unwrap() });
-    Arc::new(
-        kubeclaw_coordinator::llm::AnthropicProvider::new(url)
+    let provider = Arc::new(
+        kubeclaw_coordinator::llm::AnthropicProvider::new(url.clone())
             .with_keyring(kubeclaw_broker::KeyRing::generate("k1")),
-    )
+    );
+    (provider, url)
 }
 
 fn msg(token: String, conv: &str, key: &str, text: &str) -> Inbound {
@@ -553,6 +559,7 @@ async fn recv_ends_with(
 }
 
 struct World {
+    llm_url: String,
     pool: PgPool,
     private: RsaPrivateKey,
     deps: Arc<TurnDeps>,
@@ -568,15 +575,12 @@ async fn oidc_world(chan: &str) -> World {
     let (private, public) = oidc_rsa_keypair();
     let (jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
     std::mem::forget(jwks); // keep the JWKS mock alive for the test's lifetime
-    let (deps, _r, addr) = spawn_server_with(
-        pool.clone(),
-        slow_llm().await,
-        HashMap::new(),
-        Some(verifier),
-    )
-    .await;
+    let (llm, llm_url) = slow_llm_at().await;
+    let (deps, _r, addr) =
+        spawn_server_with(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
     let (tx, stream) = connect_and_register(addr, chan, "cred").await;
     World {
+        llm_url,
         pool,
         private,
         deps,
@@ -838,6 +842,7 @@ async fn a_cancel_from_a_disabled_account_is_refused_and_the_turn_keeps_running(
     )
     .await;
     let turn = wait_running(&w.deps).await;
+    wait_model_call(&w.llm_url).await; // the turn is past its own permission check
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = (SELECT user_id FROM identity WHERE subject = 'alice')"#)
         .execute(&w.pool)
         .await
@@ -848,7 +853,14 @@ async fn a_cancel_from_a_disabled_account_is_refused_and_the_turn_keeps_running(
     )
     .await;
     let ends = w.ends(1).await;
-    assert_eq!(code(&ends["c-disabled"]), Some("identity_invalid"));
+    assert_eq!(
+        code(
+            &ends
+                .get("c-disabled")
+                .unwrap_or_else(|| panic!("ends: {ends:?}"))
+        ),
+        Some("identity_invalid")
+    );
     assert_still_running(&w.deps, &turn);
 }
 
@@ -893,4 +905,121 @@ async fn matrix_event_and_signed_webhook_cancel_are_refused_before_any_verifier_
             "{chan}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_owner_cancel_removes_a_queued_message_which_never_reaches_the_model() {
+    let (pool, _g) = test_pool().await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-oc7", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (jwks, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    std::mem::forget(jwks);
+    let (llm, llm_url) = slow_llm_at().await;
+    let (deps, _r, addr) =
+        spawn_server_with(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-oc7", "cred").await;
+    let mut key_of = HashMap::new();
+
+    send(
+        &tx,
+        msg(
+            tok(&private, "alice"),
+            "dm",
+            "slow-1",
+            "DELAY_MS:600000 hold",
+        ),
+    )
+    .await;
+    wait_running(&deps).await;
+    // the running turn's request must have reached the fake (and be sitting in its delay) before anything else happens
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while llm_calls(&llm_url).await < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the running turn never reached the model");
+    send(
+        &tx,
+        msg(
+            tok(&private, "alice"),
+            "dm",
+            "queued-1",
+            "DELAY_MS:600000 never sent",
+        ),
+    )
+    .await;
+    // bounded wait until the second message is Queued behind the running one
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let queued = deps
+                .turn_control
+                .snapshot()
+                .into_iter()
+                .filter(|t| {
+                    matches!(
+                        t.state,
+                        kubeclaw_coordinator::turn::control::TurnState::Queued
+                    )
+                })
+                .count();
+            if queued == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second message never queued");
+
+    send(&tx, cancel_from(tok(&private, "alice"), "dm", "c1")).await;
+    let ends = recv_ends_with(&mut stream, &mut key_of, 3).await;
+    assert_eq!(ends["c1"].text, "cancelled");
+    assert_eq!(code(&ends["slow-1"]), Some("turn_cancelled"));
+    assert!(
+        ends["queued-1"].error.is_some(),
+        "the queued message ended with a refusal: {:?}",
+        ends["queued-1"]
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        deps.turn_control
+            .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+                "chan-oc7", "dm",
+            )),
+    )
+    .await
+    .expect("the slot never went idle");
+    assert!(
+        deps.turn_control.snapshot().is_empty(),
+        "nothing queued or running remains"
+    );
+
+    assert_eq!(
+        llm_calls(&llm_url).await,
+        1,
+        "only the running turn reached the model; the queued one never did"
+    );
+}
+
+async fn llm_calls(url: &str) -> u64 {
+    let v: serde_json::Value = reqwest::get(format!("{url}/debug/calls"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["count"].as_u64().unwrap()
+}
+
+/// Bounded wait until the fake LLM has received a request.
+async fn wait_model_call(url: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while llm_calls(url).await < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the running turn never reached the model");
 }
