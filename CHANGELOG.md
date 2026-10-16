@@ -16,6 +16,7 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 
 ### Changed
 - An `oidc_jwt` adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations and must send GROUP for rooms.
+- Guide section 7 states the one-replica consequence of reply routing.
 
 ## [0.1.0] - 2026-10-14
 
