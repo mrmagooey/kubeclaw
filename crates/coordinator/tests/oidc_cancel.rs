@@ -654,12 +654,16 @@ async fn the_owner_of_a_running_turn_cancels_it_with_a_verified_token() {
     .await;
     let turn = wait_running(&w.deps).await;
     finish_by_owner_cancel(&mut w, "slow-1", "c1").await;
-    w.deps
-        .turn_control
-        .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
-            "chan-oc1", "dm",
-        ))
-        .await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        w.deps
+            .turn_control
+            .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+                "chan-oc1", "dm",
+            )),
+    )
+    .await
+    .expect("the cancelled turn never left the registry");
     assert!(
         w.deps
             .turn_control
@@ -717,12 +721,16 @@ async fn a_replayed_cancel_key_is_nothing_to_cancel_and_spares_the_next_turn() {
     wait_running(&w.deps).await;
     finish_by_owner_cancel(&mut w, "slow-1", "same-key").await;
     // the cancelled turn must have left the registry, or wait_running below could return it instead of slow-2
-    w.deps
-        .turn_control
-        .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
-            "chan-oc3", "dm",
-        ))
-        .await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        w.deps
+            .turn_control
+            .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+                "chan-oc3", "dm",
+            )),
+    )
+    .await
+    .expect("the cancelled turn never left the registry");
     send(
         &w.tx,
         msg(
