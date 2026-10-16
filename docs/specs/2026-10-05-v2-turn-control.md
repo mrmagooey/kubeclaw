@@ -65,7 +65,7 @@ Steering is partially delivered by this cycle as **cancel + new message**
 | D5 | The slot is released by a drop guard (`SlotGuard`), so it is released on panic, on cancel and on every early return. |
 | D6 | **Schedules never await a turn** and never queue. For each due schedule the scheduler try-acquires the conversation slot without waiting. Busy ⇒ the schedule stays due (`next_fire_at` NOT advanced, not marked fired, no quota consumed), retried next tick, one `info` line per deferral episode, no deferral cap. On acquire: `advance_next_fire_at` / set pending (at-most-once kept), then the turn runs detached (spawned), holding the slot via the guard. A long-deferred cron schedule catches up with a **single** fire (§8). |
 | D7 | **Channel cancel.** `Inbound.control` (field 10, verified free) `enum Control { CONTROL_NONE = 0; CONTROL_CANCEL = 1; }`. `text`/`attachments` are ignored on CANCEL. CANCEL reuses identity and signed verification, never queues, and is ordered with the messages around it (§4). An **unknown** enum value fails closed: refused with a fixed error, no turn, no verification attempted. Old adapters never set the field ⇒ behaviour unchanged. |
-| D8 | **Signed channels.** CANCEL is honoured only on a channel whose verification scheme *covers* the `control` field. The coverage decision is per scheme (§7): at this base only `none` qualifies (there is nothing signed to replay); `oidc_jwt`, `matrix_event` and `signed_webhook` do not, so CANCEL on those channels is refused with `cancel_not_supported` and the operator's recovery is the admin route (D12). A captured signed message must never be replayable as a cancel with `control` flipped. |
+| D8 | **Signed channels.** CANCEL is honoured only on a channel whose verification scheme *covers* the `control` field. The coverage decision is per scheme (§7): at this base only `none` qualifies (there is nothing signed to replay); `oidc_jwt`, `matrix_event` and `signed_webhook` do not, so CANCEL on those channels is refused with `cancel_not_supported` and the operator's recovery is the admin route (D12). A captured signed message must never be replayable as a cancel with `control` flipped. Amended 2026-10-15 (deferred adapter issues S3): oidc_jwt honours CANCEL; the original rationale (a captured signed message replayed as a cancel) does not hold for a scheme whose ID token already sends arbitrary messages and whose replayed CANCEL can only cancel the same principal's own turn. |
 | D9 | **Authority.** A CANCEL is honoured only for the same verified principal as the running/queued turn (for the shared anonymous principal: the same native identity, R3), or through the admin route. Otherwise a fixed `nothing_to_cancel` reply, byte-identical whether or not a turn exists. In group channels a different member cannot cancel (documented). |
 | D10 | **Mechanism.** A `CancellationToken` per turn, created when the turn is admitted and held in the turn-control registry (`TurnControl`, reachable as `deps.turn_control`). `run_turn` stays the single end path: it races the turn body against the token and a deadline; on cancel or deadline the body future is DROPPED (Jobs reaped by `JobCleanupGuard`, capability HTTP dropped, the LLM stream closed) and a best-effort MCP `notifications/cancelled` is sent for an in-flight capability call (capabilities are NOT guaranteed to honour it). THEN `run_turn`'s own cleanup, outside the dropped future: persists synthetic "interrupted" `tool_result` rows for every assistant `tool_use` lacking a result (idempotent, tolerant of partially persisted results), skips rich storage, sends exactly one `OutboundEnd` (`turn_cancelled` \| `turn_timed_out`), runs `on_turn_post` under its existing bounded hook budget, writes a cancel audit row naming the canceller, and the live guard drop kills the gateway turn tokens. A cancel racing natural completion resolves under one lock (§4.3): one `OutboundEnd` by construction. |
 | D11 | **Queued cancel.** A CANCEL removes every queued `Inbound` of that key owned by the same owner (each gets `OutboundEnd turn_cancelled`, no quota) and cancels the running turn if owned. An admin cancel of a queued turn uses the same code path. |
@@ -155,6 +155,7 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
 3. If the control is CANCEL and the scheme does not cover it (§7) ⇒ **Refuse**
    `cancel_not_supported`. Decided from the scheme alone, before any broker call
    and before any lookup of turns, so it is identical for every caller.
+   (Amended 2026-10-15, S3: `oidc_jwt` is covered, see D8; it runs the full verifier first.)
 4. Identity verification exactly as today (the arms of
    `handle_inbound_body`, moved verbatim into `verify_inbound`; every failure
    keeps its current fixed wire text and code `turn_setup_failed` (amended: failures now carry the typed codes
@@ -341,11 +342,14 @@ authenticates. Derived from the code at this base:
 | Scheme | What the scheme authenticates (code) | Covers `control`? | CANCEL |
 |---|---|---|---|
 | `none` | nothing; identity is the adapter's claim (`channel/mod.rs` `Verification::None` arm resolves `native_identity`); no `signed_payload` is accepted | There is no signed message to capture and replay; the adapter is already the authority for identity and text | **allowed** |
-| `oidc_jwt` | `signed_payload` is an OIDC ID token verified only for identity (`verify_and_resolve_oidc_principal`); text, attachments and every other `Inbound` field are not bound to it | No: a captured token plus `control = CANCEL` would verify | **refused** (`cancel_not_supported`) |
+| `oidc_jwt` | `signed_payload` is an OIDC ID token verified only for identity (`verify_and_resolve_oidc_principal`); text, attachments and every other `Inbound` field are not bound to it | No: a captured token plus `control = CANCEL` would verify | **refused** (`cancel_not_supported`) -- *Amended 2026-10-15 (deferred adapter issues S3): honoured, owner-scoped, after full verification.* |
 | `matrix_event` | `signed_payload` is an event id; the coordinator fetches the event and checks `room_id`, `sender` and `body` against the adapter's claim (`MatrixClaim`) | No: `control` is not part of the event | **refused** |
 | `signed_webhook` | HMAC over the basestring built from the timestamp header and `signed_request.body` (`build_basestring`); principal and text come from that body | No: `control` is a protocol field outside `signed_request` | **refused** |
 
-Consequences: on every verified channel the only cancel path is the admin route
+Amended 2026-10-15 (deferred adapter issues S3): oidc_jwt honours CANCEL; the original rationale (a captured signed message replayed as a cancel) does not hold for a scheme whose ID token already sends arbitrary messages and whose replayed CANCEL can only cancel the same principal's own turn.
+
+Consequences (as originally decided; `oidc_jwt` is amended above and now runs the
+full verifier for a CANCEL): on `matrix_event` and `signed_webhook` the only cancel path is the admin route
 (D12), and the adapter guide says so. A future per-scheme binding (e.g. a
 `cancel_pointer` guard in the signed-webhook config, or a Matrix command event)
 flips the corresponding arm of `cancel_covered` together with its binding and
@@ -593,6 +597,7 @@ Cancellation:
 - Unknown control value (7) ⇒ `unsupported_control`, no turn, no verification
   call (a verifier that records calls), positive control: control 0 and 1 on
   the same channel are handled.
+- (Amended 2026-10-15, S3: `oidc_jwt` now honours CANCEL, see D8; the following describes the original decision.)
 - Signed channel: a `signed_webhook` channel (and an `oidc_jwt` and a
   `matrix_event` channel) refuses CANCEL with `cancel_not_supported` and the
   running turn survives; positive control: the same signed delivery as a normal

@@ -93,7 +93,7 @@ fn channel_adapter_guide_documents_limits_refs_idempotency_and_open_codes() {
             "The key is consulted and recorded only after the identity is verified",
             "**The set of codes is open.**",
             "treat an unknown code as an error End like any other",
-            "CANCEL is honoured on `none` and `adapter_attested` channels only",
+            "CANCEL is honoured on `none` and `adapter_attested` channels, where `signed_payload` MUST stay empty",
             "An `oidc_jwt` adapter authenticates a person",
         ],
     );

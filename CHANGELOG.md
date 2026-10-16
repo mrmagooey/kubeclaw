@@ -15,6 +15,7 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
   `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
 
 ### Changed
+- `oidc_jwt` CANCEL is now honoured (was `cancel_not_supported`): it runs the full verifier (`identity_expired`, `identity_invalid`) and cancels only the verified principal's own turn; anyone else gets `nothing_to_cancel`. `matrix_event` and `signed_webhook` still refuse it.
 - An `oidc_jwt` adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations and must send GROUP for rooms.
 - Guide section 7 states the one-replica consequence of reply routing.
 
