@@ -6,22 +6,7 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 
 ## [Unreleased]
 
-### Added
-- `Presence.turn_id` (field 3), `Features.presence` (field 8) and the Presence semantics: typing true at turn start, refreshed every 5 s, false before the End; opt-in, live-only (#59).
-- `AttachmentRef.name` (field 5), a coordinator-sanitised advisory filename on inbound and tool-produced outbound refs and in `History` (#64), and `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`, telling the adapter to delete its stored copy of a consumed `/secret` message (#67).
-- Conversation ownership on `oidc_jwt` channels: the coordinator records the verified creator of a conversation (migration
-  `0045_conversation_owner.sql`) and refuses any other user with the new refusal code `conversation_not_owned`
-  (`this conversation belongs to another user`). Conversations that existed before the upgrade stay shared until an operator binds them.
-- Admin routes `GET /admin/conversations`, `DELETE /admin/conversations/:id`, `PUT /admin/conversations/:id/owner` and
-  `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
-  `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
-
-### Changed
-- `oidc_jwt` CANCEL is now honoured (was `cancel_not_supported`): it runs the full verifier (`identity_expired`, `identity_invalid`) and cancels only the verified principal's own turn; anyone else gets `nothing_to_cancel`. `matrix_event` and `signed_webhook` still refuse it.
-- An `oidc_jwt` adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations and must send GROUP for rooms.
-- Guide section 7 states the one-replica consequence of reply routing.
-
-## [0.1.0] - 2026-10-14
+## [0.1.0] - 2026-10-15
 
 First tagged release. One repo-wide tag covers the proto and the harness built from the same commit.
 
@@ -33,3 +18,16 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
   PASS/FAIL/WARN and exits 0 / 1 / 2 (`--scheme` selects the verification scheme).
 - Release artifacts: a static x86_64 Linux binary and a container image
   (`ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0`).
+- `Presence.turn_id` (field 3), `Features.presence` (field 8) and the Presence semantics: typing true at turn start, refreshed every 5 s, false before the End; opt-in, live-only (#59).
+- `AttachmentRef.name` (field 5), a coordinator-sanitised advisory filename on inbound and tool-produced outbound refs and in `History` (#64), and `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`, telling the adapter to delete its stored copy of a consumed `/secret` message (#67).
+- Conversation ownership on `oidc_jwt` channels: the coordinator records the verified creator of a conversation (migration
+  `0045_conversation_owner.sql`) and refuses any other user with the refusal code `conversation_not_owned`
+  (`this conversation belongs to another user`). Conversations created before migration 0045 stay shared until an operator binds them.
+- An `oidc_jwt` adapter must send `conversation_kind` GROUP for rooms: an adapter that sends `conversation_kind` UNSPECIFIED for rooms gets owned conversations.
+- `oidc_jwt` CANCEL is honoured: it runs the full verifier (`identity_expired`, `identity_invalid`) and cancels only the verified principal's own turn; anyone else gets `nothing_to_cancel`. `matrix_event` and `signed_webhook` refuse it (`cancel_not_supported`).
+- Admin routes `GET /admin/conversations`, `DELETE /admin/conversations/:id`, `PUT /admin/conversations/:id/owner` and
+  `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
+  `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
+
+### Known limitations
+- Replies go to the adapter instance's most recent session, so run one replica per adapter instance (guide section 7, #54).
