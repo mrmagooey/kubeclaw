@@ -101,8 +101,9 @@ Minimal sequence:
    `OutboundChunk`, then one `OutboundEnd`; render them. Bind each reply to its
    message by that `idempotency_key`, never by arrival order (together with the `conversation_ref`: the key is only unique within a conversation and sender, section 3).
 
-`Ack`, `Error` and `Presence` are reserved: the coordinator discards what you send and sends nothing
-of its own, so they are not part of the sequence (section 3).
+`Ack` and `Error` are reserved: the coordinator discards what you send and sends nothing
+of its own, so they are not part of the sequence (section 3). `Presence` is sent only to an adapter
+that declared `Features.presence` (section 2, section 3).
 
 Credential rejection: a missing, wrong, rotated or revoked credential makes the
 coordinator end the stream with gRPC `UNAUTHENTICATED` (not a clean close).
@@ -125,6 +126,7 @@ ignore any it receives anyway.
 | `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
+| `presence` | render a typing indicator, declared as `presence` (field 8) in `Features`; the coordinator sends `Presence` only to an adapter that declared it |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -174,11 +176,25 @@ the secret backends, for anything sensitive). An instance may carry an optional
   no attachments or links are present. Show the user the error message, EXCEPT for the codes
   section 10's table marks as not rendered (`duplicate_delivery`, and `unsupported_control`, which
   is a bug in your adapter to fix, not to show).
-- `Ack`, `Error` (as an adapter-sent frame) and `Presence` are RESERVED, with no effect today: the
-  coordinator reads and discards `Ack` and `Error`, and never sends `Presence`. Their semantics
-  (rendered vs durable, repeated, redelivered) are undefined, so do not build on them; sending an
-  `Ack` is harmless, and ignoring `Presence` is correct. (The `Error` inside `OutboundEnd` is a
-  different thing and is honoured, section 10.)
+- `Ack` and `Error` (as an adapter-sent frame) are RESERVED, with no effect today: the coordinator
+  reads and discards them. Their semantics (rendered vs durable, repeated, redelivered) are
+  undefined, so do not build on them; sending an `Ack` is harmless. (The `Error` inside
+  `OutboundEnd` is a different thing and is honoured, section 10.)
+- `Presence` (coordinator to adapter, only if you declared `Features.presence`) carries
+  `conversation_ref`, `typing` and no idempotency key. `Presence` carries `turn_id` (field 3), the
+  same id you already received on that turn's `OutboundStart` (Start is always sent before the turn
+  runs): key the indicator by `turn_id` (learned from `OutboundStart`), and a `typing = false` clears
+  only the indicator of its own `turn_id` and `conversation_ref`. `typing = true` when the turn starts running and every 5 seconds while it
+  runs; `typing = false` once when the turn ends, before the `OutboundEnd`, on every normal exit
+  (complete, error, cancel). A turn that is refused before the model runs (quota, anonymous,
+  disabled, ownership) gets no `typing = true`. A turn queued behind another gets no Presence until it
+  runs. Typing also appears for turns the coordinator starts itself (schedules and task deliveries), because a reply is being prepared there too. On a panic or abort a best-effort `typing = false` may arrive after the `OutboundEnd`.
+  Presence is live-only: it is never buffered and never replayed after a reconnect (clear all typing indicators when your session drops or reconnects), and it is dropped
+  if your channel is full, so a `typing = false` can be lost: expire a typing indicator locally
+  (suggested: about 10 seconds without a refresh). Presence follows the same session routing as the
+  other outbound frames (the most recently attached session). A richer status frame (progress, tool
+  names) is not part of this contract. The reference `channel-http` surfaces it as an SSE `typing`
+  event when `KUBECLAW_CHANNEL_DECLARE_PRESENCE=true`; that is a test vehicle, not a pattern to copy.
 - Inbound `reply_to` is carried on the wire but not used by the coordinator today. `Inbound.ts` is
   Unix epoch MILLISECONDS on the adapter's clock; the coordinator does not read it today. Fill both
   if your surface has them.
@@ -598,7 +614,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   first chunk (`queued = true` tells you it is waiting). Bind each reply to its message by the
   Start's `conversation_ref` and `idempotency_key` (and `native_message_id`), as the reference adapter's `TurnBinder`
   does, and by `turn_id` afterwards. Do not bind by arrival order, and do not start a typing
-  indicator at Start and assume it is short. A queued message can still end without running
+  indicator at Start and assume it is short (use `Presence`, section 3, instead). A queued message can still end without running
   (`turn_cancelled`, `duplicate_delivery`, `session_revoked`); there is no separate "discard"
   frame, so un-render it on those Ends.
 - **Every Inbound you send gets a Start and exactly one End**, including refusals, cancels and

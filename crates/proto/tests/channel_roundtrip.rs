@@ -1,7 +1,7 @@
 use kubeclaw_proto::channel::{
     channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, ConversationKind,
     CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Features, IdentityEvent,
-    IdentityEventKind, Inbound, Link, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
+    IdentityEventKind, Inbound, Link, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
     SignedRequest,
 };
 use prost::Message;
@@ -518,4 +518,37 @@ fn delete_conversation_response_is_empty_on_the_wire() {
         .encode_to_vec()
         .is_empty());
     DeleteConversationResponse::decode(&[0x48u8, 0x01][..]).expect("unknown field tolerated");
+}
+
+#[test]
+fn presence_carries_turn_id_and_features_carry_presence_and_unknown_fields_are_tolerated() {
+    let p = Presence {
+        conversation_ref: "c".into(),
+        typing: true,
+        turn_id: "t-1".into(),
+    };
+    assert_eq!(Presence::decode(&p.encode_to_vec()[..]).unwrap(), p);
+    let mut with_unknown = p.encode_to_vec();
+    with_unknown.extend_from_slice(&[0x48, 0x01]); // field 9 varint
+    assert_eq!(Presence::decode(&with_unknown[..]).unwrap().turn_id, "t-1");
+    let f = Features {
+        presence: true,
+        ..Default::default()
+    };
+    assert!(Features::decode(&f.encode_to_vec()[..]).unwrap().presence);
+    // an old peer's Features (no field 8) decodes with presence == false
+    assert!(
+        !Features::decode(
+            &Features {
+                redaction: true,
+                ..Default::default()
+            }
+            .encode_to_vec()[..]
+        )
+        .unwrap()
+        .presence
+    );
+    // an old peer's Presence (fields 1-2 only) decodes with an empty turn_id
+    let old = [0x0a, 0x01, b'c', 0x10, 0x01];
+    assert_eq!(Presence::decode(&old[..]).unwrap().turn_id, "");
 }

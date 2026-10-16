@@ -62,6 +62,7 @@ impl Config {
                 attachments: false,
                 consulted_links: false,
                 redaction: false,
+                presence: false,
                 threads: false,
                 reactions: false,
                 max_message_bytes: MAX_MESSAGE_BYTES,

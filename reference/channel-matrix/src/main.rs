@@ -133,6 +133,7 @@ impl Config {
                 max_message_bytes: self.max_message_bytes,
                 // m.room.redaction on a coordinator Redact (secret-backends spec §5.3)
                 redaction: true,
+                presence: false,
                 ..Default::default()
             }),
         }
