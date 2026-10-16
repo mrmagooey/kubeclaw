@@ -588,7 +588,7 @@ impl ConnectionRegistry {
 mod tests {
     use super::*;
     use kubeclaw_proto::channel::{
-        coordinator_msg::Payload as CoordinatorPayload, OutboundChunk, OutboundEnd,
+        coordinator_msg::Payload as CoordinatorPayload, OutboundChunk, OutboundEnd, OutboundStart,
     };
 
     fn features() -> Features {
@@ -610,6 +610,57 @@ mod tests {
             error: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_end_flag_survives_when_its_start_was_evicted_from_the_buffer() {
+        let registry = ConnectionRegistry::new();
+        let (tx, rx) = mpsc::channel(1);
+        let token = registry.attach("chan-1".into(), features(), tx, "h".into());
+        registry.disconnect("chan-1", &token);
+        drop(rx);
+        registry.route_start(
+            "chan-1",
+            OutboundStart {
+                turn_id: "t-secret".into(),
+                inbound_consumed_secret: true,
+                ..Default::default()
+            },
+        );
+        registry.route_end(
+            "chan-1",
+            OutboundEnd {
+                turn_id: "t-secret".into(),
+                inbound_consumed_secret: true,
+                ..Default::default()
+            },
+        );
+        for i in 0..MAX_PENDING_PER_INSTANCE - 1 {
+            registry.route_start(
+                "chan-1",
+                OutboundStart {
+                    turn_id: format!("filler-{i}"),
+                    ..Default::default()
+                },
+            );
+        }
+        let (tx2, mut rx2) = mpsc::channel(MAX_PENDING_PER_INSTANCE + 8);
+        registry.attach("chan-1".into(), features(), tx2, "h".into());
+        let mut secret_start_seen = false;
+        let mut end_flag = None;
+        while let Ok(Ok(m)) = rx2.try_recv() {
+            match m.payload {
+                Some(CoordinatorPayload::OutboundStart(s)) if s.turn_id == "t-secret" => {
+                    secret_start_seen = true
+                }
+                Some(CoordinatorPayload::OutboundEnd(e)) if e.turn_id == "t-secret" => {
+                    end_flag = Some(e.inbound_consumed_secret)
+                }
+                _ => {}
+            }
+        }
+        assert!(!secret_start_seen, "the Start was evicted (oldest first)");
+        assert_eq!(end_flag, Some(true), "the End survived and still carries the flag");
     }
 
     #[test]
