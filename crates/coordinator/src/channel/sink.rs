@@ -774,7 +774,10 @@ mod tests {
                         other => panic!("{other:?}"),
                     }
                 }
-                _ => assert!(!declared, "an undeclared adapter receives nothing"),
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    assert!(!declared, "an undeclared adapter receives nothing")
+                }
+                other => panic!("unexpected {other:?}"),
             }
         }
     }

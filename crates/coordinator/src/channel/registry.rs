@@ -523,19 +523,19 @@ impl ConnectionRegistry {
         }
     }
 
-    /// `Redact` (spec 5.3) is best-effort and live-only, like a chunk: replaying a redaction after a reconnect would delete a
-    /// message the user may have re-sent legitimately, and the storage it accompanies never depends on it. No pending queue.
-    pub fn route_redact(&self, instance_id: &str, msg: Redact) -> RouteOutcome {
+    /// The shared live-only path (`Redact`, `Presence`): the current session's channel or `Dropped`, never buffered, never
+    /// replayed, never blocking (`try_send`).
+    fn route_live(&self, instance_id: &str, payload: CoordinatorPayload) -> RouteOutcome {
         let instances = self.instances.lock().unwrap();
         let Some(state) = instances.get(instance_id) else {
             return RouteOutcome::UnknownInstance;
         };
         match &state.sender {
             Some(sender) => {
-                let payload = CoordinatorMsg {
-                    payload: Some(CoordinatorPayload::Redact(msg)),
+                let msg = CoordinatorMsg {
+                    payload: Some(payload),
                 };
-                if sender.try_send(Ok(payload)).is_ok() {
+                if sender.try_send(Ok(msg)).is_ok() {
                     RouteOutcome::Delivered
                 } else {
                     RouteOutcome::Dropped
@@ -545,26 +545,16 @@ impl ConnectionRegistry {
         }
     }
 
+    /// `Redact` (spec 5.3) is best-effort and live-only, like a chunk: replaying a redaction after a reconnect would delete a
+    /// message the user may have re-sent legitimately, and the storage it accompanies never depends on it. No pending queue.
+    pub fn route_redact(&self, instance_id: &str, msg: Redact) -> RouteOutcome {
+        self.route_live(instance_id, CoordinatorPayload::Redact(msg))
+    }
+
     /// `Presence` (typing indicator): live-only, exactly like `route_redact` -- sent to the current session or dropped, never
     /// buffered, never replayed after a reconnect.
     pub fn route_presence(&self, instance_id: &str, msg: Presence) -> RouteOutcome {
-        let instances = self.instances.lock().unwrap();
-        let Some(state) = instances.get(instance_id) else {
-            return RouteOutcome::UnknownInstance;
-        };
-        match &state.sender {
-            Some(sender) => {
-                let payload = CoordinatorMsg {
-                    payload: Some(CoordinatorPayload::Presence(msg)),
-                };
-                if sender.try_send(Ok(payload)).is_ok() {
-                    RouteOutcome::Delivered
-                } else {
-                    RouteOutcome::Dropped
-                }
-            }
-            None => RouteOutcome::Dropped,
-        }
+        self.route_live(instance_id, CoordinatorPayload::Presence(msg))
     }
 
     fn route(&self, instance_id: &str, key: MsgKey, msg: CoordinatorMsg) -> RouteOutcome {
@@ -1453,6 +1443,31 @@ mod tests {
         let (tx2, mut rx2) = mpsc::channel(4);
         registry.attach("chan-1".into(), features(), tx2, "h".into());
         assert!(rx2.try_recv().is_err(), "presence is never buffered");
+    }
+
+    #[tokio::test]
+    async fn presence_to_a_full_outbound_channel_is_dropped_without_blocking() {
+        let registry = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        registry.attach("chan-f".into(), features(), tx, "h".into());
+        let p = Presence {
+            conversation_ref: "c".into(),
+            typing: true,
+            turn_id: "t".into(),
+        };
+        assert_eq!(
+            registry.route_presence("chan-f", p.clone()),
+            RouteOutcome::Delivered
+        );
+        let out = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            registry.route_presence("chan-f", p)
+        })
+        .await
+        .expect("route_presence must not block on a full channel");
+        assert_eq!(out, RouteOutcome::Dropped);
+        // only the first frame is queued; the dropped one was not buffered
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
