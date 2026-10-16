@@ -559,6 +559,10 @@ impl TurnBinder {
         Some(tx)
     }
 
+    fn forget_waiter(&self, tx: &mpsc::Sender<TurnEvent>) {
+        self.waiting.lock().unwrap().retain(|w| !w.same_channel(tx));
+    }
+
     fn release(&self, turn_id: &str) {
         self.bound.lock().unwrap().remove(turn_id);
     }
@@ -568,6 +572,92 @@ impl TurnBinder {
     /// coming, under its own turn id) nor be cached as the reply: just forget the duplicate's own turn.
     fn on_duplicate_end(&self, turn_id: &str) {
         self.release(turn_id);
+    }
+}
+
+/// TEST VEHICLE (D4, D26): the only oidc reference adapter had no cancel endpoint, so the e2e suite could not drive an
+/// oidc CANCEL. Not a production pattern.
+const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn fresh_cancel_key() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("cancel-{nanos}-{n}")
+}
+
+fn build_cancel(conversation: &str, signed_payload: Vec<u8>) -> Inbound {
+    let mut i = build_inbound(conversation, "", &fresh_cancel_key(), signed_payload);
+    i.control = kubeclaw_proto::channel::Control::Cancel as i32;
+    i
+}
+
+fn cancel_succeeded(text: &str, error: &Option<String>) -> bool {
+    error.is_none() && text == "cancelled"
+}
+
+#[derive(Deserialize)]
+struct CancelRequest {
+    conversation: String,
+}
+
+async fn post_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CancelRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let id_token = bearer_token(&headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "missing Authorization: Bearer <id_token>".to_string(),
+    ))?;
+    let (tx, mut rx) = mpsc::channel::<TurnEvent>(8);
+    state.turns.register_waiter(tx.clone());
+    let cancel = build_cancel(&req.conversation, id_token.into_bytes());
+    if state
+        .outbox_tx
+        .send(Outbox::Inbound(Box::new(cancel)))
+        .await
+        .is_err()
+    {
+        state.turns.forget_waiter(&tx);
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "coordinator link down".to_string(),
+        ));
+    }
+    let reply = tokio::time::timeout(CANCEL_REPLY_TIMEOUT, async {
+        while let Some(ev) = rx.recv().await {
+            if let TurnEvent::Done {
+                turn_id,
+                text,
+                error,
+            } = ev
+            {
+                return Some((turn_id, text, error));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    match reply {
+        Some((turn_id, text, error)) => {
+            state.turns.release(&turn_id);
+            Ok(Json(
+                serde_json::json!({"cancelled": cancel_succeeded(&text, &error), "text": text, "error": error}),
+            ))
+        }
+        None => {
+            state.turns.forget_waiter(&tx);
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "no reply from the coordinator to the cancel request".to_string(),
+            ))
+        }
     }
 }
 
@@ -1155,6 +1245,7 @@ async fn main() {
         .route("/login", get(login))
         .route("/callback", get(callback))
         .route("/message", post(post_message))
+        .route("/cancel", post(post_cancel))
         .route("/healthz", get(healthz))
         .with_state(state);
 
@@ -1695,6 +1786,39 @@ mod tests {
         assert_eq!(rendered["done"], true);
         assert_eq!(rendered["text"], "final answer");
         assert!(rendered.get("delta").is_none());
+    }
+
+    #[test]
+    fn build_cancel_sets_control_cancel_a_fresh_key_and_the_bearer_token() {
+        let a = build_cancel("conv", b"tok".to_vec());
+        let b = build_cancel("conv", b"tok".to_vec());
+        assert_eq!(a.control, kubeclaw_proto::channel::Control::Cancel as i32);
+        assert!(a.text.is_empty() && a.attachments.is_empty());
+        assert_eq!(a.signed_payload, b"tok".to_vec());
+        assert_ne!(
+            a.idempotency_key, b.idempotency_key,
+            "a replayed key would be deduplicated (guide section 10)"
+        );
+    }
+
+    #[test]
+    fn cancel_succeeded_only_for_the_positive_ack() {
+        assert!(cancel_succeeded("cancelled", &None));
+        assert!(!cancel_succeeded("", &Some("nothing_to_cancel: ...".into())));
+        assert!(!cancel_succeeded("cancelled", &Some("x".into())));
+    }
+
+    #[test]
+    fn forget_waiter_removes_only_that_waiter() {
+        let b = TurnBinder::default();
+        let (t1, _r1) = mpsc::channel::<TurnEvent>(1);
+        let (t2, _r2) = mpsc::channel::<TurnEvent>(1);
+        b.register_waiter(t1.clone());
+        b.register_waiter(t2.clone());
+        b.forget_waiter(&t1);
+        let w = b.waiting.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].same_channel(&t2));
     }
 
     #[test]
