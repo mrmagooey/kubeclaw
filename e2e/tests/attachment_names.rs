@@ -144,6 +144,14 @@ fn a_consumed_secret_leaves_no_stored_copy_and_an_ordinary_message_keeps_its_own
     // flagged), so the restarted adapter deletes the fresh copy of the re-sent text too.
     drop(env);
     let env2 = make_env("attsecret-http")?;
+    // Positive control: re-sending the ordinary message's key is answered Duplicate, unflagged, and its copy IS stored after
+    // the restart, so the /secret NOT_FOUND below is meaningful.
+    post_json(&env2, serde_json::json!({"user": NATIVE_USER, "conversation": conv, "text": "hello", "idempotency_key": k_plain}))?;
+    assert_eq!(
+        sent_status(&env2, &conv, &k_plain)?,
+        reqwest::StatusCode::OK,
+        "positive control: a re-sent ordinary message's copy is stored by the restarted adapter"
+    );
     let again = post_json(&env2, serde_json::json!({"user": NATIVE_USER, "conversation": conv, "text": "/secret", "idempotency_key": k_secret}))?;
     assert!(!again.contains("Stored"), "{again}");
     assert_eq!(
