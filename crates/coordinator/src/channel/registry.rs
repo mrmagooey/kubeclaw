@@ -58,12 +58,25 @@ type RedeliveredHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// One live `Session` stream's own routing handles (spec §8.1). Routing goes
 /// to the CURRENT session (`InstanceState.sender`, a copy of one of these);
 /// the rest are kept so one of them can be PROMOTED when the current one ends.
+/// Identifies one live `Session` stream of an instance, so a reply can be pinned to the session its message came from (#54).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SessionId(pub u64);
+
 struct LiveSession {
+    id: SessionId,
     token: Arc<CancellationToken>,
     /// The credential hash this session proved at `attach`.
     hash: String,
     sender: mpsc::Sender<Reply>,
     features: Features,
+}
+
+/// A buffered frame. `target` is the session it was pinned to (None: the current session); a pinned frame whose session is
+/// gone drains to the current session.
+struct Pending {
+    key: MsgKey,
+    msg: CoordinatorMsg,
+    target: Option<SessionId>,
 }
 
 struct InstanceState {
@@ -88,11 +101,20 @@ struct InstanceState {
     /// candidates.
     sessions: Vec<LiveSession>,
     features: Features,
-    pending: VecDeque<(MsgKey, CoordinatorMsg)>,
+    pending: VecDeque<Pending>,
     delivered: HashSet<MsgKey>,
 }
 
 impl InstanceState {
+    /// The sender of `target` when that session is live (open and not cancelled); `None` otherwise.
+    fn live_sender(&self, target: Option<SessionId>) -> Option<mpsc::Sender<Reply>> {
+        let t = target?;
+        self.sessions
+            .iter()
+            .find(|s| s.id == t && !s.sender.is_closed() && !s.token.is_cancelled())
+            .map(|s| s.sender.clone())
+    }
+
     fn new(features: Features) -> Self {
         InstanceState {
             sender: None,
@@ -123,6 +145,7 @@ pub struct ConnectionRegistry {
     /// by default -- a registry with nothing wired in (every test in this
     /// module) just skips the call.
     on_redelivered: Mutex<Option<RedeliveredHook>>,
+    next_session: std::sync::atomic::AtomicU64,
 }
 
 impl Default for ConnectionRegistry {
@@ -136,6 +159,7 @@ impl ConnectionRegistry {
         ConnectionRegistry {
             instances: Mutex::new(HashMap::new()),
             on_redelivered: Mutex::new(None),
+            next_session: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -157,24 +181,26 @@ impl ConnectionRegistry {
     /// stops the drain and leaves the rest queued, in order; the retry trigger
     /// is the next `route` call (which drains before sending anything new).
     fn drain_pending(&self, state: &mut InstanceState, sender: &mpsc::Sender<Reply>) {
-        while let Some((key, msg)) = state.pending.pop_front() {
+        while let Some(Pending { key, msg, target }) = state.pending.pop_front() {
+            // A pinned frame goes to its own session while that is live, else to the current one.
+            let dest = state.live_sender(target).unwrap_or_else(|| sender.clone());
             // best-effort: try_send rather than an async send while holding
             // the lock, so this call never blocks every other instance's
             // routing. A full or closed channel keeps the message (and the
             // rest of the backlog) queued, in order.
-            match sender.try_send(Ok(msg)) {
+            match dest.try_send(Ok(msg)) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(Ok(msg))) => {
                     // Receiver alive but full: keep the message and its
                     // order. The next `route` retries the drain first.
-                    state.pending.push_front((key, msg));
+                    state.pending.push_front(Pending { key, msg, target });
                     break;
                 }
                 // Closed: this session's stream is gone. Keep the message and
                 // the rest of the backlog for the next live session (attach,
                 // promotion or route) rather than discarding it.
                 Err(mpsc::error::TrySendError::Closed(Ok(msg))) => {
-                    state.pending.push_front((key, msg));
+                    state.pending.push_front(Pending { key, msg, target });
                     break;
                 }
                 // Unreachable: only `Ok(msg)` is ever sent here.
@@ -256,6 +282,22 @@ impl ConnectionRegistry {
         sender: mpsc::Sender<Reply>,
         verified_hash: String,
     ) -> Arc<CancellationToken> {
+        self.attach_session(instance_id, features, sender, verified_hash)
+            .0
+    }
+
+    /// `attach`, also returning the new session's id so replies can be pinned to it.
+    pub fn attach_session(
+        &self,
+        instance_id: String,
+        features: Features,
+        sender: mpsc::Sender<Reply>,
+        verified_hash: String,
+    ) -> (Arc<CancellationToken>, SessionId) {
+        let id = SessionId(
+            self.next_session
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
         let mut instances = self.instances.lock().unwrap();
         let state = instances
             .entry(instance_id)
@@ -265,13 +307,14 @@ impl ConnectionRegistry {
         let token = Arc::new(CancellationToken::new());
         state.cancel = Some(token.clone());
         state.sessions.push(LiveSession {
+            id,
             token: token.clone(),
             hash: verified_hash,
             sender: sender.clone(),
             features,
         });
         self.drain_pending(state, &sender);
-        token
+        (token, id)
     }
 
     /// Ends the instance's live session -- cancels its token (which the
@@ -474,7 +517,31 @@ impl ConnectionRegistry {
             .map(|s| s.features)
     }
 
+    /// The pinned session's declared features when it is live, else the instance's current features.
+    pub fn features_for(&self, instance_id: &str, target: Option<SessionId>) -> Option<Features> {
+        let instances = self.instances.lock().unwrap();
+        let state = instances.get(instance_id)?;
+        let pinned = target.and_then(|t| {
+            state
+                .sessions
+                .iter()
+                .find(|s| s.id == t && !s.sender.is_closed() && !s.token.is_cancelled())
+                .map(|s| s.features)
+        });
+        Some(pinned.unwrap_or(state.features))
+    }
+
     pub fn route_start(&self, instance_id: &str, msg: OutboundStart) -> RouteOutcome {
+        self.route_start_to(instance_id, msg, None)
+    }
+
+    /// `route_start`, pinned to `target` while that session is live (`None`: the current session).
+    pub fn route_start_to(
+        &self,
+        instance_id: &str,
+        msg: OutboundStart,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
         let turn_id = msg.turn_id.clone();
         self.route(
             instance_id,
@@ -482,10 +549,21 @@ impl ConnectionRegistry {
             CoordinatorMsg {
                 payload: Some(CoordinatorPayload::OutboundStart(msg)),
             },
+            target,
         )
     }
 
     pub fn route_end(&self, instance_id: &str, msg: OutboundEnd) -> RouteOutcome {
+        self.route_end_to(instance_id, msg, None)
+    }
+
+    /// `route_end`, pinned to `target` while live; a gone session falls back to the current one.
+    pub fn route_end_to(
+        &self,
+        instance_id: &str,
+        msg: OutboundEnd,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
         let turn_id = msg.turn_id.clone();
         self.route(
             instance_id,
@@ -493,6 +571,7 @@ impl ConnectionRegistry {
             CoordinatorMsg {
                 payload: Some(CoordinatorPayload::OutboundEnd(msg)),
             },
+            target,
         )
     }
 
@@ -504,11 +583,21 @@ impl ConnectionRegistry {
     /// moved on -- so this only ever sends best-effort on a live
     /// connection; there is no pending queue for chunks.
     pub fn route_chunk(&self, instance_id: &str, msg: OutboundChunk) -> RouteOutcome {
+        self.route_chunk_to(instance_id, msg, None)
+    }
+
+    /// `route_chunk`, pinned: a chunk whose pinned session is gone is dropped, never redirected.
+    pub fn route_chunk_to(
+        &self,
+        instance_id: &str,
+        msg: OutboundChunk,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
         let instances = self.instances.lock().unwrap();
         let Some(state) = instances.get(instance_id) else {
             return RouteOutcome::UnknownInstance;
         };
-        match &state.sender {
+        match Self::live_dest(state, target, false) {
             Some(sender) => {
                 let payload = CoordinatorMsg {
                     payload: Some(CoordinatorPayload::OutboundChunk(msg)),
@@ -523,14 +612,36 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Destination of a live-only frame: the pinned session when live; else the current session when unpinned or
+    /// `fall_back`; else none (a pinned frame is never redirected, D40).
+    fn live_dest(
+        state: &InstanceState,
+        target: Option<SessionId>,
+        fall_back: bool,
+    ) -> Option<mpsc::Sender<Reply>> {
+        state.live_sender(target).or_else(|| {
+            if target.is_none() || fall_back {
+                state.sender.clone()
+            } else {
+                None
+            }
+        })
+    }
+
     /// The shared live-only path (`Redact`, `Presence`): the current session's channel or `Dropped`, never buffered, never
     /// replayed, never blocking (`try_send`).
-    fn route_live(&self, instance_id: &str, payload: CoordinatorPayload) -> RouteOutcome {
+    fn route_live(
+        &self,
+        instance_id: &str,
+        payload: CoordinatorPayload,
+        target: Option<SessionId>,
+        fall_back: bool,
+    ) -> RouteOutcome {
         let instances = self.instances.lock().unwrap();
         let Some(state) = instances.get(instance_id) else {
             return RouteOutcome::UnknownInstance;
         };
-        match &state.sender {
+        match Self::live_dest(state, target, fall_back) {
             Some(sender) => {
                 let msg = CoordinatorMsg {
                     payload: Some(payload),
@@ -548,28 +659,56 @@ impl ConnectionRegistry {
     /// `Redact` (spec 5.3) is best-effort and live-only, like a chunk: replaying a redaction after a reconnect would delete a
     /// message the user may have re-sent legitimately, and the storage it accompanies never depends on it. No pending queue.
     pub fn route_redact(&self, instance_id: &str, msg: Redact) -> RouteOutcome {
-        self.route_live(instance_id, CoordinatorPayload::Redact(msg))
+        self.route_redact_to(instance_id, msg, None)
+    }
+
+    /// `route_redact`, pinned to `target` while live; a gone session falls back to the current one.
+    pub fn route_redact_to(
+        &self,
+        instance_id: &str,
+        msg: Redact,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        self.route_live(instance_id, CoordinatorPayload::Redact(msg), target, true)
     }
 
     /// `Presence` (typing indicator): live-only, exactly like `route_redact` -- sent to the current session or dropped, never
     /// buffered, never replayed after a reconnect.
     pub fn route_presence(&self, instance_id: &str, msg: Presence) -> RouteOutcome {
-        self.route_live(instance_id, CoordinatorPayload::Presence(msg))
+        self.route_presence_to(instance_id, msg, None)
     }
 
-    fn route(&self, instance_id: &str, key: MsgKey, msg: CoordinatorMsg) -> RouteOutcome {
+    /// `route_presence`, pinned: dropped (never redirected) when the pinned session is gone.
+    pub fn route_presence_to(
+        &self,
+        instance_id: &str,
+        msg: Presence,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        self.route_live(instance_id, CoordinatorPayload::Presence(msg), target, false)
+    }
+
+    fn route(
+        &self,
+        instance_id: &str,
+        key: MsgKey,
+        msg: CoordinatorMsg,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
         let mut instances = self.instances.lock().unwrap();
         let Some(state) = instances.get_mut(instance_id) else {
             return RouteOutcome::UnknownInstance;
         };
-        if state.delivered.contains(&key) || state.pending.iter().any(|(k, _)| k == &key) {
+        if state.delivered.contains(&key) || state.pending.iter().any(|p| p.key == key) {
             return RouteOutcome::Deduped;
         }
         // Retry any backlog first (a full channel earlier left it queued) so
         // a new message can never overtake queued ones.
-        if let Some(sender) = state.sender.clone() {
+        if let Some(sender) = state.live_sender(target).or_else(|| state.sender.clone()) {
             if !state.pending.is_empty() && !sender.is_closed() {
-                self.drain_pending(state, &sender);
+                // Frames whose own session is gone drain to the CURRENT session, not to this frame's pin.
+                let current = state.sender.clone().unwrap_or_else(|| sender.clone());
+                self.drain_pending(state, &current);
             }
             if state.pending.is_empty() && sender.try_send(Ok(msg.clone())).is_ok() {
                 state.delivered.insert(key);
@@ -579,7 +718,7 @@ impl ConnectionRegistry {
         if state.pending.len() >= MAX_PENDING_PER_INSTANCE {
             state.pending.pop_front();
         }
-        state.pending.push_back((key, msg));
+        state.pending.push_back(Pending { key, msg, target });
         RouteOutcome::Buffered
     }
 }
@@ -1561,5 +1700,124 @@ mod tests {
             },
         );
         assert_eq!(out, RouteOutcome::Dropped);
+    }
+
+    use kubeclaw_proto::channel::{Presence, Redact};
+
+    fn two_sessions() -> (ConnectionRegistry, SessionId, SessionId, mpsc::Receiver<Reply>, mpsc::Receiver<Reply>, Arc<CancellationToken>) {
+        let r = ConnectionRegistry::new();
+        let (tx_a, rx_a) = mpsc::channel(8);
+        let (tx_b, rx_b) = mpsc::channel(8);
+        let (tok_a, a) = r.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tok_b, b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        (r, a, b, rx_a, rx_b, tok_a)
+    }
+    fn start(t: &str) -> OutboundStart { OutboundStart { turn_id: t.into(), ..Default::default() } }
+
+    #[test]
+    fn pin_to_a_live_non_current_session() {
+        let (r, a, _b, mut rx_a, mut rx_b, _t) = two_sessions();
+        assert_eq!(r.route_start_to("chan", start("t1"), Some(a)), RouteOutcome::Delivered);
+        assert!(rx_a.try_recv().is_ok(), "the OLDER pinned session received it");
+        assert!(rx_b.try_recv().is_err(), "the current (newest) session did not");
+        assert_eq!(r.route_start_to("chan", start("t2"), None), RouteOutcome::Delivered);
+        assert!(rx_b.try_recv().is_ok(), "None keeps today's rule: the current session");
+    }
+
+    #[test]
+    fn pinned_session_dies_end_falls_back_chunks_dropped() {
+        let (r, a, _b, rx_a, mut rx_b, tok_a) = two_sessions();
+        r.disconnect("chan", &tok_a); // the pinned (older) session ends mid-turn
+        drop(rx_a);
+        assert_eq!(r.route_chunk_to("chan", OutboundChunk { turn_id: "t".into(), text_delta: "x".into() }, Some(a)), RouteOutcome::Dropped);
+        assert_eq!(r.route_presence_to("chan", Presence { turn_id: "t".into(), ..Default::default() }, Some(a)), RouteOutcome::Dropped);
+        assert!(rx_b.try_recv().is_err(), "live-only frames are dropped, not redirected");
+        assert_eq!(r.route_end_to("chan", end("t"), Some(a)), RouteOutcome::Delivered, "End falls back to the current session");
+        match rx_b.try_recv().unwrap().unwrap().payload { Some(CoordinatorPayload::OutboundEnd(e)) => assert_eq!(e.turn_id, "t"), o => panic!("{o:?}") }
+    }
+
+    #[test]
+    fn a_revoked_pinned_session_is_never_routed_to() {
+        let (r, a, _b, mut rx_a, mut rx_b, _t) = two_sessions();
+        r.revoke_self("chan", "h", "test"); // both sessions proved hash "h": both end
+        let (tx_c, mut rx_c) = mpsc::channel(8);
+        r.attach_session("chan".into(), features(), tx_c, "h2".into());
+        assert_eq!(r.route_end_to("chan", end("t"), Some(a)), RouteOutcome::Delivered);
+        assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
+        assert!(rx_c.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_full_pinned_channel_buffers_tagged_and_drains_to_that_session_else_the_current_one() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(1);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (_ta, a) = r.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, _b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        assert_eq!(r.route_start_to("chan", start("fills-a"), Some(a)), RouteOutcome::Delivered);
+        assert_eq!(r.route_end_to("chan", end("t1"), Some(a)), RouteOutcome::Buffered, "A's channel is full");
+        let _ = rx_a.try_recv(); // A drains; the next route retries the backlog first
+        // t1 drains into A's single slot first, so t2 queues behind it (order preserved).
+        assert_eq!(r.route_end_to("chan", end("t2"), Some(a)), RouteOutcome::Buffered);
+        let order: Vec<String> = std::iter::from_fn(|| rx_a.try_recv().ok()).map(|m| match m.unwrap().payload { Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id, o => format!("{o:?}") }).collect();
+        assert_eq!(order, vec!["t1"], "t1 drained to A first (order preserved)");
+        let _ = r.route_end_to("chan", end("t3"), Some(a)); // next poll drains t2 to A
+        let order: Vec<String> = std::iter::from_fn(|| rx_a.try_recv().ok()).map(|m| match m.unwrap().payload { Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id, o => format!("{o:?}") }).collect();
+        assert_eq!(order, vec!["t2"]);
+        assert!(rx_b.try_recv().is_err(), "nothing leaked to the current session while A was live");
+    }
+
+    #[test]
+    fn a_buffered_pinned_frame_for_a_session_that_died_drains_to_the_current_session() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, rx_a) = mpsc::channel(1);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (tok_a, a) = r.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, _b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        r.route_start_to("chan", start("x"), Some(a));
+        assert_eq!(r.route_end_to("chan", end("t1"), Some(a)), RouteOutcome::Buffered);
+        r.disconnect("chan", &tok_a);
+        drop(rx_a);
+        let _ = r.route_start_to("chan", start("poke"), None); // a new route retries the backlog toward the current session
+        let mut ids = Vec::new();
+        while let Ok(Ok(m)) = rx_b.try_recv() { if let Some(CoordinatorPayload::OutboundEnd(e)) = m.payload { ids.push(e.turn_id); } }
+        assert_eq!(ids, vec!["t1"]);
+    }
+
+    #[test]
+    fn unsolicited_none_target_keeps_the_current_session_rule_and_buffer_order_is_preserved() {
+        let r = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let token = r.attach("chan".into(), features(), tx, "h".into());
+        r.disconnect("chan", &token);
+        for i in 0..3 { r.route_end_to("chan", end(&format!("t{i}")), None); }
+        let (tx2, mut rx2) = mpsc::channel(8);
+        r.attach("chan".into(), features(), tx2, "h".into());
+        let got: Vec<String> = std::iter::from_fn(|| rx2.try_recv().ok()).map(|m| match m.unwrap().payload { Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id, o => format!("{o:?}") }).collect();
+        assert_eq!(got, vec!["t0", "t1", "t2"]);
+        let _ = rx.try_recv();
+    }
+
+    #[test]
+    fn redact_goes_to_the_pinned_session_and_falls_back_to_the_current_one() {
+        let (r, a, _b, mut rx_a, mut rx_b, tok_a) = two_sessions();
+        let red = Redact { conversation_ref: "c".into(), native_message_id: "n".into() };
+        assert_eq!(r.route_redact_to("chan", red.clone(), Some(a)), RouteOutcome::Delivered);
+        assert!(rx_a.try_recv().is_ok() && rx_b.try_recv().is_err(), "pinned session got it, live-only");
+        r.disconnect("chan", &tok_a);
+        drop(rx_a);
+        assert_eq!(r.route_redact_to("chan", red, Some(a)), RouteOutcome::Delivered, "pinned session gone: current session");
+        assert!(rx_b.try_recv().is_ok());
+    }
+
+    #[test]
+    fn features_for_prefers_the_pinned_sessions_declaration() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, _ra) = mpsc::channel(1);
+        let (tx_b, _rb) = mpsc::channel(1);
+        let (_ta, a) = r.attach_session("chan".into(), Features { presence: true, ..features() }, tx_a, "h".into());
+        let (_tb, _b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        assert!(r.features_for("chan", Some(a)).unwrap().presence);
+        assert!(!r.features_for("chan", None).unwrap().presence, "the current session did not declare it");
     }
 }
