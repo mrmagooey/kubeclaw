@@ -55,13 +55,13 @@ const END_KIND: &str = "end";
 /// `type_complexity` lint.
 type RedeliveredHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// One live `Session` stream's own routing handles (spec §8.1). Routing goes
-/// to the CURRENT session (`InstanceState.sender`, a copy of one of these);
-/// the rest are kept so one of them can be PROMOTED when the current one ends.
 /// Identifies one live `Session` stream of an instance, so a reply can be pinned to the session its message came from (#54).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
 
+/// One live `Session` stream's own routing handles (spec §8.1). Routing goes
+/// to the CURRENT session (`InstanceState.sender`, a copy of one of these);
+/// the rest are kept so one of them can be PROMOTED when the current one ends.
 struct LiveSession {
     id: SessionId,
     token: Arc<CancellationToken>,
@@ -109,10 +109,14 @@ impl InstanceState {
     /// The sender of `target` when that session is live (open and not cancelled); `None` otherwise.
     fn live_sender(&self, target: Option<SessionId>) -> Option<mpsc::Sender<Reply>> {
         let t = target?;
+        self.live_session(t).map(|s| s.sender.clone())
+    }
+
+    /// `target`'s session when it is live (open and not cancelled).
+    fn live_session(&self, t: SessionId) -> Option<&LiveSession> {
         self.sessions
             .iter()
             .find(|s| s.id == t && !s.sender.is_closed() && !s.token.is_cancelled())
-            .map(|s| s.sender.clone())
     }
 
     fn new(features: Features) -> Self {
@@ -521,13 +525,7 @@ impl ConnectionRegistry {
     pub fn features_for(&self, instance_id: &str, target: Option<SessionId>) -> Option<Features> {
         let instances = self.instances.lock().unwrap();
         let state = instances.get(instance_id)?;
-        let pinned = target.and_then(|t| {
-            state
-                .sessions
-                .iter()
-                .find(|s| s.id == t && !s.sender.is_closed() && !s.token.is_cancelled())
-                .map(|s| s.features)
-        });
+        let pinned = target.and_then(|t| state.live_session(t).map(|s| s.features));
         Some(pinned.unwrap_or(state.features))
     }
 
