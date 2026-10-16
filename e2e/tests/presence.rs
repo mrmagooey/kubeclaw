@@ -30,7 +30,7 @@ fn env(instance: &str, declare_presence: bool) -> Result<Env> {
     let extra: &[(&str, &str)] = if declare_presence {
         &[("KUBECLAW_CHANNEL_DECLARE_PRESENCE", "true")]
     } else {
-        &[]
+        &[("KUBECLAW_CHANNEL_DECLARE_PRESENCE", "false")]
     };
     let adapter = ChannelHttpProcess::start_with_env(
         &binary,
@@ -86,8 +86,14 @@ fn a_declaring_channel_http_stream_shows_typing_true_before_the_reply_and_false_
 ) -> Result<()> {
     support::ensure_control_plane()?;
     let env = env("presence-http", true)?;
-    let body = post(&env, &unique("conv-typing"), &unique("k-typing"))?;
+    let conv = unique("conv-typing");
+    let body = post(&env, &conv, &unique("k-typing"))?;
     let events = parse_sse_named_events(&body);
+    for (n, v) in &events {
+        if n.as_deref() == Some("typing") {
+            assert_eq!(v["conversation"], serde_json::json!(conv), "{v}");
+        }
+    }
     let typing: Vec<(usize, bool)> = events
         .iter()
         .enumerate()
