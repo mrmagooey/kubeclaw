@@ -525,3 +525,55 @@ async fn a_single_session_adapter_sees_no_change() {
     );
     drop(g);
 }
+
+/// Scheme `none` (CANCEL is honoured and owner-scoped by the linked principal), not `oidc_jwt`: the harness here has no OIDC
+/// verifier, and the routing under test does not depend on the scheme.
+#[tokio::test]
+async fn a_cancel_on_another_session_ends_the_turn_on_the_pin_and_is_acked_on_its_own_session() {
+    let (_pool, _r, (tx_a, mut sa), (tx_b, mut sb), _g) =
+        two_sessions("chan-pin6", false, slow_llm().await).await;
+    tx_a.send(inbound_msg(msg(
+        "u1",
+        "conv-a",
+        "k-slow",
+        "DELAY_MS:600000 hold",
+    )))
+    .await
+    .unwrap();
+    // the turn has started on A (its Start arrived) before the CANCEL is sent on B
+    let mut head = Vec::new();
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while !head.iter().any(|t: &String| t.starts_with("start:k-slow:")) {
+            if let Some(coordinator_msg::Payload::OutboundStart(s)) =
+                sa.message().await.unwrap().expect("open").payload
+            {
+                head.push(format!(
+                    "start:{}:{}:{}",
+                    s.idempotency_key, s.turn_id, s.queued
+                ));
+            }
+        }
+    })
+    .await
+    .expect("the turn's Start reached A");
+    let mut cancel = msg("u1", "conv-a", "cancel-1", "");
+    cancel.control = kubeclaw_proto::channel::Control::Cancel as i32;
+    tx_b.send(inbound_msg(cancel)).await.unwrap();
+
+    let on_a = tags_until_ends_from(&mut sa, head, 1).await;
+    let slow_turn = turn_of(&on_a, "k-slow");
+    assert!(
+        on_a.iter().any(|t| t == &format!("end:{slow_turn}")),
+        "the cancelled turn's End arrived on the pin A: {on_a:?}"
+    );
+    let on_b = tags_until_ends(&mut sb, 1).await;
+    let cancel_turn = turn_of(&on_b, "cancel-1");
+    assert!(
+        on_b.iter().any(|t| t == &format!("end:{cancel_turn}")),
+        "the CANCEL's own reply arrived on B: {on_b:?}"
+    );
+    assert!(
+        on_b.iter().all(|t| t != &format!("end:{slow_turn}")),
+        "the cancelled turn's End did not reach B: {on_b:?}"
+    );
+}
