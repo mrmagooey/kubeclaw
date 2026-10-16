@@ -58,7 +58,7 @@ fn s1_ownership_and_erasure_are_documented() {
     assert_mentions("PROJECT-STATE", &state, &["281", "282", "283", "284"]);
     let changelog = read_norm("CHANGELOG.md");
     assert_mentions("CHANGELOG", &changelog, &["conversation_not_owned", "admin:conversations",
-        "adapter that sends `conversation_kind` UNSPECIFIED for rooms now gets owned conversations"]);
+        "adapter that sends `conversation_kind` UNSPECIFIED for rooms gets owned conversations"]);
 }
 
 // replaced by S6.4: this paragraph describes the routing rule BEFORE the session pin.
@@ -108,7 +108,7 @@ fn s3_oidc_cancel_is_documented_and_the_old_refusal_text_is_gone() {
     let install = read_norm("docs/INSTALL.md");
     assert_absent("INSTALL", &install, &["(never on a verified scheme)", "does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`)"]);
     let changelog = read_norm("CHANGELOG.md");
-    assert_mentions("CHANGELOG", &changelog, &["`oidc_jwt` CANCEL is now honoured"]);
+    assert_mentions("CHANGELOG", &changelog, &["`oidc_jwt` CANCEL is honoured: it runs the full verifier"]);
 }
 
 #[test]
