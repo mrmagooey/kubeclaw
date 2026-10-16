@@ -57,6 +57,7 @@ struct Config {
     declare_streaming: bool,
     declare_attachments: bool,
     declare_consulted_links: bool,
+    declare_presence: bool,
     /// A12: the coordinator's blob upload origin (e.g.
     /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
     /// Service DNS name in a real deployment) -- a second address from
@@ -107,6 +108,10 @@ impl Config {
             declare_consulted_links: std::env::var("KUBECLAW_CHANNEL_DECLARE_CONSULTED_LINKS")
                 .map(|v| v != "false")
                 .unwrap_or(true),
+            // TEST VEHICLE: default off; only the exact value "true" declares presence.
+            declare_presence: std::env::var("KUBECLAW_CHANNEL_DECLARE_PRESENCE")
+                .map(|v| v == "true")
+                .unwrap_or(false),
             blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
                 .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
@@ -122,7 +127,7 @@ impl Config {
                 attachments: self.declare_attachments,
                 consulted_links: self.declare_consulted_links,
                 redaction: false,
-                presence: false,
+                presence: self.declare_presence,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
@@ -449,10 +454,16 @@ fn release_idempotency_reservation(
     err
 }
 
+fn render_typing(conversation: &str, typing: bool) -> serde_json::Value {
+    serde_json::json!({ "conversation": conversation, "typing": typing })
+}
+
 // ---------- turn correlation ----------
 
 enum TurnEvent {
     Chunk(String),
+    /// TEST VEHICLE: a typing indicator, surfaced as an SSE `typing` event only so the e2e suite can observe it.
+    Typing { conversation: String, typing: bool },
     Done {
         turn_id: String,
         text: String,
@@ -1077,6 +1088,9 @@ async fn post_message(
                 TurnEvent::Chunk(delta) => {
                     let _ = render_tx.send(TurnEvent::Chunk(delta)).await;
                 }
+                TurnEvent::Typing { conversation, typing } => {
+                    let _ = render_tx.send(TurnEvent::Typing { conversation, typing }).await;
+                }
                 TurnEvent::Done {
                     turn_id,
                     text,
@@ -1127,6 +1141,9 @@ async fn post_message(
             match ev {
                 TurnEvent::Chunk(delta) => {
                     yield Ok(Event::default().data(render_chunk(&delta).to_string()));
+                }
+                TurnEvent::Typing { conversation, typing } => {
+                    yield Ok(Event::default().event("typing").data(render_typing(&conversation, typing).to_string()));
                 }
                 TurnEvent::Done { text, attachments, consulted_links, .. } => {
                     yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links).to_string()));
@@ -1191,12 +1208,18 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
         Some(coordinator_msg::Payload::Registered(r)) => {
             tracing::info!(instance_id = %r.instance_id, "registered with the coordinator");
         }
-        // Presence has no HTTP representation (no typing indicator on this
-        // surface).
+        Some(coordinator_msg::Payload::Presence(p)) => {
+            if let Some(tx) = turns.resolve(&p.turn_id) {
+                let _ = tx
+                    .send(TurnEvent::Typing {
+                        conversation: p.conversation_ref,
+                        typing: p.typing,
+                    })
+                    .await;
+            }
+        }
         // Redact is only sent to adapters that declared Features.redaction; this one does not.
-        Some(coordinator_msg::Payload::Presence(_))
-        | Some(coordinator_msg::Payload::Redact(_))
-        | None => {}
+        Some(coordinator_msg::Payload::Redact(_)) | None => {}
     }
 }
 
@@ -1903,6 +1926,7 @@ mod tests {
             declare_streaming: true,
             declare_attachments: true,
             declare_consulted_links: true,
+            declare_presence: false,
             blob_base_url,
         }
     }
@@ -2415,6 +2439,53 @@ mod tests {
             IdemState::Done(p) => assert_eq!((p.text.as_str(), p.attachments.len()), ("t", 1)),
             _ => panic!("expected the cached terminal payload"),
         }
+    }
+
+    #[test]
+    fn presence_is_declared_only_when_the_knob_is_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config("i", &dir.path().join("c"), String::new());
+        cfg.declare_presence = false;
+        assert!(!cfg.register().features.unwrap().presence);
+        cfg.declare_presence = true;
+        assert!(cfg.register().features.unwrap().presence);
+    }
+
+    #[test]
+    fn typing_renders_as_a_named_sse_payload() {
+        assert_eq!(
+            render_typing("conv-1", true),
+            serde_json::json!({"conversation": "conv-1", "typing": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_presence_frame_reaches_the_bound_waiter_as_a_typing_event() {
+        let turns = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        turns.register_waiter("conv-1", "k1", tx);
+        turns.on_start(
+            "t1",
+            "conv-1",
+            "k1",
+            kubeclaw_proto::channel::OutboundOrigin::OriginReply as i32,
+        );
+        let declared = Declared { attachments: true, consulted_links: true };
+        dispatch(
+            CoordinatorMsg {
+                payload: Some(coordinator_msg::Payload::Presence(
+                    kubeclaw_proto::channel::Presence {
+                        conversation_ref: "conv-1".into(),
+                        typing: true,
+                        turn_id: "t1".into(),
+                    },
+                )),
+            },
+            &turns,
+            &declared,
+        )
+        .await;
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Typing { typing: true, .. })));
     }
 
     #[test]
