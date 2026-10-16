@@ -897,8 +897,10 @@ keep the pasted message anyway (accepted risk 251), so tell users to treat any k
 **Delete your stored copy.** `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd` tells you to
 delete your stored copy of that message (a cache, a log, a UI row). The flag is set for every message the coordinator
 intercepts as a `/secret` command, whether the store succeeded, was refused (`secret_refused`) or the install is
-unconfigured, and also when the coordinator's dedupe check is unavailable (`identity_unavailable`). It is never set for a
-duplicate delivery or a `conversation_not_owned` refusal. The frame is buffered and replayed, and the End carries the flag
+unconfigured, and also when the coordinator's dedupe check is unavailable (`identity_unavailable`). It is also set on the
+reply to a duplicate delivery of a `/secret` message (a retry after a lost reply), so a re-stored copy is deleted too. It is
+never set for a `conversation_not_owned` refusal, and messages refused before interception (size limit, rate limit,
+verification failure) are unflagged. The frame is buffered and replayed, and the End carries the flag
 too because an End may be the only frame that carries it (the Start can fall out of the outbound buffer). To act on it:
 
 - **Flagged Start.** Delete the stored copy whose idempotency key matches the Start's, and remember that you handled this
