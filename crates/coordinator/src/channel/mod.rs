@@ -1046,6 +1046,7 @@ fn refuse_for_dm_only(verification: kubeclaw_store::Verification, raw_kind: i32)
 
 /// May a CANCEL be honoured on a channel with this verification scheme? Only where a replayed CANCEL is harmless or `control`
 /// is bound to what the scheme authenticates (spec D8, S3). Exhaustive on purpose: a new scheme is a compile error here.
+/// An oidc CANCEL runs the full verifier, so a valid token from a never-seen subject provisions the same zero-grant user a message would.
 fn cancel_covered(verification: kubeclaw_store::Verification) -> bool {
     match verification {
         // No signed message exists to capture and replay; the adapter is already the authority for identity and text.
