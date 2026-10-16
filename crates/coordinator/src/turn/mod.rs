@@ -8,6 +8,7 @@ pub mod control;
 pub(crate) mod delegation;
 pub mod hooks;
 pub mod live;
+pub mod presence;
 pub mod read_message;
 pub mod rich;
 pub mod tools;
@@ -1755,6 +1756,14 @@ async fn run_turn_inner(
         }
     };
 
+    // S4: the typing indicator of this running turn. `None` unless the adapter declared Features.presence.
+    let presence = presence::PresenceGuard::start_if_enabled(
+        &deps.outbound,
+        &ctx.turn_id.0,
+        &ctx.conversation_ref,
+    )
+    .await;
+
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a
@@ -1815,6 +1824,11 @@ async fn run_turn_inner(
         Ending::Interrupted(Interrupt::Cancelled(_)) => "cancelled",
         Ending::Interrupted(Interrupt::TimedOut) => "failed",
     });
+    // typing=false goes out BEFORE the terminal message, on every ending (completed, failed, cancelled, timed out). A panic
+    // never reaches here: the guard's Drop sends it while the panic unwinds.
+    if let Some(p) = presence {
+        p.finish().await;
+    }
     let outcome = match ending {
         Ending::Finished(Ok(out)) => {
             deps.outbound
