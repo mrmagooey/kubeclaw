@@ -706,7 +706,7 @@ async fn handle_connection_body(
                                     instance_id: instance_id.clone(),
                                     verified_hash: verified_hash.clone(),
                                     secret_chat: secret_chat.clone(),
-                                    session_id: session_id.0,
+                                    session_id,
                                 },
                                 inbound_msg,
                                 slot,
@@ -750,7 +750,7 @@ struct Origin {
     verified_hash: String,
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
     /// The registry session this Inbound arrived on; its turn's replies are pinned to it (S6, #54).
-    session_id: u64,
+    session_id: registry::SessionId,
 }
 
 /// What `verify_inbound` proved about an `Inbound`.

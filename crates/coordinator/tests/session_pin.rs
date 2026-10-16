@@ -423,7 +423,7 @@ async fn an_inbound_on_the_older_session_is_answered_on_that_session() {
         "{on_a:?}"
     );
     assert!(
-        nothing_within(&mut sb, Duration::from_millis(800)).await,
+        nothing_within(&mut sb, Duration::from_millis(800)).await, // absence window
         "the newest session received nothing for A's turn"
     );
     tx_b.send(inbound_msg(msg("u1", "conv-b", "k-b", "hello from b")))
@@ -432,7 +432,7 @@ async fn an_inbound_on_the_older_session_is_answered_on_that_session() {
     let on_b = tags_until_ends(&mut sb, 1).await;
     assert!(on_b.iter().any(|t| t.starts_with("start:k-b:")), "{on_b:?}");
     assert!(
-        nothing_within(&mut sa, Duration::from_millis(800)).await,
+        nothing_within(&mut sa, Duration::from_millis(800)).await, // absence window
         "A received nothing for B's turn"
     );
 }
@@ -448,7 +448,7 @@ async fn presence_follows_the_originating_session_not_the_newest() {
     let t = turn_of(&tags, "k-a");
     assert!(pos(&tags, &format!("presence:{t}:true")) < pos(&tags, &format!("presence:{t}:false")));
     assert!(
-        nothing_within(&mut sb, Duration::from_millis(800)).await,
+        nothing_within(&mut sb, Duration::from_millis(800)).await, // absence window
         "no typing frame on the other replica"
     );
 }
@@ -465,7 +465,9 @@ async fn the_pinned_session_closes_mid_turn_and_the_end_arrives_on_the_survivor(
     )))
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await; // the turn is running on A's pin
+    // wait until the turn is provably running on A's pin (its Presence(true) arrived)
+    let mut sa = sa;
+    tags_until_presence_true(&mut sa).await;
     drop(tx_a);
     drop(sa); // A's session ends mid-turn
     wait_for_sessions(&registry, "chan-pin3", 1).await;
@@ -499,7 +501,7 @@ async fn a_duplicate_delivery_is_answered_on_the_session_the_duplicate_arrived_o
         "the duplicate's Start+End come back on B: {dup:?}"
     );
     assert!(
-        nothing_within(&mut sa, Duration::from_millis(800)).await,
+        nothing_within(&mut sa, Duration::from_millis(800)).await, // absence window
         "A is not told about B's duplicate"
     );
 }

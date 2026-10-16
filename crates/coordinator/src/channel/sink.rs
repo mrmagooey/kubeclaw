@@ -163,11 +163,11 @@ impl OutboundSink for RegistryOutboundSink {
             .insert(turn_id.to_string(), instance_id.to_string());
     }
 
-    fn pin_turn(&self, turn_id: &str, session: u64) {
+    fn pin_turn(&self, turn_id: &str, session: SessionId) {
         self.turn_sessions
             .lock()
             .unwrap()
-            .insert(turn_id.to_string(), SessionId(session));
+            .insert(turn_id.to_string(), session);
     }
 
     fn has_session(&self, instance_id: &str) -> bool {
@@ -941,7 +941,7 @@ mod tests {
         let (_tb, _b) = registry.attach_session("chan".into(), features(), tx_b, "h".into());
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("pinned", "chan");
-        sink.pin_turn("pinned", a.0);
+        sink.pin_turn("pinned", a);
         sink.send_start("pinned", "conv").await.unwrap();
         assert!(sink.presence_enabled("pinned"), "A declared presence");
         sink.send_presence("pinned", true).await.unwrap();
@@ -989,7 +989,7 @@ mod tests {
         );
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("t", "chan");
-        sink.pin_turn("t", a.0);
+        sink.pin_turn("t", a);
         assert!(
             !sink.presence_enabled("t"),
             "the pinned session did not declare presence"
@@ -1014,7 +1014,7 @@ mod tests {
         let (_tb, _b) = registry.attach_session("chan".into(), pres, tx_b, "h".into());
         let sink = RegistryOutboundSink::new(registry.clone());
         sink.bind_turn("t", "chan");
-        sink.pin_turn("t", a.0);
+        sink.pin_turn("t", a);
         registry.disconnect("chan", &ta);
         sink.send_presence("t", true).await.unwrap();
         sink.send_chunk("t", "x").await.unwrap();
@@ -1038,12 +1038,12 @@ mod tests {
         let (_t, s) = registry.attach_session("chan".into(), features(), tx, "h".into());
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("ended", "chan");
-        sink.pin_turn("ended", s.0);
+        sink.pin_turn("ended", s);
         sink.send_end("ended", "done", None, OutboundRich::default())
             .await
             .unwrap();
         sink.bind_turn("forgotten", "chan");
-        sink.pin_turn("forgotten", s.0);
+        sink.pin_turn("forgotten", s);
         sink.forget_turn("forgotten");
         assert!(sink.turn_sessions.lock().unwrap().is_empty());
     }
@@ -1061,7 +1061,7 @@ mod tests {
         let (_tb, _b) = registry.attach_session("chan".into(), red, tx_b, "h".into());
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("t", "chan");
-        sink.pin_turn("t", a.0);
+        sink.pin_turn("t", a);
         sink.send_redact("t", "chan", "conv", "native-1");
         assert!(matches!(
             rx_a.try_recv().unwrap().unwrap().payload,
