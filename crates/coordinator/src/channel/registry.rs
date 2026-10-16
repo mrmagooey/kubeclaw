@@ -185,30 +185,36 @@ impl ConnectionRegistry {
     /// stops the drain and leaves the rest queued, in order; the retry trigger
     /// is the next `route` call (which drains before sending anything new).
     fn drain_pending(&self, state: &mut InstanceState, sender: &mpsc::Sender<Reply>) {
+        // Head-of-line blocking is per resolved destination: a Full (or closed) channel blocks only the frames that
+        // resolve to it; frames for other sessions still go out. Frames for one destination never overtake each other.
+        let mut blocked: Vec<mpsc::Sender<Reply>> = Vec::new();
+        let mut kept = VecDeque::new();
         while let Some(Pending { key, msg, target }) = state.pending.pop_front() {
             // A pinned frame goes to its own session while that is live, else to the current one.
             let dest = state.live_sender(target).unwrap_or_else(|| sender.clone());
+            if blocked.iter().any(|b| b.same_channel(&dest)) {
+                kept.push_back(Pending { key, msg, target });
+                continue;
+            }
             // best-effort: try_send rather than an async send while holding
             // the lock, so this call never blocks every other instance's
-            // routing. A full or closed channel keeps the message (and the
-            // rest of the backlog) queued, in order.
+            // routing. A full or closed channel keeps the message (and that
+            // destination's later frames) queued, in order.
             match dest.try_send(Ok(msg)) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(Ok(msg))) => {
-                    // Receiver alive but full: keep the message and its
-                    // order. The next `route` retries the drain first.
-                    state.pending.push_front(Pending { key, msg, target });
-                    break;
-                }
-                // Closed: this session's stream is gone. Keep the message and
-                // the rest of the backlog for the next live session (attach,
-                // promotion or route) rather than discarding it.
-                Err(mpsc::error::TrySendError::Closed(Ok(msg))) => {
-                    state.pending.push_front(Pending { key, msg, target });
-                    break;
+                // Full: keep the message and its order; the next `route` retries. Closed: this session's stream is
+                // gone; keep it for the next live session (attach, promotion or route) rather than discarding it.
+                Err(mpsc::error::TrySendError::Full(Ok(msg)))
+                | Err(mpsc::error::TrySendError::Closed(Ok(msg))) => {
+                    blocked.push(dest);
+                    kept.push_back(Pending { key, msg, target });
+                    continue;
                 }
                 // Unreachable: only `Ok(msg)` is ever sent here.
-                Err(_) => break,
+                Err(_) => {
+                    blocked.push(dest);
+                    continue;
+                }
             }
             {
                 // Fix A: this is *redelivery* of a message this instance
@@ -227,6 +233,7 @@ impl ConnectionRegistry {
                 }
             }
         }
+        state.pending = kept;
     }
 
     /// Called ONLY when the current routing slot has just become empty
@@ -708,7 +715,15 @@ impl ConnectionRegistry {
                 let current = state.sender.clone().unwrap_or_else(|| sender.clone());
                 self.drain_pending(state, &current);
             }
-            if state.pending.is_empty() && sender.try_send(Ok(msg.clone())).is_ok() {
+            // It may go straight out only if no older buffered frame resolves to the same destination.
+            let current = state.sender.clone().unwrap_or_else(|| sender.clone());
+            let older_for_dest = state.pending.iter().any(|p| {
+                state
+                    .live_sender(p.target)
+                    .unwrap_or_else(|| current.clone())
+                    .same_channel(&sender)
+            });
+            if !older_for_dest && sender.try_send(Ok(msg.clone())).is_ok() {
                 state.delivered.insert(key);
                 return RouteOutcome::Delivered;
             }
@@ -1817,5 +1832,64 @@ mod tests {
         let (_tb, _b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
         assert!(r.features_for("chan", Some(a)).unwrap().presence);
         assert!(!r.features_for("chan", None).unwrap().presence, "the current session did not declare it");
+    }
+
+    #[test]
+    fn a_wedged_replica_does_not_block_another_replicas_frames_and_order_is_per_target() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(1);
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        let (_ta, a) = r.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        assert_eq!(r.route_start_to("chan", start("fill"), Some(a)), RouteOutcome::Delivered);
+        assert_eq!(r.route_end_to("chan", end("a1"), Some(a)), RouteOutcome::Buffered);
+        assert_eq!(r.route_end_to("chan", end("a2"), Some(a)), RouteOutcome::Buffered);
+        // B is live: its frames go out despite A's backlog, in order.
+        assert_eq!(r.route_end_to("chan", end("b1"), Some(b)), RouteOutcome::Delivered);
+        assert_eq!(r.route_end_to("chan", end("b2"), Some(b)), RouteOutcome::Delivered);
+        let got: Vec<String> = std::iter::from_fn(|| rx_b.try_recv().ok()).map(|m| turn_of(m)).collect();
+        assert_eq!(got, vec!["b1", "b2"]);
+        // A's frames stay buffered in order and drain once A has room.
+        let _ = rx_a.try_recv();
+        let _ = r.route_end_to("chan", end("poke1"), Some(b));
+        assert_eq!(turn_of(rx_a.try_recv().unwrap()), "a1");
+        let _ = r.route_end_to("chan", end("poke2"), Some(b));
+        assert_eq!(turn_of(rx_a.try_recv().unwrap()), "a2");
+    }
+
+    #[test]
+    fn two_buffered_frames_for_one_target_go_out_in_order_and_a_new_one_does_not_overtake() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, _rx_a) = mpsc::channel(1);
+        let (tx_b, mut rx_b) = mpsc::channel(1);
+        let (_ta, _a) = r.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        assert_eq!(r.route_start_to("chan", start("fill"), Some(b)), RouteOutcome::Delivered);
+        assert_eq!(r.route_end_to("chan", end("b1"), Some(b)), RouteOutcome::Buffered);
+        assert_eq!(r.route_end_to("chan", end("b2"), Some(b)), RouteOutcome::Buffered);
+        let mut got = Vec::new();
+        for i in 0..4 {
+            while let Ok(m) = rx_b.try_recv() { got.push(match m.unwrap().payload { Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id, _ => "fill".into() }); }
+            let _ = r.route_end_to("chan", end(&format!("p{i}")), Some(b));
+        }
+        while let Ok(m) = rx_b.try_recv() { got.push(match m.unwrap().payload { Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id, _ => "fill".into() }); }
+        let ends: Vec<&String> = got.iter().filter(|t| *t != "fill").collect();
+        assert_eq!(&ends[..2], [&"b1".to_string(), &"b2".to_string()], "{got:?}");
+    }
+
+    #[test]
+    fn a_buffered_frame_for_b_drains_past_a_wedged_frame_for_a() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, _rx_a) = mpsc::channel(1);
+        let (tx_b, mut rx_b) = mpsc::channel(1);
+        let (_ta, a) = r.attach_session("chan".into(), features(), tx_a, "h".into());
+        let (_tb, b) = r.attach_session("chan".into(), features(), tx_b, "h".into());
+        r.route_start_to("chan", start("fa"), Some(a));
+        r.route_start_to("chan", start("fb"), Some(b));
+        assert_eq!(r.route_end_to("chan", end("a1"), Some(a)), RouteOutcome::Buffered);
+        assert_eq!(r.route_end_to("chan", end("b1"), Some(b)), RouteOutcome::Buffered, "queued behind a1");
+        let _ = rx_b.try_recv(); // B has room; A stays wedged
+        let _ = r.route_end_to("chan", end("b2"), Some(b)); // triggers a drain
+        assert_eq!(turn_of(rx_b.try_recv().unwrap()), "b1", "b1 is not blocked by A's a1");
     }
 }
