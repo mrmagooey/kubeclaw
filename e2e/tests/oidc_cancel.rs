@@ -76,12 +76,42 @@ fn web_session(conv: &str) -> Result<OidcWebSession> {
 
 fn wait_for_new_job(baseline: &[String], budget: Duration) -> Result<String> {
     wait_until(
-        "a new tool Job appearing (the turn never reached its tool)",
+        "a new tool-slow Job appearing (the turn never reached its tool)",
         budget,
         Duration::from_millis(500),
-        || Ok(job_names()?.into_iter().find(|n| !baseline.contains(n))),
+        || {
+            for n in job_names()?.into_iter().filter(|n| !baseline.contains(n)) {
+                // Only the slow tool's Job counts: a stray Job must not trigger the cancel early.
+                if job_image(&n)? == SLOW_IMAGE {
+                    return Ok(Some(n));
+                }
+            }
+            Ok(None)
+        },
         || format!("baseline {baseline:?}"),
     )
+}
+
+/// Joins the background turn thread on drop (client timeout bounds it at 90 s), so Cleanup never
+/// deletes rows from under a still-running turn, including on an early `?` exit or a panic.
+struct TurnGuard(Option<std::thread::JoinHandle<Result<String>>>);
+
+impl TurnGuard {
+    fn join(&mut self) -> Result<String> {
+        self.0
+            .take()
+            .expect("turn already joined")
+            .join()
+            .map_err(|_| anyhow::anyhow!("the turn thread panicked"))?
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[test]
@@ -104,7 +134,7 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
         session.id_token.clone(),
         conv.clone(),
     );
-    let turn = std::thread::spawn(move || -> Result<String> {
+    let mut turn = TurnGuard(Some(std::thread::spawn(move || -> Result<String> {
         final_text(post_message(
             &client,
             &base,
@@ -113,7 +143,7 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
             LONG_TOOL,
             &format!("oc-long-{pid}"),
         )?)
-    });
+    }));
     // The turn is now blocked inside its tool, so channel-web has already bound it to its waiter
     // (FIFO pairing is therefore unambiguous when the cancel registers its own waiter next).
     let _job = wait_for_new_job(&before, Duration::from_secs(90))?;
@@ -130,9 +160,7 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
         reply["cancelled"], true,
         "the owner's oidc cancel is acked: {reply}"
     );
-    let text = turn
-        .join()
-        .map_err(|_| anyhow::anyhow!("the turn thread panicked"))??;
+    let text = turn.join()?;
     assert!(
         text.contains("turn_cancelled"),
         "the cancelled turn's stream ends turn_cancelled: {text}"
@@ -140,8 +168,8 @@ fn an_oidc_turn_cancelled_through_channel_web_ends_turn_cancelled() -> Result<()
     // The conversation is usable again.
     let follow = session.say("hello again", &format!("oc-follow-{pid}"))?;
     assert!(
-        !follow.is_empty() && !follow.contains("turn_error"),
-        "{follow}"
+        follow.contains("echo: hello again"),
+        "the follow-up gets the model's echo reply: {follow}"
     );
     Ok(())
 }
