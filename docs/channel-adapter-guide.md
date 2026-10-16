@@ -17,7 +17,7 @@ Never expose it to untrusted peers.
 `reference/channel-web` is likewise a protocol vehicle, for the `oidc_jwt` scheme (Authorization Code + PKCE, forwarding the ID
 token in `Inbound.signed_payload`). It is not a production pattern: it has no session handling, does not refresh tokens, and
 **does no conversation-ownership check on the adapter side** (the coordinator enforces ownership for new `oidc_jwt` conversations, section 8a, so this is true in practice only for legacy and GROUP conversations; a caller who can present a valid token can write to any `conversation_ref` it names;
-its module doc lists every omission). Section 8a is the contract for an `oidc_jwt` adapter.
+its module doc lists every omission). Its `POST /cancel` is a test vehicle that forwards the user's token with `CONTROL_CANCEL`; it is not a pattern to copy. Section 8a is the contract for an `oidc_jwt` adapter.
 
 New here: section 17 says how to get the proto and the conformance harness, section 18 lists the environment variables and
 stdout line the reference adapters share, and `docs/INSTALL.md` (step 12) is the operator side: creating your instance and giving its
@@ -46,10 +46,10 @@ users tool access.
 - **Device-bound transports (Signal and the like): read section 13.** Your adapter is the
   cryptographic endpoint and the verifier of sender identity; send a stable account id (never a
   phone number), a key fingerprint on every message, the conversation kind, and key-change events.
-- **Do not offer cancel on a verified channel.** The coordinator refuses `CONTROL_CANCEL` on
-  `oidc_jwt`, `matrix_event` and `signed_webhook` channels (`cancel_not_supported`), so a captured
-  signed message cannot be replayed as a cancel. See section 10, "Where it works", for how to know
-  your scheme and what to tell the user.
+- **Cancel depends on the verification scheme.** `matrix_event` and `signed_webhook` channels still refuse
+  `CONTROL_CANCEL` with `cancel_not_supported`, so a captured signed message cannot be replayed as a cancel; do not
+  offer cancel there. An `oidc_jwt` channel honours it after full verification (section 8a). See section 10,
+  "Where it works", for how to know your scheme and what to tell the user.
 - **Credentials pasted in chat (`/secret`): read section 14.** Send `conversation_kind` DIRECT only for a genuine 1:1
   conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
   quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
@@ -458,7 +458,16 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
   for that user. Choose (2) only when one party operates both and you accept that. (INSTALL, "OIDC requirements".)
 - **The issuer must be reachable the way the token names it.** `iss` is compared as an exact string, and the issuer URL has to be
   reachable by both the user's browser and the coordinator's JWKS path. See INSTALL, "OIDC issuer reachability".
-- **No cancel.** An `oidc_jwt` channel refuses `CONTROL_CANCEL` with `cancel_not_supported` (section 10).
+- **Cancel.** On an `oidc_jwt` channel a CANCEL is honoured after the same verification as a message: send the user's
+  fresh ID token in `signed_payload` exactly as for a message, with `Inbound.control = CONTROL_CANCEL`. Note that a CANCEL whose
+  token is expired or invalid is refused `identity_expired` or `identity_invalid` (a disabled user: `identity_invalid`),
+  and nothing is cancelled. Only the verified principal's own running turn and queued messages are cancelled; a
+  non-owner's CANCEL is answered `nothing_to_cancel`, identical to "nothing is running". A replayed CANCEL
+  `idempotency_key` is deduplicated and answered `nothing_to_cancel`. A CANCEL never creates a conversation, and a
+  valid token from a subject the coordinator has never seen provisions the same zero-grant user a message would.
+  `matrix_event` and `signed_webhook` channels still refuse CANCEL with `cancel_not_supported`, before any verifier is
+  called (section 10). `reference/channel-web`'s `POST /cancel` is a test vehicle for this path, not a production
+  pattern.
 
 ### Conversation ownership
 
@@ -472,7 +481,8 @@ idempotency key is not recorded.
 An adapter that hosts rooms on an `oidc_jwt` channel must send `conversation_kind` GROUP for rooms: UNSPECIFIED now means 1:1 and
 gets an owner (a behaviour change from earlier releases, where nothing was bound). Conversations that exist at upgrade stay shared:
 no owner was ever recorded for them, so they remain open to any verified user of the instance until an operator binds one with
-`kubeclaw-admin conversation set-owner` (INSTALL, "Retention"). A disabled user is refused on every verification scheme.
+`kubeclaw-admin conversation set-owner` (INSTALL, "Retention"). A disabled user is refused on every verification scheme. The ownership check is skipped for CANCEL: a non-owner's CANCEL
+on an owned conversation is answered `nothing_to_cancel`, never `conversation_not_owned`, so a CANCEL cannot be used to learn who owns a conversation.
 
 `History` and `DeleteConversation` stay scoped to the adapter: they authenticate the channel credential, not an end user, so the
 adapter must check its own users on them before it asks for a ref. The coordinator does not check ownership on those two calls.
@@ -624,8 +634,9 @@ delays later messages of the same session from being accepted, at most 30 s, aft
 **Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
 `native_identity` and `conversation_ref` are as for a message. CANCEL is honoured on `none` and
-`adapter_attested` channels only (table below). On both of those, `signed_payload` MUST stay empty: neither scheme accepts a
-signed payload, and a message carrying one is refused (`identity_invalid`), a CANCEL included. The other schemes refuse CANCEL
+`adapter_attested` channels, where `signed_payload` MUST stay empty (neither scheme accepts a signed payload, and a message
+carrying one is refused with `identity_invalid`, a CANCEL included), and on `oidc_jwt` channels, where the CANCEL carries the
+ID token in `signed_payload` like a message (table below). `matrix_event` and `signed_webhook` refuse CANCEL
 before they look at `signed_payload` at all. Old adapters never set the field and behave exactly as before.
 Never send a value other than 0 or 1: an unknown value is refused (`unsupported_control`),
 not ignored.
@@ -654,16 +665,17 @@ not ignored.
   |---|---|
   | `none` | honoured (there is no signed message to replay) |
   | `adapter_attested` | honoured (like `none`: there is no signed message to replay) |
-  | `oidc_jwt` | refused, `cancel_not_supported` (the token proves identity only) |
+  | `oidc_jwt` | honoured, owner-scoped, after full token verification (the token is presented fresh on every `Inbound`) |
   | `matrix_event` | refused (the event id covers room, sender, body, not `control`) |
   | `signed_webhook` | refused (the HMAC covers the request body, not `control`) |
 
-  On the refused schemes only the operator can cancel: `kubeclaw-admin turn cancel` (INSTALL,
+  On the refused schemes (`matrix_event`, `signed_webhook`) only the operator can cancel: `kubeclaw-admin turn cancel` (INSTALL,
   "Operating turn control (G5a)"). What to do about it as an adapter author:
   - **Learn your scheme from `Registered.verification`.** The coordinator reports it in the `Registered`
     frame right after `Register` (the reference `channel-http` is a `none` channel and always offers cancel).
-  - **Do not offer cancel on `oidc_jwt`, `matrix_event` or `signed_webhook` channels**: hide or disable the
-    control rather than sending a CANCEL you know will be refused.
+  - **Do not offer cancel on `matrix_event` or `signed_webhook` channels**: hide or disable the
+    control rather than sending a CANCEL you know will be refused. On `oidc_jwt` offer it, sending the fresh token
+    with it; an expired token is `identity_expired`, so refresh or re-login first.
   - **If you send one anyway** (or the operator changed the scheme), the reply is an End with
     `cancel_not_supported` and the text `cancel is not available on this channel`. Show it, and tell the
     user to ask an operator, who can cancel the turn with `kubeclaw-admin turn cancel <turn-id>`.

@@ -1847,7 +1847,7 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   turn that is already stopping answers `already_cancelling: true`; an unknown id is `not found`. It
   writes an audit row (`resource turn:<id>`, `verb admin`) and logs `admin turn cancel` naming the operator.
   **This is the recovery for a stuck conversation**, and the only way to cancel on a channel whose
-  verification scheme does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`).
+  verification scheme does not cover the CANCEL control (`matrix_event`, `signed_webhook`; `oidc_jwt` honours CANCEL after full verification, owner-scoped).
   The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
   (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
   answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.

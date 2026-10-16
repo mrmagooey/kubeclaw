@@ -78,3 +78,32 @@ fn s2_guide_and_install_state_the_one_session_routing_consequence() {
         "run a stateful web adapter as a single replica",
     ]);
 }
+
+#[test]
+fn s3_oidc_cancel_is_documented_and_the_old_refusal_text_is_gone() {
+    let guide = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions("guide", &guide, &[
+        "On an `oidc_jwt` channel a CANCEL is honoured after the same verification as a message",
+        "`matrix_event` and `signed_webhook` channels still refuse CANCEL with `cancel_not_supported`",
+        "a CANCEL whose token is expired or invalid is refused `identity_expired` or `identity_invalid`",
+        "a non-owner's CANCEL is answered `nothing_to_cancel`",
+        "`POST /cancel` is a test vehicle",
+    ]);
+    assert_absent("guide", &guide, &[
+        "Do not offer cancel on a verified channel",
+        "oidc_jwt refuses CANCEL",
+        "An `oidc_jwt` channel refuses `CONTROL_CANCEL`",
+        "refused, `cancel_not_supported` (the token proves identity only)",
+        "`oidc_jwt`, `matrix_event` and `signed_webhook` channels (`cancel_not_supported`)",
+        "Do not offer cancel on `oidc_jwt`, `matrix_event` or `signed_webhook` channels",
+    ]);
+    let spec = read_norm("docs/specs/2026-10-05-v2-turn-control.md");
+    assert_mentions("turn-control spec", &spec, &["Amended 2026-10-15 (deferred adapter issues S3)"]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions("PROJECT-STATE", &state, &["CANCEL is refused on `matrix_event` and `signed_webhook`; honoured on `oidc_jwt` after full verification, owner-scoped"]);
+    assert_absent("PROJECT-STATE", &state, &["CANCEL is refused on every verified channel scheme"]);
+    let install = read_norm("docs/INSTALL.md");
+    assert_absent("INSTALL", &install, &["does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`)"]);
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions("CHANGELOG", &changelog, &["`oidc_jwt` CANCEL is now honoured"]);
+}
