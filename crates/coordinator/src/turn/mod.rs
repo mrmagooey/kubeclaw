@@ -1220,6 +1220,17 @@ async fn run_turn_body(
 
     // Before this turn's user message is appended (a synthetic result must directly follow its
     // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
+    // S4: the typing indicator starts only now -- every refusal above (disabled principal, quota, anonymous denial,
+    // attachment ownership) ends the turn without one. The guard lives in `trail` so the caller can `finish` it before the
+    // terminal message, and a panic or abort drops it (-> one spawned false).
+    let guard = presence::PresenceGuard::start_if_enabled(
+        &deps.outbound,
+        &ctx.turn_id.0,
+        &ctx.conversation_ref,
+    )
+    .await;
+    trail.set_presence(guard);
+
     close_orphan_tool_uses(deps, ctx).await;
 
     // G5b: a task follow-up injects its synthetic pair HERE, where a user message would go: after the
@@ -1756,14 +1767,6 @@ async fn run_turn_inner(
         }
     };
 
-    // S4: the typing indicator of this running turn. `None` unless the adapter declared Features.presence.
-    let presence = presence::PresenceGuard::start_if_enabled(
-        &deps.outbound,
-        &ctx.turn_id.0,
-        &ctx.conversation_ref,
-    )
-    .await;
-
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a
@@ -1826,7 +1829,7 @@ async fn run_turn_inner(
     });
     // typing=false goes out BEFORE the terminal message, on every ending (completed, failed, cancelled, timed out). A panic
     // never reaches here: the guard's Drop sends it while the panic unwinds.
-    if let Some(p) = presence {
+    if let Some(p) = trail.take_presence() {
         p.finish().await;
     }
     let outcome = match ending {
@@ -2163,9 +2166,18 @@ pub struct TaskInjection {
 /// The assistant rows THIS turn persisted, so the interrupted-turn cleanup closes only its own
 /// `tool_use`s (never another turn's on the same conversation, e.g. a slot-less scheduled turn).
 #[derive(Default)]
-struct TurnTrail(std::sync::Mutex<Vec<i64>>);
+struct TurnTrail(
+    std::sync::Mutex<Vec<i64>>,
+    std::sync::Mutex<Option<presence::PresenceGuard>>,
+);
 
 impl TurnTrail {
+    fn set_presence(&self, g: Option<presence::PresenceGuard>) {
+        *self.1.lock().unwrap_or_else(|p| p.into_inner()) = g;
+    }
+    fn take_presence(&self) -> Option<presence::PresenceGuard> {
+        self.1.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
     fn record(&self, assistant_row: i64) {
         self.0
             .lock()

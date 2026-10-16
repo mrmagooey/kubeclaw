@@ -59,7 +59,7 @@ async fn link_identity_with_grants(
     channel_instance_id: &str,
     native_identity: &str,
     _tools: &[&str],
-) {
+) -> uuid::Uuid {
     let user_id = uuid::Uuid::new_v4();
     sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
         .bind(user_id)
@@ -74,6 +74,7 @@ async fn link_identity_with_grants(
         .execute(pool)
         .await
         .expect("insert identity");
+    user_id
 }
 
 /// Starts a real coordinator gRPC server on an ephemeral port, wired with a real `TurnDeps`.
@@ -455,5 +456,166 @@ async fn a_queued_turn_emits_no_presence_until_it_runs() {
     assert!(
         pos(&tags, &format!("end:{t1}")) < first_p2,
         "no presence for m2 before m1's end: {tags:?}"
+    );
+}
+
+async fn assert_refused_without_presence(
+    pool: PgPool,
+    chan: &str,
+    llm: Arc<dyn kubeclaw_coordinator::LlmProvider>,
+    who: &str,
+) {
+    let (_d, _r, addr) = spawn_server_with(pool, llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_with(addr, register_with_presence(chan, true), "cred").await;
+    tx.send(inbound_msg(msg(who, "conv", "k1", "ping")))
+        .await
+        .unwrap();
+    let tags = tags_until_ends(&mut stream, 1).await;
+    assert!(
+        tags.iter().any(|t| t.starts_with("end:")),
+        "the refusal is still delivered: {tags:?}"
+    );
+    assert!(
+        tags.iter().all(|t| !t.starts_with("presence:")),
+        "a refused turn emits no Presence: {tags:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_quota_refused_turn_emits_no_presence() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-pr1", "cred").await;
+    let user = link_identity_with_grants(&pool, "chan-pr1", "u1", &[]).await;
+    sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, NULL, 'llm_turn', 0, 1, 0.0, now())")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refused_without_presence(pool, "chan-pr1", scripted_llm("pong"), "u1").await;
+}
+
+#[tokio::test]
+async fn an_anonymous_denied_turn_emits_no_presence() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-pr2", "cred").await;
+    // "stranger" is linked to no user: anonymous, with no bucket provisioned -> denied (fail closed)
+    assert_refused_without_presence(pool, "chan-pr2", scripted_llm("pong"), "stranger").await;
+}
+
+#[tokio::test]
+async fn a_disabled_principal_turn_emits_no_presence() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-pr3", "cred").await;
+    let user = link_identity_with_grants(&pool, "chan-pr3", "u1", &[]).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refused_without_presence(pool, "chan-pr3", scripted_llm("pong"), "u1").await;
+}
+
+/// Wraps the real sink; `send_presence(false)` is slow, and every false / terminal message is logged in the order it
+/// COMPLETES/starts, so "false before End" is pinned deterministically rather than raced.
+struct OrderSink {
+    inner: Arc<dyn kubeclaw_coordinator::turn::OutboundSink>,
+    log: Arc<std::sync::Mutex<Vec<(String, &'static str)>>>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::turn::OutboundSink for OrderSink {
+    fn bind_turn(&self, t: &str, i: &str) {
+        self.inner.bind_turn(t, i)
+    }
+    fn has_session(&self, i: &str) -> bool {
+        self.inner.has_session(i)
+    }
+    async fn send_start(&self, t: &str, c: &str) -> anyhow::Result<()> {
+        self.inner.send_start(t, c).await
+    }
+    async fn send_chunk(&self, t: &str, d: &str) -> anyhow::Result<()> {
+        self.inner.send_chunk(t, d).await
+    }
+    fn presence_enabled(&self, t: &str) -> bool {
+        self.inner.presence_enabled(t)
+    }
+    async fn send_presence(&self, t: &str, typing: bool) -> anyhow::Result<()> {
+        if !typing {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let r = self.inner.send_presence(t, typing).await;
+        if !typing {
+            self.log.lock().unwrap().push((t.to_string(), "false"));
+        }
+        r
+    }
+    async fn send_end(
+        &self,
+        t: &str,
+        text: &str,
+        error: Option<String>,
+        rich: kubeclaw_coordinator::turn::OutboundRich,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.log.lock().unwrap().push((t.to_string(), "end"));
+        self.inner.send_end(t, text, error, rich).await
+    }
+    async fn send_end_coded(
+        &self,
+        t: &str,
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        self.log.lock().unwrap().push((t.to_string(), "end"));
+        self.inner.send_end_coded(t, code, message).await
+    }
+}
+
+#[tokio::test]
+async fn on_cancel_the_false_is_observed_before_the_terminal_message_even_when_it_is_slow() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-po", "cred").await;
+    link_identity_with_grants(&pool, "chan-po", "u1", &[]).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l2 = log.clone();
+    let (_d, _r, addr) = spawn_server_configured(
+        pool.clone(),
+        slow_llm().await,
+        HashMap::new(),
+        None,
+        move |d| {
+            d.outbound = Arc::new(OrderSink {
+                inner: d.outbound.clone(),
+                log: l2,
+            });
+        },
+    )
+    .await;
+    let (tx, mut stream) =
+        connect_with(addr, register_with_presence("chan-po", true), "cred").await;
+    tx.send(inbound_msg(msg(
+        "u1",
+        "conv",
+        "slow",
+        "DELAY_MS:600000 hold",
+    )))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let mut cancel = msg("u1", "conv", "cancel-1", "");
+    cancel.control = kubeclaw_proto::channel::Control::Cancel as i32;
+    tx.send(inbound_msg(cancel)).await.unwrap();
+    let tags = tags_until_ends(&mut stream, 2).await;
+    let slow_turn = turn_of(&tags, "slow");
+    let seen: Vec<&str> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| *t == slow_turn)
+        .map(|(_, k)| *k)
+        .collect();
+    assert_eq!(
+        seen,
+        vec!["false", "end"],
+        "false completes before the End starts"
     );
 }
