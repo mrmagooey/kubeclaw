@@ -28,6 +28,4 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
 - Admin routes `GET /admin/conversations`, `DELETE /admin/conversations/:id`, `PUT /admin/conversations/:id/owner` and
   `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
   `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
-
-### Known limitations
-- Replies go to the adapter instance's most recent session, so run one replica per adapter instance (guide section 7, #54).
+- In multi-session instances replies are routed to the session that sent the Inbound (was: the most recently attached session), so multi-replica adapters work for solicited replies; unsolicited turns still go to the most recently attached session (guide section 7, #54).

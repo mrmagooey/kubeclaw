@@ -191,8 +191,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   runs. Typing also appears for turns the coordinator starts itself (schedules and task deliveries), because a reply is being prepared there too. On a panic or abort a best-effort `typing = false` may arrive after the `OutboundEnd`.
   Presence is live-only: it is never buffered and never replayed after a reconnect (clear all typing indicators when your session drops or reconnects), and it is dropped
   if your channel is full, so a `typing = false` can be lost: expire a typing indicator locally
-  (suggested: about 10 seconds without a refresh). Presence follows the same session routing as the
-  other outbound frames (the most recently attached session). A richer status frame (progress, tool
+  (suggested: about 10 seconds without a refresh). Presence follows the turn's originating session (the one that sent the Inbound) and is dropped if that session ends; for a turn the coordinator starts itself it goes to the most recently attached session. A richer status frame (progress, tool
   names) is not part of this contract. The reference `channel-http` surfaces it as an SSE `typing`
   event when `KUBECLAW_CHANNEL_DECLARE_PRESENCE=true`; that is a test vehicle, not a pattern to copy.
 - Inbound `reply_to` is carried on the wire but not used by the coordinator today. `Inbound.ts` is
@@ -398,24 +397,7 @@ show the host so a user can judge.
 
 ## 7. Multiple sessions and routing
 
-An instance may have several live sessions (replicas, rolling updates). Replies
-go to the most recently attached session. When it ends or is revoked, the
-coordinator promotes the most recently attached surviving session and flushes
-buffered replies to it, in order (a full channel keeps the remainder pending,
-order preserved). A revoked or cancelled session is never promoted, and
-deleting an instance promotes nothing. Features are taken from the session that
-is current at send time (risk 148): replicas of one instance should declare the
-same features.
-
-Replies go to one session per instance: the most recently attached. Earlier
-sessions stay live and keep handling Inbounds, but every reply (including the
-reply to a message that arrived on an older session) is delivered on the
-newest one. A stateful adapter, for example one that holds browser SSE
-connections, must run a single replica, or fan replies out itself: the session
-that receives a frame republishes it to the replica that holds the user's
-connection. A rolling update moves in-flight replies to the newest session, so
-a single-replica stateful adapter should use `strategy: Recreate` (as
-`e2e/manifests/channel-matrix.yaml` does).
+An instance may have several live sessions (replicas, rolling updates). A reply to an Inbound goes to the session that sent that Inbound: every frame of that turn (Start, Chunks, Presence, End, including the flagged ones) and the Redact of the Inbound's own message targets it while it is live. Multi-replica adapters are supported for solicited replies. Unsolicited turns (schedules, task deliveries, background follow-ups) go to the most recently attached session; when it ends or is revoked the coordinator promotes the most recently attached surviving session and flushes buffered frames to it in order. A duplicate-delivery reply goes to the session the duplicate arrived on. If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped (they are live-only); a multi-replica adapter must accept an `OutboundEnd` whose `OutboundStart` you never saw (the End carries the full text and the `conversation_ref`). A revoked or cancelled session is never routed to. Features are taken from the session that sent the Inbound (risk 148): replicas of one instance should still declare the same features. Redact goes to the session that sent the Inbound (that session holds the stored copy), live-only, and falls back to the current session if that session is gone.
 
 ## 8. Verification and trust
 

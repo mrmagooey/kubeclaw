@@ -893,7 +893,7 @@ Order of operations (each step needs the one before):
      --from-file=credential=cred.txt --from-file=token=token.txt   # omit token if the adapter spends no entries
    ```
 
-Replies are delivered to one session per channel instance, the most recently attached. Consequently run a stateful web adapter as a single replica (`replicas: 1`) unless it fans replies out between its replicas itself.
+Because replies to an Inbound are delivered to the session that sent it, a web adapter may run several replicas; unsolicited turns (schedules, task deliveries) go to the most recently attached session.
 
 A minimal Deployment (derived from `e2e/manifests/channel-web.yaml`; the environment variable names are those the reference
 adapters read, yours may differ; the image should be pinned by digest like every other image):
