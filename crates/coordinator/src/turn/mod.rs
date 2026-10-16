@@ -241,6 +241,20 @@ pub(crate) fn attachment_block(
     block
 }
 
+/// Sanitised wire names keyed by sha256; the first name for a repeated sha wins (as outbound `add_delivery`).
+pub(crate) fn inbound_names(attachments: &[AttachmentRef]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for a in attachments {
+        let Some(sha) = a.uri.strip_prefix("blob:sha256:") else {
+            continue;
+        };
+        if let Some(n) = rich::sanitise_attachment_name(&a.name) {
+            names.entry(sha.to_string()).or_insert(n);
+        }
+    }
+    names
+}
+
 pub struct TurnDeps {
     pub pool: sqlx::PgPool,
     /// G5c: the in-flight set and the background knobs; shared with the reconciler.
@@ -1185,13 +1199,7 @@ async fn run_turn_body(
     // is looked up by `sha256` alone, and every value used from here on
     // (`owned_blobs`) is the DATABASE's row, not the inbound's claim.
     // D31/D32: advisory wire names, sanitised, keyed by sha256 (the stored blob row, not the wire, stays authoritative).
-    let names: HashMap<String, String> = attachments
-        .iter()
-        .filter_map(|a| {
-            let sha = a.uri.strip_prefix("blob:sha256:")?;
-            Some((sha.to_string(), rich::sanitise_attachment_name(&a.name)?))
-        })
-        .collect();
+    let names = inbound_names(&attachments);
     let mut owned_blobs: Vec<kubeclaw_store::attachment::BlobRow> =
         Vec::with_capacity(attachments.len());
     for a in &attachments {
@@ -2734,7 +2742,20 @@ mod end_path_tests {
 
 #[cfg(test)]
 mod attachment_block_tests {
-    use super::attachment_block;
+    use super::{attachment_block, inbound_names, AttachmentRef};
+
+    #[test]
+    fn a_repeated_sha_keeps_its_first_sanitised_name() {
+        let r = |n: &str| AttachmentRef {
+            uri: "blob:sha256:ab".into(),
+            name: n.into(),
+            mime: String::new(),
+            size: 0,
+            sha256: "ab".into(),
+        };
+        let names = inbound_names(&[r("\u{0}"), r("first.png"), r("../second.png")]);
+        assert_eq!(names["ab"], "first.png");
+    }
 
     #[test]
     fn the_attachment_block_carries_a_name_only_when_there_is_one() {
