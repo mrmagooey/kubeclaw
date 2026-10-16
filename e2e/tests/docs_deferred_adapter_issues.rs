@@ -74,10 +74,11 @@ fn s6_replies_go_to_the_originating_session_and_the_old_one_replica_rule_is_gone
         "Redact goes to the session that sent the Inbound",
         "falls back to the current session if that session is gone",
         "Presence follows the turn's originating session",
+        "the reference `channel-web` adapter keeps its login state in memory and must run a single replica",
     ]);
     assert_absent("guide", &guide, &["must run a single replica, or fan replies out itself", "Replies go to one session per instance"]);
     let install = read_norm("docs/INSTALL.md");
-    assert_mentions("INSTALL", &install, &["replies to an Inbound are delivered to the session that sent it"]);
+    assert_mentions("INSTALL", &install, &["replies to an Inbound are delivered to the session that sent it", "the reference `channel-web` adapter keeps its login state in memory and must run a single replica"]);
     assert_absent("INSTALL", &install, &["run a stateful web adapter as a single replica"]);
     let state = read_norm("docs/PROJECT-STATE.md");
     assert_mentions("PROJECT-STATE", &state, &["285", "the session pin is in memory and is lost on a coordinator restart"]);
