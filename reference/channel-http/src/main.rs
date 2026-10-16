@@ -253,6 +253,9 @@ async fn await_cancel_reply(
 struct AttachmentUpload {
     mime: String,
     data_base64: String,
+    /// The user's filename, forwarded raw; the COORDINATOR sanitises it.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// A12: uploads one attachment's decoded bytes to the coordinator's blob
@@ -321,7 +324,7 @@ async fn upload_attachment(
         mime: json["mime"].as_str().unwrap_or_default().to_string(),
         size: json["size"].as_u64().unwrap_or(0),
         sha256: json["sha256"].as_str().unwrap_or_default().to_string(),
-        name: String::new(),
+        name: upload.name.clone().unwrap_or_default(),
     })
 }
 
@@ -506,6 +509,11 @@ struct TurnBinder {
     /// Messages sent but not yet answered by an `OutboundEnd`, with the sender's channel: replayed with the SAME
     /// idempotency_key after a reconnect (guide section 3), so a coordinator that dropped mid-turn still sees them.
     inflight: Mutex<HashMap<String, (Inbound, mpsc::Sender<TurnEvent>, std::time::Instant)>>,
+    /// TEST VEHICLE (D4): the stored copy of each Inbound's text, insertion-ordered, keyed (conversation, key).
+    /// Removed when a Start/End carries `inbound_consumed_secret`.
+    sent: Mutex<Vec<((String, String), String)>>,
+    /// turn_id -> (conversation, key) from the Start, so a flagged End can name its copy.
+    turn_keys: Mutex<HashMap<String, (String, String)>>,
 }
 
 /// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
@@ -526,6 +534,54 @@ const INFLIGHT_CAP: usize = 256;
 const INFLIGHT_TTL: Duration = Duration::from_secs(5 * 60);
 
 impl TurnBinder {
+    fn store_sent(&self, conv: &str, key: &str, text: &str) {
+        let mut sent = self.sent.lock().unwrap();
+        let k = (conv.to_string(), key.to_string());
+        sent.retain(|(e, _)| *e != k);
+        if sent.len() >= INFLIGHT_CAP {
+            sent.remove(0);
+        }
+        sent.push((k, text.to_string()));
+    }
+
+    fn sent(&self, conv: &str, key: &str) -> Option<String> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter()
+            .find(|((c, k), _)| c == conv && k == key)
+            .map(|(_, t)| t.clone())
+    }
+
+    fn on_start_flagged(&self, turn_id: &str, conv: &str, key: &str, flagged: bool) {
+        let mut keys = self.turn_keys.lock().unwrap();
+        if keys.len() >= INFLIGHT_CAP {
+            keys.clear();
+        }
+        keys.insert(turn_id.to_string(), (conv.to_string(), key.to_string()));
+        if flagged {
+            self.sent
+                .lock()
+                .unwrap()
+                .retain(|((c, k), _)| !(c == conv && k == key));
+        }
+    }
+
+    /// A flagged End names no idempotency key (spec gap G2): use the Start's, else the oldest copy in `conv`.
+    fn on_end_flagged(&self, turn_id: &str, conv: &str, flagged: bool) {
+        let remembered = self.turn_keys.lock().unwrap().remove(turn_id);
+        if !flagged {
+            return;
+        }
+        let mut sent = self.sent.lock().unwrap();
+        match remembered {
+            Some(k) => sent.retain(|(e, _)| *e != k),
+            None => {
+                if let Some(i) = sent.iter().position(|((c, _), _)| c == conv) {
+                    sent.remove(i);
+                }
+            }
+        }
+    }
+
     /// Bounded: at `INFLIGHT_CAP` entries the oldest is evicted (and logged), so an adapter whose coordinator
     /// never answers cannot grow this without limit.
     fn track_inflight(&self, idempotency_key: &str, inbound: Inbound, tx: mpsc::Sender<TurnEvent>) {
@@ -784,7 +840,7 @@ fn render_done(
     if !attachments.is_empty() {
         v["attachments"] = attachments
             .iter()
-            .map(|a| serde_json::json!({"uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256}))
+            .map(|a| serde_json::json!({"uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256, "name": a.name}))
             .collect();
     }
     if !consulted_links.is_empty() {
@@ -825,6 +881,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/unsolicited", get(get_unsolicited))
         .route("/history", get(get_history))
         .route("/delete", post(post_delete))
+        .route("/sent", get(get_sent))
         .with_state(state)
 }
 
@@ -840,6 +897,24 @@ async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json:
         .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
         .collect();
     Json(serde_json::json!({ "ends": ends }))
+}
+
+#[derive(Deserialize)]
+struct SentQuery {
+    conversation: String,
+    key: String,
+}
+
+/// TEST VEHICLE (D4): shows whether this adapter still holds its stored copy of an Inbound's text.
+async fn get_sent(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SentQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state
+        .turns
+        .sent(&q.conversation, &q.key)
+        .map(|t| Json(serde_json::json!({"text": t})))
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 #[derive(Deserialize)]
@@ -873,7 +948,7 @@ fn history_json(r: kubeclaw_proto::channel::HistoryResponse) -> serde_json::Valu
                 "ts": m.ts,
                 "native_identity": m.native_identity,
                 "attachments": m.attachments.into_iter().map(|a| serde_json::json!({
-                    "uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256,
+                    "uri": a.uri, "mime": a.mime, "size": a.size, "sha256": a.sha256, "name": a.name,
                 })).collect::<Vec<_>>(),
             })
         })
@@ -1037,6 +1112,9 @@ async fn post_message(
         attachment_refs.push(a);
     }
 
+    state
+        .turns
+        .store_sent(&req.conversation, &req.idempotency_key, &req.text);
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
     state
         .turns
@@ -1174,6 +1252,12 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
             turns.on_start(&s.turn_id, &s.conversation_ref, &s.idempotency_key, s.origin);
+            turns.on_start_flagged(
+                &s.turn_id,
+                &s.conversation_ref,
+                &s.idempotency_key,
+                s.inbound_consumed_secret,
+            );
         }
         Some(coordinator_msg::Payload::OutboundChunk(c)) => {
             if let Some(tx) = turns.resolve(&c.turn_id) {
@@ -1181,6 +1265,7 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             }
         }
         Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            turns.on_end_flagged(&e.turn_id, &e.conversation_ref, e.inbound_consumed_secret);
             if is_duplicate_delivery(&e) {
                 turns.on_duplicate_end(&e.turn_id);
                 return;
@@ -1762,6 +1847,7 @@ mod tests {
         AttachmentUpload {
             mime: mime.to_string(),
             data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+            name: None,
         }
     }
 
@@ -1824,6 +1910,7 @@ mod tests {
         let upload = AttachmentUpload {
             mime: "image/png".to_string(),
             data_base64: "not valid base64!!".to_string(),
+            name: None,
         };
         let (status, _) = upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
             .await
@@ -1845,6 +1932,7 @@ mod tests {
                 use base64::Engine;
                 base64::engine::general_purpose::STANDARD.encode(b"hello")
             },
+            name: None,
         };
         let (status, _) = upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
             .await
@@ -2326,6 +2414,68 @@ mod tests {
             size: 70,
             sha256: "a".repeat(64),
         }
+    }
+
+    #[test]
+    fn an_upload_name_becomes_the_attachment_ref_name() {
+        let up: AttachmentUpload = serde_json::from_value(serde_json::json!({"mime":"image/png","data_base64":"AA==","name":"../a.png"})).unwrap();
+        assert_eq!(up.name.as_deref(), Some("../a.png"), "the adapter forwards the raw name; the COORDINATOR sanitises");
+        let none: AttachmentUpload = serde_json::from_value(serde_json::json!({"mime":"image/png","data_base64":"AA=="})).unwrap();
+        assert!(none.name.is_none());
+    }
+
+    #[test]
+    fn rendered_done_and_history_include_the_attachment_name() {
+        let a = AttachmentRef { uri: "u".into(), mime: "m".into(), size: 1, sha256: "s".into(), name: "n.txt".into() };
+        assert_eq!(render_done("t", &[a.clone()], &[])["attachments"][0]["name"], "n.txt");
+        let h = history_json(kubeclaw_proto::channel::HistoryResponse {
+            messages: vec![kubeclaw_proto::channel::HistoryMessage { attachments: vec![a], ..Default::default() }],
+            ..Default::default()
+        });
+        assert_eq!(h["messages"][0]["attachments"][0]["name"], "n.txt");
+    }
+
+    #[tokio::test]
+    async fn a_flagged_start_deletes_the_stored_copy_and_an_unflagged_one_keeps_it() {
+        let turns = TurnBinder::default();
+        turns.store_sent("conv", "k1", "/secret acme sk-1");
+        turns.store_sent("conv", "k2", "hello");
+        turns.on_start_flagged("t1", "conv", "k1", true);
+        turns.on_start_flagged("t2", "conv", "k2", false);
+        assert!(turns.sent("conv", "k1").is_none(), "the consumed secret's stored copy is gone");
+        assert_eq!(turns.sent("conv", "k2").as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_deletes_the_stored_copy_on_a_flagged_start_and_on_a_flagged_end() {
+        use kubeclaw_proto::channel::{OutboundEnd, OutboundStart};
+        let declared = Declared { attachments: false, consulted_links: false };
+        let turns = TurnBinder::default();
+        turns.store_sent("c", "k1", "/secret a b");
+        turns.store_sent("c", "k2", "/secret c d");
+        turns.store_sent("c", "k3", "plain");
+        let msg = |p| CoordinatorMsg { payload: Some(p) };
+        dispatch(msg(coordinator_msg::Payload::OutboundStart(OutboundStart {
+            turn_id: "t1".into(), conversation_ref: "c".into(), idempotency_key: "k1".into(),
+            inbound_consumed_secret: true, ..Default::default()
+        })), &turns, &declared).await;
+        assert!(turns.sent("c", "k1").is_none());
+        dispatch(msg(coordinator_msg::Payload::OutboundEnd(OutboundEnd {
+            turn_id: "t-unseen".into(), conversation_ref: "c".into(),
+            inbound_consumed_secret: true, ..Default::default()
+        })), &turns, &declared).await;
+        assert!(turns.sent("c", "k2").is_none(), "End-only flag deletes the oldest copy");
+        assert!(turns.sent("c", "k3").is_some(), "an unflagged copy stays");
+    }
+
+    #[tokio::test]
+    async fn a_flagged_end_without_a_seen_start_deletes_the_oldest_copy_in_that_conversation() {
+        let turns = TurnBinder::default();
+        turns.store_sent("conv", "k1", "/secret acme sk-1");
+        turns.store_sent("conv", "k2", "later");
+        turns.on_end_flagged("t-unknown", "conv", true);
+        assert!(turns.sent("conv", "k1").is_none());
+        assert!(turns.sent("conv", "k2").is_some());
     }
 
     #[test]
