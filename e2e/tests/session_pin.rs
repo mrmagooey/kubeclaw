@@ -23,14 +23,16 @@ fn say_echoed(p: &ChannelHttpProcess, who: &str, conv: &str, text: &str) -> Resu
 }
 
 fn get_json(p: &ChannelHttpProcess, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value> {
-    reqwest::blocking::Client::new()
+    let resp = reqwest::blocking::Client::new()
         .get(format!("http://{}{path}", p.http_addr))
         .query(query)
         .timeout(Duration::from_secs(30))
         .send()
-        .with_context(|| format!("GET {path}"))?
-        .json()
-        .with_context(|| format!("GET {path} was not JSON"))
+        .with_context(|| format!("GET {path}"))?;
+    let status = resp.status();
+    let body = resp.text().with_context(|| format!("GET {path}: reading the body"))?;
+    anyhow::ensure!(status.is_success(), "GET {path} returned {status}: {body}");
+    serde_json::from_str(&body).with_context(|| format!("GET {path} was not JSON: {body}"))
 }
 
 #[test]
@@ -50,18 +52,24 @@ fn two_adapter_processes_on_one_instance_each_get_their_own_replies() -> Result<
     let a = ChannelHttpProcess::start(&binary, &addr, instance, &credential_file)?; // attaches first
     let b = ChannelHttpProcess::start(&binary, &addr, instance, &credential_file)?; // attaches second: "current" under the old rule
     let (conv_a, conv_b) = (unique("conv-a"), unique("conv-b"));
+    // Every text carries a per-run unique marker so the cross-checks below cannot match by accident.
+    let (ma, mb) = (unique("MARKA"), unique("MARKB"));
+    let texts_of = |m: &str| -> Vec<String> {
+        std::iter::once(format!("{m}-hello"))
+            .chain((0..3).map(|i| format!("{m}-r{i}")))
+            .collect()
+    };
+    let (ta, tb) = (texts_of(&ma), texts_of(&mb));
 
     // Without the pin, A's reply would be delivered to B and A's request would fail at its timeout.
-    say_echoed(&a, "A", &conv_a, "hello from a")?;
-    say_echoed(&b, "B", &conv_b, "hello from b")?;
     // Alternate to cover both orders and further rounds on the older session.
-    for i in 0..3 {
-        say_echoed(&a, "A", &conv_a, &format!("a{i}"))?;
-        say_echoed(&b, "B", &conv_b, &format!("b{i}"))?;
+    for (x, y) in ta.iter().zip(&tb) {
+        say_echoed(&a, "A", &conv_a, x)?;
+        say_echoed(&b, "B", &conv_b, y)?;
     }
 
     // Each conversation's history holds exactly its own turns, in order.
-    for (name, p, conv, prefix) in [("A", &a, &conv_a, "a"), ("B", &b, &conv_b, "b")] {
+    for (name, p, conv, sent) in [("A", &a, &conv_a, &ta), ("B", &b, &conv_b, &tb)] {
         let h = get_json(p, "/history", &[("conversation", conv.as_str())])?;
         let texts: Vec<String> = h["messages"]
             .as_array()
@@ -69,22 +77,20 @@ fn two_adapter_processes_on_one_instance_each_get_their_own_replies() -> Result<
             .iter()
             .map(|m| m["text"].as_str().unwrap_or_default().to_string())
             .collect();
-        let mut want = vec![format!("hello from {prefix}"), format!("echo: hello from {prefix}")];
-        for i in 0..3 {
-            want.push(format!("{prefix}{i}"));
-            want.push(format!("echo: {prefix}{i}"));
-        }
+        let want: Vec<String> = sent.iter().flat_map(|t| [t.clone(), format!("echo: {t}")]).collect();
         assert_eq!(texts, want, "{name}: history holds exactly its own conversation");
     }
 
     // Neither session was handed a frame for the other's conversation as an unsolicited turn end.
-    for (name, p, other) in [("A", &a, "from b"), ("B", &b, "from a")] {
+    for (name, p, others) in [("A", &a, &tb), ("B", &b, &ta)] {
         let u = get_json(p, "/unsolicited", &[])?;
         let ends = u["ends"].as_array().cloned().unwrap_or_default();
-        assert!(
-            !ends.iter().any(|e| e.to_string().contains(other)),
-            "{name} holds an unsolicited frame for the other session's conversation: {u}"
-        );
+        for needle in others {
+            assert!(
+                !ends.iter().any(|e| e.to_string().contains(needle.as_str())),
+                "{name} holds an unsolicited frame containing the other session's text {needle:?}: {u}"
+            );
+        }
     }
     Ok(())
 }
