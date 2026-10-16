@@ -128,5 +128,5 @@ fn s4_presence_is_documented_and_no_longer_reserved() {
     let changelog = read_norm("CHANGELOG.md");
     assert_mentions("CHANGELOG", &changelog, &["`Presence.turn_id`", "`Features.presence`"]);
     let state = read_norm("docs/PROJECT-STATE.md");
-    assert_mentions("PROJECT-STATE", &state, &["Presence (typing indicator) is opt-in via `Features.presence`"]);
+    assert_mentions("PROJECT-STATE", &state, &["A lost Presence `typing = false` leaves a stale typing indicator until the adapter's local expiry"]);
 }

@@ -1871,9 +1871,6 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      a per-scheme binding exists. Residual on `oidc_jwt`: a captured unexpired ID
      token can cancel the victim's own running turn for `exp` plus 60 s; there is no
      `jti` replay cache.
-170a. **Presence (typing indicator) is opt-in via `Features.presence` (field 8)** (2026-10-15, deferred adapter issues S4, #59). Live-only
-     (never buffered or replayed, dropped when the adapter channel is full), so adapters expire the indicator locally. It follows the
-     most-recently-attached-session routing like other frames.
 171. **Cancellation is cooperative toward the outside world.** Dropping a tool
      future deletes the Job and drops capability HTTP, and a best-effort MCP
      `notifications/cancelled` is sent, but a capability or tool may ignore it, and
@@ -2164,6 +2161,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 282. **Shared-room content and NULL-owner messages survive a principal erase (#52).** `user erase` removes the conversations the user owns; messages the user wrote in shared-room conversations and in NULL-owner conversations are retained (room content, risk 34), and only their `message.native_identity` label is scrubbed, by equality with the user's linked subjects (the label is adapter-asserted). An operator can erase or bind the NULL-owner ones with `conversation ls --unowned`.
 283. **Audit rows, identity rows, the username and task shells are retained; no supported tombstone purge (#52).** The erased user stays as a disabled tombstone (email and password hash cleared) so a re-login resolves to it and is refused. A manual `DELETE` of the user row cascades to owned conversations and bypasses the erase path (no turn-slot or in-flight turn cancel; orphan blobs are reclaimed by the sweep, not in the same transaction).
 284. **`cancel_principal` and the conversation slot loop are in-memory and single-replica (#52, risk 169).** The erase cancels the user's turns and takes each owned conversation's slot in the coordinator process; a second replica would not see them. Task 0 also found that a delegation token is signed and stateless (no `token_epoch` for humans), so a disabled or erased human's token survives until the in-flight turn ends; admission refuses the principal for every later turn on every scheme.
+286. **A lost Presence `typing = false` leaves a stale typing indicator until the adapter's local expiry (#59).** Presence is opt-in (`Features.presence`, field 8), live-only (never buffered or replayed, dropped when the adapter channel is full) and follows the most-recently-attached-session routing, so the adapter must expire the indicator itself (about 10 seconds without a refresh).
 
 ---
 
