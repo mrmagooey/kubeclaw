@@ -401,7 +401,7 @@ the instance) when it has one, else the install-wide OIDC settings; the admin AP
 different audience, so a channel's token is never an admin login. A channel whose verification is
 `none` is capped by the unverified ceiling
 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`). The verification scheme also decides whether the
-coordinator honours a CANCEL from you: `none` and `adapter_attested` do (section 10, "Where it works"). The contract for an `oidc_jwt` channel is section 8a.
+coordinator honours a CANCEL from you: `none` and `adapter_attested` do, and `oidc_jwt` does after full verification (section 10, "Where it works"). The contract for an `oidc_jwt` channel is section 8a.
 
 A type whose manifest declares `adapter_attested` is capped by the protected `attested-ceiling` role
 (seeded empty, so it starts exactly as restricted as `none`); an unlinked sender is the anonymous

@@ -88,6 +88,7 @@ fn s3_oidc_cancel_is_documented_and_the_old_refusal_text_is_gone() {
         "a CANCEL whose token is expired or invalid is refused `identity_expired` or `identity_invalid`",
         "a non-owner's CANCEL is answered `nothing_to_cancel`",
         "`POST /cancel` is a test vehicle",
+        "and `oidc_jwt` does after full verification (section 10",
     ]);
     assert_absent("guide", &guide, &[
         "Do not offer cancel on a verified channel",
