@@ -102,7 +102,12 @@ fn an_uploaded_name_is_sanitised_and_shown_by_history() -> Result<()> {
         .timeout(Duration::from_secs(30))
         .send()?
         .json()?;
-    let names: Vec<String> = hist["messages"][0]["attachments"]
+    let names: Vec<String> = hist["messages"]
+        .as_array()
+        .context("messages")?
+        .iter()
+        .find(|m| m["role"] == "user")
+        .context("a user message")?["attachments"]
         .as_array()
         .context("user message attachments")?
         .iter()

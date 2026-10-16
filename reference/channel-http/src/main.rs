@@ -575,6 +575,8 @@ impl TurnBinder {
         match remembered {
             Some(k) => sent.retain(|(e, _)| *e != k),
             None => {
+                // Spec's documented limit for an End-only flag: it names only the conversation, so this can delete
+                // another turn's copy whose Start is still pending.
                 if let Some(i) = sent.iter().position(|((c, _), _)| c == conv) {
                     sent.remove(i);
                 }
@@ -906,6 +908,9 @@ struct SentQuery {
 }
 
 /// TEST VEHICLE (D4): shows whether this adapter still holds its stored copy of an Inbound's text.
+///
+/// UNAUTHENTICATED test vehicle: it returns the stored text of any message of this instance to any caller. Never expose
+/// this adapter's port to untrusted peers.
 async fn get_sent(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SentQuery>,
