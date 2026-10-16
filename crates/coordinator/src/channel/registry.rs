@@ -716,6 +716,7 @@ impl ConnectionRegistry {
                 self.drain_pending(state, &current);
             }
             // It may go straight out only if no older buffered frame resolves to the same destination.
+            // Defence in depth for ordering: unobservable today, because a surviving older frame implies the destination is Full.
             let current = state.sender.clone().unwrap_or_else(|| sender.clone());
             let older_for_dest = state.pending.iter().any(|p| {
                 state
