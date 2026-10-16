@@ -652,10 +652,22 @@ async fn the_owner_of_a_running_turn_cancels_it_with_a_verified_token() {
         ),
     )
     .await;
-    wait_running(&w.deps).await;
+    let turn = wait_running(&w.deps).await;
     finish_by_owner_cancel(&mut w, "slow-1", "c1").await;
-    let ends_err = w.deps.turn_control.snapshot();
-    assert!(ends_err.is_empty() || ends_err.iter().all(|t| t.cancelling));
+    w.deps
+        .turn_control
+        .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+            "chan-oc1", "dm",
+        ))
+        .await;
+    assert!(
+        w.deps
+            .turn_control
+            .snapshot()
+            .iter()
+            .all(|t| t.turn_id != turn),
+        "the cancelled turn is gone from the registry"
+    );
 }
 
 #[tokio::test]
@@ -704,6 +716,13 @@ async fn a_replayed_cancel_key_is_nothing_to_cancel_and_spares_the_next_turn() {
     .await;
     wait_running(&w.deps).await;
     finish_by_owner_cancel(&mut w, "slow-1", "same-key").await;
+    // the cancelled turn must have left the registry, or wait_running below could return it instead of slow-2
+    w.deps
+        .turn_control
+        .wait_idle(&kubeclaw_coordinator::turn::control::SlotKey::new(
+            "chan-oc3", "dm",
+        ))
+        .await;
     send(
         &w.tx,
         msg(
@@ -743,10 +762,16 @@ async fn an_oidc_cancel_with_a_bad_token_is_refused_and_the_turn_keeps_running()
     let turn = wait_running(&w.deps).await;
     let mut expired = oidc_good_claims("alice");
     expired.exp = oidc_now() - 3600;
-    // tampered: a valid token with its signature segment replaced
+    // tampered: one character flipped in the middle of the real signature segment (fails signature verification)
     let good = tok(&w.private, "alice");
-    let (body, _sig) = good.rsplit_once('.').unwrap();
-    let tampered = format!("{body}.AAAA{}", "B".repeat(340));
+    let (body, sig) = good.rsplit_once('.').unwrap();
+    let mid = sig.len() / 2;
+    let flipped = if sig.as_bytes()[mid] == b'A' {
+        "B"
+    } else {
+        "A"
+    };
+    let tampered = format!("{body}.{}{}{}", &sig[..mid], flipped, &sig[mid + 1..]);
     let cases: Vec<(Vec<u8>, &str)> = vec![
         (
             oidc_sign(&w.private, "kid-a", &expired).into_bytes(),
