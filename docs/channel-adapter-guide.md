@@ -188,7 +188,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   runs; `typing = false` once when the turn ends, before the `OutboundEnd`, on every normal exit
   (complete, error, cancel). A turn that is refused before the model runs (quota, anonymous,
   disabled, ownership) gets no `typing = true`. A turn queued behind another gets no Presence until it
-  runs. On a panic or abort a best-effort `typing = false` may arrive after the `OutboundEnd`.
+  runs. Typing also appears for turns the coordinator starts itself (schedules and task deliveries), because a reply is being prepared there too. On a panic or abort a best-effort `typing = false` may arrive after the `OutboundEnd`.
   Presence is live-only: it is never buffered and never replayed after a reconnect (clear all typing indicators when your session drops or reconnects), and it is dropped
   if your channel is full, so a `typing = false` can be lost: expire a typing indicator locally
   (suggested: about 10 seconds without a refresh). Presence follows the same session routing as the
