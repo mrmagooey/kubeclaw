@@ -466,7 +466,8 @@ tool access) is in `docs/INSTALL.md`: "OIDC sign-in through the broker", "OIDC i
   `idempotency_key` is deduplicated and answered `nothing_to_cancel`. A CANCEL never creates a conversation, and a
   valid token from a subject the coordinator has never seen provisions the same zero-grant user a message would.
   `matrix_event` and `signed_webhook` channels still refuse CANCEL with `cancel_not_supported`, before any verifier is
-  called (section 10). `reference/channel-web`'s `POST /cancel` is a test vehicle for this path, not a production
+  called (section 10). The CANCEL must carry the signed-in user's own ID token. A captured, unexpired token (`exp` plus
+  60 s leeway, no `jti` replay cache) can cancel only that same user's own turn (PROJECT-STATE risk 170). `reference/channel-web`'s `POST /cancel` is a test vehicle for this path, not a production
   pattern.
 
 ### Conversation ownership
@@ -659,7 +660,7 @@ not ignored.
   oracle). Users the coordinator cannot link all share one anonymous principal, so for them the
   coordinator also requires the same `native_identity`.
 - **Where it works.** The coordinator honours CANCEL only where the channel's verification
-  scheme covers the `control` field, so a captured signed message cannot be replayed as a cancel:
+  scheme covers the `control` field, so a captured signed message cannot be replayed as a cancel. `oidc_jwt` is the exception: it does not cover `control`, but it is honoured because a replayed token can only cancel the same principal's own turn:
 
   | verification | CANCEL |
   |---|---|

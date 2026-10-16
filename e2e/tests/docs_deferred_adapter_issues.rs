@@ -88,6 +88,8 @@ fn s3_oidc_cancel_is_documented_and_the_old_refusal_text_is_gone() {
         "a CANCEL whose token is expired or invalid is refused `identity_expired` or `identity_invalid`",
         "a non-owner's CANCEL is answered `nothing_to_cancel`",
         "`POST /cancel` is a test vehicle",
+        "The CANCEL must carry the signed-in user's own ID token",
+        "no `jti` replay cache",
         "and `oidc_jwt` does after full verification (section 10",
     ]);
     assert_absent("guide", &guide, &[
@@ -104,7 +106,7 @@ fn s3_oidc_cancel_is_documented_and_the_old_refusal_text_is_gone() {
     assert_mentions("PROJECT-STATE", &state, &["CANCEL is refused on `matrix_event` and `signed_webhook`; honoured on `oidc_jwt` after full verification, owner-scoped"]);
     assert_absent("PROJECT-STATE", &state, &["CANCEL is refused on every verified channel scheme"]);
     let install = read_norm("docs/INSTALL.md");
-    assert_absent("INSTALL", &install, &["does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`)"]);
+    assert_absent("INSTALL", &install, &["(never on a verified scheme)", "does not cover the CANCEL control (`oidc_jwt`, `matrix_event`, `signed_webhook`)"]);
     let changelog = read_norm("CHANGELOG.md");
     assert_mentions("CHANGELOG", &changelog, &["`oidc_jwt` CANCEL is now honoured"]);
 }

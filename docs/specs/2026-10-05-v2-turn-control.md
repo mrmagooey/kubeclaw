@@ -155,6 +155,7 @@ PREPARE (parallel, no registry or wire effect; outcome is data):
 3. If the control is CANCEL and the scheme does not cover it (§7) ⇒ **Refuse**
    `cancel_not_supported`. Decided from the scheme alone, before any broker call
    and before any lookup of turns, so it is identical for every caller.
+   (Amended 2026-10-15, S3: `oidc_jwt` is covered, see D8; it runs the full verifier first.)
 4. Identity verification exactly as today (the arms of
    `handle_inbound_body`, moved verbatim into `verify_inbound`; every failure
    keeps its current fixed wire text and code `turn_setup_failed` (amended: failures now carry the typed codes
@@ -596,6 +597,7 @@ Cancellation:
 - Unknown control value (7) ⇒ `unsupported_control`, no turn, no verification
   call (a verifier that records calls), positive control: control 0 and 1 on
   the same channel are handled.
+- (Amended 2026-10-15, S3: `oidc_jwt` now honours CANCEL, see D8; the following describes the original decision.)
 - Signed channel: a `signed_webhook` channel (and an `oidc_jwt` and a
   `matrix_event` channel) refuses CANCEL with `cancel_not_supported` and the
   running turn survives; positive control: the same signed delivery as a normal
