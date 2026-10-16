@@ -491,10 +491,14 @@ pub fn resolve_attachment_blocks(
                             });
                         }
                     }
-                    serde_json::json!({
-                        "type": "text",
-                        "text": format!("[attachment: {mime}, {size} bytes]"),
-                    })
+                    let label = match b["name"]
+                        .as_str()
+                        .and_then(crate::turn::rich::sanitise_attachment_name)
+                    {
+                        Some(n) => format!("[attachment: {n}, {mime}, {size} bytes]"),
+                        None => format!("[attachment: {mime}, {size} bytes]"),
+                    };
+                    serde_json::json!({"type": "text", "text": label})
                 })
                 .collect();
             let mut out = m.clone();
@@ -1159,6 +1163,28 @@ mod tests {
 
 #[cfg(test)]
 mod attachment_tests {
+    fn rewrite_one(blocks: serde_json::Value) -> String {
+        let m = StoredMessage {
+            id: 5,
+            role: StoreRole::User,
+            content: blocks,
+            prompt_tokens: None,
+        };
+        let out = resolve_attachment_blocks(&[m], 6, &HashMap::new());
+        out[0].content[0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn the_model_placeholder_names_the_file_when_it_has_a_name() {
+        let named = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10,"name":"report.pdf"}]));
+        assert_eq!(named, "[attachment: report.pdf, application/pdf, 10 bytes]");
+        let plain = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10}]));
+        assert_eq!(plain, "[attachment: application/pdf, 10 bytes]");
+        // a stored name is sanitised again on read
+        let hostile = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10,"name":"../x\n.pdf"}]));
+        assert_eq!(hostile, "[attachment: x.pdf, application/pdf, 10 bytes]");
+    }
+
     use super::*;
 
     #[test]

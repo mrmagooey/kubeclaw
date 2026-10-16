@@ -61,6 +61,8 @@ pub struct OutboundBlob {
     pub sha256: String,
     pub mime: String,
     pub bytes: Vec<u8>,
+    /// Sanitised file name from the MCP content (resource uri basename), if any.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,8 @@ pub struct TurnRichState {
     model_image_bytes: usize,
     model_image_count: usize,
     links: Vec<ConsultedLink>,
+    /// Name of the resource block being normalised; consumed by the next delivery, cleared after the block.
+    name_hint: Option<String>,
 }
 
 impl TurnRichState {
@@ -115,6 +119,7 @@ impl TurnRichState {
     /// `false` = refused by a cap (state unchanged). A repeat of bytes already
     /// queued this turn is `true` and queues nothing (R13).
     fn add_delivery(&mut self, mime: &str, bytes: &[u8]) -> bool {
+        let name = self.name_hint.take();
         let sha256 = format!("{:x}", Sha256::digest(bytes));
         if self.deliveries.iter().any(|d| d.sha256 == sha256) {
             return true;
@@ -129,6 +134,7 @@ impl TurnRichState {
             sha256,
             mime: mime.to_string(),
             bytes: bytes.to_vec(),
+            name,
         });
         true
     }
@@ -500,9 +506,21 @@ fn binary_block(
 }
 
 fn resource_block(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -> String {
+    let out = resource_block_inner(block, cx, state);
+    // A hint must never leak onto a later block.
+    state.name_hint = None;
+    out
+}
+
+fn resource_block_inner(block: &Value, cx: &Cx<'_>, state: &mut TurnRichState) -> String {
     let Some(res) = block.get("resource").filter(|r| r.is_object()) else {
         return UNSUPPORTED_BLOCK_TEXT.to_string();
     };
+    state.name_hint = res
+        .get("uri")
+        .and_then(Value::as_str)
+        .map(|u| u.split(['?', '#']).next().unwrap_or(u))
+        .and_then(sanitise_attachment_name);
     let aud = audience_of(block);
     let mime = res.get("mimeType").and_then(Value::as_str);
     if let Some(blob) = res.get("blob").and_then(Value::as_str) {
@@ -639,6 +657,38 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn named_pdf(uri: &str, tail: &str) -> Value {
+        json!({"type": "resource", "annotations": {"audience": ["user"]},
+               "resource": {"uri": uri, "mimeType": "application/pdf", "blob": b64(format!("%PDF-1.7 {tail}").as_bytes())}})
+    }
+
+    #[test]
+    fn a_delivered_resource_blob_carries_a_sanitised_name_from_its_uri() {
+        let (_n, s) = norm(&res(vec![named_pdf("file:///tmp/out/../report.pdf?x=1#frag", "a")]));
+        assert_eq!(s.deliveries()[0].name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn a_hostile_tool_produced_name_is_sanitised() {
+        let (_n, s) = norm(&res(vec![named_pdf("file:///x/..%2F..%2Fetc%2Fpasswd\\..\\evil\u{202e}fdp.pdf", "h")]));
+        assert_eq!(s.deliveries()[0].name.as_deref(), Some("evilfdp.pdf"));
+    }
+
+    #[test]
+    fn unnameable_and_image_blocks_have_no_name_a_hint_never_leaks_and_a_repeat_keeps_the_first_name() {
+        let (_n, s) = norm(&res(vec![
+            named_pdf("file:///a/", "empty-last-segment"),
+            bin("image", "image/png", PNG, Some(json!(["user"]))),
+            named_pdf("file:///x/first.pdf", "same"),
+            named_pdf("file:///y/second.pdf", "same"),
+        ]));
+        let names: Vec<Option<&str>> = s.deliveries().iter().map(|d| d.name.as_deref()).collect();
+        assert_eq!(names, vec![None, None, Some("first.pdf")]);
+        let hidden = json!({"type": "resource", "resource": {"uri": "file:///z/hidden.pdf", "mimeType": "application/pdf", "blob": b64(b"%PDF-1.7 h")}});
+        let (_n2, s2) = norm(&res(vec![hidden, bin("image", "image/png", PNG, Some(json!(["user"])))]));
+        assert_eq!(s2.deliveries()[0].name, None, "the model-only resource's hint did not leak onto the image");
+    }
 
     #[test]
     fn sanitise_attachment_name_table() {
