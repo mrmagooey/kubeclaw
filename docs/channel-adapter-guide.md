@@ -302,7 +302,7 @@ in `Inbound.attachments`.
 
 `AttachmentRef.name` (field 5) is an optional, advisory filename. The coordinator sanitises names on Inbound and on every
 tool-produced outbound ref (last path segment, no control or format characters, NFC, at most 200 characters; a name that cleans
-to nothing is dropped), shows the model `[attachment: <name>, <mime>, <size> bytes]` (square brackets in a name are shown as
+to nothing, and `.` or `..`, is dropped), shows the model `[attachment: <name>, <mime>, <size> bytes]` (square brackets in a name are shown as
 parentheses, so a name cannot forge a second placeholder), and returns the stored name in `History`, unchanged from the
 sanitised form. If one message carries the same file twice, the first name wins. Sanitise again before using a name on disk:
 the coordinator's sanitiser does not handle platform rules, so an adapter writing to disk must still handle Windows trailing
