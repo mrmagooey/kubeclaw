@@ -133,3 +133,24 @@ fn s4_presence_is_documented_and_no_longer_reserved() {
     let state = read_norm("docs/PROJECT-STATE.md");
     assert_mentions("PROJECT-STATE", &state, &["A lost Presence `typing = false` leaves a stale typing indicator until the adapter's local expiry"]);
 }
+
+#[test]
+fn s5_names_and_the_consumed_secret_flag_are_documented() {
+    let guide = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions("guide", &guide, &[
+        "`AttachmentRef.name` (field 5)",
+        "The coordinator sanitises names on Inbound and on every tool-produced outbound ref",
+        "sanitise again before using a name on disk",
+        "`inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`",
+        "delete your stored copy of that message",
+        "it is set for every message the coordinator intercepts as a `/secret` command, whether the store succeeded or was refused",
+        "an adapter that only sees the End can identify the stored message by conversation and arrival order only",
+        "an End may be the only frame that carries it",
+        "Redact stays live and best effort",
+    ]);
+    assert_absent("guide", &guide, &["attachment refs carry no trusted name"]);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions("PROJECT-STATE", &state, &["the flag is lost if both Start and End fell out of the 256-frame buffer"]);
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions("CHANGELOG", &changelog, &["`AttachmentRef.name`", "`inbound_consumed_secret`"]);
+}
