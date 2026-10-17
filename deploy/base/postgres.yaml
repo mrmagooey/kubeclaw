@@ -20,9 +20,27 @@ spec:
         app: postgres
     spec:
       automountServiceAccountToken: false
+      # #103: the alpine image's `postgres` user is uid/gid 70. Started as 70 the entrypoint skips
+      # its chown/gosu step; fsGroup 70 keeps a PersistentVolume (production overlay) writable.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
-          image: postgres:16-alpine
+          # #104: pinned by digest (the image the e2e cluster already runs), not the mutable tag.
+          image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+          securityContext:
+            allowPrivilegeEscalation: false
+            # Read-only root works because PGDATA is a volume and the two other writable paths
+            # (the unix socket dir and /tmp) are emptyDirs below; booted under exactly these
+            # flags with `docker run --read-only --user 70 --cap-drop ALL`.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           # The official image's own entrypoint already runs as the
           # non-root `postgres` user and initialises PGDATA itself; there is
           # no fsGroup/defaultMode dance here because nothing is mounted
@@ -46,6 +64,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "kubeclaw"]
@@ -58,6 +80,10 @@ spec:
             periodSeconds: 10
       volumes:
         - name: data
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
 ---
 # No pinned clusterIP here: the e2e overlay pins one

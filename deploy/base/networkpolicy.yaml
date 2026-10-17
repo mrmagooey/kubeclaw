@@ -100,18 +100,36 @@ spec:
   # `exec`, not network calls, and it has no `dnsPolicy`/`dnsConfig`
   # override needing DNS egress the way coordinator/tool-job pods do -- so
   # this is a plain deny-all, no exceptions needed to keep it working.
-  # `policyTypes: [Egress]` only, deliberately: this must not also gate
-  # Ingress, which stays exactly as it is today (unrestricted, i.e. still
-  # reachable from the coordinator on 5432 via the coordinator's own
-  # `coordinator-egress` policy in deploy/base/coordinator.yaml) -- adding
-  # an Ingress restriction here was not asked for and risks breaking that
-  # path for no stated benefit.
+  # `policyTypes: [Egress]` only, deliberately: ingress is the separate
+  # `postgres-ingress` policy below (#104), so each object stays one concern.
   podSelector:
     matchLabels:
       app: postgres
   policyTypes:
     - Egress
   egress: []
+---
+# #104: the coordinator is the only in-cluster client of the platform database (it runs its own
+# migrations; the broker, seed jobs and tool pods never connect; the e2e harness uses `kubectl
+# port-forward`, which NetworkPolicy does not gate). Same-namespace podSelector, 5432 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 5432
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -29,3 +29,13 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
   `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
   `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
 - In multi-session instances replies are routed to the session that sent the Inbound (was: the most recently attached session), so multi-replica adapters work for solicited replies; unsolicited turns still go to the most recently attached session (guide section 7, #54).
+
+### Changed
+- **Deploy hardening (#100, #101, #103, #104).** `coordinator-gateway-ingress` now admits the coordinator's 9000 (gRPC) and 9001
+  (blob) only from same-namespace pods labelled `kubeclaw.io/workload: "true"` or `kubeclaw.io/coordinator-client: "true"`, not
+  from any pod. **Behaviour change:** an unlabelled third-party channel adapter is now refused; give its pod template
+  `kubeclaw.io/coordinator-client: "true"` (an adapter in another namespace needs a `namespaceSelector` peer, see
+  `docs/INSTALL.md`, "Network exposure and listener TLS"). A new `postgres-ingress` policy admits 5432 only from the
+  coordinator, and the platform Postgres image is pinned by digest. The coordinator, broker and Postgres pods now run with
+  `runAsNonRoot`, a read-only root filesystem, no privilege escalation, all capabilities dropped and the `RuntimeDefault`
+  seccomp profile. The broker's 8443 port is renamed `https` to `http` (the listener is plain HTTP).

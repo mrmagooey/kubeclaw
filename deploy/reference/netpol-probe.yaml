@@ -24,7 +24,7 @@
 # Expected results of the T1 Job (allowed = must connect/resolve, denied = must NOT) and the control that gives each denial meaning:
 #   allowed  broker-8443            broker:8443
 #   allowed  restricted-dns         the restricted-dns server (the pod's own nameserver) resolves the broker's cluster name
-#   allowed  coordinator-9000       coordinator:9000
+#   allowed  coordinator-9000       coordinator:9000   (this Job carries kubeclaw.io/workload=true, which the ingress policy admits)
 #   allowed  coordinator-9001       coordinator:9001
 #   denied   coordinator-9002       control-coordinator-9002   (also denied by the coordinator's own ingress policy)
 #   denied   postgres-5432          control-postgres-5432
@@ -34,6 +34,10 @@
 #   denied   kube-dns               control-kube-dns           the cluster DNS (the control pod's own nameserver) answers
 #   denied   coordinator-9003       (uncontrolled: only the broker is admitted by the coordinator's ingress policy)
 #   denied   broker-8444            (uncontrolled: only the coordinator is admitted by the broker's ingress policy)
+# The control pod also proves the DENY side of the 9000/9001 ingress rule (#100), because it carries neither
+# kubeclaw.io/workload nor kubeclaw.io/coordinator-client:
+#   denied   denied-unlabelled-coordinator-9000 / -9001   run by the control pod, reported as PASS only if its own
+#                                   control-coordinator-9002 PASSed (same pod, same Service: the coordinator is up and reachable)
 # The control pod carries NEITHER workload label, so no egress policy selects it. DELIBERATE DEVIATION from a label-less
 # control: it carries kubeclaw.io/admin-client=true, because the coordinator's ingress policy admits only such pods to 9002; a
 # fully label-less pod could not reach 9002, and the control would then prove nothing. So the control proves "this cluster
@@ -81,6 +85,17 @@ spec:
           allowed control-coordinator-9002 reach "coordinator.$NS.svc.cluster.local" 9002
           allowed control-postgres-5432    reach "postgres.$NS.svc.cluster.local" 5432
           allowed control-kube-dns         resolves "broker.$NS.svc.cluster.local" "$kube_dns"
+          # #100: this pod has neither kubeclaw.io/workload nor kubeclaw.io/coordinator-client, so the coordinator's ingress
+          # policy must refuse 9000 and 9001 -- meaningful only because the same pod just reached 9002 (control above).
+          denied_unlabelled() { # denied_unlabelled <name> <port>
+            if reach "coordinator.$NS.svc.cluster.local" 9002; then
+              if reach "coordinator.$NS.svc.cluster.local" "$2"; then report "$1" 1; else report "$1" 0; fi
+            else
+              echo "SKIP $1 (control 9002 not reachable)"
+            fi
+          }
+          denied_unlabelled denied-unlabelled-coordinator-9000 9000
+          denied_unlabelled denied-unlabelled-coordinator-9001 9001
           # No internet (an egress-filtered cluster) is not a failure of the cluster: the external denials are then SKIPped.
           if reach 1.1.1.1 443; then echo "PASS control-external-ip"; else echo "SKIP control-external-ip (no internet from an unrestricted pod)"; fi
           echo "SUMMARY failures=$fails"

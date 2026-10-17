@@ -62,14 +62,28 @@ spec:
       # run as root (the only UID that could ever satisfy 0400 on a
       # root-owned file), strictly worse than the world-readable file the
       # check existed to prevent. Verified directly against this cluster.
+      #
+      # #103: runAsUser/runAsGroup repeat the image's distroless `nonroot` (65532); the root
+      # filesystem is read-only, the only writable path is the /tmp emptyDir below.
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: broker
           image: kubeclaw-broker:e2e
           imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
-            - name: https
+            # #101: named `http` -- the listener is plain HTTP (there is no TLS acceptor); mTLS is the mesh's job (risk 212).
+            - name: http
               containerPort: 8443
             # Secret-backends spec §4.6: the internal write listener. Reachable only from the
             # coordinator (broker-ingress in networkpolicy.yaml); no probe targets it.
@@ -90,6 +104,9 @@ spec:
               # is what lets range-probe load at all.
               value: "10.244.0.0/16,10.96.0.0/12"
           volumeMounts:
+            # Scratch for the read-only root filesystem (#103); nothing in the process writes here today.
+            - name: tmp
+              mountPath: /tmp
             # Both catalog.json and keyring.json land in the same directory
             # (/etc/kubeclaw) via subPath rather than mounting the ConfigMap
             # as a whole directory there: a whole-directory volume mount at
@@ -124,6 +141,8 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: catalog
           configMap:
             name: broker-catalog
@@ -163,7 +182,7 @@ spec:
   selector:
     app: broker
   ports:
-    - name: https
+    - name: http
       port: 8443
       targetPort: 8443
     - name: internal

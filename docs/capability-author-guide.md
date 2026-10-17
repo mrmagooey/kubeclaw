@@ -870,8 +870,15 @@ Add a `workload` field to the manifest you `put` ([section 1](#1-declare-uses)):
 spec:
   serviceAccountName: docs-index
   automountServiceAccountToken: false   # the projected volume below is the only token
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile: { type: RuntimeDefault }
   containers:
     - name: docs-index
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true     # mount an emptyDir wherever the process writes
+        capabilities: { drop: [ALL] }
       volumeMounts:
         - { name: kubeclaw-token, mountPath: /var/run/secrets/kubeclaw, readOnly: true }
   volumes:
