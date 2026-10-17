@@ -873,7 +873,8 @@ namespace. The network policies key on pod labels, so the pod must carry the rig
   do nothing). `kubeclaw-workload-egress` selects `workload=true` and allows egress to the broker (8443) and restricted DNS only,
   and ingress from the coordinator only; `kubeclaw-workload-t1-egress` additionally selects `tier=t1` and allows the
   coordinator's 9000 (gRPC) and 9001 (blob). **A pod without these labels is matched by no policy**, so these
-  restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows.
+  restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows. The coordinator's ingress
+  policy admits 9000/9001 from `workload=true` pods, or from pods carrying `kubeclaw.io/coordinator-client: "true"` instead.
 - **`automountServiceAccountToken: false`**: an adapter has no business talking to the Kubernetes API.
 - **`dnsPolicy: None` with `dnsConfig.nameservers: ["10.96.0.53"]`** (restricted DNS; use your patched IP from section 3). The
   policy admits DNS only to `restricted-dns`, never to kube-dns, and `restricted-dns` resolves cluster names but forwards nothing.
@@ -1042,9 +1043,11 @@ Expected results:
 |---|---|---|
 | `broker-8443` | allowed | T1 reaches the broker |
 | `restricted-dns` | allowed | the pod's own nameserver resolves the broker's cluster name |
-| `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob |
+| `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob (the Job carries `kubeclaw.io/workload`, which the coordinator's ingress policy admits) |
+| `denied-unlabelled-coordinator-9000`, `-9001` | denied | run by the control pod, which carries neither `kubeclaw.io/workload` nor `kubeclaw.io/coordinator-client`; reported only if the same pod reached 9002 |
 | `coordinator-9002` | denied | the admin API (control: `control-coordinator-9002`) |
-| `postgres-5432` | denied | the database (control: `control-postgres-5432`) |
+| `postgres-5432` | denied | the database (gated on `control-coordinator-9002`: the coordinator only listens once its migrations ran against postgres; there is no `control-postgres-5432` since `postgres-ingress` admits only the coordinator) |
+| `denied-unlabelled-postgres-5432` | denied | run by the control pod: an unlabelled pod is refused by `postgres-ingress` |
 | `external-ip` | denied | `1.1.1.1:443` (control: `control-external-ip`) |
 | `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
 | `kube-dns` | denied | the cluster DNS address (control: `control-kube-dns`) |
@@ -1108,9 +1111,10 @@ The per-turn log lines (`turn started`, `turn finished`, their fields and the re
 renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
 tokens. Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
 
-1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 from
-   any pod, **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from
-   the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 only from
+   pods **in the same namespace** labelled `kubeclaw.io/workload: "true"` (every channel adapter, capability and tool Job
+   already carries it) or `kubeclaw.io/coordinator-client: "true"` (the opt-in for a client that is neither),
+   **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
    (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
 
    ```yaml
@@ -1125,6 +1129,25 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
    `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
    subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
    so keep pod-create permission in this namespace narrow.
+
+   **Third-party adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
+   out-of-tree adapter") must carry `kubeclaw.io/coordinator-client: "true"` on its pod template, or the coordinator refuses its
+   connections; this is a change from earlier builds, which admitted any pod. An adapter running in **another namespace** is not
+   matched by either peer (a bare `podSelector` never crosses namespaces): add a peer to the 9000/9001 rule of
+   `coordinator-gateway-ingress`, for example
+
+   ```yaml
+   - from:
+       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: my-adapters}}
+         podSelector: {matchLabels: {kubeclaw.io/coordinator-client: "true"}}
+     ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
+   ```
+
+   (as a kustomize patch on your overlay, not an edit of `deploy/base`). The platform database has its own policy,
+   `postgres-ingress`: 5432 is admitted only from `app: coordinator`. Its image is pinned by the multi-arch **index** digest
+   (`postgres:16-alpine@sha256:...` in `deploy/base/postgres.yaml`); an air-gapped registry must mirror that exact digest. The
+   pod now starts as uid 70, not root, so on a storage class that ignores `fsGroup` (NFS, hostPath) a fresh PGDATA on a
+   root-owned volume fails to initialise: chown the volume to 70:70 first.
 2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
 3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
    yourself, readable by uid 65532):
@@ -1331,8 +1354,8 @@ call cannot connect (the rest of the install is unaffected).
    `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
 5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
    The coordinator previously had no ingress policy; adding any ingress policy
-   default-denies everything unlisted, so the policy restates 9000/9001
-   (any source, unchanged) and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
+   default-denies everything unlisted, so the policy admits 9000/9001
+   only from same-namespace `kubeclaw.io/workload` or `kubeclaw.io/coordinator-client` pods and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
    labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS").
 
 ### After you upgrade

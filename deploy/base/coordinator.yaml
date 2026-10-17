@@ -76,12 +76,26 @@ spec:
       # Same reasoning as broker.yaml: the Secret volume below is
       # root-owned; fsGroup is what lets the image's own non-root USER read
       # it via the 0440 group-readable mode, without ever running as root.
+      #
+      # #103: the image's own USER is the distroless `nonroot` (65532); runAsUser/runAsGroup repeat
+      # it so runAsNonRoot is verifiable without the kubelet inspecting the image. The root
+      # filesystem is read-only: the process writes nothing outside the /tmp emptyDir below.
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: coordinator
           image: kubeclaw-coordinator:e2e
           imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: grpc
               containerPort: 9000
@@ -180,6 +194,9 @@ spec:
                   name: postgres-credentials
                   key: database-url
           volumeMounts:
+            # Scratch for the read-only root filesystem (#103); nothing in the process writes here today.
+            - name: tmp
+              mountPath: /tmp
             - name: catalog
               mountPath: /etc/kubeclaw/catalog.json
               subPath: catalog.json
@@ -219,6 +236,8 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 10
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: catalog
           configMap:
             name: broker-catalog
@@ -359,8 +378,13 @@ spec:
         - kube-apiserver
 ---
 # Spec §4.5 / R4: the coordinator had NO ingress policy, so adding any ingress
-# policy default-denies everything not listed. Rule 1 keeps today's behaviour
-# (any source) for 9000/9001 -- unchanged, not widened. 9002 (the admin REST API,
+# policy default-denies everything not listed. Rule 1 (#100) admits 9000/9001 only from
+# pods IN THIS NAMESPACE labelled `kubeclaw.io/workload: "true"` (the label every channel
+# adapter, capability and tool Job already carries) or `kubeclaw.io/coordinator-client:
+# "true"` (the opt-in for a client that is neither, e.g. a third-party adapter). An adapter
+# in another namespace needs a `namespaceSelector` peer added here (docs/INSTALL.md,
+# "Network exposure and listener TLS"). The kubelet's /healthz probe on 9001 is
+# host-originated and not subject to this policy. 9002 (the admin REST API,
 # #7) is source-restricted to pods labelled `kubeclaw.io/admin-client: "true"` IN
 # THIS NAMESPACE (a bare podSelector never matches other namespaces); `kubectl
 # port-forward` is not subject to NetworkPolicy and keeps working. The gateway
@@ -380,7 +404,10 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
+    - from:
+        - podSelector: {matchLabels: {kubeclaw.io/workload: "true"}}
+        - podSelector: {matchLabels: {kubeclaw.io/coordinator-client: "true"}}
+      ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
     - from: [{podSelector: {matchLabels: {kubeclaw.io/admin-client: "true"}}}]
       ports: [{protocol: TCP, port: 9002}]
     - from: [{podSelector: {matchLabels: {app: broker}}}]
