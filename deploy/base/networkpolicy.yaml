@@ -109,9 +109,10 @@ spec:
     - Egress
   egress: []
 ---
-# #104: the coordinator is the only in-cluster client of the platform database (it runs its own
-# migrations; the broker, seed jobs and tool pods never connect; the e2e harness uses `kubectl
-# port-forward`, which NetworkPolicy does not gate). Same-namespace podSelector, 5432 only.
+# #104: the coordinator is the in-cluster client of the platform database (it runs its own
+# migrations; the broker and tool pods never connect). An operator or seed pod that must connect
+# opts in with `kubeclaw.io/postgres-client: "true"`. Port-forwards are not gated by NetworkPolicy.
+# Same-namespace podSelectors, 5432 only.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -127,6 +128,9 @@ spec:
         - podSelector:
             matchLabels:
               app: coordinator
+        - podSelector:
+            matchLabels:
+              kubeclaw.io/postgres-client: "true"
       ports:
         - protocol: TCP
           port: 5432

@@ -36,6 +36,6 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
   from any pod. **Behaviour change:** an unlabelled third-party channel adapter is now refused; give its pod template
   `kubeclaw.io/coordinator-client: "true"` (an adapter in another namespace needs a `namespaceSelector` peer, see
   `docs/INSTALL.md`, "Network exposure and listener TLS"). A new `postgres-ingress` policy admits 5432 only from the
-  coordinator, and the platform Postgres image is pinned by digest. The coordinator, broker and Postgres pods now run with
+  coordinator and from same-namespace pods labelled `kubeclaw.io/postgres-client: "true"` (operator and seed pods), and the platform Postgres image is pinned by digest. The coordinator, broker and Postgres pods now run with
   `runAsNonRoot`, a read-only root filesystem, no privilege escalation, all capabilities dropped and the `RuntimeDefault`
   seccomp profile. The broker's 8443 port is renamed `https` to `http` (the listener is plain HTTP).

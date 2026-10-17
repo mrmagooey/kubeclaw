@@ -1670,7 +1670,7 @@ const POSTGRES_DIGEST: &str =
     "postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea";
 
 #[test]
-fn postgres_is_pinned_by_digest_and_only_the_coordinator_may_ingress_on_5432() {
+fn postgres_is_pinned_by_digest_and_only_the_coordinator_and_postgres_clients_may_ingress_on_5432() {
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
         let pg = deployment_doc(&rendered, "postgres");
@@ -1688,6 +1688,9 @@ fn postgres_is_pinned_by_digest_and_only_the_coordinator_may_ingress_on_5432() {
         assert!(
             r[0].contains("from:")
                 && r[0].contains("app: coordinator")
+                && r[0].contains("kubeclaw.io/postgres-client: \"true\"")
+                && r[0].matches("- podSelector:").count() == 2
+                && r[0].matches("port: ").count() == 1
                 && r[0].contains("port: 5432")
                 && !r[0].contains("ipBlock")
                 && !r[0].contains("namespaceSelector"),

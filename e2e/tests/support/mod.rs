@@ -865,6 +865,8 @@ pub fn seed_e2e_fixture(
         "-n",
         NAMESPACE,
         "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
         "--rm",
         "-i",
         "--image=kubeclaw-coordinator:e2e",
@@ -965,6 +967,8 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         "-n",
         NAMESPACE,
         "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
         "--rm",
         "-i",
         "--image=kubeclaw-coordinator:e2e",
@@ -1057,6 +1061,8 @@ pub fn seed_e2e_fixture_with_tool_resources(
         "-n",
         NAMESPACE,
         "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
         "--rm",
         "-i",
         "--image=kubeclaw-coordinator:e2e",
@@ -1183,6 +1189,8 @@ pub fn seed_e2e_fixture_with_capability_and_type(
         "-n",
         NAMESPACE,
         "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
         "--rm",
         "-i",
         "--image=kubeclaw-coordinator:e2e",
@@ -1278,6 +1286,8 @@ pub fn seed_e2e_fixture_web_channel(
         "-n",
         NAMESPACE,
         "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
         "--rm",
         "-i",
         "--image=kubeclaw-coordinator:e2e",
@@ -1358,6 +1368,8 @@ pub fn seed_e2e_fixture_matrix_channel(
         "-n",
         NAMESPACE,
         "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
         "--rm",
         "-i",
         "--image=kubeclaw-coordinator:e2e",

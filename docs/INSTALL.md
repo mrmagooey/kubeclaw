@@ -1088,11 +1088,12 @@ The images you push in step 1 carry only the service binaries (both are distrole
   then `KUBECLAW_ADMIN_URL=http://127.0.0.1:9002`) and Postgres for `kubeclaw-store seed` (`svc/postgres 5432:5432`, step 10). A
   port-forward goes through the kubelet and is not subject to NetworkPolicy, so the `kubeclaw.io/admin-client` label is not needed.
 - **From a pod instead** (you must build your own image containing those binaries): `kubectl run` needs the label
-  `kubeclaw.io/admin-client=true` for the admin API, and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
+  `kubeclaw.io/admin-client=true` for the admin API and `kubeclaw.io/postgres-client=true` for the database (`postgres-ingress`
+  refuses an unlabelled pod on 5432), and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
   Secret (key `database-url`), which the `--overrides` carries:
 
   ```bash
-  kubectl run kc-tools -n kubeclaw --rm -it --restart=Never --labels=kubeclaw.io/admin-client=true \
+  kubectl run kc-tools -n kubeclaw --rm -it --restart=Never --labels=kubeclaw.io/admin-client=true,kubeclaw.io/postgres-client=true \
     --image=REGISTRY/kc-tools:TAG --overrides='{"spec":{"containers":[{"name":"kc-tools","image":"REGISTRY/kc-tools:TAG",
     "stdin":true,"tty":true,"command":["sh"],"env":[
     {"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"postgres-credentials","key":"database-url"}}},
@@ -1144,7 +1145,8 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
    ```
 
    (as a kustomize patch on your overlay, not an edit of `deploy/base`). The platform database has its own policy,
-   `postgres-ingress`: 5432 is admitted only from `app: coordinator`. Its image is pinned by the multi-arch **index** digest
+   `postgres-ingress`: 5432 is admitted only from `app: coordinator` and from same-namespace pods labelled
+   `kubeclaw.io/postgres-client: "true"` (the label an operator or seed pod needs; a port-forward needs none). Its image is pinned by the multi-arch **index** digest
    (`postgres:16-alpine@sha256:...` in `deploy/base/postgres.yaml`); an air-gapped registry must mirror that exact digest. The
    pod now starts as uid 70, not root, so on a storage class that ignores `fsGroup` (NFS, hostPath) a fresh PGDATA on a
    root-owned volume fails to initialise: chown the volume to 70:70 first.
