@@ -897,6 +897,8 @@ fn delete_seed_pod(pod_name: &str) {
             NAMESPACE,
             "--ignore-not-found",
             "--wait=true",
+            // Bounded: this also runs from SeedPodGuard::drop, including during a panic unwind.
+            "--timeout=60s",
         ])
         .stdin(Stdio::null())
         .output();
