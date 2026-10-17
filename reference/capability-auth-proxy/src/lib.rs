@@ -10,3 +10,4 @@
 pub mod credential;
 pub mod fixture;
 pub mod headers;
+pub mod proxy;
