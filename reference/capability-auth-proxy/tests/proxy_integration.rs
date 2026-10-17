@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use capability_auth_proxy::fixture::{self, FixtureState};
-use capability_auth_proxy::proxy::{load_keys_until_ready, router, ProxyConfig, ProxyState};
+use capability_auth_proxy::proxy::{
+    load_keys_until_ready, router, ProxyConfig, ProxyState, BODY_LIMIT,
+};
 use futures_util::StreamExt;
 use kubeclaw_broker::KeyRing;
 use serde_json::{json, Value};
@@ -15,7 +17,6 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const AUD: &str = "authproxy";
-const BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 struct Rig {
     proxy: SocketAddr,
@@ -327,7 +328,10 @@ async fn oversized_body_is_413_and_not_forwarded() {
 
 #[tokio::test]
 async fn upstream_down_is_502() {
-    let rig = Rig::with_upstream(Some("http://127.0.0.1:1/mcp".into())).await;
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let rig = Rig::with_upstream(Some(format!("http://127.0.0.1:{port}/mcp"))).await;
     let r = post(&rig, whoami_call(), Some(&rig.token()), &[]).await;
     assert_eq!(r.status(), 502);
     assert_eq!(rig.fixture.requests(), 0);
@@ -363,7 +367,7 @@ async fn sse_is_streamed_not_buffered() {
                     return None;
                 }
                 if i == 1 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
                 Some((
                     Ok::<_, std::io::Error>(Bytes::from(format!("data: event{}\n\n", i + 1))),
@@ -379,9 +383,9 @@ async fn sse_is_streamed_not_buffered() {
 
     let rig = Rig::with_upstream(Some(url)).await;
     // One deadline from send to first chunk: a buffering proxy would only
-    // answer after upstream's 2 s pause, headers included.
+    // answer after upstream's 3 s pause, headers included.
     let token = rig.token();
-    let first = tokio::time::timeout(Duration::from_secs(1), async {
+    let first = tokio::time::timeout(Duration::from_millis(1500), async {
         let r = post(
             &rig,
             whoami_call(),
@@ -393,7 +397,7 @@ async fn sse_is_streamed_not_buffered() {
         r.bytes_stream().next().await.unwrap().unwrap()
     })
     .await
-    .expect("first chunk must arrive before upstream's 2s pause");
+    .expect("first chunk must arrive before upstream's 3s pause");
     assert_eq!(&first[..], b"data: event1\n\n");
 }
 

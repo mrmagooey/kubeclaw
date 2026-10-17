@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock};
 
-const BODY_LIMIT: usize = 4 * 1024 * 1024;
+pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// Minimum gap between failure-triggered key refreshes (garbage tokens must not hammer the broker).
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
