@@ -3,7 +3,8 @@
 // Issue #102: the coordinator checks the model's tool arguments against the tool's declared schema before dispatch.
 // capability-echo lists `echo` with inputSchema {"text": string, required}; the scripted fake LLM
 // (`CALL_TOOL:<tool>:<json>`) issues one call whose `text` is a number and one valid call. The capability's own logs
-// are the evidence of what reached it; the turn's final text carries the tool_result the model received.
+// are the evidence of what reached it; the turn's final text carries the tool_result the model received, because the
+// fake LLM replies "tool result received: <tool_result text>" to a tool_result (see e2e/tests/attachments.rs).
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with e2e/manifests/capability-echo.yaml applied, and must run
 // with `--test-threads=1` (see e2e/tests/capability.rs).

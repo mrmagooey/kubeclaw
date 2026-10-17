@@ -2462,13 +2462,7 @@ async fn tools_call_passes_arguments_through_unvalidated_and_does_not_list() {
         }],
     );
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (_svc, tok) = mcp_world(
-        &gw,
-        &["echo"],
-        &[("echo", json!({}))],
-        &["echo"],
-    )
-    .await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
     // `call` sends {"q": 1}, which violates the listed schema.
     let (s, v) = call(&gw, &tok, "echo__ping").await;
     assert_eq!(s, 200, "{v}");

@@ -187,14 +187,24 @@ pub struct ArgsSchema(jsonschema::Validator);
 impl ArgsSchema {
     /// `Err` when `schema` is not a compilable JSON Schema (the caller decides what that means; the dispatch path fails open).
     pub fn compile(schema: &Value) -> Result<Self, String> {
-        build_validator(schema).map(Self).map_err(|e| e.to_string())
+        // `format` stays annotation-only whatever `$schema` declares (draft-04/06/07 would otherwise assert it): a
+        // loosely formed uri/email from the model must not be refused where a 2020-12 schema would accept it.
+        jsonschema::options()
+            .with_retriever(NoExternalResolution)
+            .should_validate_formats(false)
+            .build(schema)
+            .map(Self)
+            .map_err(|e| e.to_string())
     }
 
     /// Every violation as `"<instance pointer>: <message>"`, in the validator's order; empty means valid.
     pub fn errors(&self, args: &Value) -> Vec<String> {
         self.0
             .iter_errors(args)
-            .map(|e| format!("{}: {}", e.instance_path, e))
+            .map(|e| {
+                let at = e.instance_path.to_string();
+                format!("{}: {}", if at.is_empty() { "(root)" } else { &at }, e)
+            })
             .collect()
     }
 }
@@ -367,6 +377,26 @@ mod tests {
         assert!(wrong[0].starts_with("/n:"), "{wrong:?}");
         let missing = s.errors(&serde_json::json!({}));
         assert!(missing[0].contains("required"), "{missing:?}");
+    }
+
+    #[test]
+    fn args_schema_does_not_assert_format_even_for_a_draft_07_schema() {
+        let s = ArgsSchema::compile(&serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": { "u": { "type": "string", "format": "uri" } }
+        }))
+        .unwrap();
+        let e = s.errors(&serde_json::json!({"u": "not a uri"}));
+        assert!(e.is_empty(), "{e:?}");
+        // Control: the type keyword of the same schema is still enforced.
+        assert_eq!(s.errors(&serde_json::json!({"u": 1})).len(), 1);
+    }
+
+    #[test]
+    fn args_schema_names_a_root_level_violation_as_root() {
+        let s = ArgsSchema::compile(&serde_json::json!({"type":"object","required":["a"]})).unwrap();
+        assert!(s.errors(&serde_json::json!({}))[0].starts_with("(root): "));
     }
 
     #[test]

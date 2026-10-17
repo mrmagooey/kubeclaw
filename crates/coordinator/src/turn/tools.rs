@@ -765,71 +765,6 @@ mod description_tests {
             "does a thing. This tool can read files attached to the user's current message."
         );
     }
-    fn check(schema: serde_json::Value, args: serde_json::Value) -> Result<(), String> {
-        ToolArgsCheck::default().check("t", &schema, &args)
-    }
-
-    #[test]
-    fn valid_arguments_pass_and_a_type_mismatch_is_rejected_with_a_message() {
-        let schema = serde_json::json!({"type":"object","properties":{"n":{"type":"integer"}}});
-        assert_eq!(check(schema.clone(), serde_json::json!({"n": 3})), Ok(()));
-        let msg = check(schema, serde_json::json!({"n": "three"})).unwrap_err();
-        assert!(msg.contains("tool t") && msg.contains("/n"), "{msg}");
-    }
-
-    #[test]
-    fn a_missing_required_property_is_rejected() {
-        let schema = serde_json::json!({"type":"object","required":["url"]});
-        assert!(check(schema.clone(), serde_json::json!({"url": "x"})).is_ok());
-        let msg = check(schema, serde_json::json!({})).unwrap_err();
-        assert!(msg.contains("url"), "{msg}");
-    }
-
-    #[test]
-    fn an_empty_schema_accepts_anything() {
-        assert!(check(serde_json::json!({}), serde_json::json!({"a": [1]})).is_ok());
-        assert!(check(serde_json::json!({}), serde_json::json!("str")).is_ok());
-    }
-
-    /// Fail-open on a schema that cannot compile. Positive control: the same arguments are rejected by a
-    /// compilable schema, so the `Ok` below is the fail-open path and not an input that was always valid.
-    #[test]
-    fn an_uncompilable_schema_fails_open() {
-        let args = serde_json::json!({"n": "three"});
-        assert!(check(
-            serde_json::json!({"properties":{"n":{"type":"integer"}}}),
-            args.clone()
-        )
-        .is_err());
-        assert_eq!(
-            check(
-                serde_json::json!({"properties":{"n":{"type":"nope"}}}),
-                args
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn the_message_lists_a_few_violations_and_is_capped() {
-        let props: serde_json::Map<String, serde_json::Value> = (0..40)
-            .map(|i| (format!("p{i}"), serde_json::json!({"type": "integer"})))
-            .collect();
-        let schema = serde_json::json!({"type":"object","properties":props});
-        let args: serde_json::Map<String, serde_json::Value> = (0..40)
-            .map(|i| (format!("p{i}"), serde_json::json!("x".repeat(100))))
-            .collect();
-        let msg = check(schema, serde_json::Value::Object(args)).unwrap_err();
-        assert!(msg.len() <= ARG_ERROR_MAX_BYTES, "{}", msg.len());
-        assert!(
-            msg.matches("is not of type").count() <= ARG_ERROR_MAX_LISTED,
-            "{msg}"
-        );
-        assert!(msg.contains("p"), "{msg}");
-        let short = arguments_error_message("t", &vec!["e".to_string(); 7]);
-        assert!(short.ends_with("(and 2 more)"), "{short}");
-    }
-
     #[test]
     fn a_background_tool_gets_the_fixed_suffix_once_after_the_workspace_note() {
         let mut bg = tool(true);
@@ -1047,5 +982,75 @@ mod tool_name_tests {
     fn length_counts_bytes_but_only_ascii_passes_so_it_equals_chars() {
         // A multi-byte char is rejected on the charset, never admitted by a char-vs-byte miscount.
         assert!(!ok(&"\u{e9}".repeat(10)));
+    }
+}
+
+#[cfg(test)]
+mod args_check_tests {
+    use super::*;
+
+    fn check(schema: serde_json::Value, args: serde_json::Value) -> Result<(), String> {
+        ToolArgsCheck::default().check("t", &schema, &args)
+    }
+
+    #[test]
+    fn valid_arguments_pass_and_a_type_mismatch_is_rejected_with_a_message() {
+        let schema = serde_json::json!({"type":"object","properties":{"n":{"type":"integer"}}});
+        assert_eq!(check(schema.clone(), serde_json::json!({"n": 3})), Ok(()));
+        let msg = check(schema, serde_json::json!({"n": "three"})).unwrap_err();
+        assert!(msg.contains("tool t") && msg.contains("/n"), "{msg}");
+    }
+
+    #[test]
+    fn a_missing_required_property_is_rejected() {
+        let schema = serde_json::json!({"type":"object","required":["url"]});
+        assert!(check(schema.clone(), serde_json::json!({"url": "x"})).is_ok());
+        let msg = check(schema, serde_json::json!({})).unwrap_err();
+        assert!(msg.contains("url"), "{msg}");
+    }
+
+    #[test]
+    fn an_empty_schema_accepts_anything() {
+        assert!(check(serde_json::json!({}), serde_json::json!({"a": [1]})).is_ok());
+        assert!(check(serde_json::json!({}), serde_json::json!("str")).is_ok());
+    }
+
+    /// Fail-open on a schema that cannot compile. Positive control: the same arguments are rejected by a
+    /// compilable schema, so the `Ok` below is the fail-open path and not an input that was always valid.
+    #[test]
+    fn an_uncompilable_schema_fails_open() {
+        let args = serde_json::json!({"n": "three"});
+        assert!(check(
+            serde_json::json!({"properties":{"n":{"type":"integer"}}}),
+            args.clone()
+        )
+        .is_err());
+        assert_eq!(
+            check(
+                serde_json::json!({"properties":{"n":{"type":"nope"}}}),
+                args
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_message_lists_a_few_violations_and_is_capped() {
+        let props: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|i| (format!("p{i}"), serde_json::json!({"type": "integer"})))
+            .collect();
+        let schema = serde_json::json!({"type":"object","properties":props});
+        let args: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|i| (format!("p{i}"), serde_json::json!("x".repeat(100))))
+            .collect();
+        let msg = check(schema, serde_json::Value::Object(args)).unwrap_err();
+        assert!(msg.len() <= ARG_ERROR_MAX_BYTES, "{}", msg.len());
+        assert!(
+            msg.matches("is not of type").count() <= ARG_ERROR_MAX_LISTED,
+            "{msg}"
+        );
+        assert!(msg.contains("p"), "{msg}");
+        let short = arguments_error_message("t", &vec!["e".to_string(); 7]);
+        assert!(short.ends_with("(and 2 more)"), "{short}");
     }
 }
