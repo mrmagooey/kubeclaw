@@ -17,12 +17,14 @@
 
 use anyhow::Context;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kubeclaw_broker::{IdentityClaims, VerifyingKeyRing};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -101,6 +103,78 @@ struct AppState {
     /// *adds* keys, so "unknown kid" is the only signal this process needs
     /// to know its cached copy is stale (spec S5.1).
     keys: RwLock<VerifyingKeyRing>,
+    /// MCP sessions this capability issued. STRICT on purpose (it is the e2e vehicle for the coordinator's
+    /// MCP lifecycle): `tools/list` and `tools/call` are refused until the session has received
+    /// `notifications/initialized`, as a strict SDK server in stateful mode does.
+    sessions: Mutex<Sessions>,
+}
+
+const SESSION_HEADER: &str = "mcp-session-id";
+
+/// The most sessions tracked at once. The coordinator DELETEs each session it opens, so this only bounds a
+/// client that never does; at the cap the OLDEST session is evicted.
+const MAX_SESSIONS: usize = 1024;
+
+/// Issued MCP sessions: id -> (issue order, has received `notifications/initialized`).
+#[derive(Default)]
+struct Sessions {
+    next: u64,
+    map: HashMap<String, (u64, bool)>,
+}
+
+impl Sessions {
+    fn open(&mut self) -> String {
+        self.next += 1;
+        if self.map.len() >= MAX_SESSIONS {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(id, _)| id.clone())
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("echo-{}-{nanos:x}", self.next);
+        self.map.insert(id.clone(), (self.next, false));
+        id
+    }
+
+    /// False when the session is unknown (never issued, evicted or deleted).
+    fn mark_initialized(&mut self, id: &str) -> bool {
+        match self.map.get_mut(id) {
+            Some(entry) => {
+                entry.1 = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn is_initialized(&self, id: &str) -> bool {
+        self.map.get(id).is_some_and(|(_, init)| *init)
+    }
+
+    fn close(&mut self, id: &str) -> bool {
+        self.map.remove(id).is_some()
+    }
+}
+
+fn session_id(headers: &HeaderMap) -> Option<&str> {
+    headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok())
+}
+
+/// A JSON reply, with the `Mcp-Session-Id` when one is being issued.
+fn reply(status: StatusCode, session: Option<&str>, body: Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    if let Some(v) = session.and_then(|s| HeaderValue::from_str(s).ok()) {
+        resp.headers_mut().insert(SESSION_HEADER, v);
+    }
+    resp
 }
 
 /// One `GET {broker_url}/keys` call. Callers that need this to actually
@@ -504,16 +578,26 @@ async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
 
     let Some(token) = bearer_token(&headers) else {
-        return Json(jsonrpc_error(id, "missing Authorization: Bearer token"));
+        return reply(
+            StatusCode::OK,
+            None,
+            jsonrpc_error(id, "missing Authorization: Bearer token"),
+        );
     };
     let claims = match verify_with_refresh(&state, &token).await {
         Ok(c) => c,
-        Err(e) => return Json(jsonrpc_error(id, &format!("identity token rejected: {e}"))),
+        Err(e) => {
+            return reply(
+                StatusCode::OK,
+                None,
+                jsonrpc_error(id, &format!("identity token rejected: {e}")),
+            )
+        }
     };
     let claims_value = claims_json(&claims);
     let params = req.get("params").cloned().unwrap_or(json!({}));
@@ -529,6 +613,17 @@ async fn mcp_handler(
     let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
     tracing::info!(method, tool, principal = %claims.principal, "capability-echo handled request");
 
+    if matches!(method, "tools/list" | "tools/call") && !session_initialized(&state, &headers) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            None,
+            jsonrpc_error(
+                id,
+                "session not initialized: send notifications/initialized before tools/*",
+            ),
+        );
+    }
+
     if method == "tools/call" && (tool == "embed" || tool == "chat") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
@@ -540,22 +635,61 @@ async fn mcp_handler(
         } else {
             chat(&state, delegation, &arguments).await
         };
-        return Json(jsonrpc_result(id, result));
+        return reply(StatusCode::OK, None, jsonrpc_result(id, result));
     }
 
+    // Notifications have no JSON-RPC response; `notifications/initialized` is what opens a session for use.
+    if method.starts_with("notifications/") {
+        if method == "notifications/initialized" {
+            let known = session_id(&headers)
+                .is_some_and(|sid| state.sessions.lock().unwrap().mark_initialized(sid));
+            if !known {
+                return reply(
+                    StatusCode::NOT_FOUND,
+                    None,
+                    jsonrpc_error(id, "unknown or missing Mcp-Session-Id"),
+                );
+            }
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let mut issued = None;
+
     let result = match method {
-        "initialize" => Ok(json!({
+        "initialize" => {
+            issued = Some(state.sessions.lock().unwrap().open());
+            Ok(json!({
             "protocolVersion": "2025-06-18",
             "capabilities": {},
             "serverInfo": {"name": "capability-echo", "version": env!("CARGO_PKG_VERSION")}
-        })),
+            }))
+        }
         "tools/list" => Ok(tools_list_result()),
         "tools/call" => handle_tools_call(&params, &claims.principal, &claims_value),
         other => Err(format!("unknown method: {other}")),
     };
     match result {
-        Ok(r) => Json(jsonrpc_result(id, r)),
-        Err(e) => Json(jsonrpc_error(id, &e)),
+        Ok(r) => reply(StatusCode::OK, issued.as_deref(), jsonrpc_result(id, r)),
+        Err(e) => reply(StatusCode::OK, None, jsonrpc_error(id, &e)),
+    }
+}
+
+fn session_initialized(state: &AppState, headers: &HeaderMap) -> bool {
+    session_id(headers).is_some_and(|sid| state.sessions.lock().unwrap().is_initialized(sid))
+}
+
+/// MCP session termination: the coordinator DELETEs the session it opened once the call is done.
+async fn mcp_delete(State(state): State<Arc<AppState>>, headers: HeaderMap) -> StatusCode {
+    let Some(token) = bearer_token(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if verify_with_refresh(&state, &token).await.is_err() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    match session_id(&headers) {
+        Some(sid) if state.sessions.lock().unwrap().close(sid) => StatusCode::NO_CONTENT,
+        _ => StatusCode::NOT_FOUND,
     }
 }
 
@@ -595,10 +729,11 @@ async fn main() {
         embed_model: cfg.embed_model.clone(),
         chat_model: cfg.chat_model.clone(),
         keys: RwLock::new(keys),
+        sessions: Mutex::new(Sessions::default()),
     });
 
     let app = Router::new()
-        .route("/mcp", post(mcp_handler))
+        .route("/mcp", post(mcp_handler).delete(mcp_delete))
         .route("/healthz", get(healthz))
         .with_state(state);
 
@@ -760,6 +895,7 @@ mod tests {
             // BEFORE the rotation above, so it cannot verify `token`
             // without a refresh.
             keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+            sessions: Mutex::new(Sessions::default()),
         };
 
         let claims = verify_with_refresh(&state, &token)
@@ -901,6 +1037,7 @@ mod tests {
             embed_model: "fake-embed-1".to_string(),
             chat_model: "fake-chat-1".to_string(),
             keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+            sessions: Mutex::new(Sessions::default()),
         }
     }
 
@@ -1309,5 +1446,218 @@ mod tests {
                 .contains("never completes"),
             "the vehicle documents that completion is the caller's job"
         );
+    }
+
+    // ---- strict MCP lifecycle: the e2e vehicle for the coordinator's `notifications/initialized` ----
+
+    fn strict_state() -> (Arc<AppState>, String) {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint_identity(
+                "user-1",
+                "chan-1",
+                "conv-1",
+                "echo",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let state = AppState {
+            keys: RwLock::new(ring.verifying_only()),
+            ..embed_state("")
+        };
+        (Arc::new(state), token)
+    }
+
+    fn headers(token: &str, session: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(sid) = session {
+            h.insert(SESSION_HEADER, sid.parse().unwrap());
+        }
+        h
+    }
+
+    async fn rpc(
+        state: &Arc<AppState>,
+        token: &str,
+        session: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Option<String>, Value) {
+        let resp = mcp_handler(State(state.clone()), headers(token, session), Json(body)).await;
+        let status = resp.status();
+        let sid = resp
+            .headers()
+            .get(SESSION_HEADER)
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            sid,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn open_session(state: &Arc<AppState>, token: &str) -> String {
+        let (st, sid, body) = rpc(
+            state,
+            token,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body["result"]["serverInfo"].is_object());
+        sid.expect("initialize issues an Mcp-Session-Id")
+    }
+
+    async fn mark_initialized(state: &Arc<AppState>, token: &str, sid: &str) -> StatusCode {
+        rpc(
+            state,
+            token,
+            Some(sid),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await
+        .0
+    }
+
+    fn list() -> Value {
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    }
+
+    fn call_echo() -> Value {
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"text": "hi"}}})
+    }
+
+    #[tokio::test]
+    async fn tools_are_refused_until_the_session_received_notifications_initialized() {
+        let (state, token) = strict_state();
+        let sid = open_session(&state, &token).await;
+
+        for req in [list(), call_echo()] {
+            let (st, _, body) = rpc(&state, &token, Some(&sid), req).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("notifications/initialized"));
+        }
+
+        // Positive control: the same requests succeed once the notification arrived, so the refusals
+        // above are the lifecycle check and not a broken handler.
+        assert_eq!(
+            mark_initialized(&state, &token, &sid).await,
+            StatusCode::ACCEPTED
+        );
+        let (st, _, body) = rpc(&state, &token, Some(&sid), list()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body["result"]["tools"].is_array());
+        let (st, _, body) = rpc(&state, &token, Some(&sid), call_echo()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("hi"));
+    }
+
+    #[tokio::test]
+    async fn the_lifecycle_check_also_guards_the_gateway_backed_tools() {
+        let (state, token) = strict_state();
+        let sid = open_session(&state, &token).await;
+        let embed = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                           "params": {"name": "embed", "arguments": {"input": "x"}}});
+        let (st, _, _) = rpc(&state, &token, Some(&sid), embed).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_unknown_session_id_is_refused_and_sessions_are_independent() {
+        let (state, token) = strict_state();
+        let a = open_session(&state, &token).await;
+        let b = open_session(&state, &token).await;
+        assert_ne!(a, b);
+        assert_eq!(
+            mark_initialized(&state, &token, &a).await,
+            StatusCode::ACCEPTED
+        );
+
+        assert_eq!(
+            rpc(&state, &token, Some(&a), list()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            rpc(&state, &token, Some(&b), list()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            rpc(&state, &token, None, list()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            rpc(&state, &token, Some("nope"), list()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // Initialising a session that was never issued is a 404, not a silent accept.
+        assert_eq!(
+            mark_initialized(&state, &token, "nope").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_session() {
+        let (state, token) = strict_state();
+        let sid = open_session(&state, &token).await;
+        mark_initialized(&state, &token, &sid).await;
+        assert_eq!(
+            rpc(&state, &token, Some(&sid), list()).await.0,
+            StatusCode::OK
+        );
+
+        let del =
+            |sid: &str, token: &str| mcp_delete(State(state.clone()), headers(token, Some(sid)));
+        assert_eq!(del(&sid, "garbage").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            rpc(&state, &token, Some(&sid), list()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(del(&sid, &token).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            rpc(&state, &token, Some(&sid), list()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(del(&sid, &token).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn other_notifications_are_accepted_without_a_body() {
+        let (state, token) = strict_state();
+        let (st, _, body) = rpc(
+            &state,
+            &token,
+            None,
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert_eq!(body, Value::Null);
+    }
+
+    #[test]
+    fn the_session_table_is_bounded_and_evicts_the_oldest() {
+        let mut s = Sessions::default();
+        let first = s.open();
+        s.mark_initialized(&first);
+        for _ in 0..MAX_SESSIONS {
+            s.open();
+        }
+        assert_eq!(s.map.len(), MAX_SESSIONS);
+        assert!(!s.is_initialized(&first), "the oldest session was evicted");
+        // Control: a recent one is still there.
+        let last = s.open();
+        assert!(s.mark_initialized(&last) && s.is_initialized(&last));
     }
 }
