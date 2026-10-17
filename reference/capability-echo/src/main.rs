@@ -262,7 +262,11 @@ fn jsonrpc_result(id: Value, result: Value) -> Value {
 }
 
 fn jsonrpc_error(id: Value, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}})
+    jsonrpc_error_code(id, -32000, message)
+}
+
+fn jsonrpc_error_code(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 fn tools_list_result() -> Value {
@@ -339,7 +343,7 @@ fn tools_list_page(params: &Value) -> Result<Value, String> {
         .cloned()
         .collect();
     let mut result = json!({ "tools": page });
-    if offset + TOOLS_PAGE_SIZE < tools.len() {
+    if offset.saturating_add(TOOLS_PAGE_SIZE) < tools.len() {
         result["nextCursor"] = json!(format!("o{}", offset + TOOLS_PAGE_SIZE));
     }
     Ok(result)
@@ -693,7 +697,11 @@ async fn mcp_handler(
             "serverInfo": {"name": "capability-echo", "version": env!("CARGO_PKG_VERSION")}
             }))
         }
-        "tools/list" => tools_list_page(&params),
+        // The only failure is a bad cursor: MCP's invalid-params code.
+        "tools/list" => match tools_list_page(&params) {
+            Ok(r) => Ok(r),
+            Err(e) => return reply(StatusCode::OK, None, jsonrpc_error_code(id, -32602, &e)),
+        },
         "tools/call" => handle_tools_call(&params, &claims.principal, &claims_value),
         other => Err(format!("unknown method: {other}")),
     };
@@ -798,6 +806,10 @@ mod tests {
         assert!(got.iter().any(|t| t["name"] == "echo"));
         assert!(got.iter().any(|t| t["name"] == "kubeclaw/on_attachment"));
         assert!(tools_list_page(&json!({"cursor": "bogus"})).is_err());
+        // A huge offset is an empty last page, never an overflow.
+        let r = tools_list_page(&json!({"cursor": format!("o{}", usize::MAX)})).unwrap();
+        assert!(r["tools"].as_array().unwrap().is_empty());
+        assert!(r.get("nextCursor").is_none());
     }
 
     #[test]

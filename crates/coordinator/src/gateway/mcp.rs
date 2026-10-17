@@ -15,7 +15,6 @@ use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
 use crate::quota::QuotaKind;
-use crate::turn::tools::qualify;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -388,11 +387,8 @@ async fn tools_list(
             .record_outcome(y, *epoch, Source::Listing, &result);
         match result {
             Ok(tools) => {
-                for t in tools {
-                    if t.name.starts_with("kubeclaw/") {
-                        continue; // hooks are never listed
-                    }
-                    producers.entry(qualify(y, &t.name)).or_default().push(t);
+                for (qualified, t) in crate::turn::tools::admit_capability_tools(y, tools) {
+                    producers.entry(qualified).or_default().push(t);
                 }
             }
             // Fail open on enumeration (fail closed per call), as for hooks.

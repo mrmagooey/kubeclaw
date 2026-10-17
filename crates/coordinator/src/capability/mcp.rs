@@ -130,6 +130,14 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// gathered so far, with a warning, rather than an error.
 pub const MAX_LIST_PAGES: usize = 20;
 
+/// Overall budget for the pages AFTER the first, measured from the start of `list_tools`. Under the health probe's
+/// 5 s and the turn's 10 s listing budget, so a slow paginator yields a partial list instead of timing the whole
+/// listing out (a partial listing counts as a successful probe).
+pub const LIST_TOOLS_DEADLINE: Duration = Duration::from_secs(4);
+
+/// Most tools kept from one capability's listing; bounds model-request size and memory.
+pub const MAX_TOOLS_PER_CAPABILITY: usize = 1000;
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
     /// JSON-RPC request ids, monotonically increasing across every request
@@ -605,8 +613,9 @@ fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value>
 #[async_trait]
 impl CapabilityClient for HttpMcpClient {
     async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        let started = tokio::time::Instant::now();
         let session = self.initialize(endpoint, token).await?;
-        let mut out = Vec::new();
+        let mut out: Vec<McpTool> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
         for page in 1..=MAX_LIST_PAGES {
@@ -614,18 +623,49 @@ impl CapabilityClient for HttpMcpClient {
                 Some(c) => serde_json::json!({ "cursor": c }),
                 None => serde_json::json!({}),
             };
-            let (result, _session_id) = self
-                .send(endpoint, token, "tools/list", params, session.id(), None)
-                .await?;
+            // The first page keeps the plain per-request timeout. Later pages share the overall deadline (the
+            // health probe and the turn each bound a whole listing far below 20 x the request timeout), and a
+            // failure on one keeps the pages already gathered: only a failing FIRST page fails the listing.
+            let sent = if page == 1 {
+                self.send(endpoint, token, "tools/list", params, session.id(), None)
+                    .await
+            } else {
+                let remaining = LIST_TOOLS_DEADLINE.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    tracing::warn!(%endpoint, page, "tools/list deadline reached; using the tools gathered so far");
+                    return Ok(out);
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    self.send(endpoint, token, "tools/list", params, session.id(), None),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        tracing::warn!(%endpoint, page, "tools/list deadline reached; using the tools gathered so far");
+                        return Ok(out);
+                    }
+                }
+            };
+            let (result, _session_id) = match sent {
+                Ok(r) => r,
+                Err(e) if page > 1 => {
+                    tracing::warn!(%endpoint, page, error = ?e, "tools/list page failed; using the tools gathered so far");
+                    return Ok(out);
+                }
+                Err(e) => return Err(e),
+            };
 
-            let tools = result
-                .get("tools")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "tools/list result at {endpoint} is missing a 'tools' array"
-                    ))
-                })?;
+            let Some(tools) = result.get("tools").and_then(|v| v.as_array()) else {
+                if page > 1 {
+                    tracing::warn!(%endpoint, page, "tools/list page is missing a 'tools' array; using the tools gathered so far");
+                    return Ok(out);
+                }
+                return Err(invalid(format!(
+                    "tools/list result at {endpoint} is missing a 'tools' array"
+                )));
+            };
             for t in tools {
                 let name = t
                     .get("name")
@@ -650,23 +690,29 @@ impl CapabilityClient for HttpMcpClient {
                     description,
                     input_schema,
                 });
-            }
-
-            match result
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .filter(|c| !c.is_empty())
-            {
-                None => return Ok(out),
-                Some(next) if !seen_cursors.insert(next.to_string()) => {
-                    tracing::warn!(%endpoint, cursor = next, "tools/list repeated a cursor; using the tools gathered so far");
+                if out.len() >= MAX_TOOLS_PER_CAPABILITY {
+                    tracing::warn!(%endpoint, max = MAX_TOOLS_PER_CAPABILITY, "tools/list reached the per-capability tool cap; using the tools gathered so far");
                     return Ok(out);
                 }
-                Some(next) => {
+            }
+
+            // The cursor value is server-controlled (up to MAX_RESPONSE_BYTES), so it is never logged.
+            match result.get("nextCursor") {
+                None | Some(serde_json::Value::Null) => return Ok(out),
+                Some(serde_json::Value::String(c)) if c.is_empty() => return Ok(out),
+                Some(serde_json::Value::String(next)) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        tracing::warn!(%endpoint, cursor_len = next.len(), "tools/list repeated a cursor; using the tools gathered so far");
+                        return Ok(out);
+                    }
                     if page == MAX_LIST_PAGES {
                         tracing::warn!(%endpoint, pages = MAX_LIST_PAGES, "tools/list still had more pages at the page cap; using the tools gathered so far");
                     }
-                    cursor = Some(next.to_string());
+                    cursor = Some(next.clone());
+                }
+                Some(_) => {
+                    tracing::warn!(%endpoint, "tools/list nextCursor is not a string; using the tools gathered so far");
+                    return Ok(out);
                 }
             }
         }

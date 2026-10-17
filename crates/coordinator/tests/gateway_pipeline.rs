@@ -2135,6 +2135,31 @@ async fn an_unregistered_via_on_mcp_is_refused_and_audited() {
     assert_eq!(rpc(&gw, &tok, "tools/list", json!({})).await.0, 200);
 }
 
+/// #94: the gateway applies the same admission rule as the turn loop: an invalid qualified name is hidden, a valid
+/// sibling stays, and a within-capability duplicate keeps the first instead of colliding with itself.
+#[tokio::test]
+async fn tools_list_hides_invalid_names_and_dedupes_within_a_capability() {
+    let rec = Recorder::default().with_tools(&ep("echo"), &["ok", "bad.name", "dup", "dup"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(
+        &gw,
+        &["echo"],
+        &[("echo", json!({}))],
+        &["echo"],
+    )
+    .await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let mut names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["echo__dup", "echo__ok"]);
+}
+
 /// §4.9 tools/list: only the intersection, `<Y>__<tool>` names, no hooks, collisions omitted,
 /// one audited decision per Y, unreachable Y skipped (fail open on enumeration).
 /// Mutation 16 (list `kubeclaw/` hooks) must make this fail.

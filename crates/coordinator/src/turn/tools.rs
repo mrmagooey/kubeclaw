@@ -111,6 +111,44 @@ pub fn is_valid_model_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The one admission rule for a capability's listed tools, shared by the turn loop and the workload `/mcp`
+/// gateway: hooks (`kubeclaw/`) are dropped silently, and a tool whose qualified name the model API would reject, or
+/// that repeats an earlier name of the same capability (first kept), is dropped with a warning. Returns
+/// `(qualified name, tool)` pairs.
+pub fn admit_capability_tools(
+    capability: &str,
+    tools: Vec<crate::capability::McpTool>,
+) -> Vec<(String, crate::capability::McpTool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tool in tools {
+        if tool.name.starts_with("kubeclaw/") {
+            // A hook, not a model-visible tool (Task 5).
+            continue;
+        }
+        let qualified = qualify(capability, &tool.name);
+        if !is_valid_model_tool_name(&qualified) {
+            tracing::warn!(
+                capability = %capability,
+                tool = %tool.name,
+                qualified = %qualified,
+                "capability tool name is not a valid model tool name (^[a-zA-Z0-9_-]{{1,64}}$); skipping it"
+            );
+            continue;
+        }
+        if !seen.insert(qualified.clone()) {
+            tracing::warn!(
+                capability = %capability,
+                tool = %tool.name,
+                "capability lists the same tool name twice; keeping the first"
+            );
+            continue;
+        }
+        out.push((qualified, tool));
+    }
+    out
+}
+
 pub struct VisibleTool {
     pub name: String,
     pub description: String,
@@ -497,30 +535,7 @@ async fn visible_capability_tools(
     for ((row, _token, _epoch), listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
-                let mut seen = std::collections::HashSet::new();
-                for tool in tools {
-                    if tool.name.starts_with("kubeclaw/") {
-                        // A hook, not a model-visible tool (Task 5).
-                        continue;
-                    }
-                    let qualified = qualify(&row.name, &tool.name);
-                    if !is_valid_model_tool_name(&qualified) {
-                        tracing::warn!(
-                            capability = %row.name,
-                            tool = %tool.name,
-                            qualified = %qualified,
-                            "capability tool name is not a valid model tool name (^[a-zA-Z0-9_-]{{1,64}}$); skipping it"
-                        );
-                        continue;
-                    }
-                    if !seen.insert(qualified.clone()) {
-                        tracing::warn!(
-                            capability = %row.name,
-                            tool = %tool.name,
-                            "capability lists the same tool name twice; keeping the first"
-                        );
-                        continue;
-                    }
+                for (qualified, tool) in admit_capability_tools(&row.name, tools) {
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),

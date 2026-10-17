@@ -1064,6 +1064,10 @@ struct LifecycleMcp {
     endless: bool,
     /// Every page advertises the SAME `nextCursor` (`stuck`), a cursor loop.
     stuck_cursor: bool,
+    /// Answer the `tools/list` page with this index (paged mode) with a JSON-RPC error.
+    fail_page: Option<usize>,
+    /// Hold the `tools/list` page with this index (paged mode) for 20 s before answering.
+    slow_page: Option<usize>,
     /// The `params` of every `tools/list` request, in order.
     list_params: Mutex<Vec<Value>>,
 }
@@ -1122,6 +1126,8 @@ fn lifecycle_defaults() -> LifecycleMcp {
         pages: Vec::new(),
         endless: false,
         stuck_cursor: false,
+        fail_page: None,
+        slow_page: None,
         list_params: Mutex::new(Vec::new()),
     }
 }
@@ -1169,6 +1175,14 @@ async fn lifecycle_post(
                 .and_then(|c| c.strip_prefix('c'))
                 .and_then(|c| c.parse().ok())
                 .unwrap_or(0);
+            if s.fail_page == Some(n) {
+                return Json(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32603, "message": "page broke"}}))
+                .into_response();
+            }
+            if s.slow_page == Some(n) {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
             let names: Vec<&str> = if s.endless || s.stuck_cursor {
                 vec![["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18", "p19", "p20", "p21", "p22"][n.min(22)]]
             } else {
@@ -1660,8 +1674,46 @@ async fn list_tools_follows_next_cursor_within_one_session() {
     assert_eq!(params[2], json!({"cursor": "c2"}));
 }
 
+/// Captures this thread's tracing output (tests run on a current-thread runtime, so the subscriber sees every event).
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (buf.clone(), tracing::subscriber::set_default(sub))
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
 #[tokio::test]
 async fn a_page_cap_hit_returns_the_partial_list_without_error() {
+    let (logs, _g) = capture_logs();
     let (url, s) = spawn_lifecycle(LifecycleMcp {
         endless: true,
         ..lifecycle_defaults()
@@ -1677,10 +1729,12 @@ async fn a_page_cap_hit_returns_the_partial_list_without_error() {
     s.wait_for_delete().await;
     let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
     assert_eq!(pages, cap);
+    assert!(logs.text().contains("page cap"), "cap warning: {}", logs.text());
 }
 
 #[tokio::test]
 async fn a_repeated_cursor_ends_the_listing_with_the_tools_so_far() {
+    let (logs, _g) = capture_logs();
     let (url, s) = spawn_lifecycle(LifecycleMcp {
         stuck_cursor: true,
         ..lifecycle_defaults()
@@ -1695,6 +1749,9 @@ async fn a_repeated_cursor_ends_the_listing_with_the_tools_so_far() {
     s.wait_for_delete().await;
     let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
     assert_eq!(pages, 2);
+    let text = logs.text();
+    assert!(text.contains("repeated a cursor"), "warning: {text}");
+    assert!(!text.contains("stuck"), "the cursor value is never logged: {text}");
 }
 
 #[tokio::test]
@@ -1719,4 +1776,85 @@ async fn an_empty_or_null_next_cursor_ends_the_listing() {
             .count();
         assert_eq!(lists, 1, "cursor {cursor} must not request another page");
     }
+}
+
+#[tokio::test]
+async fn a_non_string_next_cursor_warns_and_returns_the_partial_list() {
+    let (logs, _g) = capture_logs();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"tools": [{"name": "only"}], "nextCursor": 5}})))
+        .mount(&server)
+        .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(names(&tools), ["only"]);
+    assert!(logs.text().contains("not a string"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn an_error_on_a_later_page_keeps_the_pages_gathered_but_a_first_page_error_fails() {
+    let (logs, _g) = capture_logs();
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"], vec!["c"]],
+        fail_page: Some(1),
+        ..lifecycle_defaults()
+    })
+    .await;
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    let tools = client.list_tools(&url, "tok").await.unwrap();
+    assert_eq!(names(&tools), ["a"], "page 1 kept, page 3 never asked for");
+    assert!(logs.text().contains("page failed"), "{}", logs.text());
+    // Control: an error on the FIRST page still fails the listing.
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"]],
+        fail_page: Some(0),
+        ..lifecycle_defaults()
+    })
+    .await;
+    assert!(client.list_tools(&url, "tok").await.is_err());
+}
+
+#[tokio::test]
+async fn a_slow_later_page_hits_the_listing_deadline_and_returns_the_partial_list() {
+    let (logs, _g) = capture_logs();
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"]],
+        slow_page: Some(1),
+        ..lifecycle_defaults()
+    })
+    .await;
+    // The per-request timeout (30 s) is far longer than the listing deadline (4 s): only the deadline can end this.
+    let started = std::time::Instant::now();
+    let tools = HttpMcpClient::new(Duration::from_secs(30))
+        .list_tools(&url, "tok")
+        .await
+        .expect("a deadline is not an error");
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(names(&tools), ["a"], "page 1 present, slow page 2 absent");
+    assert_eq!(s.list_params.lock().unwrap().len(), 2, "page 2 really was requested");
+    assert!(logs.text().contains("deadline"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn the_per_capability_tool_cap_truncates_with_a_warning() {
+    let (logs, _g) = capture_logs();
+    let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
+    let tools: Vec<Value> = (0..max + 5).map(|i| json!({"name": format!("t{i}")})).collect();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})))
+        .mount(&server)
+        .await;
+    let got = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(got.len(), max);
+    assert_eq!(got[0].name, "t0");
+    assert!(logs.text().contains("tool cap"), "{}", logs.text());
 }
