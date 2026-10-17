@@ -208,6 +208,7 @@ async fn no_kubeclaw_or_ambient_header_reaches_upstream() {
         text.starts_with("upstream_auth=Bearer up-token kubeclaw_headers=none"),
         "{text}"
     );
+    // belt-and-braces; the real header check is `upstream_receives_only_allowlisted_headers`
     assert!(!text.contains(&t));
     assert_eq!(rig.fixture.requests(), 1);
 }
@@ -377,19 +378,83 @@ async fn sse_is_streamed_not_buffered() {
     tokio::spawn(axum::serve(l, app).into_future());
 
     let rig = Rig::with_upstream(Some(url)).await;
+    // One deadline from send to first chunk: a buffering proxy would only
+    // answer after upstream's 2 s pause, headers included.
+    let token = rig.token();
+    let first = tokio::time::timeout(Duration::from_secs(1), async {
+        let r = post(
+            &rig,
+            whoami_call(),
+            Some(&token),
+            &[("accept", "text/event-stream")],
+        )
+        .await;
+        assert_eq!(r.status(), 200);
+        r.bytes_stream().next().await.unwrap().unwrap()
+    })
+    .await
+    .expect("first chunk must arrive before upstream's 2s pause");
+    assert_eq!(&first[..], b"data: event1\n\n");
+}
+
+#[tokio::test]
+async fn upstream_receives_only_allowlisted_headers() {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(vec![]));
+    let rec = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |h: axum::http::HeaderMap| {
+            let rec = rec.clone();
+            async move {
+                *rec.lock().unwrap() = h
+                    .iter()
+                    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap().to_string()))
+                    .collect();
+                "ok"
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", l.local_addr().unwrap());
+    tokio::spawn(axum::serve(l, app).into_future());
+
+    let rig = Rig::with_upstream(Some(url)).await;
     let r = post(
         &rig,
         whoami_call(),
         Some(&rig.token()),
-        &[("accept", "text/event-stream")],
+        &[
+            ("accept", "application/json"),
+            ("mcp-session-id", "s1"),
+            ("cookie", "sid=abc"),
+            ("origin", "http://evil.example"),
+            ("host", "attacker.example"),
+            ("x-kubeclaw-delegation", "d"),
+            ("x-kubeclaw-other", "o"),
+            ("connection", "keep-alive"),
+        ],
     )
     .await;
     assert_eq!(r.status(), 200);
-    let mut s = r.bytes_stream();
-    let first = tokio::time::timeout(Duration::from_secs(1), s.next())
-        .await
-        .expect("first chunk must arrive before upstream's 2s pause")
-        .unwrap()
-        .unwrap();
-    assert_eq!(&first[..], b"data: event1\n\n");
+    let got = seen.lock().unwrap().clone();
+    let mut names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+    names.sort();
+    // allowlisted names present + authorization + the transport headers the
+    // upstream hop itself adds (host is the upstream's, not the caller's).
+    assert_eq!(
+        names,
+        [
+            "accept",
+            "authorization",
+            "content-length",
+            "content-type",
+            "host",
+            "mcp-session-id"
+        ],
+        "{got:?}"
+    );
+    let get = |n: &str| got.iter().find(|(k, _)| k == n).unwrap().1.clone();
+    assert_eq!(get("authorization"), "Bearer up-token");
+    assert_ne!(get("host"), "attacker.example");
 }
