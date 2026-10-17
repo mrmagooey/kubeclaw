@@ -2,7 +2,7 @@
 //! the same treatment `AnthropicProvider` gets from the broker side in
 //! `crates/coordinator/src/llm/anthropic.rs`'s `broker_tests`.
 
-use kubeclaw_coordinator::capability::{classify, ErrorClass};
+use kubeclaw_coordinator::capability::{classify, ErrorClass, McpTool};
 use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
 use wiremock::matchers::{body_partial_json, method};
 
@@ -1057,6 +1057,15 @@ struct LifecycleMcp {
     hold_call: bool,
     /// Set when the connection of a hung DELETE was closed by the client (its handler future dropped).
     delete_dropped: std::sync::atomic::AtomicBool,
+    /// Tool names per `tools/list` page; page N is requested with cursor `c{N}` (page 0 with no cursor). Empty = the
+    /// single default tool `t`.
+    pages: Vec<Vec<&'static str>>,
+    /// Every page advertises a fresh `nextCursor` forever (a server that never ends its listing).
+    endless: bool,
+    /// Every page advertises the SAME `nextCursor` (`stuck`), a cursor loop.
+    stuck_cursor: bool,
+    /// The `params` of every `tools/list` request, in order.
+    list_params: Mutex<Vec<Value>>,
 }
 
 impl LifecycleMcp {
@@ -1110,6 +1119,10 @@ fn lifecycle_defaults() -> LifecycleMcp {
         lenient: false,
         hold_call: false,
         delete_dropped: std::sync::atomic::AtomicBool::new(false),
+        pages: Vec::new(),
+        endless: false,
+        stuck_cursor: false,
+        list_params: Mutex::new(Vec::new()),
     }
 }
 
@@ -1148,6 +1161,28 @@ async fn lifecycle_post(
                 "error": {"code": -32002, "message": "session not initialized"}})),
         )
             .into_response(),
+        "tools/list" if !s.pages.is_empty() || s.endless || s.stuck_cursor => {
+            let params = v["params"].clone();
+            s.list_params.lock().unwrap().push(params.clone());
+            let n: usize = params["cursor"]
+                .as_str()
+                .and_then(|c| c.strip_prefix('c'))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let names: Vec<&str> = if s.endless || s.stuck_cursor {
+                vec![["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18", "p19", "p20", "p21", "p22"][n.min(22)]]
+            } else {
+                s.pages[n].clone()
+            };
+            let tools: Vec<Value> = names.iter().map(|t| json!({"name": t})).collect();
+            let mut result = json!({"tools": tools});
+            if s.stuck_cursor {
+                result["nextCursor"] = json!("stuck");
+            } else if s.endless || n + 1 < s.pages.len() {
+                result["nextCursor"] = json!(format!("c{}", n + 1));
+            }
+            Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+        }
         "tools/list" if s.sse_progress => {
             let real = json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "t"}]}});
             let other = json!({"jsonrpc": "2.0", "id": 999_999, "result": {"tools": [{"name": "wrong"}]}});
@@ -1586,4 +1621,102 @@ async fn an_sse_answer_preceded_by_progress_and_another_response_is_matched_by_i
         .await
         .expect("the progress notification and the foreign response are skipped");
     assert_eq!(tools[0].name, "t", "not the decoy tool from the other id");
+}
+
+// ---------- tools/list pagination (#94) ----------
+
+fn names(tools: &[McpTool]) -> Vec<&str> {
+    tools.iter().map(|t| t.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn list_tools_follows_next_cursor_within_one_session() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a", "b"], vec!["c"], vec!["d"]],
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap();
+    // Positive control: page 2 and 3 tools are present, not just page 1.
+    assert_eq!(names(&tools), ["a", "b", "c", "d"]);
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/list",
+            "tools/list",
+            "DELETE"
+        ]
+    );
+    let params = s.list_params.lock().unwrap().clone();
+    assert_eq!(params[0], json!({}));
+    assert_eq!(params[1], json!({"cursor": "c1"}));
+    assert_eq!(params[2], json!({"cursor": "c2"}));
+}
+
+#[tokio::test]
+async fn a_page_cap_hit_returns_the_partial_list_without_error() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        endless: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .expect("hitting the cap is not an error");
+    let cap = kubeclaw_coordinator::capability::mcp::MAX_LIST_PAGES;
+    assert_eq!(tools.len(), cap);
+    assert_eq!(tools[0].name, "p0");
+    s.wait_for_delete().await;
+    let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
+    assert_eq!(pages, cap);
+}
+
+#[tokio::test]
+async fn a_repeated_cursor_ends_the_listing_with_the_tools_so_far() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        stuck_cursor: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap();
+    // Page 0 (no cursor) -> "stuck" -> page 0 again (cursor is not c<N>) -> "stuck" repeated: stop.
+    assert_eq!(names(&tools), ["p0", "p0"]);
+    s.wait_for_delete().await;
+    let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
+    assert_eq!(pages, 2);
+}
+
+#[tokio::test]
+async fn an_empty_or_null_next_cursor_ends_the_listing() {
+    for cursor in [json!(null), json!("")] {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .respond_with(EchoId(json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"tools": [{"name": "only"}], "nextCursor": cursor}})))
+            .mount(&server)
+            .await;
+        let tools = HttpMcpClient::new(Duration::from_secs(5))
+            .list_tools(&server.uri(), "tok")
+            .await
+            .unwrap();
+        assert_eq!(names(&tools), ["only"]);
+        let reqs = server.received_requests().await.unwrap();
+        let lists = reqs
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("tools/list"))
+            .count();
+        assert_eq!(lists, 1, "cursor {cursor} must not request another page");
+    }
 }

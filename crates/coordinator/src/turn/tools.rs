@@ -101,6 +101,16 @@ pub fn qualify(capability: &str, tool: &str) -> String {
     format!("{capability}__{tool}")
 }
 
+/// Whether `name` is acceptable to the model API as a tool name: `^[a-zA-Z0-9_-]{1,64}$` (Anthropic's rule; the
+/// OpenAI-style providers accept the same set). One bad name rejects the whole request for every user who can see
+/// the capability, so qualified names are checked before they are offered.
+pub fn is_valid_model_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub struct VisibleTool {
     pub name: String,
     pub description: String,
@@ -487,12 +497,30 @@ async fn visible_capability_tools(
     for ((row, _token, _epoch), listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
+                let mut seen = std::collections::HashSet::new();
                 for tool in tools {
                     if tool.name.starts_with("kubeclaw/") {
                         // A hook, not a model-visible tool (Task 5).
                         continue;
                     }
                     let qualified = qualify(&row.name, &tool.name);
+                    if !is_valid_model_tool_name(&qualified) {
+                        tracing::warn!(
+                            capability = %row.name,
+                            tool = %tool.name,
+                            qualified = %qualified,
+                            "capability tool name is not a valid model tool name (^[a-zA-Z0-9_-]{{1,64}}$); skipping it"
+                        );
+                        continue;
+                    }
+                    if !seen.insert(qualified.clone()) {
+                        tracing::warn!(
+                            capability = %row.name,
+                            tool = %tool.name,
+                            "capability lists the same tool name twice; keeping the first"
+                        );
+                        continue;
+                    }
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),
@@ -828,5 +856,36 @@ mod loader_tests {
         assert_eq!(claims_of("with_claims"), Some(decl));
         assert_eq!(claims_of("plain"), None, "NULL control");
         assert_eq!(claims_of("corrupt"), None, "malformed fails closed");
+    }
+}
+
+#[cfg(test)]
+mod tool_name_tests {
+    use super::is_valid_model_tool_name as ok;
+
+    #[test]
+    fn accepts_the_model_api_character_set() {
+        assert!(ok("rag__search"));
+        assert!(ok("A-b_9"));
+        assert!(ok("a"));
+    }
+
+    #[test]
+    fn the_length_limit_is_64_inclusive() {
+        assert!(ok(&"a".repeat(64)));
+        assert!(!ok(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn rejects_empty_dot_space_slash_colon_and_unicode() {
+        for bad in ["", "a.b", "a b", "a/b", "a:b", "caf\u{e9}", "\u{65e5}\u{672c}", "a\n"] {
+            assert!(!ok(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn length_counts_bytes_but_only_ascii_passes_so_it_equals_chars() {
+        // A multi-byte char is rejected on the charset, never admitted by a char-vs-byte miscount.
+        assert!(!ok(&"\u{e9}".repeat(10)));
     }
 }

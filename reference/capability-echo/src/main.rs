@@ -318,6 +318,33 @@ fn tools_list_result() -> Value {
     })
 }
 
+/// `tools/list` is paginated (page size `TOOLS_PAGE_SIZE`, cursor `o<offset>`) so the e2e tests that list this
+/// capability's tools prove the coordinator follows `nextCursor` (#94): a client that reads only page 1 loses tools.
+const TOOLS_PAGE_SIZE: usize = 3;
+
+fn tools_list_page(params: &Value) -> Result<Value, String> {
+    let offset = match params.get("cursor").and_then(Value::as_str) {
+        None => 0,
+        Some(c) => c
+            .strip_prefix('o')
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or_else(|| format!("invalid cursor: {c}"))?,
+    };
+    let all = tools_list_result();
+    let tools = all["tools"].as_array().cloned().unwrap_or_default();
+    let page: Vec<Value> = tools
+        .iter()
+        .skip(offset)
+        .take(TOOLS_PAGE_SIZE)
+        .cloned()
+        .collect();
+    let mut result = json!({ "tools": page });
+    if offset + TOOLS_PAGE_SIZE < tools.len() {
+        result["nextCursor"] = json!(format!("o{}", offset + TOOLS_PAGE_SIZE));
+    }
+    Ok(result)
+}
+
 /// The PRESENT principal claims of a verified identity token as one JSON object (spec §8):
 /// only members that are present, so a test sees exactly what this capability received
 /// (`null` = declared with no email on record, `[]` = declared with no groups).
@@ -666,7 +693,7 @@ async fn mcp_handler(
             "serverInfo": {"name": "capability-echo", "version": env!("CARGO_PKG_VERSION")}
             }))
         }
-        "tools/list" => Ok(tools_list_result()),
+        "tools/list" => tools_list_page(&params),
         "tools/call" => handle_tools_call(&params, &claims.principal, &claims_value),
         other => Err(format!("unknown method: {other}")),
     };
@@ -749,6 +776,29 @@ async fn main() {
 mod tests {
     use super::*;
     use kubeclaw_broker::{GroupClaim, KeyRing, PrincipalClaims};
+
+    #[test]
+    fn tools_list_is_paginated_and_the_pages_add_up_to_every_tool() {
+        let total = tools_list_result()["tools"].as_array().unwrap().len();
+        assert!(total > TOOLS_PAGE_SIZE, "the vehicle must need more than one page");
+        let mut got = Vec::new();
+        let mut params = json!({});
+        let mut pages = 0;
+        loop {
+            let r = tools_list_page(&params).unwrap();
+            pages += 1;
+            got.extend(r["tools"].as_array().unwrap().iter().cloned());
+            match r.get("nextCursor").and_then(Value::as_str) {
+                Some(c) => params = json!({"cursor": c}),
+                None => break,
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(got.len(), total);
+        assert!(got.iter().any(|t| t["name"] == "echo"));
+        assert!(got.iter().any(|t| t["name"] == "kubeclaw/on_attachment"));
+        assert!(tools_list_page(&json!({"cursor": "bogus"})).is_err());
+    }
 
     #[test]
     fn bearer_token_extracts_exactly_the_token_after_the_prefix() {

@@ -126,6 +126,10 @@ impl Drop for SessionGuard {
 /// process should not grow without bound because one of them misbehaves.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Most `tools/list` pages followed in one listing. A server that never ends its cursor chain yields the tools
+/// gathered so far, with a warning, rather than an error.
+pub const MAX_LIST_PAGES: usize = 20;
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
     /// JSON-RPC request ids, monotonically increasing across every request
@@ -602,29 +606,27 @@ fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value>
 impl CapabilityClient for HttpMcpClient {
     async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
         let session = self.initialize(endpoint, token).await?;
-        let (result, _session_id) = self
-            .send(
-                endpoint,
-                token,
-                "tools/list",
-                serde_json::json!({}),
-                session.id(),
-                None,
-            )
-            .await?;
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => serde_json::json!({ "cursor": c }),
+                None => serde_json::json!({}),
+            };
+            let (result, _session_id) = self
+                .send(endpoint, token, "tools/list", params, session.id(), None)
+                .await?;
 
-        let tools = result
-            .get("tools")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                invalid(format!(
-                    "tools/list result at {endpoint} is missing a 'tools' array"
-                ))
-            })?;
-
-        tools
-            .iter()
-            .map(|t| {
+            let tools = result
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "tools/list result at {endpoint} is missing a 'tools' array"
+                    ))
+                })?;
+            for t in tools {
                 let name = t
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -643,13 +645,32 @@ impl CapabilityClient for HttpMcpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
-                Ok(McpTool {
+                out.push(McpTool {
                     name,
                     description,
                     input_schema,
-                })
-            })
-            .collect()
+                });
+            }
+
+            match result
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .filter(|c| !c.is_empty())
+            {
+                None => return Ok(out),
+                Some(next) if !seen_cursors.insert(next.to_string()) => {
+                    tracing::warn!(%endpoint, cursor = next, "tools/list repeated a cursor; using the tools gathered so far");
+                    return Ok(out);
+                }
+                Some(next) => {
+                    if page == MAX_LIST_PAGES {
+                        tracing::warn!(%endpoint, pages = MAX_LIST_PAGES, "tools/list still had more pages at the page cap; using the tools gathered so far");
+                    }
+                    cursor = Some(next.to_string());
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn call_tool_with_meta(
