@@ -817,11 +817,181 @@ pub fn secret_names() -> Result<Vec<String>> {
         .collect())
 }
 
+/// True when a seed pod's captured output shows the one failure worth
+/// retrying: `seed-e2e-fixture` could not reach Postgres. The first seed
+/// pods created after `postgres-ingress` is (re)applied can lose a race
+/// with the CNI's identity/policy propagation for the new pod, so their
+/// first connection is refused or times out. The binary's `connecting to
+/// Postgres` context (kubeclaw-coordinator.rs) plus an I/O-level cause is
+/// the signature; anything else (bad args, constraint violation, wrong
+/// password) is a real error and must fail at once. Pure, so it is
+/// unit-testable without a cluster (tests in `registry_addon.rs`, for the
+/// reason `validate_registry_tag`'s are).
+pub(crate) fn is_transient_pg_connect_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("connecting to postgres")
+        && [
+            "connection refused",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "broken pipe",
+            "unexpected eof",
+            "no route to host",
+            "network is unreachable",
+            "failed to lookup address",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Runs one `seed-e2e-fixture` Pod (named `pod_name`, with `args` as the
+/// `kubeclaw-coordinator` argv) and returns the printed channel credential.
+/// Shared by every `seed_e2e_fixture*` variant.
+///
+/// The Pod is run WITHOUT `--rm -i`: `kubectl run --rm` deletes the Pod and
+/// (observed) can lose its output, leaving only "pod ... terminated
+/// (Error)". Instead: run, poll to a terminal phase, read `kubectl logs`
+/// (stdout and stderr of the container), delete. A failure whose logs match
+/// `is_transient_pg_connect_error` is retried (3 attempts, 2 s apart);
+/// every other failure bails immediately with the captured logs.
+fn run_seed_pod(pod_name: &str, args: &[String]) -> Result<String> {
+    const ATTEMPTS: usize = 3;
+    let mut last = String::new();
+    for attempt in 1..=ATTEMPTS {
+        match seed_pod_attempt(pod_name, args) {
+            Ok(logs) => {
+                return logs
+                    .lines()
+                    .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {logs}"
+                        )
+                    });
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                if !is_transient_pg_connect_error(&text) {
+                    bail!("seed-e2e-fixture failed: {text}");
+                }
+                last = text;
+                if attempt < ATTEMPTS {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+    bail!("seed-e2e-fixture failed after {ATTEMPTS} attempts (Postgres unreachable): {last}")
+}
+
+/// One attempt of `run_seed_pod`: pre-delete any prior Pod of this name,
+/// run, wait for a terminal phase, return its logs on `Succeeded` or an
+/// error carrying them otherwise. Always deletes the Pod afterwards.
+fn seed_pod_attempt(pod_name: &str, args: &[String]) -> Result<String> {
+    let delete = || {
+        let _ = kubectl_cmd()
+            .args([
+                "delete",
+                "pod",
+                pod_name,
+                "-n",
+                NAMESPACE,
+                "--ignore-not-found",
+                "--wait=true",
+            ])
+            .stdin(Stdio::null())
+            .output();
+    };
+    delete();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        // postgres-ingress admits only app=coordinator and pods carrying this label.
+        "--labels=kubeclaw.io/postgres-client=true",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        // `seed-e2e-fixture` refuses to run at all without this (Task 10
+        // fix): it is test-only surface that bypasses the coordinator's
+        // own authz path, and the release binary ships it with no feature
+        // exclusion, so an explicit opt-in env var is the only thing that
+        // keeps it from ever being pointed at a real database. Only the
+        // e2e harness -- here -- sets it.
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    full_args.extend(args.iter().map(String::as_str));
+    // `.stdin(Stdio::null())`, explicitly, on every kubectl call here: an
+    // earlier version ran `kubectl run ... --rm -i`, which attaches to the
+    // pod's stdin, and with no explicit stdin it inherited this process's
+    // own -- which, run under this harness, never reaches EOF. The pod
+    // finished and exited fine, but the LOCAL kubectl client hung forever
+    // waiting for local stdin to close (verified directly: `kubectl get
+    // pod` showed `Succeeded` while the call sat blocked for 13+ minutes).
+    // Nothing here attaches any more, but a null stdin keeps that class of
+    // hang impossible.
+    let out = kubectl_cmd()
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        delete();
+        bail!(
+            "kubectl run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let phase = loop {
+        let o = kubectl_cmd()
+            .args([
+                "get",
+                "pod",
+                pod_name,
+                "-n",
+                NAMESPACE,
+                "-o",
+                "jsonpath={.status.phase}",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to spawn kubectl get pod for seed-e2e-fixture")?;
+        let phase = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if phase == "Succeeded" || phase == "Failed" || Instant::now() >= deadline {
+            break phase;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let logs = kubectl_cmd()
+        .args(["logs", pod_name, "-n", NAMESPACE])
+        .stdin(Stdio::null())
+        .output()
+        .map(|o| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+    delete();
+    if phase != "Succeeded" {
+        bail!("seed pod {pod_name} ended in phase {phase:?}; logs: {logs}");
+    }
+    Ok(logs)
+}
+
 /// Runs `kubeclaw-coordinator seed-e2e-fixture` as a one-shot Pod against
 /// the e2e Postgres, using the identical `kubeclaw-coordinator:e2e` image
 /// the coordinator Deployment itself runs, and returns the printed channel
-/// credential. `kubectl run --rm -i --restart=Never` waits for the Pod's
-/// exit and streams its stdout back to us before deleting it.
+/// credential (see `run_seed_pod` for how the Pod is run and retried).
 pub fn seed_e2e_fixture(
     channel_instance_id: &str,
     principal_username: &str,
@@ -847,72 +1017,7 @@ pub fn seed_e2e_fixture(
         args.push("--register-tool".into());
         args.push(format!("{name}:{image}:{credential_id}"));
     }
-    let pod_name = format!("seed-{channel_instance_id}");
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "pod",
-            &pod_name,
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output();
-    let mut full_args: Vec<&str> = vec![
-        "run",
-        &pod_name,
-        "-n",
-        NAMESPACE,
-        "--restart=Never",
-        // postgres-ingress admits only app=coordinator and pods carrying this label.
-        "--labels=kubeclaw.io/postgres-client=true",
-        "--rm",
-        "-i",
-        "--image=kubeclaw-coordinator:e2e",
-        "--image-pull-policy=Never",
-        // `seed-e2e-fixture` refuses to run at all without this (Task 10
-        // fix): it is test-only surface that bypasses the coordinator's
-        // own authz path, and the release binary ships it with no feature
-        // exclusion, so an explicit opt-in env var is the only thing that
-        // keeps it from ever being pointed at a real database. Only the
-        // e2e harness -- here -- sets it.
-        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
-        "--command",
-        "--",
-        "kubeclaw-coordinator",
-    ];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    full_args.extend(arg_refs.iter());
-    // `.stdin(Stdio::null())`, explicitly: `kubectl run ... --rm -i` attaches
-    // to the pod's stdin, and with no explicit stdin here it inherits this
-    // process's own -- which, run under this harness, never reaches EOF.
-    // The pod itself (this command reads no stdin at all) finishes and
-    // exits fine, but the LOCAL kubectl client then hangs forever waiting
-    // for local stdin to close before it will report the attach session
-    // over, even though the remote container already has (verified
-    // directly: `kubectl get pod` showed `Succeeded` while this call sat
-    // blocked in `.output()` for 13+ minutes). An explicit null stdin
-    // closes immediately, so kubectl's own exit follows the pod's.
-    let out = kubectl_cmd()
-        .args(&full_args)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
-    if !out.status.success() {
-        bail!(
-            "seed-e2e-fixture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
-        })
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Like `seed_e2e_fixture`, but additionally marks every name in
@@ -949,58 +1054,7 @@ pub fn seed_e2e_fixture_with_workspace_tool(
         args.push("--workspace-tool".into());
         args.push((*name).into());
     }
-    let pod_name = format!("seed-{channel_instance_id}");
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "pod",
-            &pod_name,
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output();
-    let mut full_args: Vec<&str> = vec![
-        "run",
-        &pod_name,
-        "-n",
-        NAMESPACE,
-        "--restart=Never",
-        // postgres-ingress admits only app=coordinator and pods carrying this label.
-        "--labels=kubeclaw.io/postgres-client=true",
-        "--rm",
-        "-i",
-        "--image=kubeclaw-coordinator:e2e",
-        "--image-pull-policy=Never",
-        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
-        "--command",
-        "--",
-        "kubeclaw-coordinator",
-    ];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    full_args.extend(arg_refs.iter());
-    // See `seed_e2e_fixture`'s own comment above for why stdin is
-    // explicitly null.
-    let out = kubectl_cmd()
-        .args(&full_args)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
-    if !out.status.success() {
-        bail!(
-            "seed-e2e-fixture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
-        })
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
@@ -1043,56 +1097,7 @@ pub fn seed_e2e_fixture_with_tool_resources(
         args.push("--register-tool-resources".into());
         args.push(format!("{name}:{resources_json}"));
     }
-    let pod_name = format!("seed-{channel_instance_id}");
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "pod",
-            &pod_name,
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output();
-    let mut full_args: Vec<&str> = vec![
-        "run",
-        &pod_name,
-        "-n",
-        NAMESPACE,
-        "--restart=Never",
-        // postgres-ingress admits only app=coordinator and pods carrying this label.
-        "--labels=kubeclaw.io/postgres-client=true",
-        "--rm",
-        "-i",
-        "--image=kubeclaw-coordinator:e2e",
-        "--image-pull-policy=Never",
-        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
-        "--command",
-        "--",
-        "kubeclaw-coordinator",
-    ];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    full_args.extend(arg_refs.iter());
-    let out = kubectl_cmd()
-        .args(&full_args)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
-    if !out.status.success() {
-        bail!(
-            "seed-e2e-fixture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
-        })
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture`, plus a `capability_manifest` row per
@@ -1171,66 +1176,7 @@ pub fn seed_e2e_fixture_with_capability_and_type(
     for a in extra_args {
         args.push((*a).to_string());
     }
-    let pod_name = format!("seed-{channel_instance_id}");
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "pod",
-            &pod_name,
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output();
-    let mut full_args: Vec<&str> = vec![
-        "run",
-        &pod_name,
-        "-n",
-        NAMESPACE,
-        "--restart=Never",
-        // postgres-ingress admits only app=coordinator and pods carrying this label.
-        "--labels=kubeclaw.io/postgres-client=true",
-        "--rm",
-        "-i",
-        "--image=kubeclaw-coordinator:e2e",
-        "--image-pull-policy=Never",
-        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
-        "--command",
-        "--",
-        "kubeclaw-coordinator",
-    ];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    full_args.extend(arg_refs.iter());
-    // `.stdin(Stdio::null())`, explicitly: `kubectl run ... --rm -i` attaches
-    // to the pod's stdin, and with no explicit stdin here it inherits this
-    // process's own -- which, run under this harness, never reaches EOF.
-    // The pod itself (this command reads no stdin at all) finishes and
-    // exits fine, but the LOCAL kubectl client then hangs forever waiting
-    // for local stdin to close before it will report the attach session
-    // over, even though the remote container already has (verified
-    // directly: `kubectl get pod` showed `Succeeded` while this call sat
-    // blocked in `.output()` for 13+ minutes). An explicit null stdin
-    // closes immediately, so kubectl's own exit follows the pod's.
-    let out = kubectl_cmd()
-        .args(&full_args)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
-    if !out.status.success() {
-        bail!(
-            "seed-e2e-fixture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
-        })
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture_with_capability`, but `--channel-type
@@ -1268,57 +1214,7 @@ pub fn seed_e2e_fixture_web_channel(
         args.push("--register-capability".into());
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
     }
-    let pod_name = format!("seed-{channel_instance_id}");
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "pod",
-            &pod_name,
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output();
-    let mut full_args: Vec<&str> = vec![
-        "run",
-        &pod_name,
-        "-n",
-        NAMESPACE,
-        "--restart=Never",
-        // postgres-ingress admits only app=coordinator and pods carrying this label.
-        "--labels=kubeclaw.io/postgres-client=true",
-        "--rm",
-        "-i",
-        "--image=kubeclaw-coordinator:e2e",
-        "--image-pull-policy=Never",
-        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
-        "--command",
-        "--",
-        "kubeclaw-coordinator",
-    ];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    full_args.extend(arg_refs.iter());
-    // See the two sibling functions above for why stdin is explicitly null.
-    let out = kubectl_cmd()
-        .args(&full_args)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
-    if !out.status.success() {
-        bail!(
-            "seed-e2e-fixture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
-        })
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Same shape as `seed_e2e_fixture_web_channel`, but `--channel-type
@@ -1350,57 +1246,7 @@ pub fn seed_e2e_fixture_matrix_channel(
         "--principal-username".into(),
         principal_username.into(),
     ];
-    let pod_name = format!("seed-{channel_instance_id}");
-    let _ = kubectl_cmd()
-        .args([
-            "delete",
-            "pod",
-            &pod_name,
-            "-n",
-            NAMESPACE,
-            "--ignore-not-found",
-            "--wait=true",
-        ])
-        .output();
-    let mut full_args: Vec<&str> = vec![
-        "run",
-        &pod_name,
-        "-n",
-        NAMESPACE,
-        "--restart=Never",
-        // postgres-ingress admits only app=coordinator and pods carrying this label.
-        "--labels=kubeclaw.io/postgres-client=true",
-        "--rm",
-        "-i",
-        "--image=kubeclaw-coordinator:e2e",
-        "--image-pull-policy=Never",
-        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
-        "--command",
-        "--",
-        "kubeclaw-coordinator",
-    ];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    full_args.extend(arg_refs.iter());
-    // See the sibling seed functions above for why stdin is explicitly null.
-    let out = kubectl_cmd()
-        .args(&full_args)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
-    if !out.status.success() {
-        bail!(
-            "seed-e2e-fixture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
-        })
+    run_seed_pod(&format!("seed-{channel_instance_id}"), &args)
 }
 
 /// Merge-patches one key into an existing Secret's `stringData` -- the
