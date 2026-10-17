@@ -395,6 +395,13 @@ async fn run_tool(app: &App, tool: &str) -> Result<String, String> {
     }
 }
 
+fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/mcp", post(mcp))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(app)
+}
+
 async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
     let Some(token) = bearer_token(&headers) else {
         return (
@@ -408,7 +415,12 @@ async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Va
         return (StatusCode::UNAUTHORIZED, "identity token rejected").into_response();
     }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let result = match req.get("method").and_then(Value::as_str).unwrap_or("") {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    // A notification has no JSON-RPC response: 202 with an empty body (docs/capability-server-guide.md).
+    if method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = match method {
         "initialize" => Ok(json!({"protocolVersion": "2025-06-18", "capabilities": {},
                                   "serverInfo": {"name": "capability-external", "version": env!("CARGO_PKG_VERSION")}})),
         "tools/list" => Ok(tools_list()),
@@ -460,10 +472,7 @@ async fn main() {
         cache: Mutex::new(None),
         keys: RwLock::new(keys),
     });
-    let router = Router::new()
-        .route("/mcp", post(mcp))
-        .route("/healthz", get(|| async { "ok" }))
-        .with_state(app);
+    let router = router(app);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .expect("binding KUBECLAW_HTTP_BIND");
@@ -533,6 +542,39 @@ mod tests {
             direct_llm_addr: "127.0.0.1:1".into(),
             bind: "127.0.0.1:0".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn notifications_get_202_with_an_empty_body_and_delete_is_405() {
+        let ring = KeyRing::generate("k1");
+        let app = Arc::new(app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let router = router(app);
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let ident = ring
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        let post = |body: Value, auth: bool| {
+            let mut r = reqwest::Client::new().post(format!("http://{addr}/mcp")).json(&body);
+            if auth {
+                r = r.bearer_auth(&ident);
+            }
+            async move {
+                let r = r.send().await.unwrap();
+                (r.status().as_u16(), r.text().await.unwrap())
+            }
+        };
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(post(note.clone(), true).await, (202, String::new()));
+        // Positive controls: a request still gets a JSON-RPC answer; an unauthenticated notification is refused.
+        let (status, body) = post(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), true).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("tools"), "{body}");
+        assert_eq!(post(note, false).await.0, 401);
+        // The session DELETE has no route: 405.
+        let del = reqwest::Client::new().delete(format!("http://{addr}/mcp")).send().await.unwrap();
+        assert_eq!(del.status().as_u16(), 405);
     }
 
     #[tokio::test]

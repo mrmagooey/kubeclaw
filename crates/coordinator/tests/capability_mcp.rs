@@ -807,11 +807,9 @@ async fn invalid_responses_are_classified_invalid_response() {
         failure_of(&client(), &s.uri()).await.0,
         ErrorClass::InvalidResponse
     );
-    // tools/list without a `tools` array, and a tool without a name
-    for tools_result in [
-        serde_json::json!({}),
-        serde_json::json!({"tools": [{"description": "nameless"}]}),
-    ] {
+    // tools/list without a `tools` array (a nameless tool is skipped, not an error: see
+    // a_nameless_tool_is_skipped_with_a_warning_on_any_page_and_the_rest_are_kept)
+    for tools_result in [serde_json::json!({})] {
         let server = wiremock::MockServer::start().await;
         mount_initialized(&server).await;
         wiremock::Mock::given(body_partial_json(
@@ -1856,5 +1854,74 @@ async fn the_per_capability_tool_cap_truncates_with_a_warning() {
         .unwrap();
     assert_eq!(got.len(), max);
     assert_eq!(got[0].name, "t0");
+    assert!(logs.text().contains("tool cap"), "{}", logs.text());
+}
+
+/// A server whose `tools/list` answers `first` for no cursor and `second` for any cursor; `initialize` and the
+/// notification are answered, so only the listing differs between tests.
+async fn two_page_server(first: Value, second: Value) -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(move |req: &wiremock::Request| {
+            let v = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+            let result = match v["method"].as_str() {
+                Some("tools/list") if v["params"]["cursor"].is_null() => first.clone(),
+                Some("tools/list") => second.clone(),
+                Some(m) if m.starts_with("notifications/") => {
+                    return wiremock::ResponseTemplate::new(202);
+                }
+                _ => json!({}),
+            };
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_nameless_tool_is_skipped_with_a_warning_on_any_page_and_the_rest_are_kept() {
+    let (logs, _g) = capture_logs();
+    let server = two_page_server(
+        json!({"tools": [{"name": "a"}, {"description": "no name"}, {"name": "b"}], "nextCursor": "c1"}),
+        json!({"tools": [{"description": "no name either"}, {"name": "c"}]}),
+    )
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    // Positive control: the named tools on BOTH pages (including the one after the nameless tool on page 2)
+    // survive, so the listing neither failed nor stopped early.
+    assert_eq!(names(&tools), ["a", "b", "c"]);
+    assert!(logs.text().contains("missing 'name'"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn exactly_the_cap_with_no_further_page_does_not_warn_but_one_more_tool_does() {
+    let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
+    let tools = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({"name": format!("t{i}")})).collect() };
+    // Exactly at the cap, no further page: all kept, no cap warning.
+    let (logs, _g) = capture_logs();
+    let server = two_page_server(json!({"tools": tools(max)}), json!({})).await;
+    let got = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(got.len(), max);
+    assert!(!logs.text().contains("tool cap"), "{}", logs.text());
+    // Positive control: one tool more on a further page DOES warn, and the extra tool is dropped.
+    let (logs, _g2) = capture_logs();
+    let server = two_page_server(
+        json!({"tools": tools(max), "nextCursor": "c1"}),
+        json!({"tools": [{"name": "extra"}]}),
+    )
+    .await;
+    let got = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(got.len(), max);
     assert!(logs.text().contains("tool cap"), "{}", logs.text());
 }

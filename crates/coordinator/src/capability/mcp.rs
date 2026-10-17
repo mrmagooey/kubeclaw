@@ -667,15 +667,16 @@ impl CapabilityClient for HttpMcpClient {
                 )));
             };
             for t in tools {
-                let name = t
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "a tool in {endpoint}'s tools/list is missing 'name'"
-                        ))
-                    })?
-                    .to_string();
+                // One malformed entry never costs the rest of the listing, on any page.
+                let Some(name) = t.get("name").and_then(|v| v.as_str()).map(str::to_string) else {
+                    tracing::warn!(%endpoint, page, "a tool in tools/list is missing 'name'; skipping it");
+                    continue;
+                };
+                // Checked before pushing, so exactly the cap with nothing more to come is not a truncation.
+                if out.len() >= MAX_TOOLS_PER_CAPABILITY {
+                    tracing::warn!(%endpoint, max = MAX_TOOLS_PER_CAPABILITY, "tools/list reached the per-capability tool cap; using the tools gathered so far");
+                    return Ok(out);
+                }
                 let description = t
                     .get("description")
                     .and_then(|v| v.as_str())
@@ -690,10 +691,6 @@ impl CapabilityClient for HttpMcpClient {
                     description,
                     input_schema,
                 });
-                if out.len() >= MAX_TOOLS_PER_CAPABILITY {
-                    tracing::warn!(%endpoint, max = MAX_TOOLS_PER_CAPABILITY, "tools/list reached the per-capability tool cap; using the tools gathered so far");
-                    return Ok(out);
-                }
             }
 
             // The cursor value is server-controlled (up to MAX_RESPONSE_BYTES), so it is never logged.
