@@ -1814,7 +1814,7 @@ fn assert_probe_denials_are_gated(probe: &str) -> Result<(), String> {
         return Err(format!("T1 postgres denial is not gated on control-coordinator-9002: {job_line:?}"));
     }
     if probe.lines().any(|l| l.trim_start().starts_with("allowed control-postgres-5432")) {
-        return Err("control-postgres-5432 must not exist: postgres-ingress admits only the coordinator".into());
+        return Err("control-postgres-5432 must not exist: postgres-ingress admits only the coordinator and postgres-client pods".into());
     }
     Ok(())
 }

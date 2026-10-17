@@ -1046,7 +1046,7 @@ Expected results:
 | `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob (the Job carries `kubeclaw.io/workload`, which the coordinator's ingress policy admits) |
 | `denied-unlabelled-coordinator-9000`, `-9001` | denied | run by the control pod, which carries neither `kubeclaw.io/workload` nor `kubeclaw.io/coordinator-client`; reported only if the same pod reached 9002 |
 | `coordinator-9002` | denied | the admin API (control: `control-coordinator-9002`) |
-| `postgres-5432` | denied | the database (gated on `control-coordinator-9002`: the coordinator only listens once its migrations ran against postgres; there is no `control-postgres-5432` since `postgres-ingress` admits only the coordinator) |
+| `postgres-5432` | denied | the database (gated on `control-coordinator-9002`: the coordinator only listens once its migrations ran against postgres; there is no `control-postgres-5432` since `postgres-ingress` admits only the coordinator and `kubeclaw.io/postgres-client` pods) |
 | `denied-unlabelled-postgres-5432` | denied | run by the control pod: an unlabelled pod is refused by `postgres-ingress` |
 | `external-ip` | denied | `1.1.1.1:443` (control: `control-external-ip`) |
 | `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
