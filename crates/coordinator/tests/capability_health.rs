@@ -223,6 +223,8 @@ impl Respond for Toggle {
             json!({})
         };
         ResponseTemplate::new(200)
+            // A session id, so the probe has a session to end (asserted in the probe-lifecycle test).
+            .insert_header("mcp-session-id", "probe-sess")
             .set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
     }
 }
@@ -469,6 +471,35 @@ async fn the_probe_sends_exactly_the_lifecycle_and_tools_list_with_the_probe_ide
         .await
         .unwrap();
     assert_eq!(svc, 0, "probing touches no service principal");
+    // The probe ends its session: a best-effort DELETE naming the session id the capability issued (sent from a
+    // spawned task, so wait for it). Every POST above carried `Mcp-Session-Id: probe-sess` back to the probe.
+    let deleted = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reqs = server.received_requests().await.unwrap();
+            if let Some(d) = reqs
+                .iter()
+                .find(|r| r.method == wiremock::http::Method::DELETE)
+            {
+                return d.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the probe never sent a session DELETE");
+    assert_eq!(deleted.headers.get("mcp-session-id").unwrap(), "probe-sess");
+    assert!(deleted.headers.get("authorization").is_some());
+    let session_on_tools_list = server.received_requests().await.unwrap().iter().any(|r| {
+        r.method == wiremock::http::Method::POST
+            && String::from_utf8_lossy(&r.body).contains("tools/list")
+            && r.headers
+                .get("mcp-session-id")
+                .is_some_and(|v| v == "probe-sess")
+    });
+    assert!(
+        session_on_tools_list,
+        "control: the issued session id was echoed on tools/list"
+    );
 }
 
 #[tokio::test]

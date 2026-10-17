@@ -1053,6 +1053,10 @@ struct LifecycleMcp {
     sse_progress: bool,
     /// Serve `tools/*` even when the session never got `notifications/initialized` (a lenient server).
     lenient: bool,
+    /// `tools/call` never answers (an in-flight call a test can cancel by dropping it).
+    hold_call: bool,
+    /// Set when the connection of a hung DELETE was closed by the client (its handler future dropped).
+    delete_dropped: std::sync::atomic::AtomicBool,
 }
 
 impl LifecycleMcp {
@@ -1104,6 +1108,8 @@ fn lifecycle_defaults() -> LifecycleMcp {
         initialized_status: 202,
         sse_progress: false,
         lenient: false,
+        hold_call: false,
+        delete_dropped: std::sync::atomic::AtomicBool::new(false),
     }
 }
 
@@ -1153,6 +1159,7 @@ async fn lifecycle_post(
         "tools/list" => Json(json!({"jsonrpc": "2.0", "id": id,
             "result": {"tools": [{"name": "t", "description": "d", "inputSchema": {"type": "object"}}]}}))
         .into_response(),
+        "tools/call" if s.hold_call => std::future::pending().await,
         "tools/call" => Json(json!({"jsonrpc": "2.0", "id": id,
             "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}}))
         .into_response(),
@@ -1164,6 +1171,17 @@ async fn lifecycle_delete(State(s): State<Arc<LifecycleMcp>>, headers: HeaderMap
     s.seen.lock().unwrap().push(("DELETE".to_string(), headers));
     s.changed.notify_waiters();
     if s.hang_delete {
+        // Records the client giving up on this request: the handler future is dropped with its connection.
+        struct OnDrop(Arc<LifecycleMcp>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0
+                    .delete_dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.0.changed.notify_waiters();
+            }
+        }
+        let _guard = OnDrop(s.clone());
         std::future::pending::<()>().await;
     }
     StatusCode::from_u16(s.delete_status).unwrap()
@@ -1453,20 +1471,107 @@ async fn a_405_on_the_session_delete_does_not_fail_the_call() {
 
 #[tokio::test]
 async fn a_hanging_session_delete_neither_delays_nor_fails_the_call() {
+    use std::sync::atomic::Ordering::SeqCst;
     let (url, s) = spawn_lifecycle(LifecycleMcp {
         hang_delete: true,
         ..lifecycle_defaults()
     })
     .await;
-    let client = HttpMcpClient::new(Duration::from_secs(30));
-    let started = std::time::Instant::now();
-    client.list_tools(&url, "tok").await.unwrap();
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(30)));
+    let c = client.clone();
+    let u = url.clone();
+    let call = tokio::spawn(async move { c.list_tools(&u, "tok").await });
+    // Event-based: the call completes while the server is still sitting on the hung DELETE. Were the DELETE
+    // awaited inline, the call could only finish after the client gave up on it (closing the connection).
+    let tools = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call finished")
+        .unwrap()
+        .expect("the hung DELETE does not fail the call");
+    assert_eq!(tools.len(), 1);
     assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "the DELETE must not hold the call: {:?}",
-        started.elapsed()
+        !s.delete_dropped.load(SeqCst),
+        "the call finished only after the DELETE connection was abandoned: it waited on the DELETE"
     );
-    s.wait_for_delete().await; // control: the hung DELETE did arrive
+    // Control: the DELETE did arrive, hung, and the client DOES eventually abandon it (the probe can see it).
+    s.wait_for_delete().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !s.delete_dropped.load(SeqCst) {
+            let changed = s.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if s.delete_dropped.load(SeqCst) {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the client abandons the hung DELETE at its own short timeout");
+}
+
+#[tokio::test]
+async fn a_dropped_call_sends_notifications_cancelled_before_the_session_delete() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        hold_call: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(30)));
+    let (c, u) = (client.clone(), url.clone());
+    let call = tokio::spawn(async move { c.call_tool(&u, "tok", "t", json!({}), None).await });
+    // Wait until the call is in flight (the server saw tools/call), then cancel it by dropping the future.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = s.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if s.labels().iter().any(|l| l == "tools/call") {
+                return;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the call reached the server");
+    call.abort();
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "notifications/cancelled",
+            "DELETE"
+        ],
+        "the cancel notice must reach the server while its session still exists"
+    );
+    let cancel = s.headers_of("notifications/cancelled");
+    assert_eq!(header(&cancel, "mcp-session-id"), "sess-1");
+}
+
+#[tokio::test]
+async fn a_plain_json_response_id_may_be_the_request_id_as_a_decimal_string() {
+    struct StringId;
+    impl wiremock::Respond for StringId {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let id = serde_json::from_slice::<Value>(&req.body).unwrap()["id"].clone();
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": id.to_string().trim_matches('"'), "result": {"tools": [{"name": "s"}]}}))
+        }
+    }
+    let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(StringId)
+        .mount(&server)
+        .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .expect("\"7\" answers request 7");
+    assert_eq!(tools[0].name, "s");
 }
 
 #[tokio::test]

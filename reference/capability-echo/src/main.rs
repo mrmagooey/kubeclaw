@@ -106,6 +106,7 @@ struct AppState {
     /// MCP sessions this capability issued. STRICT on purpose (it is the e2e vehicle for the coordinator's
     /// MCP lifecycle): `tools/list` and `tools/call` are refused until the session has received
     /// `notifications/initialized`, as a strict SDK server in stateful mode does.
+    /// In-memory, so valid only because the e2e deployment runs a single replica (by design).
     sessions: Mutex<Sessions>,
 }
 
