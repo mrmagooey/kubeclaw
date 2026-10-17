@@ -2448,6 +2448,48 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
     );
 }
 
+/// #102: a workload's `tools/call` arguments are checked against the callee's listed `inputSchema` before the
+/// callee is dialled; the caller gets an `isError` result, the callee sees nothing.
+#[tokio::test]
+async fn tools_call_refuses_arguments_that_violate_the_callee_input_schema() {
+    let mut rec = Recorder::default();
+    rec.tools.insert(
+        ep("echo"),
+        vec![McpTool {
+            name: "ping".into(),
+            description: "d".into(),
+            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+        }],
+    );
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+
+    // `call` sends {"q": 1}: an integer where the schema wants a string.
+    let (s, v) = call(&gw, &tok, "echo__ping").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("do not match its input schema"),
+        "{v}"
+    );
+    assert!(rec.calls().is_empty(), "the callee must not be dialled");
+
+    // Positive control: valid arguments reach the callee through the same path.
+    let (s, v) = rpc(
+        &gw,
+        &tok,
+        "tools/call",
+        json!({"name": "echo__ping", "arguments": {"q": "ok"}}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(rec.calls().len(), 1);
+}
+
 /// The intersection holds per call too: the USER must be allowed `capability:Y`; a missing Y row is `target_unknown`.
 #[tokio::test]
 async fn tools_call_applies_the_intersection_and_a_deleted_target_is_target_unknown() {

@@ -115,7 +115,7 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
         .into_response()
 }
-/// A fixed `isError` result: nothing about the failure leaks to the caller.
+/// An `isError` result with a fixed or schema-derived message: nothing about internal failures leaks to the caller.
 fn is_error_result(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
@@ -510,6 +510,22 @@ async fn tools_call(
         Some(QuotaKind::ToolInvocation),
     )
     .await?;
+
+    // #102: the caller's arguments are untrusted. This path has no tool listing in hand (unlike a turn), so the
+    // callee's schema is fetched with one `tools/list`; a callee that cannot be listed, or does not list `raw`, is
+    // not validated (fail open: the callee still enforces its own contract, and the call below reports its outage).
+    if let Ok(listed) = state
+        .capabilities
+        .list_tools(&cap.endpoint, &identity_for(state, &claims, y)?)
+        .await
+    {
+        if let Some(t) = listed.iter().find(|t| t.name == raw) {
+            let check = crate::turn::tools::ToolArgsCheck::default();
+            if let Err(message) = check.check(name, &t.input_schema, &arguments) {
+                return Ok(jsonrpc_result(req.id, is_error_result(&message)));
+            }
+        }
+    }
 
     let identity = match callee_identity(state, &claims, y, cap.identity_claims.as_ref()).await {
         Ok(token) => token,

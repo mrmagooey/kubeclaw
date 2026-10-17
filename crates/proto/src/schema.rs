@@ -179,6 +179,26 @@ pub fn validate_args_json_schema(schema: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// A compiled tool-argument schema (a registry tool's `args_json_schema` or a capability's MCP `inputSchema`), for
+/// checking model-produced `arguments` before dispatch. Compiled through `build_validator`, so a `$ref` to an
+/// external resource is refused at compile time, never fetched.
+pub struct ArgsSchema(jsonschema::Validator);
+
+impl ArgsSchema {
+    /// `Err` when `schema` is not a compilable JSON Schema (the caller decides what that means; the dispatch path fails open).
+    pub fn compile(schema: &Value) -> Result<Self, String> {
+        build_validator(schema).map(Self).map_err(|e| e.to_string())
+    }
+
+    /// Every violation as `"<instance pointer>: <message>"`, in the validator's order; empty means valid.
+    pub fn errors(&self, args: &Value) -> Vec<String> {
+        self.0
+            .iter_errors(args)
+            .map(|e| format!("{}: {}", e.instance_path, e))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +351,37 @@ mod tests {
             validate_args_json_schema(&schema).is_ok(),
             "an internal $defs ref must resolve without needing the retriever"
         );
+    }
+
+    #[test]
+    fn args_schema_accepts_valid_and_reports_type_and_required_violations() {
+        let s = ArgsSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": { "n": { "type": "integer" } },
+            "required": ["n"]
+        }))
+        .unwrap();
+        assert!(s.errors(&serde_json::json!({"n": 1})).is_empty());
+        let wrong = s.errors(&serde_json::json!({"n": "x"}));
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(wrong[0].starts_with("/n:"), "{wrong:?}");
+        let missing = s.errors(&serde_json::json!({}));
+        assert!(missing[0].contains("required"), "{missing:?}");
+    }
+
+    #[test]
+    fn args_schema_empty_schema_accepts_anything_and_garbage_does_not_compile() {
+        let any = ArgsSchema::compile(&serde_json::json!({})).unwrap();
+        assert!(any.errors(&serde_json::json!({"a": [1, null]})).is_empty());
+        assert!(ArgsSchema::compile(&serde_json::json!({"type": "nope"})).is_err());
+    }
+
+    #[test]
+    fn args_schema_refuses_an_external_ref_at_compile_time() {
+        let r = ArgsSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": { "x": { "$ref": "http://127.0.0.1:1/s.json" } }
+        }));
+        assert!(r.is_err());
     }
 }

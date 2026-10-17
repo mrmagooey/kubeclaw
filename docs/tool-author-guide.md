@@ -17,7 +17,7 @@ The invocation on stdin:
 {"tool": "scan_site", "arguments": {"url": "https://example.com"}, "turn_id": "turn-00000001", "workspace": "/workspace/turn-00000001"}
 ```
 
-`arguments` is validated by the model-facing schema (`args_json_schema`), but validate it yourself too. `workspace` is
+The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is
 the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`.
 
 Files and environment the Job gets, when the manifest asks for them:
