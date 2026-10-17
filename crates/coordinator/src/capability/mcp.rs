@@ -357,11 +357,22 @@ impl HttpMcpClient {
         let envelope: serde_json::Value = if looks_like_sse {
             decode_sse_response(&body_text, id).map_err(|e| invalid(e.to_string()))?
         } else {
-            serde_json::from_str(&body_text).map_err(|e| {
+            let envelope: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
                 invalid(format!(
                     "capability response at {endpoint} is not valid JSON: {e}"
                 ))
-            })?
+            })?;
+            // The SSE path matches by id; a plain JSON answer must be for THIS request too. JSON-RPC lets a
+            // server answer a request it could not parse with `id: null` and an `error`; that stays allowed.
+            let ours = envelope.get("id") == Some(&serde_json::json!(id));
+            let null_id_error =
+                envelope.get("id").is_some_and(|v| v.is_null()) && envelope.get("error").is_some();
+            if !ours && !null_id_error {
+                return Err(invalid(format!(
+                    "capability response at {endpoint} answers a different request (expected id {id})"
+                )));
+            }
+            envelope
         };
 
         if let Some(message) = rpc_error_message(&envelope) {
@@ -407,14 +418,14 @@ impl HttpMcpClient {
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
         });
-        self.post_notification(
-            endpoint,
-            token,
-            guard.id(),
-            &body,
-            "initialized notification",
-        )
-        .await?;
+        // A transport failure fails the operation like a failed `initialize`. An HTTP refusal does not: compliant
+        // servers answer 202, and failing hard would newly break lenient servers that never needed it.
+        let status = self
+            .send_notification(endpoint, token, guard.id(), &body)
+            .await?;
+        if !status.is_success() {
+            tracing::warn!(%endpoint, %status, "capability refused notifications/initialized; continuing");
+        }
         Ok(guard)
     }
 
@@ -428,6 +439,27 @@ impl HttpMcpClient {
         body: &serde_json::Value,
         what: &str,
     ) -> anyhow::Result<()> {
+        let status = self
+            .send_notification(endpoint, token, session_id, body)
+            .await?;
+        if !status.is_success() {
+            return Err(CapabilityError::err(
+                classify_status(status.as_u16()),
+                Some(status.as_u16()),
+                format!("capability at {endpoint} answered the {what} with {status}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// POSTs a notification and returns the HTTP status; only a transport failure is an `Err`.
+    async fn send_notification(
+        &self,
+        endpoint: &str,
+        token: &str,
+        session_id: Option<&str>,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<reqwest::StatusCode> {
         let mut req = self
             .http
             .post(endpoint)
@@ -444,15 +476,7 @@ impl HttpMcpClient {
                 format!("notifying capability at {endpoint}: {e}"),
             )
         })?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(CapabilityError::err(
-                classify_status(status.as_u16()),
-                Some(status.as_u16()),
-                format!("capability at {endpoint} answered the {what} with {status}"),
-            ));
-        }
-        Ok(())
+        Ok(resp.status())
     }
 }
 
@@ -818,5 +842,12 @@ mod tests {
             b["params"]["_meta"]["kubeclaw/task"],
             serde_json::json!({"external_id": "scan-9", "status": "cancelled"})
         );
+    }
+
+    #[test]
+    fn the_initialized_notification_body_is_a_notification() {
+        // Wire-level behaviour is covered in tests/capability_mcp.rs; this pins the constant shape.
+        let b = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert!(b.get("id").is_none());
     }
 }

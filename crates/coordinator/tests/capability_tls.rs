@@ -82,7 +82,7 @@ async fn serve_https(pki: &Pki, dns_name: &str) -> std::net::SocketAddr {
                         break;
                     }
                 }
-                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+                let body = ok_body_for(&String::from_utf8_lossy(&seen));
                 let _ = tls
                     .write_all(
                         format!(
@@ -174,13 +174,22 @@ async fn serve_plain(
     addr
 }
 
+/// A success body answering the request text's own JSON-RPC id (the client rejects an answer for another id).
+fn ok_body_for(request: &str) -> String {
+    let id: String = request
+        .split_once("\"id\":")
+        .map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect())
+        .unwrap_or_default();
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[]}}}}"#)
+}
+
 /// A capability answering 3xx must not steer the coordinator (carrying its identity bearer and delegation header) to
 /// another host: redirects are never followed, and the call is a clean error.
 #[tokio::test]
 async fn a_capability_redirect_is_not_followed_and_the_call_fails_cleanly() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let ok_body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
-    let ok = move |_: &str| {
+    let ok = move |req: &str| {
+        let ok_body = ok_body_for(req);
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok_body}",
             ok_body.len()

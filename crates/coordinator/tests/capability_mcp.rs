@@ -17,6 +17,20 @@ async fn mount_initialized(server: &wiremock::MockServer) {
     .await;
 }
 
+/// Answers with `body` carrying the REQUEST'S OWN id: the client rejects a plain JSON answer whose id is not the
+/// request's, so a canned id would fail every call after the first.
+struct EchoId(serde_json::Value);
+
+impl wiremock::Respond for EchoId {
+    fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let mut body = self.0.clone();
+        body["id"] = serde_json::from_slice::<serde_json::Value>(&req.body)
+            .map(|v| v["id"].clone())
+            .unwrap_or_default();
+        wiremock::ResponseTemplate::new(200).set_body_json(body)
+    }
+}
+
 /// Answers every request with an SSE stream carrying `result` under the REQUEST'S OWN id: the decoder matches
 /// the answer to the request by id, so a canned id would be skipped.
 struct SseResult(serde_json::Value);
@@ -66,38 +80,32 @@ async fn lists_tools_and_calls_one() {
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "initialize"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"protocolVersion": "2025-06-18", "capabilities": {},
-                       "serverInfo": {"name": "fake", "version": "1"}}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "serverInfo": {"name": "fake", "version": "1"}}
+    })))
     .mount(&server)
     .await;
     // tools/list
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "tools/list"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 2,
-            "result": {"tools": [{"name": "search", "description": "find things",
-                                  "inputSchema": {"type": "object"}}]}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"tools": [{"name": "search", "description": "find things",
+                              "inputSchema": {"type": "object"}}]}
+    })))
     .mount(&server)
     .await;
     // tools/call
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "tools/call"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 3,
-            "result": {"content": [{"type": "text", "text": "found it"}], "isError": false}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3,
+        "result": {"content": [{"type": "text", "text": "found it"}], "isError": false}
+    })))
     .mount(&server)
     .await;
 
@@ -127,12 +135,10 @@ async fn lists_tools_and_calls_one() {
 async fn a_jsonrpc_error_is_an_err_not_a_silent_empty_list() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0", "id": 1,
-                "error": {"code": -32601, "message": "method not found"}
-            })),
-        )
+        .respond_with(EchoId(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32601, "message": "method not found"}
+        })))
         .mount(&server)
         .await;
     let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
@@ -223,11 +229,9 @@ async fn an_oversized_capability_response_is_refused_rather_than_buffered() {
     // broken for every response.
     let small = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "result": {"tools": []}
-            })),
-        )
+        .respond_with(EchoId(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"tools": []}
+        })))
         .mount(&small)
         .await;
     assert!(client.list_tools(&small.uri(), "tok").await.is_ok());
@@ -255,10 +259,9 @@ async fn only_tools_call_carries_the_delegation_header() {
         wiremock::Mock::given(wiremock::matchers::body_partial_json(
             serde_json::json!({"method": method}),
         ))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        ))
         .mount(&server)
         .await;
     }
@@ -335,11 +338,9 @@ async fn a_non_boolean_is_error_fails_closed_at_the_capability_call() {
             result["isError"] = f.clone();
         }
         wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1, "result": result
-                })),
-            )
+            .respond_with(EchoId(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": result
+            })))
             .mount(&server)
             .await;
         let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
@@ -551,13 +552,16 @@ async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
 async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
     let server = wiremock::MockServer::start().await;
     mount_initialized(&server).await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "tools/call"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(EchoId(serde_json::json!({
             "jsonrpc": "2.0", "id": 2,
             "result": {"content": [{"type": "text", "text": "started"}], "isError": false,
                        "_meta": {"kubeclaw/task": {"external_id": "x-1", "deadline_seconds": 60, "description": "d"}}}
@@ -582,19 +586,20 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
     // A result with no _meta: None, not an empty object (positive control for the Some above).
     let server2 = wiremock::MockServer::start().await;
     mount_initialized(&server2).await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&server2).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server2)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "tools/call"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 2, "result": {"content": [], "isError": false}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "result": {"content": [], "isError": false}
+    })))
     .mount(&server2)
     .await;
     let none = client
@@ -608,11 +613,14 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
 async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_id() {
     let server = wiremock::MockServer::start().await;
     mount_initialized(&server).await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "notifications/cancelled"}),
     ))
@@ -644,11 +652,14 @@ async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_i
     // A refusal by the capability is an Err (the sweeper counts it as a failed attempt).
     let refusing = wiremock::MockServer::start().await;
     mount_initialized(&refusing).await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&refusing).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&refusing)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "notifications/cancelled"}),
     ))
@@ -722,10 +733,9 @@ async fn a_503_is_http5xx_and_its_code_leaks_neither_the_endpoint_nor_the_body()
     // Positive control: the identical mock answering 200 with a valid body is NOT a failure.
     let ok = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}}),
+        ))
         .mount(&ok)
         .await;
     assert!(client().list_tools(&ok.uri(), "tok").await.is_ok());
@@ -807,19 +817,17 @@ async fn invalid_responses_are_classified_invalid_response() {
         wiremock::Mock::given(body_partial_json(
             serde_json::json!({"method": "initialize"}),
         ))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}}),
+        ))
         .mount(&server)
         .await;
         wiremock::Mock::given(body_partial_json(
             serde_json::json!({"method": "tools/list"}),
         ))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools_result})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools_result}),
+        ))
         .mount(&server)
         .await;
         assert_eq!(
@@ -990,10 +998,9 @@ async fn notify_task_ended_failures_are_typed() {
     wiremock::Mock::given(body_partial_json(
         serde_json::json!({"method": "initialize"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200)
-            .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
-    )
+    .respond_with(EchoId(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}}),
+    ))
     .mount(&server)
     .await;
     wiremock::Mock::given(body_partial_json(
@@ -1044,6 +1051,8 @@ struct LifecycleMcp {
     initialized_status: u16,
     /// Answer `tools/list` as SSE: a progress notification and a response for another id first.
     sse_progress: bool,
+    /// Serve `tools/*` even when the session never got `notifications/initialized` (a lenient server).
+    lenient: bool,
 }
 
 impl LifecycleMcp {
@@ -1094,6 +1103,7 @@ fn lifecycle_defaults() -> LifecycleMcp {
         hang_delete: false,
         initialized_status: 202,
         sse_progress: false,
+        lenient: false,
     }
 }
 
@@ -1125,7 +1135,8 @@ async fn lifecycle_post(
             }
             StatusCode::from_u16(s.initialized_status).unwrap().into_response()
         }
-        "tools/list" | "tools/call" if !(*s.initialized.lock().unwrap() && with_session) => (
+        "tools/list" | "tools/call"
+            if !s.lenient && !(*s.initialized.lock().unwrap() && with_session) => (
             StatusCode::OK,
             Json(json!({"jsonrpc": "2.0", "id": id,
                 "error": {"code": -32002, "message": "session not initialized"}})),
@@ -1233,7 +1244,7 @@ async fn list_tools_sends_initialized_between_initialize_and_tools_list_then_del
 async fn the_initialized_notification_has_no_id() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("POST"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+        .respond_with(EchoId(json!({
             "jsonrpc": "2.0", "id": 1, "result": {"tools": []}})))
         .mount(&server)
         .await;
@@ -1298,40 +1309,127 @@ async fn notify_task_ended_follows_the_lifecycle_and_deletes_the_session() {
 }
 
 #[tokio::test]
-async fn a_refused_initialized_notification_fails_the_operation_classified_and_still_ends_the_session(
-) {
-    let (url, s) = spawn_lifecycle(LifecycleMcp {
+async fn an_http_refusal_of_the_initialized_notification_is_tolerated_and_the_call_continues() {
+    // A lenient server that answers the notification 404 / 400 / 500 still serves the request; the session is ended.
+    for status in [404, 400, 500] {
+        let (url, s) = spawn_lifecycle(LifecycleMcp {
+            initialized_status: status,
+            lenient: true,
+            ..lifecycle_defaults()
+        })
+        .await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let tools = client.list_tools(&url, "tok").await.unwrap_or_else(|e| {
+            panic!("{status} on the notification must not fail list_tools: {e}")
+        });
+        assert_eq!(tools[0].name, "t");
+        s.wait_for_delete().await;
+        // Positive control: the notification WAS sent (and refused) before tools/list.
+        assert_eq!(
+            s.labels(),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "DELETE"
+            ],
+            "status {status}"
+        );
+        let out = client.call_tool(&url, "tok", "t", json!({}), None).await;
+        assert!(out.is_ok(), "{status}: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_strict_server_that_refuses_the_notification_still_answers_tools_with_its_own_error() {
+    // Control for the tolerance above: when the server really needs the notification, the refusal
+    // surfaces as the server's own tools/* error, not as a silent success.
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
         initialized_status: 500,
         ..lifecycle_defaults()
     })
     .await;
-    let client = HttpMcpClient::new(Duration::from_secs(5));
-    let err = client.list_tools(&url, "tok").await.unwrap_err();
+    let err = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("session not initialized"), "{err}");
+}
+
+#[tokio::test]
+async fn a_transport_failure_on_the_initialized_notification_fails_the_operation() {
+    // initialize succeeds, then the connection is closed before the notification gets an answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Connection 1: answer initialize properly. Every later connection: read and drop with no reply.
+        let mut first = true;
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            if first {
+                first = false;
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            drop(sock);
+        }
+    });
+    let err = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&format!("http://{addr}/"), "tok")
+        .await
+        .unwrap_err();
     let ce = err
         .downcast_ref::<kubeclaw_coordinator::capability::CapabilityError>()
-        .expect("a classified capability error, like an initialize failure");
-    assert_eq!(ce.class, ErrorClass::Http5xx);
-    s.wait_for_delete().await;
-    assert_eq!(
-        s.labels(),
-        ["initialize", "notifications/initialized", "DELETE"],
-        "no tools/list after a failed notification; the opened session is still ended"
-    );
+        .expect("classified like an initialize failure");
+    assert_eq!(ce.class, ErrorClass::Connection);
+}
 
-    // Same classification path for a 4xx (user-specific, never advances the breaker).
-    let (url, _s) = spawn_lifecycle(LifecycleMcp {
-        initialized_status: 400,
-        ..lifecycle_defaults()
-    })
-    .await;
-    let err = client
-        .call_tool(&url, "tok", "t", json!({}), None)
+#[tokio::test]
+async fn a_plain_json_answer_for_another_request_id_is_an_invalid_response() {
+    let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
+    // Every answer carries id 999999, which is never the request's id.
+    wiremock::Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "initialize"})))
+        .respond_with(EchoId(json!({"jsonrpc": "2.0", "result": {}})))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            json!({"jsonrpc": "2.0", "id": 999999, "result": {"tools": [{"name": "decoy"}]}}),
+        ))
+        .mount(&server)
+        .await;
+    let err = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
         .await
         .unwrap_err();
     let ce = err
         .downcast_ref::<kubeclaw_coordinator::capability::CapabilityError>()
         .unwrap();
-    assert_eq!(ce.class, ErrorClass::Http4xx);
+    assert_eq!(ce.class, ErrorClass::InvalidResponse, "{err}");
+    // Positive control: the same server answering with the request's own id succeeds.
+    let ok = wiremock::MockServer::start().await;
+    mount_initialized(&ok).await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(
+            json!({"jsonrpc": "2.0", "result": {"tools": [{"name": "real"}]}}),
+        ))
+        .mount(&ok)
+        .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&ok.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(tools[0].name, "real");
 }
 
 #[tokio::test]
