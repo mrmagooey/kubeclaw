@@ -257,6 +257,8 @@ async fn methods_received(server: &MockServer) -> Vec<String> {
         .await
         .unwrap()
         .iter()
+        // The best-effort session DELETE (no body) races the assertion; it is covered in capability_mcp.rs.
+        .filter(|r| r.method == wiremock::http::Method::POST)
         .map(|r| {
             serde_json::from_slice::<Value>(&r.body).unwrap()["method"]
                 .as_str()
@@ -403,7 +405,7 @@ async fn a_probe_that_outlasts_its_timeout_is_recorded_as_a_timeout() {
 }
 
 #[tokio::test]
-async fn the_probe_sends_exactly_initialize_and_tools_list_with_the_probe_identity() {
+async fn the_probe_sends_exactly_the_lifecycle_and_tools_list_with_the_probe_identity() {
     let (pool, _c) = test_pool().await;
     // A LEGACY capability: no workload, no service principal.
     let (server, _switch) = toggled_capability(&pool, "docs", 200).await;
@@ -417,7 +419,7 @@ async fn the_probe_sends_exactly_initialize_and_tools_list_with_the_probe_identi
         .unwrap();
     assert_eq!(
         methods_received(&server).await,
-        vec!["initialize", "tools/list"],
+        vec!["initialize", "notifications/initialized", "tools/list"],
         "never tools/call"
     );
     let reqs = server.received_requests().await.unwrap();
