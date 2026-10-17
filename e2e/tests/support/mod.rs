@@ -886,25 +886,110 @@ fn run_seed_pod(pod_name: &str, args: &[String]) -> Result<String> {
     bail!("seed-e2e-fixture failed after {ATTEMPTS} attempts (Postgres unreachable): {last}")
 }
 
+/// Best-effort `kubectl delete pod`; null stdin like every kubectl call here.
+fn delete_seed_pod(pod_name: &str) {
+    let _ = kubectl_cmd()
+        .args([
+            "delete",
+            "pod",
+            pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .stdin(Stdio::null())
+        .output();
+}
+
+/// Deletes the seed Pod when dropped, so every exit path of
+/// `seed_pod_attempt` (early `?`, bail, panic) cleans up.
+struct SeedPodGuard<'a>(&'a str);
+
+impl Drop for SeedPodGuard<'_> {
+    fn drop(&mut self) {
+        delete_seed_pod(self.0);
+    }
+}
+
+/// Polls `pod_name` until it is `Succeeded` or `Failed` and returns that
+/// phase. Bails if `kubectl get pod` keeps failing (3 consecutive errors,
+/// with its stderr) or if `timeout` passes first, in which case the error
+/// names the container's waiting reason/message (e.g. `ErrImageNeverPull`).
+fn wait_for_terminal_phase(pod_name: &str, timeout: Duration) -> Result<String> {
+    let get = |jsonpath: &str| {
+        kubectl_cmd()
+            .args(["get", "pod", pod_name, "-n", NAMESPACE, "-o", jsonpath])
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to spawn kubectl get pod for seed-e2e-fixture")
+    };
+    let deadline = Instant::now() + timeout;
+    let mut consecutive_errors = 0;
+    let mut last_phase = String::new();
+    loop {
+        let o = get("jsonpath={.status.phase}")?;
+        if o.status.success() {
+            consecutive_errors = 0;
+            last_phase = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if last_phase == "Succeeded" || last_phase == "Failed" {
+                return Ok(last_phase);
+            }
+        } else {
+            consecutive_errors += 1;
+            if consecutive_errors >= 3 {
+                bail!(
+                    "kubectl get pod {pod_name} failed {consecutive_errors} times in a row: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            let waiting = get("jsonpath={.status.containerStatuses[0].state.waiting}")
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            bail!(
+                "seed pod {pod_name} did not reach a terminal phase within {}s \
+                 (last phase {last_phase:?}; container waiting: {})",
+                timeout.as_secs(),
+                if waiting.is_empty() { "<none>" } else { &waiting }
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `kubectl logs` (stdout then stderr) of the seed Pod; one retry if the
+/// first read is empty or failed.
+fn seed_pod_logs(pod_name: &str) -> String {
+    let mut logs = String::new();
+    for _ in 0..2 {
+        if let Ok(o) = kubectl_cmd()
+            .args(["logs", pod_name, "-n", NAMESPACE])
+            .stdin(Stdio::null())
+            .output()
+        {
+            logs = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if o.status.success() && !logs.trim().is_empty() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    logs
+}
+
 /// One attempt of `run_seed_pod`: pre-delete any prior Pod of this name,
 /// run, wait for a terminal phase, return its logs on `Succeeded` or an
-/// error carrying them otherwise. Always deletes the Pod afterwards.
+/// error carrying them otherwise. Always deletes the Pod afterwards
+/// (`SeedPodGuard`).
 fn seed_pod_attempt(pod_name: &str, args: &[String]) -> Result<String> {
-    let delete = || {
-        let _ = kubectl_cmd()
-            .args([
-                "delete",
-                "pod",
-                pod_name,
-                "-n",
-                NAMESPACE,
-                "--ignore-not-found",
-                "--wait=true",
-            ])
-            .stdin(Stdio::null())
-            .output();
-    };
-    delete();
+    delete_seed_pod(pod_name);
+    let _guard = SeedPodGuard(pod_name);
     let mut full_args: Vec<&str> = vec![
         "run",
         pod_name,
@@ -942,48 +1027,18 @@ fn seed_pod_attempt(pod_name: &str, args: &[String]) -> Result<String> {
         .output()
         .context("failed to spawn kubectl run for seed-e2e-fixture")?;
     if !out.status.success() {
-        delete();
         bail!(
             "kubectl run failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let phase = loop {
-        let o = kubectl_cmd()
-            .args([
-                "get",
-                "pod",
-                pod_name,
-                "-n",
-                NAMESPACE,
-                "-o",
-                "jsonpath={.status.phase}",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .context("failed to spawn kubectl get pod for seed-e2e-fixture")?;
-        let phase = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if phase == "Succeeded" || phase == "Failed" || Instant::now() >= deadline {
-            break phase;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    let logs = kubectl_cmd()
-        .args(["logs", pod_name, "-n", NAMESPACE])
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| {
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            )
-        })
-        .unwrap_or_default();
-    delete();
+    let phase = wait_for_terminal_phase(pod_name, Duration::from_secs(120))?;
+    let logs = seed_pod_logs(pod_name);
     if phase != "Succeeded" {
         bail!("seed pod {pod_name} ended in phase {phase:?}; logs: {logs}");
+    }
+    if logs.trim().is_empty() {
+        bail!("seed pod {pod_name} succeeded but its logs are empty or unavailable");
     }
     Ok(logs)
 }
