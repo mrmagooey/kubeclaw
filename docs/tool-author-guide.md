@@ -2,7 +2,7 @@
 
 How to write a registry **tool** for KubeClaw, including a tool that runs as a **background Job** (G5c). Spec:
 `docs/specs/2026-10-07-v2-background-tool-jobs.md`. Operator notes: `docs/INSTALL.md`, "Operating background tool Jobs
-(G5c)". For tools that are long-lived services (capabilities) see `docs/capability-author-guide.md`.
+(G5c)". For tools that are long-lived services (capabilities) see `docs/capability-author-guide.md` and, for writing the server, `docs/capability-server-guide.md`.
 
 ## 1. What a tool is
 

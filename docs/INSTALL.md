@@ -1529,7 +1529,7 @@ none` channels is denied by default.
 6. **Diagnosing denials**: see "Diagnosing a refusal" in
    `docs/capability-author-guide.md`.
 
-Third-party authors: see `docs/capability-author-guide.md`.
+Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
 
 ## Environment variable reference
 

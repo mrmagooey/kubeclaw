@@ -22,8 +22,19 @@ You are semi-trusted. You hold no LLM credential; you reach the model only throu
 
 Implement `initialize`, `tools/list` and `tools/call` over HTTP POST at the endpoint. Answer with JSON or SSE. Be stateless: every
 operation is a fresh session. Do not answer the endpoint with a redirect: the coordinator never follows one. Keep each response under 1 MiB and each request
-under 30 s. The exact client behaviour, including pagination, id matching and tool-name rules, is
+under 30 s. Answer `notifications/initialized` with any 2xx (202 is usual) and answer the closing `DELETE` with 2xx or 405: every
+operation sends both, and a hand-rolled server that rejects them breaks every call. The exact client behaviour, including pagination, id matching and tool-name rules, is
 [section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you).
+
+A minimal exchange for a tool named `echo` (after `initialize` and `notifications/initialized`):
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Repeat the text.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}
+
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}
+{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hi"}],"isError":false}}
+```
 
 ## 3. Authenticate every request
 
@@ -50,8 +61,8 @@ What your tool returns, and what the model and the user each see, is
 - A tool failure the model should read: HTTP 200 with `isError: true` and a text block. The text reaches the model verbatim and
   counts as a healthy answer.
 - A request you reject (bad token, bad arguments): a 4xx, or a JSON-RPC error. These never count against your health.
-- A 5xx means you are broken. The coordinator does not read its body, and probe or listing failures hide you from every turn
-  ([health probes](capability-author-guide.md#health-probes)).
+- A 5xx on `tools/call` reaches the model as a bare "answered HTTP 500" with your message lost, so return `isError: true` instead.
+  A 5xx on `initialize` or `tools/list` counts toward hiding you from every turn ([health probes](capability-author-guide.md#health-probes)).
 - Long work: return a task handle and finish later ([section 5g](capability-author-guide.md#5g-background-tasks)).
 - Cancellation arrives as a dropped connection and, best effort, `notifications/cancelled`
   ([section 5f](capability-author-guide.md#5f-cancellation-the-turn-deadline-and-long-work)).
@@ -65,13 +76,13 @@ who may reach `capability:<your name>`. Authority: architecture spec section 6.3
 
 | Hook | When | Arguments | You return | On failure |
 |---|---|---|---|---|
-| `kubeclaw/on_attachment` | step 7 of the turn, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>"}]}` | content blocks (for example a transcript) | fail closed: the turn fails |
-| `kubeclaw/on_turn_pre` | step 7, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
-| `kubeclaw/on_turn_post` | step 10, after the reply was sent | `{}` | ignored | fail open (logged) |
+| `kubeclaw/on_attachment` | before the model runs, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>"}]}` | content blocks (for example a transcript) | fail closed: the turn fails |
+| `kubeclaw/on_turn_pre` | before the model runs, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
+| `kubeclaw/on_turn_post` | after the reply was sent | `{}` | ignored | fail open (logged) |
 
 The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override.
 
-- **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, a failure to mint your identity or delegation token, or an
+- **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, the coordinator being unable to create your tokens, or an
   over-size payload, fails the turn (a fail-open hook with a mint failure is skipped). A capability the principal may not reach is
   skipped silently, whatever the hook kind. If an audio attachment arrives and no authorized capability serves `on_attachment`, the turn
   fails with a transcription-unavailable error.
@@ -95,7 +106,8 @@ Keep both methods static (off your backend). Details: [health probes](capability
 ## 8. Deploy and register
 
 1. Write the manifest: `name`, a digest-pinned `image` (provenance only, never verified), `endpoint`, `credentials`, `hooks`, and
-   optionally `uses`, `identity_claims` and `workload`. The JSON schema is the authority:
+   optionally `uses`, `identity_claims` and `workload`. A worked example is
+   [author guide, "The manifest"](capability-author-guide.md#the-manifest). The JSON schema is the authority:
    `crates/proto/schemas/manifest-capability.schema.json`.
 2. Deploy from your own chart, with your own storage. Chart, ServiceAccount and token exchange:
    [section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart). Apply the reference NetworkPolicy

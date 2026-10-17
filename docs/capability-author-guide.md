@@ -416,7 +416,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 |---|---|---|---|
 | `typ` | string | yes | Always `"identity"`. Reject any other value: other KubeClaw tokens are signed with the same keys. |
 | `aud` | string | yes | The one capability the token was minted for (`tool:<name>` for a tool Job). Reject any other value. |
-| `sub` | string | yes | The charged principal's UUID. Health probes use the reserved string `kubeclaw-probe`, which is not a UUID. |
+| `sub` | string | yes | The user's UUID (the principal the call is charged to). Health probes use the reserved string `kubeclaw-probe`, which is not a UUID. |
 | `channel_instance` | string | yes | The channel instance of the turn; empty in service mode. |
 | `conversation_ref` | string | yes | The channel's reference for the conversation; empty in service mode. |
 | `exp` | integer | yes | Expiry, in seconds since the Unix epoch. Reject once the current time is later than it (no leeway). |
@@ -431,7 +431,8 @@ There is no `iat`, `nbf` or `jti`. The only time bound is `exp` (about 60 second
 
 ### Pinned test vector
 
-Use this to check your verifier. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
+Use this to check your verifier. This key pair exists only in this guide. It is public, so never trust it in a real deployment: your
+verifier must load keys only from the broker's `/keys`, and a test build may load this one only behind a test flag. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
 (2100-01-01) so the vector stays valid. Verifying the token with the public key and the audience `echo` must succeed;
 any other audience must fail. A broker unit test (`crates/broker/src/token.rs`) checks this vector and the claim table
 above against the code, so neither can drift unnoticed.
@@ -1145,15 +1146,16 @@ thing.)
 - **One protocol version, no negotiation.** `initialize` sends `protocolVersion` `2025-06-18` and discards your answer. If you
   speak a different version, you still get the same requests.
 - **Headers.** Every request carries `Authorization: Bearer <identity token>` ([section 5b](#5b-verifying-the-identity-token)) and
-  `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream. `x-kubeclaw-delegation` rides on
+  `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream (Server-Sent Events, `text/event-stream`). `x-kubeclaw-delegation` rides on
   `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). If you return an `Mcp-Session-Id`, it is echoed on
   every later request of that session.
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
 - **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
   `notifications/initialized`, then exactly one request, then a best-effort `DELETE` of the session (2 s timeout, answer ignored,
-  sent only if you issued an `Mcp-Session-Id`; a `405` is fine). Nothing is reused between operations, so your capability must be stateless across
-  calls: keep no state in an MCP session, and expect many short sessions. An HTTP refusal of `notifications/initialized` is
-  logged and the operation continues. A transport failure on it fails the operation.
+  sent only if you issued an `Mcp-Session-Id`; a `405` is fine).
+- **Be stateless across calls.** Nothing is reused between operations: keep no state in an MCP session, and expect many short
+  sessions. An HTTP refusal of `notifications/initialized` is logged and the operation continues. A transport failure on it fails
+  the operation.
 - **Responses are matched by JSON-RPC id.** In an SSE stream the coordinator takes the first message whose `id` equals the request's
   and skips server notifications, server requests and events with empty data (a priming event is fine). Ids `7`, `7.0` and `"7"`
   count as equal. A plain JSON answer for a different id is refused. The one exception is an error answer with `id: null`.
@@ -1167,9 +1169,10 @@ thing.)
   matching it. Calls through `/mcp` are not checked.
 - **30 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 30 s timeout
   that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). There is no
-  per-capability setting. When it passes, the call fails with a timeout error. (`notifications/cancelled`, then the session `DELETE`, is sent
-  only when the turn is cancelled or hits its own deadline while a `tools/call` is out, [section 5f](#5f-cancellation-the-turn-deadline-and-long-work).)
-  Work that can take longer than that belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
+  per-capability setting. When it passes, the call fails with a timeout error.
+- **Cancellation is separate from the timeout.** `notifications/cancelled`, then the session `DELETE`, is sent only when the turn is
+  cancelled or hits its own deadline while a `tools/call` is out ([section 5f](#5f-cancellation-the-turn-deadline-and-long-work)).
+  Work that can take longer than 30 s belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
 - **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `mcp.rs`) is aborted and the call fails; base64 and JSON
   framing count. Truncate or page your own output, and tell the model it was truncated, instead of letting the call fail.
 
@@ -1177,15 +1180,15 @@ thing.)
 
 These are limits of the contract, recorded so you design around them instead of finding them in production.
 
-- **Authorization is per capability, not per tool.** A user is granted `capability:<name>`, and that is the only resource the
+- **Authorization is per capability, not per tool.** A user (a "principal" in the admin tools) is granted `capability:<name>`, and that is the only resource the
   coordinator checks, once per turn for visibility and again before each call. You cannot give some users `query` and not `execute`
   with a KubeClaw role. Either register separate capabilities (for example `db_read` and `db_write`) and grant them separately, or
   decide inside your capability from the identity token (`sub`, and the claims of [section 5c](#5c-principal-claims-who-is-the-user)),
-  and refuse in the tool result. (Registry tools are authorized per tool; this is about capability tools.)
+  and refuse in the tool result. (Registry tools, the Job-based tools of `docs/tool-author-guide.md`, are authorized per tool; this is about capability tools.)
 - **Tool listing carries no user claims.** The token on `tools/list` has the identity (`sub`, channel instance, conversation) and
   nothing else: no username, email, groups or `channel_verified` (principal-claims spec, D7). You cannot show different tools to
   different users. Every authorized user sees the same list, so refuse at call time with an `isError` result the model can read.
-- **Capability credentials are always shared.** A credential named in a capability's `credentials` is held by `svc:<capability>`, and
+- **Capability credentials are always shared.** A credential named in a capability's `credentials` is held by the capability's own service identity, `svc:<capability>`, and
   every user of the capability uses the same upstream account. Per-user credentials for capabilities are a recorded non-goal
   (`docs/specs/2026-10-10-v2-secret-backends.md` section 1.2). Per-user upstream tokens exist only for registry tools, through
   `user_services` (`docs/tool-author-guide.md`).
