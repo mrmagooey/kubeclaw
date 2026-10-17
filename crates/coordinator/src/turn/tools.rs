@@ -101,11 +101,136 @@ pub fn qualify(capability: &str, tool: &str) -> String {
     format!("{capability}__{tool}")
 }
 
+/// Whether `name` is acceptable to the model API as a tool name: `^[a-zA-Z0-9_-]{1,64}$` (Anthropic's rule; the
+/// OpenAI-style providers accept the same set). One bad name rejects the whole request for every user who can see
+/// the capability, so qualified names are checked before they are offered.
+pub fn is_valid_model_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The one admission rule for a capability's listed tools, shared by the turn loop and the workload `/mcp`
+/// gateway: hooks (`kubeclaw/`) are dropped silently, and a tool whose qualified name the model API would reject, or
+/// that repeats an earlier name of the same capability (first kept), is dropped with a warning. Returns
+/// `(qualified name, tool)` pairs.
+pub fn admit_capability_tools(
+    capability: &str,
+    tools: Vec<crate::capability::McpTool>,
+) -> Vec<(String, crate::capability::McpTool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tool in tools {
+        if tool.name.starts_with("kubeclaw/") {
+            // A hook, not a model-visible tool (Task 5).
+            continue;
+        }
+        let qualified = qualify(capability, &tool.name);
+        if !is_valid_model_tool_name(&qualified) {
+            tracing::warn!(
+                capability = %capability,
+                tool = %tool.name,
+                qualified = %qualified,
+                "capability tool name is not a valid model tool name (^[a-zA-Z0-9_-]{{1,64}}$); skipping it"
+            );
+            continue;
+        }
+        if !seen.insert(qualified.clone()) {
+            tracing::warn!(
+                capability = %capability,
+                tool = %tool.name,
+                "capability lists the same tool name twice; keeping the first"
+            );
+            continue;
+        }
+        out.push((qualified, tool));
+    }
+    out
+}
+
 pub struct VisibleTool {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
     pub source: ToolSource,
+    /// `input_schema` compiled on first use (once per turn, since `visible` is rebuilt each turn).
+    pub args_check: ToolArgsCheck,
+}
+
+/// The longest validation message handed back to the model, in bytes.
+const ARG_ERROR_MAX_BYTES: usize = 1024;
+/// How many violations a validation message lists before summarising the rest.
+const ARG_ERROR_MAX_LISTED: usize = 5;
+
+/// A tool's compiled argument schema, built lazily and at most once. Issue #102: the coordinator checks the
+/// model-produced `arguments` against the declared schema before anything is dispatched.
+///
+/// A schema that does not compile (a capability's `inputSchema` is remote, untrusted data) means "cannot
+/// validate": warn once and let the call through. That is deliberately fail-OPEN: registry schemas were already
+/// validated at registration, and a capability that publishes a broken schema should not make its tools
+/// unusable. An external `$ref` is such a compile failure (no network fetch, see `kubeclaw_proto::ArgsSchema`).
+#[derive(Default)]
+pub struct ToolArgsCheck(std::sync::OnceLock<Option<kubeclaw_proto::ArgsSchema>>);
+
+impl ToolArgsCheck {
+    /// `Err(message)` is the model-visible text for a rejected call; `Ok` includes the cannot-validate case.
+    pub fn check(
+        &self,
+        tool: &str,
+        schema: &serde_json::Value,
+        arguments: &serde_json::Value,
+    ) -> Result<(), String> {
+        let compiled = self.0.get_or_init(|| {
+            kubeclaw_proto::ArgsSchema::compile(schema)
+                .inspect_err(|e| {
+                    tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
+                })
+                .ok()
+        });
+        let Some(compiled) = compiled else {
+            return Ok(());
+        };
+        let errors = compiled.errors(arguments);
+        if errors.is_empty() {
+            return Ok(());
+        }
+        // Names and counts only: the argument values are the model's (possibly injected) text.
+        tracing::info!(
+            tool,
+            violations = errors.len(),
+            "tool call refused: arguments do not match the input schema"
+        );
+        Err(arguments_error_message(tool, &errors))
+    }
+}
+
+/// The text of the tool error: the first few violations, capped at `ARG_ERROR_MAX_BYTES`.
+fn arguments_error_message(tool: &str, errors: &[String]) -> String {
+    let mut msg = format!("arguments for tool {tool} do not match its input schema: ");
+    msg.push_str(
+        &errors
+            .iter()
+            .take(ARG_ERROR_MAX_LISTED)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    if errors.len() > ARG_ERROR_MAX_LISTED {
+        msg.push_str(&format!(
+            " (and {} more)",
+            errors.len() - ARG_ERROR_MAX_LISTED
+        ));
+    }
+    if msg.len() > ARG_ERROR_MAX_BYTES {
+        let mut end = ARG_ERROR_MAX_BYTES - 3;
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg.truncate(end);
+        msg.push_str("...");
+    }
+    msg
 }
 
 /// The one authorization check for tool visibility and tool invocation. It
@@ -314,6 +439,7 @@ pub async fn visible_tool_list(
                 description: registry_tool_description(&row),
                 input_schema: row.args_json_schema.clone(),
                 source: ToolSource::Registry(row),
+                args_check: ToolArgsCheck::default(),
             });
         }
     }
@@ -325,6 +451,7 @@ pub async fn visible_tool_list(
                 description: b.description().to_string(),
                 input_schema: b.input_schema(),
                 source: ToolSource::Builtin(b.clone()),
+                args_check: ToolArgsCheck::default(),
             });
         }
     }
@@ -487,12 +614,7 @@ async fn visible_capability_tools(
     for ((row, _token, _epoch), listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
-                for tool in tools {
-                    if tool.name.starts_with("kubeclaw/") {
-                        // A hook, not a model-visible tool (Task 5).
-                        continue;
-                    }
-                    let qualified = qualify(&row.name, &tool.name);
+                for (qualified, tool) in admit_capability_tools(&row.name, tools) {
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),
@@ -529,6 +651,7 @@ async fn visible_capability_tools(
                     capability,
                     raw_tool_name,
                 },
+                args_check: ToolArgsCheck::default(),
             });
         } else {
             let colliding: Vec<&str> = entries.iter().map(|(c, _, _)| c.name.as_str()).collect();
@@ -828,5 +951,106 @@ mod loader_tests {
         assert_eq!(claims_of("with_claims"), Some(decl));
         assert_eq!(claims_of("plain"), None, "NULL control");
         assert_eq!(claims_of("corrupt"), None, "malformed fails closed");
+    }
+}
+
+#[cfg(test)]
+mod tool_name_tests {
+    use super::is_valid_model_tool_name as ok;
+
+    #[test]
+    fn accepts_the_model_api_character_set() {
+        assert!(ok("rag__search"));
+        assert!(ok("A-b_9"));
+        assert!(ok("a"));
+    }
+
+    #[test]
+    fn the_length_limit_is_64_inclusive() {
+        assert!(ok(&"a".repeat(64)));
+        assert!(!ok(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn rejects_empty_dot_space_slash_colon_and_unicode() {
+        for bad in ["", "a.b", "a b", "a/b", "a:b", "caf\u{e9}", "\u{65e5}\u{672c}", "a\n"] {
+            assert!(!ok(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn length_counts_bytes_but_only_ascii_passes_so_it_equals_chars() {
+        // A multi-byte char is rejected on the charset, never admitted by a char-vs-byte miscount.
+        assert!(!ok(&"\u{e9}".repeat(10)));
+    }
+}
+
+#[cfg(test)]
+mod args_check_tests {
+    use super::*;
+
+    fn check(schema: serde_json::Value, args: serde_json::Value) -> Result<(), String> {
+        ToolArgsCheck::default().check("t", &schema, &args)
+    }
+
+    #[test]
+    fn valid_arguments_pass_and_a_type_mismatch_is_rejected_with_a_message() {
+        let schema = serde_json::json!({"type":"object","properties":{"n":{"type":"integer"}}});
+        assert_eq!(check(schema.clone(), serde_json::json!({"n": 3})), Ok(()));
+        let msg = check(schema, serde_json::json!({"n": "three"})).unwrap_err();
+        assert!(msg.contains("tool t") && msg.contains("/n"), "{msg}");
+    }
+
+    #[test]
+    fn a_missing_required_property_is_rejected() {
+        let schema = serde_json::json!({"type":"object","required":["url"]});
+        assert!(check(schema.clone(), serde_json::json!({"url": "x"})).is_ok());
+        let msg = check(schema, serde_json::json!({})).unwrap_err();
+        assert!(msg.contains("url"), "{msg}");
+    }
+
+    #[test]
+    fn an_empty_schema_accepts_anything() {
+        assert!(check(serde_json::json!({}), serde_json::json!({"a": [1]})).is_ok());
+        assert!(check(serde_json::json!({}), serde_json::json!("str")).is_ok());
+    }
+
+    /// Fail-open on a schema that cannot compile. Positive control: the same arguments are rejected by a
+    /// compilable schema, so the `Ok` below is the fail-open path and not an input that was always valid.
+    #[test]
+    fn an_uncompilable_schema_fails_open() {
+        let args = serde_json::json!({"n": "three"});
+        assert!(check(
+            serde_json::json!({"properties":{"n":{"type":"integer"}}}),
+            args.clone()
+        )
+        .is_err());
+        assert_eq!(
+            check(
+                serde_json::json!({"properties":{"n":{"type":"nope"}}}),
+                args
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_message_lists_a_few_violations_and_is_capped() {
+        let props: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|i| (format!("p{i}"), serde_json::json!({"type": "integer"})))
+            .collect();
+        let schema = serde_json::json!({"type":"object","properties":props});
+        let args: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|i| (format!("p{i}"), serde_json::json!("x".repeat(100))))
+            .collect();
+        let msg = check(schema, serde_json::Value::Object(args)).unwrap_err();
+        assert!(msg.len() <= ARG_ERROR_MAX_BYTES, "{}", msg.len());
+        assert!(
+            msg.matches("is not of type").count() <= ARG_ERROR_MAX_LISTED,
+            "{msg}"
+        );
+        assert!(msg.contains("p"), "{msg}");
+        let short = arguments_error_message("t", &vec!["e".to_string(); 7]);
+        assert!(short.ends_with("(and 2 more)"), "{short}");
     }
 }

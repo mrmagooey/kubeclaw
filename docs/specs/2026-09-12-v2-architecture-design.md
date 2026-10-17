@@ -35,10 +35,14 @@ One namespace per install. Five pod classes:
 |---|---|---|---|---|
 | T0 trusted | `coordinator` | Jobs + pod status, own ns only | DB creds, token signing key, blob bytea rows (amended 2026-09-27, A1) | Postgres, K8s API, broker, capabilities |
 | T1 semi | `channel-<instance>` | none | nothing (brokered) or a local device credential | broker, coordinator |
-| T2 low | `capability-<name>` | none | nothing | broker |
+| T2 low | `capability-<name>` | none | nothing | broker (see the note below) |
 | T3 untrusted | tool Job pod | no SA token mounted | nothing | broker |
 | — | `broker` | none | **every plaintext secret** | catalogued upstreams only |
 | — | `postgres` | none | state | none |
+
+> Note (2026-10-16, #114): the T2 egress cell is the in-cluster default. A capability deployed from its own chart (a `workload`
+> capability, `docs/capability-author-guide.md` section 5h) also needs egress to its OWN storage, which the author adds to the
+> reference NetworkPolicy; the broker and cluster DNS stay the only other destinations.
 
 > Note (2026-10-15, #81): "nothing (brokered)" means no platform secret (client secret, LLM/API keys, broker-injected credentials). A T1
 > adapter may hold user-level material (ID and refresh tokens, session state, cached conversation history) without changing tier; see the
@@ -506,10 +510,16 @@ digest.
 tool_manifest       name, image@digest, description, args_json_schema,
                     credentials[], resources, timeout, needs_workspace
 capability_manifest name, image@digest, endpoint, credentials[], hooks[]
+                    (+ uses, identity_claims, workload: see the Amended note below)
 channel_manifest    type, image@digest, credential_mode(brokered|local),
                     verified_identity, features
 channel_instance    id, type, config, credential_ref, ceiling_role_id
 ```
+
+**Amended 2026-10-16 (#114):** the `capability_manifest` line above is the original shape. The authority is
+`crates/proto/schemas/manifest-capability.schema.json`, which also carries `uses` (`llm`, `embeddings`, `chat`, `tasks`,
+`capabilities`), `identity_claims` and `workload`. The digest-pinned `image` is stored and logged but never verified against a running
+pod (PROJECT-STATE risk 211).
 
 **Amended (registry cycle 2, `docs/specs/2026-09-25-v2-registry-authz.md`
 A1):** the `channel_instance` row above still lists `ceiling_role_id` —

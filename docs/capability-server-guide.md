@@ -1,0 +1,122 @@
+# Writing a capability (the server side)
+
+Audience: you are writing the MCP server that the coordinator dials. This page puts the steps in order and links to the
+sections that hold the detail. The outbound side (calling the LLM and other capabilities from your server) is
+`docs/capability-author-guide.md`; the client behaviour you must build against is its
+[section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you). A working example is
+`reference/capability-echo`. Authority: `docs/specs/2026-09-12-v2-architecture-design.md` section 6.3 and
+`docs/specs/2026-09-14-v2-m2b-capabilities.md`.
+
+This is a separate file because the author guide is organised around outbound calls and is already long. This page is an
+ordered walkthrough that mostly links; the facts live where they are linked.
+
+## 1. What a capability is
+
+A capability is an MCP server reachable over streamable HTTP at one URL (the `endpoint` in its manifest, usually ending in
+`/mcp`). The coordinator is its only client. It lists your tools, and the model can call them as `<capability>__<tool>`. It may
+also call your hooks (section 6). A server that exposes no hooks is a plain tool provider.
+
+You are semi-trusted. You hold no LLM credential; you reach the model only through the gateway (author guide, section 1 to 3).
+
+## 2. Serve the endpoint
+
+Implement `initialize`, `tools/list` and `tools/call` over HTTP POST at the endpoint. Answer with JSON or SSE. Be stateless: every
+operation is a fresh session. Do not answer the endpoint with a redirect: the coordinator never follows one. Keep each response under 1 MiB and each request
+under 30 s. Answer `notifications/initialized` with any 2xx (202 is usual) and answer the closing `DELETE` with 2xx or 405: every
+operation sends both. The coordinator today logs an HTTP refusal of `notifications/initialized` and continues, and ignores the result of the `DELETE`, but other MCP clients are strict, so answer both. The exact client behaviour, including pagination, id matching and tool-name rules, is
+[section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you).
+
+A minimal exchange for a tool named `echo` (after `initialize` and `notifications/initialized`). Each pair is a request from the coordinator
+followed by your response:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Repeat the text.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}
+
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}
+{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hi"}],"isError":false}}
+```
+
+## 3. Authenticate every request
+
+Every request carries `Authorization: Bearer <identity token>`. Verify it before doing any work: EdDSA, the broker's keys,
+`typ` = `identity`, `aud` = your registered name, not expired. The claim table and a test vector are in
+[section 5b](capability-author-guide.md#5b-verifying-the-identity-token). `sub` is the user. Who the user is beyond the id (name,
+email, groups) is [section 5c](capability-author-guide.md#5c-principal-claims-who-is-the-user), and only if your manifest asks.
+
+Authorization to reach you is decided by the coordinator, per capability, not per tool
+([section 5j](capability-author-guide.md#5j-what-kubeclaw-does-not-do-for-you)). Anything finer is yours to decide from the token.
+
+## 4. Define tools
+
+List each tool with a `name`, a `description` and an `inputSchema`. The coordinator validates the model's arguments against the
+schema before calling you, but only the schema, so still check semantics
+([author guide, section 2](capability-author-guide.md#2-in-turn-in-a-capability)). Names must be short and made of letters, digits,
+`_` and `-`. Do not use the `kubeclaw/` prefix: it is reserved for hooks and those tools are never shown to the model.
+
+What your tool returns, and what the model and the user each see, is
+[section 5e](capability-author-guide.md#5e-returning-content-what-the-model-and-the-user-each-see).
+
+## 5. Errors
+
+- A tool failure the model should read: HTTP 200 with `isError: true` and a text block. The text reaches the model verbatim and
+  counts as a healthy answer.
+- A request you reject (bad token, bad arguments): a 4xx, or a JSON-RPC error. These never count against your health.
+- A 5xx on `tools/call` reaches the model as a bare "answered HTTP 500" with your message lost, so return `isError: true` instead.
+  A 5xx on `initialize` or `tools/list` counts toward hiding you from every turn ([health probes](capability-author-guide.md#health-probes)).
+- Long work: return a task handle and finish later ([section 5g](capability-author-guide.md#5g-background-tasks)).
+- Cancellation arrives as a dropped connection and, best effort, `notifications/cancelled`
+  ([section 5f](capability-author-guide.md#5f-cancellation-the-turn-deadline-and-long-work)).
+
+## 6. Hooks
+
+A hook is a tool with a reserved name. You declare the ones you serve in the manifest's `hooks` array; no other `kubeclaw/` name is
+accepted there. Hooks are hidden from the model but not outside authorization: the coordinator calls a hook only for a principal
+who may reach `capability:<your name>`. Authority: architecture spec section 6.3; M2b spec section 6; code in
+`crates/coordinator/src/turn/hooks.rs`.
+
+| Hook | When | Arguments | You return | On failure |
+|---|---|---|---|---|
+| `kubeclaw/on_attachment` | before the model runs, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>"}]}` | content blocks (for example a transcript) | fail closed: the turn fails |
+| `kubeclaw/on_turn_pre` | before the model runs, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
+| `kubeclaw/on_turn_post` | after the reply was sent | `{}` | ignored | fail open (logged) |
+
+The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override.
+
+- **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, the coordinator being unable to create your tokens, or an
+  over-size payload, fails the turn (a fail-open hook with a mint failure is skipped). A capability the principal may not reach is
+  skipped silently, whatever the hook kind. If an audio attachment arrives and no authorized capability serves `on_attachment`, the turn
+  fails with a transcription-unavailable error.
+- **Injected content** is added to that turn's prompt as one user-role message per capability that returned content. It is not
+  stored in the conversation, so the next turn does not see it unless the hook returns it again. Annotations on hook results are ignored.
+- **Budget.** All capabilities that serve one hook run concurrently under one 10 s budget for the phase, and each call is also bounded
+  by the usual 30 s request timeout. When the phase budget runs out, a fail-closed hook fails the turn and a fail-open hook is skipped.
+- **Size.** The coordinator inlines at most 8 MiB of attachment content into one hook call (`MAX_INLINE_CONTENT_BYTES`). Over that,
+  `on_attachment` fails the turn.
+- **Order.** Capabilities are called in name order; the results are injected in that order.
+- **Identity and delegation.** A hook call carries the same bearer identity token as a tool call, and the delegation header if your
+  manifest declares `uses`.
+- **Cancelled turns.** `on_turn_post` still runs after a cancelled or timed-out turn, and can run for a turn whose `on_turn_pre` never
+  ran ([section 5f](capability-author-guide.md#5f-cancellation-the-turn-deadline-and-long-work)).
+
+## 7. Health
+
+The coordinator probes you about every 30 s with `initialize`, `notifications/initialized` and `tools/list` (every page), and three consecutive failures hide your tools.
+Keep both methods static (off your backend). Details: [health probes](capability-author-guide.md#health-probes).
+
+## 8. Deploy and register
+
+1. Write the manifest: `name`, a digest-pinned `image` (provenance only, never verified), `endpoint`, `credentials`, `hooks`, and
+   optionally `uses`, `identity_claims` and `workload`. A worked example is
+   [author guide, "The manifest"](capability-author-guide.md#the-manifest). The JSON schema is the authority:
+   `crates/proto/schemas/manifest-capability.schema.json`.
+2. Deploy from your own chart, with your own storage. Chart, ServiceAccount and token exchange:
+   [section 5h](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart). Apply the reference NetworkPolicy
+   in your namespace.
+3. The operator registers the manifest and grants access: `kubeclaw-admin registry put capability --file <manifest>`, then roles
+   and bindings. Operator steps: INSTALL.md, "Operating externally-deployed capabilities (G6a)".
+4. Third-party credentials, if you need any, go through the broker
+   ([third-party credentials](capability-author-guide.md#third-party-credentials)). A database or other wire-protocol backend keeps its
+   password in your own Secret.
+5. Check that you appear: ask the operator for `kubeclaw-admin audit authz` rows for your capability, and watch the health state
+   (INSTALL.md, "Capability health and the circuit breaker (G6c)").

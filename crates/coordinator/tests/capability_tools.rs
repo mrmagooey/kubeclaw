@@ -167,6 +167,54 @@ async fn capability_tools_appear_qualified_and_hooks_are_hidden() {
 }
 
 #[tokio::test]
+async fn invalid_and_duplicate_qualified_tool_names_are_skipped_and_siblings_stay() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    seed_capability(&pool, "rag", "http://rag.test/mcp", &[]).await;
+    grant(&pool, &principal, "chan-a", "capability:rag").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a");
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let keyring = KeyRing::generate("test");
+
+    // "rag__" is 5 chars: a 59-char tool name qualifies to exactly 64 (valid), 60 to 65 (invalid).
+    let fits = "a".repeat(59);
+    let too_long = "b".repeat(60);
+    let fake = FakeCapability::new(
+        vec![
+            tool("search"),
+            tool("dotted.name"),
+            tool("has space"),
+            tool(&too_long),
+            tool(&fits),
+            tool("search"),
+        ],
+        HashMap::new(),
+    );
+    let visible = visible_tool_list(
+        &pool,
+        &policy,
+        &ctx,
+        &[],
+        &fake,
+        Some(&keyring),
+        TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
+    let mut names: Vec<String> = visible.iter().map(|v| v.name.clone()).collect();
+    names.sort();
+    let mut want = vec!["rag__search".to_string(), format!("rag__{fits}")];
+    want.sort();
+    // The valid siblings (incl. the 64-char boundary name) stay; the duplicate "search" is offered once, not dropped.
+    assert_eq!(names, want);
+}
+
+#[tokio::test]
 async fn an_unauthorized_capability_contributes_no_tools() {
     let (pool, _c) = test_pool().await;
     let principal = insert_user(&pool, "bob").await;

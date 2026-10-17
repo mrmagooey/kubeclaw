@@ -29,3 +29,25 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
   `POST /admin/users/:username/erase` (principal-level erasure; keeps a disabled tombstone), the grant `admin:conversations`, and the
   `kubeclaw-admin` verbs `conversation ls|rm|set-owner` and `user erase`.
 - In multi-session instances replies are routed to the session that sent the Inbound (was: the most recently attached session), so multi-replica adapters work for solicited replies; unsolicited turns still go to the most recently attached session (guide section 7, #54).
+
+### Changed
+- **Deploy hardening (#100, #101, #103, #104).** `coordinator-gateway-ingress` now admits the coordinator's 9000 (gRPC) and 9001
+  (blob) only from same-namespace pods labelled `kubeclaw.io/workload: "true"` or `kubeclaw.io/coordinator-client: "true"`, not
+  from any pod. **Behaviour change:** an unlabelled third-party channel adapter is now refused; give its pod template
+  `kubeclaw.io/coordinator-client: "true"` (an adapter in another namespace needs a `namespaceSelector` peer, see
+  `docs/INSTALL.md`, "Network exposure and listener TLS"). A new `postgres-ingress` policy admits 5432 only from the
+  coordinator and from same-namespace pods labelled `kubeclaw.io/postgres-client: "true"` (operator and seed pods), and the platform Postgres image is pinned by digest. The coordinator, broker and Postgres pods now run with
+  `runAsNonRoot`, a read-only root filesystem, no privilege escalation, all capabilities dropped and the `RuntimeDefault`
+  seccomp profile. The broker's 8443 port is renamed `https` to `http` (the listener is plain HTTP).
+- **MCP client lifecycle (#91, #92, #93).** The coordinator now sends `notifications/initialized` after `initialize` on every operation (list,
+  call, hook, probe, task-ended) and a best-effort session `DELETE` at the end. An HTTP refusal of the notification is logged and the
+  operation continues; a transport failure fails it. Plain-JSON answers are matched by JSON-RPC id (a mismatch is refused).
+- **`tools/list` pagination (#94).** The coordinator follows `nextCursor` (at most 20 pages, 4 s after the first page, 1000 tools per
+  capability). A tool without a `name` is skipped with a warning. A tool whose `<capability>__<tool>` name is not `^[a-zA-Z0-9_-]{1,64}$`,
+  or a duplicate name, is hidden from the turn and gateway `/mcp` tool listings.
+- **Argument validation (#102).** Model-produced arguments are validated against the tool's `inputSchema` before dispatch; a violation
+  is a retryable tool error. `format` is annotation-only; built-in tools and `/mcp` calls are not checked; a schema that does not
+  compile is not enforced.
+- **Capability author docs (#93, #96-#99, #101, #105, #107, #108, #111-#114, #117).** New `docs/capability-server-guide.md`; the identity token claims table now has a pinned test
+  vector. The reference `capability-echo` is a strict MCP server that paginates 3 tools per page; `capability-summarise` and
+  `capability-external` answer `notifications/*` with 202 and an empty body.

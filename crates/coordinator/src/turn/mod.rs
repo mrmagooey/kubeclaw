@@ -549,6 +549,18 @@ async fn run_one_tool_call(
         }));
     }
 
+    // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
+    // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
+    // validate their own arguments in `call`.
+    if !matches!(tool.source, ToolSource::Builtin(_)) {
+        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
+            return Ok(serde_json::json!({
+                "content": [{"type": "text", "text": message}],
+                "isError": true,
+            }));
+        }
+    }
+
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
             Ok(v) => Ok(rich::wrap_non_mcp(v)),

@@ -2,9 +2,50 @@
 //! the same treatment `AnthropicProvider` gets from the broker side in
 //! `crates/coordinator/src/llm/anthropic.rs`'s `broker_tests`.
 
-use kubeclaw_coordinator::capability::{classify, ErrorClass};
+use kubeclaw_coordinator::capability::{classify, ErrorClass, McpTool};
 use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
 use wiremock::matchers::{body_partial_json, method};
+
+/// Accepts `notifications/initialized` (202), which the client sends after every `initialize`. A wiremock server
+/// with only per-method mocks would answer it 404, and the client treats that as a failed lifecycle.
+async fn mount_initialized(server: &wiremock::MockServer) {
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "notifications/initialized"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(202))
+    .mount(server)
+    .await;
+}
+
+/// Answers with `body` carrying the REQUEST'S OWN id: the client rejects a plain JSON answer whose id is not the
+/// request's, so a canned id would fail every call after the first.
+struct EchoId(serde_json::Value);
+
+impl wiremock::Respond for EchoId {
+    fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let mut body = self.0.clone();
+        body["id"] = serde_json::from_slice::<serde_json::Value>(&req.body)
+            .map(|v| v["id"].clone())
+            .unwrap_or_default();
+        wiremock::ResponseTemplate::new(200).set_body_json(body)
+    }
+}
+
+/// Answers every request with an SSE stream carrying `result` under the REQUEST'S OWN id: the decoder matches
+/// the answer to the request by id, so a canned id would be skipped.
+struct SseResult(serde_json::Value);
+
+impl wiremock::Respond for SseResult {
+    fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let id = serde_json::from_slice::<serde_json::Value>(&req.body)
+            .map(|v| v["id"].clone())
+            .unwrap_or_default();
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": self.0});
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(format!("event: message\ndata: {msg}\n\n"))
+    }
+}
 
 #[tokio::test]
 async fn a_stalled_capability_times_out_rather_than_hanging() {
@@ -34,42 +75,37 @@ async fn a_stalled_capability_times_out_rather_than_hanging() {
 #[tokio::test]
 async fn lists_tools_and_calls_one() {
     let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
     // initialize
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "initialize"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1,
-            "result": {"protocolVersion": "2025-06-18", "capabilities": {},
-                       "serverInfo": {"name": "fake", "version": "1"}}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "serverInfo": {"name": "fake", "version": "1"}}
+    })))
     .mount(&server)
     .await;
     // tools/list
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "tools/list"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 2,
-            "result": {"tools": [{"name": "search", "description": "find things",
-                                  "inputSchema": {"type": "object"}}]}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"tools": [{"name": "search", "description": "find things",
+                              "inputSchema": {"type": "object"}}]}
+    })))
     .mount(&server)
     .await;
     // tools/call
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "tools/call"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 3,
-            "result": {"content": [{"type": "text", "text": "found it"}], "isError": false}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3,
+        "result": {"content": [{"type": "text", "text": "found it"}], "isError": false}
+    })))
     .mount(&server)
     .await;
 
@@ -99,12 +135,10 @@ async fn lists_tools_and_calls_one() {
 async fn a_jsonrpc_error_is_an_err_not_a_silent_empty_list() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0", "id": 1,
-                "error": {"code": -32601, "message": "method not found"}
-            })),
-        )
+        .respond_with(EchoId(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32601, "message": "method not found"}
+        })))
         .mount(&server)
         .await;
     let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
@@ -118,13 +152,8 @@ async fn a_jsonrpc_error_is_an_err_not_a_silent_empty_list() {
 #[tokio::test]
 async fn an_sse_framed_response_decodes_the_same_as_plain_json() {
     let server = wiremock::MockServer::start().await;
-    let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(body),
-        )
+        .respond_with(SseResult(serde_json::json!({"tools": []})))
         .mount(&server)
         .await;
     let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
@@ -147,23 +176,12 @@ async fn an_sse_framed_response_decodes_the_same_as_plain_json() {
 #[tokio::test]
 async fn an_sse_framed_response_carries_real_content_not_just_an_empty_shape() {
     let server = wiremock::MockServer::start().await;
-    // Built by concatenation rather than a multi-line literal: SSE treats
-    // leading whitespace as significant, so an indented "data:" line is
-    // correctly NOT a data field, and a continued string literal would
-    // smuggle the source indentation into the payload.
-    let body = concat!(
-        "event: message\n",
-        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[",
-        "{\"name\":\"search\",\"description\":\"find things\",",
-        "\"inputSchema\":{\"type\":\"object\",\"properties\":",
-        "{\"q\":{\"type\":\"string\"}}}}]}}\n\n"
-    );
+    let result = serde_json::json!({"tools": [{
+        "name": "search", "description": "find things",
+        "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+    }]});
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(body),
-        )
+        .respond_with(SseResult(result))
         .mount(&server)
         .await;
 
@@ -211,11 +229,9 @@ async fn an_oversized_capability_response_is_refused_rather_than_buffered() {
     // broken for every response.
     let small = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "result": {"tools": []}
-            })),
-        )
+        .respond_with(EchoId(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"tools": []}
+        })))
         .mount(&small)
         .await;
     assert!(client.list_tools(&small.uri(), "tok").await.is_ok());
@@ -226,6 +242,7 @@ async fn an_oversized_capability_response_is_refused_rather_than_buffered() {
 #[tokio::test]
 async fn only_tools_call_carries_the_delegation_header() {
     let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
     for (method, id, result) in [
         (
             "initialize",
@@ -242,10 +259,9 @@ async fn only_tools_call_carries_the_delegation_header() {
         wiremock::Mock::given(wiremock::matchers::body_partial_json(
             serde_json::json!({"method": method}),
         ))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        ))
         .mount(&server)
         .await;
     }
@@ -278,16 +294,23 @@ async fn only_tools_call_carries_the_delegation_header() {
             .unwrap()
             .to_string()
     };
-    let by_method: Vec<(String, Option<String>)> =
-        reqs.iter().map(|r| (method_of(r), header_for(r))).collect();
+    let by_method: Vec<(String, Option<String>)> = reqs
+        .iter()
+        // The best-effort session DELETE has no body and races this read; it has its own tests below.
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .map(|r| (method_of(r), header_for(r)))
+        .collect();
     assert_eq!(
         by_method,
         vec![
             ("initialize".into(), None),
+            ("notifications/initialized".into(), None),
             ("tools/list".into(), None),
             ("initialize".into(), None),
+            ("notifications/initialized".into(), None),
             ("tools/call".into(), Some("dtok".into())),
             ("initialize".into(), None),
+            ("notifications/initialized".into(), None),
             ("tools/call".into(), None),
         ]
     );
@@ -315,11 +338,9 @@ async fn a_non_boolean_is_error_fails_closed_at_the_capability_call() {
             result["isError"] = f.clone();
         }
         wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1, "result": result
-                })),
-            )
+            .respond_with(EchoId(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": result
+            })))
             .mount(&server)
             .await;
         let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
@@ -480,7 +501,10 @@ async fn dropping_an_in_flight_call_sends_notifications_cancelled_naming_the_hel
 
     // By now (the held server saw its notification) the completing call's server has had every
     // chance to see a stray one: it saw only initialize and tools/call.
-    assert_eq!(ok_server.methods(), vec!["initialize", "tools/call"]);
+    assert_eq!(
+        ok_server.methods(),
+        vec!["initialize", "notifications/initialized", "tools/call"]
+    );
 }
 
 #[tokio::test]
@@ -527,13 +551,17 @@ async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
 #[tokio::test]
 async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
     let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&server).await;
+    mount_initialized(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "tools/call"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(EchoId(serde_json::json!({
             "jsonrpc": "2.0", "id": 2,
             "result": {"content": [{"type": "text", "text": "started"}], "isError": false,
                        "_meta": {"kubeclaw/task": {"external_id": "x-1", "deadline_seconds": 60, "description": "d"}}}
@@ -557,19 +585,21 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
     assert_eq!(plain.content[0]["text"], "started");
     // A result with no _meta: None, not an empty object (positive control for the Some above).
     let server2 = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&server2).await;
+    mount_initialized(&server2).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server2)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "tools/call"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 2, "result": {"content": [], "isError": false}
-        })),
-    )
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "result": {"content": [], "isError": false}
+    })))
     .mount(&server2)
     .await;
     let none = client
@@ -582,11 +612,15 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
 #[tokio::test]
 async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_id() {
     let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&server).await;
+    mount_initialized(&server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "notifications/cancelled"}),
     ))
@@ -617,11 +651,15 @@ async fn notify_task_ended_sends_one_bearer_authenticated_notification_with_no_i
     );
     // A refusal by the capability is an Err (the sweeper counts it as a failed attempt).
     let refusing = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "initialize"})))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
-        })))
-        .mount(&refusing).await;
+    mount_initialized(&refusing).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&refusing)
+    .await;
     wiremock::Mock::given(wiremock::matchers::body_partial_json(
         serde_json::json!({"method": "notifications/cancelled"}),
     ))
@@ -695,10 +733,9 @@ async fn a_503_is_http5xx_and_its_code_leaks_neither_the_endpoint_nor_the_body()
     // Positive control: the identical mock answering 200 with a valid body is NOT a failure.
     let ok = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}}),
+        ))
         .mount(&ok)
         .await;
     assert!(client().list_tools(&ok.uri(), "tok").await.is_ok());
@@ -770,28 +807,25 @@ async fn invalid_responses_are_classified_invalid_response() {
         failure_of(&client(), &s.uri()).await.0,
         ErrorClass::InvalidResponse
     );
-    // tools/list without a `tools` array, and a tool without a name
-    for tools_result in [
-        serde_json::json!({}),
-        serde_json::json!({"tools": [{"description": "nameless"}]}),
-    ] {
+    // tools/list without a `tools` array (a nameless tool is skipped, not an error: see
+    // a_nameless_tool_is_skipped_with_a_warning_on_any_page_and_the_rest_are_kept)
+    for tools_result in [serde_json::json!({})] {
         let server = wiremock::MockServer::start().await;
+        mount_initialized(&server).await;
         wiremock::Mock::given(body_partial_json(
             serde_json::json!({"method": "initialize"}),
         ))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}}),
+        ))
         .mount(&server)
         .await;
         wiremock::Mock::given(body_partial_json(
             serde_json::json!({"method": "tools/list"}),
         ))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools_result})),
-        )
+        .respond_with(EchoId(
+            serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools_result}),
+        ))
         .mount(&server)
         .await;
         assert_eq!(
@@ -962,10 +996,9 @@ async fn notify_task_ended_failures_are_typed() {
     wiremock::Mock::given(body_partial_json(
         serde_json::json!({"method": "initialize"}),
     ))
-    .respond_with(
-        wiremock::ResponseTemplate::new(200)
-            .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
-    )
+    .respond_with(EchoId(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}}),
+    ))
     .mount(&server)
     .await;
     wiremock::Mock::given(body_partial_json(
@@ -997,4 +1030,898 @@ async fn notify_task_ended_failures_are_typed() {
         .await
         .unwrap_err();
     assert_eq!(classify(&e), Some((ErrorClass::ConnectRefused, None)));
+}
+
+// ---------- MCP lifecycle: notifications/initialized (#91), SSE id matching (#92), session DELETE (#93) ----------
+
+/// A strict, recording MCP server. It issues `Mcp-Session-Id: sess-1` on `initialize`, refuses `tools/*` (JSON-RPC error)
+/// until `notifications/initialized` arrived with that session id, and records every request in arrival order as
+/// `(label, headers)` where the label is the JSON-RPC method, or "DELETE".
+struct LifecycleMcp {
+    seen: Mutex<Vec<(String, HeaderMap)>>,
+    changed: tokio::sync::Notify,
+    initialized: Mutex<bool>,
+    /// Status answered to the session DELETE.
+    delete_status: u16,
+    /// Never answer the session DELETE.
+    hang_delete: bool,
+    /// Status answered to `notifications/initialized`.
+    initialized_status: u16,
+    /// Answer `tools/list` as SSE: a progress notification and a response for another id first.
+    sse_progress: bool,
+    /// Serve `tools/*` even when the session never got `notifications/initialized` (a lenient server).
+    lenient: bool,
+    /// `tools/call` never answers (an in-flight call a test can cancel by dropping it).
+    hold_call: bool,
+    /// Set when the connection of a hung DELETE was closed by the client (its handler future dropped).
+    delete_dropped: std::sync::atomic::AtomicBool,
+    /// Tool names per `tools/list` page; page N is requested with cursor `c{N}` (page 0 with no cursor). Empty = the
+    /// single default tool `t`.
+    pages: Vec<Vec<&'static str>>,
+    /// Every page advertises a fresh `nextCursor` forever (a server that never ends its listing).
+    endless: bool,
+    /// Every page advertises the SAME `nextCursor` (`stuck`), a cursor loop.
+    stuck_cursor: bool,
+    /// Answer the `tools/list` page with this index (paged mode) with a JSON-RPC error.
+    fail_page: Option<usize>,
+    /// Hold the `tools/list` page with this index (paged mode) for 20 s before answering.
+    slow_page: Option<usize>,
+    /// The `params` of every `tools/list` request, in order.
+    list_params: Mutex<Vec<Value>>,
+}
+
+impl LifecycleMcp {
+    fn labels(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect()
+    }
+
+    fn headers_of(&self, label: &str) -> HeaderMap {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(l, _)| l == label)
+            .unwrap_or_else(|| panic!("no {label} request recorded: {:?}", self.labels()))
+            .1
+            .clone()
+    }
+
+    /// Waits (10 s hang guard) for a DELETE: it is sent from a spawned task, so a test waits on the event.
+    async fn wait_for_delete(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.labels().iter().any(|l| l == "DELETE") {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the session DELETE never reached the server");
+    }
+}
+
+fn lifecycle_defaults() -> LifecycleMcp {
+    LifecycleMcp {
+        seen: Mutex::new(Vec::new()),
+        changed: tokio::sync::Notify::new(),
+        initialized: Mutex::new(false),
+        delete_status: 204,
+        hang_delete: false,
+        initialized_status: 202,
+        sse_progress: false,
+        lenient: false,
+        hold_call: false,
+        delete_dropped: std::sync::atomic::AtomicBool::new(false),
+        pages: Vec::new(),
+        endless: false,
+        stuck_cursor: false,
+        fail_page: None,
+        slow_page: None,
+        list_params: Mutex::new(Vec::new()),
+    }
+}
+
+async fn lifecycle_post(
+    State(s): State<Arc<LifecycleMcp>>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let v: Value = serde_json::from_str(&body).unwrap_or_default();
+    let method = v["method"].as_str().unwrap_or("").to_string();
+    let id = v["id"].clone();
+    let with_session =
+        headers.get("mcp-session-id").and_then(|h| h.to_str().ok()) == Some("sess-1");
+    s.seen.lock().unwrap().push((method.clone(), headers));
+    s.changed.notify_waiters();
+    match method.as_str() {
+        "initialize" => (
+            StatusCode::OK,
+            [("mcp-session-id", "sess-1")],
+            Json(json!({"jsonrpc": "2.0", "id": id,
+                "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "serverInfo": {"name": "strict", "version": "1"}}})),
+        )
+            .into_response(),
+        "notifications/initialized" => {
+            if s.initialized_status == 202 && with_session {
+                *s.initialized.lock().unwrap() = true;
+            }
+            StatusCode::from_u16(s.initialized_status).unwrap().into_response()
+        }
+        "tools/list" | "tools/call"
+            if !s.lenient && !(*s.initialized.lock().unwrap() && with_session) => (
+            StatusCode::OK,
+            Json(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32002, "message": "session not initialized"}})),
+        )
+            .into_response(),
+        "tools/list" if !s.pages.is_empty() || s.endless || s.stuck_cursor => {
+            let params = v["params"].clone();
+            s.list_params.lock().unwrap().push(params.clone());
+            let n: usize = params["cursor"]
+                .as_str()
+                .and_then(|c| c.strip_prefix('c'))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            if s.fail_page == Some(n) {
+                return Json(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32603, "message": "page broke"}}))
+                .into_response();
+            }
+            if s.slow_page == Some(n) {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            let names: Vec<&str> = if s.endless || s.stuck_cursor {
+                vec![["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18", "p19", "p20", "p21", "p22"][n.min(22)]]
+            } else {
+                s.pages[n].clone()
+            };
+            let tools: Vec<Value> = names.iter().map(|t| json!({"name": t})).collect();
+            let mut result = json!({"tools": tools});
+            if s.stuck_cursor {
+                result["nextCursor"] = json!("stuck");
+            } else if s.endless || n + 1 < s.pages.len() {
+                result["nextCursor"] = json!(format!("c{}", n + 1));
+            }
+            Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+        }
+        "tools/list" if s.sse_progress => {
+            let real = json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "t"}]}});
+            let other = json!({"jsonrpc": "2.0", "id": 999_999, "result": {"tools": [{"name": "wrong"}]}});
+            let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                                  "params": {"progressToken": 1, "progress": 1}});
+            let body = format!("data: {progress}\n\ndata: {other}\n\ndata: {real}\n\n");
+            (StatusCode::OK, [("content-type", "text/event-stream")], body).into_response()
+        }
+        "tools/list" => Json(json!({"jsonrpc": "2.0", "id": id,
+            "result": {"tools": [{"name": "t", "description": "d", "inputSchema": {"type": "object"}}]}}))
+        .into_response(),
+        "tools/call" if s.hold_call => std::future::pending().await,
+        "tools/call" => Json(json!({"jsonrpc": "2.0", "id": id,
+            "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}}))
+        .into_response(),
+        _ => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn lifecycle_delete(State(s): State<Arc<LifecycleMcp>>, headers: HeaderMap) -> StatusCode {
+    s.seen.lock().unwrap().push(("DELETE".to_string(), headers));
+    s.changed.notify_waiters();
+    if s.hang_delete {
+        // Records the client giving up on this request: the handler future is dropped with its connection.
+        struct OnDrop(Arc<LifecycleMcp>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0
+                    .delete_dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.0.changed.notify_waiters();
+            }
+        }
+        let _guard = OnDrop(s.clone());
+        std::future::pending::<()>().await;
+    }
+    StatusCode::from_u16(s.delete_status).unwrap()
+}
+
+async fn spawn_lifecycle(state: LifecycleMcp) -> (String, Arc<LifecycleMcp>) {
+    let state = Arc::new(state);
+    let app = Router::new()
+        .route("/", post(lifecycle_post).delete(lifecycle_delete))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/"), state)
+}
+
+fn header<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
+    h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+#[tokio::test]
+async fn the_strict_server_really_refuses_tools_before_notifications_initialized() {
+    // Positive control for the ordering tests below: a client that skips the notification IS refused.
+    let (url, _s) = spawn_lifecycle(lifecycle_defaults()).await;
+    let http = reqwest::Client::new();
+    let init = http
+        .post(&url)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        .send()
+        .await
+        .unwrap();
+    let sid = init.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let list: Value = http
+        .post(&url)
+        .header("mcp-session-id", &sid)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["error"]["message"], "session not initialized");
+}
+
+#[tokio::test]
+async fn list_tools_sends_initialized_between_initialize_and_tools_list_then_deletes_the_session() {
+    let (url, s) = spawn_lifecycle(lifecycle_defaults()).await;
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    let tools = client
+        .list_tools(&url, "tok-9")
+        .await
+        .expect("a strict server accepts the full lifecycle");
+    assert_eq!(tools[0].name, "t");
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "DELETE"
+        ]
+    );
+    // The notification carries the bearer and the issued session, and is a notification (no id).
+    let note = s.headers_of("notifications/initialized");
+    assert_eq!(header(&note, "authorization"), "Bearer tok-9");
+    assert_eq!(header(&note, "mcp-session-id"), "sess-1");
+    let del = s.headers_of("DELETE");
+    assert_eq!(header(&del, "authorization"), "Bearer tok-9");
+    assert_eq!(header(&del, "mcp-session-id"), "sess-1");
+}
+
+#[tokio::test]
+async fn the_initialized_notification_has_no_id() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"tools": []}})))
+        .mount(&server)
+        .await;
+    HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let note = reqs
+        .iter()
+        .find(|r| String::from_utf8_lossy(&r.body).contains("notifications/initialized"))
+        .expect("the notification was sent");
+    let body: Value = serde_json::from_slice(&note.body).unwrap();
+    assert_eq!(
+        body,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    );
+}
+
+#[tokio::test]
+async fn call_tool_follows_the_same_lifecycle_and_deletes_the_session() {
+    let (url, s) = spawn_lifecycle(lifecycle_defaults()).await;
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    let out = client
+        .call_tool(&url, "tok", "t", json!({}), None)
+        .await
+        .expect("a strict server accepts the full lifecycle");
+    assert_eq!(out.content[0]["text"], "ok");
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "DELETE"
+        ]
+    );
+    assert_eq!(
+        header(&s.headers_of("tools/call"), "mcp-session-id"),
+        "sess-1"
+    );
+}
+
+#[tokio::test]
+async fn notify_task_ended_follows_the_lifecycle_and_deletes_the_session() {
+    let (url, s) = spawn_lifecycle(lifecycle_defaults()).await;
+    HttpMcpClient::new(Duration::from_secs(5))
+        .notify_task_ended(&url, "tok", "scan-1", "cancelled")
+        .await
+        .unwrap();
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "notifications/cancelled",
+            "DELETE"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_http_refusal_of_the_initialized_notification_is_tolerated_and_the_call_continues() {
+    // A lenient server that answers the notification 404 / 400 / 500 still serves the request; the session is ended.
+    for status in [404, 400, 500] {
+        let (url, s) = spawn_lifecycle(LifecycleMcp {
+            initialized_status: status,
+            lenient: true,
+            ..lifecycle_defaults()
+        })
+        .await;
+        let client = HttpMcpClient::new(Duration::from_secs(5));
+        let tools = client.list_tools(&url, "tok").await.unwrap_or_else(|e| {
+            panic!("{status} on the notification must not fail list_tools: {e}")
+        });
+        assert_eq!(tools[0].name, "t");
+        s.wait_for_delete().await;
+        // Positive control: the notification WAS sent (and refused) before tools/list.
+        assert_eq!(
+            s.labels(),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "DELETE"
+            ],
+            "status {status}"
+        );
+        let out = client.call_tool(&url, "tok", "t", json!({}), None).await;
+        assert!(out.is_ok(), "{status}: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_strict_server_that_refuses_the_notification_still_answers_tools_with_its_own_error() {
+    // Control for the tolerance above: when the server really needs the notification, the refusal
+    // surfaces as the server's own tools/* error, not as a silent success.
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        initialized_status: 500,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let err = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("session not initialized"), "{err}");
+}
+
+#[tokio::test]
+async fn a_transport_failure_on_the_initialized_notification_fails_the_operation() {
+    // initialize succeeds, then the connection is closed before the notification gets an answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Connection 1: answer initialize properly. Every later connection: read and drop with no reply.
+        let mut first = true;
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            if first {
+                first = false;
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            drop(sock);
+        }
+    });
+    let err = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&format!("http://{addr}/"), "tok")
+        .await
+        .unwrap_err();
+    let ce = err
+        .downcast_ref::<kubeclaw_coordinator::capability::CapabilityError>()
+        .expect("classified like an initialize failure");
+    assert_eq!(ce.class, ErrorClass::Connection);
+}
+
+#[tokio::test]
+async fn a_plain_json_answer_for_another_request_id_is_an_invalid_response() {
+    let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
+    // Every answer carries id 999999, which is never the request's id.
+    wiremock::Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "initialize"})))
+        .respond_with(EchoId(json!({"jsonrpc": "2.0", "result": {}})))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            json!({"jsonrpc": "2.0", "id": 999999, "result": {"tools": [{"name": "decoy"}]}}),
+        ))
+        .mount(&server)
+        .await;
+    let err = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap_err();
+    let ce = err
+        .downcast_ref::<kubeclaw_coordinator::capability::CapabilityError>()
+        .unwrap();
+    assert_eq!(ce.class, ErrorClass::InvalidResponse, "{err}");
+    // Positive control: the same server answering with the request's own id succeeds.
+    let ok = wiremock::MockServer::start().await;
+    mount_initialized(&ok).await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(
+            json!({"jsonrpc": "2.0", "result": {"tools": [{"name": "real"}]}}),
+        ))
+        .mount(&ok)
+        .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&ok.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(tools[0].name, "real");
+}
+
+#[tokio::test]
+async fn a_405_on_the_session_delete_does_not_fail_the_call() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        delete_status: 405,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    let tools = client
+        .list_tools(&url, "tok")
+        .await
+        .expect("405 on DELETE is ignored");
+    assert_eq!(tools.len(), 1);
+    let out = client.call_tool(&url, "tok", "t", json!({}), None).await;
+    assert!(out.is_ok(), "{out:?}");
+    // Control: the DELETE really was attempted (and answered 405), so the Ok above is not vacuous.
+    s.wait_for_delete().await;
+}
+
+#[tokio::test]
+async fn a_hanging_session_delete_neither_delays_nor_fails_the_call() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        hang_delete: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(30)));
+    let c = client.clone();
+    let u = url.clone();
+    let call = tokio::spawn(async move { c.list_tools(&u, "tok").await });
+    // Event-based: the call completes while the server is still sitting on the hung DELETE. Were the DELETE
+    // awaited inline, the call could only finish after the client gave up on it (closing the connection).
+    let tools = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call finished")
+        .unwrap()
+        .expect("the hung DELETE does not fail the call");
+    assert_eq!(tools.len(), 1);
+    assert!(
+        !s.delete_dropped.load(SeqCst),
+        "the call finished only after the DELETE connection was abandoned: it waited on the DELETE"
+    );
+    // Control: the DELETE did arrive, hung, and the client DOES eventually abandon it (the probe can see it).
+    s.wait_for_delete().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !s.delete_dropped.load(SeqCst) {
+            let changed = s.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if s.delete_dropped.load(SeqCst) {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the client abandons the hung DELETE at its own short timeout");
+}
+
+#[tokio::test]
+async fn a_dropped_call_sends_notifications_cancelled_before_the_session_delete() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        hold_call: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let client = Arc::new(HttpMcpClient::new(Duration::from_secs(30)));
+    let (c, u) = (client.clone(), url.clone());
+    let call = tokio::spawn(async move { c.call_tool(&u, "tok", "t", json!({}), None).await });
+    // Wait until the call is in flight (the server saw tools/call), then cancel it by dropping the future.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = s.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if s.labels().iter().any(|l| l == "tools/call") {
+                return;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the call reached the server");
+    call.abort();
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "notifications/cancelled",
+            "DELETE"
+        ],
+        "the cancel notice must reach the server while its session still exists"
+    );
+    let cancel = s.headers_of("notifications/cancelled");
+    assert_eq!(header(&cancel, "mcp-session-id"), "sess-1");
+}
+
+#[tokio::test]
+async fn a_plain_json_response_id_may_be_the_request_id_as_a_decimal_string() {
+    struct StringId;
+    impl wiremock::Respond for StringId {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let id = serde_json::from_slice::<Value>(&req.body).unwrap()["id"].clone();
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": id.to_string().trim_matches('"'), "result": {"tools": [{"name": "s"}]}}))
+        }
+    }
+    let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(StringId)
+        .mount(&server)
+        .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .expect("\"7\" answers request 7");
+    assert_eq!(tools[0].name, "s");
+}
+
+#[tokio::test]
+async fn an_sse_answer_preceded_by_progress_and_another_response_is_matched_by_id() {
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        sse_progress: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .expect("the progress notification and the foreign response are skipped");
+    assert_eq!(tools[0].name, "t", "not the decoy tool from the other id");
+}
+
+// ---------- tools/list pagination (#94) ----------
+
+fn names(tools: &[McpTool]) -> Vec<&str> {
+    tools.iter().map(|t| t.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn list_tools_follows_next_cursor_within_one_session() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a", "b"], vec!["c"], vec!["d"]],
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap();
+    // Positive control: page 2 and 3 tools are present, not just page 1.
+    assert_eq!(names(&tools), ["a", "b", "c", "d"]);
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/list",
+            "tools/list",
+            "DELETE"
+        ]
+    );
+    let params = s.list_params.lock().unwrap().clone();
+    assert_eq!(params[0], json!({}));
+    assert_eq!(params[1], json!({"cursor": "c1"}));
+    assert_eq!(params[2], json!({"cursor": "c2"}));
+}
+
+/// Captures this thread's tracing output (tests run on a current-thread runtime, so the subscriber sees every event).
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (buf.clone(), tracing::subscriber::set_default(sub))
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_page_cap_hit_returns_the_partial_list_without_error() {
+    let (logs, _g) = capture_logs();
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        endless: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .expect("hitting the cap is not an error");
+    let cap = kubeclaw_coordinator::capability::mcp::MAX_LIST_PAGES;
+    assert_eq!(tools.len(), cap);
+    assert_eq!(tools[0].name, "p0");
+    s.wait_for_delete().await;
+    let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
+    assert_eq!(pages, cap);
+    assert!(logs.text().contains("page cap"), "cap warning: {}", logs.text());
+}
+
+#[tokio::test]
+async fn a_repeated_cursor_ends_the_listing_with_the_tools_so_far() {
+    let (logs, _g) = capture_logs();
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        stuck_cursor: true,
+        ..lifecycle_defaults()
+    })
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap();
+    // Page 0 (no cursor) -> "stuck" -> page 0 again (cursor is not c<N>) -> "stuck" repeated: stop.
+    assert_eq!(names(&tools), ["p0", "p0"]);
+    s.wait_for_delete().await;
+    let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
+    assert_eq!(pages, 2);
+    let text = logs.text();
+    assert!(text.contains("repeated a cursor"), "warning: {text}");
+    assert!(!text.contains("stuck"), "the cursor value is never logged: {text}");
+}
+
+#[tokio::test]
+async fn an_empty_or_null_next_cursor_ends_the_listing() {
+    for cursor in [json!(null), json!("")] {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .respond_with(EchoId(json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"tools": [{"name": "only"}], "nextCursor": cursor}})))
+            .mount(&server)
+            .await;
+        let tools = HttpMcpClient::new(Duration::from_secs(5))
+            .list_tools(&server.uri(), "tok")
+            .await
+            .unwrap();
+        assert_eq!(names(&tools), ["only"]);
+        let reqs = server.received_requests().await.unwrap();
+        let lists = reqs
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("tools/list"))
+            .count();
+        assert_eq!(lists, 1, "cursor {cursor} must not request another page");
+    }
+}
+
+#[tokio::test]
+async fn a_non_string_next_cursor_warns_and_returns_the_partial_list() {
+    let (logs, _g) = capture_logs();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"tools": [{"name": "only"}], "nextCursor": 5}})))
+        .mount(&server)
+        .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(names(&tools), ["only"]);
+    assert!(logs.text().contains("not a string"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn an_error_on_a_later_page_keeps_the_pages_gathered_but_a_first_page_error_fails() {
+    let (logs, _g) = capture_logs();
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"], vec!["c"]],
+        fail_page: Some(1),
+        ..lifecycle_defaults()
+    })
+    .await;
+    let client = HttpMcpClient::new(Duration::from_secs(5));
+    let tools = client.list_tools(&url, "tok").await.unwrap();
+    assert_eq!(names(&tools), ["a"], "page 1 kept, page 3 never asked for");
+    assert!(logs.text().contains("page failed"), "{}", logs.text());
+    // Control: an error on the FIRST page still fails the listing.
+    let (url, _s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"]],
+        fail_page: Some(0),
+        ..lifecycle_defaults()
+    })
+    .await;
+    assert!(client.list_tools(&url, "tok").await.is_err());
+}
+
+#[tokio::test]
+async fn a_slow_later_page_hits_the_listing_deadline_and_returns_the_partial_list() {
+    let (logs, _g) = capture_logs();
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        pages: vec![vec!["a"], vec!["b"]],
+        slow_page: Some(1),
+        ..lifecycle_defaults()
+    })
+    .await;
+    // The per-request timeout (30 s) is far longer than the listing deadline (4 s): only the deadline can end this.
+    let started = std::time::Instant::now();
+    let tools = HttpMcpClient::new(Duration::from_secs(30))
+        .list_tools(&url, "tok")
+        .await
+        .expect("a deadline is not an error");
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(names(&tools), ["a"], "page 1 present, slow page 2 absent");
+    assert_eq!(s.list_params.lock().unwrap().len(), 2, "page 2 really was requested");
+    assert!(logs.text().contains("deadline"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn the_per_capability_tool_cap_truncates_with_a_warning() {
+    let (logs, _g) = capture_logs();
+    let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
+    let tools: Vec<Value> = (0..max + 5).map(|i| json!({"name": format!("t{i}")})).collect();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(EchoId(json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})))
+        .mount(&server)
+        .await;
+    let got = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(got.len(), max);
+    assert_eq!(got[0].name, "t0");
+    assert!(logs.text().contains("tool cap"), "{}", logs.text());
+}
+
+/// A server whose `tools/list` answers `first` for no cursor and `second` for any cursor; `initialize` and the
+/// notification are answered, so only the listing differs between tests.
+async fn two_page_server(first: Value, second: Value) -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .respond_with(move |req: &wiremock::Request| {
+            let v = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+            let result = match v["method"].as_str() {
+                Some("tools/list") if v["params"]["cursor"].is_null() => first.clone(),
+                Some("tools/list") => second.clone(),
+                Some(m) if m.starts_with("notifications/") => {
+                    return wiremock::ResponseTemplate::new(202);
+                }
+                _ => json!({}),
+            };
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_nameless_tool_is_skipped_with_a_warning_on_any_page_and_the_rest_are_kept() {
+    let (logs, _g) = capture_logs();
+    let server = two_page_server(
+        json!({"tools": [{"name": "a"}, {"description": "no name"}, {"name": "b"}], "nextCursor": "c1"}),
+        json!({"tools": [{"description": "no name either"}, {"name": "c"}]}),
+    )
+    .await;
+    let tools = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    // Positive control: the named tools on BOTH pages (including the one after the nameless tool on page 2)
+    // survive, so the listing neither failed nor stopped early.
+    assert_eq!(names(&tools), ["a", "b", "c"]);
+    assert!(logs.text().contains("missing 'name'"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn exactly_the_cap_with_no_further_page_does_not_warn_but_one_more_tool_does() {
+    let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
+    let tools = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({"name": format!("t{i}")})).collect() };
+    // Exactly at the cap, no further page: all kept, no cap warning.
+    let (logs, _g) = capture_logs();
+    let server = two_page_server(json!({"tools": tools(max)}), json!({})).await;
+    let got = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(got.len(), max);
+    assert!(!logs.text().contains("tool cap"), "{}", logs.text());
+    // Positive control: one tool more on a further page DOES warn, and the extra tool is dropped.
+    let (logs, _g2) = capture_logs();
+    let server = two_page_server(
+        json!({"tools": tools(max), "nextCursor": "c1"}),
+        json!({"tools": [{"name": "extra"}]}),
+    )
+    .await;
+    let got = HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&server.uri(), "tok")
+        .await
+        .unwrap();
+    assert_eq!(got.len(), max);
+    assert!(logs.text().contains("tool cap"), "{}", logs.text());
 }

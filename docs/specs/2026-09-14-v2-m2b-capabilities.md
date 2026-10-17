@@ -31,6 +31,10 @@ are structurally enabled — RAG fits `on_turn_pre` (fail-open, matching §6.3's
 (fail-closed, the spec's own example) — but no RAG or transcription capability
 image ships here. The coordinator is dial-only; it does not deploy capabilities.
 
+> **Amended 2026-10-16 (#114):** this paragraph describes M2b as delivered and is kept as written. Since then the repository ships
+> three reference capability images under `reference/` (`capability-echo`, `capability-external`, `capability-summarise`). They are
+> reference implementations, not a RAG or transcription product; the coordinator is still dial-only.
+
 ## 2. The MCP client
 
 A `CapabilityClient` trait, mirroring the existing `LlmProvider` and `JobRunner`

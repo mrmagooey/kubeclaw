@@ -2135,6 +2135,31 @@ async fn an_unregistered_via_on_mcp_is_refused_and_audited() {
     assert_eq!(rpc(&gw, &tok, "tools/list", json!({})).await.0, 200);
 }
 
+/// #94: the gateway applies the same admission rule as the turn loop: an invalid qualified name is hidden, a valid
+/// sibling stays, and a within-capability duplicate keeps the first instead of colliding with itself.
+#[tokio::test]
+async fn tools_list_hides_invalid_names_and_dedupes_within_a_capability() {
+    let rec = Recorder::default().with_tools(&ep("echo"), &["ok", "bad.name", "dup", "dup"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(
+        &gw,
+        &["echo"],
+        &[("echo", json!({}))],
+        &["echo"],
+    )
+    .await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let mut names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["echo__dup", "echo__ok"]);
+}
+
 /// §4.9 tools/list: only the intersection, `<Y>__<tool>` names, no hooks, collisions omitted,
 /// one audited decision per Y, unreachable Y skipped (fail open on enumeration).
 /// Mutation 16 (list `kubeclaw/` hooks) must make this fail.
@@ -2421,6 +2446,29 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
         1,
         "the hook refusal is audited"
     );
+}
+
+/// #102 scope: arguments arriving through the workload gateway are NOT schema-checked by the coordinator (only the
+/// model-produced arguments of the turn loop are). Regression guard that `/mcp` adds no listing round trip per call.
+#[tokio::test]
+async fn tools_call_passes_arguments_through_unvalidated_and_does_not_list() {
+    let mut rec = Recorder::default();
+    rec.tools.insert(
+        ep("echo"),
+        vec![McpTool {
+            name: "ping".into(),
+            description: "d".into(),
+            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+        }],
+    );
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    // `call` sends {"q": 1}, which violates the listed schema.
+    let (s, v) = call(&gw, &tok, "echo__ping").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(rec.calls().len(), 1, "the callee received the call");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no tools/list dial");
 }
 
 /// The intersection holds per call too: the USER must be allowed `capability:Y`; a missing Y row is `target_unknown`.

@@ -1182,10 +1182,14 @@ async fn a_capability_returning_a_string_is_error_delivers_nothing_and_the_model
         wiremock::Mock::given(wiremock::matchers::body_partial_json(
             json!({ "method": method }),
         ))
-        .respond_with(
+        .respond_with(move |req: &wiremock::Request| {
+            // Echo the REQUEST'S id: the client rejects a plain JSON answer carrying any other id.
+            let id = serde_json::from_slice::<Value>(&req.body)
+                .map(|v| v["id"].clone())
+                .unwrap_or_default();
             wiremock::ResponseTemplate::new(200)
-                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": result})),
-        )
+                .set_body_json(json!({"jsonrpc": "2.0", "id": id, "result": result.clone()}))
+        })
     };
     rpc(
         "initialize",
@@ -1235,6 +1239,11 @@ async fn a_capability_returning_a_string_is_error_delivers_nothing_and_the_model
 
     let block = result_block(&llm.requests()[1], "c1");
     assert_eq!(block["is_error"], true, "a non-boolean isError is an error");
+    // The error must come from the capability's fail-closed result ("boom"), not from a failed listing
+    // ("unknown tool"), which would also be an error with no attachments and so pass vacuously.
+    let text = block["content"].to_string();
+    assert!(text.contains("boom"), "{text}");
+    assert!(!text.contains("unknown tool"), "{text}");
     let end = sink.last_end();
     assert!(end.rich.attachments.is_empty() && end.rich.consulted_links.is_empty());
     assert_eq!((blob_count(&pool).await, link_count(&pool).await), (0, 0));

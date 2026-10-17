@@ -2,7 +2,7 @@
 
 How to write a registry **tool** for KubeClaw, including a tool that runs as a **background Job** (G5c). Spec:
 `docs/specs/2026-10-07-v2-background-tool-jobs.md`. Operator notes: `docs/INSTALL.md`, "Operating background tool Jobs
-(G5c)". For tools that are long-lived services (capabilities) see `docs/capability-author-guide.md`.
+(G5c)". For tools that are long-lived services (capabilities) see `docs/capability-author-guide.md` and, for writing the server, `docs/capability-server-guide.md`.
 
 ## 1. What a tool is
 
@@ -17,7 +17,7 @@ The invocation on stdin:
 {"tool": "scan_site", "arguments": {"url": "https://example.com"}, "turn_id": "turn-00000001", "workspace": "/workspace/turn-00000001"}
 ```
 
-`arguments` is validated by the model-facing schema (`args_json_schema`), but validate it yourself too. `workspace` is
+The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is
 the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`.
 
 Files and environment the Job gets, when the manifest asks for them:
@@ -27,7 +27,7 @@ Files and environment the Job gets, when the manifest asks for them:
 | broker capability token | file `/var/run/kubeclaw/token` (sent as the `x-kubeclaw-token` header to the broker) | `credentials` is non-empty |
 | gateway delegation (LLM) | env `ANTHROPIC_API_KEY` (plus `ANTHROPIC_BASE_URL`) for `uses.llm`; env `KUBECLAW_DELEGATION_TOKEN` plus `KUBECLAW_EMBEDDINGS_BASE_URL` / `KUBECLAW_CHAT_BASE_URL` for `uses.embeddings` / `uses.chat`; also the file `/var/run/kubeclaw/delegation` | any `uses.*` |
 | user identity token | file `/var/run/kubeclaw/identity` | `identity_claims` is set |
-| the caller's service | env `KUBECLAW_SERVICE_URL` (`http://broker:8443/s/<uuid>`), plus the broker token file above | the manifest has `user_services: true` (section 9) |
+| the caller's service | env `KUBECLAW_SERVICE_URL` (`<broker origin>/s/<uuid>`), plus the broker token file above | the manifest has `user_services: true` (section 9) |
 | a named operator service | env `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`), plus the broker token file | `credentials` names an operator service (section 9) |
 | attachments | under `workspace` | `needs_workspace` |
 
@@ -254,7 +254,7 @@ refuses the flag without it):
 1. It resolves `service` among the caller's own services and the operator per-user templates (excluding any service the manifest
    already names), requires it to be usable (see the refusals below), and mints exactly ONE broker descriptor for it into the
    Job's broker token. Another user's service is never resolvable.
-2. It sets the environment variable `KUBECLAW_SERVICE_URL=<broker origin>/s/<uuid>` (the origin is the coordinator's configured broker URL, for example `http://broker.<ns>.svc.cluster.local:8443`, not always `http://broker:8443`) and the usual broker token file
+2. It sets the environment variable `KUBECLAW_SERVICE_URL=<broker origin>/s/<uuid>` (the origin is the coordinator's configured broker URL, for example `http://broker.<ns>.svc.cluster.local:8443`, not a fixed `http://broker:8443`) and the usual broker token file
    (`/var/run/kubeclaw/token`, sent as the `x-kubeclaw-token` header).
 3. **Per-user credentials are minted only when the turn came from a direct (1:1) conversation.** A scheduled turn or a task
    follow-up is not direct, so a scheduled call to such a tool is refused with "needs a direct conversation".
@@ -264,7 +264,7 @@ refuses the flag without it):
 
 **Operator services by name.** A manifest can instead name an operator service in `credentials` (the same field that names static
 catalog credentials). The Job then gets `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`, so `acme-crm` is
-`KUBECLAW_SERVICE_ACME_CRM_URL`) pointing at `http://broker:8443/s/<uuid>`. An id the service registry does not know is treated as
+`KUBECLAW_SERVICE_ACME_CRM_URL`) pointing at `<broker origin>/s/<uuid>`. An id the service registry does not know is treated as
 a static catalog credential and passes through unchanged.
 
 **What your tool does.** Send the request to `$KUBECLAW_SERVICE_URL<path>` with the capability header and nothing else secret. The

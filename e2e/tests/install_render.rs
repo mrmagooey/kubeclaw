@@ -102,9 +102,11 @@ fn production_overlay_mounts_a_pvc_for_postgres_not_an_emptydir() {
         rendered.contains("claimName: postgres-data"),
         "expected postgres's volume to carry claimName: postgres-data in the production render"
     );
+    // #103 adds emptyDir scratch volumes (/var/run/postgresql, /tmp) for the read-only root; only the `data` volume matters here.
+    let pg = deployment_doc(&rendered, "postgres");
     assert!(
-        !rendered.contains("emptyDir"),
-        "postgres still mounts an emptyDir in the production render"
+        pg.contains("- name: data\n        persistentVolumeClaim:\n          claimName: postgres-data"),
+        "postgres's data volume is not the PVC in the production render:\n{pg}"
     );
 }
 
@@ -912,17 +914,24 @@ fn the_coordinator_gateway_ingress_restricts_9002_to_admin_clients_and_9003_to_t
         );
         let r = rules(doc, "ingress");
         assert_eq!(r.len(), 3, "{path}: exactly three ingress rules, got {r:?}");
-        // Rule 1 restates today's behaviour (any source) for 9000/9001 only -- 9002 is no longer in it (#7).
+        // Rule 1: 9000/9001 only from same-namespace workload or coordinator-client pods (#100) -- never source-unrestricted.
         for p in ["port: 9000", "port: 9001"] {
             assert!(
                 r[0].contains(p),
-                "{path}: first rule must restate {p}: {}",
+                "{path}: first rule must carry {p}: {}",
                 r[0]
             );
         }
         assert!(
-            !r[0].contains("from:") && !r[0].contains("9002") && !r[0].contains("9003"),
-            "{path}: rule 1 is source-unrestricted 9000/9001 only: {}",
+            r[0].contains("from:")
+                && r[0].contains("kubeclaw.io/workload: \"true\"")
+                && r[0].contains("kubeclaw.io/coordinator-client: \"true\"")
+                && r[0].matches("podSelector").count() == 2
+                && !r[0].contains("ipBlock")
+                && !r[0].contains("namespaceSelector")
+                && !r[0].contains("9002")
+                && !r[0].contains("9003"),
+            "{path}: rule 1 is 9000/9001 from exactly the two labelled peers, same namespace: {}",
             r[0]
         );
         // Rule 2: the admin port, only from pods labelled kubeclaw.io/admin-client: "true", same namespace.
@@ -1643,5 +1652,210 @@ fn docs_install_states_the_key_security_warnings_and_rollback() {
             "**Disabling user services.**",
             "Not stored. This deployment cannot store keys.",
         ],
+    );
+}
+
+// ---- deploy hardening (#100 #101 #103 #104) ----
+
+#[test]
+fn positive_control_the_rules_helper_sees_an_unrestricted_rule() {
+    // The #100 assertion above relies on `from:` being visible in a rendered rule; prove the helper can see its absence too.
+    let synthetic = "spec:\n  ingress:\n  - ports:\n    - port: 9000\n  - from:\n    - podSelector: {}\n    ports:\n    - port: 9002\n  podSelector: {}\n";
+    let r = rules(synthetic, "ingress");
+    assert_eq!(r.len(), 2);
+    assert!(!r[0].contains("from:") && r[1].contains("from:"));
+}
+
+const POSTGRES_DIGEST: &str =
+    "postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea";
+
+#[test]
+fn postgres_is_pinned_by_digest_and_only_the_coordinator_and_postgres_clients_may_ingress_on_5432() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let pg = deployment_doc(&rendered, "postgres");
+        assert!(
+            pg.contains(&format!("image: {POSTGRES_DIGEST}")),
+            "{path}: postgres image must be digest-pinned:\n{pg}"
+        );
+        let doc = policy_doc(&rendered, "postgres-ingress");
+        assert!(
+            doc.contains("- Ingress") && !doc.contains("- Egress") && doc.contains("app: postgres"),
+            "{path}: ingress-only policy selecting postgres: {doc}"
+        );
+        let r = rules(doc, "ingress");
+        assert_eq!(r.len(), 1, "{path}: exactly one ingress rule: {r:?}");
+        assert!(
+            r[0].contains("from:")
+                && r[0].contains("app: coordinator")
+                && r[0].contains("kubeclaw.io/postgres-client: \"true\"")
+                && r[0].matches("- podSelector:").count() == 2
+                && r[0].matches("port: ").count() == 1
+                && r[0].contains("port: 5432")
+                && !r[0].contains("ipBlock")
+                && !r[0].contains("namespaceSelector"),
+            "{path}: {}",
+            r[0]
+        );
+        // postgres-egress stays Egress-only (deny-all): the ingress policy is a separate object.
+        assert!(!policy_doc(&rendered, "postgres-egress").contains("- Ingress"));
+    }
+}
+
+/// The text of the first `securityContext:` block at `indent` spaces inside `doc` (up to the next line at or below that indent).
+fn security_context_at<'a>(doc: &'a str, indent: usize) -> &'a str {
+    let marker = format!("\n{}securityContext:\n", " ".repeat(indent));
+    let start = doc.find(&marker).unwrap_or_else(|| panic!("no securityContext at indent {indent}:\n{doc}")) + 1;
+    let rest = &doc[start..];
+    let body_start = rest.find('\n').unwrap() + 1;
+    let end = rest[body_start..]
+        .lines()
+        .scan(body_start, |pos, l| {
+            let at = *pos;
+            *pos += l.len() + 1;
+            Some((at, l))
+        })
+        .find(|(_, l)| !l.is_empty() && l.len() - l.trim_start().len() <= indent)
+        .map(|(at, _)| at)
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The pod-level and container-level hardening the three platform pods must carry (#103), each in its own block.
+fn assert_hardened(path: &str, name: &str, doc: &str, run_as: &str) {
+    // kustomize renders the pod securityContext at 6 spaces and the container's at 8.
+    let pod = security_context_at(doc, 6);
+    for needle in [
+        "runAsNonRoot: true".to_string(),
+        format!("runAsUser: {run_as}"),
+        format!("runAsGroup: {run_as}"),
+        "type: RuntimeDefault".to_string(),
+    ] {
+        assert!(pod.contains(&needle), "{path}: {name} pod securityContext lacks `{needle}`:\n{pod}");
+    }
+    let ctr = security_context_at(doc, 8);
+    for needle in ["allowPrivilegeEscalation: false", "readOnlyRootFilesystem: true", "drop:\n", "- ALL"] {
+        assert!(ctr.contains(needle), "{path}: {name} container securityContext lacks `{needle}`:\n{ctr}");
+    }
+    assert!(!ctr.contains("readOnlyRootFilesystem: false"), "{path}: {name}");
+}
+
+#[test]
+fn coordinator_broker_and_postgres_carry_a_container_security_context() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let coord = deployment_doc(&rendered, "coordinator");
+        let broker = deployment_doc(&rendered, "broker");
+        let pg = deployment_doc(&rendered, "postgres");
+        assert_hardened(path, "coordinator", coord, "65532");
+        assert_hardened(path, "broker", broker, "65532");
+        assert_hardened(path, "postgres", pg, "70");
+        // read-only root needs the writable scratch the processes use.
+        for (n, d) in [("coordinator", coord), ("broker", broker), ("postgres", pg)] {
+            assert!(d.contains("mountPath: /tmp"), "{path}: {n} needs a /tmp emptyDir");
+        }
+        assert!(pg.contains("mountPath: /var/run/postgresql"), "{path}");
+        assert!(pg.contains("fsGroup: 70"), "{path}: postgres PVC must be group-writable");
+        assert!(coord.contains("fsGroup: 65532") && broker.contains("fsGroup: 65532"));
+    }
+}
+
+#[test]
+fn the_broker_port_is_named_http_because_the_listener_is_plain_http() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let broker = deployment_doc(&rendered, "broker");
+        assert!(
+            broker.contains("- containerPort: 8443\n          name: http\n"),
+            "{path}: broker container port 8443 is named http:\n{broker}"
+        );
+        let svc = rendered
+            .split("\n---")
+            .find(|d| d.contains("\nkind: Service\n") && top_level_name(d) == "broker")
+            .expect("broker Service");
+        assert!(svc.contains("name: http\n    port: 8443"), "{path}: {svc}");
+        assert!(!rendered.contains("name: https"), "{path}: no port may still be named https");
+    }
+}
+
+/// The shell function `name() { ... }` body in the probe manifest (NOT the header comments, which mention the same words).
+fn shell_fn<'a>(script: &'a str, name: &str) -> &'a str {
+    let start = script
+        .find(&format!("\n          {name}() {{"))
+        .unwrap_or_else(|| panic!("no shell function {name} in the probe"));
+    let rest = &script[start + 1..];
+    let end = rest.find("\n          }\n").expect("function end") + 1;
+    &rest[..end]
+}
+
+/// Every non-comment line that invokes the denial helper, i.e. the actual command lines.
+fn command_lines<'a>(script: &'a str, prefix: &str) -> Vec<&'a str> {
+    script
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(prefix))
+        .collect()
+}
+
+fn assert_probe_denials_are_gated(probe: &str) -> Result<(), String> {
+    let f = shell_fn(probe, "denied_unlabelled");
+    if !f.contains("if reach \"coordinator.$NS.svc.cluster.local\" 9002; then") {
+        return Err(format!("denied_unlabelled is not gated on reaching 9002:\n{f}"));
+    }
+    let calls = command_lines(probe, "denied_unlabelled denied-unlabelled-");
+    for n in ["coordinator-9000", "coordinator-9001", "postgres-5432"] {
+        if !calls.iter().any(|l| l.starts_with(&format!("denied_unlabelled denied-unlabelled-{n} "))) {
+            return Err(format!("no denied_unlabelled call for {n}: {calls:?}"));
+        }
+    }
+    // The T1 Job's postgres denial is gated on the 9002 control (there is no control-postgres-5432 since #104).
+    let job_line = command_lines(probe, "denied  postgres-5432");
+    if job_line.len() != 1 || !job_line[0].contains("control-coordinator-9002") {
+        return Err(format!("T1 postgres denial is not gated on control-coordinator-9002: {job_line:?}"));
+    }
+    if probe.lines().any(|l| l.trim_start().starts_with("allowed control-postgres-5432")) {
+        return Err("control-postgres-5432 must not exist: postgres-ingress admits only the coordinator and postgres-client pods".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_netpol_probe_proves_labelled_allowed_and_unlabelled_denied_on_9000_9001_and_5432() {
+    let probe = read_doc("deploy/reference/netpol-probe.yaml");
+    assert_mentions(
+        "deploy/reference/netpol-probe.yaml",
+        &probe,
+        &["allowed coordinator-9000 reach", "allowed coordinator-9001 reach"],
+    );
+    assert_probe_denials_are_gated(&probe).unwrap();
+    // Positive control for the checker itself: removing the gate (the 9002 reach) must be detected.
+    let ungated = probe.replacen(
+        "if reach \"coordinator.$NS.svc.cluster.local\" 9002; then",
+        "if true; then",
+        1,
+    );
+    assert!(assert_probe_denials_are_gated(&ungated).is_err(), "checker accepted a probe with the gate removed");
+    // ... and so must gating the T1 postgres denial on a nonexistent postgres control.
+    let wrong = probe.replace("denied  postgres-5432    control-coordinator-9002", "denied  postgres-5432    control-postgres-5432   ");
+    assert!(assert_probe_denials_are_gated(&wrong).is_err());
+}
+
+#[test]
+fn docs_install_documents_the_9000_9001_label_rule_and_the_changelog_records_it() {
+    let doc = read_doc("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "kubeclaw.io/coordinator-client",
+            "postgres-ingress",
+            "namespaceSelector",
+        ],
+    );
+    let log = read_doc("CHANGELOG.md");
+    let v010 = log.find("## [0.1.0]").expect("0.1.0 section");
+    assert!(
+        log[v010..].contains("kubeclaw.io/coordinator-client"),
+        "CHANGELOG [0.1.0] must record the 9000/9001 label requirement"
     );
 }

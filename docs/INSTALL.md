@@ -808,6 +808,9 @@ Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
 `admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
 
+A capability manifest's `image` is a provenance field: KubeClaw stores and logs it and never checks it against the pod that
+actually serves the endpoint (PROJECT-STATE risk 211). Pin by digest for your own records, and verify the deployment yourself.
+
 Per credentialled capability, mint its workload token offline against the
 keyring file (this subcommand opens no database connection):
 
@@ -870,7 +873,8 @@ namespace. The network policies key on pod labels, so the pod must carry the rig
   do nothing). `kubeclaw-workload-egress` selects `workload=true` and allows egress to the broker (8443) and restricted DNS only,
   and ingress from the coordinator only; `kubeclaw-workload-t1-egress` additionally selects `tier=t1` and allows the
   coordinator's 9000 (gRPC) and 9001 (blob). **A pod without these labels is matched by no policy**, so these
-  restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows.
+  restrictions do not apply to it at all: it keeps whatever egress the namespace otherwise allows. The coordinator's ingress
+  policy admits 9000/9001 from `workload=true` pods, or from pods carrying `kubeclaw.io/coordinator-client: "true"` instead.
 - **`automountServiceAccountToken: false`**: an adapter has no business talking to the Kubernetes API.
 - **`dnsPolicy: None` with `dnsConfig.nameservers: ["10.96.0.53"]`** (restricted DNS; use your patched IP from section 3). The
   policy admits DNS only to `restricted-dns`, never to kube-dns, and `restricted-dns` resolves cluster names but forwards nothing.
@@ -1039,9 +1043,11 @@ Expected results:
 |---|---|---|
 | `broker-8443` | allowed | T1 reaches the broker |
 | `restricted-dns` | allowed | the pod's own nameserver resolves the broker's cluster name |
-| `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob |
+| `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob (the Job carries `kubeclaw.io/workload`, which the coordinator's ingress policy admits) |
+| `denied-unlabelled-coordinator-9000`, `-9001` | denied | run by the control pod, which carries neither `kubeclaw.io/workload` nor `kubeclaw.io/coordinator-client`; reported only if the same pod reached 9002 |
 | `coordinator-9002` | denied | the admin API (control: `control-coordinator-9002`) |
-| `postgres-5432` | denied | the database (control: `control-postgres-5432`) |
+| `postgres-5432` | denied | the database (gated on `control-coordinator-9002`: the coordinator only listens once its migrations ran against postgres; there is no `control-postgres-5432` since `postgres-ingress` admits only the coordinator and `kubeclaw.io/postgres-client` pods) |
+| `denied-unlabelled-postgres-5432` | denied | run by the control pod: an unlabelled pod is refused by `postgres-ingress` |
 | `external-ip` | denied | `1.1.1.1:443` (control: `control-external-ip`) |
 | `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
 | `kube-dns` | denied | the cluster DNS address (control: `control-kube-dns`) |
@@ -1082,11 +1088,12 @@ The images you push in step 1 carry only the service binaries (both are distrole
   then `KUBECLAW_ADMIN_URL=http://127.0.0.1:9002`) and Postgres for `kubeclaw-store seed` (`svc/postgres 5432:5432`, step 10). A
   port-forward goes through the kubelet and is not subject to NetworkPolicy, so the `kubeclaw.io/admin-client` label is not needed.
 - **From a pod instead** (you must build your own image containing those binaries): `kubectl run` needs the label
-  `kubeclaw.io/admin-client=true` for the admin API, and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
+  `kubeclaw.io/admin-client=true` for the admin API and `kubeclaw.io/postgres-client=true` for the database (`postgres-ingress`
+  refuses an unlabelled pod on 5432), and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
   Secret (key `database-url`), which the `--overrides` carries:
 
   ```bash
-  kubectl run kc-tools -n kubeclaw --rm -it --restart=Never --labels=kubeclaw.io/admin-client=true \
+  kubectl run kc-tools -n kubeclaw --rm -it --restart=Never --labels=kubeclaw.io/admin-client=true,kubeclaw.io/postgres-client=true \
     --image=REGISTRY/kc-tools:TAG --overrides='{"spec":{"containers":[{"name":"kc-tools","image":"REGISTRY/kc-tools:TAG",
     "stdin":true,"tty":true,"command":["sh"],"env":[
     {"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"postgres-credentials","key":"database-url"}}},
@@ -1105,9 +1112,10 @@ The per-turn log lines (`turn started`, `turn finished`, their fields and the re
 renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
 tokens. Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
 
-1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 from
-   any pod, **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from
-   the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 only from
+   pods **in the same namespace** labelled `kubeclaw.io/workload: "true"` (every channel adapter, capability and tool Job
+   already carries it) or `kubeclaw.io/coordinator-client: "true"` (the opt-in for a client that is neither),
+   **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
    (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
 
    ```yaml
@@ -1122,6 +1130,26 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
    `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
    subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
    so keep pod-create permission in this namespace narrow.
+
+   **Third-party adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
+   out-of-tree adapter") must carry `kubeclaw.io/coordinator-client: "true"` on its pod template, or the coordinator refuses its
+   connections; this is a change from earlier builds, which admitted any pod. An adapter running in **another namespace** is not
+   matched by either peer (a bare `podSelector` never crosses namespaces): add a peer to the 9000/9001 rule of
+   `coordinator-gateway-ingress`, for example
+
+   ```yaml
+   - from:
+       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: my-adapters}}
+         podSelector: {matchLabels: {kubeclaw.io/coordinator-client: "true"}}
+     ports: [{protocol: TCP, port: 9000}, {protocol: TCP, port: 9001}]
+   ```
+
+   (as a kustomize patch on your overlay, not an edit of `deploy/base`). The platform database has its own policy,
+   `postgres-ingress`: 5432 is admitted only from `app: coordinator` and from same-namespace pods labelled
+   `kubeclaw.io/postgres-client: "true"` (the label an operator or seed pod needs; a port-forward needs none). Its image is pinned by the multi-arch **index** digest
+   (`postgres:16-alpine@sha256:...` in `deploy/base/postgres.yaml`); an air-gapped registry must mirror that exact digest. The
+   pod now starts as uid 70, not root, so on a storage class that ignores `fsGroup` (NFS, hostPath) a fresh PGDATA on a
+   root-owned volume fails to initialise: chown the volume to 70:70 first.
 2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
 3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
    yourself, readable by uid 65532):
@@ -1230,6 +1258,10 @@ A manual delete of the user row bypasses the erase path: it cascades to the conv
 in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
 `user erase`.
 
+The erase reaches KubeClaw's own data only. No registered capability is told that a user was disabled or erased, so a capability that
+keeps per-user data (memory, an index, a workspace database) must expire it by its own retention policy
+(`docs/capability-author-guide.md`, section 5j).
+
 Other retention behaviour, unrelated to the erase lists above:
 
 - **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
@@ -1324,8 +1356,8 @@ call cannot connect (the rest of the install is unaffected).
    `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
 5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
    The coordinator previously had no ingress policy; adding any ingress policy
-   default-denies everything unlisted, so the policy restates 9000/9001
-   (any source, unchanged) and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
+   default-denies everything unlisted, so the policy admits 9000/9001
+   only from same-namespace `kubeclaw.io/workload` or `kubeclaw.io/coordinator-client` pods and admits 9003 only from `app: broker`. 9002 (the admin API) is admitted only from pods
    labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS").
 
 ### After you upgrade
@@ -1522,7 +1554,7 @@ none` channels is denied by default.
 6. **Diagnosing denials**: see "Diagnosing a refusal" in
    `docs/capability-author-guide.md`.
 
-Third-party authors: see `docs/capability-author-guide.md`.
+Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
 
 ## Environment variable reference
 
@@ -2215,8 +2247,8 @@ kubeclaw-admin registry get capability --name docs_index --token "$T" # the same
             "last_ok_at": "2026-10-08T13:58:03Z", "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused" }
 ```
 
-**What feeds it.** A background prober sends every registered capability an `initialize` followed by a `tools/list` about every
-30 s (24-36 s, jittered; at most 8 at once, 5 s timeout each) carrying an identity token whose subject is `kubeclaw-probe` and
+**What feeds it.** A background prober sends every registered capability an `initialize`, a `notifications/initialized` and a paginated `tools/list` (pages after the first bounded by the 4 s listing deadline; a partial listing counts as healthy) about every
+30 s (24-36 s, jittered; at most 8 at once, 5 s bound for the whole probe) carrying an identity token whose subject is `kubeclaw-probe` and
 whose `purpose` is `probe` (the capability must accept it: purpose=probe tokens are not real users, see the author guide).
 Real traffic adds evidence for free, and what counts depends on whether the request carried user input. A turn's tool listing
 and the `/mcp` listing count any transport-level failure (refused, DNS, TLS, timeout, 5xx, an invalid MCP response). A tool call
@@ -2269,7 +2301,7 @@ calls, so a namespace that lacks the `kubeclaw.io/capability-namespace=true` lab
 
 Limits to know (PROJECT-STATE risks): recovery is prober-bound, up to about 36 s (risk 227); the admin view can lag memory by up
 to 60 s for the timestamps, and a few races self-correct on the next probe (risk 228); the prober assumes ONE coordinator replica
-(risk 229); probing costs a capable one `initialize` + `tools/list` per ~30 s, and the seed-fixture path can leave stale state
+(risk 229); probing costs a capability `initialize` + `notifications/initialized` + one `tools/list` per page per ~30 s, and the seed-fixture path can leave stale state
 (risk 230); "reachable" is not "usable" (risk 231); health is the coordinator's own view, with no metrics export (risk 232).
 The cadence constants are not configurable; an environment variable can be added later compatibly.
 

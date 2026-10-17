@@ -8,7 +8,8 @@
 
 use anyhow::Context;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kubeclaw_broker::IdentityClaims;
@@ -287,16 +288,30 @@ async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let Some(token) = bearer_token(&headers) else {
-        return Json(jsonrpc_error(id, "missing Authorization: Bearer token"));
+        return Json(jsonrpc_error(id, "missing Authorization: Bearer token")).into_response();
     };
     if let Err(e) = verify_with_refresh(&state, &token).await {
-        return Json(jsonrpc_error(id, &format!("identity token rejected: {e}")));
+        return Json(jsonrpc_error(id, &format!("identity token rejected: {e}"))).into_response();
+    }
+    // A notification has no JSON-RPC response: 202 with an empty body (docs/capability-server-guide.md).
+    if method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
     }
     let params = req.get("params").cloned().unwrap_or(json!({}));
+    dispatch(&state, &headers, id, method, params).await.into_response()
+}
+
+async fn dispatch(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    id: Value,
+    method: &str,
+    params: Value,
+) -> Json<Value> {
     match method {
         "initialize" => Json(jsonrpc_result(
             id,
@@ -312,11 +327,11 @@ async fn mcp_handler(
             match name {
                 "summarise" => Json(jsonrpc_result(
                     id,
-                    summarise(&state, delegation_header(&headers), &arguments).await,
+                    summarise(state, delegation_header(headers), &arguments).await,
                 )),
                 "summarise_via_echo" => Json(jsonrpc_result(
                     id,
-                    summarise_via_echo(&state, delegation_header(&headers), &arguments).await,
+                    summarise_via_echo(state, delegation_header(headers), &arguments).await,
                 )),
                 other => Json(jsonrpc_error(id, &format!("unknown tool: {other}"))),
             }
@@ -477,6 +492,48 @@ mod tests {
         delegation: Option<&str>,
     ) -> serde_json::Value {
         call_tool(addr, ring, "summarise", delegation).await
+    }
+
+    /// Posts `body` to /mcp with a valid identity (or none) and returns the status and raw body text.
+    async fn post_raw(
+        addr: std::net::SocketAddr,
+        ring: &KeyRing,
+        authed: bool,
+        body: serde_json::Value,
+    ) -> (u16, String) {
+        let mut req = reqwest::Client::new().post(format!("http://{addr}/mcp")).json(&body);
+        if authed {
+            let ident = ring
+                .mint_identity("user-1", "chan-1", "conv-1", "summarise", Duration::from_secs(60))
+                .unwrap();
+            req = req.bearer_auth(ident);
+        }
+        let r = req.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn notifications_get_202_with_an_empty_body_and_delete_is_405() {
+        let (addr, _state, ring) = serve("http://unused".into()).await;
+        let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let (status, body) = post_raw(addr, &ring, true, note.clone()).await;
+        assert_eq!((status, body.as_str()), (202, ""));
+        // Positive controls: a request still gets a JSON-RPC answer, and an unauthenticated notification is
+        // not accepted (the 202 is not a blanket reply).
+        let (status, body) = post_raw(
+            addr,
+            &ring,
+            true,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("summarise"), "{body}");
+        let (status, _) = post_raw(addr, &ring, false, note).await;
+        assert_ne!(status, 202);
+        // The session DELETE has no route: 405.
+        let del = reqwest::Client::new().delete(format!("http://{addr}/mcp")).send().await.unwrap();
+        assert_eq!(del.status().as_u16(), 405);
     }
 
     #[tokio::test]

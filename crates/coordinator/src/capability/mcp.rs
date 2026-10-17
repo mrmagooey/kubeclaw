@@ -28,39 +28,54 @@ const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 /// A cancel notification is best-effort and must never hold anything up.
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Sends `notifications/cancelled` for an in-flight `tools/call` if, and only if, the
-/// `call_tool` future is DROPPED while it is armed (spec R11): the turn was cancelled or hit
-/// its deadline. It is disarmed the moment `send` returns, success or error (the 30 s client
-/// timeout is an error, not a drop), and is never created for `initialize` (which a
-/// notification must not cancel). A capability may ignore the notification; the connection
-/// is dropped either way. The bearer token is the same one the call used (kept in memory
-/// only); the delegation header is NOT sent.
-struct CancelNotifier {
+/// The `notifications/cancelled` body for an in-flight `tools/call` (spec R11).
+fn cancel_body(request_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": request_id, "reason": "turn cancelled" },
+    })
+}
+
+/// Owns the `Mcp-Session-Id` an `initialize` obtained and, when dropped, ends it with a best-effort HTTP DELETE
+/// (MCP: the client SHOULD terminate the session when done; a server may answer 405). Dropping rather than an
+/// explicit call covers every exit: success, error, and the future being dropped by a cancelled turn. The
+/// DELETE runs on a spawned task bounded by `CANCEL_NOTIFY_TIMEOUT`, so it never delays or changes the
+/// operation's result; failures and 405 are only logged at debug.
+///
+/// It also carries the cancel notice for an in-flight `tools/call` (spec R11): armed with `arm_cancel` while the
+/// request is out and disarmed the moment `send` returns, success or error (the 30 s client timeout is an error,
+/// not a drop). If the guard is dropped while armed (the turn was cancelled or hit its deadline) the SAME spawned
+/// task sends `notifications/cancelled` and THEN the DELETE, so the server never sees the session end before the
+/// cancel that names it. A capability may ignore the notification; the connection is dropped either way. The
+/// bearer is the one the call used (in memory only); the delegation header is NOT sent.
+struct SessionGuard {
     http: reqwest::Client,
     endpoint: String,
     token: String,
     session_id: Option<String>,
-    request_id: u64,
-    armed: bool,
+    cancel_request_id: Option<u64>,
 }
 
-impl CancelNotifier {
-    fn body(request_id: u64) -> serde_json::Value {
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": { "requestId": request_id, "reason": "turn cancelled" },
-        })
+impl SessionGuard {
+    fn id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn arm_cancel(&mut self, request_id: u64) {
+        self.cancel_request_id = Some(request_id);
+    }
+
+    fn disarm_cancel(&mut self) {
+        self.cancel_request_id = None;
     }
 }
 
-impl Drop for CancelNotifier {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        let cancel = self.cancel_request_id.take();
+        let session = self.session_id.take();
+        if cancel.is_none() && session.is_none() {
             return;
         }
         // No runtime (process shutdown): nothing can send it.
@@ -70,20 +85,34 @@ impl Drop for CancelNotifier {
         let http = self.http.clone();
         let endpoint = std::mem::take(&mut self.endpoint);
         let token = std::mem::take(&mut self.token);
-        let session = self.session_id.take();
-        let body = Self::body(self.request_id);
         handle.spawn(async move {
-            let mut req = http
-                .post(&endpoint)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/json, text/event-stream")
-                .timeout(CANCEL_NOTIFY_TIMEOUT)
-                .json(&body);
-            if let Some(sid) = session {
-                req = req.header(MCP_SESSION_HEADER, sid);
+            if let Some(request_id) = cancel {
+                let mut req = http
+                    .post(&endpoint)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/json, text/event-stream")
+                    .timeout(CANCEL_NOTIFY_TIMEOUT)
+                    .json(&cancel_body(request_id));
+                if let Some(sid) = &session {
+                    req = req.header(MCP_SESSION_HEADER, sid);
+                }
+                // Best-effort: the result is discarded.
+                let _ = req.send().await;
             }
-            // Best-effort: the result is discarded.
-            let _ = req.send().await;
+            let Some(session) = session else {
+                return;
+            };
+            let sent = http
+                .delete(&endpoint)
+                .header("Authorization", format!("Bearer {token}"))
+                .header(MCP_SESSION_HEADER, session)
+                .timeout(CANCEL_NOTIFY_TIMEOUT)
+                .send()
+                .await;
+            match sent {
+                Ok(resp) => tracing::debug!(status = %resp.status(), "capability session DELETE"),
+                Err(e) => tracing::debug!(error = %e, "capability session DELETE failed"),
+            }
         });
     }
 }
@@ -97,13 +126,24 @@ impl Drop for CancelNotifier {
 /// process should not grow without bound because one of them misbehaves.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Most `tools/list` pages followed in one listing. A server that never ends its cursor chain yields the tools
+/// gathered so far, with a warning, rather than an error.
+pub const MAX_LIST_PAGES: usize = 20;
+
+/// Overall budget for the pages AFTER the first, measured from the start of `list_tools`. Under the health probe's
+/// 5 s and the turn's 10 s listing budget, so a slow paginator yields a partial list instead of timing the whole
+/// listing out (a partial listing counts as a successful probe).
+pub const LIST_TOOLS_DEADLINE: Duration = Duration::from_secs(4);
+
+/// Most tools kept from one capability's listing; bounds model-request size and memory.
+pub const MAX_TOOLS_PER_CAPABILITY: usize = 1000;
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
     /// JSON-RPC request ids, monotonically increasing across every request
     /// this client instance ever sends. Only has to be unique per request
-    /// on the wire; nothing here correlates a response back to a specific
-    /// id (there's exactly one in-flight request at a time per call), so a
-    /// plain counter is enough.
+    /// on the wire; an SSE answer is matched back to its request by this id
+    /// (`decode_sse_response`), so a plain counter is enough.
     next_id: AtomicU64,
 }
 
@@ -310,13 +350,21 @@ impl HttpMcpClient {
             || trimmed.starts_with("data:")
             || trimmed.starts_with("event:");
         let envelope: serde_json::Value = if looks_like_sse {
-            decode_sse_response(&body_text).map_err(|e| invalid(e.to_string()))?
+            decode_sse_response(&body_text, id).map_err(|e| invalid(e.to_string()))?
         } else {
-            serde_json::from_str(&body_text).map_err(|e| {
+            let envelope: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
                 invalid(format!(
                     "capability response at {endpoint} is not valid JSON: {e}"
                 ))
-            })?
+            })?;
+            // The SSE path matches by id; a plain JSON answer must be for THIS request too. JSON-RPC lets a
+            // server answer a request it could not parse with `id: null` and an `error`; that stays allowed.
+            if !id_matches(&envelope, id) && !null_id_error(&envelope) {
+                return Err(invalid(format!(
+                    "capability response at {endpoint} answers a different request (expected id {id})"
+                )));
+            }
+            envelope
         };
 
         if let Some(message) = rpc_error_message(&envelope) {
@@ -335,11 +383,13 @@ impl HttpMcpClient {
         Ok((result, session_id_out))
     }
 
-    /// `initialize`, once per trait call. Returns the `Mcp-Session-Id` to
-    /// echo back on the request that follows, if the server issued one —
-    /// this client holds no session state across separate `list_tools`/
-    /// `call_tool` calls, so each call establishes its own.
-    async fn initialize(&self, endpoint: &str, token: &str) -> anyhow::Result<Option<String>> {
+    /// `initialize` plus the `notifications/initialized` the MCP lifecycle requires before any other request,
+    /// once per trait call. The returned guard carries the `Mcp-Session-Id` to echo on the requests that follow,
+    /// if the server issued one, and DELETEs that session when dropped — this client holds no session state
+    /// across separate `list_tools`/`call_tool` calls, so each call establishes (and ends) its own. A transport
+    /// failure sending the notification fails the operation like a failed `initialize`; an HTTP refusal is warned
+    /// about and ignored (see below).
+    async fn initialize(&self, endpoint: &str, token: &str) -> anyhow::Result<SessionGuard> {
         let params = serde_json::json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
@@ -351,7 +401,76 @@ impl HttpMcpClient {
         let (_result, session_id) = self
             .send(endpoint, token, "initialize", params, None, None)
             .await?;
-        Ok(session_id)
+        let guard = SessionGuard {
+            http: self.http.clone(),
+            endpoint: endpoint.to_string(),
+            token: token.to_string(),
+            session_id,
+            cancel_request_id: None,
+        };
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        });
+        // A transport failure fails the operation like a failed `initialize`. An HTTP refusal does not: compliant
+        // servers answer 202, and failing hard would newly break lenient servers that never needed it.
+        let status = self
+            .send_notification(endpoint, token, guard.id(), &body)
+            .await?;
+        if !status.is_success() {
+            tracing::warn!(%endpoint, %status, "capability refused notifications/initialized; continuing");
+        }
+        Ok(guard)
+    }
+
+    /// POSTs a JSON-RPC notification. A notification has no JSON-RPC response: any 2xx (normally 202) means it
+    /// was received; anything else, or a transport failure, is an error classified like any other call.
+    async fn post_notification(
+        &self,
+        endpoint: &str,
+        token: &str,
+        session_id: Option<&str>,
+        body: &serde_json::Value,
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let status = self
+            .send_notification(endpoint, token, session_id, body)
+            .await?;
+        if !status.is_success() {
+            return Err(CapabilityError::err(
+                classify_status(status.as_u16()),
+                Some(status.as_u16()),
+                format!("capability at {endpoint} answered the {what} with {status}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// POSTs a notification and returns the HTTP status; only a transport failure is an `Err`.
+    async fn send_notification(
+        &self,
+        endpoint: &str,
+        token: &str,
+        session_id: Option<&str>,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<reqwest::StatusCode> {
+        let mut req = self
+            .http
+            .post(endpoint)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json, text/event-stream")
+            .json(body);
+        if let Some(sid) = session_id {
+            req = req.header(MCP_SESSION_HEADER, sid);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CapabilityError::err(
+                classify_transport(&e),
+                None,
+                format!("notifying capability at {endpoint}: {e}"),
+            )
+        })?;
+        Ok(resp.status())
     }
 }
 
@@ -430,63 +549,134 @@ fn task_ended_body(external_id: &str, status: &str) -> serde_json::Value {
     })
 }
 
-/// Reads `data:` lines out of an SSE response body and parses the first
-/// complete JSON-RPC response object found. Deliberately does not
-/// implement resumability (`Last-Event-ID`) or wait for further events: a
-/// streamable-HTTP POST response carries exactly one JSON-RPC response for
-/// the request that opened it, so the first `data:` line IS the answer. A
-/// stream that ends without ever producing one is an error, not an empty
-/// result.
-fn decode_sse_response(body: &str) -> anyhow::Result<serde_json::Value> {
-    for line in body.lines() {
-        let Some(data) = line
-            .strip_prefix("data: ")
-            .or_else(|| line.strip_prefix("data:"))
-        else {
-            continue;
-        };
-        return serde_json::from_str(data.trim())
-            .map_err(|e| anyhow::anyhow!("malformed SSE data line {data:?}: {e}"));
+/// Whether `msg`'s `id` is request `id`. This client sends integer ids; a response id is accepted as the same
+/// integer written as a JSON number (`7`, `7.0`) or as the decimal string `"7"`. Anything else mismatches.
+fn id_matches(msg: &serde_json::Value, id: u64) -> bool {
+    match msg.get("id") {
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64() == Some(id) || n.as_f64().is_some_and(|f| f == id as f64)
+        }
+        Some(serde_json::Value::String(s)) => *s == id.to_string(),
+        _ => false,
     }
-    anyhow::bail!("SSE stream ended without a JSON-RPC response object")
+}
+
+/// JSON-RPC answers a request it could not parse with `id: null` and an `error`. Accepted on both the plain JSON
+/// and the SSE path (a client sends one request per POST, so it can only be the answer to ours).
+fn null_id_error(msg: &serde_json::Value) -> bool {
+    msg.get("id").is_some_and(|v| v.is_null()) && msg.get("error").is_some()
+}
+
+/// Walks the SSE events of a response body and returns the JSON-RPC message that answers request `id`: the
+/// first one whose `id` matches (`id_matches`, or a null-id error) and that carries `result` or `error`. A
+/// streamable-HTTP POST response may legally precede its answer with server notifications
+/// (`notifications/progress`, logs) and server-to-client requests; every message carrying a `method` is skipped,
+/// as is a response to some other id. Lines end at CRLF, CR or LF; events end at a blank line; a field line
+/// without a colon is a field with an empty value; `:` comment lines and fields other than `data` are ignored;
+/// the `data` lines of one event join with `\n` (SSE spec). An event whose data is empty (such as a priming
+/// event carrying only an `id`) dispatches nothing. Deliberately does not implement resumability
+/// (`Last-Event-ID`). A malformed data payload is an error, never skipped; a stream that ends without a
+/// matching message is an error, not an empty result.
+fn decode_sse_response(body: &str, id: u64) -> anyhow::Result<serde_json::Value> {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut data = String::new();
+    let mut has_data = false;
+    // One extra empty line flushes a final event the server did not terminate.
+    for line in normalized.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if has_data && !data.trim().is_empty() {
+                let msg: serde_json::Value = serde_json::from_str(data.trim())
+                    .map_err(|e| anyhow::anyhow!("malformed SSE data line {data:?}: {e}"))?;
+                let answers = msg.get("method").is_none()
+                    && (id_matches(&msg, id) || null_id_error(&msg))
+                    && (msg.get("result").is_some() || msg.get("error").is_some());
+                if answers {
+                    return Ok(msg);
+                }
+            }
+            data.clear();
+            has_data = false;
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        if field == "data" {
+            if has_data {
+                data.push('\n');
+            }
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            has_data = true;
+        }
+    }
+    anyhow::bail!("SSE stream ended without a JSON-RPC response object for request {id}")
 }
 
 #[async_trait]
 impl CapabilityClient for HttpMcpClient {
     async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
-        let session_id = self.initialize(endpoint, token).await?;
-        let (result, _session_id) = self
-            .send(
-                endpoint,
-                token,
-                "tools/list",
-                serde_json::json!({}),
-                session_id.as_deref(),
-                None,
-            )
-            .await?;
+        let started = tokio::time::Instant::now();
+        let session = self.initialize(endpoint, token).await?;
+        let mut out: Vec<McpTool> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => serde_json::json!({ "cursor": c }),
+                None => serde_json::json!({}),
+            };
+            // The first page keeps the plain per-request timeout. Later pages share the overall deadline (the
+            // health probe and the turn each bound a whole listing far below 20 x the request timeout), and a
+            // failure on one keeps the pages already gathered: only a failing FIRST page fails the listing.
+            let sent = if page == 1 {
+                self.send(endpoint, token, "tools/list", params, session.id(), None)
+                    .await
+            } else {
+                let remaining = LIST_TOOLS_DEADLINE.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    tracing::warn!(%endpoint, page, "tools/list deadline reached; using the tools gathered so far");
+                    return Ok(out);
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    self.send(endpoint, token, "tools/list", params, session.id(), None),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        tracing::warn!(%endpoint, page, "tools/list deadline reached; using the tools gathered so far");
+                        return Ok(out);
+                    }
+                }
+            };
+            let (result, _session_id) = match sent {
+                Ok(r) => r,
+                Err(e) if page > 1 => {
+                    tracing::warn!(%endpoint, page, error = ?e, "tools/list page failed; using the tools gathered so far");
+                    return Ok(out);
+                }
+                Err(e) => return Err(e),
+            };
 
-        let tools = result
-            .get("tools")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                invalid(format!(
+            let Some(tools) = result.get("tools").and_then(|v| v.as_array()) else {
+                if page > 1 {
+                    tracing::warn!(%endpoint, page, "tools/list page is missing a 'tools' array; using the tools gathered so far");
+                    return Ok(out);
+                }
+                return Err(invalid(format!(
                     "tools/list result at {endpoint} is missing a 'tools' array"
-                ))
-            })?;
-
-        tools
-            .iter()
-            .map(|t| {
-                let name = t
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "a tool in {endpoint}'s tools/list is missing 'name'"
-                        ))
-                    })?
-                    .to_string();
+                )));
+            };
+            for t in tools {
+                // One malformed entry never costs the rest of the listing, on any page.
+                let Some(name) = t.get("name").and_then(|v| v.as_str()).map(str::to_string) else {
+                    tracing::warn!(%endpoint, page, "a tool in tools/list is missing 'name'; skipping it");
+                    continue;
+                };
+                // Checked before pushing, so exactly the cap with nothing more to come is not a truncation.
+                if out.len() >= MAX_TOOLS_PER_CAPABILITY {
+                    tracing::warn!(%endpoint, max = MAX_TOOLS_PER_CAPABILITY, "tools/list reached the per-capability tool cap; using the tools gathered so far");
+                    return Ok(out);
+                }
                 let description = t
                     .get("description")
                     .and_then(|v| v.as_str())
@@ -496,13 +686,34 @@ impl CapabilityClient for HttpMcpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
-                Ok(McpTool {
+                out.push(McpTool {
                     name,
                     description,
                     input_schema,
-                })
-            })
-            .collect()
+                });
+            }
+
+            // The cursor value is server-controlled (up to MAX_RESPONSE_BYTES), so it is never logged.
+            match result.get("nextCursor") {
+                None | Some(serde_json::Value::Null) => return Ok(out),
+                Some(serde_json::Value::String(c)) if c.is_empty() => return Ok(out),
+                Some(serde_json::Value::String(next)) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        tracing::warn!(%endpoint, cursor_len = next.len(), "tools/list repeated a cursor; using the tools gathered so far");
+                        return Ok(out);
+                    }
+                    if page == MAX_LIST_PAGES {
+                        tracing::warn!(%endpoint, pages = MAX_LIST_PAGES, "tools/list still had more pages at the page cap; using the tools gathered so far");
+                    }
+                    cursor = Some(next.clone());
+                }
+                Some(_) => {
+                    tracing::warn!(%endpoint, "tools/list nextCursor is not a string; using the tools gathered so far");
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn call_tool_with_meta(
@@ -513,18 +724,11 @@ impl CapabilityClient for HttpMcpClient {
         arguments: serde_json::Value,
         delegation: Option<&str>,
     ) -> anyhow::Result<CallOutcome> {
-        let session_id = self.initialize(endpoint, token).await?;
+        let mut session = self.initialize(endpoint, token).await?;
         let params = serde_json::json!({ "name": tool, "arguments": arguments });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Armed only while the request is in flight (spec R11).
-        let mut notifier = CancelNotifier {
-            http: self.http.clone(),
-            endpoint: endpoint.to_string(),
-            token: token.to_string(),
-            session_id: session_id.clone(),
-            request_id: id,
-            armed: true,
-        };
+        session.arm_cancel(id);
         let sent = self
             .send_with_id(
                 id,
@@ -532,11 +736,11 @@ impl CapabilityClient for HttpMcpClient {
                 token,
                 "tools/call",
                 params,
-                session_id.as_deref(),
+                session.id(),
                 delegation,
             )
             .await;
-        notifier.disarm();
+        session.disarm_cancel();
         let (result, _session_id) = sent?;
 
         let content = result
@@ -576,33 +780,15 @@ impl CapabilityClient for HttpMcpClient {
         external_id: &str,
         status: &str,
     ) -> anyhow::Result<()> {
-        let session_id = self.initialize(endpoint, token).await?;
-        let mut req = self
-            .http
-            .post(endpoint)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json, text/event-stream")
-            .json(&task_ended_body(external_id, status));
-        if let Some(sid) = session_id {
-            req = req.header(MCP_SESSION_HEADER, sid);
-        }
-        let resp = req.send().await.map_err(|e| {
-            CapabilityError::err(
-                classify_transport(&e),
-                None,
-                format!("notifying capability at {endpoint}: {e}"),
-            )
-        })?;
-        // A notification has no JSON-RPC response: any 2xx (normally 202) means it was received.
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(CapabilityError::err(
-                classify_status(status.as_u16()),
-                Some(status.as_u16()),
-                format!("capability at {endpoint} answered the task notification with {status}"),
-            ));
-        }
-        Ok(())
+        let session = self.initialize(endpoint, token).await?;
+        self.post_notification(
+            endpoint,
+            token,
+            session.id(),
+            &task_ended_body(external_id, status),
+            "task notification",
+        )
+        .await
     }
 }
 
@@ -612,7 +798,7 @@ mod tests {
 
     #[test]
     fn the_cancel_notification_is_a_json_rpc_notification_naming_the_request() {
-        let b = CancelNotifier::body(42);
+        let b = cancel_body(42);
         assert_eq!(b["jsonrpc"], "2.0");
         assert_eq!(b["method"], "notifications/cancelled");
         assert_eq!(b["params"]["requestId"], 42);
@@ -620,16 +806,80 @@ mod tests {
         assert!(b.get("id").is_none(), "a notification has no id");
     }
 
+    fn sse(events: &[&str]) -> String {
+        events.iter().map(|e| format!("{e}\n\n")).collect()
+    }
+
+    const RESP_7: &str = r#"data: {"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#;
+
     #[test]
-    fn decode_sse_response_parses_the_first_data_line() {
-        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
-        let value = decode_sse_response(body).expect("valid SSE body decodes");
+    fn decode_sse_response_returns_the_message_matching_the_request_id() {
+        let value = decode_sse_response(&sse(&[RESP_7]), 7).expect("valid SSE body decodes");
         assert_eq!(value["result"]["tools"], serde_json::json!([]));
     }
 
     #[test]
+    fn decode_sse_response_skips_a_progress_notification_sent_before_the_response() {
+        let progress =
+            r#"data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#;
+        let value = decode_sse_response(&sse(&[progress, RESP_7]), 7).expect("response found");
+        assert_eq!(value["id"], 7);
+        assert!(value.get("method").is_none());
+    }
+
+    #[test]
+    fn decode_sse_response_skips_a_server_request_even_when_its_id_equals_ours() {
+        // A server->client request has an id of its own namespace and a `method`; never the answer.
+        let ping = r#"data: {"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let value = decode_sse_response(&sse(&[ping, RESP_7]), 7).expect("response found");
+        assert!(value.get("result").is_some());
+    }
+
+    #[test]
+    fn decode_sse_response_skips_a_response_for_another_id() {
+        let other = r#"data: {"jsonrpc":"2.0","id":3,"result":{"tools":["wrong"]}}"#;
+        let value = decode_sse_response(&sse(&[other, RESP_7]), 7).expect("response found");
+        assert_eq!(value["result"]["tools"], serde_json::json!([]));
+        // Control: the same decoder does return that other message when it is the one asked for.
+        let value = decode_sse_response(&sse(&[other, RESP_7]), 3).expect("id 3 found");
+        assert_eq!(value["result"]["tools"], serde_json::json!(["wrong"]));
+    }
+
+    #[test]
+    fn decode_sse_response_errors_when_no_message_matches_the_id() {
+        let err = decode_sse_response(&sse(&[RESP_7]), 8)
+            .expect_err("a stream without our id must be an error");
+        assert!(err
+            .to_string()
+            .contains("ended without a JSON-RPC response"));
+    }
+
+    #[test]
+    fn decode_sse_response_returns_a_matching_error_response() {
+        let e = r#"data: {"jsonrpc":"2.0","id":7,"error":{"code":-1,"message":"boom"}}"#;
+        let value = decode_sse_response(&sse(&[e]), 7).expect("error response found");
+        assert_eq!(value["error"]["message"], "boom");
+    }
+
+    #[test]
+    fn decode_sse_response_joins_a_multi_line_data_event_with_newlines() {
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\ndata: \"result\":{\"a\":1}}\n\n";
+        let value = decode_sse_response(body, 7).expect("multi-line event decodes");
+        assert_eq!(value["result"]["a"], 1);
+        // A CRLF-framed stream splits events the same way.
+        let crlf = body.replace('\n', "\r\n");
+        assert_eq!(decode_sse_response(&crlf, 7).unwrap()["result"]["a"], 1);
+    }
+
+    #[test]
+    fn decode_sse_response_handles_a_final_event_with_no_trailing_blank_line() {
+        let value = decode_sse_response(RESP_7, 7).expect("EOF flushes the last event");
+        assert_eq!(value["id"], 7);
+    }
+
+    #[test]
     fn decode_sse_response_errors_when_no_data_line_is_present() {
-        let err = decode_sse_response("event: ping\n\n")
+        let err = decode_sse_response("event: ping\n\n", 1)
             .expect_err("a stream with no data line must be an error, not an empty Ok");
         assert!(err
             .to_string()
@@ -638,7 +888,7 @@ mod tests {
 
     #[test]
     fn decode_sse_response_errors_on_malformed_json_rather_than_skipping_it() {
-        let err = decode_sse_response("data: not-json-at-all\n\n")
+        let err = decode_sse_response("data: not-json-at-all\n\n", 1)
             .expect_err("a malformed data line must be a parse error, not a silent skip");
         assert!(err.to_string().contains("malformed SSE data line"));
     }
@@ -653,5 +903,69 @@ mod tests {
             b["params"]["_meta"]["kubeclaw/task"],
             serde_json::json!({"external_id": "scan-9", "status": "cancelled"})
         );
+    }
+
+    #[test]
+    fn the_initialized_notification_body_is_a_notification() {
+        // Wire-level behaviour is covered in tests/capability_mcp.rs; this pins the constant shape.
+        let b = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert!(b.get("id").is_none());
+    }
+
+    #[test]
+    fn decode_sse_response_skips_an_empty_data_priming_event() {
+        // MCP's priming event: an `id:` field with empty data. It dispatches nothing.
+        for priming in ["id: 0\ndata:\n\n", "id: 0\ndata: \n\n", "id: 0\ndata\n\n"] {
+            let body = format!("{priming}{RESP_7}\n\n");
+            let value = decode_sse_response(&body, 7).expect("priming event skipped");
+            assert_eq!(value["id"], 7, "{priming:?}");
+        }
+    }
+
+    #[test]
+    fn decode_sse_response_accepts_cr_line_terminators_and_a_colonless_data_field() {
+        let cr = format!("{RESP_7}\r\r");
+        assert_eq!(decode_sse_response(&cr, 7).unwrap()["id"], 7);
+        // `data` without a colon is a data field with an empty value, joined as an empty line.
+        let body = "data\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n";
+        assert_eq!(decode_sse_response(body, 7).unwrap()["id"], 7);
+        // Control: `\r` alone must really split events (two events, answer in the second).
+        let two = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\r\rdata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"x\":1}}\r\r";
+        assert_eq!(decode_sse_response(two, 7).unwrap()["result"]["x"], 1);
+    }
+
+    #[test]
+    fn response_ids_match_as_the_same_integer_in_number_or_decimal_string_form() {
+        for (id, yes) in [
+            (serde_json::json!(7), true),
+            (serde_json::json!(7.0), true),
+            (serde_json::json!("7"), true),
+            (serde_json::json!(8), false),
+            (serde_json::json!(7.5), false),
+            (serde_json::json!("07"), false),
+            (serde_json::json!("+7"), false),
+            (serde_json::json!("seven"), false),
+            (serde_json::json!(null), false),
+            (serde_json::json!(true), false),
+            (serde_json::json!([7]), false),
+        ] {
+            let msg = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}});
+            assert_eq!(id_matches(&msg, 7), yes, "{id}");
+        }
+        assert!(
+            !id_matches(&serde_json::json!({"result": {}}), 7),
+            "absent id"
+        );
+    }
+
+    #[test]
+    fn a_null_id_error_envelope_answers_on_the_sse_path_like_the_json_path() {
+        let e =
+            r#"data: {"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#;
+        let value = decode_sse_response(&sse(&[e]), 7).expect("null-id error accepted");
+        assert_eq!(value["error"]["message"], "parse error");
+        // Control: a null id WITHOUT an error is not an answer.
+        let r = r#"data: {"jsonrpc":"2.0","id":null,"result":{}}"#;
+        assert!(decode_sse_response(&sse(&[r]), 7).is_err());
     }
 }

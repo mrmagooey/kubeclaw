@@ -112,6 +112,37 @@ fn the_registry_addon_digest_ref_pulls_and_runs_a_pod() -> Result<()> {
 }
 
 #[cfg(test)]
+mod is_transient_pg_connect_error_tests {
+    use crate::support::is_transient_pg_connect_error;
+
+    // Pure, no cluster. Owned here for the same reason as the tag tests.
+    #[test]
+    fn retries_connection_refused_and_timeouts() {
+        let refused = "Error: connecting to Postgres\n\nCaused by:\n    error communicating with database: Connection refused (os error 111)";
+        let timeout = "Error: connecting to Postgres\n\nCaused by:\n    pool timed out while waiting for an open connection";
+        assert!(is_transient_pg_connect_error(refused));
+        assert!(is_transient_pg_connect_error(timeout));
+    }
+
+    #[test]
+    fn does_not_retry_other_errors() {
+        // Positive control above proves the probe can see a transient error.
+        assert!(!is_transient_pg_connect_error(
+            "error: unexpected argument '--bogus' found"
+        ));
+        assert!(!is_transient_pg_connect_error(
+            "Error: duplicate key value violates unique constraint \"principal_username_key\""
+        ));
+        // A connect failure that is NOT a network one (bad password) fails fast.
+        assert!(!is_transient_pg_connect_error(
+            "Error: connecting to Postgres\n\nCaused by:\n    password authentication failed for user \"kubeclaw\""
+        ));
+        // Network-ish text outside the connect step is not this race.
+        assert!(!is_transient_pg_connect_error("Error: tool call timed out"));
+    }
+}
+
+#[cfg(test)]
 mod validate_registry_tag_tests {
     use crate::support::validate_registry_tag;
 
