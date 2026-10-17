@@ -35,7 +35,7 @@ Config (env):
 | `KUBECLAW_CAPABILITY_NAME` | yes | – | the expected `aud` (the registered capability name) |
 | `UPSTREAM_URL` | no | `http://127.0.0.1:9090/mcp` | where `/mcp` is forwarded |
 | `UPSTREAM_TOKEN_FILE` | yes | – | file holding the upstream bearer |
-| `PROXY_TIMEOUT_SECS` | no | `30` | per upstream request (connect + full response) |
+| `PROXY_TIMEOUT_SECS` | no | `30` | connect timeout and maximum idle gap between response chunks (a stalled upstream fails the call; a long, steadily streaming response is not cut) |
 | `KUBECLAW_HTTP_BIND` | no | `0.0.0.0:8080` | listen address |
 
 Behaviour:

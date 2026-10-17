@@ -3,18 +3,25 @@
 use crate::credential::read_upstream_token;
 use crate::headers::{downstream_response_headers, upstream_request_headers};
 use axum::{
-    body::{Body, Bytes},
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, Method, StatusCode},
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
 };
+use futures_util::TryStreamExt;
 use kubeclaw_broker::VerifyingKeyRing;
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::RwLock;
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, RwLock};
 
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// Minimum gap between failure-triggered key refreshes (garbage tokens must not hammer the broker).
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -58,12 +65,16 @@ pub struct ProxyState {
     cfg: ProxyConfig,
     http: reqwest::Client,
     keys: RwLock<Option<VerifyingKeyRing>>,
+    /// When the last failure-triggered refresh was attempted; held across the fetch (singleflight).
+    last_refresh: Mutex<Option<Instant>>,
 }
 
 impl ProxyState {
     pub fn new(cfg: ProxyConfig) -> Arc<ProxyState> {
         let http = reqwest::Client::builder()
-            .timeout(cfg.timeout)
+            // Not `.timeout`: that bounds the whole response and would cut long SSE streams.
+            .connect_timeout(cfg.timeout)
+            .read_timeout(cfg.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
@@ -71,6 +82,7 @@ impl ProxyState {
             cfg,
             http,
             keys: RwLock::new(None),
+            last_refresh: Mutex::new(None),
         })
     }
 
@@ -82,6 +94,7 @@ impl ProxyState {
         let resp = self
             .http
             .get(format!("{}/keys", self.cfg.broker_url))
+            .timeout(Duration::from_secs(5))
             .send()
             .await?
             .error_for_status()?;
@@ -97,8 +110,14 @@ impl ProxyState {
                 return Ok(());
             }
         }
-        if let Ok(fresh) = self.fetch_keys().await {
-            *self.keys.write().await = Some(fresh);
+        {
+            let mut last = self.last_refresh.lock().await;
+            if last.is_none_or(|t| t.elapsed() >= MIN_REFRESH_INTERVAL) {
+                *last = Some(Instant::now());
+                if let Ok(fresh) = self.fetch_keys().await {
+                    *self.keys.write().await = Some(fresh);
+                }
+            }
         }
         match self.keys.read().await.as_ref() {
             Some(k) => k
@@ -142,12 +161,9 @@ async fn healthz(State(s): State<Arc<ProxyState>>) -> Response {
     }
 }
 
-async fn mcp(
-    State(s): State<Arc<ProxyState>>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn mcp(State(s): State<Arc<ProxyState>>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let (method, headers) = (parts.method, parts.headers);
     let Some(token) = bearer_token(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -164,7 +180,18 @@ async fn mcp(
     }
     let upstream_token = match read_upstream_token(&s.cfg.upstream_token_file) {
         Ok(t) => t,
-        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "upstream credential unavailable");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream credential unavailable",
+            )
+                .into_response();
+        }
+    };
+    // Read the body only after authentication, so unauthenticated callers cannot make us buffer 4 MiB.
+    let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     };
     let resp = s
         .http
@@ -182,7 +209,9 @@ async fn mcp(
     };
     let status = resp.status();
     let resp_headers = downstream_response_headers(resp.headers());
-    let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
+    let mut out = Response::new(Body::from_stream(resp.bytes_stream().inspect_err(|e| {
+        tracing::warn!(error = %e, "upstream body stream failed mid-response");
+    })));
     *out.status_mut() = status;
     *out.headers_mut() = resp_headers;
     out
@@ -191,8 +220,9 @@ async fn mcp(
 pub fn router(state: Arc<ProxyState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        // MCP streamable HTTP uses exactly GET (SSE), POST (messages) and DELETE (end session).
+        // The 4 MiB cap is enforced in the handler, after authentication.
         .route("/mcp", get(mcp).post(mcp).delete(mcp))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
 }
 
@@ -208,6 +238,7 @@ pub async fn serve(cfg: ProxyConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use kubeclaw_broker::KeyRing;
     use std::future::IntoFuture;
     use wiremock::matchers::{header, method, path};
@@ -233,6 +264,16 @@ mod tests {
     }
 
     async fn harness(broker: &str, upstream: &str, write_token: bool, load: bool) -> Harness {
+        harness_t(broker, upstream, write_token, load, Duration::from_secs(5)).await
+    }
+
+    async fn harness_t(
+        broker: &str,
+        upstream: &str,
+        write_token: bool,
+        load: bool,
+        timeout: Duration,
+    ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("up-token");
         if write_token {
@@ -243,7 +284,7 @@ mod tests {
             capability_name: AUD.into(),
             upstream_url: upstream.into(),
             upstream_token_file: token_file.clone(),
-            timeout: Duration::from_secs(5),
+            timeout,
             bind: "127.0.0.1:0".into(),
         });
         if load {
@@ -367,7 +408,7 @@ mod tests {
             .unwrap();
         let (code, body) = status_with(&h, &t).await;
         assert_eq!(code, 503, "{body}");
-        assert!(body.contains("upstream token file unreadable"));
+        assert_eq!(body, "upstream credential unavailable");
     }
 
     #[tokio::test]
@@ -414,7 +455,7 @@ mod tests {
         let t = mint(&ring, AUD, Duration::from_secs(60));
         let (code, body) = status_with(&h, &t).await;
         assert_eq!(code, 503);
-        assert!(body.starts_with("upstream token file unreadable"));
+        assert_eq!(body, "upstream credential unavailable");
         assert!(!body.contains(&t));
     }
 
@@ -462,8 +503,131 @@ mod tests {
         assert_eq!(r.headers()["mcp-session-id"], "s2");
         assert!(r.headers().get("set-cookie").is_none());
         assert_eq!(r.text().await.unwrap(), "hello");
+
         // Rotation takes effect without restart.
         std::fs::write(&h.token_file, "rotated").unwrap();
+        up.reset().await;
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer rotated"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&up)
+            .await;
+        let r = post(&h, Some(&format!("Bearer {t}"))).await;
+        assert_eq!(r.status(), 200);
+    }
+
+    /// Upstream emitting `n` chunks `gap` apart; if `stall`, then hangs after the first chunk.
+    async fn slow_upstream(n: usize, gap: Duration, stall: bool) -> String {
+        use futures_util::stream::unfold;
+        let app = Router::new().route(
+            "/mcp",
+            axum::routing::post(move || async move {
+                let st = unfold(0usize, move |i| async move {
+                    if i >= n {
+                        return None;
+                    }
+                    if i > 0 {
+                        tokio::time::sleep(if stall { Duration::from_secs(30) } else { gap }).await;
+                    }
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from(format!("c{i};"))),
+                        i + 1,
+                    ))
+                });
+                Body::from_stream(st)
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        tokio::spawn(axum::serve(l, app).into_future());
+        url
+    }
+
+    #[tokio::test]
+    async fn steady_stream_longer_than_timeout_is_not_cut() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let up = slow_upstream(3, Duration::from_secs(1), false).await;
+        let h = harness_t(&broker.uri(), &up, true, true, Duration::from_secs(2)).await;
+        let t = mint(&ring, AUD, Duration::from_secs(60));
+        let (code, body) = status_with(&h, &t).await;
+        assert_eq!((code, body.as_str()), (200, "c0;c1;c2;"));
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_ends_with_an_error() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let up = slow_upstream(2, Duration::from_secs(1), true).await;
+        let h = harness_t(&broker.uri(), &up, true, true, Duration::from_secs(1)).await;
+        let t = mint(&ring, AUD, Duration::from_secs(60));
+        let r = post(&h, Some(&format!("Bearer {t}"))).await;
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.text().await.is_err(),
+            "truncated stream must surface as an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn key_refresh_is_throttled_under_garbage_load() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let h = harness(&broker.uri(), DEAD, true, true).await;
+        let foreign = KeyRing::generate("kx");
+        let t = mint(&foreign, AUD, Duration::from_secs(60));
+        let h = Arc::new(h);
+        let mut js = vec![];
+        for _ in 0..20 {
+            let (h, t) = (h.clone(), t.clone());
+            js.push(tokio::spawn(async move { status_with(&h, &t).await.0 }));
+        }
+        for j in js {
+            assert_eq!(j.await.unwrap(), 401);
+        }
+        let fetches = broker.received_requests().await.unwrap().len();
+        assert!(
+            fetches <= 2,
+            "initial load + at most one refresh, got {fetches}"
+        );
+    }
+
+    #[tokio::test]
+    async fn over_limit_body_unauthenticated_is_401_not_413() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let h = harness(&broker.uri(), DEAD, true, true).await;
+        let r = reqwest::Client::new()
+            .post(format!("{}/mcp", h.base))
+            .body(vec![b'a'; BODY_LIMIT + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let target = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+        let up = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", format!("{}/x", target.uri())),
+            )
+            .mount(&up)
+            .await;
+        let h = harness(&broker.uri(), &format!("{}/mcp", up.uri()), true, true).await;
+        let t = mint(&ring, AUD, Duration::from_secs(60));
+        let r = post(&h, Some(&format!("Bearer {t}"))).await;
+        assert_eq!(r.status(), 302);
     }
 
     #[tokio::test]
