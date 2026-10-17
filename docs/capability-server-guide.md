@@ -101,7 +101,7 @@ The failure policy is fixed per hook kind. You cannot change it, because the man
 
 ## 7. Health
 
-The coordinator probes you about every 30 s with `initialize` and `tools/list`, and three consecutive failures hide your tools.
+The coordinator probes you about every 30 s with `initialize`, `notifications/initialized` and `tools/list` (every page), and three consecutive failures hide your tools.
 Keep both methods static (off your backend). Details: [health probes](capability-author-guide.md#health-probes).
 
 ## 8. Deploy and register

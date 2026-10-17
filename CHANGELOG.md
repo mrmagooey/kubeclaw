@@ -39,3 +39,15 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
   coordinator and from same-namespace pods labelled `kubeclaw.io/postgres-client: "true"` (operator and seed pods), and the platform Postgres image is pinned by digest. The coordinator, broker and Postgres pods now run with
   `runAsNonRoot`, a read-only root filesystem, no privilege escalation, all capabilities dropped and the `RuntimeDefault`
   seccomp profile. The broker's 8443 port is renamed `https` to `http` (the listener is plain HTTP).
+- **MCP client lifecycle (T1).** The coordinator now sends `notifications/initialized` after `initialize` on every operation (list,
+  call, hook, probe, task-ended) and a best-effort session `DELETE` at the end. An HTTP refusal of the notification is logged and the
+  operation continues; a transport failure fails it. Plain-JSON answers are matched by JSON-RPC id (a mismatch is refused).
+- **`tools/list` pagination (T2).** The coordinator follows `nextCursor` (at most 20 pages, 4 s after the first page, 1000 tools per
+  capability). A tool without a `name` is skipped with a warning. A tool whose `<capability>__<tool>` name is not `^[a-zA-Z0-9_-]{1,64}$`,
+  or a duplicate name, is hidden from the turn and gateway `/mcp` tool listings.
+- **Argument validation (T3).** Model-produced arguments are validated against the tool's `inputSchema` before dispatch; a violation
+  is a retryable tool error. `format` is annotation-only; built-in tools and `/mcp` calls are not checked; a schema that does not
+  compile is not enforced.
+- **Capability author docs (T5).** New `docs/capability-server-guide.md`; the identity token claims table now has a pinned test
+  vector. The reference `capability-echo` is a strict MCP server that paginates 3 tools per page; `capability-summarise` and
+  `capability-external` answer `notifications/*` with 202 and an empty body.

@@ -2247,8 +2247,8 @@ kubeclaw-admin registry get capability --name docs_index --token "$T" # the same
             "last_ok_at": "2026-10-08T13:58:03Z", "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused" }
 ```
 
-**What feeds it.** A background prober sends every registered capability an `initialize` followed by a `tools/list` about every
-30 s (24-36 s, jittered; at most 8 at once, 5 s timeout each) carrying an identity token whose subject is `kubeclaw-probe` and
+**What feeds it.** A background prober sends every registered capability an `initialize`, a `notifications/initialized` and a paginated `tools/list` (pages after the first bounded by the 4 s listing deadline; a partial listing counts as healthy) about every
+30 s (24-36 s, jittered; at most 8 at once, 5 s bound for the whole probe) carrying an identity token whose subject is `kubeclaw-probe` and
 whose `purpose` is `probe` (the capability must accept it: purpose=probe tokens are not real users, see the author guide).
 Real traffic adds evidence for free, and what counts depends on whether the request carried user input. A turn's tool listing
 and the `/mcp` listing count any transport-level failure (refused, DNS, TLS, timeout, 5xx, an invalid MCP response). A tool call
@@ -2301,7 +2301,7 @@ calls, so a namespace that lacks the `kubeclaw.io/capability-namespace=true` lab
 
 Limits to know (PROJECT-STATE risks): recovery is prober-bound, up to about 36 s (risk 227); the admin view can lag memory by up
 to 60 s for the timestamps, and a few races self-correct on the next probe (risk 228); the prober assumes ONE coordinator replica
-(risk 229); probing costs a capable one `initialize` + `tools/list` per ~30 s, and the seed-fixture path can leave stale state
+(risk 229); probing costs a capability `initialize` + `notifications/initialized` + one `tools/list` per page per ~30 s, and the seed-fixture path can leave stale state
 (risk 230); "reachable" is not "usable" (risk 231); health is the coordinator's own view, with no metrics export (risk 232).
 The cadence constants are not configurable; an environment variable can be added later compatibly.
 

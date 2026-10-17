@@ -62,7 +62,7 @@ non-empty. It is not sent on `initialize` or `tools/list`.
 workload), and a prompt injection can steer them. The coordinator checks them against the `inputSchema` you list before
 dialling you, and returns a tool error instead of calling you when they do not match. It checks only the schema, with no
 network `$ref` resolution (a schema it cannot compile is not enforced), so still validate semantics yourself: paths,
-identifiers, ranges, and whether this user may touch this object. Arguments arriving via the workload gateway (`/mcp`) are not schema-checked by the coordinator.
+identifiers, ranges, and whether this user may touch this object. Arguments arriving via the workload gateway (`/mcp`) are not schema-checked by the coordinator. A call the schema refuses never reaches you but still spends the user's tool-invocation quota, which rate-limits a model looping on bad arguments.
 
 **Where the gateway URL comes from.** A capability Deployment is NOT given
 `ANTHROPIC_BASE_URL` (only tool Jobs are). The operator must supply the gateway
@@ -306,7 +306,7 @@ is the operator-supplied broker route to the workload gateway (for example
 reads the route from its own configuration; see "Where the gateway URL comes
 from" in section 2. Present the token in
 `x-kubeclaw-delegation` (or `x-api-key`). The endpoint is stateless: `POST`
-only (`GET` is 405), one JSON-RPC object per request, no session ids.
+only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session ids.
 
 - Methods: `initialize`, `ping`, `notifications/*` (202), `tools/list`,
   `tools/call`. Anything else is a JSON-RPC `-32601`.
@@ -1083,7 +1083,8 @@ NetworkPolicy's broker egress allows it. Do not skip the check because the calle
 
 ### Health probes
 
-The coordinator probes every registered capability about every 30 s: one `initialize` followed by one `tools/list` (more pages if you return a `nextCursor`), and no
+The coordinator probes every registered capability about every 30 s: `initialize`, `notifications/initialized` and a paginated `tools/list` (one request per page; pages after the first
+are bounded by the 4 s listing deadline, and a partial listing counts as healthy), all within the 5 s probe bound, and no
 `tools/call` ever, with a bearer identity token like any other, except that its `sub` is the reserved string
 `kubeclaw-probe` and it carries `purpose` = `probe` (read `purpose` from the verified token if you want to tell probes from
 users, for example `if claims.purpose == "probe" { skip_metering(); }`; `channel_instance` and `conversation_ref` are also
@@ -1159,7 +1160,7 @@ thing.)
   every later request of that session.
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
 - **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
-  `notifications/initialized`, then exactly one request, then a best-effort `DELETE` of the session (2 s timeout, answer ignored,
+  `notifications/initialized`, then the operation's request (a probe or listing sends one `tools/list` per page, see "Health probes"), then a best-effort `DELETE` of the session (2 s timeout, answer ignored,
   sent only if you issued an `Mcp-Session-Id`; a `405` is fine).
 - **Be stateless across calls.** Nothing is reused between operations: keep no state in an MCP session, and expect many short
   sessions. An HTTP refusal of `notifications/initialized` is logged and the operation continues. A transport failure on it fails

@@ -197,6 +197,7 @@ fn health_probe_and_credential_notes_are_documented() {
         "off your backend", "static or cached copy", "flaps",
         "Wire-protocol backends are outside this path", "own Secret", "neither stamps nor audits",
         "provenance field only", "risk 211",
+        "a paginated `tools/list`", "a partial listing counts as healthy", "`GET` and `DELETE` are 405",
     ]);
 }
 
