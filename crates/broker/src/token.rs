@@ -3856,7 +3856,6 @@ mod tests {
             assert!(vr.verify_secret_admin(&t).is_err(), "jti {jti:?}");
         }
     }
-    
 
     // ---- the identity token's wire format as documented (docs/capability-author-guide.md, section 5b) ----
 
@@ -3881,7 +3880,7 @@ mod tests {
             .filter_map(|l| {
                 let cells: Vec<&str> = l.split('|').map(str::trim).collect();
                 let name = cells.get(1)?.strip_prefix('`')?.strip_suffix('`')?;
-                Some((name.to_string(), cells.get(3)? .starts_with("yes")))
+                Some((name.to_string(), cells.get(3)?.starts_with("yes")))
             })
             .collect()
     }
@@ -3939,11 +3938,21 @@ mod tests {
         assert!(all.len() > required.len());
 
         let doc = documented_claims();
-        let doc_all: std::collections::BTreeSet<String> = doc.iter().map(|(n, _)| n.clone()).collect();
-        let doc_required: std::collections::BTreeSet<String> =
-            doc.iter().filter(|(_, r)| *r).map(|(n, _)| n.clone()).collect();
-        assert_eq!(doc_all, all, "the guide's claim table drifted from IdentityTokenClaims");
-        assert_eq!(doc_required, required, "the guide's required/optional column drifted");
+        let doc_all: std::collections::BTreeSet<String> =
+            doc.iter().map(|(n, _)| n.clone()).collect();
+        let doc_required: std::collections::BTreeSet<String> = doc
+            .iter()
+            .filter(|(_, r)| *r)
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert_eq!(
+            doc_all, all,
+            "the guide's claim table drifted from IdentityTokenClaims"
+        );
+        assert_eq!(
+            doc_required, required,
+            "the guide's required/optional column drifted"
+        );
         // The post-verification Rust field name is not a wire claim.
         assert!(!doc_all.contains("principal"));
         assert!(!doc_all.contains("iat") && !doc_all.contains("nbf"));
@@ -3965,9 +3974,13 @@ mod tests {
             "the documented public key is not the documented seed's"
         );
 
-        let ring: VerifyingKeyRing =
-            serde_json::from_value(serde_json::json!({ "verifying_keys": { kid.clone(): public } })).unwrap();
-        let verified = ring.verify_identity(&token, "echo").expect("the documented token must verify");
+        let ring: VerifyingKeyRing = serde_json::from_value(
+            serde_json::json!({ "verifying_keys": { kid.clone(): public } }),
+        )
+        .unwrap();
+        let verified = ring
+            .verify_identity(&token, "echo")
+            .expect("the documented token must verify");
         assert_eq!(verified.principal, "0b0e5a52-9c5e-4c0e-8a53-6f3c2f1d7a11");
         assert_eq!(verified.channel_instance, "web-1");
         assert_eq!(verified.conversation_ref, "conv-42");
@@ -3975,7 +3988,10 @@ mod tests {
         assert_eq!(verified.channel_trust.as_deref(), Some("verified"));
         assert_eq!(verified.username.as_deref(), Some("alice"));
         assert_eq!(verified.email, Some(Some("alice@example.com".to_string())));
-        assert_eq!(verified.groups, Some(vec![GroupClaim::new("staff", "local")]));
+        assert_eq!(
+            verified.groups,
+            Some(vec![GroupClaim::new("staff", "local")])
+        );
         assert_eq!(verified.purpose, None);
 
         // Negative controls prove the verifier is actually looking: wrong audience, tampered payload.
@@ -3987,12 +4003,23 @@ mod tests {
         // The documented claims JSON is the token's payload, and signing it with the documented seed gives the
         // documented token byte for byte (Ed25519 is deterministic).
         let documented: serde_json::Value = serde_json::from_str(&vector_field("claims")).unwrap();
-        let payload: serde_json::Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(documented, payload);
-        let header: serde_json::Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap()).unwrap()).unwrap();
-        assert_eq!(header, serde_json::from_str::<serde_json::Value>(&vector_field("header")).unwrap());
+        let header: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            header,
+            serde_json::from_str::<serde_json::Value>(&vector_field("header")).unwrap()
+        );
         let ring = KeyRing::from_json(
             &serde_json::json!({
                 "active_kid": kid,

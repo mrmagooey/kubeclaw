@@ -71,8 +71,9 @@ who may reach `capability:<your name>`. Authority: architecture spec section 6.3
 
 The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override.
 
-- **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, or an
-  over-size payload, fails the turn. If an audio attachment arrives and no capability serves `on_attachment` at all, the turn
+- **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, a failure to mint your identity or delegation token, or an
+  over-size payload, fails the turn (a fail-open hook with a mint failure is skipped). A capability the principal may not reach is
+  skipped silently, whatever the hook kind. If an audio attachment arrives and no authorized capability serves `on_attachment`, the turn
   fails with a transcription-unavailable error.
 - **Injected content** is added to that turn's prompt as one user-role message per capability that returned content. It is not
   stored in the conversation, so the next turn does not see it unless the hook returns it again. Annotations on hook results are ignored.

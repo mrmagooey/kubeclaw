@@ -388,7 +388,7 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   returns JSON `{"verifying_keys": {"<kid>": "<base64url Ed25519 public key,
   no padding>"}}`. Fetch it at startup and cache it. The request is plain HTTP and nothing authenticates the
   answer, so the integrity of the key set rests on the network: the mesh mTLS or NetworkPolicy that protects the
-  path to the broker is the real control until broker TLS exists (PROJECT-STATE risk 212). Anyone who can spoof the
+  path to the broker is the real control. This is plain-HTTP in-cluster traffic, see PROJECT-STATE risk 212. Anyone who can spoof the
   broker Service can hand you keys of their own.
 - **Token.** A JWT signed with EdDSA whose header names the `kid`. Verify
   the signature against that key, that it has not expired (no clock-skew
@@ -419,7 +419,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 | `sub` | string | yes | The charged principal's UUID. Health probes use the reserved string `kubeclaw-probe`, which is not a UUID. |
 | `channel_instance` | string | yes | The channel instance of the turn; empty in service mode. |
 | `conversation_ref` | string | yes | The channel's reference for the conversation; empty in service mode. |
-| `exp` | integer | yes | Expiry, in seconds since the Unix epoch. Reject at or after it, with no leeway. |
+| `exp` | integer | yes | Expiry, in seconds since the Unix epoch. Reject once the current time is later than it (no leeway). |
 | `channel_verified` | boolean | no | See section 5c. |
 | `channel_trust` | string | no | See section 5c. |
 | `username` | string | no | See section 5c. |
@@ -1163,8 +1163,8 @@ thing.)
 - **Tool names are checked.** The model sees `<capability>__<tool>`, and that name must match `^[a-zA-Z0-9_-]{1,64}$`. A tool
   whose qualified name does not, or that repeats an earlier name of yours, is skipped with a warning on the coordinator and the rest
   are kept. The same rule applies to the tools other capabilities see through `/mcp`.
-- **Arguments are checked against your `inputSchema`** before the call (section 2), so a call that reaches you has well-formed
-  arguments. Calls through `/mcp` are not checked.
+- **Arguments are checked against your `inputSchema`** before the call (section 2), so, unless your schema cannot be compiled (then it is not enforced), a call that reaches you has arguments
+  matching it. Calls through `/mcp` are not checked.
 - **30 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 30 s timeout
   that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). There is no
   per-capability setting. When it passes, the call fails with a timeout error. (`notifications/cancelled`, then the session `DELETE`, is sent
@@ -1192,8 +1192,8 @@ These are limits of the contract, recorded so you design around them instead of 
 - **There is no principal-lifecycle signal.** No hook or event tells a capability that a user was disabled or erased. If you keep
   per-user data (memory, an index, a workspace database), give it your own retention policy, for example a time limit or a periodic
   reconcile against the users you still serve. What KubeClaw does on `kubeclaw-admin user erase` is limited to its own data:
-  conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"). A disabled user's tokens stop
-  working, so you stop receiving their calls, but your stored data stays.
+  conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"). A disabled user's next turn is
+  refused, so new calls stop (a token already minted for an in-flight turn still reaches you until it expires), but your stored data stays.
 
 ## 6. What to expect
 
