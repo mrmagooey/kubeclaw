@@ -90,6 +90,14 @@ fn netpol_probe_expected_results_hold_on_an_enforcing_cluster() -> Result<()> {
         control_logs.contains("PASS control-coordinator-9002"),
         "{control_logs}"
     );
+    // #100: the control pod (neither kubeclaw.io/workload nor kubeclaw.io/coordinator-client) must be refused on 9000 and 9001.
+    // Asserted as PASS lines, not just the absence of FAIL: a SKIP (9002 unreachable) would otherwise slip through.
+    for name in ["denied-unlabelled-coordinator-9000", "denied-unlabelled-coordinator-9001"] {
+        assert!(
+            control_logs.lines().any(|l| l == format!("PASS {name}")),
+            "control log lacks `PASS {name}`: {control_logs}"
+        );
+    }
     assert!(!control_logs.contains("FAIL "), "{control_logs}");
     let cm = serde_json::json!({
         "apiVersion": "v1", "kind": "ConfigMap",
