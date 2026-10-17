@@ -1,6 +1,7 @@
 //! Header allowlists for the proxy. Anything not listed is dropped.
 
-use http::{header::AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use crate::credential::UpstreamToken;
+use http::{header::AUTHORIZATION, HeaderMap, HeaderName};
 
 /// Request headers forwarded upstream (lowercase).
 pub const INBOUND_ALLOW: &[&str] = &[
@@ -24,12 +25,10 @@ fn copy_allowed(src: &HeaderMap, allow: &[&'static str], out: &mut HeaderMap) {
 }
 
 /// Build the upstream request headers: allowlisted entries plus the upstream bearer.
-pub fn upstream_request_headers(incoming: &HeaderMap, upstream_token: &str) -> HeaderMap {
+pub fn upstream_request_headers(incoming: &HeaderMap, upstream: &UpstreamToken) -> HeaderMap {
     let mut out = HeaderMap::new();
     copy_allowed(incoming, INBOUND_ALLOW, &mut out);
-    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {upstream_token}")) {
-        out.insert(AUTHORIZATION, v);
-    }
+    out.insert(AUTHORIZATION, upstream.header_value().clone());
     out
 }
 
@@ -43,6 +42,14 @@ pub fn downstream_response_headers(upstream: &HeaderMap) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credential::{read_upstream_token, UpstreamToken};
+
+    fn tok(s: &str) -> UpstreamToken {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("tok");
+        std::fs::write(&p, s).unwrap();
+        read_upstream_token(&p).unwrap()
+    }
 
     #[test]
     fn only_allowlisted_headers_and_the_upstream_bearer_are_forwarded() {
@@ -67,7 +74,8 @@ mod tests {
                 v.parse().unwrap(),
             );
         }
-        let out = upstream_request_headers(&h, "up-token");
+        let tok = tok("up-token");
+        let out = upstream_request_headers(&h, &tok);
         let mut names: Vec<_> = out.keys().map(|k| k.as_str().to_string()).collect();
         names.sort();
         assert_eq!(
@@ -82,7 +90,18 @@ mod tests {
             ]
         );
         assert_eq!(out["authorization"], "Bearer up-token");
-        assert_eq!(out.get_all("authorization").iter().count(), 1);
+        let auths: Vec<_> = out.get_all("authorization").iter().collect();
+        assert_eq!(auths, ["Bearer up-token"]);
+    }
+
+    #[test]
+    fn multi_value_headers_are_all_forwarded_in_order() {
+        let mut h = http::HeaderMap::new();
+        h.append("accept", "application/json".parse().unwrap());
+        h.append("accept", "text/event-stream".parse().unwrap());
+        let out = upstream_request_headers(&h, &tok("t"));
+        let accepts: Vec<_> = out.get_all("accept").iter().collect();
+        assert_eq!(accepts, ["application/json", "text/event-stream"]);
     }
 
     #[test]
@@ -95,5 +114,6 @@ mod tests {
         let out = downstream_response_headers(&h);
         assert_eq!(out.len(), 2);
         assert_eq!(out["mcp-session-id"], "s1");
+        assert_eq!(out["content-type"], "text/event-stream");
     }
 }
