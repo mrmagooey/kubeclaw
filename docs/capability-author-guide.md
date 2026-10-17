@@ -1,6 +1,7 @@
 # Using the LLM and other capabilities from a capability or tool
 
-See also `docs/tool-author-guide.md` for tools that run as background Jobs.
+See also `docs/tool-author-guide.md` for tools that run as background Jobs. If you are writing the MCP server itself
+(the endpoint the coordinator dials), start with `docs/capability-server-guide.md`.
 
 Audience: authors of capabilities (MCP servers the coordinator dials) and tool
 images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
@@ -34,7 +35,7 @@ means nothing is declared):
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
 - `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
-  (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
+  (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
 - A tool with `uses.llm` must not declare a credential whose catalog entry
   sets a `base_url_envs` key that the gateway entry also sets (for example
   `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key.
@@ -385,22 +386,65 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
 
 - **Keys.** `GET {broker_url}/keys` (unauthenticated; the keys are public)
   returns JSON `{"verifying_keys": {"<kid>": "<base64url Ed25519 public key,
-  no padding>"}}`. Fetch it at startup and cache it.
+  no padding>"}}`. Fetch it at startup and cache it. The request is plain HTTP and nothing authenticates the
+  answer, so the integrity of the key set rests on the network: the mesh mTLS or NetworkPolicy that protects the
+  path to the broker is the real control until broker TLS exists (PROJECT-STATE risk 212). Anyone who can spoof the
+  broker Service can hand you keys of their own.
 - **Token.** A JWT signed with EdDSA whose header names the `kid`. Verify
   the signature against that key, that it has not expired (no clock-skew
   leeway), that its type claim marks it an identity token, and that `aud`
   equals your own registered capability name
   (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
-- **Claims you get:** `principal` (the charged principal's UUID; that principal's username is the
+- **Claims you get:** `sub` (the charged principal's UUID; that principal's username is the
   user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
   through `/mcp` from a service-mode caller. A token may also carry the optional principal
-  claims of section 5c.
+  claims of section 5c. `principal` is the Rust field name on `IdentityClaims` after verification; it is not a claim on the wire.
 - **Tool Jobs.** A tool Job's identity file uses `aud` = `tool:<name>`, not the bare name (see
   section 5c).
 - **Rotation.** On any verification failure (typically an unknown `kid`
   after the broker rotated keys), refresh the key set once and retry once
   before rejecting. A token that still fails against fresh keys is rejected.
+
+### Identity token claims on the wire
+
+For authors who verify the token without the Rust crate. The token is a compact JWT. The header is
+`{"typ":"JWT","alg":"EdDSA","kid":"<kid>"}`: verify with `alg` EdDSA only, and look the key up by `kid`. The payload has
+these claims. Unknown claims must be ignored, because optional claims may be added.
+
+| Claim | Type | Required | Meaning |
+|---|---|---|---|
+| `typ` | string | yes | Always `"identity"`. Reject any other value: other KubeClaw tokens are signed with the same keys. |
+| `aud` | string | yes | The one capability the token was minted for (`tool:<name>` for a tool Job). Reject any other value. |
+| `sub` | string | yes | The charged principal's UUID. Health probes use the reserved string `kubeclaw-probe`, which is not a UUID. |
+| `channel_instance` | string | yes | The channel instance of the turn; empty in service mode. |
+| `conversation_ref` | string | yes | The channel's reference for the conversation; empty in service mode. |
+| `exp` | integer | yes | Expiry, in seconds since the Unix epoch. Reject at or after it, with no leeway. |
+| `channel_verified` | boolean | no | See section 5c. |
+| `channel_trust` | string | no | See section 5c. |
+| `username` | string | no | See section 5c. |
+| `email` | string or `null` | no | See section 5c. `null` means declared and not on record. |
+| `groups` | array of `{name, source}` | no | See section 5c. |
+| `purpose` | string | no | `"probe"` on the coordinator's health probes (see "Health probes"); absent on every other token. |
+
+There is no `iat`, `nbf` or `jti`. The only time bound is `exp` (about 60 seconds for a call token), and a token is replayable until then. A claim that is absent is not the same as an empty one: see section 5c.
+
+### Pinned test vector
+
+Use this to check your verifier. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
+(2100-01-01) so the vector stays valid. Verifying the token with the public key and the audience `echo` must succeed;
+any other audience must fail. A broker unit test (`crates/broker/src/token.rs`) checks this vector and the claim table
+above against the code, so neither can drift unnoticed.
+
+```text
+seed (base64url): a3ViZWNsYXctZG9jLXRlc3QtdmVjdG9yLXNlZWQtMDE
+kid: k1
+public key (base64url): m9W-nm9SdnZ11u5U8SPVX9aE_esY7u-p7A43zl-dhA8
+audience: echo
+header: {"typ":"JWT","alg":"EdDSA","kid":"k1"}
+claims: {"typ":"identity","aud":"echo","sub":"0b0e5a52-9c5e-4c0e-8a53-6f3c2f1d7a11","channel_instance":"web-1","conversation_ref":"conv-42","exp":4102444800,"channel_verified":true,"channel_trust":"verified","username":"alice","email":"alice@example.com","groups":[{"name":"staff","source":"local"}]}
+token: eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6ImsxIn0.eyJ0eXAiOiJpZGVudGl0eSIsImF1ZCI6ImVjaG8iLCJzdWIiOiIwYjBlNWE1Mi05YzVlLTRjMGUtOGE1My02ZjNjMmYxZDdhMTEiLCJjaGFubmVsX2luc3RhbmNlIjoid2ViLTEiLCJjb252ZXJzYXRpb25fcmVmIjoiY29udi00MiIsImV4cCI6NDEwMjQ0NDgwMCwiY2hhbm5lbF92ZXJpZmllZCI6dHJ1ZSwiY2hhbm5lbF90cnVzdCI6InZlcmlmaWVkIiwidXNlcm5hbWUiOiJhbGljZSIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20iLCJncm91cHMiOlt7Im5hbWUiOiJzdGFmZiIsInNvdXJjZSI6ImxvY2FsIn1dfQ.OXqafknbSxe9eLnWIIbpN1y7wEtIwnLvO6wKHI_Vcyy7eF5uSJHE8a5GcRA7_7ZIbjabHuvBC-MfSXxoe3LIAA
+```
 
 ## 5c. Principal claims: who is the user?
 
@@ -859,6 +903,8 @@ Add a `workload` field to the manifest you `put` ([section 1](#1-declare-uses)):
 }
 ```
 
+- `image` must be digest-pinned, but it is a provenance field only. KubeClaw stores and logs it and never checks it against
+  the pod you actually run (PROJECT-STATE risk 211), so for an externally deployed capability it is informational.
 - `namespace` is a DNS-1123 label (at most 63 characters) and `service_account` a DNS-1123 subdomain (at most 253).
 - Use a **dedicated ServiceAccount** for each capability. The platform refuses a second capability that declares the same
   pair (409), but it cannot see who else runs under the account: anyone who can run a pod under it, or can
@@ -999,6 +1045,12 @@ the operator decides.
    which you get `429 exchange_rate_limited`. If a reply lacks a `broker_token` you
    expected (the operator may not have granted it yet), do not cache that reply; exchange again on your next need.
 
+**Wire-protocol backends are outside this path.** The broker injects credentials into HTTP requests only. A capability that
+talks Postgres, Redis, AMQP or any other wire protocol has no brokered credential: it keeps that password in its own Secret,
+in its own namespace. The consequences are yours to carry. The broker neither stamps nor audits those connections, KubeClaw's
+secret backends and `credential:<id>` grants do not apply to them, and rotating the password is your chart's job, not
+`kubeclaw-admin`'s.
+
 Remember: your token names ids, never keys. A leaked broker token lets its holder make the upstream calls the broker would
 make for those entries until it expires (at most 15 minutes), but it reveals no secret. Removing a grant, a manifest entry or the
 principal stops NEW tokens at once; an already-issued broker token works until its `expires_at` (the broker is stateless).
@@ -1022,8 +1074,8 @@ NetworkPolicy's broker egress allows it. Do not skip the check because the calle
 
 ### Health probes
 
-The coordinator probes every registered capability about every 30 s: one `initialize` followed by one `tools/list`, nothing
-else (never `tools/call`), with a bearer identity token like any other, except that its `sub` is the reserved string
+The coordinator probes every registered capability about every 30 s: one `initialize` followed by one `tools/list` (more pages if you return a `nextCursor`), and no
+`tools/call` ever, with a bearer identity token like any other, except that its `sub` is the reserved string
 `kubeclaw-probe` and it carries `purpose` = `probe` (read `purpose` from the verified token if you want to tell probes from
 users, for example `if claims.purpose == "probe" { skip_metering(); }`; `channel_instance` and `conversation_ref` are also
 `kubeclaw-probe`, and there are no principal claims). Verify it as
@@ -1033,6 +1085,10 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   rejects probes.
 - **Do not look the `sub` up as a principal** on `initialize` or `tools/list`: it is not a database id, and it is not a UUID.
 - **Keep both methods side-effect free, uncharged and cheap**: they run twice a minute whether or not anyone is using you.
+- **Keep `initialize` and `tools/list` off your backend.** Serve them from a static or cached copy. If either one asks the
+  database or an upstream API, a slow backend makes the probe time out, three failures hide ALL your tools from every turn, and
+  the capability flaps with the backend. Let backend slowness show up on `tools/call` instead: a timeout or a 5xx on a
+  `tools/call` is returned to the user and does not count toward the breaker.
 - **Return a 5xx only when you are genuinely unavailable.** Three consecutive failures (transport errors, timeouts, 5xx) from
   probes or tool listings mark you `unreachable`, and your tools disappear from turns until the next successful probe (at most
   about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you, and neither does a
@@ -1079,6 +1135,65 @@ verified stays exchangeable until its own expiry (at most 10 minutes with the sn
 
 A channel reaches your system only through your tools, hooks or task follow-ups, under the turn's authorization. There is
 no channel-to-capability path.
+
+## 5i. What the coordinator sends you
+
+This is the client behaviour of the coordinator's MCP client (`crates/coordinator/src/capability/mcp.rs`). Build your
+server against it, not against the whole MCP specification. (The gateway's own `/mcp` endpoint, section 5a, is a different
+thing.)
+
+- **One protocol version, no negotiation.** `initialize` sends `protocolVersion` `2025-06-18` and discards your answer. If you
+  speak a different version, you still get the same requests.
+- **Headers.** Every request carries `Authorization: Bearer <identity token>` ([section 5b](#5b-verifying-the-identity-token)) and
+  `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream. `x-kubeclaw-delegation` rides on
+  `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). If you return an `Mcp-Session-Id`, it is echoed on
+  every later request of that session.
+- **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
+- **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
+  `notifications/initialized`, then exactly one request, then a best-effort `DELETE` of the session (2 s timeout, answer ignored,
+  sent only if you issued an `Mcp-Session-Id`; a `405` is fine). Nothing is reused between operations, so your capability must be stateless across
+  calls: keep no state in an MCP session, and expect many short sessions. An HTTP refusal of `notifications/initialized` is
+  logged and the operation continues. A transport failure on it fails the operation.
+- **Responses are matched by JSON-RPC id.** In an SSE stream the coordinator takes the first message whose `id` equals the request's
+  and skips server notifications, server requests and events with empty data (a priming event is fine). Ids `7`, `7.0` and `"7"`
+  count as equal. A plain JSON answer for a different id is refused. The one exception is an error answer with `id: null`.
+- **`tools/list` is paged.** The coordinator follows `nextCursor` for up to 20 pages, then uses what it has. Pages after the first must
+  all arrive within 4 s of the start of the listing, and a failure on page two or later keeps the pages already received. A
+  cursor that is not a string, or that repeats, ends the listing. At most 1000 tools per capability are used.
+- **Tool names are checked.** The model sees `<capability>__<tool>`, and that name must match `^[a-zA-Z0-9_-]{1,64}$`. A tool
+  whose qualified name does not, or that repeats an earlier name of yours, is skipped with a warning on the coordinator and the rest
+  are kept. The same rule applies to the tools other capabilities see through `/mcp`.
+- **Arguments are checked against your `inputSchema`** before the call (section 2), so a call that reaches you has well-formed
+  arguments. Calls through `/mcp` are not checked.
+- **30 seconds per request, body included.** Every request to you (`initialize`, `tools/list` pages, `tools/call`) has a 30 s timeout
+  that covers reading the whole response body (`CAPABILITY_CALL_TIMEOUT`, `crates/coordinator/src/capability/mod.rs`). There is no
+  per-capability setting. When it passes, the call fails with a timeout error. (`notifications/cancelled`, then the session `DELETE`, is sent
+  only when the turn is cancelled or hits its own deadline while a `tools/call` is out, [section 5f](#5f-cancellation-the-turn-deadline-and-long-work).)
+  Work that can take longer than that belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
+- **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `mcp.rs`) is aborted and the call fails; base64 and JSON
+  framing count. Truncate or page your own output, and tell the model it was truncated, instead of letting the call fail.
+
+## 5j. What KubeClaw does not do for you
+
+These are limits of the contract, recorded so you design around them instead of finding them in production.
+
+- **Authorization is per capability, not per tool.** A user is granted `capability:<name>`, and that is the only resource the
+  coordinator checks, once per turn for visibility and again before each call. You cannot give some users `query` and not `execute`
+  with a KubeClaw role. Either register separate capabilities (for example `db_read` and `db_write`) and grant them separately, or
+  decide inside your capability from the identity token (`sub`, and the claims of [section 5c](#5c-principal-claims-who-is-the-user)),
+  and refuse in the tool result. (Registry tools are authorized per tool; this is about capability tools.)
+- **Tool listing carries no user claims.** The token on `tools/list` has the identity (`sub`, channel instance, conversation) and
+  nothing else: no username, email, groups or `channel_verified` (principal-claims spec, D7). You cannot show different tools to
+  different users. Every authorized user sees the same list, so refuse at call time with an `isError` result the model can read.
+- **Capability credentials are always shared.** A credential named in a capability's `credentials` is held by `svc:<capability>`, and
+  every user of the capability uses the same upstream account. Per-user credentials for capabilities are a recorded non-goal
+  (`docs/specs/2026-10-10-v2-secret-backends.md` section 1.2). Per-user upstream tokens exist only for registry tools, through
+  `user_services` (`docs/tool-author-guide.md`).
+- **There is no principal-lifecycle signal.** No hook or event tells a capability that a user was disabled or erased. If you keep
+  per-user data (memory, an index, a workspace database), give it your own retention policy, for example a time limit or a periodic
+  reconcile against the users you still serve. What KubeClaw does on `kubeclaw-admin user erase` is limited to its own data:
+  conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"). A disabled user's tokens stop
+  working, so you stop receiving their calls, but your stored data stays.
 
 ## 6. What to expect
 

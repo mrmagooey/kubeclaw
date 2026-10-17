@@ -27,7 +27,7 @@ Files and environment the Job gets, when the manifest asks for them:
 | broker capability token | file `/var/run/kubeclaw/token` (sent as the `x-kubeclaw-token` header to the broker) | `credentials` is non-empty |
 | gateway delegation (LLM) | env `ANTHROPIC_API_KEY` (plus `ANTHROPIC_BASE_URL`) for `uses.llm`; env `KUBECLAW_DELEGATION_TOKEN` plus `KUBECLAW_EMBEDDINGS_BASE_URL` / `KUBECLAW_CHAT_BASE_URL` for `uses.embeddings` / `uses.chat`; also the file `/var/run/kubeclaw/delegation` | any `uses.*` |
 | user identity token | file `/var/run/kubeclaw/identity` | `identity_claims` is set |
-| the caller's service | env `KUBECLAW_SERVICE_URL` (`http://broker:8443/s/<uuid>`), plus the broker token file above | the manifest has `user_services: true` (section 9) |
+| the caller's service | env `KUBECLAW_SERVICE_URL` (`<broker origin>/s/<uuid>`), plus the broker token file above | the manifest has `user_services: true` (section 9) |
 | a named operator service | env `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`), plus the broker token file | `credentials` names an operator service (section 9) |
 | attachments | under `workspace` | `needs_workspace` |
 
@@ -254,7 +254,7 @@ refuses the flag without it):
 1. It resolves `service` among the caller's own services and the operator per-user templates (excluding any service the manifest
    already names), requires it to be usable (see the refusals below), and mints exactly ONE broker descriptor for it into the
    Job's broker token. Another user's service is never resolvable.
-2. It sets the environment variable `KUBECLAW_SERVICE_URL=<broker origin>/s/<uuid>` (the origin is the coordinator's configured broker URL, for example `http://broker.<ns>.svc.cluster.local:8443`, not always `http://broker:8443`) and the usual broker token file
+2. It sets the environment variable `KUBECLAW_SERVICE_URL=<broker origin>/s/<uuid>` (the origin is the coordinator's configured broker URL, for example `http://broker.<ns>.svc.cluster.local:8443`, not a fixed `http://broker:8443`) and the usual broker token file
    (`/var/run/kubeclaw/token`, sent as the `x-kubeclaw-token` header).
 3. **Per-user credentials are minted only when the turn came from a direct (1:1) conversation.** A scheduled turn or a task
    follow-up is not direct, so a scheduled call to such a tool is refused with "needs a direct conversation".
@@ -264,7 +264,7 @@ refuses the flag without it):
 
 **Operator services by name.** A manifest can instead name an operator service in `credentials` (the same field that names static
 catalog credentials). The Job then gets `KUBECLAW_SERVICE_<NAME>_URL` (name upper-cased, `-` becomes `_`, so `acme-crm` is
-`KUBECLAW_SERVICE_ACME_CRM_URL`) pointing at `http://broker:8443/s/<uuid>`. An id the service registry does not know is treated as
+`KUBECLAW_SERVICE_ACME_CRM_URL`) pointing at `<broker origin>/s/<uuid>`. An id the service registry does not know is treated as
 a static catalog credential and passes through unchanged.
 
 **What your tool does.** Send the request to `$KUBECLAW_SERVICE_URL<path>` with the capability header and nothing else secret. The

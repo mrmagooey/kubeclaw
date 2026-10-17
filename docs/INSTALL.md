@@ -808,6 +808,9 @@ Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
 `admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
 
+A capability manifest's `image` is a provenance field: KubeClaw stores and logs it and never checks it against the pod that
+actually serves the endpoint (PROJECT-STATE risk 211). Pin by digest for your own records, and verify the deployment yourself.
+
 Per credentialled capability, mint its workload token offline against the
 keyring file (this subcommand opens no database connection):
 
@@ -1229,6 +1232,10 @@ the tombstone and is refused rather than provisioned afresh. It is re-runnable: 
 A manual delete of the user row bypasses the erase path: it cascades to the conversations the user owns, but there is no turn-slot or
 in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
 `user erase`.
+
+The erase reaches KubeClaw's own data only. No registered capability is told that a user was disabled or erased, so a capability that
+keeps per-user data (memory, an index, a workspace database) must expire it by its own retention policy
+(`docs/capability-author-guide.md`, section 5j).
 
 Other retention behaviour, unrelated to the erase lists above:
 
