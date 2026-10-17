@@ -27,7 +27,8 @@ fn probe_job(name: &str, pod_labels: &[&str]) -> String {
     // Prints `<port>=<http code>/<curl exit>` per target; the Job itself always exits 0.
     let script = "for p in 9000 9001 9002; do \
         code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://coordinator:$p/healthz); \
-        echo \\\"PORT_$p=$code/$?\\\"; done; true";
+        echo \\\"PORT_$p=$code/$?\\\"; \
+        nc -z -w 3 coordinator $p; echo \\\"TCP_$p=$?\\\"; done; true";
     format!(
         r#"apiVersion: batch/v1
 kind: Job
@@ -108,6 +109,16 @@ fn result_for(logs: &str, port: u16) -> Result<(String, i32)> {
     Ok((code.to_string(), exit.trim().parse()?))
 }
 
+/// The probe's TCP-connect exit code to `port` (0 = the connection was accepted). Needed for 9000: it is the gRPC (h2) port,
+/// so an HTTP/1 curl gets no usable response even when ALLOWED and cannot tell allowed from denied.
+fn tcp_exit(logs: &str, port: u16) -> Result<i32> {
+    let line = logs
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(&format!("TCP_{port}=")))
+        .ok_or_else(|| anyhow!("HARNESS_BROKEN: no TCP_{port} line in probe logs: {logs}"))?;
+    Ok(line.trim().parse()?)
+}
+
 #[test]
 fn coordinator_and_broker_are_ready_through_their_health_probes() -> Result<()> {
     ensure_control_plane()?;
@@ -154,8 +165,8 @@ fn only_admin_client_pods_reach_the_admin_port() -> Result<()> {
     let client = run_probe("admin-port-client", &["kubeclaw.io/coordinator-client"])?;
     let plain = run_probe("admin-port-plain", &[])?;
 
-    // Controls: the admin-client pod reaches 9002 (200 "ok" from /healthz) and a coordinator-client pod reaches 9000's
-    // sibling 9001 -- without them a pod that reaches nothing would "prove" the denials below.
+    // Controls: the admin-client pod reaches 9002 (200 "ok" from /healthz) and a coordinator-client pod reaches 9001
+    // (HTTP) and connects to 9000 and 9001 (TCP) -- without them a pod that reaches nothing would "prove" the denials below.
     assert_eq!(
         result_for(&labelled, 9002)?,
         ("200".to_string(), 0),
@@ -166,15 +177,30 @@ fn only_admin_client_pods_reach_the_admin_port() -> Result<()> {
         ("200".to_string(), 0),
         "coordinator-client pod must reach 9001: {client}"
     );
+    assert_eq!(
+        tcp_exit(&client, 9000)?,
+        0,
+        "coordinator-client pod must connect to 9000: {client}"
+    );
+    assert_eq!(
+        tcp_exit(&client, 9001)?,
+        0,
+        "coordinator-client pod must connect to 9001: {client}"
+    );
     // #100: neither an unlabelled pod nor an admin-client-only pod may reach 9001 (or 9000) any more.
     for (who, logs) in [("unlabelled", &plain), ("admin-client-only", &labelled)] {
         for port in [9000, 9001] {
-            let (code, exit) = result_for(logs, port)?;
-            assert!(
-                exit != 0 && code == "000",
-                "{who} pod must not reach {port} (HTTP {code}, curl exit {exit}): {logs}"
+            assert_ne!(
+                tcp_exit(logs, port)?,
+                0,
+                "{who} pod must not connect to {port}: {logs}"
             );
         }
+        let (code, exit) = result_for(logs, 9001)?;
+        assert!(
+            exit != 0 && code == "000",
+            "{who} pod must get no HTTP response from 9001 (HTTP {code}, curl exit {exit}): {logs}"
+        );
     }
 
     // The point: an unlabelled pod cannot connect to 9002 (curl timeout 28, or a refused/reset connection; never a 200).

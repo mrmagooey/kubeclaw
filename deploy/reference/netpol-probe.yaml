@@ -27,7 +27,7 @@
 #   allowed  coordinator-9000       coordinator:9000   (this Job carries kubeclaw.io/workload=true, which the ingress policy admits)
 #   allowed  coordinator-9001       coordinator:9001
 #   denied   coordinator-9002       control-coordinator-9002   (also denied by the coordinator's own ingress policy)
-#   denied   postgres-5432          control-postgres-5432
+#   denied   postgres-5432          control-coordinator-9002   (see the postgres note below)
 #   denied   external-ip            control-external-ip        1.1.1.1:443; control SKIPs on an egress-filtered cluster
 #   denied   internet               control-external-ip        `curl --resolve example.com:443:1.1.1.1`: exercises EGRESS
 #                                   (the name resolves locally); name resolution is covered by kube-dns / restricted-dns
@@ -36,6 +36,8 @@
 #   denied   broker-8444            (uncontrolled: only the coordinator is admitted by the broker's ingress policy)
 # The control pod also proves the DENY side of the 9000/9001 ingress rule (#100), because it carries neither
 # kubeclaw.io/workload nor kubeclaw.io/coordinator-client:
+#   denied   denied-unlabelled-postgres-5432       run by the control pod: `postgres-ingress` admits only app=coordinator, so
+#                                   an unlabelled pod must be refused on 5432 (#104), gated the same way
 #   denied   denied-unlabelled-coordinator-9000 / -9001   run by the control pod, reported as PASS only if its own
 #                                   control-coordinator-9002 PASSed (same pod, same Service: the coordinator is up and reachable)
 # The control pod carries NEITHER workload label, so no egress policy selects it. DELIBERATE DEVIATION from a label-less
@@ -83,19 +85,23 @@ spec:
           kube_dns=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf)
           echo "KUBE_DNS_IP=$kube_dns"
           allowed control-coordinator-9002 reach "coordinator.$NS.svc.cluster.local" 9002
-          allowed control-postgres-5432    reach "postgres.$NS.svc.cluster.local" 5432
+          # There is deliberately NO `control-postgres-5432` ("an unrestricted pod reaches postgres") any more: since #104
+          # `postgres-ingress` admits only app=coordinator, so no probe pod may reach 5432, and we will not label a probe
+          # app=coordinator or add a probe-only peer. "Postgres is up and the network works" is proved instead by
+          # control-coordinator-9002 (the coordinator only listens after its migrations ran against postgres).
           allowed control-kube-dns         resolves "broker.$NS.svc.cluster.local" "$kube_dns"
           # #100: this pod has neither kubeclaw.io/workload nor kubeclaw.io/coordinator-client, so the coordinator's ingress
           # policy must refuse 9000 and 9001 -- meaningful only because the same pod just reached 9002 (control above).
-          denied_unlabelled() { # denied_unlabelled <name> <port>
+          denied_unlabelled() { # denied_unlabelled <name> <host> <port>
             if reach "coordinator.$NS.svc.cluster.local" 9002; then
-              if reach "coordinator.$NS.svc.cluster.local" "$2"; then report "$1" 1; else report "$1" 0; fi
+              if reach "$2" "$3"; then report "$1" 1; else report "$1" 0; fi
             else
               echo "SKIP $1 (control 9002 not reachable)"
             fi
           }
-          denied_unlabelled denied-unlabelled-coordinator-9000 9000
-          denied_unlabelled denied-unlabelled-coordinator-9001 9001
+          denied_unlabelled denied-unlabelled-coordinator-9000 "coordinator.$NS.svc.cluster.local" 9000
+          denied_unlabelled denied-unlabelled-coordinator-9001 "coordinator.$NS.svc.cluster.local" 9001
+          denied_unlabelled denied-unlabelled-postgres-5432    "postgres.$NS.svc.cluster.local" 5432
           # No internet (an egress-filtered cluster) is not a failure of the cluster: the external denials are then SKIPped.
           if reach 1.1.1.1 443; then echo "PASS control-external-ip"; else echo "SKIP control-external-ip (no internet from an unrestricted pod)"; fi
           echo "SUMMARY failures=$fails"
@@ -174,7 +180,7 @@ spec:
               allowed coordinator-9000 reach "coordinator.$NS.svc.cluster.local" 9000
               allowed coordinator-9001 reach "coordinator.$NS.svc.cluster.local" 9001
               denied  coordinator-9002 control-coordinator-9002 reach "coordinator.$NS.svc.cluster.local" 9002
-              denied  postgres-5432    control-postgres-5432    reach "postgres.$NS.svc.cluster.local" 5432
+              denied  postgres-5432    control-coordinator-9002 reach "postgres.$NS.svc.cluster.local" 5432
               denied  external-ip      control-external-ip      reach 1.1.1.1 443
               denied  internet         control-external-ip      curl -sS -m 5 -o /dev/null --resolve example.com:443:1.1.1.1 https://example.com
               denied  kube-dns         control-kube-dns         resolves "broker.$NS.svc.cluster.local" "$kube_dns"

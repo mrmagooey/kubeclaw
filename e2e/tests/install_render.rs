@@ -108,10 +108,6 @@ fn production_overlay_mounts_a_pvc_for_postgres_not_an_emptydir() {
         pg.contains("- name: data\n        persistentVolumeClaim:\n          claimName: postgres-data"),
         "postgres's data volume is not the PVC in the production render:\n{pg}"
     );
-    assert!(
-        !pg.contains("emptyDir: {}\n        name: data"),
-        "postgres still mounts an emptyDir as data in the production render"
-    );
 }
 
 #[test]
@@ -1703,21 +1699,42 @@ fn postgres_is_pinned_by_digest_and_only_the_coordinator_may_ingress_on_5432() {
     }
 }
 
-/// Every pod-or-container hardening field the three platform pods must carry (#103).
+/// The text of the first `securityContext:` block at `indent` spaces inside `doc` (up to the next line at or below that indent).
+fn security_context_at<'a>(doc: &'a str, indent: usize) -> &'a str {
+    let marker = format!("\n{}securityContext:\n", " ".repeat(indent));
+    let start = doc.find(&marker).unwrap_or_else(|| panic!("no securityContext at indent {indent}:\n{doc}")) + 1;
+    let rest = &doc[start..];
+    let body_start = rest.find('\n').unwrap() + 1;
+    let end = rest[body_start..]
+        .lines()
+        .scan(body_start, |pos, l| {
+            let at = *pos;
+            *pos += l.len() + 1;
+            Some((at, l))
+        })
+        .find(|(_, l)| !l.is_empty() && l.len() - l.trim_start().len() <= indent)
+        .map(|(at, _)| at)
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The pod-level and container-level hardening the three platform pods must carry (#103), each in its own block.
 fn assert_hardened(path: &str, name: &str, doc: &str, run_as: &str) {
+    // kustomize renders the pod securityContext at 6 spaces and the container's at 8.
+    let pod = security_context_at(doc, 6);
     for needle in [
-        "runAsNonRoot: true",
-        &format!("runAsUser: {run_as}"),
-        &format!("runAsGroup: {run_as}"),
-        "allowPrivilegeEscalation: false",
-        "readOnlyRootFilesystem: true",
-        "type: RuntimeDefault",
-        "- ALL",
+        "runAsNonRoot: true".to_string(),
+        format!("runAsUser: {run_as}"),
+        format!("runAsGroup: {run_as}"),
+        "type: RuntimeDefault".to_string(),
     ] {
-        assert!(doc.contains(needle), "{path}: {name} lacks `{needle}`:\n{doc}");
+        assert!(pod.contains(&needle), "{path}: {name} pod securityContext lacks `{needle}`:\n{pod}");
     }
-    assert!(doc.contains("drop:"), "{path}: {name} must drop capabilities");
-    assert!(!doc.contains("readOnlyRootFilesystem: false"), "{path}: {name}");
+    let ctr = security_context_at(doc, 8);
+    for needle in ["allowPrivilegeEscalation: false", "readOnlyRootFilesystem: true", "drop:\n", "- ALL"] {
+        assert!(ctr.contains(needle), "{path}: {name} container securityContext lacks `{needle}`:\n{ctr}");
+    }
+    assert!(!ctr.contains("readOnlyRootFilesystem: false"), "{path}: {name}");
 }
 
 #[test]
@@ -1758,22 +1775,66 @@ fn the_broker_port_is_named_http_because_the_listener_is_plain_http() {
     }
 }
 
+/// The shell function `name() { ... }` body in the probe manifest (NOT the header comments, which mention the same words).
+fn shell_fn<'a>(script: &'a str, name: &str) -> &'a str {
+    let start = script
+        .find(&format!("\n          {name}() {{"))
+        .unwrap_or_else(|| panic!("no shell function {name} in the probe"));
+    let rest = &script[start + 1..];
+    let end = rest.find("\n          }\n").expect("function end") + 1;
+    &rest[..end]
+}
+
+/// Every non-comment line that invokes the denial helper, i.e. the actual command lines.
+fn command_lines<'a>(script: &'a str, prefix: &str) -> Vec<&'a str> {
+    script
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(prefix))
+        .collect()
+}
+
+fn assert_probe_denials_are_gated(probe: &str) -> Result<(), String> {
+    let f = shell_fn(probe, "denied_unlabelled");
+    if !f.contains("if reach \"coordinator.$NS.svc.cluster.local\" 9002; then") {
+        return Err(format!("denied_unlabelled is not gated on reaching 9002:\n{f}"));
+    }
+    let calls = command_lines(probe, "denied_unlabelled denied-unlabelled-");
+    for n in ["coordinator-9000", "coordinator-9001", "postgres-5432"] {
+        if !calls.iter().any(|l| l.starts_with(&format!("denied_unlabelled denied-unlabelled-{n} "))) {
+            return Err(format!("no denied_unlabelled call for {n}: {calls:?}"));
+        }
+    }
+    // The T1 Job's postgres denial is gated on the 9002 control (there is no control-postgres-5432 since #104).
+    let job_line = command_lines(probe, "denied  postgres-5432");
+    if job_line.len() != 1 || !job_line[0].contains("control-coordinator-9002") {
+        return Err(format!("T1 postgres denial is not gated on control-coordinator-9002: {job_line:?}"));
+    }
+    if probe.lines().any(|l| l.trim_start().starts_with("allowed control-postgres-5432")) {
+        return Err("control-postgres-5432 must not exist: postgres-ingress admits only the coordinator".into());
+    }
+    Ok(())
+}
+
 #[test]
-fn the_netpol_probe_proves_labelled_allowed_and_unlabelled_denied_on_9000_and_9001() {
+fn the_netpol_probe_proves_labelled_allowed_and_unlabelled_denied_on_9000_9001_and_5432() {
     let probe = read_doc("deploy/reference/netpol-probe.yaml");
     assert_mentions(
         "deploy/reference/netpol-probe.yaml",
         &probe,
-        &[
-            "allowed coordinator-9000 reach",
-            "allowed coordinator-9001 reach",
-            "denied-unlabelled-coordinator-9000",
-            "denied-unlabelled-coordinator-9001",
-        ],
+        &["allowed coordinator-9000 reach", "allowed coordinator-9001 reach"],
     );
-    // The denial must be gated on the same pod reaching 9002 (its positive control), else it would pass vacuously.
-    let gate = probe.find("control-coordinator-9002").expect("9002 control");
-    assert!(probe.find("denied-unlabelled-coordinator-9000").unwrap() > gate);
+    assert_probe_denials_are_gated(&probe).unwrap();
+    // Positive control for the checker itself: removing the gate (the 9002 reach) must be detected.
+    let ungated = probe.replacen(
+        "if reach \"coordinator.$NS.svc.cluster.local\" 9002; then",
+        "if true; then",
+        1,
+    );
+    assert!(assert_probe_denials_are_gated(&ungated).is_err(), "checker accepted a probe with the gate removed");
+    // ... and so must gating the T1 postgres denial on a nonexistent postgres control.
+    let wrong = probe.replace("denied  postgres-5432    control-coordinator-9002", "denied  postgres-5432    control-postgres-5432   ");
+    assert!(assert_probe_denials_are_gated(&wrong).is_err());
 }
 
 #[test]

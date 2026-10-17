@@ -1043,7 +1043,8 @@ Expected results:
 | `coordinator-9000`, `coordinator-9001` | allowed | gRPC and blob (the Job carries `kubeclaw.io/workload`, which the coordinator's ingress policy admits) |
 | `denied-unlabelled-coordinator-9000`, `-9001` | denied | run by the control pod, which carries neither `kubeclaw.io/workload` nor `kubeclaw.io/coordinator-client`; reported only if the same pod reached 9002 |
 | `coordinator-9002` | denied | the admin API (control: `control-coordinator-9002`) |
-| `postgres-5432` | denied | the database (control: `control-postgres-5432`) |
+| `postgres-5432` | denied | the database (gated on `control-coordinator-9002`: the coordinator only listens once its migrations ran against postgres; there is no `control-postgres-5432` since `postgres-ingress` admits only the coordinator) |
+| `denied-unlabelled-postgres-5432` | denied | run by the control pod: an unlabelled pod is refused by `postgres-ingress` |
 | `external-ip` | denied | `1.1.1.1:443` (control: `control-external-ip`) |
 | `internet` | denied | an HTTPS request to `example.com` pinned to `1.1.1.1` (egress, not name resolution) |
 | `kube-dns` | denied | the cluster DNS address (control: `control-kube-dns`) |
@@ -1109,8 +1110,8 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
 
 1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 only from
    pods **in the same namespace** labelled `kubeclaw.io/workload: "true"` (every channel adapter, capability and tool Job
-   already carries it) or `kubeclaw.io/coordinator-client: "true"` (the opt-in for a client that is neither), **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from
-   the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
+   already carries it) or `kubeclaw.io/coordinator-client: "true"` (the opt-in for a client that is neither),
+   **9002 only from pods labelled `kubeclaw.io/admin-client: "true"` in the same namespace**, and 9003 only from the broker. A pod without the label cannot open a connection to 9002. This needs a CNI that enforces NetworkPolicy
    (the e2e cluster runs Cilium). Label an in-cluster admin client like this:
 
    ```yaml
@@ -1140,7 +1141,10 @@ tokens. Nothing encrypts them unless you do one of the following (use at least o
    ```
 
    (as a kustomize patch on your overlay, not an edit of `deploy/base`). The platform database has its own policy,
-   `postgres-ingress`: 5432 is admitted only from `app: coordinator`.
+   `postgres-ingress`: 5432 is admitted only from `app: coordinator`. Its image is pinned by the multi-arch **index** digest
+   (`postgres:16-alpine@sha256:...` in `deploy/base/postgres.yaml`); an air-gapped registry must mirror that exact digest. The
+   pod now starts as uid 70, not root, so on a storage class that ignores `fsGroup` (NFS, hostPath) a fresh PGDATA on a
+   root-owned volume fails to initialise: chown the volume to 70:70 first.
 2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
 3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
    yourself, readable by uid 65532):

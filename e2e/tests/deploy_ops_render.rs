@@ -203,7 +203,7 @@ fn netpol_probe_has_t1_job_and_labelled_control_with_pass_fail_output() {
     );
     for c in [
         "control-coordinator-9002",
-        "control-postgres-5432",
+        "denied-unlabelled-postgres-5432",
         "control-kube-dns",
         "control-external-ip",
     ] {
@@ -279,8 +279,7 @@ fn run_job_script(control_log: &str) -> (String, bool) {
 #[test]
 fn probe_denials_pass_only_with_a_passing_control() {
     let all_pass =
-        "KUBE_DNS_IP=10.0.0.1\nPASS control-coordinator-9002\nPASS control-postgres-5432\n\
-                    PASS control-kube-dns\nPASS control-external-ip\nSUMMARY failures=0\n";
+        "KUBE_DNS_IP=10.0.0.1\nPASS control-coordinator-9002\nPASS control-kube-dns\nPASS control-external-ip\nSUMMARY failures=0\n";
     let (out, _) = run_job_script(all_pass);
     for n in [
         "coordinator-9002",
