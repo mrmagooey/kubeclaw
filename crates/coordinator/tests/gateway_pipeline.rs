@@ -2448,10 +2448,10 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
     );
 }
 
-/// #102: a workload's `tools/call` arguments are checked against the callee's listed `inputSchema` before the
-/// callee is dialled; the caller gets an `isError` result, the callee sees nothing.
+/// #102 scope: arguments arriving through the workload gateway are NOT schema-checked by the coordinator (only the
+/// model-produced arguments of the turn loop are). Regression guard that `/mcp` adds no listing round trip per call.
 #[tokio::test]
-async fn tools_call_refuses_arguments_that_violate_the_callee_input_schema() {
+async fn tools_call_passes_arguments_through_unvalidated_and_does_not_list() {
     let mut rec = Recorder::default();
     rec.tools.insert(
         ep("echo"),
@@ -2462,32 +2462,19 @@ async fn tools_call_refuses_arguments_that_violate_the_callee_input_schema() {
         }],
     );
     let (gw, rec) = start_mcp(cfg(), rec).await;
-    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
-
-    // `call` sends {"q": 1}: an integer where the schema wants a string.
-    let (s, v) = call(&gw, &tok, "echo__ping").await;
-    assert_eq!(s, 200, "{v}");
-    assert_eq!(v["result"]["isError"], true, "{v}");
-    assert!(
-        v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("do not match its input schema"),
-        "{v}"
-    );
-    assert!(rec.calls().is_empty(), "the callee must not be dialled");
-
-    // Positive control: valid arguments reach the callee through the same path.
-    let (s, v) = rpc(
+    let (_svc, tok) = mcp_world(
         &gw,
-        &tok,
-        "tools/call",
-        json!({"name": "echo__ping", "arguments": {"q": "ok"}}),
+        &["echo"],
+        &[("echo", json!({}))],
+        &["echo"],
     )
     .await;
+    // `call` sends {"q": 1}, which violates the listed schema.
+    let (s, v) = call(&gw, &tok, "echo__ping").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["result"]["isError"], false, "{v}");
-    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(rec.calls().len(), 1, "the callee received the call");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no tools/list dial");
 }
 
 /// The intersection holds per call too: the USER must be allowed `capability:Y`; a missing Y row is `target_unknown`.

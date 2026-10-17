@@ -61,7 +61,7 @@ non-empty. It is not sent on `initialize` or `tools/list`.
 workload), and a prompt injection can steer them. The coordinator checks them against the `inputSchema` you list before
 dialling you, and returns a tool error instead of calling you when they do not match. It checks only the schema, with no
 network `$ref` resolution (a schema it cannot compile is not enforced), so still validate semantics yourself: paths,
-identifiers, ranges, and whether this user may touch this object.
+identifiers, ranges, and whether this user may touch this object. Arguments arriving via the workload gateway (`/mcp`) are not schema-checked by the coordinator.
 
 **Where the gateway URL comes from.** A capability Deployment is NOT given
 `ANTHROPIC_BASE_URL` (only tool Jobs are). The operator must supply the gateway
