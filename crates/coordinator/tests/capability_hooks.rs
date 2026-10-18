@@ -429,3 +429,39 @@ async fn a_hook_receives_an_identity_token_audience_bound_to_its_capability() {
         .unwrap();
     assert_eq!(claims.principal, ctx.principal.0.to_string());
 }
+
+#[tokio::test]
+async fn a_hook_call_carries_the_turn_id_only() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    seed_capability(
+        &pool,
+        "rag",
+        "http://rag.test/mcp",
+        &["kubeclaw/on_turn_pre"],
+    )
+    .await;
+    grant(&pool, &principal, "chan-a", "capability:rag").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a");
+    let fake = working_capability("kubeclaw/on_turn_pre");
+    let deps = test_deps(pool, fake.clone(), KeyRing::generate("test"));
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let contexts = fake.contexts();
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(contexts[0].0, "kubeclaw/on_turn_pre");
+    assert_eq!(
+        contexts[0].1,
+        kubeclaw_coordinator::CallContext {
+            turn_id: Some(ctx.turn_id.0.clone()),
+            tool_use_id: None,
+            max_response_bytes: None
+        }
+    );
+}

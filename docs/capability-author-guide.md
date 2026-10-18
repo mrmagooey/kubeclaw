@@ -58,6 +58,34 @@ non-empty. It is not sent on `initialize` or `tools/list`.
 - Never log it and never persist it; it dies with the turn.
 - Do not cache it across calls.
 
+**Request `_meta`.** `tools/call` carries a `params._meta` object that the coordinator builds. A capability cannot claim
+another's values, and a `_meta` a caller supplies on a nested `/mcp` call is never forwarded. Which keys arrive depends on the caller:
+
+| Key | Value | Sent by |
+|---|---|---|
+| `kubeclaw/turn_id` | the turn's id | the turn loop; hooks; a nested `/mcp` call, only when the inbound delegation carries a turn |
+| `kubeclaw/tool_use_id` | the model's id for this one tool call | the turn loop |
+| `kubeclaw/max_response_bytes` | advisory size budget for your reply | the turn loop |
+
+A key whose value is unknown or empty is omitted, and `_meta` is absent when no key applies. The identity token
+(`x-kubeclaw-delegation`) is unchanged. Example request body (for a 200k-token window and a single call the budget is 100000):
+
+```json
+{"method": "tools/call",
+ "params": {"name": "search", "arguments": {"q": "..."},
+            "_meta": {"kubeclaw/turn_id": "t-123", "kubeclaw/tool_use_id": "toolu_01",
+                      "kubeclaw/max_response_bytes": 100000}}}
+```
+
+`kubeclaw/max_response_bytes` is the smaller of the 1 MiB hard limit and the model's per-result render budget, which is
+shared across a parallel batch of calls. It is advisory: content above it will not reach the model in full. Section 5i says
+how to report truncation.
+
+`kubeclaw/turn_id` + `kubeclaw/tool_use_id` is a correlation key: use it to join your logs with the audit trail and to
+recognise a duplicate delivery of the same call. It does not dedupe a model re-call. The coordinator never re-sends a
+`tools/call`, and if the model calls the tool again that is a new `kubeclaw/tool_use_id`. Idempotency of the effect stays
+your job, with a caller-chosen or content-derived key (as with `external_id` in [section 5g](#5g-background-tasks)).
+
 **Arguments are untrusted.** The `arguments` of a `tools/call` come from model output (or, through `/mcp`, from another
 workload), and a prompt injection can steer them. The coordinator checks them against the `inputSchema` you list before
 dialling you, and returns a tool error instead of calling you when they do not match. It checks only the schema, with no
@@ -1182,8 +1210,13 @@ thing.)
 - **Cancellation is separate from the timeout.** `notifications/cancelled`, then the session `DELETE`, is sent only when the turn is
   cancelled or hits its own deadline while a `tools/call` is out ([section 5f](#5f-cancellation-the-turn-deadline-and-long-work)).
   Work that can take longer than 30 s belongs in a background task: return a handle and complete it later ([section 5g](#5g-background-tasks)).
-- **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `mcp.rs`) is aborted and the call fails; base64 and JSON
-  framing count. Truncate or page your own output, and tell the model it was truncated, instead of letting the call fail.
+- **1 MiB per response.** A response body over 1 MiB (`MAX_RESPONSE_BYTES`, `capability/mod.rs`) is aborted and the call fails
+  with an error ending `(the limit is 1048576 bytes: request less or paginate)`; base64 and JSON framing count. Truncate or
+  page your own output instead of letting the call fail. The turn loop sends `kubeclaw/max_response_bytes` in `params._meta`
+  ([section 2](#2-in-turn-in-a-capability)): at most 1 MiB, and advisory, since content above it will not reach the model in full.
+  When you truncate, say so on a successful result with `_meta["kubeclaw/truncated"] = {"omitted_bytes": N}` (a non-negative
+  integer); the coordinator appends the line `[output truncated by the capability: <N> bytes omitted]` for the model. A
+  malformed value is ignored, and an error result ignores it.
 
 ## 5j. What KubeClaw does not do for you
 

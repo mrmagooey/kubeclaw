@@ -309,6 +309,11 @@ fn tools_list_result() -> Value {
                     "required": ["external_id"]}
             },
             {
+                "name": "echo_meta",
+                "description": "Returns, as JSON, the request `_meta` this call carried (`{}` when absent). With `truncate` = N, the result also carries `_meta[\"kubeclaw/truncated\"] = {\"omitted_bytes\": N}` so the truncation marker can be tested end to end.",
+                "inputSchema": {"type": "object", "properties": {"truncate": {"type": "integer", "minimum": 0}}}
+            },
+            {
                 "name": "kubeclaw/on_turn_pre",
                 "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
@@ -400,6 +405,17 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             "isError": false,
         })),
         "slow_task" => Ok(slow_task_result(&arguments)),
+        "echo_meta" => {
+            let meta = params.get("_meta").cloned().unwrap_or(json!({}));
+            let mut result = json!({
+                "content": [{"type": "text", "text": meta.to_string()}],
+                "isError": false,
+            });
+            if let Some(n) = arguments.get("truncate").and_then(Value::as_u64) {
+                result["_meta"] = json!({"kubeclaw/truncated": {"omitted_bytes": n}});
+            }
+            Ok(result)
+        }
         "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
         "kubeclaw/on_turn_pre" => Ok(json!({
             "content": [{"type": "text", "text": HOOK_CONTEXT}],
@@ -1491,6 +1507,48 @@ mod tests {
             bad["_meta"]["kubeclaw/task"]["deadline_seconds"], "soon",
             "passed through verbatim"
         );
+    }
+
+    #[test]
+    fn echo_meta_returns_the_request_meta_and_no_result_meta() {
+        let meta = json!({"kubeclaw/turn_id": "t"});
+        let r = handle_tools_call(
+            &json!({"name": "echo_meta", "arguments": {}, "_meta": meta}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), meta);
+        assert!(r.get("_meta").is_none());
+    }
+
+    #[test]
+    fn echo_meta_without_request_meta_renders_an_empty_object() {
+        let r = handle_tools_call(&json!({"name": "echo_meta", "arguments": {}}), "p", &json!({}))
+            .unwrap();
+        assert_eq!(r["content"][0]["text"], "{}");
+    }
+
+    #[test]
+    fn echo_meta_truncate_sets_the_truncated_marker_meta() {
+        let r = handle_tools_call(
+            &json!({"name": "echo_meta", "arguments": {"truncate": 123}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(r["_meta"]["kubeclaw/truncated"]["omitted_bytes"], 123);
+    }
+
+    #[test]
+    fn echo_meta_is_listed() {
+        let tools = tools_list_result();
+        assert!(tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "echo_meta"));
     }
 
     #[test]

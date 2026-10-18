@@ -11,8 +11,8 @@
 //! keeping this small is what makes that switch cheap.
 
 use super::{
-    classify_status, CallOutcome, CallResult, CapabilityClient, CapabilityError, ErrorClass,
-    McpTool,
+    classify_status, CallContext, CallOutcome, CallResult, CapabilityClient, CapabilityError,
+    ErrorClass, McpTool, MAX_RESPONSE_BYTES,
 };
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -116,15 +116,6 @@ impl Drop for SessionGuard {
         });
     }
 }
-
-/// Ceiling on a single capability response body.
-///
-/// The request timeout bounds how long a capability can hold the turn; this
-/// bounds how much it can send while it does. Mirrors
-/// `llm/anthropic.rs`'s `MAX_SSE_BUFFER_BYTES` and exists for the same
-/// reason -- a T2 peer is semi-trusted, and a long-running coordinator
-/// process should not grow without bound because one of them misbehaves.
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Most `tools/list` pages followed in one listing. A server that never ends its cursor chain yields the tools
 /// gathered so far, with a warning, rather than an error.
@@ -302,7 +293,8 @@ impl HttpMcpClient {
                 if body_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
                     return Err(invalid(format!(
                         "capability response from {endpoint} exceeded \
-                         {MAX_RESPONSE_BYTES} bytes; aborting to bound memory"
+                         {MAX_RESPONSE_BYTES} bytes; aborting to bound memory (the limit is \
+                         {MAX_RESPONSE_BYTES} bytes: request less or paginate)"
                     )));
                 }
                 body_bytes.extend_from_slice(&chunk);
@@ -723,9 +715,13 @@ impl CapabilityClient for HttpMcpClient {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        call: &CallContext,
     ) -> anyhow::Result<CallOutcome> {
         let mut session = self.initialize(endpoint, token).await?;
-        let params = serde_json::json!({ "name": tool, "arguments": arguments });
+        let mut params = serde_json::json!({ "name": tool, "arguments": arguments });
+        if let Some(meta) = call.meta() {
+            params["_meta"] = meta;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Armed only while the request is in flight (spec R11).
         session.arm_cancel(id);
@@ -767,8 +763,9 @@ impl CapabilityClient for HttpMcpClient {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        call: &CallContext,
     ) -> anyhow::Result<CallResult> {
-        self.call_tool_with_meta(endpoint, token, tool, arguments, delegation)
+        self.call_tool_with_meta(endpoint, token, tool, arguments, delegation, call)
             .await
             .map(|o| o.result)
     }

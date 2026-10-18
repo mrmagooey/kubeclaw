@@ -106,7 +106,7 @@ fn the_probe_can_see_a_stale_string_and_a_missing_one() {
     let doc = "Calling them is `cycle 2`.";
     assert!(std::panic::catch_unwind(|| assert_absent("doc", doc, &["calling them is cycle 2"])).is_err());
     assert!(std::panic::catch_unwind(|| assert_mentions("doc", doc, &["no such text"])).is_err());
-    assert_eq!(const_number(MCP, "MAX_RESPONSE_BYTES"), 1024, "first number of `1024 * 1024`");
+    assert_eq!(const_number(CAP_MOD, "MAX_RESPONSE_BYTES"), 1024, "first number of `1024 * 1024`");
     // And the link checker can see a bad anchor and a good one.
     assert_eq!(slug("5h. Deploying your capability (own chart)"), "5h-deploying-your-capability-own-chart");
     assert!(anchors_of(GUIDE).contains(&"5g-background-tasks".to_string()));
@@ -135,7 +135,7 @@ fn the_coordinator_client_section_states_the_values_the_code_uses() {
     assert_const(const_number(MCP, "LIST_TOOLS_DEADLINE"), 4, "LIST_TOOLS_DEADLINE (s)", hint);
     assert_const(const_number(MCP, "MAX_TOOLS_PER_CAPABILITY"), 1000, "MAX_TOOLS_PER_CAPABILITY", hint);
     assert_const(const_number(MCP, "CANCEL_NOTIFY_TIMEOUT"), 2, "CANCEL_NOTIFY_TIMEOUT (s)", hint);
-    assert!(const_decl(MCP, "MAX_RESPONSE_BYTES").contains("1024 * 1024"), "the response cap is no longer 1 MiB: update {hint}");
+    assert!(const_decl(CAP_MOD, "MAX_RESPONSE_BYTES").contains("1024 * 1024"), "the response cap is no longer 1 MiB: update {hint}");
     assert!(read_raw("crates/coordinator/src/turn/tools.rs").contains("fn is_valid_model_tool_name"), "tool-name rule moved: re-check {hint}");
 
     assert_mentions(hint, section, &[

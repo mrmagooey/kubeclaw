@@ -3,7 +3,7 @@
 //! tests for the turn loop (Task 4 onward) script a capability's tools and
 //! results through this rather than a live MCP server.
 
-use super::{CallResult, CapabilityClient, CapabilityError, ErrorClass, McpTool};
+use super::{CallContext, CallResult, CapabilityClient, CapabilityError, ErrorClass, McpTool};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -19,6 +19,7 @@ pub struct FakeCapability {
     /// is empty (and the delegation `None`) for a `list_tools` call. Read
     /// through `calls()`, `delegations()` or `calls_with_delegation()`.
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
+    ctxs: Mutex<Vec<(String, CallContext)>>,
     notices: Mutex<Vec<crate::capability::TaskNotice>>,
     notices_failing: std::sync::atomic::AtomicBool,
     list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
@@ -36,6 +37,7 @@ impl FakeCapability {
             unreachable: false,
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            ctxs: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
@@ -53,6 +55,7 @@ impl FakeCapability {
             unreachable: true,
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            ctxs: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
@@ -109,6 +112,14 @@ impl FakeCapability {
                 (endpoint.to_string(), token.to_string(), tool.to_string()),
                 delegation.map(str::to_string),
             ));
+    }
+
+    /// The (tool, `CallContext`) of every `call_tool` / `call_tool_with_meta`, in call order (none for `list_tools`).
+    pub fn contexts(&self) -> Vec<(String, CallContext)> {
+        self.ctxs
+            .lock()
+            .expect("FakeCapability ctxs mutex poisoned")
+            .clone()
     }
 
     /// Every `notify_task_ended` this fake received (recorded even when it then fails).
@@ -176,8 +187,13 @@ impl CapabilityClient for FakeCapability {
         tool: &str,
         _arguments: serde_json::Value,
         delegation: Option<&str>,
+        call: &CallContext,
     ) -> anyhow::Result<CallResult> {
         self.record(endpoint, token, tool, delegation);
+        self.ctxs
+            .lock()
+            .expect("FakeCapability ctxs mutex poisoned")
+            .push((tool.to_string(), call.clone()));
         if self.unreachable {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
         }
@@ -201,9 +217,17 @@ impl CapabilityClient for FakeCapability {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        call: &CallContext,
     ) -> anyhow::Result<crate::capability::CallOutcome> {
         let result = self
-            .call_tool(endpoint, token, tool, arguments, delegation)
+            .call_tool(
+                endpoint,
+                token,
+                tool,
+                arguments,
+                delegation,
+                call,
+            )
             .await?;
         Ok(crate::capability::CallOutcome {
             result,
@@ -257,7 +281,14 @@ mod tests {
         let e = fake.list_tools("http://cap", "tok").await.unwrap_err();
         assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
         let e = fake
-            .call_tool("http://cap", "tok", "t", serde_json::json!({}), None)
+            .call_tool(
+                "http://cap",
+                "tok",
+                "t",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(classify(&e), Some((ErrorClass::Http5xx, Some(503))));
@@ -266,14 +297,28 @@ mod tests {
         fake.set_list_error(None);
         assert!(fake.list_tools("http://cap", "tok").await.is_ok());
         assert!(
-            fake.call_tool("http://cap", "tok", "t", serde_json::json!({}), None)
-                .await
-                .is_err(),
+            fake.call_tool(
+                "http://cap",
+                "tok",
+                "t",
+                serde_json::json!({}),
+                None,
+                &CallContext::default()
+            )
+            .await
+            .is_err(),
             "clearing the list error leaves the call error in place"
         );
         fake.set_call_error(None);
         let e = fake
-            .call_tool("http://cap", "tok", "t", serde_json::json!({}), None)
+            .call_tool(
+                "http://cap",
+                "tok",
+                "t",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(classify(&e), None, "no canned result: untyped");
@@ -308,6 +353,7 @@ mod tests {
                 "search",
                 serde_json::json!({"q": "x"}),
                 None,
+                &CallContext::default(),
             )
             .await
             .unwrap();
@@ -319,7 +365,14 @@ mod tests {
     async fn an_uncanned_tool_is_a_loud_error_not_a_default_success() {
         let fake = FakeCapability::new(vec![], HashMap::new());
         let err = fake
-            .call_tool("http://cap", "tok", "missing", serde_json::json!({}), None)
+            .call_tool(
+                "http://cap",
+                "tok",
+                "missing",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await
             .expect_err("no canned result should be a hard error, not a silent Ok");
         assert!(err.to_string().contains("missing"));
@@ -330,7 +383,14 @@ mod tests {
         let fake = FakeCapability::unreachable();
         assert!(fake.list_tools("http://cap", "tok").await.is_err());
         assert!(fake
-            .call_tool("http://cap", "tok", "anything", serde_json::json!({}), None)
+            .call_tool(
+                "http://cap",
+                "tok",
+                "anything",
+                serde_json::json!({}),
+                None,
+                &CallContext::default()
+            )
             .await
             .is_err());
     }
@@ -349,6 +409,7 @@ mod tests {
                 "search",
                 serde_json::json!({}),
                 None,
+                &CallContext::default(),
             )
             .await;
         let calls = fake.calls();
@@ -380,10 +441,18 @@ mod tests {
                 "search",
                 serde_json::json!({}),
                 Some("dtok"),
+                &CallContext::default(),
             )
             .await;
         let _ = fake
-            .call_tool("http://cap", "tok", "search", serde_json::json!({}), None)
+            .call_tool(
+                "http://cap",
+                "tok",
+                "search",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await;
         assert_eq!(
             fake.delegations(),
@@ -410,13 +479,60 @@ mod tests {
         }
         let fake = FakeCapability::new(vec![], results).with_meta("a", serde_json::json!({"k": 1}));
         let a = fake
-            .call_tool_with_meta("e", "t", "a", serde_json::json!({}), None)
+            .call_tool_with_meta(
+                "e",
+                "t",
+                "a",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await
             .unwrap();
         let b = fake
-            .call_tool_with_meta("e", "t", "b", serde_json::json!({}), None)
+            .call_tool_with_meta(
+                "e",
+                "t",
+                "b",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await
             .unwrap();
         assert_eq!((a.meta, b.meta), (Some(serde_json::json!({"k": 1})), None));
+    }
+
+    #[tokio::test]
+    async fn contexts_records_each_call_context_but_not_list_tools() {
+        let mut results = HashMap::new();
+        results.insert(
+            "a".to_string(),
+            CallResult {
+                content: serde_json::json!([]),
+                is_error: false,
+            },
+        );
+        let fake = FakeCapability::new(vec![], results);
+        let _ = fake.list_tools("e", "t").await;
+        let c1 = CallContext {
+            turn_id: Some("t1".into()),
+            ..Default::default()
+        };
+        let c2 = CallContext {
+            tool_use_id: Some("u2".into()),
+            max_response_bytes: Some(9),
+            ..Default::default()
+        };
+        fake.call_tool("e", "t", "a", serde_json::json!({}), None, &c1)
+            .await
+            .unwrap();
+        fake.call_tool_with_meta("e", "t", "a", serde_json::json!({}), None, &c2)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.contexts(),
+            vec![("a".to_string(), c1), ("a".to_string(), c2)]
+        );
     }
 }
