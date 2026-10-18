@@ -13,7 +13,8 @@
     "hooks": {
       "type": "array",
       "items": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment",
-                          "kubeclaw/on_turn_post"] }
+                          "kubeclaw/on_turn_post", "kubeclaw/on_principal_disabled",
+                          "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased"] }
     },
     "identity_claims": {
       "type": "object", "additionalProperties": false,

@@ -10,6 +10,7 @@ pub mod capability_health;
 pub mod conversation;
 pub mod identity;
 pub mod inbound;
+pub mod lifecycle_outbox;
 pub mod link_code;
 pub mod principal_erase;
 pub mod rbac;

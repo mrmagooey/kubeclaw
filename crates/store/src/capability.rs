@@ -31,6 +31,22 @@ type CapabilitySqlRow = (
     Option<serde_json::Value>,
 );
 
+fn into_row(
+    (name, endpoint, hooks, user_credentials, uses, identity_claims): CapabilitySqlRow,
+) -> CapabilityRow {
+    let uses = crate::registry::uses_from_db("capability", &name, uses);
+    let identity_claims =
+        crate::registry::identity_claims_from_db("capability", &name, identity_claims);
+    CapabilityRow {
+        name,
+        endpoint,
+        hooks,
+        user_credentials,
+        uses,
+        identity_claims,
+    }
+}
+
 pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
@@ -39,23 +55,19 @@ pub async fn load_all_capability_manifests(
     )
     .fetch_all(pool)
     .await?;
+    Ok(rows.into_iter().map(into_row).collect())
+}
 
-    Ok(rows
-        .into_iter()
-        .map(
-            |(name, endpoint, hooks, user_credentials, uses, identity_claims)| {
-                let uses = crate::registry::uses_from_db("capability", &name, uses);
-                let identity_claims =
-                    crate::registry::identity_claims_from_db("capability", &name, identity_claims);
-                CapabilityRow {
-                    name,
-                    endpoint,
-                    hooks,
-                    user_credentials,
-                    uses,
-                    identity_claims,
-                }
-            },
-        )
-        .collect())
+/// One capability by name; `None` when it is not registered (the lifecycle worker gives up on such a row).
+pub async fn load_capability_manifest(
+    pool: &sqlx::PgPool,
+    name: &str,
+) -> anyhow::Result<Option<CapabilityRow>> {
+    let row: Option<CapabilitySqlRow> = sqlx::query_as(
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims FROM capability_manifest WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(into_row))
 }

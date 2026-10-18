@@ -30,6 +30,10 @@ pub const TYP_IDENTITY: &str = "identity";
 /// `sub` with `Uuid::parse_str`) fails closed on it.
 pub const PROBE_SUBJECT: &str = "kubeclaw-probe";
 pub const PROBE_PURPOSE: &str = "probe";
+/// Forgejo #99: the reserved identity subject and purpose of the coordinator's principal-lifecycle deliveries
+/// (`kubeclaw/on_principal_*`). Like `PROBE_SUBJECT` the subject is deliberately NOT a UUID, so no `PrincipalId` can equal it.
+pub const LIFECYCLE_SUBJECT: &str = "kubeclaw-lifecycle";
+pub const LIFECYCLE_PURPOSE: &str = "lifecycle";
 pub const TYP_TUNNEL: &str = "tunnel";
 
 /// Gateway delegation tokens (docs/specs/2026-10-02-v2-capability-composition.md
@@ -951,6 +955,21 @@ impl KeyRing {
             audience,
             &PrincipalClaims::default(),
             Some(PROBE_PURPOSE),
+            ttl,
+        )
+    }
+
+    /// The identity of a principal-lifecycle delivery (forgejo #99): `sub = channel_instance = conversation_ref =
+    /// LIFECYCLE_SUBJECT`, `purpose = "lifecycle"`, no principal claims (the probe token's shape). The principal the event is about
+    /// travels in the call arguments, never in the token.
+    pub fn mint_lifecycle_identity(&self, audience: &str, ttl: Duration) -> anyhow::Result<String> {
+        self.mint_identity_wire(
+            LIFECYCLE_SUBJECT,
+            LIFECYCLE_SUBJECT,
+            LIFECYCLE_SUBJECT,
+            audience,
+            &PrincipalClaims::default(),
+            Some(LIFECYCLE_PURPOSE),
             ttl,
         )
     }
@@ -3123,6 +3142,60 @@ mod tests {
             "exp is now + the ttl: {}",
             old.exp - now
         );
+    }
+
+    #[test]
+    fn a_lifecycle_identity_carries_the_lifecycle_claims_and_no_principal() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_lifecycle_identity("docs", Duration::from_secs(60))
+            .unwrap();
+        let c = ring.verifying_only().verify_identity(&tok, "docs").unwrap();
+        assert_eq!(LIFECYCLE_SUBJECT, "kubeclaw-lifecycle");
+        assert_eq!(LIFECYCLE_PURPOSE, "lifecycle");
+        assert_ne!(LIFECYCLE_PURPOSE, PROBE_PURPOSE);
+        assert_eq!(c.principal, LIFECYCLE_SUBJECT);
+        assert!(
+            uuid::Uuid::parse_str(&c.principal).is_err(),
+            "the subject must not be a UUID: no PrincipalId can equal it and the gateway's Uuid::parse_str on `sub` fails closed"
+        );
+        assert_eq!(c.purpose.as_deref(), Some("lifecycle"));
+        assert_eq!(
+            (c.channel_instance.as_str(), c.conversation_ref.as_str()),
+            (LIFECYCLE_SUBJECT, LIFECYCLE_SUBJECT)
+        );
+        assert_eq!(
+            (c.channel_verified, c.username, c.email, c.groups),
+            (None, None, None, None),
+            "no principal claims on a lifecycle token"
+        );
+        assert!(c.channel_trust.is_none());
+    }
+
+    #[test]
+    fn a_lifecycle_identity_is_audience_pinned_and_lives_exactly_its_ttl() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_lifecycle_identity("docs", Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&tok, "other")
+                .is_err(),
+            "no cross-capability replay"
+        );
+        let exp = payload_json(&tok)["exp"].as_i64().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            (exp - now - 60).abs() <= 2,
+            "exp is now + 60: {}",
+            exp - now
+        );
+        assert_eq!(payload_json(&tok)["purpose"], "lifecycle");
+        assert_eq!(payload_json(&tok)["sub"], "kubeclaw-lifecycle");
     }
 
     // ---- secret backends: descriptors in the broker token (spec 4.3) ----

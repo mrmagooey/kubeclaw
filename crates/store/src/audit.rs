@@ -85,7 +85,7 @@ pub async fn list_authz_audit(
 /// The one `INSERT INTO authz_audit`. `via` must come only from a verified
 /// delegation token's `via` claim, never from request input.
 pub async fn insert_audit(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     principal: Uuid,
     verb: &str,
     resource: &str,

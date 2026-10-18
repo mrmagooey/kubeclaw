@@ -229,11 +229,12 @@ impl std::error::Error for LastActiveAdminLockout {}
 /// when `username` was already at `to_active`'s target status -- disable/
 /// enable are desired-state verbs (idempotent, per the admin route's own
 /// contract), not edge-triggered events, so calling either twice in a row
-/// is not an error.
+/// is not an error. `Erased`: a re-enable of an erased user was refused; nothing was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetUserStatusOutcome {
     Changed,
     Unchanged,
+    Erased,
 }
 
 /// Sets `username`'s `"user".status` to `'active'` (`to_active: true`) or
@@ -273,6 +274,10 @@ pub enum SetUserStatusOutcome {
 /// `Unchanged` call (the branch above, already returned) touches neither
 /// column: idempotency means "no write happened," not "the timestamp moved
 /// anyway."
+///
+/// (#99) A real flip also enqueues the lifecycle event (`disabled`/`enabled`) for every capability declaring the matching
+/// hook, in this same transaction and stamped with the new `status_changed_at`; a rolled-back or `Unchanged` call enqueues
+/// nothing. A re-enable of an erased user returns `Erased` and writes nothing.
 pub async fn set_user_status(
     pool: &PgPool,
     username: &str,
@@ -284,14 +289,22 @@ pub async fn set_user_status(
         .execute(&mut *tx)
         .await?;
 
-    let row: Option<(uuid::Uuid, String)> =
-        sqlx::query_as(r#"SELECT id, status FROM "user" WHERE username = $1 FOR UPDATE"#)
-            .bind(username)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((id, current_status)) = row else {
+    let row: Option<(uuid::Uuid, String, bool, bool)> = sqlx::query_as(
+        r#"SELECT id, status, erased_at IS NOT NULL, kind = 'human' FROM "user" WHERE username = $1 FOR UPDATE"#,
+    )
+    .bind(username)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, current_status, erased, is_human)) = row else {
         return Ok(None);
     };
+
+    // #99: an erased user is terminal. Checked BEFORE the `Unchanged` shortcut and the UPDATE, so no later writer path can
+    // resurrect the tombstone. Disabling it is the ordinary `Unchanged` (it is already disabled).
+    if to_active && erased {
+        tx.rollback().await?;
+        return Ok(Some(SetUserStatusOutcome::Erased));
+    }
 
     let target_status = if to_active { "active" } else { "disabled" };
     if current_status == target_status {
@@ -360,13 +373,25 @@ pub async fn set_user_status(
     // first takes locks, and `now()` is transaction-START time -- it would
     // backdate the transition by the lock wait, slightly widening the
     // window in which a session issued just before it still passes.
-    sqlx::query(
-        r#"UPDATE "user" SET status = $2, status_changed_at = clock_timestamp() WHERE id = $1"#,
+    let stamped: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        r#"UPDATE "user" SET status = $2, status_changed_at = clock_timestamp() WHERE id = $1 RETURNING status_changed_at"#,
     )
     .bind(id)
     .bind(target_status)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
+
+    // #99: the lifecycle event commits (or rolls back) with the flip; the last statement before `commit`.
+    // Service principals are out of scope for lifecycle events: flip, but announce nothing.
+    if is_human {
+        crate::lifecycle_outbox::enqueue_in_tx(
+            &mut tx,
+            id,
+            if to_active { "enabled" } else { "disabled" },
+            stamped,
+        )
+        .await?;
+    }
 
     tx.commit().await?;
     Ok(Some(SetUserStatusOutcome::Changed))
@@ -1452,6 +1477,11 @@ mod tests {
     fn set_user_status_outcome_changed_and_unchanged_are_distinct() {
         assert_ne!(
             SetUserStatusOutcome::Changed,
+            SetUserStatusOutcome::Unchanged
+        );
+        assert_ne!(SetUserStatusOutcome::Erased, SetUserStatusOutcome::Changed);
+        assert_ne!(
+            SetUserStatusOutcome::Erased,
             SetUserStatusOutcome::Unchanged
         );
     }

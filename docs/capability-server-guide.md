@@ -71,8 +71,8 @@ What your tool returns, and what the model and the user each see, is
 ## 6. Hooks
 
 A hook is a tool with a reserved name. You declare the ones you serve in the manifest's `hooks` array; no other `kubeclaw/` name is
-accepted there. Hooks are hidden from the model but not outside authorization: the coordinator calls a hook only for a principal
-who may reach `capability:<your name>`. Authority: architecture spec section 6.3; M2b spec section 6; code in
+accepted there. The turn hooks are hidden from the model but not outside authorization: the coordinator calls them only for a principal
+who may reach `capability:<your name>`. The three principal-lifecycle hooks are the exception (they are about a user, not called for one; see the capability author guide section 5m). Authority: architecture spec section 6.3; M2b spec section 6; code in
 `crates/coordinator/src/turn/hooks.rs`.
 
 | Hook | When | Arguments | You return | On failure |
@@ -80,8 +80,11 @@ who may reach `capability:<your name>`. Authority: architecture spec section 6.3
 | `kubeclaw/on_attachment` | before the model runs, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>"}]}` | content blocks (for example a transcript) | fail closed: the turn fails |
 | `kubeclaw/on_turn_pre` | before the model runs, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
 | `kubeclaw/on_turn_post` | after the reply was sent | `{}` | ignored | fail open (logged) |
+| `kubeclaw/on_principal_disabled` | after a user is disabled (not on an idempotent repeat) | `{"principal","event","event_id","occurred_at"}` | ignored (`isError: true` or an error is retried) | retried with backoff for up to 7 days |
+| `kubeclaw/on_principal_enabled` | after a user is re-enabled | as above | as above | as above |
+| `kubeclaw/on_principal_erased` | after a user's erase completes for the first time | as above | as above | as above |
 
-The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override.
+The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override. The lifecycle hooks are delivered from a durable outbox, not from a turn.
 
 - **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, the coordinator being unable to create your tokens, or an
   over-size payload, fails the turn (a fail-open hook with a mint failure is skipped). A capability the principal may not reach is

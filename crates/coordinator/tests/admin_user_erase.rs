@@ -846,3 +846,50 @@ async fn a_busy_owned_conversation_is_409_and_a_rerun_completes_with_one_more_au
         "exactly one row for the completed erase"
     );
 }
+
+#[tokio::test]
+async fn enabling_an_erased_user_is_409_user_erased() {
+    let (pool, _c) = test_pool().await;
+    let victim = seed_local_user(&pool, "victim", "correct-horse-battery-320").await;
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    set_status(&pool, "victim", "disabled").await;
+    let enable = |who: &'static str| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            client
+                .post(format!("http://{addr}/admin/users/{}/enable", pct(who)))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    // control: before the erase, enable works (and puts the user back to disabled for the erase)
+    let ok = enable("victim").await;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    set_status(&pool, "victim", "disabled").await;
+    assert_eq!(
+        erase(&client, addr, &token, "victim").await.status(),
+        reqwest::StatusCode::OK
+    );
+    let refused = enable("victim").await;
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    let body = refused.json::<Value>().await.unwrap();
+    assert_eq!(body["code"], "user_erased", "{body}");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(r#"SELECT status FROM "user" WHERE id = $1"#)
+            .bind(victim.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "disabled"
+    );
+}

@@ -13,6 +13,7 @@ pub mod gateway;
 pub mod identity_link;
 pub mod ids;
 pub mod jobs;
+pub mod lifecycle;
 pub mod llm;
 pub mod net;
 pub mod principal_claims;

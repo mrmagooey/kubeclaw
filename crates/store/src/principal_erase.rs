@@ -16,7 +16,10 @@ pub struct PrincipalEraseCounts {
     pub link_codes_removed: u64,
     pub quota_buckets_removed: u64,
     pub group_memberships_removed: u64,
-    /// True iff this call wrote the erase audit row (it does when any count above is non-zero). The caller writes its own
+    /// True iff THIS call set `"user".erased_at` (the first complete erase) and therefore enqueued the `erased` lifecycle event.
+    /// Counts as "erased something" for `audited`.
+    pub newly_erased: bool,
+    /// True iff this call wrote the erase audit row (it does when any count above is non-zero or `newly_erased`). The caller writes its own
     /// row iff this is false.
     pub audited: bool,
 }
@@ -48,12 +51,13 @@ pub async fn erase_principal_rows(
         return Err(PrincipalEraseError::Protected);
     }
     let mut tx = pool.begin().await?;
-    let row: Option<(String, String)> =
-        sqlx::query_as(r#"SELECT status, kind FROM "user" WHERE id = $1 FOR UPDATE"#)
-            .bind(user)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((status, kind)) = row else {
+    let row: Option<(String, String, bool)> = sqlx::query_as(
+        r#"SELECT status, kind, erased_at IS NOT NULL FROM "user" WHERE id = $1 FOR UPDATE"#,
+    )
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, kind, already_erased)) = row else {
         return Err(PrincipalEraseError::NotFound);
     };
     if kind != "human" {
@@ -62,9 +66,7 @@ pub async fn erase_principal_rows(
     if status != "disabled" {
         return Err(PrincipalEraseError::NotDisabled);
     }
-    let mut c = PrincipalEraseCounts::default();
-
-    c.tasks_cancelled = sqlx::query(
+    let tasks_cancelled = sqlx::query(
         "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:principal_erased', \
                 cancel_reason = 'cancelled' WHERE principal = $1 AND status = 'running'",
     )
@@ -72,6 +74,10 @@ pub async fn erase_principal_rows(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let mut c = PrincipalEraseCounts {
+        tasks_cancelled,
+        ..Default::default()
+    };
     c.tasks_scrubbed = sqlx::query(
         "UPDATE task SET description = '[erased]', \
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
@@ -127,6 +133,22 @@ pub async fn erase_principal_rows(
         .bind(user)
         .execute(&mut *tx)
         .await?;
+    // #99: the flag and the `erased` event are the LAST steps of the transaction, so a capability is told only after KubeClaw's
+    // own erase has completed; a re-run (already erased) neither moves the flag nor enqueues again.
+    if !already_erased {
+        let at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            r#"UPDATE "user" SET erased_at = clock_timestamp() WHERE id = $1 AND erased_at IS NULL RETURNING erased_at"#,
+        )
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(at) = at {
+            c.newly_erased = true;
+            crate::lifecycle_outbox::enqueue_in_tx(&mut tx, user, "erased", at)
+                .await
+                .map_err(PrincipalEraseError::Db)?;
+        }
+    }
     // One audit row; the user's UUID only, never username or email. A no-op re-run writes none.
     if c != PrincipalEraseCounts::default() {
         c.audited = true;

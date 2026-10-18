@@ -249,21 +249,22 @@ pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog
         .collect()
 }
 
-/// The `kubeclaw/on_*` names a capability's `hooks[]` may declare, matching
-/// `crate::turn::hooks::HookKind::reserved_name`'s three values exactly. A
-/// unit test below pins the two lists to agree via an exhaustive match over
-/// `HookKind` (not hardcoded strings), so adding a `HookKind` variant fails
-/// to compile until this list is updated too. Duplicated as a plain list
-/// rather than a call into `turn::hooks`: the manifest validator has no
-/// reason to depend on turn-loop internals, and both lists are small enough
-/// that a test catching drift costs less than the coupling would.
+/// The `kubeclaw/on_*` names a capability's `hooks[]` may declare: `crate::turn::hooks::HookKind::reserved_name`'s three turn
+/// hooks plus `crate::lifecycle::LifecycleEvent::reserved_name`'s three principal-lifecycle hooks (six in all). A unit
+/// test below pins the list to both enums via exhaustive matches (not hardcoded strings), so adding a variant to either fails
+/// to compile until this list is updated too. Duplicated as a plain list rather than a call into those modules: the manifest
+/// validator has no reason to depend on turn-loop internals, and the lists are small enough that a test catching drift costs
+/// less than the coupling would.
 const KNOWN_HOOK_NAMES: &[&str] = &[
     "kubeclaw/on_turn_pre",
     "kubeclaw/on_attachment",
     "kubeclaw/on_turn_post",
+    "kubeclaw/on_principal_disabled",
+    "kubeclaw/on_principal_enabled",
+    "kubeclaw/on_principal_erased",
 ];
 
-/// Returns every hook name in `hooks` that is NOT one of the three known
+/// Returns every hook name in `hooks` that is NOT one of the six known
 /// reserved names; empty means valid. The manifest JSON Schema's own
 /// `hooks[].enum` already rejects an unknown hook (R3's third bullet is
 /// belt-and-braces on top of that, the same posture `identity.rs`'s
@@ -957,17 +958,10 @@ mod tests {
         );
     }
 
-    /// Pins `KNOWN_HOOK_NAMES` to `turn::hooks::HookKind` for real: builds
-    /// the set of expected names by calling `HookKind::reserved_name()` on
-    /// every variant (not by hardcoding the strings a second time), and the
-    /// list of variants is run through a match with NO wildcard arm --
-    /// adding a `HookKind` variant makes that match non-exhaustive and
-    /// fails to compile right here, until both this list and
-    /// `KNOWN_HOOK_NAMES` are updated to match. Mutation that must make
-    /// this fail: add a fourth string to `KNOWN_HOOK_NAMES` that isn't any
-    /// `HookKind` variant's `reserved_name()`.
+    /// Mutation that must make this fail: add a seventh string to `KNOWN_HOOK_NAMES`.
     #[test]
-    fn known_hook_names_is_pinned_to_every_hookkind_variants_reserved_name() {
+    fn known_hook_names_is_pinned_to_every_hookkind_and_lifecycle_event_variant() {
+        use crate::lifecycle::LifecycleEvent;
         use crate::turn::hooks::HookKind;
 
         let all_kinds = [
@@ -980,21 +974,70 @@ mod tests {
                 HookKind::OnAttachment | HookKind::OnTurnPre | HookKind::OnTurnPost => {}
             }
         }
+        let all_events = [
+            LifecycleEvent::Disabled,
+            LifecycleEvent::Enabled,
+            LifecycleEvent::Erased,
+        ];
+        for e in &all_events {
+            match e {
+                LifecycleEvent::Disabled | LifecycleEvent::Enabled | LifecycleEvent::Erased => {}
+            }
+        }
 
-        let expected: std::collections::BTreeSet<&str> =
-            all_kinds.iter().map(HookKind::reserved_name).collect();
+        let expected: std::collections::BTreeSet<&str> = all_kinds
+            .iter()
+            .map(HookKind::reserved_name)
+            .chain(all_events.iter().map(LifecycleEvent::reserved_name))
+            .collect();
+        assert_eq!(
+            expected.len(),
+            all_kinds.len() + all_events.len(),
+            "no two variants share a reserved name"
+        );
+        assert_eq!(KNOWN_HOOK_NAMES.len(), 6);
+        assert_eq!(all_kinds.len() + all_events.len(), KNOWN_HOOK_NAMES.len());
         let actual: std::collections::BTreeSet<&str> = KNOWN_HOOK_NAMES.iter().copied().collect();
         assert_eq!(
             expected, actual,
-            "KNOWN_HOOK_NAMES must equal every HookKind variant's reserved_name(), as a set"
+            "KNOWN_HOOK_NAMES must equal every HookKind and LifecycleEvent variant's reserved_name(), as a set"
         );
     }
 
+    /// The JSON schema's hooks enum and `KNOWN_HOOK_NAMES` must not drift apart.
     #[test]
-    fn unknown_hooks_accepts_the_three_known_names_and_rejects_anything_else() {
+    fn manifest_schema_hooks_enum_equals_known_hook_names() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../proto/schemas/manifest-capability.schema.json"
+        ))
+        .unwrap();
+        let in_schema: std::collections::BTreeSet<&str> = schema["properties"]["hooks"]["items"]
+            ["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let known: std::collections::BTreeSet<&str> = KNOWN_HOOK_NAMES.iter().copied().collect();
+        assert_eq!(in_schema, known);
+        for h in KNOWN_HOOK_NAMES {
+            let m = serde_json::json!({
+                "name": "c", "image": format!("r.example/c@sha256:{}", "0".repeat(64)),
+                "endpoint": "http://c:8080/mcp", "credentials": [], "hooks": [h]
+            });
+            assert!(
+                kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::ManifestCapability, &m)
+                    .is_ok(),
+                "{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_hooks_accepts_every_known_name_and_rejects_anything_else() {
         // Positive control: every name in KNOWN_HOOK_NAMES itself is
-        // accepted (that this list is exactly `HookKind`'s three reserved
-        // names is proven independently by the pin test above).
+        // accepted (that this list is `HookKind`'s three plus `LifecycleEvent`'s three
+        // is proven independently by the pin test above).
         assert_eq!(
             unknown_hooks(
                 &KNOWN_HOOK_NAMES
@@ -1010,6 +1053,23 @@ mod tests {
         assert_eq!(
             unknown_hooks(&["kubeclaw/on_bogus".to_string()]),
             vec!["kubeclaw/on_bogus".to_string()]
+        );
+    }
+
+    #[test]
+    fn unknown_hooks_accepts_each_lifecycle_name_and_rejects_a_near_miss() {
+        let ok: Vec<String> = [
+            "kubeclaw/on_principal_disabled",
+            "kubeclaw/on_principal_enabled",
+            "kubeclaw/on_principal_erased",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(unknown_hooks(&ok), Vec::<String>::new());
+        assert_eq!(
+            unknown_hooks(&["kubeclaw/on_principal_deleted".to_string()]),
+            vec!["kubeclaw/on_principal_deleted".to_string()]
         );
     }
 

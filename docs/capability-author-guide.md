@@ -444,7 +444,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 |---|---|---|---|
 | `typ` | string | yes | Always `"identity"`. Reject any other value: other KubeClaw tokens are signed with the same keys. |
 | `aud` | string | yes | The one capability the token was minted for (`tool:<name>` for a tool Job). Reject any other value. |
-| `sub` | string | yes | The user's UUID (the principal the call is charged to). Health probes use the reserved string `kubeclaw-probe`, which is not a UUID. |
+| `sub` | string | yes | The user's UUID (the principal the call is charged to). Health probes use the reserved string `kubeclaw-probe` and principal-lifecycle deliveries `kubeclaw-lifecycle` ([section 5m](#5m-principal-lifecycle-hooks)); neither is a UUID. |
 | `channel_instance` | string | yes | The channel instance of the turn; empty in service mode. |
 | `conversation_ref` | string | yes | The channel's reference for the conversation; empty in service mode. |
 | `exp` | integer | yes | Expiry, in seconds since the Unix epoch. Reject once the current time is later than it (no leeway). |
@@ -453,7 +453,7 @@ these claims. Unknown claims must be ignored, because optional claims may be add
 | `username` | string | no | See section 5c. |
 | `email` | string or `null` | no | See section 5c. `null` means declared and not on record. |
 | `groups` | array of `{name, source}` | no | See section 5c. |
-| `purpose` | string | no | `"probe"` on the coordinator's health probes (see "Health probes"); absent on every other token. |
+| `purpose` | string | no | `"probe"` on the coordinator's health probes (see "Health probes"), `"lifecycle"` on principal-lifecycle deliveries ([section 5m](#5m-principal-lifecycle-hooks)); absent on every other token. |
 
 There is no `iat`, `nbf` or `jti`. The only time bound is `exp` (about 60 seconds for a call token), and a token is replayable until then. A claim that is absent is not the same as an empty one: see section 5c.
 
@@ -1235,6 +1235,7 @@ thing.)
   `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream (Server-Sent Events, `text/event-stream`). `x-kubeclaw-delegation` rides on
   `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). `x-kubeclaw-user-credentials` rides on `tools/call` only, and only for a capability that declares `user_credentials` ([Per-user credentials](#per-user-credentials)); the request `_meta` then also carries `kubeclaw/user_services`. If you return an `Mcp-Session-Id`, it is echoed on
   every later request of that session.
+- **Lifecycle hook calls are the exception to the user headers.** `kubeclaw/on_principal_*` calls ([section 5m](#5m-principal-lifecycle-hooks)) carry the lifecycle identity token and NO `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials` and no request `_meta`.
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
 - **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
   `notifications/initialized`, then the operation's request (a probe or listing sends one `tools/list` per page, see "Health probes"), then a best-effort `DELETE` of the session (2 s timeout, answer ignored,
@@ -1406,6 +1407,43 @@ qualified-name pattern and the `inputSchema` check.
 | C12 | key rotation (5b) | after the suite rotates to a new kid, a token from the new key is accepted (you refresh on an unknown kid); up to 3 attempts 1 s apart, to allow for your refresh cooldown; SKIP in `--signing-key-file` mode |
 | C13 | session close (5i) | if you issued `Mcp-Session-Id`, `DELETE` answers 200, 202, 204, 404 or 405; SKIP if you issue none |
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
+
+## 5m. Principal lifecycle hooks
+
+A capability that keeps data per user (memory, an index, a workspace database) needs to be told when a user is disabled, re-enabled
+or erased. Declare any of three reserved hooks in the manifest's `hooks` array and serve them as tools of the same name:
+
+| Hook | Sent when |
+|---|---|
+| `kubeclaw/on_principal_disabled` | `POST /admin/users/:username/disable` changes the status (not on an idempotent repeat) |
+| `kubeclaw/on_principal_enabled` | `POST /admin/users/:username/enable` changes the status |
+| `kubeclaw/on_principal_erased` | `POST /admin/users/:username/erase` completes for the first time |
+
+**The call.** A `tools/call` of the reserved name whose `arguments` are exactly these four strings:
+`{"principal": "<user uuid>", "event": "disabled|enabled|erased", "event_id": "<uuid>", "occurred_at": "<RFC 3339 UTC>"}`. It is not
+tied to a turn: no `_meta`, no `x-kubeclaw-delegation`, and it is not checked against the user's grants (the user is the subject of the
+event, not the caller).
+
+**The token.** `Authorization: Bearer <identity token>` as in [section 5b](#5b-verifying-the-identity-token), with `aud` = your capability
+name, `purpose` = `lifecycle` and `sub` = `channel_instance` = `conversation_ref` = `kubeclaw-lifecycle` (not a UUID; there are no
+principal claims, the user is in the arguments). Verify it exactly as section 5b says. `verify_identity` accepts any purpose, so the fence is yours:
+refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool.
+
+**The delivery contract.**
+- Delivery is at-least-once, not exactly-once: **deduplicate by `event_id`** (a retry or a slow answer after the lease can repeat an event).
+- Delivery order is preserved per user for your capability: you never see `enabled` before the `disabled` it follows. A failing event holds that user's
+  later events for you back (other users are unaffected).
+- A result without `isError: true` (and no JSON-RPC error) acknowledges the event. Anything else, including a timeout or a 5xx, is retried with backoff
+  (5 s, 10 s, 20 s, ... capped at 1 hour) for up to 7 days after the event; after that it is given up and audited (`outcome=gave_up:max_age`).
+- Every delivery and every give-up is an `authz_audit` row (resource `capability:<name>`, via `lifecycle`).
+
+**What to do.** On `erased`: delete everything held for the principal (the account stays as a disabled tombstone and can never be re-enabled).
+On `disabled`: stop background work for the principal and keep its data. On `enabled`: resume.
+
+**Not retroactive.** A capability registered after an event does not receive it, users disabled or erased before this feature shipped
+are never announced, and there is no replay. Every capability that declares a hook is told about every user, including users it was never granted to;
+the payload is a UUID and an event name only.
+"Can never be re-enabled" applies to erases completed after this feature shipped; re-running erase on an older tombstone marks it erased and announces `erased` once.
 
 ## 6. What to expect
 

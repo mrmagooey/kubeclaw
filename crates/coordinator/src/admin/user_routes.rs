@@ -195,6 +195,7 @@ pub async fn set_password_route(
 /// (disable only) and the actual write. Idempotent: a target already at the
 /// requested status is the same 200 as a real flip -- disable/enable are
 /// desired-state verbs, not edge-triggered events (S3-T4 brief). Returns the user resource (200).
+/// (#99) Enabling an erased user is `409 user_erased`.
 async fn set_user_status_route(
     state: Arc<AdminState>,
     headers: HeaderMap,
@@ -263,10 +264,16 @@ async fn set_user_status_route(
     }
 
     match rbac::set_user_status(&state.pool, &username, to_active).await {
+        Ok(Some(rbac::SetUserStatusOutcome::Erased)) => Err(AdminError::conflict(
+            "user_erased",
+            "an erased user cannot be re-enabled",
+        )
+        .with_field("username")),
         Ok(Some(outcome)) => {
             let outcome_str = match outcome {
                 rbac::SetUserStatusOutcome::Changed => "changed",
                 rbac::SetUserStatusOutcome::Unchanged => "unchanged",
+                rbac::SetUserStatusOutcome::Erased => "erased",
             };
             // (fu-e1-style) `name` is `?` (Debug), not `%`: see
             // `set_password_route`'s identical reasoning -- an
