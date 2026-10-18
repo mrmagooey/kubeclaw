@@ -14,15 +14,17 @@ const TTL: Duration = Duration::from_secs(120);
 /// Serves `GET /keys` (the verifying half of `ring`) on `listener` until dropped.
 pub async fn serve_keys(listener: tokio::net::TcpListener, ring: SharedRing) {
     async fn keys(State(r): State<SharedRing>) -> Json<VerifyingKeyRing> {
-        Json(r.lock().unwrap().verifying_only())
+        Json(r.lock().unwrap_or_else(|e| e.into_inner()).verifying_only())
     }
     let app = Router::new().route("/keys", get(keys)).with_state(ring);
-    let _ = axum::serve(listener, app).await;
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("conformance /keys server stopped: {e}");
+    }
 }
 
 fn mint(ring: &SharedRing, audience: &str, ttl: Duration) -> anyhow::Result<String> {
     ring.lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .mint_identity(PRINCIPAL, "conformance", "conformance", audience, ttl)
 }
 
@@ -31,7 +33,9 @@ pub fn identity_token(ring: &SharedRing, audience: &str) -> anyhow::Result<Strin
 }
 
 pub fn probe_token(ring: &SharedRing, audience: &str) -> anyhow::Result<String> {
-    ring.lock().unwrap().mint_probe_identity(audience, TTL)
+    ring.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mint_probe_identity(audience, TTL)
 }
 
 /// 1 s TTL; C9 sleeps 2.1 s before using it.
@@ -42,7 +46,7 @@ pub fn short_lived_token(ring: &SharedRing, audience: &str) -> anyhow::Result<St
 /// Validly signed, but `typ=broker`, so an identity verifier must refuse it.
 pub fn broker_typ_token(ring: &SharedRing) -> anyhow::Result<String> {
     ring.lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .mint("conformance", PRINCIPAL, &[], TTL)
 }
 
@@ -52,7 +56,9 @@ pub fn forged_token(kid: &str, audience: &str) -> anyhow::Result<String> {
 }
 
 pub fn rotate(ring: &SharedRing, new_kid: &str) {
-    ring.lock().unwrap().rotate(new_kid);
+    ring.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .rotate(new_kid);
 }
 
 /// `KeyRing` has no `active_kid()`; the kid is in the JWT header of anything it signs.
@@ -69,8 +75,6 @@ pub fn active_kid(ring: &SharedRing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::VerifyingKeyRing;
-    use std::sync::{Arc, Mutex};
 
     fn ring() -> SharedRing {
         Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate(
@@ -143,6 +147,10 @@ mod tests {
     fn forged_token_rejected() {
         let r = ring();
         let vk = r.lock().unwrap().verifying_only();
+        // Control: the real ring's own token with the same kid and audience verifies,
+        // so the forged failure below is attributable to the signature alone.
+        let real = identity_token(&r, "echo").unwrap();
+        vk.verify_identity(&real, "echo").unwrap();
         let t = forged_token("conformance-1", "echo").unwrap();
         assert!(vk.verify_identity(&t, "echo").is_err());
     }
