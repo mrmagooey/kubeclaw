@@ -1338,9 +1338,9 @@ Use this for test environments only, never a production signing key: the file ho
 file that is accessible to other users (any "other" permission bit set; use 0600 or 0440).
 
 **Reading the output.** One line per check, `PASS|FAIL|SKIP <id> <title>: <detail>`, then `N passed, M failed, K skipped`.
-Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. For C6-C10, any reply below HTTP 500 that carries no JSON-RPC result counts as a rejection (typically 401/403 or a JSON-RPC
-error); a JSON-RPC `result`, a 5xx or a transport error is a FAIL. Reserved `kubeclaw/` tool names are not checked against
-the qualified-name pattern.
+Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. For C6-C10, any reply below HTTP 500 that carries no
+JSON-RPC result counts as a rejection (typically 401/403 or a JSON-RPC error); a JSON-RPC `result`, a 5xx or a transport error is a
+FAIL. Reserved `kubeclaw/` tool names are not checked against the qualified-name pattern.
 
 | Id | Check | Passes when |
 |---|---|---|

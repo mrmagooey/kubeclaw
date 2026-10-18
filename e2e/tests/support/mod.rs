@@ -1459,6 +1459,7 @@ pub fn conformance_capability_binary() -> Result<std::path::PathBuf> {
     let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     repo_root.pop(); // e2e/ -> repo root
     let status = Command::new(env!("CARGO"))
+        .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
         .args(["build", "-p", "kubeclaw-conformance-capability", "--manifest-path"])
         .arg(repo_root.join("Cargo.toml"))
         .status()
