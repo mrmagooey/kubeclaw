@@ -409,8 +409,14 @@ async fn a_broker_secret_missing_body_from_the_capability_gains_the_secret_hint(
 /// health state; a user-specific refusal returns before `record_outcome`, so it must not.
 #[tokio::test]
 async fn a_refused_user_credential_call_never_advances_capability_health() {
-    async fn failures(declared: &[&str], direct: bool, keyed: bool) -> Option<u32> {
-        let w = world("http://fake.test/mcp", declared, keyed, true).await;
+    async fn failures(
+        declared: &[&str],
+        direct: bool,
+        keyed: bool,
+        grant: bool,
+        broker: bool,
+    ) -> Option<u32> {
+        let w = world("http://fake.test/mcp", declared, keyed, grant).await;
         let fake = FakeCapability::new(
             vec![tool("lookup")],
             HashMap::from([(
@@ -424,6 +430,9 @@ async fn a_refused_user_credential_call_never_advances_capability_health() {
         fake.set_call_error(Some((ErrorClass::Connection, None)));
         let mut t = turn(&w, Arc::new(fake));
         t.deps.health = CapabilityHealth::in_memory(system_clock());
+        if !broker {
+            t.deps.services = Arc::new(ServiceContext::default());
+        }
         for _ in 0..3 {
             t.llm = Arc::new(FakeLlm::scripted(vec![
                 tool_call("c1", "gh__lookup", json!({})),
@@ -436,19 +445,37 @@ async fn a_refused_user_credential_call_never_advances_capability_health() {
     }
     // Control: no user_credentials, the call reaches the failing client three times.
     assert!(
-        failures(&[], true, true).await.unwrap_or(0) >= 1,
+        failures(&[], true, true, true, true).await.unwrap_or(0) >= 1,
         "control: a real failing call advances health"
     );
     // Refusals: group turn, not keyed. The client is never called.
     assert_eq!(
-        failures(&[TMPL], false, true).await.unwrap_or(0),
+        failures(&[TMPL], false, true, true, true)
+            .await
+            .unwrap_or(0),
         0,
         "group turn"
     );
     assert_eq!(
-        failures(&[TMPL], true, false).await.unwrap_or(0),
+        failures(&[TMPL], true, false, true, true)
+            .await
+            .unwrap_or(0),
         0,
         "not keyed"
+    );
+    assert_eq!(
+        failures(&[TMPL], true, true, false, true)
+            .await
+            .unwrap_or(0),
+        0,
+        "D0 deny"
+    );
+    assert_eq!(
+        failures(&[TMPL], true, true, true, false)
+            .await
+            .unwrap_or(0),
+        0,
+        "no broker origin"
     );
 }
 
@@ -471,4 +498,38 @@ async fn the_fake_records_the_token_the_arm_minted() {
     assert_eq!(toks.len(), 1);
     assert!(toks[0].1.is_some(), "the arm minted and passed a token");
     assert_eq!(fake.contexts()[0].1.user_services.len(), 1);
+}
+
+#[tokio::test]
+async fn a_hook_call_of_a_user_credentials_capability_carries_neither_the_header_nor_the_meta_key()
+{
+    let server = mcp_server("hooked").await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let mut m = manifest(&server.uri(), &[TMPL]);
+    m.hooks = vec!["kubeclaw/on_turn_pre".to_string()];
+    put_capability(&w.pool, &m).await.unwrap();
+    let mut t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    t.llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    t.deps.llm = t.llm.clone();
+    run(&t, &w, true).await;
+    let hooks: Vec<Request> = requests(&server, "tools/call")
+        .await
+        .into_iter()
+        .filter(|r| {
+            serde_json::from_slice::<Value>(&r.body)
+                .map(|b| b["params"]["name"] == "kubeclaw/on_turn_pre")
+                .unwrap_or(false)
+        })
+        .collect();
+    assert!(!hooks.is_empty(), "the on_turn_pre hook was called");
+    for h in hooks {
+        assert!(h.headers.get("x-kubeclaw-user-credentials").is_none());
+        let body: Value = serde_json::from_slice(&h.body).unwrap();
+        assert!(body["params"]["_meta"]
+            .get("kubeclaw/user_services")
+            .is_none());
+    }
 }

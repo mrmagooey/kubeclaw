@@ -920,7 +920,7 @@ async fn capability_user_credentials(
     let mut declared: Vec<String> = capability.user_credentials.clone();
     declared.sort();
     declared.dedup(); // a duplicated name must not double-audit or double-resolve
-                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
     let mut denied: Vec<&str> = Vec::new();
     for id in &declared {
         match authorize_credential(deps.policy.as_ref(), ctx, id).await {

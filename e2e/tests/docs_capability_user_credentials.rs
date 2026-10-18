@@ -76,6 +76,9 @@ fn the_subsection_names_the_field_header_meta_lifetime_and_refusals() {
             "No pod binding",
             "never follow redirects",
             "under your configured broker origin",
+            "never put it in a tool result",
+            "can return a broker-style",
+            "not the capability",
         ],
     );
 }

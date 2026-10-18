@@ -1121,10 +1121,10 @@ platform hands each call a short-lived token for THAT user's key. You never see 
      in-cluster `broker.<kubeclaw-namespace>.svc.cluster.local` address, the same one you already use for `/keys` and the exchange.
 4. **Call the upstream through the broker**: `GET`/`POST` the URL from `_meta["kubeclaw/user_services"]["<name>"]` (add your path) with
    the header's token as `x-kubeclaw-token`. The broker stamps THIS user's secret and applies the service's host binding; the call
-   is logged with `turn=<turn id>`.
+   is logged with `turn=<turn id>`. The broker's `/s/` audit line names the user (`pri`) and the turn (`turn=`), not the capability; an operator ties a call to the capability through the turn id.
 
 Rules for the token: use it only for the call it arrived with; never cache it beyond that call; never log it; never forward it anywhere
-but the broker; and act on it only after you verified the identity token ([section 5b](#5b-verifying-the-identity-token)). When you
+but the broker; never put it in a tool result (results reach the model and the stored conversation); and act on it only after you verified the identity token ([section 5b](#5b-verifying-the-identity-token)). When you
 present it to the broker, never follow redirects (a redirect would carry the token to another host), and check that each
 `_meta["kubeclaw/user_services"]` URL is under your configured broker origin before you send the token. The token is sent
 on `tools/call` only, never on `initialize`, `tools/list`, health probes or hook calls, and a capability that declares nothing
@@ -1148,7 +1148,7 @@ EVERY tool outside direct turns or for users who have not keyed; split tools tha
 declared services through the broker; it reaches only the endpoint the operator registered, over the same transport as your identity
 token. The token carries every declared service the user can use, not just the one the tool needs. A disabled user or a deleted key
 stops working within 120 seconds (the broker does not re-check the user). A broker `secret_missing` or `binding_mismatch` body you pass
-through gains a `/secret <name>` hint, limited to your declared names. `reference/capability-external` implements all of this (its
+through gains a `/secret <name>` hint, limited to your declared names. A capability (or the upstream, through it) can return a broker-style `{"code":"secret_missing"}` body and so make the coordinator show that hint; it can name only the declared names. `reference/capability-external` implements all of this (its
 `user_service` tool).
 
 ### Verify the coordinator's calls ([section 5b](#5b-verifying-the-identity-token))

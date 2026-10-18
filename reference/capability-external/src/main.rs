@@ -81,6 +81,8 @@ struct Exchanged {
 struct App {
     cfg: Config,
     http: reqwest::Client,
+    /// For the per-user broker call: never follows a redirect (the token must not leave the origin named in `_meta`).
+    no_redirect: reqwest::Client,
     held: Mutex<Option<String>>,
     held_broker: Mutex<Option<String>>,
     /// The last exchange (delegation, and the broker token iff the operator granted a declared credential).
@@ -427,7 +429,7 @@ async fn user_service(app: &App, token: Option<&str>, params: &Value) -> String 
         return "user_service no_user_credentials".to_string();
     };
     match app
-        .http
+        .no_redirect
         .get(format!("{url}/headers"))
         .header("x-kubeclaw-token", token)
         .send()
@@ -506,6 +508,11 @@ async fn main() {
         .timeout(Duration::from_secs(10))
         .build()
         .expect("reqwest client");
+    let no_redirect = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest client");
     let bind = cfg.bind.clone();
     // Nothing to serve without a key set: retry until the broker answers, then bind (readiness means "can verify").
     let keys = loop {
@@ -520,6 +527,7 @@ async fn main() {
     let app = Arc::new(App {
         cfg,
         http,
+        no_redirect,
         held: Mutex::new(None),
         held_broker: Mutex::new(None),
         cache: Mutex::new(None),
@@ -577,6 +585,10 @@ mod tests {
         App {
             cfg,
             http: reqwest::Client::new(),
+            no_redirect: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
             held: Mutex::new(None),
             held_broker: Mutex::new(None),
             cache: Mutex::new(None),
@@ -1158,5 +1170,31 @@ mod tests {
         let out = user_service(&app, Some("utok"), &params).await;
         assert!(out.starts_with("user_service status=404"), "{out}");
         assert!(!out.contains("utok"));
+    }
+
+    #[tokio::test]
+    async fn user_service_never_follows_a_redirect_so_the_token_stays_on_the_broker_origin() {
+        use wiremock::matchers::{method, path};
+        let upstream = wiremock::MockServer::start().await;
+        let elsewhere = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/s/1/headers"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/stolen", elsewhere.uri())),
+            )
+            .mount(&upstream)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/stolen"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&elsewhere)
+            .await;
+        let ring = KeyRing::generate("k1");
+        let app = app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only());
+        let params = json!({"_meta": {"kubeclaw/user_services": {"github": format!("{}/s/1", upstream.uri())}}});
+        let out = user_service(&app, Some("utok"), &params).await;
+        assert!(out.starts_with("user_service status=302"), "{out}");
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
     }
 }

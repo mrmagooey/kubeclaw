@@ -893,6 +893,23 @@ fn the_workload_declaration_is_a_strict_dns1123_pair() {
     assert!(validate(SchemaKind::ManifestCapability, &bad_root).is_err());
 }
 
+#[test]
+fn user_credentials_is_bounded_to_sixty_four_items_but_repeats_pass_the_schema() {
+    let with = |n: usize, distinct: usize| {
+        let mut m = capability_with(json!({}));
+        m["user_credentials"] = json!((0..n)
+            .map(|i| format!("svc-{}", i % distinct))
+            .collect::<Vec<_>>());
+        validate(SchemaKind::ManifestCapability, &m).is_ok()
+    };
+    assert!(
+        with(17, 16),
+        "16 distinct + 1 repeat is the admin layer's call, not the schema's"
+    );
+    assert!(with(64, 16));
+    assert!(!with(65, 16), "65 items rejected");
+}
+
 // ---------- G6b: a capability's `credentials` is capped at 16 ----------
 
 fn capability_with_credentials(ids: &[String]) -> serde_json::Value {
