@@ -16,7 +16,9 @@ pub fn free_port() -> u16 {
 }
 
 pub fn new_ring() -> SharedRing {
-    Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate("conformance-1")))
+    Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate(
+        "conformance-1",
+    )))
 }
 
 /// Builds capability-echo ONCE per test binary, into its own target dir (`<base>/conformance-echo`).
@@ -55,7 +57,10 @@ pub fn echo_binary() -> PathBuf {
 pub fn spawn_echo(keys_port: u16) -> (Child, u16) {
     let port = free_port();
     let child = Command::new(echo_binary())
-        .env("KUBECLAW_BROKER_URL", format!("http://127.0.0.1:{keys_port}"))
+        .env(
+            "KUBECLAW_BROKER_URL",
+            format!("http://127.0.0.1:{keys_port}"),
+        )
         .env("KUBECLAW_CAPABILITY_NAME", "echo")
         .env("KUBECLAW_HTTP_BIND", format!("127.0.0.1:{port}"))
         .stdout(Stdio::null())

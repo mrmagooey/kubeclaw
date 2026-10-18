@@ -1,7 +1,7 @@
 # Changelog
 
-All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conformance harness
-(`kubeclaw-conformance-channel`) are recorded here. Format: Keep a Changelog. Versions: see
+All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conformance harnesses
+(`kubeclaw-conformance-channel`, `kubeclaw-conformance-capability`) are recorded here. Format: Keep a Changelog. Versions: see
 `docs/channel-adapter-guide.md` section 17 (the compatibility policy).
 
 ## [Unreleased]
@@ -11,6 +11,7 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 First tagged release. One repo-wide tag covers the proto and the harness built from the same commit.
 
 ### Added
+- Conformance suite `kubeclaw-conformance-capability` (`conformance/capability`): a raw-HTTP MCP client with its own `/keys` server that checks a capability's initialize, tools/list, tool-call and token-verification behaviour (14 checks, PASS/FAIL/SKIP, exit 0 iff none FAIL); capability guide section 5l (#109).
 - Capability `tools/call` carries `params._meta` with `kubeclaw/turn_id`, `kubeclaw/tool_use_id` and `kubeclaw/max_response_bytes`; a successful result may report `_meta["kubeclaw/truncated"] = {"omitted_bytes": N}` and the model sees a truncation line; the 1 MiB abort message now says how to proceed (#95, #116).
 - Channel contract `kubeclaw.channel.v1` (`crates/proto/proto/kubeclaw/channel/v1/channel.proto`) and the
   `kubeclaw-proto` crate, with the `schemas` default feature (disable with `default-features = false`)

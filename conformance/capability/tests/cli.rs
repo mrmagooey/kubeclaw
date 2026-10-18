@@ -11,9 +11,7 @@ fn harness() -> Command {
         .ok()
         .map(|s| s.split_whitespace().map(String::from).collect())
         .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| {
-            vec![env!("CARGO_BIN_EXE_kubeclaw-conformance-capability").to_string()]
-        });
+        .unwrap_or_else(|| vec![env!("CARGO_BIN_EXE_kubeclaw-conformance-capability").to_string()]);
     // Evidence for scripts/verify-release-artifacts.sh that the override (not a fallback) ran.
     eprintln!("harness command: {}", h.join(" "));
     let program = h.remove(0);
@@ -26,28 +24,35 @@ fn harness() -> Command {
 async fn cli_passes_echo_with_exit_zero() {
     let keys_port = free_port();
     let (_child, port) = spawn_echo(keys_port);
-    let out = tokio::time::timeout(Duration::from_secs(150), harness()
-        .args([
-            "--url",
-            &format!("http://127.0.0.1:{port}/mcp"),
-            "--audience",
-            "echo",
-            "--keys-bind",
-            &format!("127.0.0.1:{keys_port}"),
-            "--tool",
-            "echo",
-            "--arguments",
-            r#"{"text":"hi"}"#,
-            "--wait-secs",
-            "60",
-        ])
-        .output())
-        .await
-        .expect("CLI did not exit within 150s")
-        .unwrap();
+    let out = tokio::time::timeout(
+        Duration::from_secs(150),
+        harness()
+            .args([
+                "--url",
+                &format!("http://127.0.0.1:{port}/mcp"),
+                "--audience",
+                "echo",
+                "--keys-bind",
+                &format!("127.0.0.1:{keys_port}"),
+                "--tool",
+                "echo",
+                "--arguments",
+                r#"{"text":"hi"}"#,
+                "--wait-secs",
+                "60",
+            ])
+            .output(),
+    )
+    .await
+    .expect("CLI did not exit within 150s")
+    .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
     assert_eq!(
         stdout.trim_end().lines().last(),
         Some("14 passed, 0 failed, 0 skipped"),
@@ -102,7 +107,12 @@ async fn cli_usage_errors_exit_two() {
         .output()
         .await
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let out = harness()
         .args([
@@ -116,5 +126,10 @@ async fn cli_usage_errors_exit_two() {
         .output()
         .await
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

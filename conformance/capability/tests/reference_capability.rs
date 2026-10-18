@@ -2,7 +2,9 @@
 mod common;
 
 use common::*;
-use kubeclaw_conformance_capability::{report::Status, run_capability_suite, serve_keys, SuiteConfig, CHECKS};
+use kubeclaw_conformance_capability::{
+    report::Status, run_capability_suite, serve_keys, SuiteConfig, CHECKS,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -61,7 +63,11 @@ async fn echo_in_file_mode_skips_only_rotation() {
     println!("{}", report.render());
     assert_eq!(report.results.len(), CHECKS.len(), "{}", report.render());
     for r in &report.results {
-        let want = if r.id == "C12" { Status::Skip } else { Status::Pass };
+        let want = if r.id == "C12" {
+            Status::Skip
+        } else {
+            Status::Pass
+        };
         assert_eq!(r.status, want, "{}: {}", r.id, report.render());
     }
 }

@@ -1453,6 +1453,26 @@ pub fn channel_http_binary() -> Result<std::path::PathBuf> {
     Ok(bin)
 }
 
+/// Builds `conformance/capability` for local execution and returns the path to the compiled
+/// `kubeclaw-conformance-capability` binary (same `--manifest-path` reasoning as `channel_http_binary`).
+pub fn conformance_capability_binary() -> Result<std::path::PathBuf> {
+    let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    repo_root.pop(); // e2e/ -> repo root
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "-p", "kubeclaw-conformance-capability", "--manifest-path"])
+        .arg(repo_root.join("Cargo.toml"))
+        .status()
+        .context("failed to invoke `cargo build -p kubeclaw-conformance-capability`")?;
+    if !status.success() {
+        bail!("building conformance/capability failed");
+    }
+    let bin = repo_root.join("target/debug/kubeclaw-conformance-capability");
+    if !bin.exists() {
+        bail!("expected conformance binary at {bin:?} - did the package name change?");
+    }
+    Ok(bin)
+}
+
 /// A locally-run `reference/channel-http` process, killed on drop. Waits on
 /// its `/healthz` before returning, exactly like
 /// conformance/channel/tests/reference_adapter.rs's own `wait_for_healthy`.
