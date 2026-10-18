@@ -2060,6 +2060,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-conformance-capability"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "kubeclaw-broker",
+ "kubeclaw-coordinator",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "kubeclaw-conformance-channel"
 version = "0.1.0"
 dependencies = [

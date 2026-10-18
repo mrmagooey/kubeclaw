@@ -14,6 +14,7 @@ members = [
     "conformance/tool",
     "reference/channel-http",
     "conformance/channel",
+    "conformance/capability",
     "reference/fake-llm",
     "reference/capability-echo",
     "reference/capability-summarise",
