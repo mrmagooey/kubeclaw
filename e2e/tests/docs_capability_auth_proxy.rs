@@ -56,7 +56,8 @@ fn section() -> String {
     let guide = read_norm(GUIDE);
     let start = guide.find(HEADING).expect("docs/capability-author-guide.md has no section 5k");
     let rest = &guide[start..];
-    rest[..rest.find("## 6.").expect("section 6 follows 5k")].to_string()
+    let tail = &rest[HEADING.len()..];
+    rest[..HEADING.len() + tail.find("## ").expect("a heading follows 5k")].to_string()
 }
 
 #[test]
@@ -69,11 +70,29 @@ fn the_probe_can_see_a_missing_string_and_parse_the_const() {
 
 #[test]
 fn section_5k_covers_the_sidecar_pattern_and_its_limits() {
-    assert_mentions("section 5k", &section(), &[
+    assert_mentions("section 5k", &section().replace(" > ", " "), &[
         "x-kubeclaw-delegation", "Last-Event-ID", "/healthz", "#118", "reference/capability-auth-proxy",
         "fake-upstream-mcp", "test fixture", "capability-namespace-networkpolicy.yaml", "e2e/tests/capability_auth_proxy.rs",
-        "401", "503", "502", "413", "PROXY_TIMEOUT_SECS", "One shared upstream account",
+        "upstream credential unavailable", "Required of any sidecar?", "502", "413", "PROXY_TIMEOUT_SECS",
+        "**Warning — one shared upstream account.**",
+        "anything the account can see is visible to every user who is granted the capability",
+        "/healthz` returns 503 until", "no published image", "capability-auth-proxy:e2e", "e2e/images.Dockerfile",
     ]);
+    let sec = section();
+    assert!(read_raw(GUIDE).contains("\n> **Warning — one shared upstream account.**"), "the warning must be a blockquote");
+    assert!(sec.find("> **Warning").unwrap() < sec.find("**What the sidecar must do**").unwrap(), "warning must precede the requirements");
+}
+
+#[test]
+fn section_5k_configuration_table_matches_the_sidecar_env_names() {
+    let sec = section();
+    let src = read_raw("reference/capability-auth-proxy/src/proxy.rs");
+    for name in ["KUBECLAW_BROKER_URL", "KUBECLAW_CAPABILITY_NAME", "UPSTREAM_URL", "UPSTREAM_TOKEN_FILE", "PROXY_TIMEOUT_SECS", "KUBECLAW_HTTP_BIND"] {
+        assert!(src.contains(&format!("\"{name}\"")), "proxy.rs no longer reads {name}: update guide 5k");
+        assert!(sec.contains(&format!("`{name}`")), "guide 5k does not document {name}");
+    }
+    assert_mentions("section 5k", &sec, &["http://127.0.0.1:9090/mcp", "0.0.0.0:8080"]);
+    assert!(src.contains("http://127.0.0.1:9090/mcp") && src.contains("0.0.0.0:8080") && src.contains("None => 30"), "defaults changed: update guide 5k");
 }
 
 #[test]
@@ -99,7 +118,8 @@ fn changelog_cites_the_issue_and_the_anchor_resolves() {
     assert_mentions("CHANGELOG [0.1.0]", &{
         let c = read_norm("CHANGELOG.md");
         let s = c.find("## [0.1.0]").expect("0.1.0 section");
-        c[s..].to_string()
+        let tail = &c[s + 5..];
+        c[s..s + 5 + tail.find("## [").unwrap_or(tail.len())].to_string()
     }, &["#115"]);
     assert!(anchors_of(GUIDE).contains(&ANCHOR.to_string()), "no heading with anchor {ANCHOR}");
     let raw = read_raw(GUIDE);

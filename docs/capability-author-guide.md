@@ -1220,6 +1220,12 @@ coordinator --Authorization: Bearer <KubeClaw identity token>--> sidecar :8080
             --Authorization: Bearer <upstream credential>-----> 127.0.0.1 upstream MCP server
 ```
 
+> **Warning — one shared upstream account.** The sidecar holds one credential, so every KubeClaw user of the capability acts as
+> that one account. The upstream cannot tell users apart, and anything the account can see is visible to every user who is granted
+> the capability. Do not front a per-user service this way where that would cross a data boundary (a personal mailbox, a private
+> drive, one customer's tenant). Per-user upstream credentials are not supported (forgejo #118); see also
+> [section 5j](#5j-what-kubeclaw-does-not-do-for-you).
+
 **What the sidecar must do**
 
 - **Verify the identity token** exactly as in [section 5b](#5b-verifying-the-identity-token), with `aud` equal to the name the
@@ -1229,9 +1235,11 @@ coordinator --Authorization: Bearer <KubeClaw identity token>--> sidecar :8080
   `MCP-Protocol-Version` and `Last-Event-ID`. Everything else is dropped, so no `x-kubeclaw-*` header reaches the
   upstream, including `x-kubeclaw-delegation`, which carries the user's delegation token. Do not pass headers through by default.
 - **Stream responses.** MCP servers answer with `text/event-stream`; buffering the body breaks them.
-- **Serve an unauthenticated `/healthz`** for the pod's readiness probe. The coordinator's own health probes
-  ([section 5h, "Health probes"](#health-probes)) are ordinary calls and pass through the sidecar like any other, so the sidecar
-  must verify the probe token (`sub` = `kubeclaw-probe`) and the upstream must answer `initialize` and `tools/list` cheaply.
+- **Serve an unauthenticated `/healthz`** for the pod's readiness probe. The reference sidecar's `/healthz` returns 503 until
+  it has loaded KubeClaw's keys, so the pod is not ready before it can verify a token.
+- **Accept the coordinator's health probes.** They are ordinary calls ([section 5h, "Health probes"](#health-probes)) and pass
+  through the sidecar like any other. The sidecar must verify the probe token (`sub` = `kubeclaw-probe`), and the upstream must
+  answer `initialize` and `tools/list` cheaply.
 
 **The network.** The capability's Service targets the sidecar's port only. The upstream binds `127.0.0.1` inside the pod, so
 nothing else can reach it, and nothing can reach it without passing the sidecar. Whatever the upstream itself dials out to (its
@@ -1240,24 +1248,31 @@ where "the chart adds its OWN" egress; that file allows only the broker and DNS 
 credential in whatever way it already does (an environment variable, its own config file). The sidecar needs its own copy, as a
 file it re-reads, so mount the same Secret into both containers.
 
-**One shared upstream account.** The sidecar holds one credential, so every KubeClaw user of the capability acts as that
-one account. The upstream cannot tell users apart, and anything the account can see is visible to every user who is granted
-the capability. Do not front a per-user service this way where that would cross a data boundary (a personal mailbox, a private
-drive, one customer's tenant). Per-user upstream credentials are not supported (forgejo #118); see also
-[section 5j](#5j-what-kubeclaw-does-not-do-for-you).
-
 **Behaviour of the reference sidecar**
 
-| Situation | Result |
-|---|---|
-| Missing or invalid identity token, or keys not loaded yet | 401 |
-| Upstream credential file missing, empty or invalid | 503, body `upstream credential unavailable` |
-| Upstream unreachable | 502 |
-| Request body over 4 MiB | 413 (the body is read only after authentication) |
+| Situation | Result | Required of any sidecar? |
+|---|---|---|
+| Missing or invalid identity token, or keys not loaded yet | 401 | Yes (fail closed) |
+| Upstream credential file missing, empty or invalid | 503, body `upstream credential unavailable` | Yes (never forward without a credential) |
+| Incoming `Authorization` | Replaced with the upstream credential | Yes |
+| Upstream unreachable | 502 | Reference detail |
+| Request body over 4 MiB | 413 (the body is read only after authentication) | Reference detail |
+| `PROXY_TIMEOUT_SECS` | Connect timeout plus the longest idle gap between response chunks, not a limit on the total stream | Reference detail |
+| Failed verification | Refreshes KubeClaw's keys at most once per 10 s | Reference detail |
+| Upstream redirects | Never followed | Reference detail |
+| Response headers | Only `Content-Type` and `Mcp-Session-Id` are copied back | Reference detail |
 
-`PROXY_TIMEOUT_SECS` (default 30) is a connect timeout plus the longest idle gap allowed between response chunks. It is not a
-limit on the total time of a stream. A failed verification refreshes KubeClaw's keys at most once per 10 s. Redirects from the
-upstream are never followed. Only `Content-Type` and `Mcp-Session-Id` are copied back from the upstream's response.
+**Configuration.** There is no published image: build the reference sidecar from `reference/capability-auth-proxy` (the e2e
+builds it as `capability-auth-proxy:e2e` from `e2e/images.Dockerfile`). It reads these environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KUBECLAW_BROKER_URL` | required | Where it fetches KubeClaw's verification keys |
+| `KUBECLAW_CAPABILITY_NAME` | required | The registered capability name; the expected `aud` |
+| `UPSTREAM_URL` | `http://127.0.0.1:9090/mcp` | The upstream MCP endpoint |
+| `UPSTREAM_TOKEN_FILE` | required | Path of the file holding the upstream credential; mount your Secret there and it is re-read |
+| `PROXY_TIMEOUT_SECS` | `30` | Connect timeout and maximum idle gap between response chunks |
+| `KUBECLAW_HTTP_BIND` | `0.0.0.0:8080` | Listen address; the Service targets this port |
 
 **Reference.** `reference/capability-auth-proxy` holds two binaries. `capability-auth-proxy` is the sidecar. `fake-upstream-mcp`
 is a test fixture that stands in for an upstream in tests; it is not a server to deploy. The end-to-end test is
