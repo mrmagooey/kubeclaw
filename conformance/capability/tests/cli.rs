@@ -26,7 +26,7 @@ fn harness() -> Command {
 async fn cli_passes_echo_with_exit_zero() {
     let keys_port = free_port();
     let (_child, port) = spawn_echo(keys_port);
-    let out = harness()
+    let out = tokio::time::timeout(Duration::from_secs(150), harness()
         .args([
             "--url",
             &format!("http://127.0.0.1:{port}/mcp"),
@@ -41,8 +41,9 @@ async fn cli_passes_echo_with_exit_zero() {
             "--wait-secs",
             "60",
         ])
-        .output()
+        .output())
         .await
+        .expect("CLI did not exit within 150s")
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

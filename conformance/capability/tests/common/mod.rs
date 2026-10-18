@@ -19,27 +19,36 @@ pub fn new_ring() -> SharedRing {
     Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate("conformance-1")))
 }
 
-/// Builds capability-echo (another package's bin: CARGO_BIN_EXE_* does not cover it; same pattern as
-/// conformance/channel/tests/reference_adapter.rs, honouring CARGO_TARGET_DIR) and returns its path.
+/// Builds capability-echo ONCE per test binary, into its own target dir (`<base>/conformance-echo`).
+/// The nested `cargo build -p capability-echo` resolves a different feature set from the test build, so
+/// sharing the main target dir makes the two thrash each other (a ~28 s rebuild per test binary).
+/// CARGO_BIN_EXE_* does not cover another package's bin; `<base>` honours CARGO_TARGET_DIR as in
+/// conformance/channel/tests/reference_adapter.rs.
 pub fn echo_binary() -> PathBuf {
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "-p", "capability-echo"])
-        .status()
-        .expect("cargo build");
-    assert!(status.success(), "building capability-echo failed");
-    let mut p = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(d) => PathBuf::from(d),
-        None => {
-            let mut r = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            r.pop();
-            r.pop();
-            r.push("target");
-            r
-        }
-    };
-    p.push("debug/capability-echo");
-    assert!(p.exists(), "expected capability-echo at {p:?}");
-    p
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let mut base = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => {
+                let mut r = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                r.pop();
+                r.pop();
+                r.push("target");
+                r
+            }
+        };
+        base.push("conformance-echo");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "-p", "capability-echo", "--target-dir"])
+            .arg(&base)
+            .status()
+            .expect("cargo build");
+        assert!(status.success(), "building capability-echo failed");
+        let p = base.join("debug/capability-echo");
+        assert!(p.exists(), "expected capability-echo at {p:?}");
+        p
+    })
+    .clone()
 }
 
 /// capability-echo named `echo`, verifying against `http://127.0.0.1:<keys_port>/keys`, serving /mcp on the returned port.
