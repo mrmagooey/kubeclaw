@@ -1004,6 +1004,35 @@ mod tests {
         );
     }
 
+    /// The JSON schema's hooks enum and `KNOWN_HOOK_NAMES` must not drift apart.
+    #[test]
+    fn manifest_schema_hooks_enum_equals_known_hook_names() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../proto/schemas/manifest-capability.schema.json"
+        ))
+        .unwrap();
+        let in_schema: std::collections::BTreeSet<&str> = schema["properties"]["hooks"]["items"]
+            ["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let known: std::collections::BTreeSet<&str> = KNOWN_HOOK_NAMES.iter().copied().collect();
+        assert_eq!(in_schema, known);
+        for h in KNOWN_HOOK_NAMES {
+            let m = serde_json::json!({
+                "name": "c", "image": format!("r.example/c@sha256:{}", "0".repeat(64)),
+                "endpoint": "http://c:8080/mcp", "credentials": [], "hooks": [h]
+            });
+            assert!(
+                kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::ManifestCapability, &m)
+                    .is_ok(),
+                "{h}"
+            );
+        }
+    }
+
     #[test]
     fn unknown_hooks_accepts_every_known_name_and_rejects_anything_else() {
         // Positive control: every name in KNOWN_HOOK_NAMES itself is

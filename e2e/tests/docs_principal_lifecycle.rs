@@ -56,6 +56,7 @@ fn section_5m_documents_the_contract() {
             "isError",
             "registered after",
             "delete everything held for the principal",
+            "re-running erase on an older tombstone marks it erased and announces `erased` once",
         ],
     );
 }

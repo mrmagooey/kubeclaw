@@ -289,13 +289,13 @@ pub async fn set_user_status(
         .execute(&mut *tx)
         .await?;
 
-    let row: Option<(uuid::Uuid, String, bool)> = sqlx::query_as(
-        r#"SELECT id, status, erased_at IS NOT NULL FROM "user" WHERE username = $1 FOR UPDATE"#,
+    let row: Option<(uuid::Uuid, String, bool, bool)> = sqlx::query_as(
+        r#"SELECT id, status, erased_at IS NOT NULL, kind = 'human' FROM "user" WHERE username = $1 FOR UPDATE"#,
     )
     .bind(username)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, current_status, erased)) = row else {
+    let Some((id, current_status, erased, is_human)) = row else {
         return Ok(None);
     };
 
@@ -382,13 +382,16 @@ pub async fn set_user_status(
     .await?;
 
     // #99: the lifecycle event commits (or rolls back) with the flip; the last statement before `commit`.
-    crate::lifecycle_outbox::enqueue_in_tx(
-        &mut tx,
-        id,
-        if to_active { "enabled" } else { "disabled" },
-        stamped,
-    )
-    .await?;
+    // Service principals are out of scope for lifecycle events: flip, but announce nothing.
+    if is_human {
+        crate::lifecycle_outbox::enqueue_in_tx(
+            &mut tx,
+            id,
+            if to_active { "enabled" } else { "disabled" },
+            stamped,
+        )
+        .await?;
+    }
 
     tx.commit().await?;
     Ok(Some(SetUserStatusOutcome::Changed))

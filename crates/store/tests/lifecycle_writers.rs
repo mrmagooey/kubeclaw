@@ -201,6 +201,33 @@ async fn erase_sets_erased_at_and_enqueues_once_and_a_rerun_enqueues_nothing() {
 }
 
 #[tokio::test]
+async fn a_service_principal_flips_status_but_enqueues_nothing() {
+    let (pool, _g) = test_pool().await;
+    insert_cap(&pool, "a", &ALL).await;
+    let svc: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind, status) VALUES ('svc:rag', 'service', 'active') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        set_user_status(&pool, "svc:rag", false).await.unwrap(),
+        Some(SetUserStatusOutcome::Changed)
+    );
+    assert_eq!(status_row(&pool, svc).await.0, "disabled");
+    assert_eq!(
+        set_user_status(&pool, "svc:rag", true).await.unwrap(),
+        Some(SetUserStatusOutcome::Changed)
+    );
+    assert_eq!(status_row(&pool, svc).await.0, "active");
+    assert!(rows(&pool, svc).await.is_empty(), "no events for services");
+    // human control: the same flip does enqueue
+    let h = insert_user(&pool, "human1", None, "active").await;
+    set_user_status(&pool, "human1", false).await.unwrap();
+    assert_eq!(rows(&pool, h).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_failed_erase_sets_no_erased_at_and_enqueues_nothing() {
     let (pool, _g) = test_pool().await;
     let actor = insert_user(&pool, "actor", None, "active").await;

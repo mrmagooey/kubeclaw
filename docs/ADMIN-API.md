@@ -176,7 +176,7 @@ administrator or the caller themself; `403 escalation_refused` as above. Returns
 
 ### POST /admin/users/:username/enable
 
-Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
 
 ### POST /admin/users/:username/erase
 

@@ -1443,6 +1443,7 @@ On `disabled`: stop background work for the principal and keep its data. On `ena
 **Not retroactive.** A capability registered after an event does not receive it, users disabled or erased before this feature shipped
 are never announced, and there is no replay. Every capability that declares a hook is told about every user, including users it was never granted to;
 the payload is a UUID and an event name only.
+"Can never be re-enabled" applies to erases completed after this feature shipped; re-running erase on an older tombstone marks it erased and announces `erased` once.
 
 ## 6. What to expect
 

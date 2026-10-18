@@ -123,7 +123,7 @@ pub fn admit_capability_tools(
     let mut out = Vec::new();
     for tool in tools {
         if tool.name.starts_with("kubeclaw/") {
-            // A hook, not a model-visible tool (Task 5).
+            // A hook (turn or lifecycle), not a model-visible tool: every `kubeclaw/` name is dropped.
             continue;
         }
         let qualified = qualify(capability, &tool.name);
@@ -973,7 +973,16 @@ mod tool_name_tests {
 
     #[test]
     fn rejects_empty_dot_space_slash_colon_and_unicode() {
-        for bad in ["", "a.b", "a b", "a/b", "a:b", "caf\u{e9}", "\u{65e5}\u{672c}", "a\n"] {
+        for bad in [
+            "",
+            "a.b",
+            "a b",
+            "a/b",
+            "a:b",
+            "caf\u{e9}",
+            "\u{65e5}\u{672c}",
+            "a\n",
+        ] {
             assert!(!ok(bad), "{bad:?} must be rejected");
         }
     }
