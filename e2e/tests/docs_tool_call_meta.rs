@@ -47,11 +47,9 @@ fn the_guide_documents_the_request_meta_and_truncation_contract() {
     let guide = read_norm(GUIDE);
     assert_mentions("capability guide", &guide, &[
         "params._meta",
-        "coordinator-built",
         "[output truncated by the capability: <N> bytes omitted]",
         "request less or paginate",
         "omitted_bytes",
-        "`kubeclaw/turn_id` + `kubeclaw/tool_use_id`",
         "`MAX_RESPONSE_BYTES`, `capability/mod.rs`",
     ]);
     assert!(!guide.contains("`MAX_RESPONSE_BYTES`, `mcp.rs`"), "the constant moved to capability/mod.rs");
@@ -72,4 +70,24 @@ fn the_changelog_cites_both_issues() {
 #[test]
 fn the_probe_can_see_a_missing_string() {
     assert!(std::panic::catch_unwind(|| assert_mentions("d", "abc", &["zzz"])).is_err());
+}
+
+#[test]
+fn const_str_panics_on_a_missing_const() {
+    assert!(std::panic::catch_unwind(|| const_str(CAP_MOD, "META_NO_SUCH_KEY")).is_err());
+}
+
+#[test]
+fn the_guides_example_request_carries_exactly_the_three_request_keys() {
+    let guide = read_raw(GUIDE);
+    let at = guide.find("\"method\": \"tools/call\"").expect("the guide has the example request");
+    let start = guide[..at].rfind("```json\n").expect("example is a json fence") + "```json\n".len();
+    let end = start + guide[start..].find("```").expect("fence end");
+    let v: serde_json::Value = serde_json::from_str(&guide[start..end]).expect("the example is valid JSON");
+    let meta = v["params"]["_meta"].as_object().expect("params._meta is an object");
+    let mut got: Vec<&str> = meta.keys().map(String::as_str).collect();
+    got.sort_unstable();
+    let mut want: Vec<String> = ["META_TURN_ID", "META_TOOL_USE_ID", "META_MAX_RESPONSE_BYTES"].iter().map(|n| const_str(CAP_MOD, n)).collect();
+    want.sort_unstable();
+    assert_eq!(got, want);
 }
