@@ -56,18 +56,25 @@ pub fn qualified_name_ok(aud: &str, name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Ok(detail) = the request was rejected; Err(detail) = it was not (a result came back, or a 5xx).
-/// HTTP 200 + a JSON-RPC error counts as a rejection (the reference capability does this).
+/// Ok(detail) = the request was rejected; Err(detail) = it was not.
+/// Rejected iff HTTP 4xx, or HTTP 2xx whose body decoded to a JSON-RPC error (the reference
+/// capability answers bad tokens that way). Anything else (a result, an undecodable 2xx, 1xx, 3xx,
+/// 5xx) is not a clear rejection.
 pub fn classify_rejection(status: u16, rpc: &Result<Rpc, String>) -> Result<String, String> {
-    if status >= 500 {
-        return Err(format!(
+    match status {
+        400..=499 => Ok(format!("rejected (HTTP {status})")),
+        500..=u16::MAX => Err(format!(
             "5xx (HTTP {status}): a bad token must be refused, not crash the server"
-        ));
-    }
-    match rpc {
-        Ok(Rpc::Result(_)) => Err(format!("accepted: HTTP {status} carried a JSON-RPC result")),
-        Ok(Rpc::Error(_)) => Ok(format!("rejected (HTTP {status} + JSON-RPC error)")),
-        Err(_) => Ok(format!("rejected (HTTP {status})")),
+        )),
+        200..=299 => match rpc {
+            Ok(Rpc::Error(_)) => Ok(format!("rejected (HTTP {status} + JSON-RPC error)")),
+            Ok(Rpc::Result(_)) => Err(format!("accepted: HTTP {status} carried a JSON-RPC result")),
+            Err(_) => Err(format!(
+                "ambiguous: HTTP {status} without a JSON-RPC error; reject with 401/403 or a JSON-RPC error"
+            )),
+        },
+        300..=399 => Err(format!("redirected (HTTP {status}); reject with 401/403")),
+        _ => Err(format!("unexpected HTTP {status}; reject with 401/403")),
     }
 }
 
@@ -148,6 +155,13 @@ impl Ctx {
         identity_token(&self.ring, &self.audience).map_err(|e| format!("minting token: {e}"))
     }
 
+    /// Best-effort session cleanup; the result is deliberately ignored.
+    async fn close(&self, token: &str, session: Option<&str>) {
+        if session.is_some() {
+            let _ = self.driver.delete(Some(token), session).await;
+        }
+    }
+
     pub async fn c1(&self) -> CheckResult {
         let token = match self.valid() {
             Ok(t) => t,
@@ -157,6 +171,12 @@ impl Ctx {
             Ok(o) => o,
             Err(e) => return fail("C1", e),
         };
+        let r = Self::c1_result(&o);
+        self.close(&token, o.session.as_deref()).await;
+        r
+    }
+
+    fn c1_result(o: &crate::driver::Opened) -> CheckResult {
         match &o.init_rpc {
             Ok(Rpc::Result(r)) => {
                 if !r["protocolVersion"].is_string() {
@@ -185,6 +205,7 @@ impl Ctx {
         if !matches!(o.init_rpc, Ok(Rpc::Result(_))) {
             return skip("C2", "initialize returned no result");
         }
+        self.close(&token, o.session.as_deref()).await;
         match o.initialized {
             Ok(r) if (400..500).contains(&r.status) => pass(
                 "C2",
@@ -204,7 +225,13 @@ impl Ctx {
             Ok(x) => x,
             Err(r) => return r,
         };
-        let (tools, pages) = match list_all(&self.driver, &token, session.as_deref()).await {
+        let r = self.c3_body(&token, session.as_deref()).await;
+        self.close(&token, session.as_deref()).await;
+        r
+    }
+
+    async fn c3_body(&self, token: &str, session: Option<&str>) -> CheckResult {
+        let (tools, pages) = match list_all(&self.driver, token, session).await {
             Ok(x) => x,
             Err(e) => return fail("C3", e),
         };
@@ -250,8 +277,14 @@ impl Ctx {
             Ok(x) => x,
             Err(r) => return r,
         };
+        let r = self.c4_body(&token, session.as_deref()).await;
+        self.close(&token, session.as_deref()).await;
+        r
+    }
+
+    async fn c4_body(&self, token: &str, session: Option<&str>) -> CheckResult {
         let params = json!({"name": UNKNOWN_TOOL, "arguments": {}, "_meta": meta()});
-        match self.driver.call(&token, session.as_deref(), "tools/call", params).await {
+        match self.driver.call(token, session, "tools/call", params).await {
             Err(e) => fail("C4", e),
             Ok((reply, _)) if reply.status != 200 => fail(
                 "C4",
@@ -282,12 +315,20 @@ impl Ctx {
             Ok(x) => x,
             Err(r) => return r,
         };
+        let r = self.c5_body(name, args, &token, session.as_deref()).await;
+        self.close(&token, session.as_deref()).await;
+        r
+    }
+
+    async fn c5_body(
+        &self,
+        name: &str,
+        args: &Value,
+        token: &str,
+        session: Option<&str>,
+    ) -> CheckResult {
         let params = json!({"name": name, "arguments": args, "_meta": meta()});
-        match self
-            .driver
-            .call(&token, session.as_deref(), "tools/call", params)
-            .await
-        {
+        match self.driver.call(token, session, "tools/call", params).await {
             Err(e) => fail("C5", e),
             Ok((reply, _)) if reply.status != 200 => fail("C5", format!("HTTP {}", reply.status)),
             Ok((_, Err(e))) => fail("C5", e),
@@ -382,13 +423,15 @@ impl Ctx {
                 format!("initialize with the probe token failed: {:?}", o.init_rpc),
             );
         }
-        match list_all(&self.driver, &token, o.session.as_deref()).await {
+        let r = match list_all(&self.driver, &token, o.session.as_deref()).await {
             Ok((t, _)) => pass(
                 "C11",
                 format!("probe identity initialized and listed {} tools", t.len()),
             ),
             Err(e) => fail("C11", e),
-        }
+        };
+        self.close(&token, o.session.as_deref()).await;
+        r
     }
 
     pub async fn c12(&self) -> CheckResult {
@@ -412,12 +455,13 @@ impl Ctx {
                 Err(e) => last = e,
                 Ok(o) => match o.init_rpc {
                     Ok(Rpc::Result(_)) => {
+                        self.close(&token, o.session.as_deref()).await;
                         return pass(
                             "C12",
                             format!(
                             "capability refreshed its keys on the unknown kid (attempt {attempt})"
                         ),
-                        )
+                        );
                     }
                     _ => last = describe_init(&o),
                 },
@@ -627,6 +671,30 @@ mod tests {
         assert!(classify_rejection(500, &e("HTTP 500"))
             .unwrap_err()
             .contains("5xx"));
+        for st in [200u16, 204] {
+            let d = classify_rejection(st, &e("empty")).unwrap_err();
+            assert!(d.contains("ambiguous"), "{d}");
+        }
+        assert!(classify_rejection(200, &e("<html>nope</html>")).is_err());
+        assert!(classify_rejection(302, &e("HTTP 302"))
+            .unwrap_err()
+            .contains("redirected"));
+        assert!(classify_rejection(101, &e("x"))
+            .unwrap_err()
+            .contains("unexpected"));
+        assert!(classify_rejection(404, &e("HTTP 404")).is_ok());
+        assert!(classify_rejection(429, &e("HTTP 429")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn probe_sessions_are_closed_and_failures_ignored() {
+        let mut f = Fake::new();
+        f.del = 500; // a failing cleanup DELETE must not affect the check
+        let ctx = f.ctx(None).await;
+        assert_eq!(ctx.c3().await.status, Status::Pass);
+        assert_eq!(ctx.c4().await.status, Status::Pass);
+        let deletes = f.log.lock().unwrap().iter().filter(|b| b.is_null()).count();
+        assert_eq!(deletes, 2);
     }
 
     #[tokio::test]

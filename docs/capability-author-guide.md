@@ -1338,9 +1338,10 @@ Use this for test environments only, never a production signing key: the file ho
 file that is accessible to other users (any "other" permission bit set; use 0600 or 0440).
 
 **Reading the output.** One line per check, `PASS|FAIL|SKIP <id> <title>: <detail>`, then `N passed, M failed, K skipped`.
-Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. For C6-C10, any reply below HTTP 500 that carries no
-JSON-RPC result counts as a rejection (typically 401/403 or a JSON-RPC error); a JSON-RPC `result`, a 5xx or a transport error is a
-FAIL. Reserved `kubeclaw/` tool names are not checked against the qualified-name pattern.
+Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. For C6-C10, a reply counts as a rejection only if it is
+a 4xx, or a 2xx whose body is a JSON-RPC error; anything else is a FAIL, including a JSON-RPC `result`, a 2xx with no
+JSON-RPC error (empty, HTML), a 3xx, a 5xx or a transport error. Reserved `kubeclaw/` tool names are exempt from both the
+qualified-name pattern and the `inputSchema` check.
 
 | Id | Check | Passes when |
 |---|---|---|
@@ -1348,7 +1349,7 @@ FAIL. Reserved `kubeclaw/` tool names are not checked against the qualified-name
 | C2 | notifications/initialized (5i) | any HTTP answer below 500 (a 4xx refusal is tolerated) |
 | C3 | tools/list (5i) | `result.tools` is an array, `nextCursor` is followed (at most 50 pages), `<audience>__<name>` matches `^[a-zA-Z0-9_-]{1,64}$`, every `inputSchema` has `"type":"object"` |
 | C4 | unknown tool (5i, health) | `tools/call` of an unknown tool is HTTP 200 with a JSON-RPC error or `isError: true`, never 5xx; the detail shows the error code and message |
-| C5 | named tool (2) | with `--tool`: the call, carrying request `_meta`, returns `content` as an array and `isError` absent or boolean; SKIP otherwise |
+| C5 | named tool (2) | with `--tool`: the call, carrying request `_meta`, returns `content` as an array and `isError` absent or `false` (`true` is a FAIL); SKIP otherwise |
 | C6 | missing token (5b) | initialize with no `Authorization` is rejected |
 | C7 | forged token (5b) | a token signed by a key not in `/keys` (same kid) is rejected |
 | C8 | wrong audience (5b) | a validly signed token for another audience is rejected |
