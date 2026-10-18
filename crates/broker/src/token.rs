@@ -76,6 +76,11 @@ pub struct Claims {
     /// catalog creds but returns it with `svc` cleared. Omitted from the wire when zero.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub svc_exp: i64,
+    /// The id of the turn a per-call user-credential token was minted for (`KeyRing::mint_user_credentials`). Only the `/s/`
+    /// audit line reads it, so an operator can tie an upstream call to the turn that caused it; `verify` does not interpret
+    /// it. Omitted from the wire when empty, so every existing token stays byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tid: String,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -89,6 +94,10 @@ pub const MAX_SVC_DESCRIPTORS: usize = 16;
 /// (spec section 8, accepted risk 4: a disabled / deleted / rejected service or user stops working within 15 minutes).
 /// The token itself (and its catalog credentials) may live longer.
 pub const SERVICE_TOKEN_MAX_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// The lifetime of a per-call user-credential token (`KeyRing::mint_user_credentials`), and its hard ceiling: the token is a
+/// pure bearer sent to a capability for ONE `tools/call`, so it must outlive the call by seconds, not minutes.
+pub const USER_CREDENTIAL_TTL: Duration = Duration::from_secs(120);
 
 /// How the secret is placed on the outbound request (mirrors the `service.position` JSON in the registry).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,6 +762,7 @@ impl KeyRing {
             pri: String::new(),
             svc: Vec::new(),
             svc_exp: 0,
+            tid: String::new(),
         };
         self.sign(&claims)
     }
@@ -780,7 +790,7 @@ impl KeyRing {
             let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
             exp.min(now + SERVICE_TOKEN_MAX_TTL.as_secs() as i64)
         };
-        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp)
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "")
     }
 
     /// `mint_with_services` with the caller stating the absolute expiry (the G6b exchange reports the same `exp`). With
@@ -805,7 +815,45 @@ impl KeyRing {
             );
         }
         let svc_exp = if svc.is_empty() { 0 } else { exp };
-        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp)
+        self.mint_services_signed(workload, principal, creds, pri, svc, exp, svc_exp, "")
+    }
+
+    /// The per-call token of a capability's `user_credentials` (forgejo #118): `typ` broker, `sub = pri = <principal uuid>`,
+    /// `creds = []`, the user's descriptors, `tid = <turn id>`, `exp = now + ttl` and `svc_exp = exp`. Refuses a `ttl` above
+    /// `USER_CREDENTIAL_TTL`, an empty `svc`, an empty or non-uuid `pri`, an empty `turn_id`, and any descriptor whose
+    /// `owner` is not exactly `Some(pri)` (the coordinator can never sign another user's, or a shared, descriptor into a
+    /// per-user token; the broker re-checks `owner == pri` on every `/s/` request). Duplicate ids and more than
+    /// `MAX_SVC_DESCRIPTORS` are refused by `check_service_descriptors`.
+    pub fn mint_user_credentials(
+        &self,
+        workload: &str,
+        pri: &str,
+        svc: &[SvcDescriptor],
+        turn_id: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            ttl <= USER_CREDENTIAL_TTL,
+            "a user-credential token may not live longer than {} seconds",
+            USER_CREDENTIAL_TTL.as_secs()
+        );
+        anyhow::ensure!(
+            !svc.is_empty(),
+            "a user-credential token carries at least one service descriptor"
+        );
+        anyhow::ensure!(!pri.is_empty(), "a user-credential token needs a principal");
+        anyhow::ensure!(
+            !turn_id.is_empty(),
+            "a user-credential token needs the turn id it was minted for"
+        );
+        let owner = Uuid::parse_str(pri)
+            .map_err(|_| anyhow::anyhow!("token principal '{pri}' is not a user uuid"))?;
+        anyhow::ensure!(
+            svc.iter().all(|d| d.owner == Some(owner)),
+            "every descriptor in a user-credential token must be owned by its principal"
+        );
+        let exp = Self::expiry_secs(ttl)?;
+        self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -818,6 +866,7 @@ impl KeyRing {
         svc: &[SvcDescriptor],
         exp: i64,
         svc_exp: i64,
+        tid: &str,
     ) -> anyhow::Result<String> {
         check_service_descriptors(pri, svc)?;
         let claims = Claims {
@@ -829,6 +878,7 @@ impl KeyRing {
             pri: pri.to_string(),
             svc: svc.to_vec(),
             svc_exp,
+            tid: tid.to_string(),
         };
         self.sign(&claims)
     }
@@ -960,6 +1010,7 @@ impl KeyRing {
             pri: String::new(),
             svc: Vec::new(),
             svc_exp: 0,
+            tid: String::new(),
         };
         self.sign(&claims)
     }
@@ -1655,6 +1706,7 @@ mod tests {
                 pri: String::new(),
                 svc: Vec::new(),
                 svc_exp: 0,
+                tid: String::new(),
                 sub: "user:alice".to_string(),
                 workload: "job-1".to_string(),
                 creds: vec!["anthropic".to_string()],
@@ -1761,6 +1813,7 @@ mod tests {
                 pri: String::new(),
                 svc: Vec::new(),
                 svc_exp: 0,
+                tid: String::new(),
             })
             .unwrap();
         assert!(
@@ -2178,6 +2231,7 @@ mod tests {
             pri: String::new(),
             svc: Vec::new(),
             svc_exp: 0,
+            tid: String::new(),
         })
         .unwrap()
     }
@@ -2934,6 +2988,7 @@ mod tests {
                 pri: String::new(),
                 svc: Vec::new(),
                 svc_exp: 0,
+                tid: String::new(),
             }
         );
     }
@@ -3300,6 +3355,140 @@ mod tests {
             .as_secs() as i64
     }
 
+    fn owned_desc(n: u128, owner: uuid::Uuid) -> SvcDescriptor {
+        SvcDescriptor {
+            owner: Some(owner),
+            template: true,
+            ..svc_desc(n)
+        }
+    }
+
+    #[test]
+    fn mint_user_credentials_round_trips_tid_pri_svc_and_bounds_svc_exp_to_exp() {
+        let ring = KeyRing::generate("k1");
+        let pri = uuid::Uuid::from_u128(7);
+        let svc = vec![owned_desc(1, pri), owned_desc(2, pri)];
+        let tok = ring
+            .mint_user_credentials(
+                "capability:crm",
+                &pri.to_string(),
+                &svc,
+                "turn-42",
+                USER_CREDENTIAL_TTL,
+            )
+            .unwrap();
+        let c = ring.verify(&tok).unwrap();
+        assert_eq!(c.typ, TYP_BROKER);
+        assert_eq!(c.tid, "turn-42");
+        assert_eq!(c.pri, pri.to_string());
+        assert_eq!(c.sub, pri.to_string());
+        assert_eq!(c.workload, "capability:crm");
+        assert!(
+            c.creds.is_empty(),
+            "a user-credential token names no catalog credential"
+        );
+        assert_eq!(c.svc, svc);
+        assert_eq!(
+            c.svc_exp, c.exp,
+            "descriptors live exactly as long as the token"
+        );
+        assert!(
+            (unix_now() + 115..=unix_now() + 121).contains(&c.exp),
+            "ttl is 120 s, got {}",
+            c.exp - unix_now()
+        );
+    }
+
+    #[test]
+    fn mint_user_credentials_refuses_what_it_must_never_sign() {
+        let ring = KeyRing::generate("k1");
+        let pri = uuid::Uuid::from_u128(7);
+        let other = uuid::Uuid::from_u128(8);
+        let p = pri.to_string();
+        let ok = vec![owned_desc(1, pri)];
+        let w = "capability:crm";
+        let ttl = USER_CREDENTIAL_TTL;
+        assert_eq!(USER_CREDENTIAL_TTL, Duration::from_secs(120));
+        assert!(
+            ring.mint_user_credentials(w, &p, &ok, "t", ttl + Duration::from_secs(1))
+                .is_err(),
+            "ttl above 120 s"
+        );
+        assert!(
+            ring.mint_user_credentials(w, &p, &[], "t", ttl).is_err(),
+            "empty svc"
+        );
+        assert!(
+            ring.mint_user_credentials(w, "", &ok, "t", ttl).is_err(),
+            "empty pri"
+        );
+        assert!(
+            ring.mint_user_credentials(w, "not-a-uuid", &ok, "t", ttl)
+                .is_err(),
+            "pri not a uuid"
+        );
+        assert!(
+            ring.mint_user_credentials(w, &p, &ok, "", ttl).is_err(),
+            "empty turn id"
+        );
+        assert!(
+            ring.mint_user_credentials(w, &p, &[owned_desc(1, other)], "t", ttl)
+                .is_err(),
+            "a descriptor owned by another user"
+        );
+        assert!(
+            ring.mint_user_credentials(w, &p, &[svc_desc(1)], "t", ttl)
+                .is_err(),
+            "an ownerless (shared) descriptor does not belong in a per-user token"
+        );
+        assert!(
+            ring.mint_user_credentials(w, &p, &[owned_desc(1, pri), owned_desc(1, pri)], "t", ttl)
+                .is_err(),
+            "duplicate descriptor ids"
+        );
+        let many: Vec<_> = (0..17u128).map(|n| owned_desc(n + 1, pri)).collect();
+        assert!(
+            ring.mint_user_credentials(w, &p, &many, "t", ttl).is_err(),
+            "more than 16"
+        );
+    }
+
+    #[test]
+    fn a_token_without_tid_serialises_byte_identically_and_verifies() {
+        let ring = KeyRing::generate("k1");
+        // The wire form of every pre-existing mint path has no `tid` member.
+        let plain = ring
+            .mint_with_services("job-1", "u", &[], "", &[], Duration::from_secs(60))
+            .unwrap();
+        let payload = plain.split('.').nth(1).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert!(json.get("tid").is_none(), "{json}");
+        let c = ring.verify(&plain).unwrap();
+        assert_eq!(c.tid, "");
+        // An old token (no `tid` on the wire) deserialises to the empty default.
+        let old = r#"{"sub":"u","workload":"w","creds":[],"exp":1,"typ":"broker"}"#;
+        assert_eq!(serde_json::from_str::<Claims>(old).unwrap().tid, "");
+        // Serialising an empty `tid` writes no member at all.
+        let s = serde_json::to_string(&serde_json::from_str::<Claims>(old).unwrap()).unwrap();
+        assert!(!s.contains("tid"), "{s}");
+        // And a user-credential token does carry it.
+        let pri = uuid::Uuid::from_u128(7);
+        let user = ring
+            .mint_user_credentials(
+                "capability:c",
+                &pri.to_string(),
+                &[owned_desc(1, pri)],
+                "turn-9",
+                USER_CREDENTIAL_TTL,
+            )
+            .unwrap();
+        let payload = user.split('.').nth(1).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(json["tid"], "turn-9");
+    }
+
     #[test]
     fn only_the_descriptors_are_capped_at_fifteen_minutes_not_the_token() {
         let ring = KeyRing::generate("k1");
@@ -3354,6 +3543,7 @@ mod tests {
             pri: String::new(),
             svc,
             svc_exp,
+            tid: String::new(),
         }
     }
 
@@ -3486,6 +3676,7 @@ mod tests {
                 pri: String::new(),
                 svc: (1..=17).map(svc_desc).collect(),
                 svc_exp: 0,
+                tid: String::new(),
             })
             .unwrap();
         assert!(ring.verify(&forged).is_err());
