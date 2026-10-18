@@ -56,7 +56,7 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
-| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled` | the request conflicts with current state |
+| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased` | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
@@ -172,11 +172,11 @@ grants. `404` for an unknown user.
 ### POST /admin/users/:username/disable
 
 Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
-administrator or the caller themself; `403 escalation_refused` as above. Returns the user.
+administrator or the caller themself; `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
 
 ### POST /admin/users/:username/enable
 
-Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user.
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
 
 ### POST /admin/users/:username/erase
 
@@ -186,7 +186,7 @@ user's running and queued turns and running tasks, erases each conversation the 
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
 and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
 Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
-Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request.
+Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
 
 `200` with the counts:
 
