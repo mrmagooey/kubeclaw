@@ -182,6 +182,31 @@ pub const META_MAX_RESPONSE_BYTES: &str = "kubeclaw/max_response_bytes";
 /// Result `_meta` key: set by a capability when it truncated its response.
 pub const META_TRUNCATED: &str = "kubeclaw/truncated";
 
+/// Sensitive request header carrying the per-call broker token of a capability's `user_credentials` (forgejo #118).
+pub const USER_CREDENTIALS_HEADER: &str = "x-kubeclaw-user-credentials";
+/// `params._meta` key: `{"<service name>": "<broker origin>/s/<service uuid>"}` for the services the token carries.
+pub const META_USER_SERVICES: &str = "kubeclaw/user_services";
+
+/// The per-call user-credential broker token. Deliberately NOT `Clone`, `Display`, `Serialize` or `PartialEq`, and its `Debug`
+/// is redacted: it travels beside (never inside) `CallContext`, which derives `Debug`/`Clone`/`PartialEq` and is recorded by
+/// test fakes. Read it only through `expose` at the one place that writes the header.
+pub struct UserCredentialToken(String);
+
+impl UserCredentialToken {
+    pub fn new(raw: String) -> Self {
+        Self(raw)
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UserCredentialToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// What the coordinator knows about one `tools/call`, sent to the capability as request `_meta`.
 /// Every field is optional; callers that know nothing pass `CallContext::default()`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -189,6 +214,8 @@ pub struct CallContext {
     pub turn_id: Option<String>,
     pub tool_use_id: Option<String>,
     pub max_response_bytes: Option<usize>,
+    /// Non-secret per-service broker URLs for the capability's `user_credentials` (never the token itself).
+    pub user_services: std::collections::BTreeMap<String, String>,
 }
 
 impl CallContext {
@@ -206,6 +233,12 @@ impl CallContext {
         }
         if let Some(v) = self.max_response_bytes {
             m.insert(META_MAX_RESPONSE_BYTES.into(), serde_json::Value::from(v));
+        }
+        if !self.user_services.is_empty() {
+            m.insert(
+                META_USER_SERVICES.into(),
+                serde_json::json!(self.user_services),
+            );
         }
         (!m.is_empty()).then_some(serde_json::Value::Object(m))
     }
@@ -225,7 +258,10 @@ pub fn truncation_omitted_bytes(meta: &serde_json::Value) -> Option<u64> {
             serde_json::Value::Array(_) => "array",
             serde_json::Value::Object(_) => "object",
         };
-        tracing::debug!(json_type = kind, "malformed {META_TRUNCATED} marker ignored");
+        tracing::debug!(
+            json_type = kind,
+            "malformed {META_TRUNCATED} marker ignored"
+        );
     }
     n
 }
@@ -254,6 +290,7 @@ pub trait CapabilityClient: Send + Sync {
     /// `call_tool` that also returns the result's `_meta`. Only the TURN LOOP's capability arm calls it
     /// (spec R2): hooks and the gateway's nested `/mcp` calls keep `call_tool`, which drops `_meta`, so
     /// neither can start a task. The default has no `_meta`.
+    #[allow(clippy::too_many_arguments)]
     async fn call_tool_with_meta(
         &self,
         endpoint: &str,
@@ -261,8 +298,10 @@ pub trait CapabilityClient: Send + Sync {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        user_credentials: Option<&UserCredentialToken>,
         call: &CallContext,
     ) -> anyhow::Result<CallOutcome> {
+        let _ = user_credentials; // the default has no wire to put it on
         self.call_tool(endpoint, token, tool, arguments, delegation, call)
             .await
             .map(|result| CallOutcome { result, meta: None })
@@ -334,6 +373,7 @@ mod tests {
             turn_id: Some("t1".into()),
             tool_use_id: Some("toolu_1".into()),
             max_response_bytes: Some(1234),
+            ..Default::default()
         };
         assert_eq!(
             all.meta().unwrap(),
@@ -354,6 +394,7 @@ mod tests {
             turn_id: Some(String::new()),
             tool_use_id: Some(String::new()),
             max_response_bytes: Some(5),
+            ..Default::default()
         };
         assert_eq!(
             empty.meta().unwrap(),
@@ -365,6 +406,49 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_empty.meta(), None);
+    }
+
+    #[test]
+    fn meta_carries_user_services_only_when_set() {
+        assert_eq!(CallContext::default().meta(), None, "empty map adds no key");
+        let c = CallContext {
+            user_services: std::collections::BTreeMap::from([
+                (
+                    "jira".to_string(),
+                    "http://broker.ns.svc:8443/s/22".to_string(),
+                ),
+                (
+                    "github".to_string(),
+                    "http://broker.ns.svc:8443/s/11".to_string(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.meta().unwrap(),
+            serde_json::json!({META_USER_SERVICES: {
+                "github": "http://broker.ns.svc:8443/s/11",
+                "jira": "http://broker.ns.svc:8443/s/22"
+            }})
+        );
+        assert_eq!(META_USER_SERVICES, "kubeclaw/user_services");
+        assert_eq!(USER_CREDENTIALS_HEADER, "x-kubeclaw-user-credentials");
+    }
+
+    #[test]
+    fn user_credential_token_debug_is_redacted() {
+        let t = UserCredentialToken::new("eyJ.SECRET.sig".to_string());
+        assert_eq!(t.expose(), "eyJ.SECRET.sig");
+        for text in [
+            format!("{t:?}"),
+            format!("{:?}", Some(&t)),
+            format!("{:#?}", vec![&t]),
+        ] {
+            assert!(
+                text.contains("<redacted>") && !text.contains("SECRET"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -536,6 +620,7 @@ mod tests {
                 "t",
                 "x",
                 serde_json::json!({}),
+                None,
                 None,
                 &CallContext::default(),
             )

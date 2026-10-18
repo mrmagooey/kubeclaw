@@ -2,7 +2,7 @@
 //! the same treatment `AnthropicProvider` gets from the broker side in
 //! `crates/coordinator/src/llm/anthropic.rs`'s `broker_tests`.
 
-use kubeclaw_coordinator::capability::{classify, ErrorClass, McpTool};
+use kubeclaw_coordinator::capability::{classify, ErrorClass, McpTool, UserCredentialToken};
 use kubeclaw_coordinator::{CapabilityClient, HttpMcpClient};
 use wiremock::matchers::{body_partial_json, method};
 
@@ -280,7 +280,10 @@ async fn an_oversized_tools_call_response_is_refused_with_the_actionable_text() 
         .await
         .unwrap_err();
     assert!(err.to_string().contains("exceeded"), "{err}");
-    assert!(err.to_string().contains("request less or paginate"), "{err}");
+    assert!(
+        err.to_string().contains("request less or paginate"),
+        "{err}"
+    );
     assert!(err.to_string().contains("1048576 bytes"), "{err}");
 }
 
@@ -330,6 +333,7 @@ async fn tools_call_carries_exactly_the_given_meta_keys() {
         turn_id: Some("t-9".into()),
         tool_use_id: Some("toolu_9".into()),
         max_response_bytes: Some(4096),
+        user_services: Default::default(),
     };
     client
         .call_tool(
@@ -364,7 +368,14 @@ async fn tools_call_with_a_partial_context_omits_the_unknown_keys() {
         ..Default::default()
     };
     client
-        .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None, &call)
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            None,
+            &call,
+        )
         .await
         .unwrap();
     let body = the_tools_call_body(&server).await;
@@ -393,6 +404,105 @@ async fn tools_call_with_an_empty_context_has_no_meta() {
     assert!(body["params"].get("_meta").is_none(), "{body}");
 }
 
+fn user_ctx() -> kubeclaw_coordinator::CallContext {
+    kubeclaw_coordinator::CallContext {
+        turn_id: Some("t-9".into()),
+        user_services: std::collections::BTreeMap::from([(
+            "github".to_string(),
+            "http://broker.test:8443/s/0b1c2d3e-0000-4000-8000-000000000001".to_string(),
+        )]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn user_credentials_ride_only_on_the_tools_call() {
+    let server = meta_server().await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let tok = UserCredentialToken::new("utok-123".to_string());
+    client
+        .call_tool_with_meta(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            Some("dtok"),
+            Some(&tok),
+            &user_ctx(),
+        )
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let mut saw_call = false;
+    for r in &reqs {
+        let body = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap_or_default();
+        let has = r.headers.get("x-kubeclaw-user-credentials");
+        if body["method"] == "tools/call" {
+            saw_call = true;
+            assert_eq!(has.unwrap().to_str().unwrap(), "utok-123");
+            assert_eq!(
+                r.headers
+                    .get("x-kubeclaw-delegation")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "dtok"
+            );
+            assert_eq!(
+                body["params"]["_meta"]["kubeclaw/user_services"]["github"],
+                "http://broker.test:8443/s/0b1c2d3e-0000-4000-8000-000000000001"
+            );
+        } else {
+            assert!(
+                has.is_none(),
+                "{} must not carry the user credentials",
+                body["method"]
+            );
+            assert!(
+                body["params"].get("_meta").is_none()
+                    || body["params"]["_meta"]
+                        .get("kubeclaw/user_services")
+                        .is_none()
+            );
+        }
+    }
+    assert!(saw_call);
+}
+
+#[tokio::test]
+async fn a_plain_call_tool_and_the_session_lifecycle_never_carry_the_user_credentials() {
+    let server = meta_server().await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    // The hook / gateway path: call_tool has no user-credential parameter at all.
+    client
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            Some("dtok"),
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+        .unwrap();
+    // The model-visible path with NO token: nothing is sent either.
+    client
+        .call_tool_with_meta(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            None,
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+        .unwrap();
+    for r in server.received_requests().await.unwrap() {
+        assert!(r.headers.get("x-kubeclaw-user-credentials").is_none());
+    }
+}
+
 #[tokio::test]
 async fn call_tool_with_meta_sends_the_same_meta() {
     let server = meta_server().await;
@@ -401,9 +511,18 @@ async fn call_tool_with_meta_sends_the_same_meta() {
         turn_id: Some("t-9".into()),
         tool_use_id: Some("toolu_9".into()),
         max_response_bytes: Some(4096),
+        user_services: Default::default(),
     };
     client
-        .call_tool_with_meta(&server.uri(), "tok", "t", serde_json::json!({}), None, &call)
+        .call_tool_with_meta(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            None,
+            None,
+            &call,
+        )
         .await
         .unwrap();
     let body = the_tools_call_body(&server).await;
@@ -795,6 +914,7 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
             "slow",
             serde_json::json!({}),
             None,
+            None,
             &kubeclaw_coordinator::CallContext::default(),
         )
         .await
@@ -842,6 +962,7 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
             "tok",
             "slow",
             serde_json::json!({}),
+            None,
             None,
             &kubeclaw_coordinator::CallContext::default(),
         )
@@ -2003,7 +2124,11 @@ async fn a_page_cap_hit_returns_the_partial_list_without_error() {
     s.wait_for_delete().await;
     let pages = s.labels().iter().filter(|l| *l == "tools/list").count();
     assert_eq!(pages, cap);
-    assert!(logs.text().contains("page cap"), "cap warning: {}", logs.text());
+    assert!(
+        logs.text().contains("page cap"),
+        "cap warning: {}",
+        logs.text()
+    );
 }
 
 #[tokio::test]
@@ -2025,7 +2150,10 @@ async fn a_repeated_cursor_ends_the_listing_with_the_tools_so_far() {
     assert_eq!(pages, 2);
     let text = logs.text();
     assert!(text.contains("repeated a cursor"), "warning: {text}");
-    assert!(!text.contains("stuck"), "the cursor value is never logged: {text}");
+    assert!(
+        !text.contains("stuck"),
+        "the cursor value is never logged: {text}"
+    );
 }
 
 #[tokio::test]
@@ -2110,7 +2238,11 @@ async fn a_slow_later_page_hits_the_listing_deadline_and_returns_the_partial_lis
         .expect("a deadline is not an error");
     assert!(started.elapsed() < Duration::from_secs(15));
     assert_eq!(names(&tools), ["a"], "page 1 present, slow page 2 absent");
-    assert_eq!(s.list_params.lock().unwrap().len(), 2, "page 2 really was requested");
+    assert_eq!(
+        s.list_params.lock().unwrap().len(),
+        2,
+        "page 2 really was requested"
+    );
     assert!(logs.text().contains("deadline"), "{}", logs.text());
 }
 
@@ -2118,10 +2250,14 @@ async fn a_slow_later_page_hits_the_listing_deadline_and_returns_the_partial_lis
 async fn the_per_capability_tool_cap_truncates_with_a_warning() {
     let (logs, _g) = capture_logs();
     let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
-    let tools: Vec<Value> = (0..max + 5).map(|i| json!({"name": format!("t{i}")})).collect();
+    let tools: Vec<Value> = (0..max + 5)
+        .map(|i| json!({"name": format!("t{i}")}))
+        .collect();
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("POST"))
-        .respond_with(EchoId(json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})))
+        .respond_with(EchoId(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}),
+        ))
         .mount(&server)
         .await;
     let got = HttpMcpClient::new(Duration::from_secs(5))
@@ -2177,7 +2313,8 @@ async fn a_nameless_tool_is_skipped_with_a_warning_on_any_page_and_the_rest_are_
 #[tokio::test]
 async fn exactly_the_cap_with_no_further_page_does_not_warn_but_one_more_tool_does() {
     let max = kubeclaw_coordinator::capability::mcp::MAX_TOOLS_PER_CAPABILITY;
-    let tools = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({"name": format!("t{i}")})).collect() };
+    let tools =
+        |n: usize| -> Vec<Value> { (0..n).map(|i| json!({"name": format!("t{i}")})).collect() };
     // Exactly at the cap, no further page: all kept, no cap warning.
     let (logs, _g) = capture_logs();
     let server = two_page_server(json!({"tools": tools(max)}), json!({})).await;

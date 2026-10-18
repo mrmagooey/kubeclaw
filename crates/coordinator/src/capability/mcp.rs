@@ -12,7 +12,7 @@
 
 use super::{
     classify_status, CallContext, CallOutcome, CallResult, CapabilityClient, CapabilityError,
-    ErrorClass, McpTool, MAX_RESPONSE_BYTES,
+    ErrorClass, McpTool, UserCredentialToken, MAX_RESPONSE_BYTES, USER_CREDENTIALS_HEADER,
 };
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,6 +129,38 @@ pub const LIST_TOOLS_DEADLINE: Duration = Duration::from_secs(4);
 /// Most tools kept from one capability's listing; bounds model-request size and memory.
 pub const MAX_TOOLS_PER_CAPABILITY: usize = 1000;
 
+/// The bearer-equivalent headers of one request, bundled so the positional argument list stays one item long. Both values are
+/// marked sensitive so reqwest's `Debug` output never prints them. Only the `tools/call` path builds a non-default bundle.
+#[derive(Default)]
+pub(crate) struct SensitiveHeaders<'a> {
+    pub delegation: Option<&'a str>,
+    pub user_credentials: Option<&'a str>,
+}
+
+impl SensitiveHeaders<'_> {
+    pub(crate) fn apply(
+        &self,
+        mut req: reqwest::RequestBuilder,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        for (name, value, what) in [
+            ("x-kubeclaw-delegation", self.delegation, "delegation"),
+            (
+                USER_CREDENTIALS_HEADER,
+                self.user_credentials,
+                "user-credentials",
+            ),
+        ] {
+            if let Some(v) = value {
+                let mut hv = reqwest::header::HeaderValue::from_str(v)
+                    .map_err(|e| anyhow::anyhow!("invalid {what} header value: {e}"))?;
+                hv.set_sensitive(true);
+                req = req.header(name, hv);
+            }
+        }
+        Ok(req)
+    }
+}
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
     /// JSON-RPC request ids, monotonically increasing across every request
@@ -177,10 +209,10 @@ impl HttpMcpClient {
         method: &str,
         params: serde_json::Value,
         session_id: Option<&str>,
-        delegation: Option<&str>,
+        sensitive: SensitiveHeaders<'_>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.send_with_id(id, endpoint, token, method, params, session_id, delegation)
+        self.send_with_id(id, endpoint, token, method, params, session_id, sensitive)
             .await
     }
 
@@ -200,7 +232,7 @@ impl HttpMcpClient {
         method: &str,
         params: serde_json::Value,
         session_id: Option<&str>,
-        delegation: Option<&str>,
+        sensitive: SensitiveHeaders<'_>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -220,13 +252,7 @@ impl HttpMcpClient {
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
         }
-        if let Some(d) = delegation {
-            // Sensitive: a bearer-equivalent token must not appear in debug output.
-            let mut v = reqwest::header::HeaderValue::from_str(d)
-                .map_err(|e| anyhow::anyhow!("invalid delegation header value: {e}"))?;
-            v.set_sensitive(true);
-            req = req.header("x-kubeclaw-delegation", v);
-        }
+        req = sensitive.apply(req)?;
 
         let resp = req.send().await.map_err(|e| {
             CapabilityError::err(
@@ -391,7 +417,14 @@ impl HttpMcpClient {
             },
         });
         let (_result, session_id) = self
-            .send(endpoint, token, "initialize", params, None, None)
+            .send(
+                endpoint,
+                token,
+                "initialize",
+                params,
+                None,
+                SensitiveHeaders::default(),
+            )
             .await?;
         let guard = SessionGuard {
             http: self.http.clone(),
@@ -619,8 +652,15 @@ impl CapabilityClient for HttpMcpClient {
             // health probe and the turn each bound a whole listing far below 20 x the request timeout), and a
             // failure on one keeps the pages already gathered: only a failing FIRST page fails the listing.
             let sent = if page == 1 {
-                self.send(endpoint, token, "tools/list", params, session.id(), None)
-                    .await
+                self.send(
+                    endpoint,
+                    token,
+                    "tools/list",
+                    params,
+                    session.id(),
+                    SensitiveHeaders::default(),
+                )
+                .await
             } else {
                 let remaining = LIST_TOOLS_DEADLINE.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
@@ -629,7 +669,14 @@ impl CapabilityClient for HttpMcpClient {
                 }
                 match tokio::time::timeout(
                     remaining,
-                    self.send(endpoint, token, "tools/list", params, session.id(), None),
+                    self.send(
+                        endpoint,
+                        token,
+                        "tools/list",
+                        params,
+                        session.id(),
+                        SensitiveHeaders::default(),
+                    ),
                 )
                 .await
                 {
@@ -708,6 +755,7 @@ impl CapabilityClient for HttpMcpClient {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_tool_with_meta(
         &self,
         endpoint: &str,
@@ -715,8 +763,13 @@ impl CapabilityClient for HttpMcpClient {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        user_credentials: Option<&UserCredentialToken>,
         call: &CallContext,
     ) -> anyhow::Result<CallOutcome> {
+        let sensitive = SensitiveHeaders {
+            delegation,
+            user_credentials: user_credentials.map(UserCredentialToken::expose),
+        };
         let mut session = self.initialize(endpoint, token).await?;
         let mut params = serde_json::json!({ "name": tool, "arguments": arguments });
         if let Some(meta) = call.meta() {
@@ -733,7 +786,7 @@ impl CapabilityClient for HttpMcpClient {
                 "tools/call",
                 params,
                 session.id(),
-                delegation,
+                sensitive,
             )
             .await;
         session.disarm_cancel();
@@ -765,7 +818,7 @@ impl CapabilityClient for HttpMcpClient {
         delegation: Option<&str>,
         call: &CallContext,
     ) -> anyhow::Result<CallResult> {
-        self.call_tool_with_meta(endpoint, token, tool, arguments, delegation, call)
+        self.call_tool_with_meta(endpoint, token, tool, arguments, delegation, None, call)
             .await
             .map(|o| o.result)
     }
@@ -792,6 +845,47 @@ impl CapabilityClient for HttpMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensitive_headers_mark_both_values_sensitive_and_set_only_what_is_present() {
+        let build = |h: SensitiveHeaders<'_>| {
+            let req = reqwest::Client::new().post("http://cap.test/mcp");
+            h.apply(req).unwrap().build().unwrap()
+        };
+        let none = build(SensitiveHeaders::default());
+        assert!(none.headers().get("x-kubeclaw-delegation").is_none());
+        assert!(none.headers().get(USER_CREDENTIALS_HEADER).is_none());
+        let both = build(SensitiveHeaders {
+            delegation: Some("dtok"),
+            user_credentials: Some("utok"),
+        });
+        for (name, want) in [
+            ("x-kubeclaw-delegation", "dtok"),
+            (USER_CREDENTIALS_HEADER, "utok"),
+        ] {
+            let v = both.headers().get(name).unwrap();
+            assert_eq!(v.to_str().unwrap(), want);
+            assert!(v.is_sensitive(), "{name} must not appear in debug output");
+        }
+        let only_user = build(SensitiveHeaders {
+            delegation: None,
+            user_credentials: Some("utok"),
+        });
+        assert!(only_user.headers().get("x-kubeclaw-delegation").is_none());
+        assert!(only_user.headers().get(USER_CREDENTIALS_HEADER).is_some());
+        // An invalid header value is an error naming the header, never the value.
+        let err = SensitiveHeaders {
+            delegation: None,
+            user_credentials: Some("bad\nvalue"),
+        }
+        .apply(reqwest::Client::new().post("http://cap.test/mcp"))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("user-credentials") && !err.contains("bad"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn the_cancel_notification_is_a_json_rpc_notification_naming_the_request() {

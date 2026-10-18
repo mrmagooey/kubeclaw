@@ -798,6 +798,7 @@ async fn run_one_tool_call(
                     deps.context_window_tokens,
                     meta.group_size,
                 )),
+                user_services: Default::default(),
             };
             let called = deps
                 .capabilities
@@ -807,6 +808,7 @@ async fn run_one_tool_call(
                     raw_tool_name,
                     arguments,
                     delegation.as_deref(),
+                    None,
                     &call_ctx,
                 )
                 .await;
@@ -2256,7 +2258,10 @@ impl TurnTrail {
         *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = g;
     }
     fn take_presence(&self) -> Option<presence::PresenceGuard> {
-        self.presence.lock().unwrap_or_else(|p| p.into_inner()).take()
+        self.presence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
     fn record(&self, assistant_row: i64) {
         self.rows
