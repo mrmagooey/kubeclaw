@@ -36,11 +36,13 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
  && cargo build --release \
       -p kubeclaw-broker -p kubeclaw-coordinator \
       -p capability-echo -p capability-summarise -p capability-external \
+      -p capability-auth-proxy \
       -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
       -p kubeclaw-conformance-channel \
  && cargo-fresh.sh commit \
  && mkdir /out \
  && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
+             capability-auth-proxy fake-upstream-mcp \
              tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm \
              kubeclaw-conformance-channel; do \
       cp "target/release/$b" /out/; \
@@ -92,6 +94,12 @@ FROM gcr.io/distroless/static-debian12:nonroot AS capability-external
 COPY --from=builder-musl /out/capability-external /usr/local/bin/capability-external
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/capability-external"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS capability-auth-proxy
+COPY --from=builder-musl /out/capability-auth-proxy /usr/local/bin/capability-auth-proxy
+COPY --from=builder-musl /out/fake-upstream-mcp /usr/local/bin/fake-upstream-mcp
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/capability-auth-proxy"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS tool-http-get
 COPY --from=builder-musl /out/tool-http-get /usr/local/bin/tool-http-get

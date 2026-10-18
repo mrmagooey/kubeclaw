@@ -1,0 +1,90 @@
+# Capability auth sidecar e2e (docs/specs/2026-10-17-v2-capability-auth-proxy.md §5): an UNMODIFIED upstream MCP server
+# (fake-upstream-mcp, which only knows a static bearer from a Secret) fronted by the capability-auth-proxy sidecar, in
+# ITS OWN namespace. NOT in e2e/manifests/kustomization.yaml: the test creates the namespace, labels it, creates the
+# `upstream-token` Secret, applies this file and the reference NetworkPolicy (deploy/reference/) rendered for this cluster.
+# The pod carries `kubeclaw.io/role: capability` (what the coordinator's egress peer selects) and deliberately NOT
+# `kubeclaw.io/workload`. The upstream listens on loopback only: the proxy is the sole way in.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: capability-auth-proxy
+  namespace: kubeclaw-e2e-proxy
+  labels:
+    app: capability-auth-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: capability-auth-proxy
+  template:
+    metadata:
+      labels:
+        app: capability-auth-proxy
+        kubeclaw.io/role: capability
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532   # the distroless image user is the non-numeric `nonroot`: kubelet needs a numeric uid to verify
+      containers:
+        - name: proxy
+          image: capability-auth-proxy:e2e
+          imagePullPolicy: Never
+          command: ["/usr/local/bin/capability-auth-proxy"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KUBECLAW_BROKER_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
+            - name: KUBECLAW_CAPABILITY_NAME
+              value: "authproxy"
+            - name: UPSTREAM_TOKEN_FILE
+              value: "/var/run/upstream/token"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: upstream-token
+              mountPath: /var/run/upstream
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+        - name: upstream
+          image: capability-auth-proxy:e2e
+          imagePullPolicy: Never
+          command: ["/usr/local/bin/fake-upstream-mcp"]
+          env:
+            - name: FAKE_UPSTREAM_TOKEN_FILE
+              value: "/var/run/upstream/token"
+            - name: FAKE_UPSTREAM_BIND
+              value: "127.0.0.1:9090"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: upstream-token
+              mountPath: /var/run/upstream
+              readOnly: true
+      volumes:
+        - name: upstream-token
+          secret:
+            secretName: upstream-token
+            items:
+              - key: token
+                path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: capability-auth-proxy
+  namespace: kubeclaw-e2e-proxy
+spec:
+  selector:
+    app: capability-auth-proxy
+  ports:
+    - port: 8080
+      targetPort: 8080
