@@ -69,6 +69,19 @@ fn accepts_the_three_real_hook_names() {
 }
 
 #[test]
+fn accepts_the_three_lifecycle_hook_names_and_rejects_a_fourth() {
+    let ok = json!({"name":"rag","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "endpoint":"http://rag:8080/mcp","credentials":[],
+                    "hooks":["kubeclaw/on_principal_disabled","kubeclaw/on_principal_enabled",
+                             "kubeclaw/on_principal_erased"]});
+    assert!(validate(SchemaKind::ManifestCapability, &ok).is_ok());
+    let bad = json!({"name":"rag","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                     "endpoint":"http://rag:8080/mcp","credentials":[],
+                     "hooks":["kubeclaw/on_principal_deleted"]});
+    assert!(validate(SchemaKind::ManifestCapability, &bad).is_err());
+}
+
+#[test]
 fn accepts_a_catalog_entry_with_no_credential() {
     // Spec 3.1: a passthrough route is an entry with no credential_ref.
     let v = json!({"entries":[{"id":"passthrough","host":"example.com","port":443,

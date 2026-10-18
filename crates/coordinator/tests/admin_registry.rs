@@ -715,6 +715,36 @@ async fn putting_a_capability_with_an_unknown_hook_is_400_control_a_known_hook_i
     assert_eq!(known.status(), 201);
 }
 
+#[tokio::test]
+async fn putting_a_capability_declaring_the_lifecycle_hooks_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let body = serde_json::json!({
+        "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{REAL_DIGEST}"),
+        "endpoint": "http://capability-echo:8080/mcp", "credentials": [],
+        "hooks": ["kubeclaw/on_principal_disabled", "kubeclaw/on_principal_enabled", "kubeclaw/on_principal_erased"]
+    });
+    let r = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(hooks) FROM capability_manifest WHERE name = 'echo' ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 3);
+}
+
 fn capability_json(name: &str, credentials: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "name": name,
