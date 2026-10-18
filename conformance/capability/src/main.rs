@@ -20,8 +20,9 @@ struct Args {
     /// The capability's registered name (the token audience)
     #[arg(long)]
     audience: String,
-    #[arg(long, default_value = "127.0.0.1:9100")]
-    keys_bind: String,
+    /// Where to serve GET /keys (default 127.0.0.1:9100); ignored with --signing-key-file
+    #[arg(long)]
+    keys_bind: Option<String>,
     /// Keyring JSON of an existing test environment (file mode 0440/0600). Test environments only.
     #[arg(long)]
     signing_key_file: Option<PathBuf>,
@@ -35,6 +36,21 @@ struct Args {
     wait_secs: u64,
 }
 
+const DEFAULT_KEYS_BIND: &str = "127.0.0.1:9100";
+
+fn validate_url(s: &str) -> Result<reqwest::Url, String> {
+    let u = reqwest::Url::parse(s).map_err(|e| e.to_string())?;
+    match u.scheme() {
+        "http" | "https" => Ok(u),
+        other => Err(format!("unsupported scheme {other}")),
+    }
+}
+
+/// True when --keys-bind was given but will be ignored (--signing-key-file serves no /keys).
+fn keys_bind_ignored(a: &Args) -> bool {
+    a.signing_key_file.is_some() && a.keys_bind.is_some()
+}
+
 fn parse_arguments(s: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(s).map_err(|e| format!("--arguments is not valid JSON: {e}"))
 }
@@ -42,6 +58,17 @@ fn parse_arguments(s: &str) -> Result<serde_json::Value, String> {
 #[tokio::main]
 async fn main() {
     let args = Args::parse(); // clap exits 2 on usage errors
+    if let Err(e) = validate_url(&args.url) {
+        eprintln!(
+            "--url must be an absolute http(s) URL, got {}: {e}",
+            args.url
+        );
+        std::process::exit(2)
+    }
+    if keys_bind_ignored(&args) {
+        eprintln!("note: --keys-bind is ignored in --signing-key-file mode (no /keys is served)");
+    }
+    let keys_bind = args.keys_bind.as_deref().unwrap_or(DEFAULT_KEYS_BIND);
     let tool = match (
         &args.tool,
         args.arguments.as_deref().map(parse_arguments).transpose(),
@@ -61,10 +88,10 @@ async fn main() {
                 std::process::exit(2)
             }
         },
-        None => match tokio::net::TcpListener::bind(&args.keys_bind).await {
+        None => match tokio::net::TcpListener::bind(keys_bind).await {
             Ok(l) => (KeyRing::generate("conformance-1"), Some(l)),
             Err(e) => {
-                eprintln!("cannot bind --keys-bind {}: {e}", args.keys_bind);
+                eprintln!("cannot bind --keys-bind {}: {e}", keys_bind);
                 std::process::exit(2)
             }
         },
@@ -96,7 +123,7 @@ mod tests {
     #[test]
     fn defaults() {
         let a = Args::try_parse_from(["x", "--url", "u", "--audience", "a"]).unwrap();
-        assert_eq!(a.keys_bind, "127.0.0.1:9100");
+        assert!(a.keys_bind.is_none());
         assert_eq!(a.wait_secs, 60);
         assert!(a.tool.is_none() && a.arguments.is_none() && a.signing_key_file.is_none());
     }
@@ -119,5 +146,31 @@ mod tests {
             serde_json::json!({"a": 1})
         );
         assert!(parse_arguments("nope").is_err());
+    }
+
+    #[test]
+    fn url_validation() {
+        assert!(validate_url("http://127.0.0.1:8080/mcp").is_ok());
+        assert!(validate_url("https://x/mcp").is_ok());
+        assert!(validate_url("127.0.0.1:8080/mcp").is_err());
+        assert!(validate_url("ftp://x/mcp").is_err());
+        assert!(validate_url("nope").is_err());
+    }
+
+    #[test]
+    fn keys_bind_ignored_decision() {
+        let p = |v: &[&str]| {
+            let mut a = vec!["x", "--url", "u", "--audience", "a"];
+            a.extend(v);
+            Args::try_parse_from(a).unwrap()
+        };
+        assert!(keys_bind_ignored(&p(&[
+            "--signing-key-file",
+            "f",
+            "--keys-bind",
+            "1.2.3.4:5"
+        ])));
+        assert!(!keys_bind_ignored(&p(&["--signing-key-file", "f"])));
+        assert!(!keys_bind_ignored(&p(&["--keys-bind", "1.2.3.4:5"])));
     }
 }
