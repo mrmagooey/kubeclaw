@@ -122,6 +122,40 @@ async fn enqueue_writes_one_row_per_declaring_capability_sharing_one_event_id() 
     assert_eq!(rows[1].1, "b");
     assert_eq!(rows[0].0, rows[1].0, "one event_id per event");
     assert!(rows.iter().all(|r| r.2 == "disabled" && r.3 == 0));
+    let stored: Vec<(Uuid, DateTime<Utc>)> =
+        sqlx::query_as("SELECT principal, occurred_at FROM principal_lifecycle_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(stored.iter().all(|(p, _)| *p == u));
+    let occ = Utc::now() - Duration::hours(1);
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(enqueue_in_tx(&mut tx, u, "disabled", occ).await.unwrap(), 2);
+    tx.commit().await.unwrap();
+    let got: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM principal_lifecycle_outbox ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        (got - occ).num_milliseconds().abs() < 5,
+        "occurred_at stored as given"
+    );
+    let before = count(&pool, "SELECT count(*) FROM principal_lifecycle_outbox").await;
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        enqueue_in_tx(&mut tx, u, "disabled", Utc::now())
+            .await
+            .unwrap(),
+        2
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM principal_lifecycle_outbox").await,
+        before,
+        "a rolled-back enqueue leaves no rows"
+    );
     assert_eq!(
         enqueue(&pool, u, "enabled").await,
         1,
@@ -178,6 +212,18 @@ async fn a_later_event_is_held_behind_an_undelivered_earlier_one() {
     assert!(mark_delivered(&pool, u_row.id, u_row.leased_until)
         .await
         .unwrap());
+    let (lease, err): (Option<DateTime<Utc>>, Option<String>) = sqlx::query_as(
+        "SELECT leased_until, last_error FROM principal_lifecycle_outbox WHERE id = $1",
+    )
+    .bind(u_row.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (lease, err),
+        (None, None),
+        "delivered clears lease and last_error"
+    );
     let second = lease_due(&pool, 10, 150).await.unwrap();
     assert_eq!(second.len(), 1);
     assert_eq!(
@@ -243,7 +289,7 @@ async fn a_leased_row_is_not_leased_again_until_the_lease_expires() {
     assert!(lease_due(&pool, 10, 150).await.unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_concurrent_leasers_never_get_the_same_row() {
     let (pool, _g) = test_pool().await;
     insert_cap(&pool, "a", &["kubeclaw/on_principal_disabled"]).await;
@@ -251,8 +297,10 @@ async fn two_concurrent_leasers_never_get_the_same_row() {
         let u = insert_user(&pool, &format!("u{i}"), None, "active").await;
         enqueue(&pool, u, "disabled").await;
     }
-    let (a, b) = tokio::join!(lease_due(&pool, 20, 150), lease_due(&pool, 20, 150));
-    let (a, b) = (a.unwrap(), b.unwrap());
+    let (p1, p2) = (pool.clone(), pool.clone());
+    let ha = tokio::spawn(async move { lease_due(&p1, 20, 150).await });
+    let hb = tokio::spawn(async move { lease_due(&p2, 20, 150).await });
+    let (a, b) = (ha.await.unwrap().unwrap(), hb.await.unwrap().unwrap());
     let ids_a: std::collections::HashSet<i64> = a.iter().map(|r| r.id).collect();
     let ids_b: std::collections::HashSet<i64> = b.iter().map(|r| r.id).collect();
     assert!(
@@ -280,6 +328,10 @@ async fn marks_are_conditional_on_the_lease_stamp() {
         .unwrap();
     let l2 = lease_due(&pool, 10, 150).await.unwrap().remove(0);
     assert_eq!(l1.id, l2.id);
+    assert_ne!(
+        l1.leased_until, l2.leased_until,
+        "stale and fresh lease stamps differ"
+    );
     // the first worker's lease is stale: all three marks are dropped
     assert!(!mark_delivered(&pool, l1.id, l1.leased_until).await.unwrap());
     assert!(
@@ -359,8 +411,87 @@ async fn load_capability_manifest_returns_the_named_row_or_none() {
     assert_eq!(a.name, "a");
     assert_eq!(a.hooks, vec!["kubeclaw/on_principal_erased".to_string()]);
     assert_eq!(a.endpoint, "http://a:8080/mcp");
+    let all = kubeclaw_store::capability::load_all_capability_manifests(&pool)
+        .await
+        .unwrap();
+    for n in ["a", "b"] {
+        let one = load_capability_manifest(&pool, n).await.unwrap().unwrap();
+        let m = all.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(one.endpoint, m.endpoint);
+        assert_eq!(one.hooks, m.hooks);
+        assert_eq!(one.user_credentials, m.user_credentials);
+        assert_eq!(format!("{:?}", one.uses), format!("{:?}", m.uses));
+        assert_eq!(
+            format!("{:?}", one.identity_claims),
+            format!("{:?}", m.identity_claims)
+        );
+    }
     assert!(load_capability_manifest(&pool, "missing")
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn a_given_up_predecessor_stops_blocking_its_successor() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    insert_cap(
+        &pool,
+        "a",
+        &[
+            "kubeclaw/on_principal_disabled",
+            "kubeclaw/on_principal_enabled",
+        ],
+    )
+    .await;
+    enqueue(&pool, u, "disabled").await;
+    enqueue(&pool, u, "enabled").await;
+    let first = lease_due(&pool, 10, 150).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].event, "disabled",
+        "enabled is held behind disabled"
+    );
+    assert!(
+        mark_gave_up(&pool, first[0].id, first[0].leased_until, "max_age")
+            .await
+            .unwrap()
+    );
+    let next = lease_due(&pool, 10, 150).await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        next[0].event, "enabled",
+        "a given-up predecessor no longer blocks"
+    );
+}
+
+#[tokio::test]
+async fn ordering_is_per_capability_not_per_principal() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    let hooks = [
+        "kubeclaw/on_principal_disabled",
+        "kubeclaw/on_principal_enabled",
+    ];
+    insert_cap(&pool, "a", &hooks).await;
+    insert_cap(&pool, "b", &hooks).await;
+    enqueue(&pool, u, "disabled").await;
+    enqueue(&pool, u, "enabled").await;
+    let leased = lease_due(&pool, 10, 150).await.unwrap();
+    assert_eq!(leased.len(), 2, "both disabled rows, no enabled yet");
+    let a_dis = leased.iter().find(|r| r.capability == "a").unwrap();
+    assert!(mark_delivered(&pool, a_dis.id, a_dis.leased_until)
+        .await
+        .unwrap());
+    let next = lease_due(&pool, 10, 150).await.unwrap();
+    let got: Vec<(&str, &str)> = next
+        .iter()
+        .map(|r| (r.capability.as_str(), r.event.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("a", "enabled")],
+        "b's enabled stays behind b's disabled"
+    );
 }
