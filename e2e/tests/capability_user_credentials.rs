@@ -1,5 +1,5 @@
 //! #118 end to end: the G6a vehicle (`capability-external`) is registered with `user_credentials: [ucr-tmpl]`; a DIRECT turn as a keyed user
-//! reaches the upstream echo THROUGH the broker with that user's secret; an unkeyed user and a group turn are refused before any request.
+//! reaches the upstream echo THROUGH the broker with that user's secret; an unkeyed user and a scheduled turn are refused before any request.
 //! Needs the cluster from `cd e2e && ./cluster-up.sh` (images via `e2e/build-images.sh`, which rebuilds reference/capability-external,
 //! and `bash e2e/secret-backends-up.sh pre` for the `acme-https-ext` upstream fixture).
 //! Both principals are fresh users of this suite (never the shared device fixture user, which other suites disable).
@@ -32,6 +32,13 @@ const ACME_PORT: u16 = 8443;
 const ADMIN_USER: &str = "ucr-admin";
 const ADMIN_PW: &str = "ucr-admin-pw-e2e";
 const ROLE: &str = "ucr-role";
+/// The device channel is adapter-attested: its GLOBAL `attested-ceiling` role must also hold what the users are granted (the other half
+/// of the intersection `authorize()` requires), else `capability:external` is hidden from the model.
+const CEILING: &[&str] = &[
+    "capability:external",
+    "credential:ucr-tmpl",
+    "tool:kubeclaw/schedule_turn",
+];
 
 fn acme_url() -> String {
     format!("https://{ACME}:{ACME_PORT}")
@@ -161,6 +168,35 @@ fn say_kind(who: &str, conv: &str, kind: &str, text: &str) -> Result<Reply> {
     Ok(reply)
 }
 
+/// Read-modify-write on the GLOBAL `attested-ceiling` role through THIS suite's admin session (`set_ceiling_role` would use the device
+/// fixture's port-forward, which dies with the coordinator restarts above). `role put` REPLACES the set. Serial suite only.
+fn set_ceiling(add: &[&str], remove: &[&str]) -> Result<()> {
+    let current: Value = serde_json::from_str(&admin_ok(&["role", "get", "attested-ceiling"])?)?;
+    let mut perms: Vec<Value> = current["permissions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    perms.retain(|p| !(p["verb"] == "invoke" && remove.iter().any(|r| p["resource"] == *r)));
+    for r in add {
+        if !perms
+            .iter()
+            .any(|p| p["verb"] == "invoke" && p["resource"] == *r)
+        {
+            perms.push(json!({"verb": "invoke", "resource": r}));
+        }
+    }
+    let file = tmp_json("ceiling", &json!({"permissions": perms}));
+    let out = admin_ok(&[
+        "role",
+        "put",
+        "attested-ceiling",
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    let _ = std::fs::remove_file(&file);
+    out.map(|_| ())
+}
+
 // ---------- backend and policy switches (as secret_backends.rs) ----------
 
 const POLICY_CM: &str = "kubeclaw-service-policy";
@@ -190,11 +226,23 @@ fn ensure_backend(name: &str) -> Result<()> {
         return Ok(());
     }
     for d in ["broker", "coordinator"] {
-        kubectl(&["-n", NAMESPACE, "set", "env", &format!("deployment/{d}"), &format!("KUBECLAW_SECRET_BACKEND={name}")])?;
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "set",
+            "env",
+            &format!("deployment/{d}"),
+            &format!("KUBECLAW_SECRET_BACKEND={name}"),
+        ])?;
     }
     for d in ["broker", "coordinator"] {
-        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(180), Duration::from_secs(90))
-            .with_context(|| format!("switching {d} to the {name} backend"))?;
+        wait_for_rollout_stable(
+            d,
+            &format!("app={d}"),
+            Duration::from_secs(180),
+            Duration::from_secs(90),
+        )
+        .with_context(|| format!("switching {d} to the {name} backend"))?;
     }
     // A coordinator restart kills the admin port-forward and detaches the vehicle until it reconnects.
     refresh_admin()?;
@@ -202,7 +250,18 @@ fn ensure_backend(name: &str) -> Result<()> {
 }
 
 fn policy_present() -> Result<bool> {
-    Ok(!kubectl(&["-n", NAMESPACE, "get", "configmap", POLICY_CM, "--ignore-not-found", "-o", "name"])?.trim().is_empty())
+    Ok(!kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "configmap",
+        POLICY_CM,
+        "--ignore-not-found",
+        "-o",
+        "name",
+    ])?
+    .trim()
+    .is_empty())
 }
 
 /// The policy file is read at start: creating or deleting the ConfigMap takes effect after both processes restart.
@@ -232,7 +291,11 @@ fn await_vehicle() -> Result<()> {
         let _ = dev.vehicle.post_inbound(&json!({
             "native_identity": ACI_A, "conversation_ref": conv, "text": "warm-up", "kind": "direct", "message_id": unique("w")
         }));
-        if dev.vehicle.wait_reply(&conv, after, Duration::from_secs(10)).is_ok() {
+        if dev
+            .vehicle
+            .wait_reply(&conv, after, Duration::from_secs(10))
+            .is_ok()
+        {
             return Ok(());
         }
     }
@@ -308,6 +371,7 @@ fn env() -> Result<Env> {
     ensure_backend("kubernetes")?;
     ext_ready()?;
     sweep();
+    set_ceiling(CEILING, &[])?;
     // the operator template, and ONE role (credential + capability grants) bound to both users AND the device instance
     // (both halves of the intersection `authorize()` requires)
     admin_ok(&[
@@ -322,7 +386,11 @@ fn env() -> Result<Env> {
     ])?;
     psql_scalar(&format!("DELETE FROM role WHERE name = '{ROLE}'"))?;
     psql_scalar(&format!("INSERT INTO role (name) VALUES ('{ROLE}')"))?;
-    for r in [format!("credential:{TMPL}"), format!("capability:{CAP}")] {
+    for r in [
+        format!("credential:{TMPL}"),
+        format!("capability:{CAP}"),
+        "tool:kubeclaw/schedule_turn".to_string(),
+    ] {
         psql_scalar(&format!(
             "INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', '{r}' FROM role WHERE name = '{ROLE}'"
         ))?;
@@ -373,8 +441,11 @@ struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
         sweep();
-        if let Err(e) = ensure_backend("file").and_then(|()| ensure_policy(true)) {
-            eprintln!("RESTORE FAILED (the cluster may be left on a non-default backend or without the policy): {e:#}");
+        if let Err(e) = ensure_backend("file")
+            .and_then(|()| ensure_policy(true))
+            .and_then(|()| set_ceiling(&[], CEILING))
+        {
+            eprintln!("RESTORE FAILED (the cluster may be left on a non-default backend, without the policy, or with the #118 ceiling grants): {e:#}");
         }
         let f = tmp_json("restore", &external_manifest(&[]));
         let _ = admin_run(
@@ -458,25 +529,64 @@ fn an_unkeyed_user_is_told_to_key_it_and_no_broker_call_carries_their_turn() -> 
     Ok(())
 }
 
+/// A scheduled turn is never DIRECT, so it is refused a per-user credential by the coordinator (the device channel itself refuses
+/// group conversations before any turn, so a group turn cannot reach this rule). Control: the same call made interactively works.
 #[test]
-fn a_group_turn_as_the_keyed_user_is_refused_before_any_request() -> Result<()> {
+fn a_scheduled_turn_as_the_keyed_user_is_refused_before_any_request() -> Result<()> {
     let _e = env()?;
-    let conv = unique("conv-ucr-g");
-    say_kind(
+    let conv = unique("conv-ucr-sched");
+    let key = unique("sk-ucr-a");
+    let stored = say_kind(WHO_A, &conv, "direct", &format!("/secret {TMPL} {key}"))?;
+    ensure!(stored.text.contains("Stored your key"), "{}", stored.text);
+    let live = call(&conv, WHO_A, "direct")?; // control: keyed and direct works
+    ensure!(
+        live.text.contains("user_service status=200"),
+        "control: {}",
+        live.text
+    );
+
+    let payload = format!("CALL_TOOL:{CAP}__user_service:{{}}");
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339();
+    let created = say_kind(
         WHO_A,
         &conv,
         "direct",
-        &format!("/secret {TMPL} {}", unique("sk-ucr-a")),
-    )?; // control: keyed
-    let reply = call(&unique("conv-ucr-grp"), WHO_A, "group")?;
+        &format!(
+            "CALL_TOOL:kubeclaw/schedule_turn:{}",
+            json!({"payload": payload, "at": at})
+        ),
+    )?;
+    let schedule_id = first_json_object(&created.text)
+        .ok()
+        .and_then(|v| v["schedule_id"].as_str().map(str::to_string))
+        .with_context(|| format!("no schedule_id in: {}", created.text))?;
+    let dev = device_env();
+    let after = dev.vehicle.last_seq()?;
+    let fired = dev
+        .vehicle
+        .wait_reply(&conv, after, Duration::from_secs(180));
+    let _ = psql_scalar(&format!("DELETE FROM schedule WHERE id = '{schedule_id}'"));
+    let fired = fired?;
     ensure!(
-        reply
+        fired
             .text
             .contains(&format!("{TMPL} needs a direct conversation")),
-        "{}",
-        reply.text
+        "a scheduled turn must be refused a per-user credential: {}",
+        fired.text
     );
-    ensure!(!reply.text.contains("user_service status="));
+    ensure!(
+        !fired.text.contains("user_service status="),
+        "{}",
+        fired.text
+    );
+    ensure!(!fired.text.contains(&key), "the key must not appear");
+    // no broker /s/ audit line carries the scheduled turn
+    std::thread::sleep(Duration::from_secs(3));
+    ensure!(
+        !fired.turn_id.is_empty()
+            && !deployment_logs("broker")?.contains(&format!("turn={}", fired.turn_id)),
+        "the broker never saw the scheduled turn"
+    );
     Ok(())
 }
 
