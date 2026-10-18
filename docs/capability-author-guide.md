@@ -1335,11 +1335,11 @@ answers.
 **Keys, `--signing-key-file` mode.** For a capability already pointed at a real broker in a test environment, pass that
 environment's keyring file. The suite signs with it and serves nothing (`--keys-bind` is ignored, with a note); C12 is SKIPped.
 Use this for test environments only, never a production signing key: the file holds a private key, and the suite refuses a
-file more permissive than mode 0440.
+file that is accessible to other users (any "other" permission bit set; use 0600 or 0440).
 
 **Reading the output.** One line per check, `PASS|FAIL|SKIP <id> <title>: <detail>`, then `N passed, M failed, K skipped`.
-Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. A rejection (C6-C10) may be an HTTP 4xx or a JSON-RPC error
-reply; a JSON-RPC `result`, a 5xx or a transport error is a FAIL. Reserved `kubeclaw/` tool names are not checked against
+Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. For C6-C10, any reply below HTTP 500 that carries no JSON-RPC result counts as a rejection (typically 401/403 or a JSON-RPC
+error); a JSON-RPC `result`, a 5xx or a transport error is a FAIL. Reserved `kubeclaw/` tool names are not checked against
 the qualified-name pattern.
 
 | Id | Check | Passes when |
