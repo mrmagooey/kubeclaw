@@ -197,8 +197,9 @@ fn upstream_log() -> Result<String> {
     ])
 }
 
-/// The put in env() reset health to `unknown`; two probe ticks must turn it healthy, and only then are its tools visible
-/// to a turn.
+/// The capability's tools are visible to a turn only while its health is not `unreachable` (the circuit breaker). An
+/// identical put does not reset health, so a registration left over from an earlier run whose pod is gone starts here
+/// `unreachable` until a probe tick recovers it.
 fn wait_healthy(env: &Env) -> Result<()> {
     wait_until(
         "health.status == \"healthy\"",
@@ -286,8 +287,12 @@ fn forged_and_missing_tokens_never_reach_the_upstream() -> Result<()> {
 }
 
 #[test]
-fn zz_teardown_deletes_the_namespace() -> Result<()> {
+fn zz_teardown_deletes_the_capability_and_the_namespace() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    // Deregister first: a registration whose pod is gone is probed `unreachable` and trips the breaker for the next run.
+    if let Ok(admin) = admin_session(ADMIN, ADMIN_PW) {
+        let _ = cli(&admin, &["registry", "delete", "capability", "--name", CAP]);
+    }
     let _ = kubectl(&[
         "delete",
         "namespace",
