@@ -1796,6 +1796,7 @@ struct Call {
     tool: String,
     args: Value,
     delegation: Option<String>,
+    call_ctx: kubeclaw_coordinator::CallContext,
 }
 
 #[derive(Default)]
@@ -1852,7 +1853,7 @@ impl CapabilityClient for Recorder {
         tool: &str,
         args: Value,
         delegation: Option<&str>,
-        _call: &kubeclaw_coordinator::CallContext,
+        call: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<CallResult> {
         if self.hang {
             std::future::pending::<()>().await;
@@ -1863,6 +1864,7 @@ impl CapabilityClient for Recorder {
             tool: tool.into(),
             args,
             delegation: delegation.map(str::to_string),
+            call_ctx: call.clone(),
         });
         if self.fail_calls {
             anyhow::bail!("boom: internal detail")
@@ -2369,6 +2371,67 @@ async fn in_turn_mode_the_callee_gets_the_turn_context_and_the_child_keeps_the_t
             2
         )
     );
+}
+
+/// A nested call forwards the delegation's turn id as `kubeclaw/turn_id`, never the caller's own `_meta`.
+#[tokio::test]
+async fn a_nested_call_carries_the_delegations_turn_id_only() {
+    use kubeclaw_coordinator::CallContext;
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["rag"]})).await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
+    let _g = gw.live.register("turn-77").unwrap();
+    let tok = mint(
+        &gw.ring,
+        &turn_claims(user, "capability:summarise", "turn-77", "chan"),
+    );
+    assert_eq!(call(&gw, &tok, "rag__x").await.0, 200);
+    // A caller-supplied `_meta` (spoofed ids and unrelated keys) is not forwarded.
+    let (st, _) = rpc(
+        &gw,
+        &tok,
+        "tools/call",
+        json!({"name": "rag__x", "arguments": {"q": 1},
+               "_meta": {"kubeclaw/turn_id": "spoofed", "kubeclaw/tool_use_id": "x", "other": 1}}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let calls = rec.calls();
+    assert_eq!(calls.len(), 2);
+    for c in calls {
+        assert_eq!(
+            c.call_ctx,
+            CallContext {
+                turn_id: Some("turn-77".into()),
+                tool_use_id: None,
+                max_response_bytes: None
+            }
+        );
+    }
+}
+
+/// A service-mode delegation has no turn id, so the call context is empty -- even with a spoofed `_meta`.
+#[tokio::test]
+async fn a_nested_call_without_a_turn_id_carries_the_default_context() {
+    use kubeclaw_coordinator::CallContext;
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+    let (st, _) = rpc(
+        &gw,
+        &tok,
+        "tools/call",
+        json!({"name": "rag__x", "arguments": {"q": 1},
+               "_meta": {"kubeclaw/turn_id": "spoofed"}}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let calls = rec.calls();
+    assert_eq!(calls.len(), 1, "the call must reach the callee");
+    assert_eq!(calls[0].call_ctx, CallContext::default());
 }
 
 /// §4.9 depth: a depth-3 token calling tools/call is refused BEFORE the callee is dialled.

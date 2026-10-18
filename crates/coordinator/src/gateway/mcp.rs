@@ -545,6 +545,11 @@ async fn tools_call(
             }
         }
     };
+    // Only the delegation's own turn id is forwarded; the caller's `_meta` never is.
+    let call = CallContext {
+        turn_id: claims.turn_id.clone(),
+        ..Default::default()
+    };
     let epoch = state.health.epoch(y);
     let called = state
         .capabilities
@@ -554,7 +559,7 @@ async fn tools_call(
             raw,
             arguments,
             delegation.as_deref(),
-            &CallContext::default(),
+            &call,
         )
         .await;
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5

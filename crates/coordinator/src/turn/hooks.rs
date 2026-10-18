@@ -185,7 +185,10 @@ pub async fn run_hooks(
     // unbounded-turn-cost class of 9d1acd0 multiplied by capability count,
     // and it was fixed on the tool-listing path one task earlier; leaving
     // the sibling path serial would reintroduce it by a different door.
-    let call_ctx = CallContext::default();
+    let call_ctx = CallContext {
+        turn_id: Some(ctx.turn_id.0.clone()),
+        ..Default::default()
+    };
     let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation, _)| {
         deps.capabilities.call_tool(
             &row.endpoint,
