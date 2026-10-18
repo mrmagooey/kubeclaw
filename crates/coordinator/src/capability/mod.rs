@@ -216,7 +216,16 @@ pub fn truncation_omitted_bytes(meta: &serde_json::Value) -> Option<u64> {
     let t = meta.get(META_TRUNCATED)?;
     let n = t.get("omitted_bytes").and_then(serde_json::Value::as_u64);
     if n.is_none() {
-        tracing::debug!(value = %t, "malformed {META_TRUNCATED} marker ignored");
+        // Capability-controlled payload: log only its JSON type, never the value.
+        let kind = match t {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "bool",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        };
+        tracing::debug!(json_type = kind, "malformed {META_TRUNCATED} marker ignored");
     }
     n
 }

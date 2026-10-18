@@ -188,7 +188,8 @@ pub(crate) fn render_budget_chars(window: u32) -> usize {
 }
 
 /// The `_meta` response budget for one capability call: the per-result render budget split across its
-/// batch, never above the hard `MAX_RESPONSE_BYTES`.
+/// batch, never above the hard `MAX_RESPONSE_BYTES`. The char budget is used as a byte budget
+/// deliberately: N bytes always holds at most N chars, so this is the safe direction.
 pub(crate) fn response_budget_bytes(window: u32, group_size: usize) -> usize {
     (render_budget_chars(window) / group_size.max(1)).min(crate::capability::MAX_RESPONSE_BYTES)
 }
