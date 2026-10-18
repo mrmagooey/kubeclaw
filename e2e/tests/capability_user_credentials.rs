@@ -161,10 +161,90 @@ fn say_kind(who: &str, conv: &str, kind: &str, text: &str) -> Result<Reply> {
     Ok(reply)
 }
 
+// ---------- backend and policy switches (as secret_backends.rs) ----------
+
+const POLICY_CM: &str = "kubeclaw-service-policy";
+const POLICY_JSON: &str = r#"{"host_patterns":["*.acme.test"],"ports":[8443],"max_services_per_user":3,"allow_private_cidrs":["192.168.58.13/32"]}"#;
+
+fn backend_of(deployment: &str) -> Result<String> {
+    Ok(kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        &format!("deployment/{deployment}"),
+        "-o",
+        r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="KUBECLAW_SECRET_BACKEND")].value}"#,
+    ])?
+    .trim()
+    .to_string())
+}
+
+/// The backend BOTH deployments run, or `None` when they disagree (a half-finished flip): the caller then re-applies.
+fn current_backend() -> Result<Option<String>> {
+    let (broker, coordinator) = (backend_of("broker")?, backend_of("coordinator")?);
+    Ok((broker == coordinator).then_some(broker))
+}
+
+fn ensure_backend(name: &str) -> Result<()> {
+    if current_backend()?.as_deref() == Some(name) {
+        return Ok(());
+    }
+    for d in ["broker", "coordinator"] {
+        kubectl(&["-n", NAMESPACE, "set", "env", &format!("deployment/{d}"), &format!("KUBECLAW_SECRET_BACKEND={name}")])?;
+    }
+    for d in ["broker", "coordinator"] {
+        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(180), Duration::from_secs(90))
+            .with_context(|| format!("switching {d} to the {name} backend"))?;
+    }
+    // A coordinator restart kills the admin port-forward and detaches the vehicle until it reconnects.
+    refresh_admin()?;
+    await_vehicle()
+}
+
+fn policy_present() -> Result<bool> {
+    Ok(!kubectl(&["-n", NAMESPACE, "get", "configmap", POLICY_CM, "--ignore-not-found", "-o", "name"])?.trim().is_empty())
+}
+
+/// The policy file is read at start: creating or deleting the ConfigMap takes effect after both processes restart.
+fn ensure_policy(present: bool) -> Result<()> {
+    if policy_present()? == present {
+        return Ok(());
+    }
+    if present {
+        let yaml = format!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {POLICY_CM}\ndata:\n  policy.json: |\n    {POLICY_JSON}\n");
+        kubectl_apply_in(NAMESPACE, &yaml)?;
+    } else {
+        kubectl(&["-n", NAMESPACE, "delete", "configmap", POLICY_CM])?;
+    }
+    for d in ["coordinator", "broker"] {
+        restart_deployment_and_wait_stable(d, &format!("app={d}"))?;
+    }
+    refresh_admin()?;
+    await_vehicle()
+}
+
+/// Waits until the device vehicle has re-attached to the restarted coordinator (any reply to a warm-up message will do).
+fn await_vehicle() -> Result<()> {
+    let dev = device_env();
+    for _ in 0..18 {
+        let conv = unique("conv-ucr-warm");
+        let after = dev.vehicle.last_seq()?;
+        let _ = dev.vehicle.post_inbound(&json!({
+            "native_identity": ACI_A, "conversation_ref": conv, "text": "warm-up", "kind": "direct", "message_id": unique("w")
+        }));
+        if dev.vehicle.wait_reply(&conv, after, Duration::from_secs(10)).is_ok() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the device vehicle never re-attached to the coordinator after its restart")
+}
+
 // ---------- environment ----------
 
 struct Env {
     uid_a: String,
+    /// Declared before `_serial`, so the cluster is restored while the suite still holds the lock.
+    _restore: Restore,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -220,6 +300,12 @@ fn env() -> Result<Env> {
     refresh_admin()?;
     let uid_a = fresh_user(USER_A, ACI_A)?;
     let uid_b = fresh_user(USER_B, ACI_B)?;
+    // A per-user template stores keys, which the default `file` backend cannot: switch both deployments to `kubernetes` (and make
+    // sure the boundary policy ConfigMap, which allows the private acme upstream, is present), as secret_backends.rs `prep` does.
+    // The guard restores `file` on every exit from here on, including an error or a panic below.
+    let restore = Restore;
+    ensure_policy(true)?;
+    ensure_backend("kubernetes")?;
     ext_ready()?;
     sweep();
     // the operator template, and ONE role (credential + capability grants) bound to both users AND the device instance
@@ -261,6 +347,7 @@ fn env() -> Result<Env> {
     let _ = admin_run(&["user", "enable", &format!("svc:{CAP}")], None);
     Ok(Env {
         uid_a,
+        _restore: restore,
         _serial: serial,
     })
 }
@@ -286,6 +373,9 @@ struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
         sweep();
+        if let Err(e) = ensure_backend("file").and_then(|()| ensure_policy(true)) {
+            eprintln!("RESTORE FAILED (the cluster may be left on a non-default backend or without the policy): {e:#}");
+        }
         let f = tmp_json("restore", &external_manifest(&[]));
         let _ = admin_run(
             &[
@@ -313,7 +403,6 @@ fn call(conv: &str, who: &str, kind: &str) -> Result<Reply> {
 fn a_keyed_direct_turn_reaches_the_upstream_as_that_user_and_the_broker_log_names_the_turn(
 ) -> Result<()> {
     let e = env()?;
-    let _g = Restore;
     let conv = unique("conv-ucr");
     let key_a = unique("sk-ucr-a");
     let stored = say_kind(WHO_A, &conv, "direct", &format!("/secret {TMPL} {key_a}"))?;
@@ -350,7 +439,6 @@ fn a_keyed_direct_turn_reaches_the_upstream_as_that_user_and_the_broker_log_name
 #[test]
 fn an_unkeyed_user_is_told_to_key_it_and_no_broker_call_carries_their_turn() -> Result<()> {
     let _e = env()?;
-    let _g = Restore;
     let reply = call(&unique("conv-ucr-b"), WHO_B, "direct")?;
     ensure!(
         reply.text.contains(&format!("/secret {TMPL}")),
@@ -373,7 +461,6 @@ fn an_unkeyed_user_is_told_to_key_it_and_no_broker_call_carries_their_turn() -> 
 #[test]
 fn a_group_turn_as_the_keyed_user_is_refused_before_any_request() -> Result<()> {
     let _e = env()?;
-    let _g = Restore;
     let conv = unique("conv-ucr-g");
     say_kind(
         WHO_A,
@@ -397,7 +484,6 @@ fn a_group_turn_as_the_keyed_user_is_refused_before_any_request() -> Result<()> 
 fn the_deployed_coordinator_refuses_seventeen_distinct_user_credentials_and_an_invalid_name(
 ) -> Result<()> {
     let _e = env()?;
-    let _g = Restore;
     let names: Vec<String> = (0..17).map(|i| format!("ucr-{i}")).collect();
     let f = tmp_json(
         "seventeen",
