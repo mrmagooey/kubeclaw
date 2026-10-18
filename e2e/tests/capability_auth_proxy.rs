@@ -197,25 +197,9 @@ fn upstream_log() -> Result<String> {
     ])
 }
 
-#[test]
-fn a_turn_calls_an_unmodified_upstream_through_the_sidecar() -> Result<()> {
-    let env = env()?;
-    let text = drive_turn(&env, "turn")?;
-    ensure!(
-        text.contains(&format!("upstream_auth=Bearer {UPSTREAM}")),
-        "the upstream must see exactly its own credential: {text}"
-    );
-    ensure!(
-        text.contains("kubeclaw_headers=none"),
-        "the upstream must see no KubeClaw header: {text}"
-    );
-    Ok(())
-}
-
-#[test]
-fn the_health_prober_reaches_the_upstream_through_the_sidecar() -> Result<()> {
-    let env = env()?;
-    // The put in env() reset health to `unknown`; two probe ticks must turn it healthy.
+/// The put in env() reset health to `unknown`; two probe ticks must turn it healthy, and only then are its tools visible
+/// to a turn.
+fn wait_healthy(env: &Env) -> Result<()> {
     wait_until(
         "health.status == \"healthy\"",
         Duration::from_secs(90),
@@ -234,6 +218,28 @@ fn the_health_prober_reaches_the_upstream_through_the_sidecar() -> Result<()> {
             )
         },
     )
+}
+
+#[test]
+fn a_turn_calls_an_unmodified_upstream_through_the_sidecar() -> Result<()> {
+    let env = env()?;
+    wait_healthy(&env)?;
+    let text = drive_turn(&env, "turn")?;
+    ensure!(
+        text.contains(&format!("upstream_auth=Bearer {UPSTREAM}")),
+        "the upstream must see exactly its own credential: {text}"
+    );
+    ensure!(
+        text.contains("kubeclaw_headers=none"),
+        "the upstream must see no KubeClaw header: {text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_health_prober_reaches_the_upstream_through_the_sidecar() -> Result<()> {
+    let env = env()?;
+    wait_healthy(&env)
 }
 
 #[test]
