@@ -88,7 +88,11 @@ pub async fn lease_due(
 
 /// `true` iff THIS call changed the row: the row still carries `lease` and is not already terminal. A worker whose lease
 /// expired (so the row was leased again, or finished, by someone else) gets `false` and must drop its result.
-pub async fn mark_delivered(pool: &PgPool, id: i64, lease: DateTime<Utc>) -> anyhow::Result<bool> {
+pub async fn mark_delivered(
+    pool: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    lease: DateTime<Utc>,
+) -> anyhow::Result<bool> {
     let res = sqlx::query(
         "UPDATE principal_lifecycle_outbox SET delivered_at = now(), leased_until = NULL, last_error = NULL \
          WHERE id = $1 AND leased_until = $2 AND delivered_at IS NULL AND gave_up_at IS NULL",
@@ -102,7 +106,7 @@ pub async fn mark_delivered(pool: &PgPool, id: i64, lease: DateTime<Utc>) -> any
 
 /// Records a failed attempt: `attempts`, the next due time and a short fixed-shape `error`, and releases the lease.
 pub async fn mark_retry(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     id: i64,
     lease: DateTime<Utc>,
     attempts: i32,
@@ -125,7 +129,7 @@ pub async fn mark_retry(
 
 /// Terminal: the row is never leased again. `reason` is stored in `last_error`.
 pub async fn mark_gave_up(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     id: i64,
     lease: DateTime<Utc>,
     reason: &str,

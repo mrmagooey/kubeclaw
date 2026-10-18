@@ -514,7 +514,7 @@ async fn the_spawned_worker_delivers_without_a_manual_pass() {
         .fetch_one(&w.pool)
         .await
         .unwrap();
-        if n == 1 {
+        if n == 1 && audits(&w.pool, u).await.len() == 1 {
             break;
         }
         assert!(
@@ -524,9 +524,141 @@ async fn the_spawned_worker_delivers_without_a_manual_pass() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     handle.abort();
+    let _ = handle.await; // the cancellation JoinError is expected
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(audits(&w.pool, u).await.len(), 1, "audited exactly once");
+    assert_eq!(tool_calls(&server).await.len(), 1, "called exactly once");
+}
+
+#[tokio::test]
+async fn a_delivered_mark_and_its_audit_row_commit_together() {
+    let w = world().await;
+    let server = mcp_server(ok_result()).await;
+    let u = insert_user(&w.pool, "u1", None, "disabled").await;
+    insert_cap(&w.pool, "echo", &server.uri(), &ALL).await;
+    enqueue(&w.pool, u, "disabled", Utc::now()).await;
+    // Make the audit insert fail: the mark must roll back with it.
+    sqlx::query("ALTER TABLE authz_audit ADD CONSTRAINT no_lifecycle CHECK (via IS DISTINCT FROM 'lifecycle')")
+        .execute(&w.pool)
+        .await
+        .unwrap();
     assert_eq!(
-        audits(&w.pool, u).await.len(),
-        1,
-        "audited exactly once even though the loop kept ticking"
+        deliver_pass(&w.deps).await.unwrap(),
+        PassReport {
+            errors: 1,
+            ..Default::default()
+        }
     );
+    let delivered: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT delivered_at FROM principal_lifecycle_outbox")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(delivered.is_none(), "an audit failure rolls the mark back");
+    assert!(audits(&w.pool, u).await.is_empty());
+    // With the audit working again and the lease expired, the row is delivered and audited together.
+    sqlx::query("ALTER TABLE authz_audit DROP CONSTRAINT no_lifecycle")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    make_due(&w.pool).await;
+    assert_eq!(
+        deliver_pass(&w.deps).await.unwrap(),
+        PassReport {
+            delivered: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(audits(&w.pool, u).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_lease_drops_the_result_and_writes_no_audit_row() {
+    let w = world().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "notifications/initialized"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(202))
+    .mount(&server)
+    .await;
+    wiremock::Mock::given(body_partial_json(serde_json::json!({"method": "initialize"})))
+        .respond_with(EchoId(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}})))
+        .mount(&server)
+        .await;
+    // a slow tools/call, so the lease can be overwritten while it is in flight
+    struct Slow(serde_json::Value);
+    impl wiremock::Respond for Slow {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let mut body = self.0.clone();
+            body["id"] = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .map(|v| v["id"].clone())
+                .unwrap_or_default();
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(body)
+                .set_delay(Duration::from_millis(1200))
+        }
+    }
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "tools/call"}),
+    ))
+    .respond_with(Slow(
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": ok_result()}),
+    ))
+    .mount(&server)
+    .await;
+    let u = insert_user(&w.pool, "u1", None, "disabled").await;
+    insert_cap(&w.pool, "echo", &server.uri(), &ALL).await;
+    enqueue(&w.pool, u, "disabled", Utc::now()).await;
+    let steal = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        sqlx::query(
+            "UPDATE principal_lifecycle_outbox SET leased_until = now() + interval '1 hour'",
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    };
+    let (report, _) = tokio::join!(deliver_pass(&w.deps), steal);
+    assert_eq!(
+        report.unwrap(),
+        PassReport {
+            dropped: 1,
+            ..Default::default()
+        }
+    );
+    assert!(
+        audits(&w.pool, u).await.is_empty(),
+        "no audit row for a dropped result"
+    );
+    let delivered: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT delivered_at FROM principal_lifecycle_outbox")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(delivered.is_none());
+}
+
+#[tokio::test]
+async fn several_principals_for_one_capability_are_all_delivered_in_one_pass() {
+    let w = world().await;
+    let server = mcp_server(ok_result()).await;
+    insert_cap(&w.pool, "echo", &server.uri(), &ALL).await;
+    let mut users = vec![];
+    for n in 0..3 {
+        let u = insert_user(&w.pool, &format!("u{n}"), None, "disabled").await;
+        enqueue(&w.pool, u, "disabled", Utc::now()).await;
+        users.push(u);
+    }
+    assert_eq!(
+        deliver_pass(&w.deps).await.unwrap(),
+        PassReport {
+            delivered: 3,
+            ..Default::default()
+        }
+    );
+    assert_eq!(tool_calls(&server).await.len(), 3);
+    for u in users {
+        assert_eq!(audits(&w.pool, u).await.len(), 1);
+    }
 }

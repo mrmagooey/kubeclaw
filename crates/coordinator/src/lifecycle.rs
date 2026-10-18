@@ -138,15 +138,34 @@ enum Outcome {
     Error,
 }
 
-/// One terminal-outcome audit row: principal = the subject, verb `admin` (the `authz_audit.verb` CHECK allows only
-/// invoke/read/admin), resource `capability:<name>`, via `lifecycle`.
-async fn audit(deps: &LifecycleDeps, row: &OutboxRow, outcome: &str, attempts: i32) {
+/// A terminal mark plus its audit row in ONE transaction (verb `admin`, because the `authz_audit.verb` CHECK allows only
+/// invoke/read/admin; resource `capability:<name>`; via `lifecycle`). `gave_up_reason` `None` marks the row delivered. Returns
+/// `Ok(false)`, writing no audit row, when the lease was lost; an audit error rolls the mark back (the row is retried when
+/// its lease expires).
+async fn finish(
+    deps: &LifecycleDeps,
+    row: &OutboxRow,
+    gave_up_reason: Option<&str>,
+    attempts: i32,
+) -> anyhow::Result<bool> {
+    let mut tx = deps.pool.begin().await?;
+    let changed = match gave_up_reason {
+        None => lifecycle_outbox::mark_delivered(&mut *tx, row.id, row.leased_until).await?,
+        Some(r) => lifecycle_outbox::mark_gave_up(&mut *tx, row.id, row.leased_until, r).await?,
+    };
+    if !changed {
+        return Ok(false);
+    }
+    let outcome = match gave_up_reason {
+        None => "delivered".to_string(),
+        Some(r) => format!("gave_up:{r}"),
+    };
     let reason = format!(
         "lifecycle:{} event_id={} outcome={outcome} attempts={attempts}",
         row.event, row.event_id
     );
-    if let Err(e) = kubeclaw_store::audit::insert_audit(
-        &deps.pool,
+    kubeclaw_store::audit::insert_audit(
+        &mut *tx,
         row.principal,
         "admin",
         &format!("capability:{}", row.capability),
@@ -154,16 +173,14 @@ async fn audit(deps: &LifecycleDeps, row: &OutboxRow, outcome: &str, attempts: i
         &reason,
         Some("lifecycle"),
     )
-    .await
-    {
-        tracing::error!(error = %e, event_id = %row.event_id, "lifecycle audit row failed");
-    }
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn give_up(deps: &LifecycleDeps, row: &OutboxRow, reason: &str, attempts: i32) -> Outcome {
-    match lifecycle_outbox::mark_gave_up(&deps.pool, row.id, row.leased_until, reason).await {
+    match finish(deps, row, Some(reason), attempts).await {
         Ok(true) => {
-            audit(deps, row, &format!("gave_up:{reason}"), attempts).await;
             tracing::warn!(capability = %row.capability, event = %row.event, event_id = %row.event_id, reason, "lifecycle delivery given up");
             Outcome::GaveUp
         }
@@ -175,7 +192,7 @@ async fn give_up(deps: &LifecycleDeps, row: &OutboxRow, reason: &str, attempts: 
             Outcome::Dropped
         }
         Err(e) => {
-            tracing::error!(error = %e, id = row.id, "marking a lifecycle row given up failed");
+            tracing::error!(error = %e, id = row.id, "recording a lifecycle give-up failed");
             Outcome::Error
         }
     }
@@ -227,25 +244,20 @@ async fn deliver_one(deps: &LifecycleDeps, row: OutboxRow) -> Outcome {
     };
     let attempts_now = row.attempts + 1;
     match delivery_outcome(&result) {
-        Ok(()) => {
-            match lifecycle_outbox::mark_delivered(&deps.pool, row.id, row.leased_until).await {
-                Ok(true) => {
-                    audit(deps, &row, "delivered", attempts_now).await;
-                    Outcome::Delivered
-                }
-                Ok(false) => {
-                    tracing::warn!(
-                        id = row.id,
-                        "lifecycle lease expired before the result was recorded; dropped"
-                    );
-                    Outcome::Dropped
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, id = row.id, "marking a lifecycle row delivered failed");
-                    Outcome::Error
-                }
+        Ok(()) => match finish(deps, &row, None, attempts_now).await {
+            Ok(true) => Outcome::Delivered,
+            Ok(false) => {
+                tracing::warn!(
+                    id = row.id,
+                    "lifecycle lease expired before the result was recorded; dropped"
+                );
+                Outcome::Dropped
             }
-        }
+            Err(e) => {
+                tracing::error!(error = %e, id = row.id, "recording a lifecycle delivery failed");
+                Outcome::Error
+            }
+        },
         Err(reason) => match on_failure(row.attempts, row.occurred_at, Utc::now()) {
             FailureDecision::GiveUp => give_up(deps, &row, "max_age", attempts_now).await,
             FailureDecision::Retry {
