@@ -1852,6 +1852,7 @@ impl CapabilityClient for Recorder {
         tool: &str,
         args: Value,
         delegation: Option<&str>,
+        _call: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<CallResult> {
         if self.hang {
             std::future::pending::<()>().await;

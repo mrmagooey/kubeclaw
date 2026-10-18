@@ -825,6 +825,7 @@ impl kubeclaw_coordinator::CapabilityClient for HookProbe {
         tool: &str,
         _a: Value,
         _d: Option<&str>,
+        _c: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<kubeclaw_coordinator::CallResult> {
         if tool == "kubeclaw/on_turn_post" {
             self.post_saw_ends

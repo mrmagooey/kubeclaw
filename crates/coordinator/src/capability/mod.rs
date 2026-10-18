@@ -164,6 +164,53 @@ pub struct CallOutcome {
     pub meta: Option<serde_json::Value>,
 }
 
+/// Ceiling on a single capability response body.
+///
+/// The request timeout bounds how long a capability can hold the turn; this
+/// bounds how much it can send while it does. Mirrors
+/// `llm/anthropic.rs`'s `MAX_SSE_BUFFER_BYTES` and exists for the same
+/// reason -- a T2 peer is semi-trusted, and a long-running coordinator
+/// process should not grow without bound because one of them misbehaves.
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// `params._meta` key: the id of the turn making the call.
+pub const META_TURN_ID: &str = "kubeclaw/turn_id";
+/// `params._meta` key: the model's `tool_use` id for this call.
+pub const META_TOOL_USE_ID: &str = "kubeclaw/tool_use_id";
+/// `params._meta` key: the response budget, in bytes, the capability should stay within.
+pub const META_MAX_RESPONSE_BYTES: &str = "kubeclaw/max_response_bytes";
+/// Result `_meta` key: set by a capability when it truncated its response.
+pub const META_TRUNCATED: &str = "kubeclaw/truncated";
+
+/// What the coordinator knows about one `tools/call`, sent to the capability as request `_meta`.
+/// Every field is optional; callers that know nothing pass `CallContext::default()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallContext {
+    pub turn_id: Option<String>,
+    pub tool_use_id: Option<String>,
+    pub max_response_bytes: Option<usize>,
+}
+
+impl CallContext {
+    /// The `params._meta` object, or `None` when no key applies.
+    pub fn meta(&self) -> Option<serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        if let Some(v) = &self.turn_id {
+            m.insert(META_TURN_ID.into(), serde_json::Value::String(v.clone()));
+        }
+        if let Some(v) = &self.tool_use_id {
+            m.insert(
+                META_TOOL_USE_ID.into(),
+                serde_json::Value::String(v.clone()),
+            );
+        }
+        if let Some(v) = self.max_response_bytes {
+            m.insert(META_MAX_RESPONSE_BYTES.into(), serde_json::Value::from(v));
+        }
+        (!m.is_empty()).then_some(serde_json::Value::Object(m))
+    }
+}
+
 #[async_trait]
 pub trait CapabilityClient: Send + Sync {
     /// `initialize` then `tools/list`. Called once per turn per capability.
@@ -177,6 +224,7 @@ pub trait CapabilityClient: Send + Sync {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        call: &CallContext,
     ) -> anyhow::Result<CallResult>;
 
     /// `call_tool` that also returns the result's `_meta`. Only the TURN LOOP's capability arm calls it
@@ -189,8 +237,9 @@ pub trait CapabilityClient: Send + Sync {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        call: &CallContext,
     ) -> anyhow::Result<CallOutcome> {
-        self.call_tool(endpoint, token, tool, arguments, delegation)
+        self.call_tool(endpoint, token, tool, arguments, delegation, call)
             .await
             .map(|result| CallOutcome { result, meta: None })
     }
@@ -254,6 +303,38 @@ pub type TaskNotice = (String, String, String, String);
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn call_context_meta_renders_only_known_keys() {
+        let all = CallContext {
+            turn_id: Some("t1".into()),
+            tool_use_id: Some("toolu_1".into()),
+            max_response_bytes: Some(1234),
+        };
+        assert_eq!(
+            all.meta().unwrap(),
+            serde_json::json!({
+                "kubeclaw/turn_id": "t1", "kubeclaw/tool_use_id": "toolu_1", "kubeclaw/max_response_bytes": 1234
+            })
+        );
+        let turn_only = CallContext {
+            turn_id: Some("t1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            turn_only.meta().unwrap(),
+            serde_json::json!({"kubeclaw/turn_id": "t1"})
+        );
+        assert_eq!(CallContext::default().meta(), None);
+    }
+
+    #[test]
+    fn key_constants_spell_the_documented_keys() {
+        assert_eq!(META_TURN_ID, "kubeclaw/turn_id");
+        assert_eq!(META_TOOL_USE_ID, "kubeclaw/tool_use_id");
+        assert_eq!(META_MAX_RESPONSE_BYTES, "kubeclaw/max_response_bytes");
+        assert_eq!(META_TRUNCATED, "kubeclaw/truncated");
+    }
 
     #[test]
     fn error_class_codes_table() {
@@ -371,6 +452,7 @@ mod tests {
             _tool: &str,
             _arguments: serde_json::Value,
             _delegation: Option<&str>,
+            _call: &CallContext,
         ) -> anyhow::Result<CallResult> {
             Ok(CallResult {
                 content: serde_json::json!([{"type": "text", "text": "plain"}]),
@@ -382,7 +464,14 @@ mod tests {
     #[tokio::test]
     async fn the_default_call_tool_with_meta_returns_the_plain_result_and_no_meta() {
         let out = Plain
-            .call_tool_with_meta("e", "t", "x", serde_json::json!({}), None)
+            .call_tool_with_meta(
+                "e",
+                "t",
+                "x",
+                serde_json::json!({}),
+                None,
+                &CallContext::default(),
+            )
             .await
             .unwrap();
         assert_eq!(out.result.content[0]["text"], "plain");

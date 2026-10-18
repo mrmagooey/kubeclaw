@@ -10,7 +10,7 @@ use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };
 use crate::capability::health::Source;
-use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, McpTool};
+use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
@@ -554,6 +554,7 @@ async fn tools_call(
             raw,
             arguments,
             delegation.as_deref(),
+            &CallContext::default(),
         )
         .await;
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5

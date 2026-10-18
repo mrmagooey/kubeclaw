@@ -124,6 +124,7 @@ async fn lists_tools_and_calls_one() {
             "search",
             serde_json::json!({"q": "x"}),
             None,
+            &kubeclaw_coordinator::CallContext::default(),
         )
         .await
         .unwrap();
@@ -223,6 +224,11 @@ async fn an_oversized_capability_response_is_refused_rather_than_buffered() {
         err.to_string().contains("exceeded"),
         "an oversized body must be refused by the size cap: {err}"
     );
+    assert!(
+        err.to_string().contains("request less or paginate"),
+        "the cap message tells the capability what to do: {err}"
+    );
+    assert!(err.to_string().contains("1048576 bytes"), "{err}");
 
     // Positive control: a small body through the identical path succeeds, so
     // the assertion above is about the cap and not about the client being
@@ -235,6 +241,180 @@ async fn an_oversized_capability_response_is_refused_rather_than_buffered() {
         .mount(&small)
         .await;
     assert!(client.list_tools(&small.uri(), "tok").await.is_ok());
+}
+
+/// The same cap on a `tools/call` body, with the same actionable text.
+#[tokio::test]
+async fn an_oversized_tools_call_response_is_refused_with_the_actionable_text() {
+    let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server)
+    .await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    let body = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"content\":[],\"pad\":\"{huge}\"}}}}"
+    );
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "tools/call"}),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+    .mount(&server)
+    .await;
+
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(10));
+    let err = client
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeded"), "{err}");
+    assert!(err.to_string().contains("request less or paginate"), "{err}");
+    assert!(err.to_string().contains("1048576 bytes"), "{err}");
+}
+
+/// Mounts an initialized, answering server and returns it.
+async fn meta_server() -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    mount_initialized(&server).await;
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "initialize"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+    })))
+    .mount(&server)
+    .await;
+    wiremock::Mock::given(body_partial_json(
+        serde_json::json!({"method": "tools/call"}),
+    ))
+    .respond_with(EchoId(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}
+    })))
+    .mount(&server)
+    .await;
+    server
+}
+
+/// The body of the one `tools/call` request the server saw.
+async fn the_tools_call_body(server: &wiremock::MockServer) -> serde_json::Value {
+    let bodies: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+        .filter(|b| b["method"] == "tools/call")
+        .collect();
+    assert_eq!(bodies.len(), 1, "exactly one tools/call: {bodies:?}");
+    bodies.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn tools_call_carries_exactly_the_given_meta_keys() {
+    let server = meta_server().await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let call = kubeclaw_coordinator::CallContext {
+        turn_id: Some("t-9".into()),
+        tool_use_id: Some("toolu_9".into()),
+        max_response_bytes: Some(4096),
+    };
+    client
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "search",
+            serde_json::json!({"q": "x"}),
+            None,
+            &call,
+        )
+        .await
+        .unwrap();
+    let body = the_tools_call_body(&server).await;
+    assert_eq!(
+        body["params"]["_meta"],
+        serde_json::json!({
+            "kubeclaw/turn_id": "t-9",
+            "kubeclaw/tool_use_id": "toolu_9",
+            "kubeclaw/max_response_bytes": 4096
+        })
+    );
+    assert_eq!(body["params"]["name"], "search");
+    assert_eq!(body["params"]["arguments"], serde_json::json!({"q": "x"}));
+}
+
+#[tokio::test]
+async fn tools_call_with_a_partial_context_omits_the_unknown_keys() {
+    let server = meta_server().await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let call = kubeclaw_coordinator::CallContext {
+        turn_id: Some("t-9".into()),
+        ..Default::default()
+    };
+    client
+        .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None, &call)
+        .await
+        .unwrap();
+    let body = the_tools_call_body(&server).await;
+    assert_eq!(
+        body["params"]["_meta"],
+        serde_json::json!({"kubeclaw/turn_id": "t-9"})
+    );
+}
+
+#[tokio::test]
+async fn tools_call_with_an_empty_context_has_no_meta() {
+    let server = meta_server().await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    client
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+        .unwrap();
+    let body = the_tools_call_body(&server).await;
+    assert!(body["params"].get("_meta").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn call_tool_with_meta_sends_the_same_meta() {
+    let server = meta_server().await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let call = kubeclaw_coordinator::CallContext {
+        turn_id: Some("t-9".into()),
+        tool_use_id: Some("toolu_9".into()),
+        max_response_bytes: Some(4096),
+    };
+    client
+        .call_tool_with_meta(&server.uri(), "tok", "t", serde_json::json!({}), None, &call)
+        .await
+        .unwrap();
+    let body = the_tools_call_body(&server).await;
+    assert_eq!(
+        body["params"]["_meta"],
+        serde_json::json!({
+            "kubeclaw/turn_id": "t-9",
+            "kubeclaw/tool_use_id": "toolu_9",
+            "kubeclaw/max_response_bytes": 4096
+        })
+    );
 }
 
 /// Only `tools/call` carries `x-kubeclaw-delegation` (never `initialize` or
@@ -274,11 +454,19 @@ async fn only_tools_call_carries_the_delegation_header() {
             "t",
             serde_json::json!({}),
             Some("dtok"),
+            &kubeclaw_coordinator::CallContext::default(),
         )
         .await
         .unwrap();
     client
-        .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None)
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .unwrap();
 
@@ -345,7 +533,14 @@ async fn a_non_boolean_is_error_fails_closed_at_the_capability_call() {
             .await;
         let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
         let out = client
-            .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None)
+            .call_tool(
+                &server.uri(),
+                "tok",
+                "t",
+                serde_json::json!({}),
+                None,
+                &kubeclaw_coordinator::CallContext::default(),
+            )
             .await
             .unwrap();
         assert_eq!(out.is_error, expect_error, "isError = {flag:?}");
@@ -455,7 +650,14 @@ async fn dropping_an_in_flight_call_sends_notifications_cancelled_naming_the_hel
     let (ok_uri, ok_server) = spawn_mcp(false).await;
     let client = Arc::new(HttpMcpClient::new(Duration::from_secs(60)));
     let out = client
-        .call_tool(&ok_uri, "tok", "fast", json!({}), None)
+        .call_tool(
+            &ok_uri,
+            "tok",
+            "fast",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .expect("the completing call succeeds");
     assert!(!out.is_error);
@@ -470,6 +672,7 @@ async fn dropping_an_in_flight_call_sends_notifications_cancelled_naming_the_hel
             "slow",
             json!({}),
             Some("delegation-secret"),
+            &kubeclaw_coordinator::CallContext::default(),
         )
         .await
     });
@@ -513,14 +716,31 @@ async fn a_call_that_errors_sends_no_cancellation_but_a_dropped_one_does() {
     let client = Arc::new(HttpMcpClient::new(Duration::from_secs(60)));
     // The server answers `bad` with a JSON-RPC error: `send` returns Err, the guard is disarmed.
     let err = client
-        .call_tool(&uri, "tok", "bad", json!({}), None)
+        .call_tool(
+            &uri,
+            "tok",
+            "bad",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .expect_err("a JSON-RPC error is an Err");
     assert!(err.to_string().contains("boom"), "{err}");
     // Positive control on the SAME server: a held call that is dropped DOES notify.
     let c = client.clone();
     let u = uri.clone();
-    let call = tokio::spawn(async move { c.call_tool(&u, "tok", "slow", json!({}), None).await });
+    let call = tokio::spawn(async move {
+        c.call_tool(
+            &u,
+            "tok",
+            "slow",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+    });
     let slow_id = server
         .wait_for(|seen| {
             seen.iter()
@@ -569,7 +789,14 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
         .mount(&server).await;
     let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
     let out = client
-        .call_tool_with_meta(&server.uri(), "tok", "slow", serde_json::json!({}), None)
+        .call_tool_with_meta(
+            &server.uri(),
+            "tok",
+            "slow",
+            serde_json::json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .unwrap();
     assert_eq!(out.result.content[0]["text"], "started");
@@ -579,7 +806,14 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
     );
     // The plain call returns the same result and has nowhere to put the meta (hooks use this one).
     let plain = client
-        .call_tool(&server.uri(), "tok", "slow", serde_json::json!({}), None)
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "slow",
+            serde_json::json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .unwrap();
     assert_eq!(plain.content[0]["text"], "started");
@@ -603,7 +837,14 @@ async fn call_tool_with_meta_returns_the_result_meta_and_call_tool_drops_it() {
     .mount(&server2)
     .await;
     let none = client
-        .call_tool_with_meta(&server2.uri(), "tok", "slow", serde_json::json!({}), None)
+        .call_tool_with_meta(
+            &server2.uri(),
+            "tok",
+            "slow",
+            serde_json::json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .unwrap();
     assert!(none.meta.is_none());
@@ -1334,7 +1575,14 @@ async fn call_tool_follows_the_same_lifecycle_and_deletes_the_session() {
     let (url, s) = spawn_lifecycle(lifecycle_defaults()).await;
     let client = HttpMcpClient::new(Duration::from_secs(5));
     let out = client
-        .call_tool(&url, "tok", "t", json!({}), None)
+        .call_tool(
+            &url,
+            "tok",
+            "t",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
         .await
         .expect("a strict server accepts the full lifecycle");
     assert_eq!(out.content[0]["text"], "ok");
@@ -1400,7 +1648,16 @@ async fn an_http_refusal_of_the_initialized_notification_is_tolerated_and_the_ca
             ],
             "status {status}"
         );
-        let out = client.call_tool(&url, "tok", "t", json!({}), None).await;
+        let out = client
+            .call_tool(
+                &url,
+                "tok",
+                "t",
+                json!({}),
+                None,
+                &kubeclaw_coordinator::CallContext::default(),
+            )
+            .await;
         assert!(out.is_ok(), "{status}: {out:?}");
     }
 }
@@ -1510,7 +1767,16 @@ async fn a_405_on_the_session_delete_does_not_fail_the_call() {
         .await
         .expect("405 on DELETE is ignored");
     assert_eq!(tools.len(), 1);
-    let out = client.call_tool(&url, "tok", "t", json!({}), None).await;
+    let out = client
+        .call_tool(
+            &url,
+            "tok",
+            "t",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await;
     assert!(out.is_ok(), "{out:?}");
     // Control: the DELETE really was attempted (and answered 405), so the Ok above is not vacuous.
     s.wait_for_delete().await;
@@ -1566,7 +1832,17 @@ async fn a_dropped_call_sends_notifications_cancelled_before_the_session_delete(
     .await;
     let client = Arc::new(HttpMcpClient::new(Duration::from_secs(30)));
     let (c, u) = (client.clone(), url.clone());
-    let call = tokio::spawn(async move { c.call_tool(&u, "tok", "t", json!({}), None).await });
+    let call = tokio::spawn(async move {
+        c.call_tool(
+            &u,
+            "tok",
+            "t",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+    });
     // Wait until the call is in flight (the server saw tools/call), then cancel it by dropping the future.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

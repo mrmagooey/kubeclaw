@@ -16,7 +16,7 @@ pub(crate) mod workspace;
 
 use crate::auth::matrix::MatrixVerifier;
 use crate::capability::health::Source;
-use crate::capability::CapabilityClient;
+use crate::capability::{CallContext, CapabilityClient};
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
@@ -798,6 +798,7 @@ async fn run_one_tool_call(
                     raw_tool_name,
                     arguments,
                     delegation.as_deref(),
+                    &CallContext::default(),
                 )
                 .await;
             // Spec 9.1 site 2: a response (even `isError: true`) is a success signal; user-specific errors are ignored.

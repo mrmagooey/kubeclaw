@@ -816,6 +816,7 @@ impl CapabilityClient for BlackHole {
         _tool: &str,
         _a: Value,
         _d: Option<&str>,
+        _c: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<CallResult> {
         anyhow::bail!("not scripted")
     }

@@ -328,6 +328,7 @@ impl CapabilityClient for RoutingCapability {
         _tool: &str,
         _arguments: serde_json::Value,
         _delegation: Option<&str>,
+        _call: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<CallResult> {
         anyhow::bail!("RoutingCapability does not script calls")
     }

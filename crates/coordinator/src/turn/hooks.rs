@@ -17,6 +17,7 @@
 use super::tools::authorize_capability;
 use super::{TurnContext, TurnDeps};
 use crate::capability::health::Source;
+use crate::capability::CallContext;
 use kubeclaw_store::capability::load_all_capability_manifests;
 
 /// Ceiling on bytes the coordinator will inline into an MCP call. Distinct
@@ -184,6 +185,7 @@ pub async fn run_hooks(
     // unbounded-turn-cost class of 9d1acd0 multiplied by capability count,
     // and it was fixed on the tool-listing path one task earlier; leaving
     // the sibling path serial would reintroduce it by a different door.
+    let call_ctx = CallContext::default();
     let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation, _)| {
         deps.capabilities.call_tool(
             &row.endpoint,
@@ -191,6 +193,7 @@ pub async fn run_hooks(
             kind.reserved_name(),
             payload.clone(),
             delegation.as_deref(),
+            &call_ctx,
         )
     }));
     let results = match tokio::time::timeout(HOOK_PHASE_BUDGET, calls).await {

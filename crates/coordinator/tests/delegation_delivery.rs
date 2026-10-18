@@ -408,6 +408,7 @@ impl CapabilityClient for LiveProbe {
         tool: &str,
         _a: serde_json::Value,
         _d: Option<&str>,
+        _c: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<CallResult> {
         if tool == "kubeclaw/on_turn_post" {
             self.post_saw_live.store(
