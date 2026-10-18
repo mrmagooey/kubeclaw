@@ -91,8 +91,8 @@ fn capability_receives_request_meta() -> Result<()> {
 
     let done = say(
         &adapter.http_addr,
-        "conv-meta-1",
-        "turn-meta-1",
+        &unique("conv-meta"),
+        &unique("turn-meta"),
         "CALL_TOOL:echo__echo_meta:{}",
     )?;
     let text = done["text"]
@@ -101,13 +101,7 @@ fn capability_receives_request_meta() -> Result<()> {
     assert!(text.contains("kubeclaw/turn_id"), "request _meta lacks the turn id: {done:?}");
     assert!(text.contains("kubeclaw/tool_use_id"), "request _meta lacks the tool-use id: {done:?}");
 
-    // The echoed JSON object is embedded in the fake LLM's reply: take first `{` to last `}`.
-    let (start, end) = (text.find('{'), text.rfind('}'));
-    let (Some(start), Some(end)) = (start, end) else {
-        panic!("no JSON object in the reply: {done:?}");
-    };
-    let meta: serde_json::Value = serde_json::from_str(&text[start..=end])
-        .with_context(|| format!("echoed _meta is not valid JSON: {text}"))?;
+    let meta = first_json_object(text)?;
     let max = meta["kubeclaw/max_response_bytes"]
         .as_u64()
         .unwrap_or_else(|| panic!("kubeclaw/max_response_bytes is not a number: {meta}"));
@@ -126,8 +120,8 @@ fn capability_truncation_marker_reaches_the_model() -> Result<()> {
 
     let done = say(
         &adapter.http_addr,
-        "conv-meta-2",
-        "turn-meta-2",
+        &unique("conv-meta"),
+        &unique("turn-meta"),
         "CALL_TOOL:echo__echo_meta:{\"truncate\":123}",
     )?;
     let text = done["text"].as_str().unwrap_or_default();
