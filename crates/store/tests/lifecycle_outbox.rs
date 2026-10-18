@@ -1,0 +1,366 @@
+//! #99: the principal-lifecycle outbox (`kubeclaw_store::lifecycle_outbox`) and migration 0047.
+
+use chrono::{DateTime, Duration, Utc};
+use kubeclaw_store::capability::load_capability_manifest;
+use kubeclaw_store::lifecycle_outbox::{
+    enqueue_in_tx, hook_name, lease_due, mark_delivered, mark_gave_up, mark_retry, EVENTS,
+};
+use kubeclaw_test_support::fixtures::insert_user;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
+}
+
+async fn insert_cap(pool: &PgPool, name: &str, hooks: &[&str]) {
+    let hooks: Vec<String> = hooks.iter().map(|h| h.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+         VALUES ($1, $2, $3, '{}'::text[], $4)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("http://{name}:8080/mcp"))
+    .bind(&hooks)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn enqueue(pool: &PgPool, principal: Uuid, event: &str) -> u64 {
+    let mut tx = pool.begin().await.unwrap();
+    let n = enqueue_in_tx(&mut tx, principal, event, Utc::now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    n
+}
+
+async fn count(pool: &PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_event_names_and_hook_names_are_exact() {
+    assert_eq!(EVENTS, ["disabled", "enabled", "erased"]);
+    assert_eq!(
+        hook_name("disabled").as_deref(),
+        Some("kubeclaw/on_principal_disabled")
+    );
+    assert_eq!(
+        hook_name("enabled").as_deref(),
+        Some("kubeclaw/on_principal_enabled")
+    );
+    assert_eq!(
+        hook_name("erased").as_deref(),
+        Some("kubeclaw/on_principal_erased")
+    );
+    assert_eq!(hook_name("bogus"), None);
+}
+
+#[tokio::test]
+async fn migration_0047_adds_erased_at_and_a_constrained_outbox() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    let erased: Option<DateTime<Utc>> =
+        sqlx::query_scalar(r#"SELECT erased_at FROM "user" WHERE id = $1"#)
+            .bind(u)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(erased.is_none(), "erased_at defaults to NULL");
+    let bad = sqlx::query(
+        "INSERT INTO principal_lifecycle_outbox (event_id, principal, event, capability, occurred_at) \
+         VALUES ($1, $2, 'bogus', 'c', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(u)
+    .execute(&pool)
+    .await;
+    assert!(bad.is_err(), "the event CHECK rejects an unknown event");
+    let eid = Uuid::new_v4();
+    for i in 0..2 {
+        let r = sqlx::query(
+            "INSERT INTO principal_lifecycle_outbox (event_id, principal, event, capability, occurred_at) \
+             VALUES ($1, $2, 'disabled', 'c', now())",
+        )
+        .bind(eid)
+        .bind(u)
+        .execute(&pool)
+        .await;
+        assert_eq!(
+            r.is_ok(),
+            i == 0,
+            "UNIQUE (event_id, capability) on attempt {i}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn enqueue_writes_one_row_per_declaring_capability_sharing_one_event_id() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    insert_cap(&pool, "a", &["kubeclaw/on_principal_disabled"]).await;
+    insert_cap(
+        &pool,
+        "b",
+        &["kubeclaw/on_turn_pre", "kubeclaw/on_principal_disabled"],
+    )
+    .await;
+    insert_cap(&pool, "c", &["kubeclaw/on_principal_enabled"]).await;
+    insert_cap(&pool, "d", &[]).await;
+    assert_eq!(enqueue(&pool, u, "disabled").await, 2);
+    let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+        "SELECT event_id, capability, event, attempts FROM principal_lifecycle_outbox ORDER BY capability",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, "a");
+    assert_eq!(rows[1].1, "b");
+    assert_eq!(rows[0].0, rows[1].0, "one event_id per event");
+    assert!(rows.iter().all(|r| r.2 == "disabled" && r.3 == 0));
+    assert_eq!(
+        enqueue(&pool, u, "enabled").await,
+        1,
+        "only `c` declares it"
+    );
+    assert_eq!(
+        enqueue(&pool, u, "erased").await,
+        0,
+        "nobody declares erased"
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let err = enqueue_in_tx(&mut tx, u, "bogus", Utc::now()).await;
+    assert!(
+        err.is_err(),
+        "an unknown event is refused, not silently dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_later_event_is_held_behind_an_undelivered_earlier_one() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    let other = insert_user(&pool, "u2", None, "active").await;
+    insert_cap(
+        &pool,
+        "a",
+        &[
+            "kubeclaw/on_principal_disabled",
+            "kubeclaw/on_principal_enabled",
+        ],
+    )
+    .await;
+    enqueue(&pool, u, "disabled").await;
+    enqueue(&pool, u, "enabled").await;
+    enqueue(&pool, other, "disabled").await;
+    let first = lease_due(&pool, 10, 150).await.unwrap();
+    let events: Vec<(&Uuid, &str)> = first
+        .iter()
+        .map(|r| (&r.principal, r.event.as_str()))
+        .collect();
+    assert_eq!(
+        first.len(),
+        2,
+        "u's disabled and other's disabled; u's enabled waits: {events:?}"
+    );
+    assert!(first.iter().all(|r| r.event == "disabled"));
+    assert!(
+        first.windows(2).all(|w| w[0].id < w[1].id),
+        "returned in id order"
+    );
+    // the earlier row is still undelivered (leased): the later one stays held
+    assert!(lease_due(&pool, 10, 150).await.unwrap().is_empty());
+    let u_row = first.iter().find(|r| r.principal == u).unwrap();
+    assert!(mark_delivered(&pool, u_row.id, u_row.leased_until)
+        .await
+        .unwrap());
+    let second = lease_due(&pool, 10, 150).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        (second[0].principal, second[0].event.as_str()),
+        (u, "enabled")
+    );
+    // a retrying (not delivered) predecessor also holds the successor
+    let (pool2, _g2) = test_pool().await;
+    let v = insert_user(&pool2, "v", None, "active").await;
+    insert_cap(
+        &pool2,
+        "a",
+        &[
+            "kubeclaw/on_principal_disabled",
+            "kubeclaw/on_principal_enabled",
+        ],
+    )
+    .await;
+    enqueue(&pool2, v, "disabled").await;
+    enqueue(&pool2, v, "enabled").await;
+    let l = lease_due(&pool2, 10, 150).await.unwrap();
+    assert!(mark_retry(
+        &pool2,
+        l[0].id,
+        l[0].leased_until,
+        1,
+        Utc::now() - Duration::seconds(1),
+        "http_500"
+    )
+    .await
+    .unwrap());
+    let again = lease_due(&pool2, 10, 150).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        again[0].event, "disabled",
+        "the retried disabled, never the enabled behind it"
+    );
+}
+
+#[tokio::test]
+async fn a_leased_row_is_not_leased_again_until_the_lease_expires() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    insert_cap(&pool, "a", &["kubeclaw/on_principal_disabled"]).await;
+    enqueue(&pool, u, "disabled").await;
+    let l1 = lease_due(&pool, 10, 150).await.unwrap();
+    assert_eq!(l1.len(), 1);
+    assert!(lease_due(&pool, 10, 150).await.unwrap().is_empty());
+    sqlx::query("UPDATE principal_lifecycle_outbox SET leased_until = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let l2 = lease_due(&pool, 10, 150).await.unwrap();
+    assert_eq!(l2.len(), 1, "an expired lease is leasable again");
+    assert_ne!(l1[0].leased_until, l2[0].leased_until);
+    // not due yet: next_attempt_at in the future
+    sqlx::query(
+        "UPDATE principal_lifecycle_outbox SET leased_until = NULL, next_attempt_at = now() + interval '1 hour'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(lease_due(&pool, 10, 150).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn two_concurrent_leasers_never_get_the_same_row() {
+    let (pool, _g) = test_pool().await;
+    insert_cap(&pool, "a", &["kubeclaw/on_principal_disabled"]).await;
+    for i in 0..40 {
+        let u = insert_user(&pool, &format!("u{i}"), None, "active").await;
+        enqueue(&pool, u, "disabled").await;
+    }
+    let (a, b) = tokio::join!(lease_due(&pool, 20, 150), lease_due(&pool, 20, 150));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let ids_a: std::collections::HashSet<i64> = a.iter().map(|r| r.id).collect();
+    let ids_b: std::collections::HashSet<i64> = b.iter().map(|r| r.id).collect();
+    assert!(
+        ids_a.is_disjoint(&ids_b),
+        "a row was leased twice: {ids_a:?} / {ids_b:?}"
+    );
+    let rest = lease_due(&pool, 40, 150).await.unwrap();
+    assert_eq!(
+        ids_a.len() + ids_b.len() + rest.len(),
+        40,
+        "every row is leased exactly once across the three calls"
+    );
+}
+
+#[tokio::test]
+async fn marks_are_conditional_on_the_lease_stamp() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    insert_cap(&pool, "a", &["kubeclaw/on_principal_disabled"]).await;
+    enqueue(&pool, u, "disabled").await;
+    let l1 = lease_due(&pool, 10, 150).await.unwrap().remove(0);
+    sqlx::query("UPDATE principal_lifecycle_outbox SET leased_until = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let l2 = lease_due(&pool, 10, 150).await.unwrap().remove(0);
+    assert_eq!(l1.id, l2.id);
+    // the first worker's lease is stale: all three marks are dropped
+    assert!(!mark_delivered(&pool, l1.id, l1.leased_until).await.unwrap());
+    assert!(
+        !mark_retry(&pool, l1.id, l1.leased_until, 1, Utc::now(), "x")
+            .await
+            .unwrap()
+    );
+    assert!(!mark_gave_up(&pool, l1.id, l1.leased_until, "max_age")
+        .await
+        .unwrap());
+    let (d, g, a): (Option<DateTime<Utc>>, Option<DateTime<Utc>>, i32) = sqlx::query_as(
+        "SELECT delivered_at, gave_up_at, attempts FROM principal_lifecycle_outbox WHERE id = $1",
+    )
+    .bind(l1.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((d, g, a), (None, None, 0), "nothing changed");
+    // the current lease: retry sets attempts, next_attempt_at, last_error and releases the lease
+    let when = Utc::now() + Duration::seconds(30);
+    assert!(
+        mark_retry(&pool, l2.id, l2.leased_until, 1, when, "http_500")
+            .await
+            .unwrap()
+    );
+    let (a, next, err, lease): (i32, DateTime<Utc>, Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT attempts, next_attempt_at, last_error, leased_until FROM principal_lifecycle_outbox WHERE id = $1",
+    )
+    .bind(l2.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((a, err.as_deref(), lease), (1, Some("http_500"), None));
+    assert!(
+        (next - when).num_milliseconds().abs() < 5,
+        "{next} vs {when}"
+    );
+    // a second mark with the now-released lease is dropped too
+    assert!(!mark_delivered(&pool, l2.id, l2.leased_until).await.unwrap());
+    // a fresh lease, then give up: terminal, never leased again
+    sqlx::query(
+        "UPDATE principal_lifecycle_outbox SET next_attempt_at = now() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let l3 = lease_due(&pool, 10, 150).await.unwrap().remove(0);
+    assert!(mark_gave_up(&pool, l3.id, l3.leased_until, "max_age")
+        .await
+        .unwrap());
+    assert!(lease_due(&pool, 10, 150).await.unwrap().is_empty());
+    let (g, err): (Option<DateTime<Utc>>, Option<String>) = sqlx::query_as(
+        "SELECT gave_up_at, last_error FROM principal_lifecycle_outbox WHERE id = $1",
+    )
+    .bind(l3.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(g.is_some());
+    assert_eq!(err.as_deref(), Some("max_age"));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principal_lifecycle_outbox WHERE delivered_at IS NOT NULL"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn load_capability_manifest_returns_the_named_row_or_none() {
+    let (pool, _g) = test_pool().await;
+    insert_cap(&pool, "a", &["kubeclaw/on_principal_erased"]).await;
+    insert_cap(&pool, "b", &[]).await;
+    let a = load_capability_manifest(&pool, "a").await.unwrap().unwrap();
+    assert_eq!(a.name, "a");
+    assert_eq!(a.hooks, vec!["kubeclaw/on_principal_erased".to_string()]);
+    assert_eq!(a.endpoint, "http://a:8080/mcp");
+    assert!(load_capability_manifest(&pool, "missing")
+        .await
+        .unwrap()
+        .is_none());
+}
