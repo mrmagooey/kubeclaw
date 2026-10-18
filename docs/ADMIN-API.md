@@ -326,7 +326,7 @@ Grant `admin:capabilities`, read. List of capability manifests, each with a `hea
 ### PUT /admin/registry/capabilities/:name
 
 Grant `admin:capabilities`, admin. Body: the capability manifest. Refused when a capability declares a
-`workload.namespace` equal to the coordinator's own namespace.
+`workload.namespace` equal to the coordinator's own namespace. An optional `user_credentials` array names operator per_user service templates (at most 16 distinct, valid service names; `400` otherwise).
 
 ### GET /admin/registry/capabilities/:name
 

@@ -1102,6 +1102,55 @@ verify-only entry) and `over_cap` (a stored manifest lists more than 16 DISTINCT
 operator's authorization check could not complete: you get NO tokens, retry with backoff. `reference/capability-external`
 implements all of this (its `third_party` tool).
 
+### Per-user credentials
+
+Third-party credentials above are SHARED: every user of your capability acts as the one upstream account behind `svc:<capability>`.
+For an upstream that has accounts per person (a code host, a ticket system, a dashboard), declare `user_credentials` instead and the
+platform hands each call a short-lived token for THAT user's key. You never see the key, and neither does KubeClaw's database.
+
+1. **Declare** operator service templates in your manifest: `"user_credentials": ["github", "jira"]`. A manifest may name at most
+   sixteen distinct names (`kubeclaw-admin registry put` refuses more, and any name that is not a valid service name, with a `400`).
+   Names are not looked up at registration: a template may be created later.
+2. **The operator** creates each template as a `per_user` service (`kubeclaw-admin service add <name> --url <https url> --auth bearer
+   --per-user`) and grants `credential:<name>` to the users who may use it. **The user** keys it once, in a direct message:
+   `/secret <name>` (and `/secret <name> <value>`).
+3. **On each model-visible `tools/call`**, the coordinator checks the grant and the key for the turn's user, then sends:
+   - the header `x-kubeclaw-user-credentials: <broker token>`, a broker token that lives 120 seconds and names every declared
+     service the user can use;
+   - `params._meta["kubeclaw/user_services"]`, a map `{"<name>": "<broker origin>/s/<service uuid>"}`. The origin is the broker's
+     in-cluster `broker.<kubeclaw-namespace>.svc.cluster.local` address, the same one you already use for `/keys` and the exchange.
+4. **Call the upstream through the broker**: `GET`/`POST` the URL from `_meta["kubeclaw/user_services"]["<name>"]` (add your path) with
+   the header's token as `x-kubeclaw-token`. The broker stamps THIS user's secret and applies the service's host binding; the call
+   is logged with `turn=<turn id>`.
+
+Rules for the token: use it only for the call it arrived with; never cache it beyond that call; never log it; never forward it anywhere
+but the broker; and act on it only after you verified the identity token ([section 5b](#5b-verifying-the-identity-token)). When you
+present it to the broker, never follow redirects (a redirect would carry the token to another host), and check that each
+`_meta["kubeclaw/user_services"]` URL is under your configured broker origin before you send the token. The token is sent
+on `tools/call` only, never on `initialize`, `tools/list`, health probes or hook calls, and a capability that declares nothing
+receives nothing.
+
+**Refusals.** The coordinator refuses the WHOLE call, before any request reaches you, and the model sees one of:
+
+| Text | Meaning |
+|---|---|
+| `capability tool <name> is not permitted to use credential(s) <ids> for this principal` | the user lacks `credential:<name>` for a declared name |
+| `<name> needs a direct conversation` | group, scheduled and task follow-up turns never get a per-user credential |
+| ``This needs your key for <name> — in a direct message send `/secret <name>` `` | the user has not keyed it |
+| `<name> is awaiting admin approval` | the template is pending |
+| `<name> is not available` | the template is missing, shared, disabled or rejected, the user is disabled, or no broker origin is configured |
+| `capability tool <name> could not be called: user credentials unavailable for this turn` | the token could not be minted |
+
+Because refusals are per user, they never count against your health. A capability that declares `user_credentials` therefore refuses
+EVERY tool outside direct turns or for users who have not keyed; split tools that need no user credential into a second capability.
+
+**Accepted risks.** No pod binding: the token is a pure bearer, so anyone holding it within its 120 seconds can spend that user's
+declared services through the broker; it reaches only the endpoint the operator registered, over the same transport as your identity
+token. The token carries every declared service the user can use, not just the one the tool needs. A disabled user or a deleted key
+stops working within 120 seconds (the broker does not re-check the user). A broker `secret_missing` or `binding_mismatch` body you pass
+through gains a `/secret <name>` hint, limited to your declared names. `reference/capability-external` implements all of this (its
+`user_service` tool).
+
 ### Verify the coordinator's calls ([section 5b](#5b-verifying-the-identity-token))
 
 Your `/mcp` endpoint is called by the coordinator across namespaces with the same identity token as any capability, so
@@ -1184,7 +1233,7 @@ thing.)
   speak a different version, you still get the same requests.
 - **Headers.** Every request carries `Authorization: Bearer <identity token>` ([section 5b](#5b-verifying-the-identity-token)) and
   `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream (Server-Sent Events, `text/event-stream`). `x-kubeclaw-delegation` rides on
-  `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). If you return an `Mcp-Session-Id`, it is echoed on
+  `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). `x-kubeclaw-user-credentials` rides on `tools/call` only, and only for a capability that declares `user_credentials` ([Per-user credentials](#per-user-credentials)); the request `_meta` then also carries `kubeclaw/user_services`. If you return an `Mcp-Session-Id`, it is echoed on
   every later request of that session.
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
 - **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
@@ -1232,9 +1281,7 @@ These are limits of the contract, recorded so you design around them instead of 
   nothing else: no username, email, groups or `channel_verified` (principal-claims spec, D7). You cannot show different tools to
   different users. Every authorized user sees the same list, so refuse at call time with an `isError` result the model can read.
 - **Capability credentials are always shared.** A credential named in a capability's `credentials` is held by the capability's own service identity, `svc:<capability>`, and
-  every user of the capability uses the same upstream account. Per-user credentials for capabilities are a recorded non-goal
-  (`docs/specs/2026-10-10-v2-secret-backends.md` section 1.2). Per-user upstream tokens exist only for registry tools, through
-  `user_services` (`docs/tool-author-guide.md`).
+  every user of the capability uses the same upstream account. Per-user credentials are the exception: declare `user_credentials` ([Per-user credentials](#per-user-credentials)).
   The same holds when you front an existing MCP server with an auth sidecar ([section 5k](#5k-fronting-an-unmodified-mcp-server)).
 - **There is no principal-lifecycle signal.** No hook or event tells a capability that a user was disabled or erased. If you keep
   per-user data (memory, an index, a workspace database), give it your own retention policy, for example a time limit or a periodic
@@ -1257,7 +1304,7 @@ coordinator --Authorization: Bearer <KubeClaw identity token>--> sidecar :8080
 > **Warning — one shared upstream account.** The sidecar holds one credential, so every KubeClaw user of the capability acts as
 > that one account. The upstream cannot tell users apart, and anything the account can see is visible to every user who is granted
 > the capability. Do not front a per-user service this way where that would cross a data boundary (a personal mailbox, a private
-> drive, one customer's tenant). Per-user upstream credentials are not supported (forgejo #118); see also
+> drive, one customer's tenant). Per-user upstream credentials are not available through a sidecar that fronts an unmodified server (the sidecar never sees the per-call token; forgejo #118, [Per-user credentials](#per-user-credentials)); see also
 > [section 5j](#5j-what-kubeclaw-does-not-do-for-you).
 
 **What the sidecar must do**

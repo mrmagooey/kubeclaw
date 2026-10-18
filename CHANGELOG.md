@@ -11,6 +11,7 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 First tagged release. One repo-wide tag covers the proto and the harness built from the same commit.
 
 ### Added
+- Per-user capability credentials: a capability manifest may declare `user_credentials` (operator `per_user` service templates); on each model-visible `tools/call` the coordinator sends a 120 s broker token in the sensitive header `x-kubeclaw-user-credentials` and the service URLs in `params._meta["kubeclaw/user_services"]`, so the capability acts upstream as the calling user through the broker; the broker audit line gains `turn=<id>`; migration `0046_capability_user_credentials.sql`; capability guide "Per-user credentials" (#118).
 - Conformance suite `kubeclaw-conformance-capability` (`conformance/capability`): a raw-HTTP MCP client with its own `/keys` server that checks a capability's initialize, tools/list, tool-call and token-verification behaviour (14 checks, PASS/FAIL/SKIP, exit 0 iff none FAIL); capability guide section 5l (#109).
 - Capability `tools/call` carries `params._meta` with `kubeclaw/turn_id`, `kubeclaw/tool_use_id` and `kubeclaw/max_response_bytes`; a successful result may report `_meta["kubeclaw/truncated"] = {"omitted_bytes": N}` and the model sees a truncation line; the 1 MiB abort message now says how to proceed (#95, #116).
 - Channel contract `kubeclaw.channel.v1` (`crates/proto/proto/kubeclaw/channel/v1/channel.proto`) and the
@@ -21,7 +22,7 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
 - Release artifacts: a static x86_64 Linux binary and a container image
   (`ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0`).
 - `Presence.turn_id` (field 3), `Features.presence` (field 8) and the Presence semantics: typing true at turn start, refreshed every 5 s, false before the End; opt-in, live-only (#59).
-- Capability guide section 5k, "Fronting an unmodified MCP server": the auth-sidecar pattern for upstream MCP servers that need `Authorization` for their own credential, with the reference sidecar `reference/capability-auth-proxy` (#115). It uses one shared upstream account; per-user upstream credentials are not supported (#118).
+- Capability guide section 5k, "Fronting an unmodified MCP server": the auth-sidecar pattern for upstream MCP servers that need `Authorization` for their own credential, with the reference sidecar `reference/capability-auth-proxy` (#115). It uses one shared upstream account; for per-user upstream credentials see the capability guide "Per-user credentials" (#118).
 - `AttachmentRef.name` (field 5), a coordinator-sanitised advisory filename on inbound and tool-produced outbound refs and in `History` (#64), and `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`, telling the adapter to delete its stored copy of a consumed `/secret` message (#67).
 - Conversation ownership on `oidc_jwt` channels: the coordinator records the verified creator of a conversation (migration
   `0045_conversation_owner.sql`) and refuses any other user with the refusal code `conversation_not_owned`

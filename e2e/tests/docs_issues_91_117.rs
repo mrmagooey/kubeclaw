@@ -175,12 +175,9 @@ fn limits_of_the_contract_are_documented() {
     assert_mentions("docs/capability-author-guide.md section 5j", section, &[
         "per capability, not per tool", "`capability:<name>`", "separate capabilities",
         "no user claims", "different users", "refuse at call time",
-        "always shared", "non-goal", "section 1.2", "`user_services`",
+        "always shared", "Per-user credentials are the exception", "`user_credentials`",
         "no principal-lifecycle signal", "retention policy", "next turn is refused",
     ]);
-    // The spec the credentials note cites really says it.
-    let spec = read_norm("docs/specs/2026-10-10-v2-secret-backends.md");
-    assert_mentions("docs/specs/2026-10-10-v2-secret-backends.md", &spec, &["per-user credentials for capabilities"]);
     let install = read_norm("docs/INSTALL.md");
     assert_mentions("docs/INSTALL.md (erase and registry sections)", &install, &[
         "No registered capability is told", "section 5j", "`image` is a provenance field",
