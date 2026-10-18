@@ -3,7 +3,10 @@
 //! tests for the turn loop (Task 4 onward) script a capability's tools and
 //! results through this rather than a live MCP server.
 
-use super::{CallContext, CallResult, CapabilityClient, CapabilityError, ErrorClass, McpTool};
+use super::{
+    CallContext, CallResult, CapabilityClient, CapabilityError, ErrorClass, McpTool,
+    UserCredentialToken,
+};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,6 +23,7 @@ pub struct FakeCapability {
     /// through `calls()`, `delegations()` or `calls_with_delegation()`.
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
     ctxs: Mutex<Vec<(String, CallContext)>>,
+    user_tokens: Mutex<Vec<(String, Option<String>)>>,
     notices: Mutex<Vec<crate::capability::TaskNotice>>,
     notices_failing: std::sync::atomic::AtomicBool,
     list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
@@ -38,6 +42,7 @@ impl FakeCapability {
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
+            user_tokens: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
@@ -56,6 +61,7 @@ impl FakeCapability {
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
+            user_tokens: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
@@ -112,6 +118,15 @@ impl FakeCapability {
                 (endpoint.to_string(), token.to_string(), tool.to_string()),
                 delegation.map(str::to_string),
             ));
+    }
+
+    /// The raw user-credential token each `call_tool_with_meta` presented, aligned with `contexts()` order, `None` when the
+    /// call carried none. Test-only by name: the token is never reachable through `Debug` or `CallContext`.
+    pub fn user_credential_tokens_for_tests(&self) -> Vec<(String, Option<String>)> {
+        self.user_tokens
+            .lock()
+            .expect("FakeCapability user_tokens mutex poisoned")
+            .clone()
     }
 
     /// The (tool, `CallContext`) of every `call_tool` / `call_tool_with_meta`, in call order (none for `list_tools`).
@@ -210,6 +225,7 @@ impl CapabilityClient for FakeCapability {
             .ok_or_else(|| anyhow::anyhow!("FakeCapability: no canned result for tool '{tool}'"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_tool_with_meta(
         &self,
         endpoint: &str,
@@ -217,17 +233,18 @@ impl CapabilityClient for FakeCapability {
         tool: &str,
         arguments: serde_json::Value,
         delegation: Option<&str>,
+        user_credentials: Option<&UserCredentialToken>,
         call: &CallContext,
     ) -> anyhow::Result<crate::capability::CallOutcome> {
+        self.user_tokens
+            .lock()
+            .expect("FakeCapability user_tokens mutex poisoned")
+            .push((
+                tool.to_string(),
+                user_credentials.map(|t| t.expose().to_string()),
+            ));
         let result = self
-            .call_tool(
-                endpoint,
-                token,
-                tool,
-                arguments,
-                delegation,
-                call,
-            )
+            .call_tool(endpoint, token, tool, arguments, delegation, call)
             .await?;
         Ok(crate::capability::CallOutcome {
             result,
@@ -485,6 +502,7 @@ mod tests {
                 "a",
                 serde_json::json!({}),
                 None,
+                None,
                 &CallContext::default(),
             )
             .await
@@ -495,6 +513,7 @@ mod tests {
                 "t",
                 "b",
                 serde_json::json!({}),
+                None,
                 None,
                 &CallContext::default(),
             )
@@ -527,12 +546,58 @@ mod tests {
         fake.call_tool("e", "t", "a", serde_json::json!({}), None, &c1)
             .await
             .unwrap();
-        fake.call_tool_with_meta("e", "t", "a", serde_json::json!({}), None, &c2)
+        fake.call_tool_with_meta("e", "t", "a", serde_json::json!({}), None, None, &c2)
             .await
             .unwrap();
         assert_eq!(
             fake.contexts(),
             vec![("a".to_string(), c1), ("a".to_string(), c2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fake_records_the_raw_user_credential_token_behind_a_test_accessor_only() {
+        let mut results = HashMap::new();
+        results.insert(
+            "a".to_string(),
+            CallResult {
+                content: serde_json::json!([]),
+                is_error: false,
+            },
+        );
+        let fake = FakeCapability::new(vec![], results);
+        let tok = UserCredentialToken::new("RAW-TOKEN".to_string());
+        let ctx = CallContext {
+            user_services: std::collections::BTreeMap::from([(
+                "gh".to_string(),
+                "http://b/s/1".to_string(),
+            )]),
+            ..Default::default()
+        };
+        fake.call_tool_with_meta("e", "t", "a", serde_json::json!({}), None, Some(&tok), &ctx)
+            .await
+            .unwrap();
+        fake.call_tool_with_meta(
+            "e",
+            "t",
+            "a",
+            serde_json::json!({}),
+            None,
+            None,
+            &CallContext::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fake.user_credential_tokens_for_tests(),
+            vec![
+                ("a".to_string(), Some("RAW-TOKEN".to_string())),
+                ("a".to_string(), None)
+            ]
+        );
+        assert!(
+            !format!("{:?}", fake.contexts()).contains("RAW-TOKEN"),
+            "CallContext never holds the token"
         );
     }
 }

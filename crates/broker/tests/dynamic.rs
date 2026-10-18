@@ -27,6 +27,7 @@ use kubeclaw_broker::secrets::{
 };
 use kubeclaw_broker::service_policy::ServicePolicy;
 use kubeclaw_broker::token::{Claims, ServicePosition, SvcDescriptor, SvcSecret, TYP_BROKER};
+use kubeclaw_broker::USER_CREDENTIAL_TTL;
 use kubeclaw_broker::{
     Catalog, CatalogEntry, CredentialPosition, Destination, KeyRing, SecretRef, UpstreamScheme,
 };
@@ -413,6 +414,7 @@ impl Fixture {
                 pri: pri.to_string(),
                 svc: descs.to_vec(),
                 svc_exp,
+                tid: String::new(),
             })
             .unwrap()
     }
@@ -1070,6 +1072,90 @@ async fn audit_line_names_the_service_and_never_the_value() {
             "secret value leaked into a log line: {l}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_minted_user_credential_token_stamps_the_users_secret_and_the_audit_line_names_the_turn()
+{
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let f = Fixture::new(Opts::bearer()).await;
+    let mut d = f.desc.clone();
+    d.template = true; // what the coordinator mints for an operator per_user template
+    let token = f
+        .keyring
+        .mint_user_credentials(
+            "capability:crm",
+            &f.owner.to_string(),
+            std::slice::from_ref(&d),
+            "turn-7f3a",
+            USER_CREDENTIAL_TTL,
+        )
+        .unwrap();
+    let (status, v) = get_json(
+        send(
+            f.broker,
+            Method::GET,
+            Some(&token),
+            f.svc,
+            "/v1/ping",
+            |b| b,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["headers"]["authorization"], "Bearer sk-user-key",
+        "the USER's secret is stamped"
+    );
+    assert_eq!(f.upstream_hits(), 1);
+    let lines: Vec<String> = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains(&f.svc.to_string()) && l.contains("decision=allowed"))
+        .cloned()
+        .collect();
+    assert!(
+        lines.iter().any(|l| l.ends_with(" turn=turn-7f3a")),
+        "the allowed audit line names the turn: {lines:?}"
+    );
+    assert!(lines
+        .iter()
+        .all(|l| !l.contains("sk-user-key") && !l.contains(&token)));
+
+    // Another user's descriptor is refused at MINT ...
+    let other = Uuid::new_v4();
+    assert!(f
+        .keyring
+        .mint_user_credentials(
+            "capability:crm",
+            &other.to_string(),
+            std::slice::from_ref(&d),
+            "turn-x",
+            USER_CREDENTIAL_TTL
+        )
+        .is_err());
+    // ... and, forged past the mint, by the broker exactly as today (owner != pri).
+    let forged = f
+        .keyring
+        .sign_claims_unchecked_for_tests(&Claims {
+            sub: other.to_string(),
+            workload: "capability:crm".to_string(),
+            creds: vec![],
+            exp: now_secs() + 60,
+            typ: TYP_BROKER.to_string(),
+            pri: other.to_string(),
+            svc: vec![d.clone()],
+            svc_exp: now_secs() + 60,
+            tid: "turn-forged".to_string(),
+        })
+        .unwrap();
+    let resp = send(f.broker, Method::GET, Some(&forged), f.svc, "/x", |b| b).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.upstream_hits(), 1, "the forged token reached no upstream");
 }
 
 #[tokio::test]

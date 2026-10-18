@@ -107,7 +107,7 @@ Keep both methods static (off your backend). Details: [health probes](capability
 ## 8. Deploy and register
 
 1. Write the manifest: `name`, a digest-pinned `image` (provenance only, never verified), `endpoint`, `credentials`, `hooks`, and
-   optionally `uses`, `identity_claims` and `workload`. A worked example is
+   optionally `uses`, `identity_claims`, `workload` and `user_credentials`. A worked example is
    [author guide, "The manifest"](capability-author-guide.md#the-manifest). The JSON schema is the authority:
    `crates/proto/schemas/manifest-capability.schema.json`.
 2. Deploy from your own chart, with your own storage. Chart, ServiceAccount and token exchange:

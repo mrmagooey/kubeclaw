@@ -536,9 +536,70 @@ pub fn ungranted_credential_warnings(
         .collect()
 }
 
+/// `user_credentials` semantic validation (the schema only checks the shape): each name must be a valid service name and
+/// the DISTINCT names may not exceed `MAX_SVC_DESCRIPTORS` (one broker token carries them all). Repeats are deduplicated at
+/// resolve time and do not count. Names are NOT looked up: a template may be created after the capability.
+pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
+    use crate::secrets::service_spec::valid_service_name;
+    let mut errs = Vec::new();
+    let distinct: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let max = kubeclaw_broker::MAX_SVC_DESCRIPTORS;
+    if distinct.len() > max {
+        errs.push(format!(
+            "user_credentials names {} distinct services; at most {max} are allowed",
+            distinct.len()
+        ));
+    }
+    for name in &distinct {
+        if !valid_service_name(name) {
+            let shown: String = name.chars().take(64).collect();
+            errs.push(format!(
+                "user_credentials entry {shown:?} is not a valid service name (^[a-z0-9][a-z0-9-]{{0,62}}$)"
+            ));
+        }
+    }
+    errs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_credentials_errors_count_distinct_names_and_check_each() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(user_credentials_errors(&[]).is_empty());
+        assert!(user_credentials_errors(&names(&["github", "jira-2"])).is_empty());
+        // 16 distinct + repeats is accepted; the repeats do not count.
+        let mut sixteen: Vec<String> = (0..16).map(|i| format!("svc-{i}")).collect();
+        sixteen.extend(["svc-0".to_string(), "svc-1".to_string()]);
+        assert!(
+            user_credentials_errors(&sixteen).is_empty(),
+            "{:?}",
+            user_credentials_errors(&sixteen)
+        );
+        // 17 distinct is refused and names the bound.
+        let seventeen: Vec<String> = (0..17).map(|i| format!("svc-{i}")).collect();
+        let errs = user_credentials_errors(&seventeen);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].contains("user_credentials") && errs[0].contains("16"),
+            "{errs:?}"
+        );
+        // Invalid names, each reported once, bounded when echoed.
+        for bad in ["Bad_Name", "", "-lead", "has space", "UPPER"] {
+            let errs = user_credentials_errors(&names(&[bad]));
+            assert_eq!(errs.len(), 1, "{bad:?}: {errs:?}");
+            assert!(errs[0].contains("not a valid service name"), "{errs:?}");
+        }
+        let long = "a".repeat(64);
+        assert_eq!(user_credentials_errors(&names(&[&long])).len(), 1);
+        let huge = "x".repeat(5000);
+        assert!(
+            user_credentials_errors(&names(&[&huge]))[0].len() < 300,
+            "an echoed name is bounded"
+        );
+    }
     use kubeclaw_store::registry::IdentityClaimsDecl;
 
     use kubeclaw_policy::{Grant, ResourceRef};

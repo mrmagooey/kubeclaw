@@ -893,6 +893,23 @@ fn the_workload_declaration_is_a_strict_dns1123_pair() {
     assert!(validate(SchemaKind::ManifestCapability, &bad_root).is_err());
 }
 
+#[test]
+fn user_credentials_is_bounded_to_sixty_four_items_but_repeats_pass_the_schema() {
+    let with = |n: usize, distinct: usize| {
+        let mut m = capability_with(json!({}));
+        m["user_credentials"] = json!((0..n)
+            .map(|i| format!("svc-{}", i % distinct))
+            .collect::<Vec<_>>());
+        validate(SchemaKind::ManifestCapability, &m).is_ok()
+    };
+    assert!(
+        with(17, 16),
+        "16 distinct + 1 repeat is the admin layer's call, not the schema's"
+    );
+    assert!(with(64, 16));
+    assert!(!with(65, 16), "65 items rejected");
+}
+
 // ---------- G6b: a capability's `credentials` is capped at 16 ----------
 
 fn capability_with_credentials(ids: &[String]) -> serde_json::Value {
@@ -1029,4 +1046,60 @@ fn every_credential_ref_arm_rejects_an_unknown_kind_and_cross_shaped_refs() {
             assert!(validate(SchemaKind::Catalog, &v).is_err(), "{arm} {r}");
         }
     }
+}
+
+fn cap_with(extra: serde_json::Value) -> serde_json::Value {
+    let mut v = json!({"name":"gh","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                       "endpoint":"http://gh:8080/mcp","credentials":[],"hooks":[]});
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    v
+}
+
+#[test]
+fn a_capability_manifest_may_declare_user_credentials() {
+    assert!(
+        validate(SchemaKind::ManifestCapability, &cap_with(json!({}))).is_ok(),
+        "absent is fine"
+    );
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credentials": []}))
+    )
+    .is_ok());
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credentials": ["github", "jira"]}))
+    )
+    .is_ok());
+    // Repeats and counts are the admin route's concern (it counts DISTINCT names), not the schema's.
+    let many: Vec<String> = (0..20).map(|_| "github".to_string()).collect();
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credentials": many}))
+    )
+    .is_ok());
+}
+
+#[test]
+fn user_credentials_must_be_an_array_of_strings_and_a_typo_is_refused() {
+    for bad in [
+        json!("github"),
+        json!({"a": 1}),
+        json!([1]),
+        json!([null]),
+        json!([["x"]]),
+    ] {
+        assert!(validate(
+            SchemaKind::ManifestCapability,
+            &cap_with(json!({"user_credentials": bad}))
+        )
+        .is_err());
+    }
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credential": ["github"]}))
+    )
+    .is_err());
 }

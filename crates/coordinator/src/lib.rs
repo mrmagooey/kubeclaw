@@ -31,7 +31,7 @@ pub use auth::{
 pub use blob::{router as blob_router, BlobState};
 pub use capability::{
     CallContext, CallOutcome, CallResult, CapabilityClient, CapabilityError, ErrorClass,
-    FakeCapability, HttpMcpClient, McpTool,
+    FakeCapability, HttpMcpClient, McpTool, UserCredentialToken,
 };
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::sink::RegistryOutboundSink;

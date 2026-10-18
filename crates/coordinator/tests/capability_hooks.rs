@@ -461,7 +461,8 @@ async fn a_hook_call_carries_the_turn_id_only() {
         kubeclaw_coordinator::CallContext {
             turn_id: Some(ctx.turn_id.0.clone()),
             tool_use_id: None,
-            max_response_bytes: None
+            max_response_bytes: None,
+            user_services: Default::default()
         }
     );
 }

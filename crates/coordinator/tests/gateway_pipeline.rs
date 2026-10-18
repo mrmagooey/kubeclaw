@@ -2144,13 +2144,7 @@ async fn an_unregistered_via_on_mcp_is_refused_and_audited() {
 async fn tools_list_hides_invalid_names_and_dedupes_within_a_capability() {
     let rec = Recorder::default().with_tools(&ep("echo"), &["ok", "bad.name", "dup", "dup"]);
     let (gw, _rec) = start_mcp(cfg(), rec).await;
-    let (_svc, tok) = mcp_world(
-        &gw,
-        &["echo"],
-        &[("echo", json!({}))],
-        &["echo"],
-    )
-    .await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
     let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
     assert_eq!(s, 200, "{v}");
     let mut names: Vec<&str> = v["result"]["tools"]
@@ -2408,7 +2402,8 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
             CallContext {
                 turn_id: Some("turn-77".into()),
                 tool_use_id: None,
-                max_response_bytes: None
+                max_response_bytes: None,
+                user_services: Default::default()
             }
         );
     }
@@ -2532,7 +2527,10 @@ async fn tools_call_passes_arguments_through_unvalidated_and_does_not_list() {
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["result"]["isError"], false, "{v}");
     assert_eq!(rec.calls().len(), 1, "the callee received the call");
-    assert!(rec.list_identities.lock().unwrap().is_empty(), "no tools/list dial");
+    assert!(
+        rec.list_identities.lock().unwrap().is_empty(),
+        "no tools/list dial"
+    );
 }
 
 /// The intersection holds per call too: the USER must be allowed `capability:Y`; a missing Y row is `target_unknown`.

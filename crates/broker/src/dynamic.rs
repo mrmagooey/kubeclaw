@@ -497,11 +497,18 @@ pub(crate) fn dynamic_audit_text(
     owner: Option<Uuid>,
     dest: &str,
     decision: &str,
+    tid: &str,
 ) -> String {
     let owner = owner.map_or_else(|| "-".to_string(), |u| u.to_string());
     let pri = if pri.is_empty() { "-" } else { pri };
+    // Appended LAST so every existing prefix match (tests, e2e, operators' greps) still holds.
+    let turn = if tid.is_empty() {
+        String::new()
+    } else {
+        format!(" turn={}", escape_for_audit_line(tid))
+    };
     format!(
-        "kubeclaw-broker: audit principal={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision}",
+        "kubeclaw-broker: audit principal={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision}{turn}",
         escape_for_audit_line(sub),
         escape_for_audit_line(pri),
         escape_for_audit_line(dest),
@@ -734,6 +741,7 @@ fn audit(
         owner,
         dest,
         decision,
+        &claims.tid,
     ));
 }
 
@@ -1822,6 +1830,7 @@ mod tests {
             Some(owner),
             "api.acme.test:443",
             "allowed",
+            "",
         );
         assert!(!line.contains('\n'));
         assert!(line.contains(&format!("entry=svc:{id}")), "{line}");
@@ -1829,8 +1838,41 @@ mod tests {
         assert!(line.contains("dest=api.acme.test:443"), "{line}");
         assert!(line.contains("decision=allowed"), "{line}");
         assert!(line.contains("user:al\\ ice\\nentry\\=fake"), "{line}");
-        let none = dynamic_audit_text("sub", "", id, None, "-", "denied");
+        let none = dynamic_audit_text("sub", "", id, None, "-", "denied", "");
         assert!(none.contains("pri=-") && none.contains("owner=-"), "{none}");
+    }
+
+    #[test]
+    fn audit_text_appends_the_turn_at_the_end_only_when_present_and_escapes_it() {
+        let id = uid(9);
+        let owner = uid(1);
+        let with = dynamic_audit_text(
+            "sub",
+            &owner.to_string(),
+            id,
+            Some(owner),
+            "api.acme.test:443",
+            "allowed",
+            "turn-7f3a",
+        );
+        assert!(with.ends_with(" decision=allowed turn=turn-7f3a"), "{with}");
+        let without = dynamic_audit_text(
+            "sub",
+            &owner.to_string(),
+            id,
+            Some(owner),
+            "api.acme.test:443",
+            "allowed",
+            "",
+        );
+        assert!(!without.contains("turn="), "{without}");
+        assert!(
+            without.ends_with("decision=allowed"),
+            "prefix matches in tests and e2e still hold: {without}"
+        );
+        let evil = dynamic_audit_text("sub", "", id, None, "-", "allowed", "t 1\nentry=fake");
+        assert!(!evil.contains('\n'), "{evil}");
+        assert!(evil.ends_with("turn=t\\ 1\\nentry\\=fake"), "{evil}");
     }
 
     #[test]

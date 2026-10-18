@@ -32,7 +32,7 @@ use kubeclaw_store::conversation::{
     StoredMessage,
 };
 use kubeclaw_store::PrincipalId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
     authorize_capability, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
@@ -756,6 +756,15 @@ async fn run_one_tool_call(
                 }));
             };
 
+            // Per-user credentials (forgejo #118): D0 -> resolve -> broker-origin check -> mint, BEFORE the identity and
+            // delegation mints; every refusal returns here, before `record_outcome`. Principal, turn id and origin come
+            // from the pinned `TurnContext`, never from `arguments`.
+            let user_creds =
+                match capability_user_credentials(deps, keyring, ctx, capability, name).await {
+                    Ok(u) => u,
+                    Err(failed) => return Ok(failed),
+                };
+
             // Identity comes from the pinned `TurnContext`, never from the
             // model-supplied `arguments` -- a model-controlled principal or
             // conversation_ref here would reopen the impersonation hole
@@ -798,6 +807,10 @@ async fn run_one_tool_call(
                     deps.context_window_tokens,
                     meta.group_size,
                 )),
+                user_services: user_creds
+                    .as_ref()
+                    .map(|u| u.services.clone())
+                    .unwrap_or_default(),
             };
             let called = deps
                 .capabilities
@@ -807,6 +820,7 @@ async fn run_one_tool_call(
                     raw_tool_name,
                     arguments,
                     delegation.as_deref(),
+                    user_creds.as_ref().map(|u| &u.token),
                     &call_ctx,
                 )
                 .await;
@@ -831,6 +845,18 @@ async fn run_one_tool_call(
                     )
                     .await;
                     apply_truncation_marker(&mut value, outcome.meta.as_ref());
+                    // A broker refusal the capability relayed (`secret_missing`, `binding_mismatch`) gains the same
+                    // `/secret <name>` hint a tool Job result gets.
+                    let value = match &user_creds {
+                        Some(u) => crate::secrets::resolve::map_broker_codes(
+                            value,
+                            &crate::jobs::ServiceGrant {
+                                per_user_names: u.names.clone(),
+                                ..Default::default()
+                            },
+                        ),
+                        None => value,
+                    };
                     Ok(value)
                 }
                 Err(e) => {
@@ -861,6 +887,96 @@ fn apply_truncation_marker(value: &mut serde_json::Value, meta: Option<&serde_js
             "text": crate::capability::truncation_text(omitted),
         }));
     }
+}
+
+/// What a capability call sends when the capability declares `user_credentials`.
+struct CapabilityUserCredentials {
+    token: crate::capability::UserCredentialToken,
+    /// `<name> -> <broker origin>/s/<service uuid>`; the non-secret `_meta["kubeclaw/user_services"]`.
+    services: BTreeMap<String, String>,
+    /// The resolved names, for `map_broker_codes`.
+    names: Vec<String>,
+}
+
+/// Spec 2026-10-18 section 4 steps 1-3: D0, resolve, broker-origin check, mint. `Ok(None)` = nothing declared (the capability
+/// behaves exactly as before: no query, no audit row). EVERY `Err` is a model-visible refusal and the caller returns it BEFORE
+/// `record_outcome`, so a user-specific refusal never touches capability health.
+async fn capability_user_credentials(
+    deps: &TurnDeps,
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &kubeclaw_store::capability::CapabilityRow,
+    tool: &str,
+) -> Result<Option<CapabilityUserCredentials>, serde_json::Value> {
+    let refusal = |text: String| serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true});
+    if capability.user_credentials.is_empty() {
+        return Ok(None);
+    }
+    let unavailable = || {
+        refusal(format!(
+            "capability tool {tool} could not be called: user credentials unavailable for this turn"
+        ))
+    };
+    let mut declared: Vec<String> = capability.user_credentials.clone();
+    declared.sort();
+    declared.dedup(); // a duplicated name must not double-audit or double-resolve
+    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+    let mut denied: Vec<&str> = Vec::new();
+    for id in &declared {
+        match authorize_credential(deps.policy.as_ref(), ctx, id).await {
+            Ok(true) => {}
+            Ok(false) => denied.push(id.as_str()),
+            Err(e) => {
+                tracing::error!(error = ?e, capability = %capability.name, "credential authorization failed");
+                return Err(unavailable());
+            }
+        }
+    }
+    if !denied.is_empty() {
+        return Err(refusal(format!(
+            "capability tool {tool} is not permitted to use credential(s) {} for this principal",
+            denied.join(", ")
+        )));
+    }
+    // 2. Resolve with the tool-Job refusal rules; the first refusal fails the whole call.
+    let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
+    let resolved = crate::secrets::resolve::resolve_capability_user_credentials(
+        &rdeps,
+        ctx.principal.0,
+        &ctx.origin,
+        &declared,
+    )
+    .await
+    .map_err(|e| refusal(e.user_message()))?;
+    // 3. A broker origin must be configured before anything is minted.
+    let mut services = BTreeMap::new();
+    for (name, d) in &resolved {
+        let Some(url) = deps.services.service_url(d.id) else {
+            return Err(refusal(
+                crate::secrets::resolve::ResolveError::Unavailable { name: name.clone() }
+                    .user_message(),
+            ));
+        };
+        services.insert(name.clone(), url);
+    }
+    let descriptors: Vec<_> = resolved.iter().map(|(_, d)| d.clone()).collect();
+    let token = keyring
+        .mint_user_credentials(
+            &format!("capability:{}", capability.name),
+            &ctx.principal.0.to_string(),
+            &descriptors,
+            &ctx.turn_id.0,
+            kubeclaw_broker::USER_CREDENTIAL_TTL,
+        )
+        .map_err(|e| {
+            tracing::error!(error = ?e, capability = %capability.name, "minting user-credential token failed");
+            unavailable()
+        })?;
+    Ok(Some(CapabilityUserCredentials {
+        token: crate::capability::UserCredentialToken::new(token),
+        services,
+        names: resolved.into_iter().map(|(n, _)| n).collect(),
+    }))
 }
 
 /// The identity token for one capability tool call, minted from the pinned
@@ -2256,7 +2372,10 @@ impl TurnTrail {
         *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = g;
     }
     fn take_presence(&self) -> Option<presence::PresenceGuard> {
-        self.presence.lock().unwrap_or_else(|p| p.into_inner()).take()
+        self.presence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
     fn record(&self, assistant_row: i64) {
         self.rows
@@ -2623,6 +2742,7 @@ mod claims_site_tests {
             name: "echo".into(),
             endpoint: "http://echo:8080/mcp".into(),
             hooks: vec![],
+            user_credentials: vec![],
             uses: Default::default(),
             identity_claims: Some(
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
@@ -2659,6 +2779,7 @@ mod claims_site_tests {
             name: "rag".into(),
             endpoint: "http://rag:8080/mcp".into(),
             hooks: vec![],
+            user_credentials: vec![],
             uses: Default::default(),
             identity_claims: None,
         };

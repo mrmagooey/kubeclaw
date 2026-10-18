@@ -593,6 +593,7 @@ fn forge_token_expiring(s: &Ssb, pri: &str, svc: Vec<SvcDescriptor>, exp: i64, s
         typ: TYP_BROKER.to_string(),
         pri: pri.to_string(),
         svc_exp,
+        tid: String::new(),
         svc,
     })
 }

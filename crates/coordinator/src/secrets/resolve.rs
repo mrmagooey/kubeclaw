@@ -269,6 +269,47 @@ async fn per_user(
     user_descriptor(deps.ctx, principal, row)
 }
 
+/// A capability's declared `user_credentials` for ONE model-visible call (forgejo #118): every distinct name must be an
+/// OPERATOR service (`owner_user_id IS NULL`) with scope `per_user`, then the same per-user path a tool Job takes (status
+/// gate, DIRECT turn, enabled user, keyed, descriptor). A static catalog id, a shared service, a user-owned service and an
+/// unknown name are all `Unavailable`: a capability reaches shared services through the G6b exchange, never here. Names are
+/// resolved in the order given and the FIRST refusal wins for the whole call (no partial grant). Duplicates are skipped.
+pub async fn resolve_capability_user_credentials(
+    deps: &ResolveDeps<'_>,
+    principal: Uuid,
+    origin: &TurnOrigin,
+    names: &[String],
+) -> Result<Vec<(String, SvcDescriptor)>, ResolveError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        if deps.ctx.catalog.entries.iter().any(|e| &e.id == name) {
+            tracing::warn!(service = %name, "capability user_credentials names a static catalog id; refused");
+            return Err(unavailable(name));
+        }
+        let row = match service::find_service_by_name(deps.pool, None, name).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                tracing::warn!(service = %name, "capability user_credentials names no operator service; refused");
+                return Err(unavailable(name));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "resolving a capability user credential failed");
+                return Err(unavailable(name));
+            }
+        };
+        if !matches!(row.scope, ServiceScope::PerUser) {
+            tracing::warn!(service = %name, "capability user_credentials names a shared service; refused");
+            return Err(unavailable(name));
+        }
+        out.push((name.clone(), per_user(deps, principal, origin, &row).await?));
+    }
+    Ok(out)
+}
+
 /// Resolves one manifest `credentials` entry. `Ok(None)` = a static catalog id, or an id that names no service (the runner's own catalog
 /// check still decides a dangling one, exactly as before). An operator `shared` service becomes a descriptor in any turn; a `per_user`
 /// template only in a DIRECT turn for an enabled user who keyed it (P8).
