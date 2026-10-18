@@ -14,6 +14,7 @@
 //!   third_party_denied  the same broker token against the declared-but-ungranted `chat` route (never retried)
 //!   hold_broker     exchange and remember the broker token -> `hold_broker exchange=200 broker=yes|no`
 //!   use_held_broker replay the held broker token against `echo-credentialed` -> `use_held_broker status=<n> body=...`
+//!   user_service    GET the per-user service URL from _meta["kubeclaw/user_services"] with the x-kubeclaw-user-credentials token -> `user_service status=<n> body=...` or `user_service no_user_credentials`
 //!
 //! Inbound: every `/mcp` request must carry `Authorization: Bearer <identity token>`, verified exactly as the guide
 //! says (EdDSA via the broker's `GET /keys`, `aud` = this capability's name, not expired, one key refresh on a failure);
@@ -212,6 +213,8 @@ fn tools_list() -> Value {
         tool("third_party_denied", "Exchange, then GET the declared-but-ungranted chat route with the broker token (expect 403)"),
         tool("hold_broker", "Exchange and remember the broker token"),
         tool("use_held_broker", "GET the echo-credentialed route with the held broker token"),
+        json!({"name": "user_service", "description": "GET the caller's per-user upstream through the broker with the per-call user-credential token",
+               "inputSchema": {"type": "object", "properties": {"service": {"type": "string"}}}}),
     ]})
 }
 
@@ -402,6 +405,47 @@ fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+const USER_CREDENTIALS_HEADER: &str = "x-kubeclaw-user-credentials";
+const META_USER_SERVICES: &str = "kubeclaw/user_services";
+
+/// `(name, url)` from `_meta["kubeclaw/user_services"]`: the entry named `wanted`, else the only entry. Never guesses among several.
+fn user_service_target(meta: &Value, wanted: Option<&str>) -> Option<(String, String)> {
+    let map = meta.get(META_USER_SERVICES)?.as_object()?;
+    let entry = |(k, v): (&String, &Value)| v.as_str().map(|u| (k.clone(), u.to_string()));
+    match wanted {
+        Some(w) => map.get_key_value(w).and_then(entry),
+        None if map.len() == 1 => map.iter().next().and_then(entry),
+        None => None,
+    }
+}
+
+/// The token is used for THIS call only: never cached, never logged, never forwarded anywhere but the broker URL named in `_meta`.
+async fn user_service(app: &App, token: Option<&str>, params: &Value) -> String {
+    let wanted = params["arguments"]["service"].as_str();
+    let (Some(token), Some((_, url))) = (token, user_service_target(&params["_meta"], wanted))
+    else {
+        return "user_service no_user_credentials".to_string();
+    };
+    match app
+        .http
+        .get(format!("{url}/headers"))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+    {
+        Err(e) => format!("user_service unreachable: {}", e.without_url()),
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!(
+                "user_service status={status} body={}",
+                line.chars().take(2000).collect::<String>()
+            )
+        }
+    }
+}
+
 async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
     let Some(token) = bearer_token(&headers) else {
         return (
@@ -414,6 +458,10 @@ async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Va
         tracing::warn!(error = %e, "identity token rejected");
         return (StatusCode::UNAUTHORIZED, "identity token rejected").into_response();
     }
+    let user_token = headers
+        .get(USER_CREDENTIALS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     // A notification has no JSON-RPC response: 202 with an empty body (docs/capability-server-guide.md).
@@ -426,7 +474,12 @@ async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Va
         "tools/list" => Ok(tools_list()),
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("").to_string();
-            run_tool(&app, &name).await.map(text_result)
+            if name == "user_service" {
+                let out = user_service(&app, user_token.as_deref(), &req["params"]).await;
+                Ok(text_result(out))
+            } else {
+                run_tool(&app, &name).await.map(text_result)
+            }
         }
         other => Err(format!("unknown method: {other}")),
     };
@@ -547,7 +600,10 @@ mod tests {
     #[tokio::test]
     async fn notifications_get_202_with_an_empty_body_and_delete_is_405() {
         let ring = KeyRing::generate("k1");
-        let app = Arc::new(app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only()));
+        let app = Arc::new(app_with(
+            cfg_for("http://127.0.0.1:1", "/x"),
+            ring.verifying_only(),
+        ));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let router = router(app);
@@ -556,7 +612,9 @@ mod tests {
             .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
             .unwrap();
         let post = |body: Value, auth: bool| {
-            let mut r = reqwest::Client::new().post(format!("http://{addr}/mcp")).json(&body);
+            let mut r = reqwest::Client::new()
+                .post(format!("http://{addr}/mcp"))
+                .json(&body);
             if auth {
                 r = r.bearer_auth(&ident);
             }
@@ -568,12 +626,20 @@ mod tests {
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         assert_eq!(post(note.clone(), true).await, (202, String::new()));
         // Positive controls: a request still gets a JSON-RPC answer; an unauthenticated notification is refused.
-        let (status, body) = post(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), true).await;
+        let (status, body) = post(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            true,
+        )
+        .await;
         assert_eq!(status, 200);
         assert!(body.contains("tools"), "{body}");
         assert_eq!(post(note, false).await.0, 401);
         // The session DELETE has no route: 405.
-        let del = reqwest::Client::new().delete(format!("http://{addr}/mcp")).send().await.unwrap();
+        let del = reqwest::Client::new()
+            .delete(format!("http://{addr}/mcp"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(del.status().as_u16(), 405);
     }
 
@@ -811,7 +877,8 @@ mod tests {
                 "third_party",
                 "third_party_denied",
                 "hold_broker",
-                "use_held_broker"
+                "use_held_broker",
+                "user_service"
             ]
         );
     }
@@ -1010,5 +1077,86 @@ mod tests {
             count(&server, "POST", "/kubeclaw-gateway/v1/service-token").await,
             1
         );
+    }
+
+    #[test]
+    fn user_service_target_picks_the_named_or_only_entry() {
+        let meta =
+            json!({"kubeclaw/user_services": {"jira": "http://b/s/2", "github": "http://b/s/1"}});
+        assert_eq!(
+            user_service_target(&meta, Some("jira")),
+            Some(("jira".into(), "http://b/s/2".into()))
+        );
+        assert_eq!(user_service_target(&meta, Some("nope")), None);
+        assert_eq!(
+            user_service_target(&meta, None),
+            None,
+            "two entries and no name: ambiguous, never guess"
+        );
+        let one = json!({"kubeclaw/user_services": {"github": "http://b/s/1"}});
+        assert_eq!(
+            user_service_target(&one, None),
+            Some(("github".into(), "http://b/s/1".into()))
+        );
+        assert_eq!(user_service_target(&json!({}), None), None);
+        assert_eq!(user_service_target(&Value::Null, None), None);
+        assert_eq!(
+            user_service_target(&json!({"kubeclaw/user_services": {"x": 5}}), None),
+            None
+        );
+    }
+
+    #[test]
+    fn the_tool_is_listed() {
+        let names: Vec<String> = tools_list()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"user_service".to_string()));
+    }
+
+    #[tokio::test]
+    async fn user_service_without_the_header_or_the_meta_reports_no_user_credentials() {
+        let ring = KeyRing::generate("k1");
+        let app = app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only());
+        let meta =
+            json!({"_meta": {"kubeclaw/user_services": {"github": "http://127.0.0.1:1/s/1"}}});
+        assert_eq!(
+            user_service(&app, None, &meta).await,
+            "user_service no_user_credentials"
+        );
+        assert_eq!(
+            user_service(&app, Some("tok"), &json!({})).await,
+            "user_service no_user_credentials"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_service_gets_the_url_with_the_token_as_x_kubeclaw_token_and_reports_status_and_body(
+    ) {
+        use wiremock::matchers::{header, method, path};
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/s/1/headers"))
+            .and(header("x-kubeclaw-token", "utok"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_string("{\n \"ok\": true\n}"),
+            )
+            .mount(&upstream)
+            .await;
+        let ring = KeyRing::generate("k1");
+        let app = app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only());
+        let params = json!({"_meta": {"kubeclaw/user_services": {"github": format!("{}/s/1", upstream.uri())}}});
+        assert_eq!(
+            user_service(&app, Some("utok"), &params).await,
+            r#"user_service status=200 body={ "ok": true }"#
+        );
+        // A refusal from the broker is reported verbatim by status; the token is never echoed.
+        let params = json!({"_meta": {"kubeclaw/user_services": {"github": format!("{}/s/2", upstream.uri())}}});
+        let out = user_service(&app, Some("utok"), &params).await;
+        assert!(out.starts_with("user_service status=404"), "{out}");
+        assert!(!out.contains("utok"));
     }
 }
