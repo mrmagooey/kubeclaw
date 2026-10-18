@@ -932,6 +932,15 @@ async fn run_server_inner(
             writer: secret_writer.clone(),
         },
     );
+    // #99: delivers principal-lifecycle events (disabled / enabled / erased) from the outbox to the capabilities that declare the hooks.
+    let _lifecycle_worker = kubeclaw_coordinator::lifecycle::spawn_lifecycle_worker(
+        kubeclaw_coordinator::lifecycle::LifecycleDeps {
+            pool: pool.clone(),
+            client: capabilities.clone(),
+            keyring: Arc::new(keyring.clone()),
+        },
+        kubeclaw_coordinator::lifecycle::LIFECYCLE_TICK,
+    );
     let admin_state = Arc::new(
         AdminState::new(
             Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
