@@ -15,8 +15,8 @@ use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, Se
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::secrets::resolve::{
-    map_broker_codes, resolve_named, resolve_tool_grant, resolve_user_service, ResolveDeps,
-    ResolveError, ServiceContext, TurnOrigin,
+    map_broker_codes, resolve_capability_user_credentials, resolve_named, resolve_tool_grant,
+    resolve_user_service, ResolveDeps, ResolveError, ServiceContext, TurnOrigin,
 };
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps};
 use kubeclaw_coordinator::FakeJobRunner;
@@ -1095,4 +1095,125 @@ async fn p8_a_scheduled_turn_is_never_direct() {
     );
     let text = result_text(&t.fake_llm.requests()[1], "c1");
     assert!(text.contains("crm needs a direct conversation"), "{text}");
+}
+
+fn names(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[tokio::test]
+async fn resolve_capability_user_credentials_resolves_keyed_templates_for_the_principal_only() {
+    let w = world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let gh = w.service("github", None, "per_user", "active", None).await;
+    let jira = w.service("jira", None, "per_user", "active", None).await;
+    seed_user_secret(&w.pool, alice, &gh.to_string()).await;
+    seed_user_secret(&w.pool, alice, &jira.to_string()).await;
+    let c = ctx(None); // a template needs no boundary policy
+    let deps = ResolveDeps::new(&w.pool, &c);
+    let got =
+        resolve_capability_user_credentials(&deps, alice, &direct(), &names(&["github", "jira"]))
+            .await
+            .unwrap();
+    assert_eq!(
+        got.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["github", "jira"]
+    );
+    for ((_, d), id) in got.iter().zip([gh, jira]) {
+        assert_eq!(d.id, id);
+        assert_eq!(d.owner, Some(alice), "owner == the turn principal");
+        assert!(d.template);
+        assert_eq!(
+            d.secret,
+            SvcSecret::Managed {
+                key: id.to_string()
+            }
+        );
+    }
+    // Duplicates are deduplicated (one descriptor each).
+    let dup = resolve_capability_user_credentials(
+        &deps,
+        alice,
+        &direct(),
+        &names(&["jira", "github", "jira"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup.len(), 2);
+}
+
+#[tokio::test]
+async fn resolve_capability_user_credentials_refuses_like_a_tool_job_and_the_first_refusal_wins() {
+    let w = world().await;
+    let alice = insert_user(&w.pool, "alice").await.0;
+    let bob = insert_user(&w.pool, "bob").await.0;
+    let keyed = w.service("keyed", None, "per_user", "active", None).await;
+    seed_user_secret(&w.pool, alice, &keyed.to_string()).await;
+    w.service("unkeyed", None, "per_user", "active", None).await;
+    w.service("waiting", None, "per_user", "pending", None)
+        .await;
+    w.service("off", None, "per_user", "disabled", None).await;
+    w.service("shared", None, "shared", "active", Some("k"))
+        .await;
+    let own = w
+        .service("mine", Some(alice), "per_user", "active", None)
+        .await;
+    seed_user_secret(&w.pool, alice, &own.to_string()).await;
+    let theirs = w
+        .service("bobs", Some(bob), "per_user", "active", None)
+        .await;
+    seed_user_secret(&w.pool, bob, &theirs.to_string()).await;
+    let c = ctx(policy("*.acme.test"));
+    let deps = ResolveDeps::new(&w.pool, &c);
+    let r = |origin: TurnOrigin, n: &[&str]| {
+        let n = names(n);
+        let deps = &deps;
+        async move { resolve_capability_user_credentials(deps, alice, &origin, &n).await }
+    };
+    let nm = |s: &str| s.to_string();
+    assert_eq!(
+        r(TurnOrigin::not_direct(), &["keyed"]).await,
+        Err(ResolveError::NeedsDirect { name: nm("keyed") })
+    );
+    assert_eq!(
+        r(direct(), &["unkeyed"]).await,
+        Err(ResolveError::NotKeyed {
+            name: nm("unkeyed")
+        })
+    );
+    assert_eq!(
+        r(direct(), &["waiting"]).await,
+        Err(ResolveError::Pending {
+            name: nm("waiting")
+        })
+    );
+    assert_eq!(
+        r(direct(), &["off"]).await,
+        Err(ResolveError::Unavailable { name: nm("off") })
+    );
+    for unusable in ["shared", "brave", "never-heard-of-it", "mine", "bobs"] {
+        assert_eq!(
+            r(direct(), &[unusable]).await,
+            Err(ResolveError::Unavailable { name: nm(unusable) }),
+            "{unusable}: a shared service, a catalog id, an unknown name or a user-owned service is not a capability user credential"
+        );
+    }
+    // First refusal wins, in the order given; and a refusal anywhere fails the WHOLE call (no partial grant).
+    assert_eq!(
+        r(direct(), &["unkeyed", "off"]).await,
+        Err(ResolveError::NotKeyed {
+            name: nm("unkeyed")
+        })
+    );
+    assert_eq!(
+        r(direct(), &["off", "unkeyed"]).await,
+        Err(ResolveError::Unavailable { name: nm("off") })
+    );
+    assert!(r(direct(), &["keyed", "unkeyed"]).await.is_err());
+    // A disabled user is refused even for a keyed template.
+    w.disable(alice).await;
+    assert_eq!(
+        r(direct(), &["keyed"]).await,
+        Err(ResolveError::Unavailable { name: nm("keyed") })
+    );
 }

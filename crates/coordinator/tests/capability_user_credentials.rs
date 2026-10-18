@@ -1,0 +1,474 @@
+//! Per-user capability credentials through the REAL turn loop (spec 2026-10-18 section 7): `HttpMcpClient` against a wiremock MCP
+//! server so the real header and `_meta` are observed; a `FakeCapability` variant for the health invariant.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use common::{
+    done, grant_both, insert_channel, insert_user, result_text, seed_service, seed_user_secret,
+    tool, tool_call, turn_ctx, NoopSink, SeedService,
+};
+use kubeclaw_broker::KeyRing;
+use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth};
+use kubeclaw_coordinator::capability::ErrorClass;
+use kubeclaw_coordinator::llm::FakeLlm;
+use kubeclaw_coordinator::secrets::resolve::{ServiceContext, TurnOrigin};
+use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
+use kubeclaw_coordinator::{CallResult, FakeCapability, HttpMcpClient};
+use kubeclaw_store::registry::{put_capability, CapabilityManifest};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const BROKER: &str = "http://broker.test:8443";
+const CHAN: &str = "chan-a";
+const CAP: &str = "gh";
+const TMPL: &str = "github";
+
+/// An MCP server: `initialize`, `tools/list` (one tool `lookup`), `tools/call` -> `reply`; notifications get 202.
+struct Mcp {
+    reply: String,
+}
+impl Respond for Mcp {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let method = body["method"].as_str().unwrap_or("");
+        if method.starts_with("notifications/") {
+            return ResponseTemplate::new(202);
+        }
+        let result = match method {
+            "tools/list" => {
+                json!({"tools": [{"name": "lookup", "description": "d", "inputSchema": {"type": "object"}}]})
+            }
+            "tools/call" => {
+                json!({"content": [{"type": "text", "text": self.reply}], "isError": false})
+            }
+            _ => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+        };
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+    }
+}
+
+async fn mcp_server(reply: &str) -> MockServer {
+    let s = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(Mcp {
+            reply: reply.to_string(),
+        })
+        .mount(&s)
+        .await;
+    s
+}
+
+async fn requests(server: &MockServer, method: &str) -> Vec<Request> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            serde_json::from_slice::<Value>(&r.body)
+                .map(|b| b["method"] == method)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn manifest(endpoint: &str, user_credentials: &[&str]) -> CapabilityManifest {
+    CapabilityManifest {
+        name: CAP.to_string(),
+        image: format!("registry.example/{CAP}@sha256:{}", "0".repeat(64)),
+        endpoint: endpoint.to_string(),
+        credentials: vec![],
+        user_credentials: user_credentials.iter().map(|s| s.to_string()).collect(),
+        hooks: vec![],
+        uses: Default::default(),
+        identity_claims: None,
+        workload: None,
+    }
+}
+
+struct World {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    alice: PrincipalId,
+    tmpl: Uuid,
+}
+
+/// `alice` with a keyed per_user template `github`, `capability:gh` and `credential:github` granted (both halves).
+async fn world(endpoint: &str, declared: &[&str], keyed: bool, grant_credential: bool) -> World {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, CHAN).await;
+    let tmpl = Uuid::new_v4();
+    seed_service(
+        &pool,
+        &SeedService {
+            id: tmpl,
+            name: TMPL,
+            owner: None,
+            scope: "per_user",
+            status: "active",
+            shared_secret: None,
+        },
+    )
+    .await;
+    if keyed {
+        seed_user_secret(&pool, alice.0, &tmpl.to_string()).await;
+    }
+    put_capability(&pool, &manifest(endpoint, declared))
+        .await
+        .unwrap();
+    grant_both(&pool, &alice, CHAN, "capability:gh").await;
+    if grant_credential {
+        grant_both(&pool, &alice, CHAN, "credential:github").await;
+    }
+    World {
+        pool,
+        _g: g,
+        alice,
+        tmpl,
+    }
+}
+
+struct Turn {
+    deps: TurnDeps,
+    llm: Arc<FakeLlm>,
+}
+
+fn turn(w: &World, caps: Arc<dyn kubeclaw_coordinator::CapabilityClient>) -> Turn {
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("c1", "gh__lookup", json!({})),
+        done(),
+    ]));
+    let mut deps = common::rich_deps(w.pool.clone(), llm.clone(), caps, Arc::new(NoopSink));
+    deps.services = Arc::new(ServiceContext {
+        broker_base_url: BROKER.to_string(),
+        ..Default::default()
+    });
+    Turn { deps, llm }
+}
+
+async fn run(t: &Turn, w: &World, direct: bool) -> String {
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    if direct {
+        ctx.origin = TurnOrigin::direct();
+    }
+    let turn_id = ctx.turn_id.0.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run_turn(&t.deps, ctx, Some("go".into()), Vec::new()),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error");
+    turn_id
+}
+
+fn tool_text(t: &Turn) -> String {
+    result_text(&t.llm.requests()[1], "c1")
+}
+
+#[tokio::test]
+async fn a_direct_keyed_turn_sends_a_verifying_120s_token_and_the_service_urls() {
+    let server = mcp_server("looked up").await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    let turn_id = run(&t, &w, true).await;
+
+    let calls = requests(&server, "tools/call").await;
+    assert_eq!(calls.len(), 1);
+    let token = calls[0]
+        .headers
+        .get("x-kubeclaw-user-credentials")
+        .expect("the header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(
+        body["params"]["_meta"]["kubeclaw/user_services"],
+        json!({ TMPL: format!("{BROKER}/s/{}", w.tmpl) })
+    );
+    let ring: &KeyRing = t.deps.keyring.as_ref().unwrap();
+    let c = ring
+        .verify(&token)
+        .expect("verifies with the coordinator keyring");
+    assert_eq!(
+        (c.pri.as_str(), c.sub.as_str()),
+        (
+            w.alice.0.to_string().as_str(),
+            w.alice.0.to_string().as_str()
+        )
+    );
+    assert_eq!(c.tid, turn_id);
+    assert_eq!(c.workload, "capability:gh");
+    assert!(c.creds.is_empty());
+    assert_eq!(c.svc.len(), 1);
+    assert_eq!(
+        (c.svc[0].id, c.svc[0].owner, c.svc[0].template),
+        (w.tmpl, Some(w.alice.0), true)
+    );
+    let now = chrono::Utc::now().timestamp();
+    assert!(
+        c.exp - now <= 120 && c.exp - now > 100,
+        "exp - now = {}",
+        c.exp - now
+    );
+    assert_eq!(c.svc_exp, c.exp);
+    assert_eq!(tool_text(&t), "looked up");
+}
+
+#[tokio::test]
+async fn tools_list_and_initialize_never_carry_the_header() {
+    let server = mcp_server("ok").await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, true).await;
+    let mut methods = vec![];
+    for r in server.received_requests().await.unwrap() {
+        let b: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        let m = b["method"].as_str().unwrap_or("(delete)").to_string();
+        if m != "tools/call" {
+            assert!(
+                r.headers.get("x-kubeclaw-user-credentials").is_none(),
+                "{m}"
+            );
+            assert!(
+                b["params"]["_meta"].get("kubeclaw/user_services").is_none(),
+                "{m}"
+            );
+        }
+        methods.push(m);
+    }
+    assert!(methods.iter().any(|m| m == "tools/list") && methods.iter().any(|m| m == "initialize"));
+}
+
+#[tokio::test]
+async fn a_group_turn_never_reaches_the_capability_and_the_model_sees_needs_a_direct_conversation()
+{
+    let server = mcp_server("never").await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, false).await;
+    assert!(
+        requests(&server, "tools/call").await.is_empty(),
+        "no request reaches the server"
+    );
+    assert_eq!(tool_text(&t), "github needs a direct conversation");
+}
+
+#[tokio::test]
+async fn a_user_who_has_not_keyed_gets_the_secret_message_and_no_request() {
+    let server = mcp_server("never").await;
+    let w = world(&server.uri(), &[TMPL], false, true).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, true).await;
+    assert!(requests(&server, "tools/call").await.is_empty());
+    assert_eq!(
+        tool_text(&t),
+        "This needs your key for github \u{2014} in a direct message send `/secret github`"
+    );
+}
+
+#[tokio::test]
+async fn a_d0_deny_audits_and_sends_nothing() {
+    let server = mcp_server("never").await;
+    let w = world(&server.uri(), &[TMPL], true, false).await; // credential:github NOT granted
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, true).await;
+    assert!(requests(&server, "tools/call").await.is_empty());
+    assert_eq!(tool_text(&t), "capability tool gh__lookup is not permitted to use credential(s) github for this principal");
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'credential:github' AND verdict = 'deny'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        denied, 1,
+        "a refused call still leaves one audit row per name checked"
+    );
+}
+
+#[tokio::test]
+async fn a_capability_without_user_credentials_sends_no_header_and_no_meta_key() {
+    let server = mcp_server("plain").await;
+    let w = world(&server.uri(), &[], false, false).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, true).await;
+    let calls = requests(&server, "tools/call").await;
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0]
+        .headers
+        .get("x-kubeclaw-user-credentials")
+        .is_none());
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert!(body["params"]["_meta"]
+        .get("kubeclaw/user_services")
+        .is_none());
+    assert_eq!(tool_text(&t), "plain");
+}
+
+#[tokio::test]
+async fn no_broker_origin_refuses_with_not_available_and_mints_nothing() {
+    let server = mcp_server("never").await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let mut t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    t.deps.services = Arc::new(ServiceContext::default()); // broker_base_url == ""
+    run(&t, &w, true).await;
+    assert!(requests(&server, "tools/call").await.is_empty());
+    assert_eq!(tool_text(&t), "github is not available");
+}
+
+#[tokio::test]
+async fn duplicate_declared_names_are_resolved_and_audited_once() {
+    let server = mcp_server("looked up").await;
+    let w = world(&server.uri(), &[TMPL, TMPL], true, true).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, true).await;
+    let calls = requests(&server, "tools/call").await;
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(
+        body["params"]["_meta"]["kubeclaw/user_services"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'credential:github'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[tokio::test]
+async fn a_broker_secret_missing_body_from_the_capability_gains_the_secret_hint() {
+    let reply = r#"upstream returned 424: {"error":"secret missing","code":"secret_missing"}"#;
+    let server = MockServer::start().await;
+    // isError result carrying the broker refusal text
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(move |req: &Request| {
+            let b: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let m = b["method"].as_str().unwrap_or("");
+            if m.starts_with("notifications/") {
+                return ResponseTemplate::new(202);
+            }
+            let result = match m {
+                "tools/list" => json!({"tools": [{"name": "lookup", "description": "d", "inputSchema": {"type": "object"}}]}),
+                "tools/call" => json!({"content": [{"type": "text", "text": reply}], "isError": true}),
+                _ => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": b["id"], "result": result}))
+        })
+        .mount(&server)
+        .await;
+    let w = world(&server.uri(), &[TMPL], true, true).await;
+    let t = turn(
+        &w,
+        Arc::new(HttpMcpClient::new(std::time::Duration::from_secs(5))),
+    );
+    run(&t, &w, true).await;
+    assert!(
+        tool_text(&t).contains("/secret github"),
+        "{}",
+        tool_text(&t)
+    );
+}
+
+/// Review Focus 1. A fake whose every CALL fails before the capability answers: a call that reaches the client advances the
+/// health state; a user-specific refusal returns before `record_outcome`, so it must not.
+#[tokio::test]
+async fn a_refused_user_credential_call_never_advances_capability_health() {
+    async fn failures(declared: &[&str], direct: bool, keyed: bool) -> Option<u32> {
+        let w = world("http://fake.test/mcp", declared, keyed, true).await;
+        let fake = FakeCapability::new(
+            vec![tool("lookup")],
+            HashMap::from([(
+                "lookup".to_string(),
+                CallResult {
+                    content: json!([]),
+                    is_error: false,
+                },
+            )]),
+        );
+        fake.set_call_error(Some((ErrorClass::Connection, None)));
+        let mut t = turn(&w, Arc::new(fake));
+        t.deps.health = CapabilityHealth::in_memory(system_clock());
+        for _ in 0..3 {
+            t.llm = Arc::new(FakeLlm::scripted(vec![
+                tool_call("c1", "gh__lookup", json!({})),
+                done(),
+            ]));
+            t.deps.llm = t.llm.clone();
+            run(&t, &w, direct).await;
+        }
+        t.deps.health.snapshot(CAP).map(|s| s.consecutive_failures)
+    }
+    // Control: no user_credentials, the call reaches the failing client three times.
+    assert!(
+        failures(&[], true, true).await.unwrap_or(0) >= 1,
+        "control: a real failing call advances health"
+    );
+    // Refusals: group turn, not keyed. The client is never called.
+    assert_eq!(
+        failures(&[TMPL], false, true).await.unwrap_or(0),
+        0,
+        "group turn"
+    );
+    assert_eq!(
+        failures(&[TMPL], true, false).await.unwrap_or(0),
+        0,
+        "not keyed"
+    );
+}
+
+#[tokio::test]
+async fn the_fake_records_the_token_the_arm_minted() {
+    let w = world("http://fake.test/mcp", &[TMPL], true, true).await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![tool("lookup")],
+        HashMap::from([(
+            "lookup".to_string(),
+            CallResult {
+                content: json!([]),
+                is_error: false,
+            },
+        )]),
+    ));
+    let t = turn(&w, fake.clone());
+    run(&t, &w, true).await;
+    let toks = fake.user_credential_tokens_for_tests();
+    assert_eq!(toks.len(), 1);
+    assert!(toks[0].1.is_some(), "the arm minted and passed a token");
+    assert_eq!(fake.contexts()[0].1.user_services.len(), 1);
+}
