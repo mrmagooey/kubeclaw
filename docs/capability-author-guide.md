@@ -1217,6 +1217,7 @@ thing.)
   When you truncate, say so on a successful result with `_meta["kubeclaw/truncated"] = {"omitted_bytes": N}` (a non-negative
   integer); the coordinator appends the line `[output truncated by the capability: <N> bytes omitted]` for the model. A
   malformed value is ignored, and an error result ignores it.
+- **Check your endpoint.** Run the conformance suite of section 5l against your endpoint to check these behaviours.
 
 ## 5j. What KubeClaw does not do for you
 
@@ -1311,6 +1312,53 @@ builds it as `capability-auth-proxy:e2e` from `e2e/images.Dockerfile`). It reads
 is a test fixture that stands in for an upstream in tests; it is not a server to deploy. The end-to-end test is
 `e2e/tests/capability_auth_proxy.rs`. Its upstream is a stand-in on localhost with no backend, so it does not exercise the
 upstream egress rule above; check that rule in your own cluster.
+
+## 5l. Conformance suite
+
+`kubeclaw-conformance-capability` (crate `conformance/capability`) is an MCP client you point at your endpoint to prove it
+interoperates with the coordinator (section 5i) and verifies tokens (section 5b). It speaks raw HTTP, needs no coordinator
+and no cluster, and mints its own tokens.
+
+```
+kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
+    [--keys-bind 127.0.0.1:9100] [--signing-key-file keyring.json] \
+    [--tool <name> --arguments '{"text":"hi"}'] [--wait-secs 60]
+```
+
+`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`.
+
+**Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` on `--keys-bind`
+(default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
+(the suite prints the line), then run the suite; it polls `--url` for up to `--wait-secs` (default 60) until your capability
+answers.
+
+**Keys, `--signing-key-file` mode.** For a capability already pointed at a real broker in a test environment, pass that
+environment's keyring file. The suite signs with it and serves nothing (`--keys-bind` is ignored, with a note); C12 is SKIPped.
+Use this for test environments only, never a production signing key: the file holds a private key, and the suite refuses a
+file that is accessible to other users (any "other" permission bit set; use 0600 or 0440).
+
+**Reading the output.** One line per check, `PASS|FAIL|SKIP <id> <title>: <detail>`, then `N passed, M failed, K skipped`.
+Exit 0 iff no check FAILed; usage, key-file and bind errors exit 2. For C6-C10, a reply counts as a rejection only if it is
+a 4xx, or a 2xx whose body is a JSON-RPC error; anything else is a FAIL, including a JSON-RPC `result`, a 2xx with no
+JSON-RPC error (empty, HTML), a 3xx, a 5xx or a transport error. Reserved `kubeclaw/` tool names are exempt from both the
+qualified-name pattern and the `inputSchema` check.
+
+| Id | Check | Passes when |
+|---|---|---|
+| C1 | initialize (5i) | a valid identity token gets a result with `protocolVersion` and `capabilities` (JSON or SSE) |
+| C2 | notifications/initialized (5i) | any HTTP answer below 500 (a 4xx refusal is tolerated) |
+| C3 | tools/list (5i) | `result.tools` is an array, `nextCursor` is followed (at most 50 pages), `<audience>__<name>` matches `^[a-zA-Z0-9_-]{1,64}$`, every `inputSchema` has `"type":"object"` |
+| C4 | unknown tool (5i, health) | `tools/call` of an unknown tool is HTTP 200 with a JSON-RPC error or `isError: true`, never 5xx; the detail shows the error code and message |
+| C5 | named tool (2) | with `--tool`: the call, carrying request `_meta`, returns `content` as an array and `isError` absent or `false` (`true` is a FAIL); SKIP otherwise |
+| C6 | missing token (5b) | initialize with no `Authorization` is rejected |
+| C7 | forged token (5b) | a token signed by a key not in `/keys` (same kid) is rejected |
+| C8 | wrong audience (5b) | a validly signed token for another audience is rejected |
+| C9 | expired token (5b) | a validly signed token whose `exp` has passed is rejected; the coordinator allows no clock-skew leeway, so do not add any |
+| C10 | wrong token type (5b) | a validly signed non-identity (broker) token is rejected; this token carries no `aud` |
+| C11 | probe token (health) | the health-probe identity (`sub` `kubeclaw-probe`) is accepted for initialize and tools/list |
+| C12 | key rotation (5b) | after the suite rotates to a new kid, a token from the new key is accepted (you refresh on an unknown kid); up to 3 attempts 1 s apart, to allow for your refresh cooldown; SKIP in `--signing-key-file` mode |
+| C13 | session close (5i) | if you issued `Mcp-Session-Id`, `DELETE` answers 200, 202, 204, 404 or 405; SKIP if you issue none |
+| C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 
 ## 6. What to expect
 
