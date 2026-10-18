@@ -33,14 +33,24 @@ impl Reply {
     /// The JSON-RPC outcome of a 2xx reply; any other status is an Err naming it.
     pub fn rpc(&self, id: u64) -> Result<Rpc, String> {
         if !(200..300).contains(&self.status) {
-            return Err(format!("HTTP {}", self.status));
+            let snippet: String = self.body.chars().take(200).collect();
+            return Err(format!("HTTP {}: {snippet}", self.status));
         }
-        let v: Value = if self.is_sse() {
-            crate::sse::decode_sse(&self.body, &json!(id))?
-        } else {
-            serde_json::from_str(&self.body)
-                .map_err(|e| format!("HTTP {} body is not JSON: {e}", self.status))?
-        };
+        // Mirrors the coordinator: SSE by content type or by a body that starts with `data:`/`event:`.
+        let trimmed = self.body.trim_start();
+        let v: Value =
+            if self.is_sse() || trimmed.starts_with("data:") || trimmed.starts_with("event:") {
+                crate::sse::decode_sse(&self.body, &json!(id))?
+            } else {
+                let v: Value = serde_json::from_str(&self.body)
+                    .map_err(|e| format!("HTTP {} body is not JSON: {e}", self.status))?;
+                if !crate::sse::id_matches(&v, id) && !crate::sse::null_id_error(&v) {
+                    return Err(format!(
+                        "JSON reply answers a different request (expected id {id})"
+                    ));
+                }
+                v
+            };
         if let Some(r) = v.get("result") {
             return Ok(Rpc::Result(r.clone()));
         }
@@ -106,10 +116,16 @@ impl Driver {
             .map_err(|e| format!("{what}: transport error: {e}"))?;
         let status = resp.status().as_u16();
         if (300..400).contains(&status) {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(|l| format!(" Location: {l}"))
+                .unwrap_or_default();
             self.redirects
                 .lock()
                 .unwrap()
-                .push(format!("{what} -> HTTP {status}"));
+                .push(format!("{what} -> HTTP {status}{loc}"));
         }
         let h = |n: &str| {
             resp.headers()
@@ -336,27 +352,50 @@ mod tests {
         let hits = Arc::new(Mutex::new(0usize));
         let hc = hits.clone();
         let h: Handler = Arc::new(move |_, _, _| {
-            // Any request that reaches the redirect target counts.
+            *hc.lock().unwrap() += 1;
             (
                 302,
                 vec![("location".into(), "/elsewhere".into())],
                 String::new(),
             )
         });
-        let url = spawn_fake(Arc::new({
-            let h = h.clone();
-            move |m, hd, b| {
-                *hc.lock().unwrap() += 1;
-                h(m, hd, b)
-            }
-        }))
-        .await;
-        let d = Driver::new(&url);
+        let d = Driver::new(&spawn_fake(h).await);
         let r = d.post(None, None, &json!({"method":"x"})).await.unwrap();
         assert_eq!(r.status, 302);
-        assert_eq!(d.redirects().len(), 1);
+        let red = d.redirects();
+        assert_eq!(red.len(), 1);
+        assert!(red[0].contains("/elsewhere"), "{red:?}");
         // Exactly the one original request; the Location target was never fetched.
         assert_eq!(*hits.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn json_reply_for_other_id_is_err() {
+        let h: Handler = Arc::new(|_, _, _| {
+            (
+                200,
+                vec![("content-type".into(), "application/json".into())],
+                r#"{"jsonrpc":"2.0","id":9,"result":{}}"#.into(),
+            )
+        });
+        let d = Driver::new(&spawn_fake(h).await);
+        let r = d.post(None, None, &json!({"method":"x"})).await.unwrap();
+        assert!(r.rpc(4).unwrap_err().contains("different request"));
+        assert!(r.rpc(9).is_ok());
+    }
+
+    #[tokio::test]
+    async fn sse_sniffed_from_body_without_content_type() {
+        let h: Handler = Arc::new(|_, _, _| {
+            (
+                200,
+                vec![("content-type".into(), "text/plain".into())],
+                "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\n".into(),
+            )
+        });
+        let d = Driver::new(&spawn_fake(h).await);
+        let r = d.post(None, None, &json!({"method":"x"})).await.unwrap();
+        assert!(r.rpc(3).is_ok());
     }
 
     #[tokio::test]
@@ -375,7 +414,8 @@ mod tests {
         let h: Handler = Arc::new(|_, _, _| (401, vec![], "no".into()));
         let d = Driver::new(&spawn_fake(h).await);
         let r = d.post(None, None, &json!({"method":"x"})).await.unwrap();
-        assert!(r.rpc(1).unwrap_err().starts_with("HTTP 401"));
+        let e = r.rpc(1).unwrap_err();
+        assert!(e.starts_with("HTTP 401") && e.contains("no"), "{e}");
     }
 
     #[tokio::test]
