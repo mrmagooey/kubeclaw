@@ -170,6 +170,12 @@ fn disable_enable_disable_erase_reach_the_capability_in_order_and_an_erased_user
                 &recorded_events(&http, &adapter.http_addr, &format!("{key}-{n}"))?,
                 &principal,
             );
+            // at-least-once: keep the first occurrence of each event_id
+            let mut seen = std::collections::HashSet::new();
+            let mine: Vec<Value> = mine
+                .into_iter()
+                .filter(|e| seen.insert(e["event_id"].as_str().unwrap_or_default().to_string()))
+                .collect();
             if mine.len() >= want {
                 return Ok(mine);
             }
@@ -207,15 +213,28 @@ fn disable_enable_disable_erase_reach_the_capability_in_order_and_an_erased_user
         .collect();
     assert_eq!(ids.len(), 4, "four distinct event ids: {all:?}");
 
-    // The outbox agrees: four rows, all delivered, none given up.
-    let delivered = psql_scalar(&format!(
+    // The outbox agrees: four rows, all delivered, none given up. Echo logs on receipt; the coordinator marks the row and writes the
+    // audit row afterwards in one transaction, so poll both until they settle.
+    let delivered_sql = format!(
         "SELECT count(*) FROM principal_lifecycle_outbox WHERE principal = '{principal}' AND delivered_at IS NOT NULL AND gave_up_at IS NULL"
-    ))?;
-    assert_eq!(delivered, "4");
-    let audited = psql_scalar(&format!(
+    );
+    let audited_sql = format!(
         "SELECT count(*) FROM authz_audit WHERE principal = '{principal}' AND via = 'lifecycle' AND reason LIKE '%outcome=delivered%'"
-    ))?;
-    assert_eq!(audited, "4", "one audit row per delivered event");
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (delivered, audited) = loop {
+        let d = psql_scalar(&delivered_sql)?;
+        let a = psql_scalar(&audited_sql)?;
+        if (d == "4" && a == "4") || Instant::now() >= deadline {
+            break (d, a);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    assert_eq!(delivered, "4", "delivered outbox rows (audited={audited})");
+    assert_eq!(
+        audited, "4",
+        "one audit row per delivered event (delivered={delivered})"
+    );
 
     // 3. an erased user cannot be re-enabled
     let (s, body) = admin_post(&http, &admin.addr, &admin.token, &subject, "enable")?;

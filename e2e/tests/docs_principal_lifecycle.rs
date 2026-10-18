@@ -43,20 +43,17 @@ fn section_5m_documents_the_contract() {
         "guide 5m",
         s,
         &[
-            "principal",
-            "event",
             "event_id",
             "occurred_at", // the argument keys
-            "purpose",
-            "lifecycle",
-            "kubeclaw-lifecycle", // the token
+            "`purpose` = `lifecycle`",
+            "`kubeclaw-lifecycle`", // the token
+            "refuse these three hooks for any token whose `purpose` is not `lifecycle`",
+            "deduplicate by `event_id`",
+            "order is preserved",
             "at-least-once",
-            "deduplicate",
             "7 days",
             "backoff",
-            "order",
             "isError",
-            "refuse",
             "registered after",
             "delete everything held for the principal",
         ],
@@ -101,4 +98,12 @@ fn the_changelog_0_1_0_bullet_cites_99() {
             && release.contains("0047_principal_lifecycle.sql"),
         "CHANGELOG [0.1.0] needs the #99 bullet with the hook names and the migration"
     );
+}
+
+#[test]
+fn admin_api_enable_section_documents_the_409() {
+    let api = read_norm("docs/ADMIN-API.md");
+    let s = section(&api, "### POST /admin/users/:username/enable");
+    let s = &s[..s.find(" ### ").unwrap_or(s.len())];
+    assert_mentions("admin api enable section", s, &["409", "user_erased"]);
 }
