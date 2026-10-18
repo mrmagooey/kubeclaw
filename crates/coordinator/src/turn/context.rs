@@ -187,6 +187,12 @@ pub(crate) fn render_budget_chars(window: u32) -> usize {
     window as usize / 8 * CHARS_PER_TOKEN
 }
 
+/// The `_meta` response budget for one capability call: the per-result render budget split across its
+/// batch, never above the hard `MAX_RESPONSE_BYTES`.
+pub(crate) fn response_budget_bytes(window: u32, group_size: usize) -> usize {
+    (render_budget_chars(window) / group_size.max(1)).min(crate::capability::MAX_RESPONSE_BYTES)
+}
+
 /// Head 3/4 + marker + tail 1/4 of `budget` chars; under budget, unchanged.
 /// Counts chars, not bytes, so a cut can never split a UTF-8 sequence.
 fn cap_text(text: &str, budget: usize, message_id: i64) -> String {
@@ -595,6 +601,16 @@ mod tests {
     use super::*;
 
     use crate::turn::rich::ModelImage;
+
+    #[test]
+    fn response_budget_splits_the_render_budget_and_is_capped() {
+        use crate::capability::MAX_RESPONSE_BYTES;
+        assert_eq!(response_budget_bytes(200_000, 1), 100_000);
+        assert_eq!(response_budget_bytes(200_000, 4), 25_000);
+        assert_eq!(response_budget_bytes(8_000_000, 1), MAX_RESPONSE_BYTES);
+        assert_eq!(response_budget_bytes(200_000, 0), 100_000);
+        assert_eq!(response_budget_bytes(4, 1), 0);
+    }
 
     #[test]
     fn attach_turn_images_rewrites_only_the_matching_tool_result() {

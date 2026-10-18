@@ -519,3 +519,167 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         "the token must not verify for a different capability"
     );
 }
+
+/// Runs one turn in which the model issues `ids` as a single batch of `rag__search` calls against `fake`;
+/// returns the turn id and the persisted tool_result blocks (in call order).
+async fn run_search_batch(
+    fake: std::sync::Arc<FakeCapability>,
+    ids: &[&str],
+) -> (String, Vec<serde_json::Value>) {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "erin").await;
+    insert_channel(&pool, "chan-e").await;
+    seed_capability(&pool, "rag", "http://rag.test/mcp", &[]).await;
+    grant(&pool, &principal, "chan-e", "capability:rag").await;
+    let conv = load_or_create_conversation(&pool, "chan-e", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-e");
+    let turn_id = ctx.turn_id.0.clone();
+
+    let mut first: Vec<StreamEvent> = ids
+        .iter()
+        .map(|id| StreamEvent::ToolCall {
+            id: id.to_string(),
+            name: "rag__search".to_string(),
+            arguments: serde_json::json!({"q": "x"}),
+        })
+        .collect();
+    first.push(StreamEvent::End {
+        stop_reason: "tool_use".to_string(),
+    });
+    let llm = FakeLlm::scripted(vec![
+        first,
+        vec![
+            StreamEvent::TextDelta("done".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+    let deps = TurnDeps {
+        services: Default::default(),
+        background: std::sync::Arc::new(
+            kubeclaw_coordinator::task::background::BackgroundJobs::new(
+                kubeclaw_coordinator::config::BackgroundConfig::default(),
+            ),
+        ),
+        pool: pool.clone(),
+        policy: std::sync::Arc::new(SqlPolicyEngine::new(pool.clone())),
+        llm: std::sync::Arc::new(llm),
+        jobs: std::sync::Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: std::sync::Arc::new(NoopSink),
+        builtins: vec![],
+        capabilities: fake,
+        keyring: Some(KeyRing::generate("test")),
+        capability_token_ttl: TTL,
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        live_turns: Default::default(),
+        turn_control: Default::default(),
+        oidc: None,
+        admin_oidc_audience: None,
+        matrix: None,
+        signed_webhook: None,
+        health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+
+    let blocks = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .flat_map(|m| m.content.as_array().cloned().unwrap_or_default())
+        .collect();
+    (turn_id, blocks)
+}
+
+fn search_fake(meta: Option<serde_json::Value>, is_error: bool) -> std::sync::Arc<FakeCapability> {
+    let mut results = HashMap::new();
+    results.insert(
+        "search".to_string(),
+        CallResult {
+            content: serde_json::json!([{"type": "text", "text": "found it"}]),
+            is_error,
+        },
+    );
+    let mut f = FakeCapability::new(vec![tool("search")], results);
+    if let Some(m) = meta {
+        f = f.with_meta("search", m);
+    }
+    std::sync::Arc::new(f)
+}
+
+const MARKER_123: &str = "[output truncated by the capability: 123 bytes omitted]";
+
+#[tokio::test]
+async fn capability_call_carries_turn_id_tool_use_id_and_budget() {
+    let fake = search_fake(None, false);
+    let (turn_id, _) = run_search_batch(fake.clone(), &["toolu_A"]).await;
+    let ctxs = fake.contexts();
+    assert_eq!(ctxs.len(), 1);
+    assert_eq!(ctxs[0].0, "search");
+    assert_eq!(ctxs[0].1.turn_id, Some(turn_id));
+    assert_eq!(ctxs[0].1.tool_use_id.as_deref(), Some("toolu_A"));
+    assert_eq!(ctxs[0].1.max_response_bytes, Some(100_000));
+}
+
+#[tokio::test]
+async fn a_two_call_batch_gets_distinct_tool_use_ids_and_a_halved_budget() {
+    let fake = search_fake(None, false);
+    run_search_batch(fake.clone(), &["toolu_A", "toolu_B"]).await;
+    let ctxs = fake.contexts();
+    assert_eq!(ctxs.len(), 2);
+    assert_eq!(ctxs[0].1.tool_use_id.as_deref(), Some("toolu_A"));
+    assert_eq!(ctxs[1].1.tool_use_id.as_deref(), Some("toolu_B"));
+    assert_eq!(ctxs[0].1.max_response_bytes, Some(50_000));
+    assert_eq!(ctxs[1].1.max_response_bytes, Some(50_000));
+}
+
+#[tokio::test]
+async fn a_truncated_result_shows_the_appended_line_in_the_stored_tool_result() {
+    let fake = search_fake(
+        Some(serde_json::json!({"kubeclaw/truncated": {"omitted_bytes": 123}})),
+        false,
+    );
+    let (_, blocks) = run_search_batch(fake, &["toolu_A"]).await;
+    let text = blocks[0]["content"].as_str().unwrap();
+    let found = text.find("found it").expect("the capability's own text");
+    let marker = text.find(MARKER_123).expect("the truncation line");
+    assert!(found < marker, "marker comes after the capability text: {text:?}");
+    assert!(text.ends_with(MARKER_123), "{text:?}");
+    assert_eq!(blocks[0]["is_error"], false);
+}
+
+#[tokio::test]
+async fn a_malformed_truncation_marker_does_not_fail_the_call() {
+    let fake = search_fake(
+        Some(serde_json::json!({"kubeclaw/truncated": {"omitted_bytes": -5}})),
+        false,
+    );
+    let (_, blocks) = run_search_batch(fake, &["toolu_A"]).await;
+    assert_eq!(blocks[0]["is_error"], false);
+    let text = blocks[0]["content"].as_str().unwrap();
+    assert!(text.contains("found it") && !text.contains("truncated"), "{text:?}");
+}
+
+#[tokio::test]
+async fn truncation_marker_is_ignored_on_an_error_result() {
+    let fake = search_fake(
+        Some(serde_json::json!({"kubeclaw/truncated": {"omitted_bytes": 123}})),
+        true,
+    );
+    let (_, blocks) = run_search_batch(fake, &["toolu_A"]).await;
+    assert_eq!(blocks[0]["is_error"], true);
+    assert!(!blocks[0]["content"].as_str().unwrap().contains("truncated"));
+}

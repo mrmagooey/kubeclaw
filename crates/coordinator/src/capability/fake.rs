@@ -19,6 +19,7 @@ pub struct FakeCapability {
     /// is empty (and the delegation `None`) for a `list_tools` call. Read
     /// through `calls()`, `delegations()` or `calls_with_delegation()`.
     records: Mutex<Vec<(CallRecord, Option<String>)>>,
+    ctxs: Mutex<Vec<(String, CallContext)>>,
     notices: Mutex<Vec<crate::capability::TaskNotice>>,
     notices_failing: std::sync::atomic::AtomicBool,
     list_error: Mutex<Option<(ErrorClass, Option<u16>)>>,
@@ -36,6 +37,7 @@ impl FakeCapability {
             unreachable: false,
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            ctxs: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
@@ -53,6 +55,7 @@ impl FakeCapability {
             unreachable: true,
             metas: HashMap::new(),
             records: Mutex::new(Vec::new()),
+            ctxs: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             notices_failing: std::sync::atomic::AtomicBool::new(false),
             list_error: Mutex::new(None),
@@ -109,6 +112,14 @@ impl FakeCapability {
                 (endpoint.to_string(), token.to_string(), tool.to_string()),
                 delegation.map(str::to_string),
             ));
+    }
+
+    /// The (tool, `CallContext`) of every `call_tool` / `call_tool_with_meta`, in call order (none for `list_tools`).
+    pub fn contexts(&self) -> Vec<(String, CallContext)> {
+        self.ctxs
+            .lock()
+            .expect("FakeCapability ctxs mutex poisoned")
+            .clone()
     }
 
     /// Every `notify_task_ended` this fake received (recorded even when it then fails).
@@ -176,9 +187,13 @@ impl CapabilityClient for FakeCapability {
         tool: &str,
         _arguments: serde_json::Value,
         delegation: Option<&str>,
-        _call: &CallContext,
+        call: &CallContext,
     ) -> anyhow::Result<CallResult> {
         self.record(endpoint, token, tool, delegation);
+        self.ctxs
+            .lock()
+            .expect("FakeCapability ctxs mutex poisoned")
+            .push((tool.to_string(), call.clone()));
         if self.unreachable {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
         }
@@ -486,5 +501,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((a.meta, b.meta), (Some(serde_json::json!({"k": 1})), None));
+    }
+
+    #[tokio::test]
+    async fn contexts_records_each_call_context_but_not_list_tools() {
+        let mut results = HashMap::new();
+        results.insert(
+            "a".to_string(),
+            CallResult {
+                content: serde_json::json!([]),
+                is_error: false,
+            },
+        );
+        let fake = FakeCapability::new(vec![], results);
+        let _ = fake.list_tools("e", "t").await;
+        let c1 = CallContext {
+            turn_id: Some("t1".into()),
+            ..Default::default()
+        };
+        let c2 = CallContext {
+            tool_use_id: Some("u2".into()),
+            max_response_bytes: Some(9),
+            ..Default::default()
+        };
+        fake.call_tool("e", "t", "a", serde_json::json!({}), None, &c1)
+            .await
+            .unwrap();
+        fake.call_tool_with_meta("e", "t", "a", serde_json::json!({}), None, &c2)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.contexts(),
+            vec![("a".to_string(), c1), ("a".to_string(), c2)]
+        );
     }
 }

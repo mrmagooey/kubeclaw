@@ -485,6 +485,7 @@ async fn run_one_tool_call(
     name: &str,
     arguments: serde_json::Value,
     meta: tools::CallMeta,
+    tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
 ) -> anyhow::Result<serde_json::Value> {
@@ -790,6 +791,14 @@ async fn run_one_tool_call(
             // call, matching the Job path's behaviour above. Fail open per
             // architecture §7.2: a capability outage must not fail the turn.
             let epoch = deps.health.epoch(&capability.name);
+            let call_ctx = CallContext {
+                turn_id: Some(ctx.turn_id.0.clone()),
+                tool_use_id: Some(tool_use_id.to_string()),
+                max_response_bytes: Some(context::response_budget_bytes(
+                    deps.context_window_tokens,
+                    meta.group_size,
+                )),
+            };
             let called = deps
                 .capabilities
                 .call_tool_with_meta(
@@ -798,7 +807,7 @@ async fn run_one_tool_call(
                     raw_tool_name,
                     arguments,
                     delegation.as_deref(),
-                    &CallContext::default(),
+                    &call_ctx,
                 )
                 .await;
             // Spec 9.1 site 2: a response (even `isError: true`) is a success signal; user-specific errors are ignored.
@@ -821,6 +830,7 @@ async fn run_one_tool_call(
                         outcome.meta.as_ref(),
                     )
                     .await;
+                    apply_truncation_marker(&mut value, outcome.meta.as_ref());
                     Ok(value)
                 }
                 Err(e) => {
@@ -832,6 +842,24 @@ async fn run_one_tool_call(
                 }
             }
         }
+    }
+}
+
+/// A SUCCESSFUL result the capability reports truncated (`_meta["kubeclaw/truncated"]`) gets one appended
+/// text block saying so; an error result, a malformed marker or non-array `content` is left untouched.
+fn apply_truncation_marker(value: &mut serde_json::Value, meta: Option<&serde_json::Value>) {
+    if value["isError"] != serde_json::Value::Bool(false) {
+        return;
+    }
+    let Some(omitted) = meta.and_then(crate::capability::truncation_omitted_bytes) else {
+        return;
+    };
+    // `get_mut`, not `value["content"]`: indexing a missing key inserts a null.
+    if let Some(content) = value.get_mut("content").and_then(|c| c.as_array_mut()) {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": crate::capability::truncation_text(omitted),
+        }));
     }
 }
 
@@ -1582,6 +1610,7 @@ async fn run_turn_body(
                 name,
                 arguments.clone(),
                 meta,
+                id,
                 &owned_blobs,
                 &resolved,
             )
@@ -2437,6 +2466,71 @@ mod wire_error_tests {
         let mapped = map_attachment_append_error(other);
         assert_eq!(mapped.to_string(), other_text);
         assert!(mapped.downcast_ref::<AttachmentGone>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod truncation_marker_tests {
+    use super::apply_truncation_marker;
+    use serde_json::json;
+
+    fn meta(v: serde_json::Value) -> serde_json::Value {
+        json!({ "kubeclaw/truncated": v })
+    }
+    fn ok() -> serde_json::Value {
+        json!({"content": [{"type": "text", "text": "abc"}], "isError": false})
+    }
+
+    #[test]
+    fn a_valid_marker_appends_exactly_one_block() {
+        let mut v = ok();
+        apply_truncation_marker(&mut v, Some(&meta(json!({"omitted_bytes": 123}))));
+        assert_eq!(
+            v["content"],
+            json!([
+                {"type": "text", "text": "abc"},
+                {"type": "text", "text": "[output truncated by the capability: 123 bytes omitted]"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_marker_next_to_a_task_handle_still_appends() {
+        let mut v = ok();
+        let m = json!({"kubeclaw/task": {"id": "x"}, "kubeclaw/truncated": {"omitted_bytes": 1}});
+        apply_truncation_marker(&mut v, Some(&m));
+        assert_eq!(v["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn everything_else_leaves_the_value_unchanged() {
+        let valid = meta(json!({"omitted_bytes": 123}));
+        let mut err = json!({"content": [], "isError": true});
+        apply_truncation_marker(&mut err, Some(&valid));
+        assert_eq!(err, json!({"content": [], "isError": true}));
+
+        for bad in [
+            meta(json!({"omitted_bytes": -1})),
+            meta(json!(5)),
+            json!({}),
+        ] {
+            let mut v = ok();
+            apply_truncation_marker(&mut v, Some(&bad));
+            assert_eq!(v, ok());
+        }
+        let mut v = ok();
+        apply_truncation_marker(&mut v, None);
+        assert_eq!(v, ok());
+
+        for content in [json!("str"), serde_json::Value::Null] {
+            let mut v = json!({"content": content, "isError": false});
+            let before = v.clone();
+            apply_truncation_marker(&mut v, Some(&valid));
+            assert_eq!(v, before);
+        }
+        let mut v = json!({"isError": false});
+        apply_truncation_marker(&mut v, Some(&valid));
+        assert_eq!(v, json!({"isError": false}));
     }
 }
 

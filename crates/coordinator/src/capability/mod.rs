@@ -195,10 +195,10 @@ impl CallContext {
     /// The `params._meta` object, or `None` when no key applies.
     pub fn meta(&self) -> Option<serde_json::Value> {
         let mut m = serde_json::Map::new();
-        if let Some(v) = &self.turn_id {
+        if let Some(v) = self.turn_id.as_ref().filter(|v| !v.is_empty()) {
             m.insert(META_TURN_ID.into(), serde_json::Value::String(v.clone()));
         }
-        if let Some(v) = &self.tool_use_id {
+        if let Some(v) = self.tool_use_id.as_ref().filter(|v| !v.is_empty()) {
             m.insert(
                 META_TOOL_USE_ID.into(),
                 serde_json::Value::String(v.clone()),
@@ -209,6 +209,21 @@ impl CallContext {
         }
         (!m.is_empty()).then_some(serde_json::Value::Object(m))
     }
+}
+
+/// `Some(N)` iff `meta[META_TRUNCATED]` is an object whose `omitted_bytes` is a non-negative integer.
+pub fn truncation_omitted_bytes(meta: &serde_json::Value) -> Option<u64> {
+    let t = meta.get(META_TRUNCATED)?;
+    let n = t.get("omitted_bytes").and_then(serde_json::Value::as_u64);
+    if n.is_none() {
+        tracing::debug!(value = %t, "malformed {META_TRUNCATED} marker ignored");
+    }
+    n
+}
+
+/// The line appended to a result a capability reports it truncated.
+pub fn truncation_text(omitted: u64) -> String {
+    format!("[output truncated by the capability: {omitted} bytes omitted]")
 }
 
 #[async_trait]
@@ -326,6 +341,49 @@ mod tests {
             serde_json::json!({"kubeclaw/turn_id": "t1"})
         );
         assert_eq!(CallContext::default().meta(), None);
+        let empty = CallContext {
+            turn_id: Some(String::new()),
+            tool_use_id: Some(String::new()),
+            max_response_bytes: Some(5),
+        };
+        assert_eq!(
+            empty.meta().unwrap(),
+            serde_json::json!({"kubeclaw/max_response_bytes": 5}),
+            "empty ids are omitted, never sent as empty"
+        );
+        let only_empty = CallContext {
+            turn_id: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(only_empty.meta(), None);
+    }
+
+    #[test]
+    fn truncation_omitted_bytes_accepts_only_a_non_negative_integer() {
+        let m = |v: serde_json::Value| serde_json::json!({ "kubeclaw/truncated": v });
+        assert_eq!(
+            truncation_omitted_bytes(&m(serde_json::json!({"omitted_bytes": 123}))),
+            Some(123)
+        );
+        assert_eq!(
+            truncation_omitted_bytes(&m(serde_json::json!({"omitted_bytes": 0}))),
+            Some(0)
+        );
+        for bad in [
+            m(serde_json::json!({"omitted_bytes": -1})),
+            m(serde_json::json!({"omitted_bytes": 1.5})),
+            m(serde_json::json!({"omitted_bytes": "7"})),
+            m(serde_json::json!({})),
+            m(serde_json::json!(5)),
+            m(serde_json::Value::Null),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(truncation_omitted_bytes(&bad), None, "{bad}");
+        }
+        assert_eq!(
+            truncation_text(123),
+            "[output truncated by the capability: 123 bytes omitted]"
+        );
     }
 
     #[test]
