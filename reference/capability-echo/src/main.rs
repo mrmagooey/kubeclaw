@@ -6,6 +6,10 @@
 //!   - `kubeclaw/on_turn_pre` — a reserved hook, proving the hook path AND
 //!     that it is hidden from the model (the coordinator strips every
 //!     `kubeclaw/`-prefixed name out of what it shows the LLM, per spec S6).
+//!   - `kubeclaw/on_principal_{disabled,enabled,erased}` — the principal-lifecycle
+//!     hooks (forgejo #99). They need a `purpose = "lifecycle"` token, and such a
+//!     token is refused everywhere else. Each delivery is recorded in memory.
+//!   - `lifecycle_events` — a model-visible tool returning that record as JSON text.
 //!
 //! Genuinely verifies the identity token on every call against the
 //! broker's published verify-only key set (`GET /keys`), never mocked: a
@@ -27,6 +31,51 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::RwLock;
+
+/// Forgejo #99: the three principal-lifecycle hooks this vehicle serves, and the in-memory list of what it was told (for the e2e
+/// test, which reads it back through the `lifecycle_events` tool). A static, not an `AppState` field: that struct is built as a
+/// literal in several tests.
+const LIFECYCLE_HOOKS: [&str; 3] = [
+    "kubeclaw/on_principal_disabled",
+    "kubeclaw/on_principal_enabled",
+    "kubeclaw/on_principal_erased",
+];
+static LIFECYCLE_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// The fence section 5m asks a capability to build, because `verify_identity` accepts ANY purpose: the lifecycle hooks need
+/// `purpose = "lifecycle"`, and a lifecycle token is good for nothing else. `Some(reason)` = refuse the call.
+fn lifecycle_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
+    let is_hook = LIFECYCLE_HOOKS.contains(&tool);
+    let is_lifecycle = purpose == Some(kubeclaw_broker::LIFECYCLE_PURPOSE);
+    match (is_hook, is_lifecycle) {
+        (true, false) => Some("lifecycle hooks require a lifecycle token"),
+        (false, true) => Some("a lifecycle token may only call the lifecycle hooks"),
+        _ => None,
+    }
+}
+
+/// Appends `{event, principal, event_id}` and acknowledges; a malformed call is an `isError` result (so the coordinator retries).
+fn record_lifecycle(log: &Mutex<Vec<Value>>, arguments: &Value) -> Value {
+    let field = |k: &str| arguments.get(k).and_then(Value::as_str);
+    let (Some(principal), Some(event), Some(event_id)) =
+        (field("principal"), field("event"), field("event_id"))
+    else {
+        return error_result("lifecycle call needs string principal, event and event_id".into());
+    };
+    if !["disabled", "enabled", "erased"].contains(&event) {
+        return error_result(format!("unknown lifecycle event {event:?}"));
+    }
+    log.lock()
+        .unwrap()
+        .push(json!({"event": event, "principal": principal, "event_id": event_id}));
+    json!({"content": [{"type": "text", "text": "ok"}], "isError": false})
+}
+
+/// The recorded list as JSON text.
+fn lifecycle_events_result(log: &Mutex<Vec<Value>>) -> Value {
+    let list = Value::Array(log.lock().unwrap().clone());
+    json!({"content": [{"type": "text", "text": list.to_string()}], "isError": false})
+}
 
 /// Fixed context `kubeclaw/on_turn_pre` returns. This reference capability
 /// proves the hook PATH runs end to end -- M2b ships no RAG capability
@@ -321,6 +370,26 @@ fn tools_list_result() -> Value {
             {
                 "name": "kubeclaw/on_attachment",
                 "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Never offered to the model as a callable tool.",
+                "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "kubeclaw/on_principal_disabled",
+                "description": "Reserved hook (forgejo #99): a principal was disabled. Needs a lifecycle token. Never offered to the model.",
+                "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "kubeclaw/on_principal_enabled",
+                "description": "Reserved hook (forgejo #99): a principal was re-enabled. Needs a lifecycle token. Never offered to the model.",
+                "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "kubeclaw/on_principal_erased",
+                "description": "Reserved hook (forgejo #99): a principal was erased. Needs a lifecycle token. Never offered to the model.",
+                "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "lifecycle_events",
+                "description": "Returns, as JSON text, the principal-lifecycle events this vehicle was told about ([{event, principal, event_id}]), for tests.",
                 "inputSchema": {"type": "object"}
             }
         ]
@@ -672,6 +741,27 @@ async fn mcp_handler(
         );
     }
 
+    if method == "tools/call" {
+        if let Some(why) = lifecycle_fence(tool, claims.purpose.as_deref()) {
+            return reply(StatusCode::OK, None, jsonrpc_error(id, why));
+        }
+        if LIFECYCLE_HOOKS.contains(&tool) {
+            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            return reply(
+                StatusCode::OK,
+                None,
+                jsonrpc_result(id, record_lifecycle(&LIFECYCLE_LOG, &arguments)),
+            );
+        }
+        if tool == "lifecycle_events" {
+            return reply(
+                StatusCode::OK,
+                None,
+                jsonrpc_result(id, lifecycle_events_result(&LIFECYCLE_LOG)),
+            );
+        }
+    }
+
     if method == "tools/call" && (tool == "embed" || tool == "chat") {
         let delegation = headers
             .get("x-kubeclaw-delegation")
@@ -804,7 +894,10 @@ mod tests {
     #[test]
     fn tools_list_is_paginated_and_the_pages_add_up_to_every_tool() {
         let total = tools_list_result()["tools"].as_array().unwrap().len();
-        assert!(total > TOOLS_PAGE_SIZE, "the vehicle must need more than one page");
+        assert!(
+            total > TOOLS_PAGE_SIZE,
+            "the vehicle must need more than one page"
+        );
         let mut got = Vec::new();
         let mut params = json!({});
         let mut pages = 0;
@@ -1525,8 +1618,12 @@ mod tests {
 
     #[test]
     fn echo_meta_without_request_meta_renders_an_empty_object() {
-        let r = handle_tools_call(&json!({"name": "echo_meta", "arguments": {}}), "p", &json!({}))
-            .unwrap();
+        let r = handle_tools_call(
+            &json!({"name": "echo_meta", "arguments": {}}),
+            "p",
+            &json!({}),
+        )
+        .unwrap();
         assert_eq!(r["content"][0]["text"], "{}");
     }
 
@@ -1780,5 +1877,128 @@ mod tests {
         // Control: a recent one is still there.
         let last = s.open();
         assert!(s.mark_initialized(&last) && s.is_initialized(&last));
+    }
+
+    #[test]
+    fn tools_list_has_the_three_lifecycle_hooks_and_the_events_tool() {
+        let names: Vec<String> = tools_list_result()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for n in LIFECYCLE_HOOKS {
+            assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
+        }
+        assert!(names.iter().any(|x| x == "lifecycle_events"));
+        assert_eq!(
+            LIFECYCLE_HOOKS,
+            [
+                "kubeclaw/on_principal_disabled",
+                "kubeclaw/on_principal_enabled",
+                "kubeclaw/on_principal_erased"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lifecycle_token_is_refused_on_every_other_tool() {
+        for tool in [
+            "echo",
+            "whoami",
+            "lifecycle_events",
+            "kubeclaw/on_turn_pre",
+            "no-such-tool",
+        ] {
+            assert!(
+                lifecycle_fence(tool, Some("lifecycle")).is_some(),
+                "a lifecycle token must not reach {tool}"
+            );
+        }
+        for hook in LIFECYCLE_HOOKS {
+            assert_eq!(
+                lifecycle_fence(hook, Some("lifecycle")),
+                None,
+                "positive control: {hook}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_lifecycle_token_is_refused_on_a_lifecycle_hook() {
+        for hook in LIFECYCLE_HOOKS {
+            for purpose in [None, Some("probe"), Some("other")] {
+                assert!(
+                    lifecycle_fence(hook, purpose).is_some(),
+                    "{hook} with purpose {purpose:?}"
+                );
+            }
+        }
+        for purpose in [None, Some("probe")] {
+            assert_eq!(
+                lifecycle_fence("echo", purpose),
+                None,
+                "positive control: ordinary tools stay open"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fence_reads_the_purpose_of_a_really_minted_token() {
+        let ring = KeyRing::generate("k1");
+        let vonly = ring.verifying_only();
+        let life = ring
+            .mint_lifecycle_identity("echo", Duration::from_secs(60))
+            .unwrap();
+        let normal = ring
+            .mint_identity("p", "c", "r", "echo", Duration::from_secs(60))
+            .unwrap();
+        let life = vonly.verify_identity(&life, "echo").unwrap();
+        let normal = vonly.verify_identity(&normal, "echo").unwrap();
+        assert_eq!(
+            lifecycle_fence("kubeclaw/on_principal_erased", life.purpose.as_deref()),
+            None
+        );
+        assert!(lifecycle_fence("echo", life.purpose.as_deref()).is_some());
+        assert!(
+            lifecycle_fence("kubeclaw/on_principal_erased", normal.purpose.as_deref()).is_some()
+        );
+    }
+
+    #[test]
+    fn a_hook_call_is_recorded_and_lifecycle_events_returns_the_list_as_json_text() {
+        let log = Mutex::new(Vec::new());
+        let args = json!({"principal": "p-1", "event": "disabled", "event_id": "e-1", "occurred_at": "2027-01-01T00:00:00Z"});
+        let r = record_lifecycle(&log, &args);
+        assert_eq!(r["isError"], false);
+        record_lifecycle(
+            &log,
+            &json!({"principal": "p-1", "event": "erased", "event_id": "e-2"}),
+        );
+        let out = lifecycle_events_result(&log);
+        assert_eq!(out["isError"], false);
+        let listed: Vec<Value> =
+            serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                json!({"event": "disabled", "principal": "p-1", "event_id": "e-1"}),
+                json!({"event": "erased", "principal": "p-1", "event_id": "e-2"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_hook_call_is_an_error_result_and_records_nothing() {
+        let log = Mutex::new(Vec::new());
+        for bad in [
+            json!({}),
+            json!({"principal": "p", "event": "deleted", "event_id": "e"}),
+            json!({"principal": 7, "event": "disabled", "event_id": "e"}),
+            json!({"principal": "p", "event": "disabled"}),
+        ] {
+            assert_eq!(record_lifecycle(&log, &bad)["isError"], true, "{bad}");
+        }
+        assert!(log.lock().unwrap().is_empty());
     }
 }
