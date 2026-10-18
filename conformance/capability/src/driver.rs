@@ -73,6 +73,7 @@ pub struct Driver {
     url: String,
     next_id: AtomicU64,
     redirects: Mutex<Vec<String>>,
+    requests: AtomicU64,
 }
 
 impl Driver {
@@ -86,11 +87,16 @@ impl Driver {
             url: url.to_string(),
             next_id: AtomicU64::new(1),
             redirects: Mutex::new(Vec::new()),
+            requests: AtomicU64::new(0),
         }
     }
 
     pub fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn request_count(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
     }
 
     pub fn redirects(&self) -> Vec<String> {
@@ -104,6 +110,7 @@ impl Driver {
         token: Option<&str>,
         session: Option<&str>,
     ) -> Result<Reply, String> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }

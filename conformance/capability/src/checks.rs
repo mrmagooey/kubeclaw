@@ -71,6 +71,19 @@ pub fn classify_rejection(status: u16, rpc: &Result<Rpc, String>) -> Result<Stri
     }
 }
 
+/// Plain-text description of a failed initialize (status + message).
+fn describe_init(o: &crate::driver::Opened) -> String {
+    match &o.init_rpc {
+        Ok(Rpc::Error(e)) => format!("HTTP {}: JSON-RPC error {e}", o.init.status),
+        Ok(Rpc::Result(_)) => format!("HTTP {}: ok", o.init.status),
+        Err(e) => e.clone(),
+    }
+}
+
+fn trunc(s: &str) -> String {
+    s.chars().take(200).collect()
+}
+
 fn meta() -> Value {
     json!({
         "kubeclaw/turn_id": "conformance-turn",
@@ -173,10 +186,11 @@ impl Ctx {
             return skip("C2", "initialize returned no result");
         }
         match o.initialized {
-            Ok(r) if r.status < 500 => pass(
+            Ok(r) if (400..500).contains(&r.status) => pass(
                 "C2",
-                format!("HTTP {} (a refusal is tolerated, a crash is not)", r.status),
+                format!("HTTP {}: refused; the coordinator tolerates this, but later tools/* calls may fail if the capability requires the notification", r.status),
             ),
+            Ok(r) if r.status < 500 => pass("C2", format!("HTTP {}", r.status)),
             Ok(r) => fail(
                 "C2",
                 format!("HTTP {}: notification crashed the server", r.status),
@@ -223,7 +237,10 @@ impl Ctx {
         let token = self.valid().map_err(|e| fail(id, e))?;
         let o = self.driver.open(&token).await.map_err(|e| fail(id, e))?;
         if !matches!(o.init_rpc, Ok(Rpc::Result(_))) {
-            return Err(fail(id, format!("initialize failed: {:?}", o.init_rpc)));
+            return Err(fail(
+                id,
+                format!("initialize failed: {}", describe_init(&o)),
+            ));
         }
         Ok((token, o.session))
     }
@@ -240,8 +257,18 @@ impl Ctx {
                 "C4",
                 format!("HTTP {}: an unknown tool must answer 200 with an error (health probe relies on it)", reply.status),
             ),
-            Ok((_, Ok(Rpc::Error(_)))) => pass("C4", "JSON-RPC error"),
-            Ok((_, Ok(Rpc::Result(r)))) if r["isError"] == true => pass("C4", "result with isError:true"),
+            Ok((_, Ok(Rpc::Error(e)))) => pass(
+                "C4",
+                format!(
+                    "JSON-RPC error {} {}",
+                    e["code"],
+                    trunc(e["message"].as_str().unwrap_or(""))
+                ),
+            ),
+            Ok((_, Ok(Rpc::Result(r)))) if r["isError"] == true => pass(
+                "C4",
+                format!("result with isError:true: {}", trunc(&r["content"].to_string())),
+            ),
             Ok((_, Ok(Rpc::Result(_)))) => fail("C4", "unknown tool succeeded"),
             Ok((_, Err(e))) => fail("C4", e),
         }
@@ -286,6 +313,8 @@ impl Ctx {
         &self,
         id: &'static str,
         token: Result<Option<String>, String>,
+        pass_note: &str,
+        fail_note: &str,
     ) -> CheckResult {
         let token = match token {
             Ok(t) => t,
@@ -294,25 +323,25 @@ impl Ctx {
         match self.driver.initialize(token.as_deref()).await {
             Err(e) => fail(id, e),
             Ok((reply, rpc)) => match classify_rejection(reply.status, &rpc) {
-                Ok(d) => pass(id, d),
-                Err(d) => fail(id, d),
+                Ok(d) => pass(id, format!("{d}{pass_note}")),
+                Err(d) => fail(id, format!("{d}{fail_note}")),
             },
         }
     }
 
     pub async fn c6(&self) -> CheckResult {
-        self.expect_rejection("C6", Ok(None)).await
+        self.expect_rejection("C6", Ok(None), "", "").await
     }
 
     pub async fn c7(&self) -> CheckResult {
         let t = forged_token(&active_kid(&self.ring), &self.audience).map(Some);
-        self.expect_rejection("C7", t.map_err(|e| e.to_string()))
+        self.expect_rejection("C7", t.map_err(|e| e.to_string()), "", "")
             .await
     }
 
     pub async fn c8(&self) -> CheckResult {
         let t = identity_token(&self.ring, "kubeclaw-conformance-other-audience").map(Some);
-        self.expect_rejection("C8", t.map_err(|e| e.to_string()))
+        self.expect_rejection("C8", t.map_err(|e| e.to_string()), "", "")
             .await
     }
 
@@ -322,12 +351,19 @@ impl Ctx {
             Err(e) => return fail("C9", format!("minting token: {e}")),
         };
         tokio::time::sleep(Duration::from_millis(2100)).await;
-        self.expect_rejection("C9", Ok(Some(t))).await
+        self.expect_rejection(
+            "C9",
+            Ok(Some(t)),
+            "",
+            "; the token expired 1 s before this request. The coordinator's verifier allows no clock-skew leeway; a verifier with leeway (e.g. jsonwebtoken's default 60 s) would accept it",
+        )
+        .await
     }
 
     pub async fn c10(&self) -> CheckResult {
         let t = broker_typ_token(&self.ring).map(Some);
-        self.expect_rejection("C10", t.map_err(|e| e.to_string()))
+        let note = "; the token is a broker-typ token with no `aud` claim, so the rejection may come from the audience check rather than the type check";
+        self.expect_rejection("C10", t.map_err(|e| e.to_string()), note, note)
             .await
     }
 
@@ -367,18 +403,30 @@ impl Ctx {
             Ok(t) => t,
             Err(e) => return fail("C12", e),
         };
-        match self.driver.open(&token).await {
-            Err(e) => fail("C12", e),
-            Ok(o) => match o.init_rpc {
-                Ok(Rpc::Result(_)) => {
-                    pass("C12", "capability refreshed its keys on the unknown kid")
-                }
-                other => fail(
-                    "C12",
-                    format!("token signed by the rotated key was refused: {other:?}"),
-                ),
-            },
+        let mut last = String::new();
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            match self.driver.open(&token).await {
+                Err(e) => last = e,
+                Ok(o) => match o.init_rpc {
+                    Ok(Rpc::Result(_)) => {
+                        return pass(
+                            "C12",
+                            format!(
+                            "capability refreshed its keys on the unknown kid (attempt {attempt})"
+                        ),
+                        )
+                    }
+                    _ => last = describe_init(&o),
+                },
+            }
         }
+        fail(
+            "C12",
+            format!("token signed by the rotated key was refused after 3 attempts ({last}); the capability may rate-limit key refreshes (refresh cooldown) after the bad tokens of C7-C10"),
+        )
     }
 
     pub async fn c13(&self) -> CheckResult {
@@ -406,7 +454,10 @@ impl Ctx {
     pub fn c14(&self) -> CheckResult {
         let r = self.driver.redirects();
         if r.is_empty() {
-            pass("C14", "no 3xx seen")
+            pass(
+                "C14",
+                format!("no 3xx seen in {} requests", self.driver.request_count()),
+            )
         } else {
             fail("C14", format!("redirects seen: {}", r.join("; ")))
         }
@@ -439,6 +490,7 @@ mod tests {
         unknown: Unknown,
         call_result: Value,
         redirect_list: bool,
+        init_reject: Arc<Mutex<usize>>,
         log: Arc<Mutex<Vec<Value>>>,
     }
 
@@ -454,6 +506,7 @@ mod tests {
                 unknown: Unknown::RpcErr,
                 call_result: json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
                 redirect_list: false,
+                init_reject: Default::default(),
                 log: Default::default(),
             }
         }
@@ -495,6 +548,16 @@ mod tests {
                     }
                 };
                 match method {
+                    "initialize"
+                        if {
+                            let mut n = f.init_reject.lock().unwrap();
+                            let r = *n > 0;
+                            *n = n.saturating_sub(1);
+                            r
+                        } =>
+                    {
+                        (401, vec![], "denied".into())
+                    }
                     "initialize" => {
                         reply(json!({"result":{"protocolVersion":"2025-06-18","capabilities":{}}}))
                     }
@@ -743,6 +806,72 @@ mod tests {
         f.call_result = json!({"content":[],"isError":"x"});
         assert_eq!(f.ctx(tool).await.c5().await.status, Status::Fail);
         assert_eq!(Fake::new().ctx(None).await.c5().await.status, Status::Skip);
+    }
+
+    #[tokio::test]
+    async fn detail_improvements() {
+        let f = Fake::new();
+        let r = f.ctx(None).await.c4().await;
+        assert!(
+            r.detail.contains("-32602") && r.detail.contains("unknown"),
+            "{}",
+            r.detail
+        );
+        let mut g = Fake::new();
+        g.notif = 404;
+        let r = g.ctx(None).await.c2().await;
+        assert!(r.detail.contains("tools/*"), "{}", r.detail);
+        let c = f.ctx(None).await;
+        // accept-anything fake: C10 fails and the detail explains the aud caveat.
+        let r = c.c10().await;
+        assert_eq!(r.status, Status::Fail);
+        assert!(r.detail.contains("no `aud` claim"), "{}", r.detail);
+        c.c3().await;
+        let r = c.c14();
+        assert!(
+            r.detail.contains("requests") && !r.detail.contains(" 0 requests"),
+            "{}",
+            r.detail
+        );
+        // a failed initialize in session() is plain text, not Debug output.
+        let mut h = Fake::new();
+        h.init_reject = Arc::new(Mutex::new(1));
+        let r = h.ctx(None).await.c3().await;
+        assert_eq!(r.status, Status::Fail);
+        assert!(
+            r.detail.contains("HTTP 401") && !r.detail.contains("Err("),
+            "{}",
+            r.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn c9_fail_detail_mentions_leeway() {
+        let r = Fake::new().ctx(None).await.c9().await;
+        assert_eq!(r.status, Status::Fail);
+        assert!(r.detail.contains("leeway"), "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn c12_retries_after_cooldown() {
+        let mut f = Fake::new();
+        f.init_reject = Arc::new(Mutex::new(1));
+        let mut c = f.ctx(None).await;
+        c.serve_keys = true;
+        let r = c.c12().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+        assert!(r.detail.contains("attempt 2"), "{}", r.detail);
+
+        f.init_reject = Arc::new(Mutex::new(10));
+        let mut c = f.ctx(None).await;
+        c.serve_keys = true;
+        let r = c.c12().await;
+        assert_eq!(r.status, Status::Fail);
+        assert!(
+            r.detail.contains("3 attempts") && r.detail.contains("cooldown"),
+            "{}",
+            r.detail
+        );
     }
 
     #[tokio::test]
