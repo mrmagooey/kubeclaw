@@ -1201,11 +1201,68 @@ These are limits of the contract, recorded so you design around them instead of 
   every user of the capability uses the same upstream account. Per-user credentials for capabilities are a recorded non-goal
   (`docs/specs/2026-10-10-v2-secret-backends.md` section 1.2). Per-user upstream tokens exist only for registry tools, through
   `user_services` (`docs/tool-author-guide.md`).
+  The same holds when you front an existing MCP server with an auth sidecar ([section 5k](#5k-fronting-an-unmodified-mcp-server)).
 - **There is no principal-lifecycle signal.** No hook or event tells a capability that a user was disabled or erased. If you keep
   per-user data (memory, an index, a workspace database), give it your own retention policy, for example a time limit or a periodic
   reconcile against the users you still serve. What KubeClaw does on `kubeclaw-admin user erase` is limited to its own data:
   conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"). A disabled user's next turn is
   refused, so new calls stop (a token already minted for an in-flight turn still reaches you until it expires), but your stored data stays.
+
+## 5k. Fronting an unmodified MCP server
+
+The coordinator puts KubeClaw's identity token in `Authorization`. An existing MCP server (one you did not write and will not
+patch) wants its own credential in that same header, so it rejects the token or, worse, reads it as something else. You cannot
+share the header. The answer is a small auth sidecar in the capability pod: the coordinator talks to the sidecar, the sidecar
+talks to the server.
+
+```
+coordinator --Authorization: Bearer <KubeClaw identity token>--> sidecar :8080
+            --Authorization: Bearer <upstream credential>-----> 127.0.0.1 upstream MCP server
+```
+
+**What the sidecar must do**
+
+- **Verify the identity token** exactly as in [section 5b](#5b-verifying-the-identity-token), with `aud` equal to the name the
+  capability is registered under. Fail closed: 401 for a missing or invalid token (this includes the moments before it has
+  loaded KubeClaw's keys), and 503 when its upstream credential is unavailable. Never forward a request without a credential.
+- **Replace `Authorization`** with the upstream credential. It forwards only `Accept`, `Content-Type`, `Mcp-Session-Id`,
+  `MCP-Protocol-Version` and `Last-Event-ID`. Everything else is dropped, so no `x-kubeclaw-*` header reaches the
+  upstream, including `x-kubeclaw-delegation`, which carries the user's delegation token. Do not pass headers through by default.
+- **Stream responses.** MCP servers answer with `text/event-stream`; buffering the body breaks them.
+- **Serve an unauthenticated `/healthz`** for the pod's readiness probe. The coordinator's own health probes
+  ([section 5h, "Health probes"](#health-probes)) are ordinary calls and pass through the sidecar like any other, so the sidecar
+  must verify the probe token (`sub` = `kubeclaw-probe`) and the upstream must answer `initialize` and `tools/list` cheaply.
+
+**The network.** The capability's Service targets the sidecar's port only. The upstream binds `127.0.0.1` inside the pod, so
+nothing else can reach it, and nothing can reach it without passing the sidecar. Whatever the upstream itself dials out to (its
+own API, its database) is an egress rule you add to `deploy/reference/capability-namespace-networkpolicy.yaml` in the slot
+where "the chart adds its OWN" egress; that file allows only the broker and DNS out by default. The upstream reads its
+credential in whatever way it already does (an environment variable, its own config file). The sidecar needs its own copy, as a
+file it re-reads, so mount the same Secret into both containers.
+
+**One shared upstream account.** The sidecar holds one credential, so every KubeClaw user of the capability acts as that
+one account. The upstream cannot tell users apart, and anything the account can see is visible to every user who is granted
+the capability. Do not front a per-user service this way where that would cross a data boundary (a personal mailbox, a private
+drive, one customer's tenant). Per-user upstream credentials are not supported (forgejo #118); see also
+[section 5j](#5j-what-kubeclaw-does-not-do-for-you).
+
+**Behaviour of the reference sidecar**
+
+| Situation | Result |
+|---|---|
+| Missing or invalid identity token, or keys not loaded yet | 401 |
+| Upstream credential file missing, empty or invalid | 503, body `upstream credential unavailable` |
+| Upstream unreachable | 502 |
+| Request body over 4 MiB | 413 (the body is read only after authentication) |
+
+`PROXY_TIMEOUT_SECS` (default 30) is a connect timeout plus the longest idle gap allowed between response chunks. It is not a
+limit on the total time of a stream. A failed verification refreshes KubeClaw's keys at most once per 10 s. Redirects from the
+upstream are never followed. Only `Content-Type` and `Mcp-Session-Id` are copied back from the upstream's response.
+
+**Reference.** `reference/capability-auth-proxy` holds two binaries. `capability-auth-proxy` is the sidecar. `fake-upstream-mcp`
+is a test fixture that stands in for an upstream in tests; it is not a server to deploy. The end-to-end test is
+`e2e/tests/capability_auth_proxy.rs`. Its upstream is a stand-in on localhost with no backend, so it does not exercise the
+upstream egress rule above; check that rule in your own cluster.
 
 ## 6. What to expect
 
