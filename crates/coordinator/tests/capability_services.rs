@@ -88,6 +88,7 @@ async fn world_with(credentials: &[&str], broker_origin: &str) -> W {
             image: format!("registry.example/ext@sha256:{}", "0".repeat(64)),
             endpoint: format!("http://ext.{NS}.svc.cluster.local:8080/mcp"),
             credentials: credentials.iter().map(|s| s.to_string()).collect(),
+            user_credentials: Vec::new(),
             hooks: vec![],
             uses: Uses::default(),
             identity_claims: None,

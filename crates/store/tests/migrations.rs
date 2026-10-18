@@ -2820,3 +2820,32 @@ async fn migration_0045_adds_a_nullable_owner_column_with_cascade_and_a_partial_
         .fetch_one(&pool).await.unwrap();
     assert!(def.contains("owner_principal IS NOT NULL"), "{def}");
 }
+
+#[tokio::test]
+async fn migration_0046_adds_the_capability_user_credentials_column_defaulting_to_empty() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (nullable, data_type, default): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT is_nullable, data_type, column_default FROM information_schema.columns \
+         WHERE table_name = 'capability_manifest' AND column_name = 'user_credentials'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((nullable.as_str(), data_type.as_str()), ("NO", "ARRAY"));
+    assert!(default.unwrap().contains("{}"));
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) VALUES ('old', 'i@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'http://x/mcp', '{}', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let got: Vec<String> =
+        sqlx::query_scalar("SELECT user_credentials FROM capability_manifest WHERE name = 'old'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        got.is_empty(),
+        "a pre-0046 style insert reads back as empty"
+    );
+}

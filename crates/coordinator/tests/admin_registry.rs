@@ -2578,3 +2578,72 @@ async fn put_returns_the_stored_manifest_for_tools_capabilities_and_channels() {
     assert_eq!(put["type"], "itemchan", "{text}");
     assert!(put.get("warnings").is_none());
 }
+
+#[tokio::test]
+async fn capability_user_credentials_are_validated_stored_and_round_trip_on_get() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |body: serde_json::Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let with = |names: Vec<String>| {
+        let mut v = capability_json("echo", &[]);
+        v["user_credentials"] = serde_json::json!(names);
+        v
+    };
+    let distinct = |n: usize| (0..n).map(|i| format!("svc-{i}")).collect::<Vec<_>>();
+
+    // 17 distinct names -> 400 naming the bound; nothing stored.
+    let r = put(with(distinct(17))).await;
+    assert_eq!(r.status(), 400);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("user_credentials") && body.contains("16"),
+        "{body}"
+    );
+    // An invalid name -> 400.
+    assert_eq!(put(with(vec!["Bad_Name".into()])).await.status(), 400);
+    // Not a string -> 400 (schema).
+    let mut bad = capability_json("echo", &[]);
+    bad["user_credentials"] = serde_json::json!([1]);
+    assert_eq!(put(bad).await.status(), 400);
+    // 16 distinct + repeats -> accepted (control), and the GET round-trips the field.
+    let mut names = distinct(16);
+    names.extend(["svc-0".to_string(), "svc-5".to_string()]);
+    assert_eq!(put(with(names.clone())).await.status(), 201);
+    let got: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["user_credentials"], serde_json::json!(names));
+    // A capability that declares none serialises without the member (byte-identical to before).
+    assert_eq!(put(capability_json("echo", &[])).await.status(), 200);
+    let got: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got.get("user_credentials").is_none(), "{got}");
+}

@@ -43,6 +43,7 @@ fn manifest(name: &str, ns: &str, sa: &str) -> CapabilityManifest {
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: format!("http://{name}.{ns}.svc.cluster.local:8080/mcp"),
         credentials: vec![],
+        user_credentials: Vec::new(),
         hooks: vec![],
         uses: Uses {
             llm: true,

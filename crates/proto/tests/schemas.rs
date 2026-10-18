@@ -1030,3 +1030,59 @@ fn every_credential_ref_arm_rejects_an_unknown_kind_and_cross_shaped_refs() {
         }
     }
 }
+
+fn cap_with(extra: serde_json::Value) -> serde_json::Value {
+    let mut v = json!({"name":"gh","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                       "endpoint":"http://gh:8080/mcp","credentials":[],"hooks":[]});
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    v
+}
+
+#[test]
+fn a_capability_manifest_may_declare_user_credentials() {
+    assert!(
+        validate(SchemaKind::ManifestCapability, &cap_with(json!({}))).is_ok(),
+        "absent is fine"
+    );
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credentials": []}))
+    )
+    .is_ok());
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credentials": ["github", "jira"]}))
+    )
+    .is_ok());
+    // Repeats and counts are the admin route's concern (it counts DISTINCT names), not the schema's.
+    let many: Vec<String> = (0..20).map(|_| "github".to_string()).collect();
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credentials": many}))
+    )
+    .is_ok());
+}
+
+#[test]
+fn user_credentials_must_be_an_array_of_strings_and_a_typo_is_refused() {
+    for bad in [
+        json!("github"),
+        json!({"a": 1}),
+        json!([1]),
+        json!([null]),
+        json!([["x"]]),
+    ] {
+        assert!(validate(
+            SchemaKind::ManifestCapability,
+            &cap_with(json!({"user_credentials": bad}))
+        )
+        .is_err());
+    }
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &cap_with(json!({"user_credential": ["github"]}))
+    )
+    .is_err());
+}

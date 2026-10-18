@@ -190,6 +190,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             image: format!("ghcr.io/kubeclaw/echo@sha256:{REAL_DIGEST}"),
             endpoint: "http://capability-echo:8080/mcp".to_string(),
             credentials: vec!["typo-cred".to_string()],
+            user_credentials: Vec::new(),
             hooks: vec![],
             identity_claims: None,
             workload: None,

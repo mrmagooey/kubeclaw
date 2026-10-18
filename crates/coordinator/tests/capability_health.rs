@@ -42,6 +42,7 @@ fn manifest(name: &str, endpoint: &str) -> CapabilityManifest {
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: endpoint.to_string(),
         credentials: vec![],
+        user_credentials: Vec::new(),
         hooks: vec![],
         uses: Default::default(),
         identity_claims: None,

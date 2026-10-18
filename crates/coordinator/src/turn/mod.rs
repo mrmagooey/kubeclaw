@@ -2623,6 +2623,7 @@ mod claims_site_tests {
             name: "echo".into(),
             endpoint: "http://echo:8080/mcp".into(),
             hooks: vec![],
+            user_credentials: vec![],
             uses: Default::default(),
             identity_claims: Some(
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
@@ -2659,6 +2660,7 @@ mod claims_site_tests {
             name: "rag".into(),
             endpoint: "http://rag:8080/mcp".into(),
             hooks: vec![],
+            user_credentials: vec![],
             uses: Default::default(),
             identity_claims: None,
         };

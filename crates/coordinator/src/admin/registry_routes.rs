@@ -365,6 +365,10 @@ fn validate_capability_manifest(
     if !claim_errs.is_empty() {
         return Err(claim_errs.join("; "));
     }
+    let uc_errs = validation::user_credentials_errors(&manifest.user_credentials);
+    if !uc_errs.is_empty() {
+        return Err(uc_errs.join("; "));
+    }
     let endpoint_errs = validation::endpoint_errors(&manifest.endpoint, manifest.workload.as_ref());
     if !endpoint_errs.is_empty() {
         return Err(endpoint_errs.join("; "));
@@ -390,7 +394,9 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         "admin registry put"
     );
     if let PutOutcome::Updated {
-        old_credentials, ..
+        old_credentials,
+        old_user_credentials,
+        ..
     } = outcome
     {
         if let Some((old, new)) =
@@ -400,6 +406,13 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
                 admin = %principal.0, kind = "capability", name = %m.name,
                 old_credentials = ?old, new_credentials = ?new,
                 "admin registry credential set changed"
+            );
+        }
+        if old_user_credentials != &m.user_credentials {
+            tracing::info!(
+                admin = %principal.0, kind = "capability", name = %m.name,
+                old_user_credentials = ?old_user_credentials, new_user_credentials = ?m.user_credentials,
+                "admin registry user credential set changed"
             );
         }
     }

@@ -14,14 +14,18 @@ pub struct CapabilityRow {
     pub name: String,
     pub endpoint: String,
     pub hooks: Vec<String>,
+    /// Operator `per_user` service template names this capability spends per user (forgejo #118); the names reaching
+    /// the `ToolSource::Capability` arm.
+    pub user_credentials: Vec<String>,
     pub uses: crate::registry::Uses,
     pub identity_claims: Option<crate::registry::IdentityClaimsDecl>,
 }
 
-/// (name, endpoint, hooks, uses, identity_claims)
+/// (name, endpoint, hooks, user_credentials, uses, identity_claims)
 type CapabilitySqlRow = (
     String,
     String,
+    Vec<String>,
     Vec<String>,
     serde_json::Value,
     Option<serde_json::Value>,
@@ -31,24 +35,27 @@ pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
     let rows: Vec<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, uses, identity_claims FROM capability_manifest",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims FROM capability_manifest",
     )
     .fetch_all(pool)
     .await?;
 
     Ok(rows
         .into_iter()
-        .map(|(name, endpoint, hooks, uses, identity_claims)| {
-            let uses = crate::registry::uses_from_db("capability", &name, uses);
-            let identity_claims =
-                crate::registry::identity_claims_from_db("capability", &name, identity_claims);
-            CapabilityRow {
-                name,
-                endpoint,
-                hooks,
-                uses,
-                identity_claims,
-            }
-        })
+        .map(
+            |(name, endpoint, hooks, user_credentials, uses, identity_claims)| {
+                let uses = crate::registry::uses_from_db("capability", &name, uses);
+                let identity_claims =
+                    crate::registry::identity_claims_from_db("capability", &name, identity_claims);
+                CapabilityRow {
+                    name,
+                    endpoint,
+                    hooks,
+                    user_credentials,
+                    uses,
+                    identity_claims,
+                }
+            },
+        )
         .collect())
 }

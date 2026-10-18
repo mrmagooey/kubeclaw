@@ -27,6 +27,7 @@ fn cap(name: &str, workload: Option<WorkloadDecl>) -> CapabilityManifest {
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: format!("http://{name}.acme.svc.cluster.local:8080/mcp"),
         credentials: vec![],
+        user_credentials: Vec::new(),
         hooks: vec![],
         uses: Default::default(),
         identity_claims: None,

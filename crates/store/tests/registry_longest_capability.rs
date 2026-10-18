@@ -6,6 +6,7 @@ fn cap(name: &str) -> CapabilityManifest {
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: format!("http://{name}:8080/mcp"),
         credentials: vec![],
+        user_credentials: Vec::new(),
         hooks: vec![],
         uses: Uses::default(),
         identity_claims: None,

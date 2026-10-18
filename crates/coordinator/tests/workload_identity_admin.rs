@@ -848,6 +848,7 @@ async fn a_stored_over_cap_manifest_loads_but_must_be_trimmed_on_re_put() {
             image: format!("registry.example/docs_index@sha256:{}", "0".repeat(64)),
             endpoint: "http://docs-index.acme-docs.svc.cluster.local:8080/mcp".into(),
             credentials: all.clone(),
+            user_credentials: Vec::new(),
             hooks: vec![],
             uses: Uses::default(),
             identity_claims: None,

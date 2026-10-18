@@ -88,6 +88,7 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
         outcome,
         PutOutcome::Updated {
             old_credentials: vec!["echo-passthrough".to_string()],
+            old_user_credentials: vec![],
             old_identity_claims: None,
             manifest_changed: true,
         }
@@ -112,6 +113,7 @@ fn a_capability(name: &str) -> CapabilityManifest {
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
         endpoint: "http://capability-echo:8080/mcp".to_string(),
         credentials: vec![],
+        user_credentials: Vec::new(),
         hooks: vec!["kubeclaw/on_turn_pre".to_string()],
         identity_claims: None,
         workload: None,
@@ -984,6 +986,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         image: format!("ex.com/claims_cap@sha256:{}", "0".repeat(64)),
         endpoint: "http://claims_cap:8080/mcp".into(),
         credentials: vec![],
+        user_credentials: Vec::new(),
         hooks: vec![],
         uses: Default::default(),
         identity_claims: Some(serde_json::from_value(serde_json::json!({"groups": true})).unwrap()),
@@ -1214,4 +1217,69 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn capability_user_credentials_round_trip_and_a_change_is_reported_and_resets_health() {
+    let (pool, _c) = test_pool().await;
+    let mut m = a_capability("ghcap");
+    assert_eq!(
+        put_capability(&pool, &m).await.unwrap(),
+        PutOutcome::Created
+    );
+    assert!(get_capability(&pool, "ghcap")
+        .await
+        .unwrap()
+        .unwrap()
+        .user_credentials
+        .is_empty());
+
+    m.user_credentials = vec!["github".into(), "jira".into()];
+    match put_capability(&pool, &m).await.unwrap() {
+        PutOutcome::Updated {
+            old_user_credentials,
+            manifest_changed,
+            ..
+        } => {
+            assert!(old_user_credentials.is_empty());
+            assert!(
+                manifest_changed,
+                "a user_credentials change IS a manifest change (resets health)"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        get_capability(&pool, "ghcap")
+            .await
+            .unwrap()
+            .unwrap()
+            .user_credentials,
+        vec!["github".to_string(), "jira".to_string()]
+    );
+    let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.name == "ghcap")
+            .unwrap()
+            .user_credentials,
+        vec!["github".to_string(), "jira".to_string()]
+    );
+    // Identical re-put: reported old set is the stored one, and nothing changed.
+    match put_capability(&pool, &m).await.unwrap() {
+        PutOutcome::Updated {
+            old_user_credentials,
+            manifest_changed,
+            ..
+        } => {
+            assert_eq!(
+                old_user_credentials,
+                vec!["github".to_string(), "jira".to_string()]
+            );
+            assert!(!manifest_changed);
+        }
+        other => panic!("{other:?}"),
+    }
 }

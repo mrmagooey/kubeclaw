@@ -200,6 +200,10 @@ pub struct CapabilityManifest {
     pub endpoint: String,
     #[serde(default)]
     pub credentials: Vec<String>,
+    /// Operator `per_user` service template names this capability spends PER USER (forgejo #118). Names are validated at
+    /// the admin route; they are resolved (and refused) per call, never at registration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_credentials: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
@@ -273,8 +277,10 @@ fn map_workload_taken(e: sqlx::Error) -> anyhow::Error {
     e.into()
 }
 
-/// `credentials, identity_claims, workload_namespace, workload_service_account` of the row `put_capability` replaces.
+/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account` of the row
+/// `put_capability` replaces.
 type ExistingCapability = (
+    Vec<String>,
     Vec<String>,
     Option<serde_json::Value>,
     Option<String>,
@@ -326,6 +332,8 @@ pub enum PutOutcome {
     Updated {
         old_credentials: Vec<String>,
         old_identity_claims: Option<IdentityClaimsDecl>,
+        /// Capability puts only; `put_tool` reports empty.
+        old_user_credentials: Vec<String>,
         /// Capability puts only: whether any manifest column differs from the stored row; `put_tool` always reports
         /// `true` (tools have no health and never read it).
         manifest_changed: bool,
@@ -414,6 +422,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
         Some((old_credentials, old_claims)) => PutOutcome::Updated {
             old_credentials,
             old_identity_claims: identity_claims_from_db("tool", &m.name, old_claims),
+            old_user_credentials: Vec::new(),
             manifest_changed: true,
         },
         None => PutOutcome::Created,
@@ -533,7 +542,7 @@ pub async fn put_capability_with_principal(
         .execute(&mut *tx)
         .await?;
     let existing: Option<ExistingCapability> = sqlx::query_as(
-        "SELECT credentials, identity_claims, workload_namespace, workload_service_account \
+        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account \
          FROM capability_manifest WHERE name = $1",
     )
     .bind(&m.name)
@@ -541,19 +550,20 @@ pub async fn put_capability_with_principal(
     .await?;
     let old_workload = existing
         .as_ref()
-        .and_then(|(_, _, ns, sa)| workload_from_columns(ns.clone(), sa.clone()));
+        .and_then(|(_, _, _, ns, sa)| workload_from_columns(ns.clone(), sa.clone()));
     // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
         sqlx::query_scalar(
-            "SELECT (image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account) \
-             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::jsonb, $7::jsonb, $8::text, $9::text) \
+            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account) \
+             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text) \
              FROM capability_manifest WHERE name = $1",
         )
         .bind(&m.name)
         .bind(&m.image)
         .bind(&m.endpoint)
         .bind(&m.credentials)
+        .bind(&m.user_credentials)
         .bind(&m.hooks)
         .bind(serde_json::to_value(&m.uses)?)
         .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
@@ -565,11 +575,11 @@ pub async fn put_capability_with_principal(
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
-            credentials = EXCLUDED.credentials, hooks = EXCLUDED.hooks,
+            credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims,
             workload_namespace = EXCLUDED.workload_namespace,
             workload_service_account = EXCLUDED.workload_service_account",
@@ -578,6 +588,7 @@ pub async fn put_capability_with_principal(
     .bind(&m.image)
     .bind(&m.endpoint)
     .bind(&m.credentials)
+    .bind(&m.user_credentials)
     .bind(&m.hooks)
     .bind(serde_json::to_value(&m.uses)?)
     .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
@@ -634,9 +645,10 @@ pub async fn put_capability_with_principal(
     }
     tx.commit().await?;
     let outcome = match existing {
-        Some((old_credentials, old_claims, _, _)) => PutOutcome::Updated {
+        Some((old_credentials, old_user_credentials, old_claims, _, _)) => PutOutcome::Updated {
             old_credentials,
             old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
+            old_user_credentials,
             manifest_changed: changed,
         },
         None => PutOutcome::Created,
@@ -648,6 +660,7 @@ type CapabilityRow = (
     String,
     String,
     String,
+    Vec<String>,
     Vec<String>,
     Vec<String>,
     serde_json::Value,
@@ -662,6 +675,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         image,
         endpoint,
         credentials,
+        user_credentials,
         hooks,
         uses,
         identity_claims,
@@ -675,6 +689,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         image,
         endpoint,
         credentials,
+        user_credentials,
         hooks,
         uses,
         identity_claims,
@@ -682,7 +697,7 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
     }
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.
