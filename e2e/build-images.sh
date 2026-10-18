@@ -43,6 +43,7 @@ IMAGES=(
   "capability-echo:e2e=capability-echo"
   "capability-summarise:e2e=capability-summarise"
   "capability-external:e2e=capability-external"
+  "capability-auth-proxy:e2e=capability-auth-proxy"
   "kubeclaw-channel-local:e2e=channel-local"
   "kubeclaw-channel-web:e2e=channel-web"
   "kubeclaw-channel-matrix:e2e=channel-matrix"

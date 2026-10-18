@@ -19,6 +19,7 @@ First tagged release. One repo-wide tag covers the proto and the harness built f
 - Release artifacts: a static x86_64 Linux binary and a container image
   (`ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0`).
 - `Presence.turn_id` (field 3), `Features.presence` (field 8) and the Presence semantics: typing true at turn start, refreshed every 5 s, false before the End; opt-in, live-only (#59).
+- Capability guide section 5k, "Fronting an unmodified MCP server": the auth-sidecar pattern for upstream MCP servers that need `Authorization` for their own credential, with the reference sidecar `reference/capability-auth-proxy` (#115). It uses one shared upstream account; per-user upstream credentials are not supported (#118).
 - `AttachmentRef.name` (field 5), a coordinator-sanitised advisory filename on inbound and tool-produced outbound refs and in `History` (#64), and `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`, telling the adapter to delete its stored copy of a consumed `/secret` message (#67).
 - Conversation ownership on `oidc_jwt` channels: the coordinator records the verified creator of a conversation (migration
   `0045_conversation_owner.sql`) and refuses any other user with the refusal code `conversation_not_owned`
