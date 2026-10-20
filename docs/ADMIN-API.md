@@ -158,7 +158,7 @@ items (all pages merged; it is JSON, not tab-separated text, so a script parses 
 ### POST /admin/users
 
 Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a user with none cannot log in locally).
-`201` with the user. `409` when the username exists.
+`201` with the user. `409` when the username exists. An erased user's row stays as a disabled tombstone, so its username stays taken: a `POST` with it answers `409`.
 
 ### GET /admin/users/:username
 
@@ -186,7 +186,7 @@ user's running and queued turns and running tasks, erases each conversation the 
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
 and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
 Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
-Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
+Tombstones are permanent and usernames are not reusable: there is no user delete, and the retained row is what makes a re-login refuse. A harness that creates users (an e2e suite, say) should give each one a unique username or reset its own database. Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
 
 `200` with the counts:
 
@@ -327,6 +327,26 @@ Grant `admin:capabilities`, read. List of capability manifests, each with a `hea
 
 Grant `admin:capabilities`, admin. Body: the capability manifest. Refused when a capability declares a
 `workload.namespace` equal to the coordinator's own namespace. An optional `user_credentials` array names operator per_user service templates (at most 16 distinct, valid service names; `400` otherwise).
+
+The manifest fields. Each is explained, with examples, in the [capability author guide](capability-author-guide.md#the-manifest); the guide is the
+authority and this table only lists what a `PUT` itself checks. Every refusal below is a `400` unless noted. The JSON schema is `crates/proto/schemas/manifest-capability.schema.json`,
+and an unknown field is refused.
+
+| Field | Type | Meaning | Refused with `400` when |
+|---|---|---|---|
+| `name` | string | the capability's name; the `aud` of its identity token | not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-` |
+| `image` | string | digest-pinned image reference (provenance only, never verified) | not `<ref>@sha256:<64 hex>` |
+| `endpoint` | string | the MCP URL the coordinator calls | not a valid URL, or a scheme other than `http`/`https`; with `workload`, see below |
+| `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog, or an id naming a tunnel or verify-only entry |
+| `user_credentials` | array of strings | per-user service templates | more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `hooks` | array of strings | reserved hook names the capability serves | a name that is not one of the six reserved hooks |
+| `identity_claims` | object | which principal claims the identity token carries (`username`, `email`, `groups`) | `groups` is an object with neither `prefixes` nor `sources` |
+| `uses` | object | gateway access: `llm`, `embeddings`, `chat`, `tasks`, `capabilities` | `capabilities` names the manifest's own name or a reserved name |
+| `workload` | object | `namespace` and `service_account` of a capability that exchanges a ServiceAccount token | the namespace is the coordinator's own; the endpoint host is not exactly `<service>.<namespace>.svc.cluster.local`, has userinfo, or is an IP address; the pair belongs to another capability (`409`) |
+
+These are the checks at `PUT` time. They are not re-run later, so a Service renamed or a catalog entry removed after the `PUT` is not noticed here.
+A manifest with no `workload` gets only the scheme check on `endpoint`; give it a fully qualified `<service>.<namespace>.svc.cluster.local` host anyway, because the coordinator's
+resolver has no search domains and a short name fails at call time.
 
 ### GET /admin/registry/capabilities/:name
 

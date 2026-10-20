@@ -492,7 +492,7 @@ means nothing is declared; a hook capability declares it like any capability):
 {
   "name": "docs_search",
   "image": "registry.example/docs-search@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-  "endpoint": "http://docs-search.tools.svc:8080/mcp",
+  "endpoint": "http://docs-search.tools.svc.cluster.local:8080/mcp",
   "credentials": [],
   "hooks": ["kubeclaw/on_turn_pre"],
   "identity_claims": {
@@ -676,6 +676,11 @@ a **successful** call is offered to channels that can render it (max 20, `http`
 and `https` only, no userinfo, deduplicated). They are shown as "links the tools
 consulted": unverified, not citations, and never fetched by KubeClaw. See
 `docs/channel-adapter-guide.md` for how adapters render them.
+
+**Tools cannot fetch the user's attachments.** A message's attachment bytes reach a capability only through the `kubeclaw/on_attachment` hook
+([capability server guide, section 6](capability-server-guide.md#6-hooks)). A tool call carries only the arguments the model wrote; there is no attachment handle or fetch
+route for it to use, so a tool cannot re-read or re-process an attachment later with different parameters. If a tool needs the content, have the hook return it
+(for example a transcript) so the model can pass what it needs in the tool's arguments.
 
 ## 5f. Cancellation, the turn deadline and long work
 
@@ -954,6 +959,9 @@ spec:
   automountServiceAccountToken: false   # the projected volume below is the only token
   securityContext:
     runAsNonRoot: true
+    runAsUser: 65532                     # match your image's nonroot UID
+    runAsGroup: 65532
+    fsGroup: 65532                       # without it the token file is unreadable (see below)
     seccompProfile: { type: RuntimeDefault }
   containers:
     - name: docs-index
@@ -977,6 +985,15 @@ Label the pod `kubeclaw.io/role: capability`: the coordinator's egress policy, a
 select on it. The kubelet rotates the file at 80% of its lifetime, so re-read it for every exchange and never cache its
 contents. The token must be projected for a Pod: a Secret-based token, or one from a bare `kubectl create token`, is
 refused.
+
+Set `fsGroup`, and run as the image's nonroot user. The kubelet writes the projected token file owned by root with mode 0600 unless
+`fsGroup` is set; with `fsGroup` it is group-readable, so a nonroot process can open it. Without `fsGroup` the read fails with
+"permission denied" and the exchange never starts. `65532` is the UID and GID of the common distroless `nonroot` image, and
+`e2e/manifests/capability-external.yaml` sets `fsGroup: 65532` for `reference/capability-external`; use your image's own UID and GID if they differ.
+
+The reference NetworkPolicy selects `kubeclaw.io/role: capability` for the whole namespace, not one release. Two capabilities that share a
+namespace share the policy, so they are not isolated from each other. Use one namespace per capability, or add a release label to your pods
+and to the policy's `podSelector`.
 
 ### The exchange
 
@@ -1087,6 +1104,20 @@ talks Postgres, Redis, AMQP or any other wire protocol has no brokered credentia
 in its own namespace. The consequences are yours to carry. The broker neither stamps nor audits those connections, KubeClaw's
 secret backends and `credential:<id>` grants do not apply to them, and rotating the password is your chart's job, not
 `kubeclaw-admin`'s.
+
+**An upstream inside the cluster.** When the catalog entry points at a Service in the cluster (a capability, an internal API),
+two things on the broker's side must line up, and neither is something your chart can do:
+
+1. **Broker egress.** The broker's NetworkPolicy (`broker-egress`) allows only its DNS and the coordinator's gateway port by default. The operator
+   adds one clause per in-cluster upstream: a `namespaceSelector` plus `podSelector` for the upstream pods, and the pod port.
+   `deploy/reference/broker-egress-to-capability-namespace.yaml` is a template (a reference file, not applied by any kustomization).
+2. **A name the broker's DNS answers.** The broker resolves names through its own CoreDNS (`broker-dns`). It serves the `cluster.local` zone from the
+   cluster itself and forwards the rest to the node's resolver. So the catalog `Host` entry must use the full
+   `<service>.<namespace>.svc.cluster.local` name; a short name, or an internal name outside that zone, does not resolve (INSTALL.md, section 8).
+
+If either is missing you get no useful error. The call through the broker fails with an opaque `502 upstream request failed` (the cause is
+only in the broker's log), or hangs until the connection times out. When you see that for a new in-cluster entry, ask the operator to check the egress
+clause and the entry's host name before you debug your own code. The capability's own egress to the broker ([The network](#the-network)) is a separate rule.
 
 Remember: your token names ids, never keys. A leaked broker token lets its holder make the upstream calls the broker would
 make for those entries until it expires (at most 15 minutes), but it reveals no secret. Removing a grant, a manifest entry or the
@@ -1236,6 +1267,7 @@ thing.)
   `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). `x-kubeclaw-user-credentials` rides on `tools/call` only, and only for a capability that declares `user_credentials` ([Per-user credentials](#per-user-credentials)); the request `_meta` then also carries `kubeclaw/user_services`. If you return an `Mcp-Session-Id`, it is echoed on
   every later request of that session.
 - **Lifecycle hook calls are the exception to the user headers.** `kubeclaw/on_principal_*` calls ([section 5m](#5m-principal-lifecycle-hooks)) carry the lifecycle identity token and NO `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials` and no request `_meta`.
+- **Attachments reach you only through `kubeclaw/on_attachment`.** A `tools/call` carries the model's arguments and nothing else about the user's attachments; there is no way for a tool to fetch their bytes ([section 5e](#5e-returning-content-what-the-model-and-the-user-each-see)).
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
 - **A fresh session for every operation.** Each `tools/list`, `tools/call`, hook call and health probe does `initialize`, then
   `notifications/initialized`, then the operation's request (a probe or listing sends one `tools/list` per page, see "Health probes"), then a best-effort `DELETE` of the session (2 s timeout, answer ignored,
@@ -1284,11 +1316,12 @@ These are limits of the contract, recorded so you design around them instead of 
 - **Capability credentials are always shared.** A credential named in a capability's `credentials` is held by the capability's own service identity, `svc:<capability>`, and
   every user of the capability uses the same upstream account. Per-user credentials are the exception: declare `user_credentials` ([Per-user credentials](#per-user-credentials)).
   The same holds when you front an existing MCP server with an auth sidecar ([section 5k](#5k-fronting-an-unmodified-mcp-server)).
-- **There is no principal-lifecycle signal.** No hook or event tells a capability that a user was disabled or erased. If you keep
-  per-user data (memory, an index, a workspace database), give it your own retention policy, for example a time limit or a periodic
-  reconcile against the users you still serve. What KubeClaw does on `kubeclaw-admin user erase` is limited to its own data:
-  conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"). A disabled user's next turn is
-  refused, so new calls stop (a token already minted for an in-flight turn still reaches you until it expires), but your stored data stays.
+- **Principal-lifecycle events are opt-in and not retroactive.** A capability that declares the `kubeclaw/on_principal_*` hooks is told when a user is
+  disabled, re-enabled or erased ([section 5m](#5m-principal-lifecycle-hooks)). Events are not sent for users disabled or erased before your capability
+  registered, so if you keep per-user data (memory, an index, a workspace database), also give it your own retention policy, for example a time limit or a
+  one-off reconcile against the users you still serve. What KubeClaw itself does on `kubeclaw-admin user erase` is limited to its own data:
+  conversations, tasks, schedules, API keys, secrets and the like (see INSTALL.md, "Erasing a person"); erasing your copy is your hook's job. A disabled user's next turn is
+  refused, so new calls stop (a token already minted for an in-flight turn still reaches you until it expires).
 
 ## 5k. Fronting an unmodified MCP server
 
@@ -1407,6 +1440,13 @@ qualified-name pattern and the `inputSchema` check.
 | C12 | key rotation (5b) | after the suite rotates to a new kid, a token from the new key is accepted (you refresh on an unknown kid); up to 3 attempts 1 s apart, to allow for your refresh cooldown; SKIP in `--signing-key-file` mode |
 | C13 | session close (5i) | if you issued `Mcp-Session-Id`, `DELETE` answers 200, 202, 204, 404 or 405; SKIP if you issue none |
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
+
+**Compatibility.** The tag `vX.Y.Z` is the version of the manifest schema, the identity and delegation token claims, the reserved hook set and the
+conformance suite. There is no version field in the manifest. While the version is `0.x`, additive changes (a new optional manifest field, a new claim, a new
+hook) ship as a patch release (`0.1.y`). Anything that breaks an existing capability bumps the minor and is listed under "Changed" in `CHANGELOG.md`: a
+removed or renamed field, claim or hook, a changed meaning, or a new suite check that fails a capability that passed the previous release's checks. Read the changelog
+when you move to a newer tag. Capabilities must ignore unknown claims, unknown `_meta` keys and unknown tool arguments. The manifest schema sets
+`additionalProperties: false`, so a manifest that uses a field your coordinator does not know is refused loudly at `registry put` with a `400`, never silently ignored.
 
 ## 5m. Principal lifecycle hooks
 

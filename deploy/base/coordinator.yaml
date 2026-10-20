@@ -18,6 +18,7 @@
 # passthrough `oidc-jwks` catalog entry -- optional as a group in
 # `CoordinatorConfig::from_env`, set here because this e2e cluster now
 # exercises the OIDC login path end to end.
+# All of these are optional in a real install; docs/INSTALL.md ("What breaks without each variable") lists what stops working when one is unset.
 # Deliberately absent: KUBECLAW_SIGNING_KID. KeyRing's serialised form
 # round-trips its own active kid, so the file is the single source of
 # truth and an env var could only disagree with it (the same reasoning

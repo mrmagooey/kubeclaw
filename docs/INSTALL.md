@@ -256,6 +256,9 @@ For each real upstream:
    catalog says it's allowed. This three-way coupling (catalog /
    `broker-egress` / `KUBECLAW_INTERNAL_RANGES`, next point) is accepted
    risk R2 — kept in sync by hand, no generator exists yet.
+   For an in-cluster upstream that lives in another namespace (a capability, say), `deploy/reference/broker-egress-to-capability-namespace.yaml` is a
+   template for the extra clause, and the entry's host must be its `<service>.<namespace>.svc.cluster.local` name. A missing clause shows up as an opaque
+   `502 upstream request failed` (capability author guide, "Third-party credentials").
 3. For a `Range` entry specifically, `KUBECLAW_INTERNAL_RANGES` (step 3)
    must already be correct and the new range must be disjoint from it, or
    the broker refuses to start (`Catalog::validate_ranges`).
@@ -296,6 +299,18 @@ If you don't need OIDC or Matrix, delete
 container env (they are read as `Option`s in `CoordinatorConfig::from_env`,
 `crates/coordinator/src/config.rs` — a coordinator with none of them set
 still starts) and skip the corresponding catalog entries.
+
+What breaks without each variable (all read in `CoordinatorConfig::from_env`; none stops the coordinator from starting):
+
+| Missing | What stops working |
+|---|---|
+| `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` or `KUBECLAW_BROKER_OIDC_JWKS_URL` (any one of the three) | The install-wide OIDC verifier is not built. A channel instance with `oidc_jwt` verification and no per-instance `oidc` override cannot verify identity: its turns are refused. Local-account login and API keys are unaffected. |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | Admin OIDC login is disabled (`501 admin_oidc_disabled`); there is no fallback to the channel verifier. Local admin login still works. |
+| `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | No Matrix verifier: turns on a `matrix_event` channel are refused. |
+| `KUBECLAW_BROKER_VERIFY_BASE_URL` | No `signed_webhook` verifier: turns on a `signed_webhook` channel are refused. |
+
+Two mistakes with the admin variables do stop startup: setting `KUBECLAW_ADMIN_OIDC_AUDIENCE` with no admin or install-wide issuer and JWKS URL to fall back on, and setting it equal to `KUBECLAW_OIDC_AUDIENCE`. The broker catalog needs an
+`oidc-jwks` passthrough entry (and `matrix-verify` for Matrix) only when you set the matching variable.
 
 If you want group-based RBAC to work over OIDC (a role bound to
 `--subject-kind group`, populated from your IdP's own group claim), set
@@ -1977,10 +1992,13 @@ capability can make LLM calls as the original user. Migration `0029_background_t
    ```json
    {"name": "echo",
     "image": "ghcr.io/kubeclaw/echo@sha256:<64 hex digits>",
-    "endpoint": "http://capability-echo:8080/mcp",
+    "endpoint": "http://capability-echo.<ns>.svc.cluster.local:8080/mcp",
     "credentials": [], "hooks": [],
     "uses": {"llm": true, "tasks": true}}
    ```
+
+   Replace `<ns>` with the Service's namespace and keep the fully qualified `.svc.cluster.local` host: the coordinator's resolver has no search domains, so a short
+   name such as `capability-echo` registers fine and then fails at call time.
 
    ```bash
    kubeclaw-admin registry put capability --file /tmp/echo.json

@@ -176,7 +176,7 @@ fn limits_of_the_contract_are_documented() {
         "per capability, not per tool", "`capability:<name>`", "separate capabilities",
         "no user claims", "different users", "refuse at call time",
         "always shared", "Per-user credentials are the exception", "`user_credentials`",
-        "no principal-lifecycle signal", "retention policy", "next turn is refused",
+        "Principal-lifecycle events are opt-in and not retroactive", "retention policy", "next turn is refused",
     ]);
     let install = read_norm("docs/INSTALL.md");
     assert_mentions("docs/INSTALL.md (erase and registry sections)", &install, &[
