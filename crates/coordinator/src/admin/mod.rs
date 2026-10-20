@@ -643,7 +643,8 @@ fn router_routes() -> Router<Arc<AdminState>> {
         )
         .route(
             "/admin/conversations/:id",
-            delete(conversation_routes::delete_conversation_route),
+            get(conversation_routes::get_conversation_route)
+                .delete(conversation_routes::delete_conversation_route),
         )
         .route(
             "/admin/conversations/:id/owner",

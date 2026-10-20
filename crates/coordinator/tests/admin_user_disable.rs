@@ -374,6 +374,14 @@ async fn disable_route_refuses_acting_on_your_own_account() {
 
     let resp = disable(&client, addr, &token, "self-disable-root").await;
     assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "cannot_disable_self");
+    assert_eq!(body["message"], "cannot disable your own account");
+    let resp = enable(&client, addr, &token, "self-disable-root").await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "cannot_enable_self");
+    assert_eq!(body["message"], "cannot enable your own account");
     assert_eq!(status_of(&pool, "self-disable-root").await, "active");
 }
 

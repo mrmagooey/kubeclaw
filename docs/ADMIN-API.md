@@ -48,7 +48,8 @@ Every admin route answers failures with one JSON body, except the deliberate bod
 
 `code` is a stable `snake_case` string for programs; `message` is for people. `field` names the request field (or
 query parameter) the error is about, when there is one. A `403` for a missing grant adds `required_permission`
-(`admin:<x>`) and `required_verb` (`read` or `admin`).
+(`admin:<x>`) and `required_verb` (`read` or `admin`). `kubeclaw-admin` prints the `message` followed by the `code` in
+parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
@@ -56,7 +57,7 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
-| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased` | the request conflicts with current state |
+| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
@@ -172,11 +173,11 @@ grants. `404` for an unknown user.
 ### POST /admin/users/:username/disable
 
 Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
-administrator or the caller themself; `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
+administrator (`409`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
 
 ### POST /admin/users/:username/enable
 
-Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
 
 ### POST /admin/users/:username/erase
 
@@ -198,7 +199,7 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 | Status | `code` | When |
 |---|---|---|
 | 404 | `not_found` | no such user (`field` `username`) |
-| 409 | (none) | the caller is the target ("cannot erase your own account"); this one has no `code`, so do not key on it |
+| 409 | `cannot_erase_self` | the caller is the target ("cannot erase your own account") |
 | 409 | `user_not_disabled` | the user is still active: `POST /admin/users/:username/disable` first |
 | 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
 | 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
@@ -217,6 +218,11 @@ the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, cr
 `owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
 user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
 `kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
+
+### GET /admin/conversations/:id
+
+Read. Returns one `{id, instance, ref, owner, created_at}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
+not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.
 
 ### DELETE /admin/conversations/:id
 

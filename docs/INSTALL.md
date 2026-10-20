@@ -1290,8 +1290,8 @@ conversation as its owner and refuses any other user with `conversation_not_owne
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
 `kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`. All three need the grant
-`admin:conversations`: Read for `ls`, Admin for `rm` and `set-owner`.
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`, and `conversation get <id>` shows one. All need the grant
+`admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
 `kubeclaw-admin user disable`; you cannot erase yourself, the anonymous principal or a service principal) cancels the user's running

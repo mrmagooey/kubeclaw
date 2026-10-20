@@ -1056,6 +1056,12 @@ enum ConversationAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Show one conversation (#121). Requires `read admin:conversations`.
+    Get {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Erase one conversation (the #50 erase). Requires `admin admin:conversations`.
     Rm {
         id: String,
@@ -1561,7 +1567,30 @@ fn server_error(status: reqwest::StatusCode, body: &str) -> Option<String> {
     let raw = v.get("message")?.as_str()?;
     let clean: String = raw.chars().filter(|c| !c.is_control()).take(500).collect();
     let clean = clean.trim();
-    (!clean.is_empty()).then(|| clean.to_string())
+    if clean.is_empty() {
+        return None;
+    }
+    // The stable machine code (#170), so scripts and operators can key on it.
+    let code: String = v
+        .get("code")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let code = code.trim();
+    // Every formatter goes through here, so a 404 reads the same everywhere.
+    let clean = if status == reqwest::StatusCode::NOT_FOUND {
+        format!("not found: {clean}")
+    } else {
+        clean.to_string()
+    };
+    Some(if code.is_empty() {
+        clean
+    } else {
+        format!("{clean} ({code})")
+    })
 }
 
 /// Explains the two answers specific to the secret routes; everything else is `rbac_error_message`. A body is never echoed
@@ -3131,6 +3160,23 @@ async fn run() -> anyhow::Result<()> {
                     println!("{rows}");
                 }
             }
+            ConversationAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["conversations", &id])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !st.is_success() {
+                    anyhow::bail!(rbac_error_message(st, &body));
+                }
+                let row = serde_json::from_str::<serde_json::Value>(&body)?;
+                println!("{}", render_conversation_rows(&serde_json::json!([row])));
+            }
             ConversationAction::Rm {
                 id,
                 token: TokenArg { token },
@@ -4448,6 +4494,57 @@ mod tests {
     }
 
     #[test]
+    fn every_formatter_prefixes_a_404_and_appends_its_code() {
+        use reqwest::StatusCode as S;
+        let b = r#"{"code":"not_found","message":"gone"}"#;
+        let want = "not found: gone (not_found)";
+        assert_eq!(registry_error_message(S::NOT_FOUND, b), want);
+        assert_eq!(secret_error_message(S::NOT_FOUND, b), want);
+        assert_eq!(link_identity_error_message(S::NOT_FOUND, b), want);
+        assert_eq!(unlink_identity_error_message(S::NOT_FOUND, b), want);
+        assert_eq!(authenticated_error_message(S::NOT_FOUND, b), want);
+        assert_eq!(rbac_error_message(S::NOT_FOUND, b), want);
+    }
+
+    #[test]
+    fn conversation_get_parses_and_a_404_names_the_code() {
+        use clap::Parser;
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "conversation",
+            "get",
+            "11111111-1111-1111-1111-111111111111",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert_eq!(
+            rbac_error_message(
+                reqwest::StatusCode::NOT_FOUND,
+                r#"{"code":"not_found","message":"no conversation `x`"}"#
+            ),
+            "not found: no conversation `x` (not_found)"
+        );
+    }
+
+    #[test]
+    fn a_409_shows_its_code_and_a_codeless_error_is_unchanged() {
+        assert_eq!(
+            rbac_error_message(
+                reqwest::StatusCode::CONFLICT,
+                r#"{"code":"cannot_erase_self","message":"cannot erase your own account"}"#
+            ),
+            "conflict: cannot erase your own account (cannot_erase_self)"
+        );
+        assert_eq!(
+            rbac_error_message(reqwest::StatusCode::CONFLICT, r#"{"message":"m"}"#),
+            "conflict: m"
+        );
+    }
+
+    #[test]
     fn conversation_rows_render_dash_for_a_missing_owner() {
         let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t"}]);
         assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt");
@@ -4790,34 +4887,34 @@ mod tests {
         let body = r#"{"code":"not_found","message":"no role named `ops`"}"#;
         assert_eq!(
             server_error(S::NOT_FOUND, body).unwrap(),
-            "no role named `ops`"
+            "not found: no role named `ops` (not_found)"
         );
         assert_eq!(
             rbac_error_message(S::NOT_FOUND, body),
-            "no role named `ops`",
+            "not found: no role named `ops` (not_found)",
             "the server's message replaces the CLI's generic text"
         );
         let bad = r#"{"code":"invalid_verb","message":"\"x\" is not a valid verb"}"#;
         assert_eq!(
             rbac_error_message(S::BAD_REQUEST, bad),
-            "rejected: \"x\" is not a valid verb"
+            "rejected: \"x\" is not a valid verb (invalid_verb)"
         );
         assert_eq!(
             registry_error_message(S::BAD_REQUEST, bad),
-            "manifest rejected: \"x\" is not a valid verb"
+            "manifest rejected: \"x\" is not a valid verb (invalid_verb)"
         );
         assert_eq!(
             rbac_error_message(S::CONFLICT, r#"{"code":"c","message":"taken"}"#),
-            "conflict: taken"
+            "conflict: taken (c)"
         );
         let forbidden = r#"{"code":"forbidden","message":"requires `admin:roles`","required_permission":"admin:roles"}"#;
         assert_eq!(
             authenticated_error_message(S::FORBIDDEN, forbidden),
-            "not authorized: requires `admin:roles`"
+            "not authorized: requires `admin:roles` (forbidden)"
         );
         assert_eq!(
             rbac_error_message(S::FORBIDDEN, forbidden),
-            "not authorized: requires `admin:roles`"
+            "not authorized: requires `admin:roles` (forbidden)"
         );
         // 401 keeps the CLI's own re-login hint; non-JSON bodies fall through to the old text.
         assert_eq!(server_error(S::UNAUTHORIZED, body), None);
