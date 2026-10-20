@@ -171,8 +171,9 @@ DEFAULT false`.
   ends that have no waiting HTTP request (unsolicited ends: schedules, tasks, and any end the
   adapter has no binding for, which includes every end redelivered after the adapter
   restarted). Inbox: at most 32 ends per conversation, oldest dropped, served by
-  `GET /v1/conversations/{conversation_ref}/inbox` under the adapter's existing caller
-  authentication (returns and clears the stored ends). Ack rules:
+  `GET /v1/conversations/{conversation_ref}/inbox` (returns and clears the stored ends). The
+  vehicle has no caller authentication, so the inbox is scoped by `conversation_ref` only; the
+  guide says a production adapter must authenticate the caller. Ack rules:
   - an end delivered to its waiting request, or put into the inbox → `Ack{turn_id}`;
   - a reply end whose bound request has gone away (client disconnected) →
     `Ack{turn_id, error{code:"recipient_gone"}}`;
