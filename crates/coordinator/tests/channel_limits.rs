@@ -12,8 +12,8 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::{
     channel_server, ChannelServiceImpl, DUPLICATE_DELIVERY_CODE, INVALID_CONVERSATION_REF_CODE,
-    MAX_CONVERSATION_REF_BYTES, MAX_INBOUND_FRAME_BYTES, MAX_INBOUND_TEXT_BYTES,
-    MESSAGE_TOO_LARGE_CODE, NOTHING_TO_CANCEL_CODE,
+    INVALID_NATIVE_IDENTITY_CODE, MAX_CONVERSATION_REF_BYTES, MAX_INBOUND_FRAME_BYTES,
+    MAX_INBOUND_TEXT_BYTES, MESSAGE_TOO_LARGE_CODE, NOTHING_TO_CANCEL_CODE,
 };
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{
@@ -668,4 +668,64 @@ async fn every_end_carries_the_conversation_ref_and_an_old_decoder_still_reads_i
     let (_, end) = run_pair(&tx, &mut s, c).await;
     assert_eq!(code(&end), NOTHING_TO_CANCEL_CODE);
     assert_eq!(end.conversation_ref, "room-3");
+}
+
+#[tokio::test]
+async fn an_oversize_or_control_char_native_identity_is_refused_on_weak_schemes_only() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    for (id, scheme) in [
+        ("chan-nid-none", "none"),
+        ("chan-nid-att", "adapter_attested"),
+    ] {
+        insert_channel(&pool, id, scheme).await;
+        link_identity(&pool, id, &"n".repeat(256)).await;
+        let addr = spawn(pool.clone(), Arc::new(scripted(3)), None).await;
+        let (tx, mut s) = connect(addr, id).await;
+        // 256 characters is accepted (positive control): never this refusal (and on `none` it runs).
+        let end = run(&tx, &mut s, inbound(&"n".repeat(256), "room", "ok", vec![])).await;
+        assert_ne!(
+            code(&end),
+            INVALID_NATIVE_IDENTITY_CODE,
+            "{scheme}: 256 chars"
+        );
+        if scheme == "none" {
+            assert!(ran(&end), "none: 256 chars runs");
+        }
+        for (n, bad) in [
+            "n".repeat(257),
+            "al\nice".to_string(),
+            "al\0ice".to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, end) = run_pair(
+                &tx,
+                &mut s,
+                inbound(&bad, "room", &format!("bad{n}"), vec![]),
+            )
+            .await;
+            assert_eq!(code(&end), INVALID_NATIVE_IDENTITY_CODE, "{scheme} #{n}");
+        }
+        // EMPTY is not this check's business: it is whatever it was before (never this refusal).
+        let (_, end) = run_pair(&tx, &mut s, inbound("", "room", "empty", vec![])).await;
+        assert_ne!(
+            end.error.as_ref().map(|e| e.code.as_str()),
+            Some(INVALID_NATIVE_IDENTITY_CODE),
+            "{scheme}: empty keeps today's behaviour"
+        );
+    }
+
+    // oidc_jwt never reads native_identity for identity: an over-long one is unaffected.
+    insert_channel(&pool, "chan-nid-oidc", "oidc_jwt").await;
+    let (private, _jwks, verifier) = oidc_fixture().await;
+    let addr = spawn(pool.clone(), Arc::new(scripted(1)), Some(verifier)).await;
+    let (tx, mut s) = connect(addr, "chan-nid-oidc").await;
+    let token = sign(&private, &claims("alice-sub", now() + 3600));
+    assert!(ran(&run(
+        &tx,
+        &mut s,
+        inbound(&"n".repeat(1000), "room", "k", token)
+    )
+    .await));
 }

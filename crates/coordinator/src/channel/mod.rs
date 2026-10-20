@@ -180,6 +180,32 @@ pub(crate) fn check_inbound_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub const INVALID_NATIVE_IDENTITY_CODE: &str = "invalid_native_identity";
+
+/// `Inbound.native_identity` is adapter-supplied and, on `none`/`adapter_attested`, unverified, so a non-empty value is bounded
+/// (at most 256 characters, no control character). EMPTY is not judged here (it keeps whatever behaviour each scheme already gave
+/// it), and `oidc_jwt`/`matrix_event`/`signed_webhook` never read the field for identity, so they are not checked. `Err` carries the wire message.
+pub(crate) fn check_native_identity(
+    verification: kubeclaw_store::Verification,
+    native_identity: &str,
+) -> Result<(), String> {
+    let weak = matches!(
+        verification,
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::AdapterAttested
+    );
+    if weak
+        && !native_identity.is_empty()
+        && (native_identity.chars().count() > device::MAX_NATIVE_IDENTITY_CHARS
+            || native_identity.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "native_identity must be at most {} characters with no control character",
+            device::MAX_NATIVE_IDENTITY_CHARS
+        ));
+    }
+    Ok(())
+}
+
 /// The size/shape refusal for one Inbound, decided from the frame alone: before any lookup, broker call or write, so
 /// it is identical for every caller (no oracle). Text is ignored on a CANCEL, so it is not limited there.
 fn limit_refusal(inbound: &Inbound, control: Control) -> Option<Admit> {
@@ -1125,6 +1151,9 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
         }
     };
+    if let Err(m) = check_native_identity(verification, &inbound.native_identity) {
+        return Admit::refuse(INVALID_NATIVE_IDENTITY_CODE, &m);
+    }
     // Spec D8, S3: for the schemes that still refuse (matrix_event, signed_webhook) this is decided from the scheme alone,
     // before any verifier call or lookup of turns, so the refusal is identical for every caller and cannot probe turns.
     if control == Control::Cancel && !cancel_covered(verification) {
@@ -3013,6 +3042,26 @@ mod limit_tests {
         // Bytes, not characters: 257 two-byte characters is 514 bytes.
         assert!(check_conversation_ref(&"\u{e9}".repeat(256)).is_ok());
         assert!(check_conversation_ref(&"\u{e9}".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn native_identity_is_bounded_on_weak_schemes_only_and_empty_is_untouched() {
+        use kubeclaw_store::Verification as V;
+        for weak in [V::None, V::AdapterAttested] {
+            assert!(check_native_identity(weak, "").is_ok());
+            assert!(check_native_identity(weak, "alice").is_ok());
+            assert!(check_native_identity(weak, &"a".repeat(256)).is_ok());
+            assert!(check_native_identity(weak, &"a".repeat(257)).is_err());
+            // Characters, not bytes: 256 two-byte characters is fine.
+            assert!(check_native_identity(weak, &"\u{e9}".repeat(256)).is_ok());
+            assert!(check_native_identity(weak, "a\nb").is_err());
+            assert!(check_native_identity(weak, "a\0b").is_err());
+        }
+        for other in [V::OidcJwt, V::MatrixEvent, V::SignedWebhook] {
+            assert!(check_native_identity(other, &"a".repeat(1000)).is_ok());
+            assert!(check_native_identity(other, "a\nb").is_ok());
+            assert!(check_native_identity(other, "").is_ok());
+        }
     }
 
     #[test]

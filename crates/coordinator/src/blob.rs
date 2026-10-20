@@ -176,28 +176,60 @@ fn bearer_credential(headers: &HeaderMap) -> Option<String> {
 
 const INSTANCE_HEADER: &str = "x-kubeclaw-instance";
 
+/// The (instance, credential) pair a blob request authenticates with, shared by upload and fetch.
+/// The channel-prefixed pair (`x-kubeclaw-channel-instance` + `x-kubeclaw-channel-credential`, the same as
+/// the gRPC `Session` and `/v1/channel-token`) is preferred; the legacy pair (`x-kubeclaw-instance` +
+/// `Authorization: Bearer`) is still accepted. If EITHER channel-prefixed header is present the new pair is
+/// used exclusively (a missing half is a 401); the two pairs are never mixed.
+#[allow(clippy::result_large_err)]
+fn blob_auth(headers: &HeaderMap) -> Result<(String, String), axum::response::Response> {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let (new_i, new_c) = (get(CHANNEL_INSTANCE_HEADER), get(CHANNEL_CREDENTIAL_HEADER));
+    if new_i.is_some() || new_c.is_some() {
+        return match (new_i, new_c) {
+            (Some(i), Some(c)) => Ok((i, c)),
+            (None, _) => Err((
+                StatusCode::UNAUTHORIZED,
+                "missing x-kubeclaw-channel-instance header",
+            )
+                .into_response()),
+            (_, None) => Err((
+                StatusCode::UNAUTHORIZED,
+                "missing x-kubeclaw-channel-credential header",
+            )
+                .into_response()),
+        };
+    }
+    let Some(instance_id) = get(INSTANCE_HEADER) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "missing x-kubeclaw-channel-instance header",
+        )
+            .into_response());
+    };
+    let Some(credential) = bearer_credential(headers) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "missing x-kubeclaw-channel-credential header (or authorization: Bearer <credential>)",
+        )
+            .into_response());
+    };
+    Ok((instance_id, credential))
+}
+
 async fn upload_blob(
     State(state): State<Arc<BlobState>>,
     headers: HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let Some(instance_id) = headers
-        .get(INSTANCE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-    else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing x-kubeclaw-instance header",
-        )
-            .into_response();
-    };
-    let Some(credential) = bearer_credential(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing authorization: Bearer <credential> header",
-        )
-            .into_response();
+    let (instance_id, credential) = match blob_auth(&headers) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
     };
     let mime = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -309,23 +341,9 @@ async fn fetch_blob(
     Path(sha256): Path<String>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let Some(instance_id) = headers
-        .get(INSTANCE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-    else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing x-kubeclaw-instance header",
-        )
-            .into_response();
-    };
-    let Some(credential) = bearer_credential(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing authorization: Bearer <credential> header",
-        )
-            .into_response();
+    let (instance_id, credential) = match blob_auth(&headers) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
     };
     match crate::channel::auth::verify_channel_credential(&state.pool, &instance_id, &credential)
         .await

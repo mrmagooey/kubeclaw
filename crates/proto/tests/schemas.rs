@@ -359,6 +359,17 @@ fn accepts_partial_features_with_zero_max_message_bytes_and_the_newer_flags() {
     assert!(validate(SchemaKind::ManifestChannel, &unknown).is_err());
 }
 
+/// #159: `presence` is a Features flag on the wire (`channel.proto` field 8) and must be declarable in a manifest.
+#[test]
+fn accepts_presence_as_a_boolean_feature_and_rejects_other_types() {
+    let ok = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                    "allowed_entries":[],"features":{"presence":true}});
+    assert!(validate(SchemaKind::ManifestChannel, &ok).is_ok());
+    let bad = json!({"type":"slack","credential_mode":"brokered","verification":"none",
+                     "allowed_entries":[],"features":{"presence":"yes"}});
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
 /// Forgejo #20: when `image` IS present its digest-pin shape is still enforced.
 #[test]
 fn a_channel_manifest_image_present_must_still_be_digest_pinned() {

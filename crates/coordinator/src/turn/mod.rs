@@ -514,6 +514,7 @@ async fn run_one_tool_call(
         // fu-11: never render this as a numeric retry-after -- see
         // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
             return Ok(serde_json::json!({
                 "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
                 "isError": true,
@@ -1812,6 +1813,16 @@ fn is_refusal(err: &anyhow::Error) -> bool {
         || err.downcast_ref::<PrincipalDisabled>().is_some()
 }
 
+/// The operator-facing cause of a refusal, for the log only (#151): the wire text stays the generic
+/// `ANONYMOUS_DENIED_MESSAGE` so it never reveals identity state, but an operator can tell "no `llm_turn` bucket exists
+/// for this anonymous sender" from a disabled principal, which share that text.
+pub const ANONYMOUS_NO_BUCKET_REASON: &str = "anonymous_no_bucket";
+
+fn refusal_reason(err: &anyhow::Error) -> Option<&'static str> {
+    err.downcast_ref::<AnonymousQuotaDenied>()
+        .map(|_| ANONYMOUS_NO_BUCKET_REASON)
+}
+
 /// (fix round 2, spec review round 2) The pure mapping from a
 /// `run_turn_body` error to what the channel is told -- factored out of
 /// `run_turn`'s `Err` branch below so every arm is directly unit-testable
@@ -1929,10 +1940,10 @@ async fn run_turn_inner(
 ) -> anyhow::Result<RouteOutcome> {
     // Issue #71 (Decision 19): one info line at start and one at end; ids only, never a token, name or text.
     let started = std::time::Instant::now();
-    let log_finished = |outcome: &'static str| {
+    let log_finished = |outcome: &'static str, reason: Option<&'static str>| {
         tracing::info!(
             turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
-            outcome, duration_ms = started.elapsed().as_millis() as u64,
+            outcome, reason, duration_ms = started.elapsed().as_millis() as u64,
             "turn finished"
         );
     };
@@ -1950,7 +1961,7 @@ async fn run_turn_inner(
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
-            log_finished("refused");
+            log_finished("refused", None);
             return deps
                 .outbound
                 .send_end(
@@ -2000,7 +2011,7 @@ async fn run_turn_inner(
     let step = match raced {
         Ok(step) => step,
         Err(panic) => {
-            log_finished("failed");
+            log_finished("failed", None);
             if let Err(e) =
                 reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
             {
@@ -2016,13 +2027,14 @@ async fn run_turn_inner(
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
     let ending = resolve_end(step, decision);
-    log_finished(match &ending {
-        Ending::Finished(Ok(_)) => "completed",
-        Ending::Finished(Err(e)) if is_refusal(e) => "refused",
-        Ending::Finished(Err(_)) => "failed",
-        Ending::Interrupted(Interrupt::Cancelled(_)) => "cancelled",
-        Ending::Interrupted(Interrupt::TimedOut) => "failed",
-    });
+    let (outcome, reason) = match &ending {
+        Ending::Finished(Ok(_)) => ("completed", None),
+        Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
+        Ending::Finished(Err(_)) => ("failed", None),
+        Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
+        Ending::Interrupted(Interrupt::TimedOut) => ("failed", None),
+    };
+    log_finished(outcome, reason);
     // typing=false goes out BEFORE the terminal message, on every ending (completed, failed, cancelled, timed out). A panic
     // never reaches here: the guard's Drop sends it while the panic unwinds.
     if let Some(p) = trail.take_presence() {
@@ -2037,7 +2049,7 @@ async fn run_turn_inner(
         Ending::Finished(Err(e)) => {
             // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
             // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
-            tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
+            tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
             let wire = wire_error_text(&e);
             deps.outbound
                 .send_end(&ctx.turn_id.0, "", Some(wire), OutboundRich::default())
@@ -2492,6 +2504,15 @@ mod wire_error_tests {
     fn anonymous_quota_denied_uses_the_fixed_message_never_a_numeric_retry_after() {
         let err: anyhow::Error = AnonymousQuotaDenied.into();
         assert_eq!(wire_error_text(&err), quota::ANONYMOUS_DENIED_MESSAGE);
+    }
+
+    #[test]
+    fn only_the_anonymous_denial_carries_the_anonymous_no_bucket_reason() {
+        let anon: anyhow::Error = AnonymousQuotaDenied.into();
+        assert_eq!(refusal_reason(&anon), Some("anonymous_no_bucket"));
+        let disabled: anyhow::Error = PrincipalDisabled.into();
+        assert_eq!(refusal_reason(&disabled), None);
+        assert_eq!(refusal_reason(&anyhow::anyhow!("boom")), None);
     }
 
     #[test]

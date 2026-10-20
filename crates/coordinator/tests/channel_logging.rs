@@ -626,3 +626,36 @@ async fn a_rejected_control_frame_is_not_a_turn_and_logs_no_turn_finished() {
     assert!(lines(&start.turn_id, "turn finished").is_empty());
     assert!(lines(&start.turn_id, "turn started").is_empty());
 }
+
+/// #151: an unlinked (anonymous) sender on an instance with no `llm_turn` bucket is refused. The WIRE text is the unchanged
+/// generic one (it never reveals identity state); the LOG names the cause as `anonymous_no_bucket`.
+#[tokio::test]
+async fn an_anonymous_no_bucket_refusal_keeps_the_generic_wire_text_and_logs_its_reason() {
+    log_buf();
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan-anon-nb", "none").await;
+    let addr = spawn(pool.clone(), Arc::new(scripted(1)), None).await;
+    let (tx, mut s) = connect(addr, "chan-anon-nb").await;
+    let (start, end) = run_pair(&tx, &mut s, inbound("stranger", "room-a", "k1", vec![])).await;
+    assert_eq!(
+        end.error.as_ref().expect("refused").message,
+        kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE,
+        "wire text unchanged"
+    );
+    assert!(
+        !end.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("anonymous_no_bucket"),
+        "the reason never reaches the wire"
+    );
+    let finished = assert_finished(&start.turn_id, "refused");
+    assert!(finished.contains("anonymous_no_bucket"), "{finished}");
+    assert!(
+        lines(&start.turn_id, "run_turn_body failed")
+            .iter()
+            .any(|l| l.contains("anonymous_no_bucket")),
+        "the failure line names the reason too"
+    );
+}

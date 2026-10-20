@@ -153,8 +153,8 @@ An old adapter that never heard of field 6 simply does not declare it.
 
 `Register` is authoritative. The channel manifest's own `features` object
 (set by the operator at `registry put channel`) is optional and informational;
-if present it accepts the same flags (including `consulted_links` and
-`redaction`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
+if present it accepts the same flags (including `consulted_links`,
+`redaction` and `presence`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
 The manifest's `image` is optional too. A channel instance's `config` is
 optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
 `Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
@@ -268,6 +268,8 @@ or writes anything, so the refusal is identical for every caller and for any tok
 |---|---|---|
 | `Inbound.text` | 262144 bytes (256 KiB), counted in UTF-8 bytes, not characters. Checked when `control` is `CONTROL_NONE`; a CANCEL's text is ignored and not limited (`max_inbound_text_bytes`) | `message_too_large` |
 | `Inbound.conversation_ref` | 1 to 512 bytes, no NUL character (`max_conversation_ref_bytes`). Empty, longer, or containing NUL is refused, on a CANCEL too | `invalid_conversation_ref` |
+| `Inbound.native_identity` | On `none` and `adapter_attested` instances: at most 256 characters, no control character (including NUL and newline). An empty value is not judged by this limit (it behaves as it always did on each scheme). Not checked on `oidc_jwt` or `matrix_event`, where the verified identity is used and the field is not | `invalid_native_identity` |
+| `Inbound.idempotency_key`, `Inbound.native_message_id` | No limit of their own; they are bounded only by the 1 MiB frame below. The coordinator hashes the idempotency key into a fixed 64-character digest, so a long key costs nothing at rest, but keep both short (an id, not a payload) | none |
 | One inbound gRPC frame | 1048576 bytes (1 MiB), the whole encoded frame. Attachments are not inside it: they go on the blob listener (section 4) and only their refs travel in the frame | gRPC status, see below |
 
 A text or `conversation_ref` refusal is an ordinary rejected message: you get an `OutboundStart` (carrying the refused
@@ -314,11 +316,16 @@ turn); an empty key means no dedupe. Generate one stable key per user message an
 Upload first, then reference. `<blob base>` is the base URL of the
 coordinator's blob HTTP listener, supplied to your adapter by the operator (the
 reference adapter requires it in `KUBECLAW_BLOB_BASE_URL` and trims a trailing
-slash). `POST <blob base>/v1/blobs` with headers `x-kubeclaw-instance:
-<instance id>` and `Authorization: Bearer <credential>` (the SAME credential you
-use on the gRPC stream), `Content-Type` set to the attachment's mime, body at
+slash). `POST <blob base>/v1/blobs` with headers `x-kubeclaw-channel-instance:
+<instance id>` and `x-kubeclaw-channel-credential: <credential>` (the SAME headers
+and the SAME credential you use on the gRPC stream and on `POST /v1/channel-token`), `Content-Type` set to the attachment's mime, body at
 most 5 MiB. The response is `{uri, mime, size, sha256}`. Put the returned refs
 in `Inbound.attachments`.
+
+The channel-prefixed pair is the primary form. The older pair, `x-kubeclaw-instance: <instance id>` with
+`Authorization: Bearer <credential>`, is a legacy alias and is still accepted on both the upload and the fetch. If either
+channel-prefixed header is present the coordinator uses the channel-prefixed pair only, never a mix (so a channel-prefixed
+instance with only a legacy credential is a `401`).
 
 `AttachmentRef.name` (field 5) is an optional, advisory filename. The coordinator sanitises names on Inbound and on every
 tool-produced outbound ref (last path segment, no control or format characters, NFC, at most 200 characters; a name that cleans
@@ -352,7 +359,7 @@ costs the coordinator nothing.
 |---|---|
 | `201` | stored; JSON `{uri, mime, size, sha256}` (`mime` is the normalised type) |
 | `400` | the request body could not be read (interrupted or malformed). Retry once; if it repeats, the client is sending a bad body |
-| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
+| `401` | `x-kubeclaw-channel-instance` or `x-kubeclaw-channel-credential` (or, for the legacy pair, `x-kubeclaw-instance` or `Authorization: Bearer`) is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
 | `408` | the 120 second timeout. Retry once; split or shrink the upload on a slow link |
 | `413` | the body is over 5 MiB. Tell the user the file is too large; do not retry |
 | `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
@@ -376,7 +383,7 @@ Adapter duty first. For each `AttachmentRef` in `OutboundEnd.attachments`
 1. Authorize the requesting user against the `conversation_ref` of the turn
    before fetching or releasing anything (risk 150: a blob is instance-wide).
 2. Fetch `GET <blob base>/v1/blobs/<sha256>` (same `<blob base>` and
-   `x-kubeclaw-instance` + `Authorization: Bearer` headers as section 4). A 404
+   `x-kubeclaw-channel-instance` + `x-kubeclaw-channel-credential` headers as section 4; the legacy pair is also accepted). A 404
    means unknown and is indistinguishable from another instance's blob.
 3. **You MUST serve the bytes to the user as an attachment with
    `X-Content-Type-Options: nosniff` and the stored `Content-Type`, and MUST
@@ -662,6 +669,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
   | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
   | `invalid_conversation_ref` | `conversation_ref` is empty, over 512 bytes, or contains NUL; section 3, "Inbound limits" | yes |
+  | `invalid_native_identity` | `native_identity` is over 256 characters or contains a control character, on a `none` or `adapter_attested` instance; section 3, "Inbound limits" | yes |
 
   **The set of codes is open.** This table is what the coordinator sends today, not a closed enum: a later release may add codes
   (the secret and link-code flows, for example, already use their own). Handle a code you do not know by rendering the
@@ -880,8 +888,8 @@ A sender that is not linked to a user is the anonymous principal, and a quota bu
 senders need a `channel_instance` `llm_turn` quota bucket on your instance. Without one, every message from an unlinked sender ends with
 `not permitted: this identity has no access on this channel`, whatever the roles and ceilings say. The operator creates it with
 `kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity <n> --refill-per-second <r>` (INSTALL, section 11a).
-The wire text is the same generic one for every cause, so it does not tell the user (or you) that a bucket is missing; the coordinator's log and audit
-record the specific reason. Show the End error text to the user verbatim.
+The wire text is the same generic one for every cause, so it does not tell the user (or you) that a bucket is missing; the coordinator's log names the specific reason
+(`reason="anonymous_no_bucket"` on the turn's `turn finished` and failure lines; there is no audit row for it). Show the End error text to the user verbatim.
 
 ## 14. Credentials pasted in chat (`/secret`) and redaction
 

@@ -24,6 +24,7 @@
         "reactions": { "type": "boolean" },
         "consulted_links": { "type": "boolean" },
         "redaction": { "type": "boolean" },
+        "presence": { "type": "boolean" },
         "max_message_bytes": { "type": "integer", "minimum": 0 }
       }
     },

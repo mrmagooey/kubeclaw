@@ -551,3 +551,77 @@ async fn get_serves_a_legacy_non_normalised_stored_mime_normalised() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["content-type"], "image/png");
 }
+
+#[tokio::test]
+async fn channel_prefixed_header_pair_works_for_upload_and_fetch_and_wins_over_the_legacy_pair() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-na", "secret-na").await;
+    insert_channel_with_credential(&pool, "chan-nb", "secret-nb").await;
+    let base = spawn_blob_server(pool).await;
+    let client = reqwest::Client::new();
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9];
+    let upload = |inst: &'static str, cred: &'static str| {
+        client
+            .post(format!("{base}/v1/blobs"))
+            .header("x-kubeclaw-channel-instance", inst)
+            .header("x-kubeclaw-channel-credential", cred)
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+    };
+    // New pair: upload 201, fetch 200.
+    let resp = upload("chan-na", "secret-na").await.unwrap();
+    assert_eq!(resp.status(), 201);
+    let sha = resp.json::<serde_json::Value>().await.unwrap()["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fetch = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-channel-instance", "chan-na")
+        .header("x-kubeclaw-channel-credential", "secret-na")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch.status(), 200);
+    // Mixed: instance A with the credential of B is 401 (upload and fetch).
+    assert_eq!(upload("chan-na", "secret-nb").await.unwrap().status(), 401);
+    let mixed = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-channel-instance", "chan-na")
+        .header("x-kubeclaw-channel-credential", "secret-nb")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed.status(), 401);
+    // Legacy pair still works.
+    let legacy = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-instance", "chan-na")
+        .header("authorization", "Bearer secret-na")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), 200);
+    // Both pairs present: the new pair wins, so a wrong new credential is 401 even with a right legacy one.
+    let both = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-channel-instance", "chan-na")
+        .header("x-kubeclaw-channel-credential", "wrong")
+        .header("x-kubeclaw-instance", "chan-na")
+        .header("authorization", "Bearer secret-na")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(both.status(), 401);
+    // A new-pair header with only half present never falls back to the legacy pair.
+    let half = client
+        .get(format!("{base}/v1/blobs/{sha}"))
+        .header("x-kubeclaw-channel-instance", "chan-na")
+        .header("x-kubeclaw-instance", "chan-na")
+        .header("authorization", "Bearer secret-na")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(half.status(), 401);
+}
