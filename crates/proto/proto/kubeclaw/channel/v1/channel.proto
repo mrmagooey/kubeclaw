@@ -91,6 +91,10 @@ message Features {
   // The adapter can render `Presence` (a typing indicator). A coordinator never sends `Presence` to an adapter that did not
   // declare this.
   bool presence = 8;
+  // The adapter acknowledges every `OutboundEnd` with an `Ack` (rendered, or `Ack.error` on terminal failure) and
+  // tolerates a redelivered end. A coordinator never expects an `Ack` from, and never stores ends for, a session that did
+  // not declare this. Echoed in `Registered.effective_features`.
+  bool acks = 9;
 }
 
 message Register {
@@ -176,15 +180,19 @@ message Inbound {
   string native_message_id = 13;
 }
 
-// RESERVED: the coordinator reads and discards `Ack`; it has no effect today. Its semantics (rendered vs durable,
-// repeated, redelivered) are undefined and may be given later, so do not rely on any behaviour.
+// Adapter to coordinator. Honoured only from a session that declared `Features.acks`; from any other session it is read and
+// discarded. `Ack{turn_id}` without `error` means that end was rendered (or handed to the platform successfully) and the
+// coordinator stops redelivering it. `Ack{turn_id, error}` means a terminal failure to render: the coordinator stops
+// redelivering and records the failure. An ack for an unknown, repeated or already-finished turn is a no-op.
 message Ack {
   string turn_id = 1;
   string native_message_id = 2;
+  Error error = 3;
 }
 
-// RESERVED: the coordinator reads and discards an adapter-sent `Error`; it has no effect today. (The `Error` inside
-// `OutboundEnd` is a different use: coordinator to adapter, and it is honoured by adapters.)
+// RESERVED as a top-level adapter-sent frame: the coordinator reads and discards it for every session. (The `Error` inside
+// `OutboundEnd` is a different use: coordinator to adapter, honoured by adapters. The `Error` inside `Ack` reports a
+// terminal rendering failure when the session declared `Features.acks`.)
 message Error {
   string code = 1;
   string message = 2;

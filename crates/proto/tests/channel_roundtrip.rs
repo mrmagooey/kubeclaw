@@ -1,6 +1,6 @@
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, AttachmentRef, ChannelMsg, Control, ConversationKind,
-    CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Features, IdentityEvent,
+    channel_msg, coordinator_msg, Ack, AttachmentRef, ChannelMsg, Control, ConversationKind,
+    CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Error, Features, IdentityEvent,
     IdentityEventKind, Inbound, Link, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
     SignedRequest,
 };
@@ -571,4 +571,48 @@ fn s5_fields_roundtrip_and_old_peers_decode_them_as_empty_or_false() {
     // unknown trailing field is tolerated
     bytes.extend_from_slice(&[0x48, 0x01]);
     assert!(AttachmentRef::decode(&bytes[..]).is_ok());
+}
+
+#[test]
+fn features_acks_defaults_to_false_and_survives_a_roundtrip() {
+    assert!(!Features::default().acks);
+    let f = Features {
+        acks: true,
+        ..Default::default()
+    };
+    let back = Features::decode(&f.encode_to_vec()[..]).expect("decode");
+    assert!(back.acks);
+    // An old adapter's Features (fields 1-2 only) reads as acks = false.
+    let old: [u8; 4] = [0x08, 0x01, 0x10, 0x01];
+    assert!(!Features::decode(&old[..]).unwrap().acks);
+}
+
+#[test]
+fn ack_error_roundtrips_and_is_compatible_with_an_old_ack_in_both_directions() {
+    use prost::Message as _;
+    let ack = Ack {
+        turn_id: "t1".into(),
+        native_message_id: "n1".into(),
+        error: Some(Error {
+            code: "too_long".into(),
+            message: "message exceeded the platform limit".into(),
+        }),
+    };
+    let msg = ChannelMsg {
+        payload: Some(channel_msg::Payload::Ack(ack.clone())),
+    };
+    assert_eq!(msg, ChannelMsg::decode(&msg.encode_to_vec()[..]).unwrap());
+    // new adapter -> old coordinator: unknown field 3 is skipped
+    let as_old = old::Ack::decode(&ack.encode_to_vec()[..]).unwrap();
+    assert_eq!(as_old.turn_id, "t1");
+    // old adapter -> new coordinator: no error
+    let from_old = Ack::decode(
+        &old::Ack {
+            turn_id: "t2".into(),
+        }
+        .encode_to_vec()[..],
+    )
+    .unwrap();
+    assert_eq!(from_old.turn_id, "t2");
+    assert!(from_old.error.is_none());
 }

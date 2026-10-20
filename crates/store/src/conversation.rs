@@ -891,6 +891,14 @@ async fn erase_core(
         .await
     .context("erase: null link code ref")?;
 
+    // #155: undelivered ends hold reply text for this conversation; drop them before the ref is gone.
+    sqlx::query("DELETE FROM channel_outbound WHERE channel_instance_id = $1 AND conversation_ref = $2")
+        .bind(instance)
+        .bind(conversation_ref)
+        .execute(&mut *tx)
+        .await
+        .context("erase: delete queued channel ends")?;
+
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
     sqlx::query("DELETE FROM conversation WHERE id = $1")
