@@ -619,6 +619,51 @@ mod tests {
         assert!(capability_name_errors(&l62)[0].contains("61"));
     }
 
+    /// The schema `name` pattern and the Rust rules must not drift: schema acceptance == Rust rules AND the charset.
+    #[test]
+    fn capability_name_schema_agrees_with_rust_rules_plus_charset() {
+        let (l61, l62) = ("a".repeat(61), "a".repeat(62));
+        let sample = [
+            "echo",
+            "a",
+            "7",
+            "123",
+            "my_cap",
+            "a_1",
+            l61.as_str(),
+            l62.as_str(),
+            "a__b",
+            "_a",
+            "a_",
+            "_",
+            "A",
+            "aB",
+            "a-b",
+            "",
+            "é",
+            "a\n",
+            "a b",
+        ];
+        for name in sample {
+            let doc = serde_json::json!({
+                "name": name, "image": format!("ghcr.io/x@sha256:{}", "a".repeat(64)),
+                "endpoint": "http://c:8080/mcp", "credentials": [], "hooks": []
+            });
+            let schema_ok =
+                kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::ManifestCapability, &doc)
+                    .is_ok();
+            let charset = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            assert_eq!(
+                schema_ok,
+                capability_name_errors(name).is_empty() && charset,
+                "{name:?}"
+            );
+        }
+    }
+
     #[test]
     fn endpoint_warnings_flag_only_plain_http() {
         let w = endpoint_warnings("http://cap.ns.svc.cluster.local:8080/mcp");
@@ -647,6 +692,8 @@ mod tests {
             "a b",
             "",
             "a-",
+            "é",
+            "a\n",
             l63.as_str(),
             l64.as_str(),
         ];

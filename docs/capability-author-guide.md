@@ -48,6 +48,10 @@ means nothing is declared):
 `uses` changes only through a re-`put`. Operators review it at registration:
 declaring `uses` asks for spend authority.
 
+### Capability names
+
+A capability's `name` is lowercase letters and digits in groups joined by single underscores (`^[a-z0-9]+(_[a-z0-9]+)*$`): no `__`, no leading or trailing `_`, at most 61 characters. The model sees your tools as `<name>__<tool>`, which must fit 64 characters, and the gateway splits on `__`, so a `__` in the name would make the split ambiguous. A `put` of a name that breaks a rule is refused with a `400` naming the field `name`. A capability stored before these rules keeps its row, but it cannot be re-put; to change it, delete it and register it under a valid name. Do not expect a stored name that contains `__` to be callable through the gateway.
+
 ## 2. In-turn, in a capability
 
 The coordinator adds the header `x-kubeclaw-delegation: <token>` to the
@@ -938,7 +942,6 @@ Add a `workload` field to the manifest you `put` ([section 1](#1-declare-uses)):
 }
 ```
 
-- `name` is lowercase letters and digits in groups joined by single underscores (`^[a-z0-9]+(_[a-z0-9]+)*$`): no `__`, no leading or trailing `_`, at most 61 characters. The model sees your tools as `<name>__<tool>`, which must fit 64 characters, so `__` would make the split ambiguous. A `put` of a name that breaks a rule is refused with a `400` naming the field `name`; a manifest stored before these rules still works until you put it again.
 - `image` must be digest-pinned, but it is a provenance field only. KubeClaw stores and logs it and never checks it against
   the pod you actually run (PROJECT-STATE risk 211), so for an externally deployed capability it is informational.
 - `namespace` is a DNS-1123 label (at most 63 characters) and `service_account` a DNS-1123 subdomain (at most 253).
