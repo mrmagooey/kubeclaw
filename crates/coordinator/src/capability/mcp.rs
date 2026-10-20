@@ -226,6 +226,7 @@ impl HttpMcpClient {
     }
 
     /// `send_with_id` with a freshly allocated request id.
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         endpoint: &str,
