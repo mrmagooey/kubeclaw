@@ -128,7 +128,7 @@ impl Config {
                 consulted_links: self.declare_consulted_links,
                 redaction: false,
                 presence: self.declare_presence,
-                acks: false,
+                acks: true,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
@@ -518,7 +518,19 @@ struct TurnBinder {
     /// Turns whose consumed-secret flag was already acted on (by Start or End), bounded at `INFLIGHT_CAP`: a replayed
     /// flagged frame for one of them is a no-op, so it cannot fall back to deleting an unrelated copy.
     handled: Mutex<(VecDeque<String>, HashSet<String>)>,
+    /// Turns already acknowledged (bounded at `INFLIGHT_CAP`): a repeat of one is re-acked, never rendered again.
+    acked: Mutex<(VecDeque<String>, HashSet<String>)>,
+    /// Ends with no waiting request, per conversation (at most `INBOX_CAP`, oldest dropped), served and cleared by
+    /// `GET /v1/conversations/{conversation_ref}/inbox`.
+    inbox: Mutex<HashMap<String, VecDeque<Unsolicited>>>,
+    /// The link's outbox, set once by `main` for an adapter that declared `acks`. Its presence also switches the
+    /// binder to strict binding: an End whose Start was never seen (every redelivered end) is never given to an
+    /// unrelated waiter by the legacy oldest-waiter rule.
+    ack_outbox: std::sync::OnceLock<mpsc::Sender<Outbox>>,
 }
+
+/// Ends kept per conversation inbox (spec 2026-10-19 section 8).
+const INBOX_CAP: usize = 32;
 
 /// The End of a turn that had no waiting `POST /message` (a task follow-up, a scheduled turn): kept so a test or an
 /// operator can see that the adapter received it. An End whose waiting request already disconnected (a client that
@@ -553,6 +565,75 @@ impl TurnBinder {
         sent.iter()
             .find(|((c, k), _)| c == conv && k == key)
             .map(|(_, t)| t.clone())
+    }
+
+    /// Remembers `turn_id` as acknowledged (bounded at `INFLIGHT_CAP`, oldest forgotten first).
+    fn mark_acked(&self, turn_id: &str) {
+        let mut a = self.acked.lock().unwrap();
+        if !a.1.insert(turn_id.to_string()) {
+            return;
+        }
+        a.0.push_back(turn_id.to_string());
+        if a.0.len() > INFLIGHT_CAP {
+            if let Some(old) = a.0.pop_front() {
+                a.1.remove(&old);
+            }
+        }
+    }
+
+    fn is_acked(&self, turn_id: &str) -> bool {
+        self.acked.lock().unwrap().1.contains(turn_id)
+    }
+
+    /// Records `turn_id` as acknowledged and sends its `Ack` on the link (`recipient_gone` when `error_code` is set).
+    /// Without an outbox (an adapter that did not declare `acks`) nothing is sent.
+    async fn ack(&self, turn_id: &str, native_message_id: String, error_code: Option<&str>) {
+        let Some(outbox) = self.ack_outbox.get() else {
+            return;
+        };
+        self.mark_acked(turn_id);
+        let _ = outbox
+            .send(Outbox::Ack(Ack {
+                turn_id: turn_id.to_string(),
+                native_message_id,
+                error: error_code.map(|code| kubeclaw_proto::channel::Error {
+                    code: code.to_string(),
+                    message: String::new(),
+                }),
+            }))
+            .await;
+    }
+
+    fn inbox_push(&self, conversation: &str, end: Unsolicited) {
+        let mut inbox = self.inbox.lock().unwrap();
+        let q = inbox.entry(conversation.to_string()).or_default();
+        if q.len() == INBOX_CAP {
+            q.pop_front();
+        }
+        q.push_back(end);
+    }
+
+    /// Returns and clears the ends stored for `conversation`.
+    fn inbox_take(&self, conversation: &str) -> Vec<Unsolicited> {
+        self.inbox
+            .lock()
+            .unwrap()
+            .remove(conversation)
+            .map(Vec::from)
+            .unwrap_or_default()
+    }
+
+    /// The conversation an End belongs to: its own field, else the one its Start named.
+    fn end_conversation(&self, turn_id: &str, from_end: &str) -> String {
+        if !from_end.is_empty() {
+            return from_end.to_string();
+        }
+        self.turn_keys
+            .lock()
+            .unwrap()
+            .get(turn_id)
+            .map(|(c, _)| c.clone())
+            .unwrap_or_default()
     }
 
     /// True the first time `turn_id`'s flag is acted on; false for a replay.
@@ -818,6 +899,15 @@ async fn post_cancel(
     match await_cancel_reply(&mut rx, CANCEL_REPLY_TIMEOUT).await {
         Some((turn_id, text, error)) => {
             state.turns.release(&turn_id);
+            state.turns.mark_acked(&turn_id);
+            let _ = state
+                .outbox_tx
+                .send(Outbox::Ack(Ack {
+                    turn_id: turn_id.clone(),
+                    native_message_id: format!("http:cancel:{turn_id}"),
+                    error: None,
+                }))
+                .await;
             Ok(Json(serde_json::json!({
                 "cancelled": cancel_succeeded(&text, &error),
                 "text": text,
@@ -903,6 +993,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/history", get(get_history))
         .route("/delete", post(post_delete))
         .route("/sent", get(get_sent))
+        .route("/v1/conversations/:conversation_ref/inbox", get(get_inbox))
         .with_state(state)
 }
 
@@ -914,6 +1005,27 @@ async fn get_unsolicited(State(state): State<Arc<AppState>>) -> Json<serde_json:
     let ends: Vec<serde_json::Value> = state
         .turns
         .unsolicited_snapshot()
+        .into_iter()
+        .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
+        .collect();
+    Json(serde_json::json!({ "ends": ends }))
+}
+
+/// `GET /v1/conversations/{conversation_ref}/inbox`: returns and clears the Ends stored for that conversation (those
+/// that had no waiting request: schedules, tasks, redeliveries after a restart).
+///
+/// Caller scoping: this adapter has no caller authentication (its `/message` trusts the `user` field, and `/history`,
+/// `/unsolicited`, `/sent` are open test endpoints), so the only scope there is is the conversation: a caller names the
+/// conversation it owns in the path and gets exactly that inbox; another conversation's inbox is a different path
+/// and a different caller gets an empty list for a ref it did not use. It never answers 403 because it has no
+/// identity to refuse. Never expose this adapter's port to untrusted peers.
+async fn get_inbox(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(conversation_ref): axum::extract::Path<String>,
+) -> Json<serde_json::Value> {
+    let ends: Vec<serde_json::Value> = state
+        .turns
+        .inbox_take(&conversation_ref)
         .into_iter()
         .map(|u| serde_json::json!({"turn_id": u.turn_id, "text": u.text, "error": u.error}))
         .collect();
@@ -1221,13 +1333,19 @@ async fn post_message(
                             consulted_links: consulted_links.clone(),
                         },
                     );
+                    // The client that asked has gone away (its SSE response was dropped): the End reached nobody.
+                    let gone = render_tx.is_closed();
+                    turns.mark_acked(&turn_id);
                     turns.release(&turn_id);
                     turns.untrack_inflight(&inflight);
                     let _ = outbox_tx
                         .send(Outbox::Ack(Ack {
                             turn_id: turn_id.clone(),
                             native_message_id: format!("http:{idem}"),
-                            error: None,
+                            error: gone.then(|| kubeclaw_proto::channel::Error {
+                                code: "recipient_gone".to_string(),
+                                message: String::new(),
+                            }),
                         }))
                         .await;
                     let _ = render_tx
@@ -1273,6 +1391,8 @@ fn is_duplicate_delivery(e: &kubeclaw_proto::channel::OutboundEnd) -> bool {
         .is_some_and(|err| err.code == "duplicate_delivery")
 }
 
+/// Strict binding (an End never claims a waiter by the legacy oldest-waiter rule) is enabled by the presence of
+/// `turns.ack_outbox`, i.e. for an adapter that declared `acks`.
 async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) {
     match msg.payload {
         Some(coordinator_msg::Payload::OutboundStart(s)) => {
@@ -1290,14 +1410,33 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             }
         }
         Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            let conversation = turns.end_conversation(&e.turn_id, &e.conversation_ref);
             turns.on_end_flagged(&e.turn_id, &e.conversation_ref, e.inbound_consumed_secret);
             if is_duplicate_delivery(&e) {
                 turns.on_duplicate_end(&e.turn_id);
+                // The coordinator stores this End for an `acks` instance: acknowledge it (once), render nothing.
+                turns
+                    .ack(&e.turn_id, format!("http:duplicate:{}", e.turn_id), None)
+                    .await;
+                return;
+            }
+            if turns.is_acked(&e.turn_id) {
+                // A repeat of a delivered turn: acknowledge again, render nothing.
+                turns.forget_unclaimed(&e.turn_id);
+                turns
+                    .ack(&e.turn_id, format!("http:repeat:{}", e.turn_id), None)
+                    .await;
                 return;
             }
             let error = e.error.map(|err| format!("{err:?}"));
-            if let Some(tx) = turns.resolve(&e.turn_id) {
-                let _ = tx
+            let waiter = if turns.ack_outbox.get().is_some() {
+                turns.peek_bound(&e.turn_id)
+            } else {
+                turns.resolve(&e.turn_id)
+            };
+            if let Some(tx) = waiter {
+                let turn_id = e.turn_id.clone();
+                let sent = tx
                     .send(TurnEvent::Done {
                         turn_id: e.turn_id,
                         text: e.text,
@@ -1316,9 +1455,25 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                         },
                     })
                     .await;
+                if sent.is_err() {
+                    // The bound request is gone (its receiver was dropped): nobody saw this End.
+                    turns.release(&turn_id);
+                    turns
+                        .ack(&turn_id, String::new(), Some("recipient_gone"))
+                        .await;
+                }
             } else {
                 turns.forget_unclaimed(&e.turn_id);
-                turns.record_unsolicited(e.turn_id, e.text, error);
+                let end = Unsolicited {
+                    turn_id: e.turn_id.clone(),
+                    text: e.text,
+                    error,
+                };
+                turns.record_unsolicited(end.turn_id.clone(), end.text.clone(), end.error.clone());
+                turns.inbox_push(&conversation, end);
+                turns
+                    .ack(&e.turn_id, format!("http:inbox:{}", e.turn_id), None)
+                    .await;
             }
         }
         Some(coordinator_msg::Payload::Registered(r)) => {
@@ -1608,6 +1763,8 @@ async fn main() {
 
     let (outbox_tx, outbox_rx) = mpsc::channel::<Outbox>(256);
     let turns = Arc::new(TurnBinder::default());
+    // This adapter declares `acks` (Config::register): acknowledge every End it takes.
+    let _ = turns.ack_outbox.set(outbox_tx.clone());
 
     tokio::spawn(run_channel_link(cfg.clone(), outbox_rx, turns.clone()));
 
@@ -3037,5 +3194,285 @@ mod tests {
             binder.resolve("t-y").is_some(),
             "key-a's waiter is untouched (legacy bare-End fallback)"
         );
+    }
+
+    // ---- delivery acknowledgement (spec 2026-10-19 section 8) ----
+
+    fn acking_binder() -> (Arc<TurnBinder>, mpsc::Receiver<Outbox>) {
+        let (otx, orx) = mpsc::channel::<Outbox>(64);
+        let binder = Arc::new(TurnBinder::default());
+        assert!(binder.ack_outbox.set(otx).is_ok());
+        (binder, orx)
+    }
+
+    fn decl() -> Declared {
+        Declared {
+            attachments: true,
+            consulted_links: true,
+        }
+    }
+
+    fn end_in(turn: &str, conv: &str, text: &str) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: turn.into(),
+                    text: text.into(),
+                    conversation_ref: conv.into(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    fn next_ack(rx: &mut mpsc::Receiver<Outbox>) -> Ack {
+        match rx.try_recv() {
+            Ok(Outbox::Ack(a)) => a,
+            Ok(Outbox::Inbound(_)) => panic!("expected an Ack, got an Inbound"),
+            Err(e) => panic!("expected an Ack: {e}"),
+        }
+    }
+
+    #[test]
+    fn the_adapter_declares_acks() {
+        let cfg = test_config(
+            "inst",
+            std::path::Path::new("/x"),
+            "http://127.0.0.1:1".into(),
+        );
+        assert!(cfg.register().features.unwrap().acks);
+    }
+
+    #[tokio::test]
+    async fn an_end_put_in_the_inbox_is_acked_ok_once() {
+        let (binder, mut orx) = acking_binder();
+        dispatch(end_in("t1", "conv-a", "scheduled hello"), &binder, &decl()).await;
+        let a = next_ack(&mut orx);
+        assert_eq!(a.turn_id, "t1");
+        assert!(a.error.is_none());
+        assert!(orx.try_recv().is_err(), "exactly one ack per delivery");
+        let got = binder.inbox_take("conv-a");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "scheduled hello");
+    }
+
+    #[tokio::test]
+    async fn a_redelivered_end_with_no_start_is_inboxed_even_with_a_waiter_pending() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let (binder, mut orx) = acking_binder();
+        let (tx, mut rx) = mpsc::channel::<TurnEvent>(4);
+        binder.register_waiter("conv-a", "k-live", tx);
+        // A bare End (what a redelivery after a restart looks like) must not steal the live waiter.
+        dispatch(end_in("t-old", "conv-a", "old reply"), &binder, &decl()).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the pending request was not given an unrelated End"
+        );
+        assert_eq!(binder.inbox_take("conv-a").len(), 1);
+        assert!(next_ack(&mut orx).error.is_none());
+        // The live turn still binds by key.
+        dispatch(
+            start_msg_in("t-live", "conv-a", "k-live", OriginReply),
+            &binder,
+            &decl(),
+        )
+        .await;
+        dispatch(end_in("t-live", "conv-a", "live"), &binder, &decl()).await;
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_repeat_of_an_acked_turn_is_acked_again_without_rendering_twice() {
+        let (binder, mut orx) = acking_binder();
+        dispatch(end_in("t1", "conv-a", "once"), &binder, &decl()).await;
+        dispatch(end_in("t1", "conv-a", "once"), &binder, &decl()).await;
+        let (a1, a2) = (next_ack(&mut orx), next_ack(&mut orx));
+        assert_eq!((a1.turn_id.as_str(), a2.turn_id.as_str()), ("t1", "t1"));
+        assert!(a1.error.is_none() && a2.error.is_none());
+        assert_eq!(
+            binder.inbox_take("conv-a").len(),
+            1,
+            "rendered (stored) once"
+        );
+        assert_eq!(binder.unsolicited_snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_of_a_waiter_delivered_turn_is_reacked_not_given_to_another_waiter() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut orx) = test_state("http://127.0.0.1:1".to_string(), &dir);
+        let _ = state.turns.ack_outbox.set(state.outbox_tx.clone());
+        let resp = post_message(
+            State(state.clone()),
+            Json(MessageRequest {
+                user: "u".into(),
+                conversation: "c1".into(),
+                text: "hi".into(),
+                idempotency_key: "k1".into(),
+                attachments: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(orx.recv().await, Some(Outbox::Inbound(_))));
+        dispatch(
+            start_msg_in("t1", "c1", "k1", OriginReply),
+            &state.turns,
+            &decl(),
+        )
+        .await;
+        dispatch(end_in("t1", "c1", "answer"), &state.turns, &decl()).await;
+        // Keep the response alive: the client is still there.
+        let a = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+            .await
+            .unwrap();
+        match a {
+            Some(Outbox::Ack(a)) => assert!(a.turn_id == "t1" && a.error.is_none()),
+            _ => panic!("expected the waiter-delivery Ack"),
+        }
+        drop(resp);
+        // Another request is waiting; a repeat of t1 must not feed it.
+        let (tx, mut rx) = mpsc::channel::<TurnEvent>(4);
+        state.turns.register_waiter("c1", "k2", tx);
+        dispatch(end_in("t1", "c1", "answer"), &state.turns, &decl()).await;
+        let again = next_ack(&mut orx);
+        assert!(again.turn_id == "t1" && again.error.is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state.turns.inbox_take("c1").is_empty(),
+            "not rendered or stored a second time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_whose_request_went_away_acks_recipient_gone() {
+        use kubeclaw_proto::channel::OutboundOrigin::OriginReply;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut orx) = test_state("http://127.0.0.1:1".to_string(), &dir);
+        let _ = state.turns.ack_outbox.set(state.outbox_tx.clone());
+        let resp = post_message(
+            State(state.clone()),
+            Json(MessageRequest {
+                user: "u".into(),
+                conversation: "c1".into(),
+                text: "hi".into(),
+                idempotency_key: "k1".into(),
+                attachments: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(orx.recv().await, Some(Outbox::Inbound(_))));
+        drop(resp); // the client disconnects mid-turn
+        dispatch(
+            start_msg_in("t1", "c1", "k1", OriginReply),
+            &state.turns,
+            &decl(),
+        )
+        .await;
+        dispatch(end_in("t1", "c1", "late answer"), &state.turns, &decl()).await;
+        let a = tokio::time::timeout(Duration::from_secs(5), orx.recv())
+            .await
+            .unwrap();
+        match a {
+            Some(Outbox::Ack(a)) => {
+                assert_eq!(a.turn_id, "t1");
+                assert_eq!(a.error.unwrap().code, "recipient_gone");
+            }
+            _ => panic!("expected an Ack"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_inbox_keeps_the_newest_32_per_conversation() {
+        let (binder, _orx) = acking_binder();
+        for i in 0..40 {
+            dispatch(
+                end_in(&format!("t{i}"), "conv-a", &format!("m{i}")),
+                &binder,
+                &decl(),
+            )
+            .await;
+        }
+        dispatch(end_in("other", "conv-b", "b"), &binder, &decl()).await;
+        let a = binder.inbox_take("conv-a");
+        assert_eq!(a.len(), 32);
+        assert_eq!(a[0].turn_id, "t8", "oldest dropped");
+        assert_eq!(a[31].turn_id, "t39");
+        assert_eq!(
+            binder.inbox_take("conv-b").len(),
+            1,
+            "conversations do not share a cap"
+        );
+    }
+
+    async fn get_inbox_json(state: &Arc<AppState>, conv: &str) -> serde_json::Value {
+        use tower::ServiceExt;
+        let resp = build_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/conversations/{conv}/inbox"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_inbox_endpoint_returns_and_clears_and_is_scoped_to_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _orx) = test_state("http://127.0.0.1:1".to_string(), &dir);
+        let _ = state.turns.ack_outbox.set(state.outbox_tx.clone());
+        dispatch(end_in("t1", "conv-a", "for a"), &state.turns, &decl()).await;
+        // Another conversation (another caller) sees nothing of conv-a's.
+        assert_eq!(
+            get_inbox_json(&state, "conv-b").await,
+            serde_json::json!({"ends": []})
+        );
+        let first = get_inbox_json(&state, "conv-a").await;
+        assert_eq!(
+            first,
+            serde_json::json!({"ends": [{"turn_id": "t1", "text": "for a", "error": null}]})
+        );
+        assert_eq!(
+            get_inbox_json(&state, "conv-a").await,
+            serde_json::json!({"ends": []}),
+            "cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_delivery_end_is_acked_once_and_never_rendered() {
+        let (binder, mut orx) = acking_binder();
+        let msg = CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(
+                kubeclaw_proto::channel::OutboundEnd {
+                    turn_id: "dup".into(),
+                    conversation_ref: "conv-a".into(),
+                    error: Some(kubeclaw_proto::channel::Error {
+                        code: "duplicate_delivery".into(),
+                        message: String::new(),
+                    }),
+                    ..Default::default()
+                },
+            )),
+        };
+        let (tx, mut rx) = mpsc::channel::<TurnEvent>(4);
+        binder.register_waiter("conv-a", "k", tx);
+        dispatch(msg, &binder, &decl()).await;
+        let a = next_ack(&mut orx);
+        assert!(a.turn_id == "dup" && a.error.is_none());
+        assert!(orx.try_recv().is_err(), "exactly one ack");
+        assert!(rx.try_recv().is_err(), "not delivered to a waiter");
+        assert!(
+            binder.inbox_take("conv-a").is_empty(),
+            "not stored for the inbox"
+        );
+        assert!(binder.unsolicited_snapshot().is_empty());
     }
 }
