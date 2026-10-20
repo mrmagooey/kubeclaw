@@ -20,6 +20,7 @@ async fn echo_passes_all_checks_in_default_mode() {
         ring,
         keys_listener: Some(keys),
         tool: Some(("echo".into(), json!({"text":"hi"}))),
+        hook: None,
         wait: Duration::from_secs(60),
     })
     .await;
@@ -27,11 +28,15 @@ async fn echo_passes_all_checks_in_default_mode() {
     let ids: Vec<_> = report.results.iter().map(|r| r.id).collect();
     let expected: Vec<_> = CHECKS.iter().map(|c| c.0).collect();
     assert_eq!(ids, expected, "{}", report.render());
-    assert!(
-        report.results.iter().all(|r| r.status == Status::Pass),
-        "{}",
-        report.render()
-    );
+    // C17 is opt-in (no `--hook` here); every other check passes.
+    for r in &report.results {
+        let want = if r.id == "C17" {
+            Status::Skip
+        } else {
+            Status::Pass
+        };
+        assert_eq!(r.status, want, "{}: {}", r.id, report.render());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -56,6 +61,7 @@ async fn echo_in_file_mode_skips_only_rotation() {
         ring,
         keys_listener: None,
         tool: Some(("echo".into(), json!({"text":"hi"}))),
+        hook: None,
         wait: Duration::from_secs(60),
     })
     .await;
@@ -63,11 +69,40 @@ async fn echo_in_file_mode_skips_only_rotation() {
     println!("{}", report.render());
     assert_eq!(report.results.len(), CHECKS.len(), "{}", report.render());
     for r in &report.results {
-        let want = if r.id == "C12" {
+        let want = if r.id == "C12" || r.id == "C17" {
             Status::Skip
         } else {
             Status::Pass
         };
         assert_eq!(r.status, want, "{}: {}", r.id, report.render());
+    }
+}
+
+/// C17 is opt-in: with `--hook` (either spelling) echo's on_attachment answers the built-in sample, and everything else
+/// still passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn echo_passes_the_opt_in_hook_check_with_either_spelling() {
+    for hook in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+        let ring = new_ring();
+        let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keys_port = keys.local_addr().unwrap().port();
+        let (_child, port) = spawn_echo(keys_port);
+        let report = run_capability_suite(SuiteConfig {
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            audience: "echo".into(),
+            ring,
+            keys_listener: Some(keys),
+            tool: Some(("echo".into(), json!({"text":"hi"}))),
+            hook: Some(hook.into()),
+            wait: Duration::from_secs(60),
+        })
+        .await;
+        println!("{}", report.render());
+        assert!(
+            report.results.iter().all(|r| r.status == Status::Pass),
+            "{hook}: {}",
+            report.render()
+        );
+        assert!(report.results.iter().any(|r| r.id == "C17"));
     }
 }

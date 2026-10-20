@@ -31,3 +31,6 @@ base64 = "0.22"
 kubeclaw-coordinator = { path = "../../crates/coordinator", version = "0.1.0" }
 async-trait = "0.1"
 tempfile = "3"
+# hook_sample.rs unit tests: the C17 sample payload validates against the proto schema and its sha256 is real.
+kubeclaw-proto = { path = "../../crates/proto", version = "0.1.0" }
+sha2 = "0.10"

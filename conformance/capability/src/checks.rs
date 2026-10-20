@@ -1,4 +1,4 @@
-//! The 16 capability checks (C1-C16). One `async fn` per check on [`Ctx`].
+//! The 17 capability checks (C1-C17). One `async fn` per check on [`Ctx`].
 use crate::driver::{Driver, Rpc};
 use crate::keys::{
     active_kid, forged_token, identity_token, lifecycle_token, probe_token, rotate,
@@ -17,6 +17,7 @@ pub struct Ctx {
     pub audience: String,
     pub ring: SharedRing,
     pub tool: Option<(String, Value)>,
+    pub hook: Option<String>,
     pub serve_keys: bool,
 }
 
@@ -576,6 +577,34 @@ impl Ctx {
         self.fence("C16", t, "lifecycle", true).await
     }
 
+    /// C17 (opt-in `--hook`): the attachment hook answers the built-in sample payload with a valid, non-error hook result.
+    pub async fn c17(&self) -> CheckResult {
+        let Some(hook) = &self.hook else {
+            return skip("C17", "no --hook given");
+        };
+        let (token, session) = match self.session("C17").await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let params = json!({"name": hook, "arguments": crate::hook_sample::sample_arguments(), "_meta": meta()});
+        let r = match self
+            .driver
+            .call(&token, session.as_deref(), "tools/call", params)
+            .await
+        {
+            Err(e) => fail("C17", e),
+            Ok((reply, _)) if reply.status != 200 => fail("C17", format!("HTTP {}", reply.status)),
+            Ok((_, Err(e))) => fail("C17", e),
+            Ok((_, Ok(Rpc::Error(e)))) => fail("C17", format!("JSON-RPC error: {e}")),
+            Ok((_, Ok(Rpc::Result(r)))) => match crate::hook_sample::check_hook_result(&r) {
+                Ok(d) => pass("C17", format!("{hook} answered the sample payload: {d}")),
+                Err(d) => fail("C17", d),
+            },
+        };
+        self.close(&token, session.as_deref()).await;
+        r
+    }
+
     /// Runs last so it sees every request the suite made.
     pub fn c14(&self) -> CheckResult {
         let r = self.driver.redirects();
@@ -776,6 +805,7 @@ mod tests {
             audience: "echo".into(),
             ring: ring(),
             tool,
+            hook: None,
             serve_keys: false,
         }
     }
@@ -842,10 +872,11 @@ mod tests {
             ring: ring(),
             keys_listener: None,
             tool: None,
+            hook: None,
             wait: Duration::ZERO,
         })
         .await;
-        assert_eq!(rep.results.len(), 16);
+        assert_eq!(rep.results.len(), 17);
         for (r, (id, _)) in rep.results.iter().zip(CHECKS) {
             assert_eq!(r.id, *id);
         }
@@ -868,6 +899,7 @@ mod tests {
             ring: ring(),
             keys_listener: None,
             tool: None,
+            hook: None,
             wait: Duration::ZERO,
         })
         .await;
@@ -993,6 +1025,36 @@ mod tests {
         let c = Fake::new().ctx(None).await;
         c.c3().await;
         assert_eq!(c.c14().status, Status::Pass);
+    }
+
+    #[tokio::test]
+    async fn c17_is_opt_in_and_checks_the_hook_result() {
+        let mut f = Fake::new();
+        assert_eq!(f.ctx(None).await.c17().await.status, Status::Skip);
+        let hooked = |mut c: Ctx| {
+            c.hook = Some("kubeclaw.on_attachment".into());
+            c
+        };
+        // the default fake result ({content:[text]}) is a valid hook result; the call carries the sample + _meta
+        let r = hooked(f.ctx(None).await).c17().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+        let log = f.log.lock().unwrap().clone();
+        let call = log
+            .iter()
+            .find(|b| b["params"]["name"] == "kubeclaw.on_attachment")
+            .expect("hook called by the declared spelling");
+        assert_eq!(call["params"]["arguments"]["attachments"][0]["index"], 0);
+        assert!(!call["params"]["_meta"]["kubeclaw/turn_id"].is_null());
+        for bad in [
+            json!({"isError": false}),
+            json!({"content": [], "isError": true}),
+            json!({"content": [{"type": "text"}]}),
+        ] {
+            f.call_result = bad;
+            assert_eq!(hooked(f.ctx(None).await).c17().await.status, Status::Fail);
+        }
+        f.call_result = json!({"content": []});
+        assert_eq!(hooked(f.ctx(None).await).c17().await.status, Status::Pass);
     }
 
     #[tokio::test]

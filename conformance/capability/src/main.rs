@@ -32,6 +32,9 @@ struct Args {
     /// JSON arguments for --tool (default {})
     #[arg(long, requires = "tool")]
     arguments: Option<String>,
+    /// Opt in to C17: call this hook (`kubeclaw.on_attachment` or `kubeclaw/on_attachment`) with a built-in sample payload
+    #[arg(long, value_parser = parse_hook)]
+    hook: Option<String>,
     #[arg(long, default_value_t = 60)]
     wait_secs: u64,
 }
@@ -49,6 +52,14 @@ fn validate_url(s: &str) -> Result<reqwest::Url, String> {
 /// True when --keys-bind was given but will be ignored (--signing-key-file serves no /keys).
 fn keys_bind_ignored(a: &Args) -> bool {
     a.signing_key_file.is_some() && a.keys_bind.is_some()
+}
+
+fn parse_hook(s: &str) -> Result<String, String> {
+    if kubeclaw_conformance_capability::hook_sample::is_attachment_hook(s) {
+        Ok(s.to_string())
+    } else {
+        Err("--hook accepts only kubeclaw.on_attachment or kubeclaw/on_attachment".into())
+    }
 }
 
 fn parse_arguments(s: &str) -> Result<serde_json::Value, String> {
@@ -102,6 +113,7 @@ async fn main() {
         ring: Arc::new(Mutex::new(ring)),
         keys_listener: listener,
         tool,
+        hook: args.hook,
         wait: Duration::from_secs(args.wait_secs),
     })
     .await;
@@ -137,6 +149,21 @@ mod tests {
         let mut v = base.to_vec();
         v.extend(["--tool", "t", "--arguments", "{}"]);
         assert!(Args::try_parse_from(v).is_ok());
+    }
+
+    #[test]
+    fn hook_accepts_either_attachment_spelling_only() {
+        let base = ["x", "--url", "u", "--audience", "a"];
+        for ok in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+            let mut v = base.to_vec();
+            v.extend(["--hook", ok]);
+            assert_eq!(Args::try_parse_from(v).unwrap().hook.as_deref(), Some(ok));
+        }
+        for bad in ["on_attachment", "kubeclaw.on_turn_pre", ""] {
+            let mut v = base.to_vec();
+            v.extend(["--hook", bad]);
+            assert!(Args::try_parse_from(v).is_err(), "{bad}");
+        }
     }
 
     #[test]

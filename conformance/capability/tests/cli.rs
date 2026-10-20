@@ -55,10 +55,40 @@ async fn cli_passes_echo_with_exit_zero() {
     );
     assert_eq!(
         stdout.trim_end().lines().last(),
-        Some("16 passed, 0 failed, 0 skipped"),
+        Some("16 passed, 0 failed, 1 skipped"),
         "{stdout}"
     );
     assert!(stdout.contains("PASS C13"), "{stdout}");
+    assert!(stdout.contains("SKIP C17"), "C17 is opt-in: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_hook_flag_runs_c17_against_echo() {
+    let keys_port = free_port();
+    let (_child, port) = spawn_echo(keys_port);
+    let out = tokio::time::timeout(
+        Duration::from_secs(150),
+        harness()
+            .args([
+                "--url",
+                &format!("http://127.0.0.1:{port}/mcp"),
+                "--audience",
+                "echo",
+                "--keys-bind",
+                &format!("127.0.0.1:{keys_port}"),
+                "--hook",
+                "kubeclaw.on_attachment",
+                "--wait-secs",
+                "60",
+            ])
+            .output(),
+    )
+    .await
+    .expect("CLI did not exit within 150s")
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("PASS C17"), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -86,7 +116,7 @@ async fn cli_unreachable_capability_exits_one() {
     assert!(stdout.contains("FAIL C1"), "{stdout}");
     assert_eq!(
         stdout.trim_end().lines().last(),
-        Some("0 passed, 1 failed, 15 skipped"),
+        Some("0 passed, 1 failed, 16 skipped"),
         "{stdout}"
     );
 }
@@ -122,6 +152,26 @@ async fn cli_usage_errors_exit_two() {
             "echo",
             "--arguments",
             "x",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --hook takes only the attachment hook, in either spelling.
+    let out = harness()
+        .args([
+            "--url",
+            "http://127.0.0.1:1/mcp",
+            "--audience",
+            "echo",
+            "--hook",
+            "kubeclaw.on_turn_pre",
         ])
         .output()
         .await
