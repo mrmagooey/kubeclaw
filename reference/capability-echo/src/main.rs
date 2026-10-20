@@ -154,7 +154,10 @@ fn on_attachment_result(arguments: &Value) -> Value {
         atts.len()
     );
     for (i, a) in atts.iter().enumerate() {
-        text.push_str(&format!("\n[{i}]"));
+        // The block's own `index` (its position in the inbound's full list, #124) when the coordinator sent one, so a
+        // MIME-filtered list still names the original position; else the position in this call.
+        let index = a["index"].as_u64().map_or(i as u64, |n| n);
+        text.push_str(&format!("\n[{index}]"));
         if let Some(n) = a["name"].as_str() {
             text.push_str(&format!(" name={n}"));
         }
@@ -1101,6 +1104,21 @@ mod tests {
         assert!(
             text.contains("[1] mimeType=image/png") && !text.contains("[1] name="),
             "an absent name is omitted, not invented: {text}"
+        );
+    }
+
+    #[test]
+    fn on_attachment_reports_the_blocks_own_index_when_present() {
+        let result = att_call(
+            "kubeclaw.on_attachment",
+            json!([
+                {"type": "audio", "data": b64(b"aa"), "mimeType": "audio/wav", "name": "memo.wav", "index": 1}
+            ]),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("[1] name=memo.wav mimeType=audio/wav") && !text.contains("[0]"),
+            "{text}"
         );
     }
 
