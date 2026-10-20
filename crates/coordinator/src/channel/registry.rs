@@ -255,6 +255,17 @@ impl ConnectionRegistry {
             .is_some_and(|s| Self::acks_dest(s, None).is_some())
     }
 
+    /// Instances that currently have a live `acks` session.
+    pub fn acks_session_instances(&self) -> Vec<String> {
+        self.instances
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| Self::acks_dest(s, None).is_some())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Whether session `session` of `instance_id` declared `Features.acks` (false for an unknown or ended session).
     pub fn session_declared_acks(&self, instance_id: &str, session: SessionId) -> bool {
         self.instances

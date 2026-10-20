@@ -208,3 +208,23 @@ pub async fn due_resends(
     .fetch_all(db)
     .await?)
 }
+
+/// `due_resends` limited to `instances` (the ones with a live `acks` session), so an offline instance's rows can never
+/// fill the batch and starve the others. Ordered by instance then `id`.
+pub async fn due_resends_for(
+    db: impl PgExecutor<'_>,
+    instances: &[String],
+    now: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<OutboundRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {ROW_COLS} FROM channel_outbound \
+         WHERE state = 'pending' AND next_resend_at <= $1 AND channel_instance_id = ANY($2) \
+         ORDER BY channel_instance_id, id LIMIT $3"
+    ))
+    .bind(now)
+    .bind(instances)
+    .bind(limit)
+    .fetch_all(db)
+    .await?)
+}

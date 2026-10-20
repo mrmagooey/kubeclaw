@@ -1294,7 +1294,8 @@ async fn the_worker_runs_a_sweep_at_startup_and_resends_what_is_due() {
         .execute(&w.pool)
         .await
         .unwrap();
-    // A one-hour tick: only the immediate startup sweep can do any of this inside the test.
+    drain_ends(&mut rx); // the live send of "stale"
+                         // A one-hour tick: only the immediate startup sweep can do any of this inside the test.
     let handle = spawn_worker(
         w.pool.clone(),
         w.registry.clone(),
@@ -1391,4 +1392,94 @@ async fn a_non_acks_sessions_ack_causes_no_database_write() {
         "the row was not written at all"
     );
     assert!(audit_rows(&s.pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_offline_instance_with_a_full_batch_of_due_rows_does_not_starve_a_live_one() {
+    let w = world().await;
+    w.registry.set_instance_acks("chan-plain", true);
+    // chan-a sorts first and stays offline, with more due rows than one batch.
+    sqlx::query(
+        "INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame) \
+         SELECT 'chan-a', 'bulk-' || g, 'room-1', '\\x00'::bytea FROM generate_series(1, 1100) g",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    finish_turn(&w.sink, "chan-plain", "live1", REF, "x").await;
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-plain", acking(), 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-plain", 10)
+            .await
+            .unwrap()[0]
+            .attempts
+            == 1
+    })
+    .await;
+    drain_ends(&mut rx);
+    sqlx::query("UPDATE channel_outbound SET next_resend_at = now() - interval '1 second' WHERE turn_id = 'live1'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let report = resend_pass(&w.pool, &w.registry, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(report.resent, 1);
+    assert_eq!(drain_ends(&mut rx).len(), 1);
+}
+
+#[tokio::test]
+async fn an_undecodable_stored_end_is_failed_once_not_retried_every_tick() {
+    let w = world().await;
+    let (mut rx, _id) = stored_and_sent(&w, "ok").await;
+    // 0xFF is not a valid protobuf tag stream.
+    sqlx::query(
+        "INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame) \
+         VALUES ('chan-a', 'bad', 'room-1', '\\xffffffffff'::bytea)",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    resend_pass(&w.pool, &w.registry, later()).await.unwrap();
+    assert_eq!(
+        state_of(&w.pool, "chan-a", "bad").await.as_deref(),
+        Some("failed")
+    );
+    let code: String =
+        sqlx::query_scalar("SELECT failure_code FROM channel_outbound WHERE turn_id = 'bad'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(code, "undecodable");
+    // The good row is still resent and the bad one is not touched again.
+    assert_eq!(drain_ends(&mut rx).len(), 1);
+    assert_eq!(
+        resend_pass(&w.pool, &w.registry, later())
+            .await
+            .unwrap()
+            .resent,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_flood_of_acks_from_one_session_is_all_processed() {
+    let s = spawn(FakeLlm::scripted(vec![])).await;
+    load_or_create_conversation(&s.pool, "chan-a", REF)
+        .await
+        .unwrap();
+    for i in 0..100 {
+        store_row(&s, &format!("f{i}")).await;
+    }
+    let (tx, mut stream, _r) = connect(&s, acking()).await;
+    for _ in 0..100 {
+        next_end(&mut stream).await;
+    }
+    for i in 0..100 {
+        tx.send(ack_msg(ok_ack(&format!("f{i}")))).await.unwrap();
+    }
+    wait_for("all acks applied", || async {
+        row_count(&s.pool, "chan-a").await == 0
+    })
+    .await;
 }

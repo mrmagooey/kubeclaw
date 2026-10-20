@@ -442,3 +442,20 @@ async fn set_acks_returning_previous_reports_the_old_value_in_the_same_statement
         0
     );
 }
+
+#[tokio::test]
+async fn due_resends_for_only_returns_the_named_instances() {
+    let (pool, _g) = setup().await;
+    put(&pool, "chan-a", "t1").await;
+    let now = Utc::now() + Duration::seconds(1);
+    let none =
+        kubeclaw_store::channel_outbound::due_resends_for(&pool, &["other".to_string()], now, 10)
+            .await
+            .unwrap();
+    assert!(none.is_empty());
+    let one =
+        kubeclaw_store::channel_outbound::due_resends_for(&pool, &["chan-a".to_string()], now, 10)
+            .await
+            .unwrap();
+    assert_eq!(one.len(), 1);
+}

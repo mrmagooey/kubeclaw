@@ -103,11 +103,11 @@ pub fn sanitise_code(code: &str) -> String {
     }
 }
 
-/// An adapter-supplied failure message: control characters removed, at most 512 characters (on a char boundary).
+/// An adapter-supplied failure message: control and Unicode format characters (bidi, zero-width) removed, at most 512 characters (on a char boundary).
 pub fn sanitise_message(message: &str) -> String {
     message
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::turn::rich::is_format_char(*c))
         .take(512)
         .collect()
 }
@@ -174,9 +174,24 @@ pub async fn resend_pass(
     registry: &ConnectionRegistry,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ResendReport> {
-    let rows = kubeclaw_store::channel_outbound::due_resends(pool, now, REDELIVER_BATCH).await?;
+    // Only instances with a live acks session are queried (each with its own batch), so an offline instance's rows can
+    // neither fill a batch nor starve the others.
+    let mut instances = registry.acks_session_instances();
+    instances.sort();
     let mut skip: HashSet<String> = HashSet::new();
     let mut report = ResendReport::default();
+    let mut rows = Vec::new();
+    for instance in &instances {
+        rows.extend(
+            kubeclaw_store::channel_outbound::due_resends_for(
+                pool,
+                std::slice::from_ref(instance),
+                now,
+                REDELIVER_BATCH,
+            )
+            .await?,
+        );
+    }
     for row in rows {
         let instance = row.channel_instance_id.as_str();
         if skip.contains(instance) {
@@ -189,7 +204,20 @@ pub async fn resend_pass(
         let end = match OutboundEnd::decode(row.end_frame.as_slice()) {
             Ok(end) => end,
             Err(e) => {
-                tracing::warn!(error = %e, instance_id = instance, turn_id = %row.turn_id, "stored channel end does not decode; skipping it");
+                // Fail it once rather than WARN on every tick.
+                tracing::warn!(error = %e, instance_id = instance, turn_id = %row.turn_id, "stored channel end does not decode; marking it failed");
+                if let Err(e) = kubeclaw_store::channel_outbound::fail(
+                    pool,
+                    instance,
+                    &row.turn_id,
+                    "undecodable",
+                    "",
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, instance_id = instance, "recording an undecodable stored end failed");
+                }
+                registry.forget_stored_sends(instance, &row.turn_id);
                 continue;
             }
         };
@@ -209,14 +237,14 @@ pub async fn resend_pass(
     Ok(report)
 }
 
-/// One worker pass: resend what is due at `now`, expire pending rows older than `EXPIRE_AFTER` (WARN with instance and
-/// turn; no audit) and prune finished rows older than `PRUNE_AFTER`.
+/// One worker pass: expire pending rows older than `EXPIRE_AFTER` (WARN with instance and turn; no audit), prune finished
+/// rows older than `PRUNE_AFTER`, then resend what is due at `now`.
 pub async fn sweep(
     pool: &PgPool,
     registry: &ConnectionRegistry,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ResendReport> {
-    let report = resend_pass(pool, registry, now).await?;
+    // Expire first, so an expired row is never resent.
     for (instance, turn) in
         kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await?
     {
@@ -224,6 +252,7 @@ pub async fn sweep(
         registry.forget_stored_sends(&instance, &turn);
     }
     kubeclaw_store::channel_outbound::prune_done_older_than(pool, PRUNE_AFTER).await?;
+    let report = resend_pass(pool, registry, now).await?;
     Ok(report)
 }
 
@@ -285,6 +314,7 @@ mod tests {
         assert_eq!(sanitise_message("a\u{0}b\nc\u{1b}[31m"), "abc[31m");
         let cut = sanitise_message(&"€".repeat(600));
         assert_eq!(cut.chars().count(), 512);
+        assert_eq!(sanitise_message("a\u{202e}b\u{200b}c\u{feff}d"), "abcd");
         assert_eq!(sanitise_message(""), "");
     }
 }

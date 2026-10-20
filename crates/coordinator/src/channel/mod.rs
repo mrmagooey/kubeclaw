@@ -20,6 +20,9 @@ use kubeclaw_proto::channel::{
     Registered,
 };
 use registry::ConnectionRegistry;
+
+/// Per-session bound on concurrently processed `Ack` frames (#155).
+const MAX_ACKS_IN_FLIGHT: usize = 32;
 use sink::RegistryOutboundSink;
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
@@ -735,6 +738,8 @@ async fn handle_connection_body(
     }
 
     let gate = gate::SeqGate::default();
+    // #155: at most this many `Ack` store calls in flight per session; a flooding session waits (nothing is dropped).
+    let ack_permits = Arc::new(tokio::sync::Semaphore::new(MAX_ACKS_IN_FLIGHT));
     // W2 (review follow-up): a rotated/deleted channel instance's live
     // session must not keep processing frames on the old credential
     // forever -- `registry::revoke` cancels `cancel` after such a write
@@ -809,10 +814,16 @@ async fn handle_connection_body(
                             // store call is spawned: this loop never blocks on the database.
                             Some(ChannelPayload::Ack(ack)) => {
                                 if registry.session_declared_acks(&instance_id, session_id) {
+                                    let permit = tokio::select! {
+                                        p = ack_permits.clone().acquire_owned() => p.ok(),
+                                        _ = cancel.cancelled() => None,
+                                    };
+                                    let Some(permit) = permit else { continue };
                                     let pool = deps.pool.clone();
                                     let registry = registry.clone();
                                     let instance_id = instance_id.clone();
                                     tokio::spawn(async move {
+                                        let _permit = permit;
                                         if let Err(e) =
                                             outbox::handle_ack(&pool, &registry, &instance_id, ack)
                                                 .await
