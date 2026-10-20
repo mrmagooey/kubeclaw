@@ -1229,9 +1229,7 @@ mod tests {
         );
     }
 
-    /// Positive control for the test above: when NEITHER trailing user
-    /// message is a directive, the plain-echo default still uses the
-    /// literal last message, unchanged from before this fix.
+    /// #147: every text block of the echoed message is joined by newlines.
     #[test]
     fn the_echoed_message_has_every_text_block_joined_by_newlines() {
         let messages = vec![msg(
@@ -1282,6 +1280,9 @@ mod tests {
         );
     }
 
+    /// Positive control for `a_trailing_hook_injected_message_does_not_suppress_the_real_directive`:
+    /// when NEITHER trailing user message is a directive, the plain-echo default still uses the
+    /// literal last message, unchanged from before this fix.
     #[test]
     fn trailing_non_directive_messages_still_echo_the_literal_last_one() {
         let messages = vec![

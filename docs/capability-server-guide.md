@@ -70,31 +70,38 @@ What your tool returns, and what the model and the user each see, is
 
 ## 6. Hooks
 
-A hook is a tool with a reserved name. You declare the ones you serve in the manifest's `hooks` array; no other `kubeclaw/` name is
-accepted there. The turn hooks are hidden from the model but not outside authorization: the coordinator calls them only for a principal
+A hook is a tool with a reserved name. You declare the ones you serve in the manifest's `hooks` array; no other `kubeclaw/` or `kubeclaw.` name is
+accepted there. Each hook has two spellings: the dotted form is preferred and the `kubeclaw/` form remains accepted (`kubeclaw/on_attachment`, `kubeclaw/on_turn_pre`, `kubeclaw/on_turn_post`, `kubeclaw/on_principal_disabled`, `kubeclaw/on_principal_enabled`, `kubeclaw/on_principal_erased`). Declaring both spellings of one hook is a 400, and the coordinator calls you with the
+spelling your manifest declared. The turn hooks are hidden from the model but not outside authorization: the coordinator calls them only for a principal
 who may reach `capability:<your name>`. The three principal-lifecycle hooks are the exception (they are about a user, not called for one; see the capability author guide section 5m). Authority: architecture spec section 6.3; M2b spec section 6; code in
-`crates/coordinator/src/turn/hooks.rs`.
+`crates/coordinator/src/turn/hooks.rs`. The attachment hook has its own walkthrough: [Writing an attachment hook](capability-author-guide.md#5n-writing-an-attachment-hook).
+
+**`tools/list` rule.** A server may omit its hook tools from `tools/list`; hooks are called by name regardless. If you do list them, the coordinator never shows any tool whose name starts with `kubeclaw.` or `kubeclaw/` to the model, and the gateway's `/mcp` refuses a call to one.
 
 | Hook | When | Arguments | You return | On failure |
 |---|---|---|---|---|
-| `kubeclaw/on_attachment` | before the model runs, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>"}]}` | content blocks (for example a transcript) | fail closed: the turn fails |
-| `kubeclaw/on_turn_pre` | before the model runs, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
-| `kubeclaw/on_turn_post` | after the reply was sent | `{}` | ignored | fail open (logged) |
-| `kubeclaw/on_principal_disabled` | after a user is disabled (not on an idempotent repeat) | `{"principal","event","event_id","occurred_at"}` | ignored (`isError: true` or an error is retried) | retried with backoff for up to 7 days |
-| `kubeclaw/on_principal_enabled` | after a user is re-enabled | as above | as above | as above |
-| `kubeclaw/on_principal_erased` | after a user's erase completes for the first time | as above | as above | as above |
+| `kubeclaw.on_attachment` | before the model runs, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>", "index": <position in the original list>, "sha256": "<hex>", "size": <bytes>, "name": "<optional filename>"}]}`, only the attachments matching your `hook_config` `mime` filter | content blocks (for example a transcript); empty `content` for attachments you do not handle | fail closed: the turn fails |
+| `kubeclaw.on_turn_pre` | before the model runs, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
+| `kubeclaw.on_turn_post` | after the reply was sent | `{}` | ignored | fail open (logged) |
+| `kubeclaw.on_principal_disabled` | after a user is disabled (not on an idempotent repeat) | `{"principal","event","event_id","occurred_at"}` | ignored (`isError: true` or an error is retried) | retried with backoff for up to 7 days |
+| `kubeclaw.on_principal_enabled` | after a user is re-enabled | as above | as above | as above |
+| `kubeclaw.on_principal_erased` | after a user's erase completes for the first time | as above | as above | as above |
+
+**`hook_config`.** An optional manifest field keyed by hook name: `{"kubeclaw.on_attachment": {"mime": ["audio/*"], "budget_secs": 20}}`.
+`mime` (1 to 16 entries) is for `on_attachment` only; `budget_secs` (1 to 30) is for the three turn hooks only. The full rules are in the author guide.
 
 The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override. The lifecycle hooks are delivered from a durable outbox, not from a turn.
 
 - **Failure means** a transport error, a timeout, a 5xx, or a result with `isError: true`. For `on_attachment` any of these, the coordinator being unable to create your tokens, or an
   over-size payload, fails the turn (a fail-open hook with a mint failure is skipped). A capability the principal may not reach is
-  skipped silently, whatever the hook kind. If an audio attachment arrives and no authorized capability serves `on_attachment`, the turn
-  fails with a transcription-unavailable error.
+  skipped silently, whatever the hook kind. If an audio attachment arrives and no authorized capability that was sent the audio returns a text block with non-whitespace text, the turn
+  fails with a transcription-unavailable error. A result with no `content` is treated as empty.
+- **Telling the user why.** A fail-closed hook may return `isError: true` with a string `_meta["kubeclaw/user_message"]`; the user sees it sanitised and capped at 300 characters as `<capability>: <message>`.
 - **Injected content** is added to that turn's prompt as one user-role message per capability that returned content. It is not
   stored in the conversation, so the next turn does not see it unless the hook returns it again. Annotations on hook results are ignored.
-- **Budget.** All capabilities that serve one hook run concurrently under one 10 s budget for the phase, and each call is also bounded
-  by the usual 30 s request timeout. When the phase budget runs out, a fail-closed hook fails the turn and a fail-open hook is skipped.
-- **Size.** The coordinator inlines at most 8 MiB of attachment content into one hook call (`MAX_INLINE_CONTENT_BYTES`). Over that,
+- **Budget.** Capabilities that serve one hook run concurrently, and each call has its own timeout: the `budget_secs` of your `hook_config` entry for that hook,
+  a 10 s budget by default, at most 30 s (the request cap). The phase ends after at most the largest budget among the capabilities it called. When your budget runs out, a fail-closed hook fails the turn and a fail-open hook drops only your result; other capabilities' results are kept.
+- **Size.** The coordinator inlines at most 8 MiB of attachment content into one hook call (`MAX_INLINE_CONTENT_BYTES`), counted per capability on what that capability receives. Over that,
   `on_attachment` fails the turn.
 - **Attachments reach you only here.** The bytes of a user's attachment arrive through `kubeclaw/on_attachment` and nowhere else. A tool cannot fetch them: a `tools/call` carries the model's arguments only. If a tool needs the content, return it from the hook (a transcript, say): the model sees the hook's result and can pass what it needs as tool arguments.
 - **Order.** Capabilities are called in name order; the results are injected in that order.

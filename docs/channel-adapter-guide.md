@@ -676,6 +676,10 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   `message`, never by failing, and treat an unknown code as an error End like any other. The `message` of `turn_error` is
   free text and **not a contract**: show it, do not match on it.
 
+**A hook's message in `turn_error`.** When an attachment hook (or any fail-closed hook) refuses a turn and supplies its own explanation, the `turn_error` `message` is
+`<capability name>: <text>`. That text is third-party plain text: the coordinator strips control and format characters and caps it at 300 characters, but the
+capability wrote it. Render it as plain text, never as markup (no HTML, Markdown or platform rich text), escape it for your platform, and do not turn a URL in it into a trusted link. The error code is still `turn_error`.
+
 **Cancel.** Set `Inbound.control = CONTROL_CANCEL` (1) to cancel the sender's running turn and
 all of the sender's queued messages in `conversation_ref`. Send `text` and attachments empty;
 `native_identity` and `conversation_ref` are as for a message. CANCEL is honoured on `none` and
