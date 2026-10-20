@@ -391,12 +391,12 @@ async fn the_live_send_and_the_attach_redelivery_of_one_stored_end_deliver_once(
                 .await
                 .unwrap();
             assert_eq!(
-                w.registry.route_stored_end("chan-a", end),
+                w.registry.route_stored_end("chan-a", end, None),
                 RouteOutcome::Deduped
             );
         } else {
             assert_eq!(
-                w.registry.route_stored_end("chan-a", end),
+                w.registry.route_stored_end("chan-a", end, None),
                 RouteOutcome::Delivered
             );
             redeliver_pending(&w.pool, &w.registry, "chan-a", id)

@@ -438,7 +438,7 @@ impl RegistryOutboundSink {
                 // Accepted race: the row is inserted with `next_resend_at = now()`, and `mark_sent_by_turn` below runs
                 // only after the live send. A resend tick landing in that window resends the End just sent, so an
                 // adapter can occasionally see the same End twice right after it was first sent (it dedupes by turn_id).
-                let outcome = self.registry.route_stored_end(instance_id, end);
+                let outcome = self.registry.route_stored_end(instance_id, end, parts.target);
                 if outcome == RouteOutcome::Delivered {
                     // A live send counts as a send: back the resend worker off from it.
                     if let Err(e) = kubeclaw_store::channel_outbound::mark_sent_by_turn(
