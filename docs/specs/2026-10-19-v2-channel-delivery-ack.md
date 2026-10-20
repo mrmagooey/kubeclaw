@@ -92,8 +92,9 @@ DEFAULT false`.
   ack/fail is scoped to the instance of the session that sent it, never trusting the frame,
   and is a no-op when the row is unknown or not `pending`.
 - Erasure: `erase_core` (`crates/store/src/conversation.rs`, inside its transaction and
-  advisory lock) and `erase_principal_rows` delete the instance's rows for the erased
-  conversation, matched by the original `conversation_ref` before it is overwritten.
+  advisory lock) deletes the instance's rows for the erased conversation; principal erase
+  reaches conversations only through `erase_by_id` → `erase_core` (`erase_principal_rows`
+  handles no conversations), so it is covered, matched by the original `conversation_ref` before it is overwritten.
   `enqueue`'s existence check prevents a turn that finishes after an erase from re-storing
   its reply.
 
