@@ -271,7 +271,7 @@ ignores them and behaves as in default mode.
   stored, the `outbound_buffer_frames` limit (256) bounds only the in-memory Start queue of default mode, which an `acks` instance does
   not use: it is not a cap on how many Ends are kept.
 - **Delivered and redelivered.** A live session of the instance receives the End as it is produced. A session that attaches (or is
-  promoted, section 7) is sent every pending End of the instance in order. An End that is not acked is resent with a backoff of
+  promoted, section 7) is sent the pending Ends of the instance in order (as many as its channel takes at once; the rest follow on the resend tick, every 15 s). An End that is not acked is resent with a backoff of
   `min(30 s << min(attempts, 7), 1 h)`, to the instance's live `acks` session. A pending End that is still unacked after 7 days
   expires and is dropped (logged at WARN).
 - **What an Ack means.** `Ack{turn_id}` means "the end was handed to the adapter's own delivery surface; durability after that is the adapter's". It is
@@ -280,7 +280,7 @@ ignores them and behaves as in default mode.
 - **`Ack.error`.** `Ack{turn_id, error{code, message}}` is a terminal failure to render: the coordinator stops resending, records it
   (one audit row, `channel_delivery_failed`, carrying the code only) and keeps the failed row, without its text, for 7 days. Use it
   only when retrying cannot help, for example `recipient_gone` (the recipient, room or request the end was for no longer exists). `code` must match
-  `^[a-z0-9_]{1,64}$` or it is recorded as `invalid`; `message` is stripped of control characters, cut to 512 characters and kept only in the
+  `^[a-z0-9_]{1,64}$` or it is recorded as `invalid`; `message` is stripped of control and format characters, cut to 512 characters and kept only in the
   database, never in logs. An `Ack` for an unknown, already acked or already failed turn is a no-op.
 - **Duplicates are possible.** Delivery is at-least-once: a live send and an attach-time redelivery, a resend before your Ack arrived, or a
   coordinator restart can each repeat an End. Dedupe by `turn_id` and ack the repeat again (without rendering twice). An End with

@@ -30,10 +30,10 @@ fn guide_documents_both_modes_and_the_ack_contract() {
             "the end was handed to the adapter's own delivery surface; durability after that is the adapter's",
             "`recipient_gone`",
             "`min(30 s << min(attempts, 7), 1 h)`",
-            "7 days",
+            "A pending End that is still unacked after 7 days expires and is dropped",
             "Dedupe by `turn_id`",
             "must still ack it",
-            "true to false",
+            "(true to false), its pending rows are marked expired",
             "unless an `acks` session of the instance is still live",
             "never be bound to an unrelated pending request",
             "`outbound_buffer_frames` limit (256) bounds only the in-memory Start queue",
@@ -73,7 +73,8 @@ fn changelog_records_the_wire_fields_and_the_behaviour_change() {
             "`Ack.error` (field 3)",
             "`0049_channel_delivery_ack.sql`",
             "Inbound dedupe key is recorded before the Start is sent",
-            "(#155, #171)",
+            "Inbound dedupe key is recorded before the Start is sent (#171, all adapters)",
+            "adapter guide section 3 \"Durable delivery\" (#155, #171)",
         ],
     );
 }
