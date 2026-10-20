@@ -147,16 +147,26 @@ pub async fn load_keys_until_ready(state: Arc<ProxyState>) {
     }
 }
 
-/// The purpose fence (conformance C15/C16): `verify_identity` accepts any `purpose`, so this proxy enforces it. A probe or
-/// lifecycle token is good for `initialize`, `notifications/*` and `tools/list` only, never a `tools/call`. Fails closed: a
-/// non-empty body that is not JSON-RPC cannot be shown to be harmless.
+/// The purpose fence (conformance C15/C16): `verify_identity` accepts any `purpose`, so this proxy enforces it. A probe token
+/// is good for `initialize`, `notifications/*` and `tools/list` only, never a `tools/call`. A lifecycle token may also
+/// `tools/call` a reserved hook name (`kubeclaw/...`), and nothing else. Fails closed: a non-empty body that is not JSON-RPC
+/// cannot be shown to be harmless.
 fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
-    if purpose.is_none() || body.is_empty() {
+    let Some(purpose) = purpose else { return false };
+    if body.is_empty() {
         return false;
     }
+    let lifecycle = purpose == kubeclaw_broker::LIFECYCLE_PURPOSE;
+    let refused = |m: &serde_json::Value| {
+        m["method"] == "tools/call"
+            && !(lifecycle
+                && m["params"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("kubeclaw/")))
+    };
     match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(serde_json::Value::Array(batch)) => batch.iter().any(|m| m["method"] == "tools/call"),
-        Ok(m) => m["method"] == "tools/call",
+        Ok(serde_json::Value::Array(batch)) => batch.iter().any(refused),
+        Ok(m) => refused(&m),
         Err(_) => true,
     }
 }
@@ -476,9 +486,25 @@ mod tests {
             200,
             "ordinary token still calls tools"
         );
+        // A lifecycle token may call a reserved hook name, a probe token may not, and a mixed batch is refused.
+        let hook = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw/on_principal_erased"}}"#;
+        assert_eq!(
+            post_body(&h, &life, hook).await.0,
+            200,
+            "lifecycle token reaches a hook"
+        );
+        assert_eq!(
+            post_body(&h, &probe, hook).await.0,
+            403,
+            "probe token never calls tools"
+        );
+        assert_eq!(
+            post_body(&h, &life, &format!("[{hook},{call}]")).await.0,
+            403
+        );
         assert_eq!(
             up.received_requests().await.unwrap().len(),
-            3 * 2 + 2 + 1,
+            3 * 2 + 2 + 1 + 1,
             "the fenced calls never reached the upstream"
         );
     }
