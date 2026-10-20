@@ -4,6 +4,7 @@ mod device;
 pub(crate) use device::valid_native;
 pub mod gate;
 pub mod history;
+mod inflight;
 pub mod outbox;
 pub mod registry;
 pub mod sink;
@@ -738,6 +739,8 @@ async fn handle_connection_body(
     }
 
     let gate = gate::SeqGate::default();
+    // #171: spawned inbound handlers not yet admitted; a clean half-close waits for them.
+    let inflight = inflight::Inflight::default();
     // #155: at most this many `Ack` store calls in flight per session; a flooding session waits (nothing is dropped).
     let ack_permits = Arc::new(tokio::sync::Semaphore::new(MAX_ACKS_IN_FLIGHT));
     // W2 (review follow-up): a rotated/deleted channel instance's live
@@ -796,6 +799,7 @@ async fn handle_connection_body(
                                     verified_hash: verified_hash.clone(),
                                     secret_chat: secret_chat.clone(),
                                     session_id,
+                                    admitted: inflight.register(),
                                 },
                                 inbound_msg,
                                 slot,
@@ -846,7 +850,21 @@ async fn handle_connection_body(
                         }
                         break;
                     }
-                    None => break, // clean EOF from the peer
+                    // Clean EOF from the peer. #171: a frame read just before the half-close still gets its Start
+                    // or refusal End on this (still live) session, so wait for the handlers to be admitted, bounded.
+                    // A revoke ends the wait at once; on timeout the handlers carry on and route normally.
+                    None => {
+                        let wait = deps.turn_control.inbound_drain_timeout();
+                        tokio::select! {
+                            admitted = inflight.wait_admitted(wait) => {
+                                if !admitted {
+                                    tracing::warn!(instance_id = %instance_id, "detaching a half-closed session: in-flight inbounds were not admitted in time");
+                                }
+                            }
+                            _ = cancel.cancelled() => {}
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -863,6 +881,8 @@ struct Origin {
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
     /// The registry session this Inbound arrived on; its turn's replies are pinned to it (S6, #54).
     session_id: registry::SessionId,
+    /// #171: released once this Inbound's Start or refusal End has been sent (or on drop).
+    admitted: inflight::Admitted,
 }
 
 /// What `verify_inbound` proved about an `Inbound`.
@@ -1558,6 +1578,7 @@ async fn handle_inbound_body(
         verified_hash,
         secret_chat,
         session_id: _,
+        mut admitted,
     } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
@@ -1852,6 +1873,7 @@ async fn handle_inbound_body(
             }
             Seen::Proceed => {
                 accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+                admitted.fire();
                 drop(slot);
                 run_accepted(
                     &deps,
@@ -1866,13 +1888,42 @@ async fn handle_inbound_body(
             }
         },
         Entered::Queued(waiter) => {
+            // #171: the key is recorded BEFORE the queued Start goes out, so a Start (queued or running) always
+            // means the dedupe key is durable. Whatever ends the wait without the turn running releases it again
+            // (a cancel keeps it: R5). The waiter is dropped first on a duplicate/failure, which removes its queue entry.
+            match record_seen(&deps, &instance_id, &m.idem).await {
+                Seen::Duplicate => {
+                    drop(waiter);
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
+                        .await;
+                    return;
+                }
+                Seen::Failed => {
+                    drop(waiter);
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: IDENTITY_UNAVAILABLE_CODE,
+                            message: IDENTITY_UNAVAILABLE_MESSAGE,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Seen::Proceed => {}
+            }
             sink.mark_queued(&turn_id);
             accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+            admitted.fire();
             drop(slot);
             // DEQUEUE: wait for the slot (FIFO).
             match waiter.wait().await {
                 // A queued message outlives a revoked credential's session unless re-checked
-                // here, BEFORE record_seen, quota or hooks (G5a final review): the credential
+                // here, BEFORE quota or hooks (G5a final review): the credential
                 // that admitted it must still be current. Fail closed on a query error too.
                 Ok(guard)
                     if !matches!(
@@ -1888,6 +1939,7 @@ async fn handle_inbound_body(
                          longer current (revoked, rotated, or not verifiable); slot released"
                     );
                     drop(guard);
+                    release_seen(&deps, &instance_id, &m.idem).await;
                     end_coded(
                         &sink,
                         &turn_id,
@@ -1907,6 +1959,7 @@ async fn handle_inbound_body(
                     tracing::warn!(instance_id = %instance_id, turn_id = %turn_id,
                         "ending a queued message: its sender's device identity needs a re-link; slot released");
                     drop(guard);
+                    release_seen(&deps, &instance_id, &m.idem).await;
                     end_coded(
                         &sink,
                         &turn_id,
@@ -1915,54 +1968,26 @@ async fn handle_inbound_body(
                     )
                     .await;
                 }
-                Ok(guard) => match record_seen(&deps, &instance_id, &m.idem).await {
-                    Seen::Proceed => {
-                        run_accepted(
-                            &deps,
-                            &sink,
-                            &instance_id,
-                            &turn_id,
-                            conversation_ref,
-                            m,
-                            guard,
-                        )
-                        .await;
-                    }
-                    // The Start already went out (spec R2), so a duplicate is not silent here.
-                    Seen::Duplicate => {
-                        end_coded(
-                            &sink,
-                            &turn_id,
-                            DUPLICATE_DELIVERY_CODE,
-                            DUPLICATE_DELIVERY_MESSAGE,
-                        )
-                        .await;
-                    }
-                    Seen::Failed => {
-                        end_coded(
-                            &sink,
-                            &turn_id,
-                            IDENTITY_UNAVAILABLE_CODE,
-                            IDENTITY_UNAVAILABLE_MESSAGE,
-                        )
-                        .await;
-                    }
-                },
+                Ok(guard) => {
+                    run_accepted(
+                        &deps,
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        conversation_ref,
+                        m,
+                        guard,
+                    )
+                    .await;
+                }
                 Err(Denied::Cancelled(by)) => {
                     // An explicitly cancelled message must not be resurrected by an adapter
-                    // replay (spec R5): record its key, best-effort.
-                    if let Some(k) = &m.idem {
-                        if let Err(e) =
-                            kubeclaw_store::inbound::mark_inbound_seen(&deps.pool, &instance_id, k)
-                                .await
-                        {
-                            tracing::error!(error = %e, instance_id = %instance_id, "recording a cancelled queued message's dedupe key failed");
-                        }
-                    }
+                    // replay (spec R5): its key stays recorded (it was recorded at admission).
                     audit_turn_cancel(&deps.pool, &turn_id, &by).await;
                     end_coded(&sink, &turn_id, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE).await;
                 }
                 Err(Denied::Shutdown) => {
+                    release_seen(&deps, &instance_id, &m.idem).await;
                     end_coded(
                         &sink,
                         &turn_id,
@@ -1973,6 +1998,17 @@ async fn handle_inbound_body(
                 }
             }
         }
+    }
+}
+
+/// Releases a recorded dedupe key for a queued message that never ran, so the adapter's replay is not dropped. A failed
+/// release is logged, never propagated. (If the process dies first the key stays recorded: an accepted window, spec 7.)
+async fn release_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>) {
+    let Some(key) = idem else { return };
+    if let Err(e) =
+        kubeclaw_store::inbound::release_inbound_seen(&deps.pool, instance_id, key).await
+    {
+        tracing::error!(error = %e, instance_id = %instance_id, dedupe_key = %key, "releasing a queued message's dedupe key failed");
     }
 }
 

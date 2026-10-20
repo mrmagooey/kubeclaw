@@ -34,6 +34,8 @@ pub const DEFAULT_TURN_MAX: Duration = Duration::from_secs(3600);
 /// its own 10 s client timeout) plus the database round trips around it, yet finite, so a stuck
 /// verifier or database call cannot hold a session's ordering gate (head-of-line) forever.
 pub const DEFAULT_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a session that the adapter half-closed waits for its in-flight inbounds to be admitted (#171).
+pub const DEFAULT_INBOUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The ordering key: one running turn per conversation of one channel instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -338,6 +340,7 @@ pub struct TurnControl {
     idle: Notify,
     max_turn: Duration,
     prepare_timeout: Duration,
+    inbound_drain_timeout: Duration,
 }
 
 impl Default for TurnControl {
@@ -353,6 +356,7 @@ impl TurnControl {
             idle: Notify::new(),
             max_turn,
             prepare_timeout: DEFAULT_PREPARE_TIMEOUT,
+            inbound_drain_timeout: DEFAULT_INBOUND_DRAIN_TIMEOUT,
         }
     }
 
@@ -360,6 +364,17 @@ impl TurnControl {
     pub fn with_prepare_timeout(mut self, prepare_timeout: Duration) -> Self {
         self.prepare_timeout = prepare_timeout;
         self
+    }
+
+    /// Overrides the graceful-stop wait (tests; production uses `DEFAULT_INBOUND_DRAIN_TIMEOUT`).
+    pub fn with_inbound_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.inbound_drain_timeout = timeout;
+        self
+    }
+
+    /// The bound a half-closed session puts on waiting for its in-flight inbounds (#171).
+    pub fn inbound_drain_timeout(&self) -> Duration {
+        self.inbound_drain_timeout
     }
 
     /// The bound `handle_inbound_body` puts on one `Inbound`'s PREPARE phase.

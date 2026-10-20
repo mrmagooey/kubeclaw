@@ -2581,28 +2581,30 @@ async fn duplicates_get_start_and_duplicate_end_and_never_hold_a_slot() {
     );
     started.recv().await; // r1 (call #2)
 
-    // (3) A QUEUED message whose key was recorded meanwhile: Start (at accept), then End
-    // `duplicate_delivery` at dequeue; the next message still runs.
+    // (3) A QUEUED message's key is recorded when it is queued (#171), BEFORE its Start, so a
+    // recording made meanwhile by anything else is a no-op for it: q1 still runs at dequeue (it
+    // used to end `duplicate_delivery` here) and q2 runs after it.
     let q1 = scoped_key(&pool, "chan-dup", "conv-2", "alice-native", "q1").await;
-    kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", &q1)
-        .await
-        .unwrap();
+    assert!(
+        !kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-dup", &q1)
+            .await
+            .unwrap(),
+        "q1 was already recorded when its queued Start went out"
+    );
     release.add_permits(1); // r1 finishes
     let r1_end = recv_end(&mut stream).await;
     assert!(r1_end.error.is_none());
-    let q1_end = recv_end(&mut stream).await;
-    assert_eq!(q1_end.error.expect("coded").code, DUPLICATE_DELIVERY_CODE);
-    assert_eq!(
-        started.recv().await,
-        Some(3),
-        "q2 ran after the duplicate released the slot"
-    );
+    assert_eq!(started.recv().await, Some(3), "q1 ran at dequeue");
+    release.add_permits(1);
+    assert!(recv_end(&mut stream).await.error.is_none());
+    assert_eq!(started.recv().await, Some(4), "q2 ran after q1");
     release.add_permits(1);
     assert!(recv_end(&mut stream).await.error.is_none());
 }
 
 #[tokio::test]
-async fn a_queued_message_is_not_recorded_seen_so_a_replay_after_a_restart_runs_it() {
+async fn a_queued_message_is_recorded_seen_before_its_start_so_a_replay_after_a_restart_is_a_duplicate(
+) {
     let (pool, _g) = test_pool().await;
     insert_channel(&pool, "chan-restart", "cred").await;
     link_identity_with_grants(&pool, "chan-restart", "alice-native", &[]).await;
@@ -2615,30 +2617,25 @@ async fn a_queued_message_is_not_recorded_seen_so_a_replay_after_a_restart_runs_
     recv_start(&mut stream1).await;
     recv_start(&mut stream1).await;
     assert_eq!(started.recv().await, Some(1));
-    // k1's turn started: recorded. k2 is only queued: NOT recorded.
+    // k1's turn started: recorded. k2 is only queued, and its key was recorded BEFORE its queued Start (#171).
     assert!(inbound_seen_row_exists(&pool, "chan-restart", "conv", "alice-native", "k1").await);
-    assert!(!inbound_seen_row_exists(&pool, "chan-restart", "conv", "alice-native", "k2").await);
+    assert!(inbound_seen_row_exists(&pool, "chan-restart", "conv", "alice-native", "k2").await);
 
-    // "Restart": a new server (empty TurnControl) on the same database; the adapter
-    // replays both unacknowledged messages.
-    let llm2 = Arc::new(FakeLlm::scripted(vec![vec![
-        kubeclaw_coordinator::llm::StreamEvent::TextDelta("replayed".to_string()),
-        kubeclaw_coordinator::llm::StreamEvent::End {
-            stop_reason: "end_turn".to_string(),
-        },
-    ]]));
+    // "Restart": a new server (empty TurnControl) on the same database; the adapter replays both
+    // unacknowledged messages. Both keys are recorded, so both replays are answered as duplicates
+    // (the accepted crash window of spec 7: a key recorded before the process died).
+    let llm2 = Arc::new(FakeLlm::scripted(vec![]));
     let (_deps2, _registry2, addr2) =
         spawn_server_with(pool.clone(), llm2, HashMap::new(), None).await;
     let (tx2, mut stream2) = connect_and_register(addr2, "chan-restart", "cred").await;
-    send_in(&tx2, dedupe_test_inbound("conv", "k1", vec![])).await; // started before: deduplicated
-    send_in(&tx2, dedupe_test_inbound("conv", "k2", vec![])).await; // never started: runs
+    send_in(&tx2, dedupe_test_inbound("conv", "k1", vec![])).await;
+    send_in(&tx2, dedupe_test_inbound("conv", "k2", vec![])).await;
     expect_duplicate_pair(&mut stream2, "k1").await;
-    let end = recv_end(&mut stream2).await;
-    assert_eq!(end.text, "replayed", "the replayed k2 ran");
+    expect_duplicate_pair(&mut stream2, "k2").await;
     assert_eq!(
         user_message_count(&pool, "chan-restart", "conv").await,
-        2,
-        "k1 (first server) + k2 (replay); k1's replay was deduplicated"
+        1,
+        "only k1 (first server) ever ran; neither replay did"
     );
 }
 
@@ -2705,8 +2702,8 @@ async fn a_cancelled_queued_message_consumes_no_quota_and_its_key_is_recorded_se
         "R5: the cancelled key is recorded"
     );
     assert!(
-        !inbound_seen_row_exists(&pool, "chan-qc", "conv", "alice-native", "k3").await,
-        "k3 is still only queued"
+        inbound_seen_row_exists(&pool, "chan-qc", "conv", "alice-native", "k3").await,
+        "k3 is only queued, and a queued message's key is recorded before its Start (#171)"
     );
     let audit: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM authz_audit WHERE resource = $1 AND verb = 'admin' \
@@ -3340,6 +3337,121 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
         "the next message of the session was sequenced after the cut-off, not held forever"
     );
     assert_ne!(e1.turn_id, e2.turn_id);
+}
+
+// ---------- #171: queued key order; graceful stop waits for in-flight inbounds ----------
+
+#[tokio::test]
+async fn a_queued_message_ended_by_shutdown_releases_its_recorded_key() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-qs", "cred").await;
+    link_identity_with_grants(&pool, "chan-qs", "alice-native", &[]).await;
+    let (llm, mut started, _release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-qs", "cred").await;
+    send_in(&tx, inbound_from("alice-native", "conv", "k1")).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1));
+    send_in(&tx, inbound_from("alice-native", "conv", "k2")).await;
+    let s2 = recv_start(&mut stream).await;
+    assert!(s2.queued);
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-qs", "conv", "alice-native", "k2").await,
+        "the key is recorded by the time the queued Start is out"
+    );
+    deps.turn_control.shutdown();
+    let end = recv_end(&mut stream).await;
+    assert_eq!(end.turn_id, s2.turn_id);
+    assert_eq!(
+        end.error.expect("coded").code,
+        kubeclaw_coordinator::turn::TURN_ERROR_CODE
+    );
+    // The release runs before the End is sent.
+    assert!(
+        !inbound_seen_row_exists(&pool, "chan-qs", "conv", "alice-native", "k2").await,
+        "a queued wait that ended without running released its key"
+    );
+}
+
+/// A server whose first inbound hangs in PREPARE for `prepare` (a verifier that never answers), with the
+/// session's graceful-stop wait set to `drain`.
+async fn hanging_prepare_server(
+    instance: &str,
+    prepare: Duration,
+    drain: Duration,
+) -> (SocketAddr, PgPool, impl Drop) {
+    let (pool, guard) = test_pool().await;
+    insert_channel_requiring_matrix_event(&pool, instance, "cred").await;
+    let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_url = format!("http://{}", hang.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = hang.accept().await {
+            held.push(sock);
+        }
+    });
+    let (llm, _started, _release) = gated();
+    let (_deps, _registry, addr) =
+        spawn_server_configured(pool.clone(), llm, HashMap::new(), None, |d| {
+            d.matrix = Some(Arc::new(kubeclaw_coordinator::MatrixVerifier::new(
+                hang_url, None,
+            )));
+            d.turn_control = Arc::new(
+                kubeclaw_coordinator::turn::control::TurnControl::default()
+                    .with_prepare_timeout(prepare)
+                    .with_inbound_drain_timeout(drain),
+            );
+        })
+        .await;
+    (addr, pool, guard)
+}
+
+#[tokio::test]
+async fn a_half_closed_session_waits_for_an_in_flight_inbound_to_be_answered_on_the_open_stream() {
+    let (addr, _pool, _g) = hanging_prepare_server(
+        "chan-eof",
+        Duration::from_millis(500),
+        Duration::from_secs(10),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-eof", "cred").await;
+    send_in(&tx, test_inbound("native", b"$hanging-event".to_vec())).await;
+    drop(tx); // the adapter half-closes straight after its last frame
+    let started = std::time::Instant::now();
+    let start = recv_start(&mut stream).await;
+    let end = recv_end(&mut stream).await;
+    assert_eq!(end.turn_id, start.turn_id);
+    assert_eq!(coded(&end).0, "turn_setup_failed");
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the reply followed the PREPARE bound"
+    );
+    // And only then does the server close the stream.
+    let closed = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("the stream closes after the reply");
+    assert!(matches!(closed, Ok(None)), "clean close: {closed:?}");
+}
+
+#[tokio::test]
+async fn a_half_closed_session_detaches_on_timeout_and_the_handler_carries_on() {
+    let (addr, _pool, _g) = hanging_prepare_server(
+        "chan-eof-t",
+        Duration::from_millis(1500),
+        Duration::from_millis(100),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-eof-t", "cred").await;
+    send_in(&tx, test_inbound("native", b"$hanging-event".to_vec())).await;
+    drop(tx);
+    let closed = tokio::time::timeout(Duration::from_millis(1200), stream.message())
+        .await
+        .expect("the session detached after the drain timeout, before the handler answered");
+    assert!(matches!(closed, Ok(None)), "clean close: {closed:?}");
+    // The handler kept running: its Start and End buffer for the next session.
+    let (_tx2, mut stream2) = connect_and_register(addr, "chan-eof-t", "cred").await;
+    let (_starts, ends) = collect(&mut stream2, 1, 1).await;
+    assert_eq!(coded(&ends[0]).0, "turn_setup_failed");
 }
 
 // ---------- Registered frame; first-frame and channel_type validation (#15, #16, #17, #21) ----------
