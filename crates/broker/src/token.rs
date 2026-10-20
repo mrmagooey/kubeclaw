@@ -994,9 +994,10 @@ impl KeyRing {
         )
     }
 
-    /// For the capability conformance kit (check C10): an identity-SHAPED token (with the right `aud`, a principal and
+    /// FOR THE CAPABILITY CONFORMANCE KIT ONLY (check C10); not part of the supported API. An identity-SHAPED token (with the right `aud`, a principal and
     /// `channel_instance`/`conversation_ref`) whose `typ` is `typ` instead of `identity`, so only a verifier that checks `typ`
     /// refuses it. Refuses `typ == identity` (that is `mint_identity`). Like every mint it only signs with the ring's key.
+    #[doc(hidden)]
     pub fn mint_identity_with_other_typ(
         &self,
         typ: &str,

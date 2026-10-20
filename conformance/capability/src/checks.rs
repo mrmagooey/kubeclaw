@@ -510,11 +510,16 @@ impl Ctx {
     }
 
     /// C15 / C16: a probe (or lifecycle) token is a valid identity token, but a normal tool must refuse it.
+    ///
+    /// A refusal at `initialize` is a FAIL for the probe token (`init_refusal_ok == false`): C11 requires the health probe
+    /// identity to be accepted there. For the lifecycle token it counts as a pass: only a capability that declares lifecycle
+    /// hooks ever receives one, and the guide (5m) asks that capability to accept it; a capability without hooks may refuse it.
     async fn fence(
         &self,
         id: &'static str,
         token: anyhow::Result<String>,
         what: &str,
+        init_refusal_ok: bool,
     ) -> CheckResult {
         let Some((name, args)) = &self.tool else {
             return skip(id, "no --tool given");
@@ -529,9 +534,13 @@ impl Ctx {
         };
         if !matches!(o.init_rpc, Ok(Rpc::Result(_))) {
             return match classify_rejection(o.init.status, &o.init_rpc) {
-                Ok(d) => pass(
+                Ok(d) if init_refusal_ok => pass(
                     id,
                     format!("{what} token refused already at initialize: {d}"),
+                ),
+                Ok(d) => fail(
+                    id,
+                    format!("the {what} token was refused at initialize ({d}); it must be accepted there (C11) and refused only on tools/call"),
                 ),
                 Err(d) => fail(id, format!("initialize with the {what} token: {d}")),
             };
@@ -557,12 +566,12 @@ impl Ctx {
 
     pub async fn c15(&self) -> CheckResult {
         let t = probe_token(&self.ring, &self.audience);
-        self.fence("C15", t, "probe").await
+        self.fence("C15", t, "probe", false).await
     }
 
     pub async fn c16(&self) -> CheckResult {
         let t = lifecycle_token(&self.ring, &self.audience);
-        self.fence("C16", t, "lifecycle").await
+        self.fence("C16", t, "lifecycle", true).await
     }
 
     /// Runs last so it sees every request the suite made.
@@ -613,6 +622,8 @@ mod tests {
         /// Refuse (JSON-RPC error) a `tools/call` carrying `purpose` probe / lifecycle.
         fence_probe: bool,
         fence_lifecycle: bool,
+        /// Refuse (401) `initialize` carrying a probe or lifecycle token.
+        refuse_purpose_at_init: bool,
         log: Arc<Mutex<Vec<Value>>>,
     }
 
@@ -633,6 +644,7 @@ mod tests {
                 check_typ: false,
                 fence_probe: false,
                 fence_lifecycle: false,
+                refuse_purpose_at_init: false,
                 log: Default::default(),
             }
         }
@@ -642,6 +654,12 @@ mod tests {
             let h: Handler = Arc::new(move |m: &Method, hd, body: Value| {
                 f.log.lock().unwrap().push(body.clone());
                 let claims = bearer_claims(hd);
+                if f.refuse_purpose_at_init
+                    && body["method"] == "initialize"
+                    && (claims["purpose"] == "probe" || claims["purpose"] == "lifecycle")
+                {
+                    return (401, vec![], "denied".into());
+                }
                 if f.check_aud || f.check_typ {
                     let aud_ok = claims["aud"] == "echo";
                     let typ_ok = claims["typ"] == "identity";
@@ -1053,6 +1071,18 @@ mod tests {
         let (a, b) = (c.c15().await, c.c16().await);
         assert_eq!(a.status, Status::Pass, "{}", a.detail);
         assert_eq!(b.status, Status::Pass, "{}", b.detail);
+    }
+
+    #[tokio::test]
+    async fn c15_fails_a_probe_token_refused_at_initialize_but_c16_accepts_that_for_lifecycle() {
+        let tool = Some(("t".to_string(), json!({})));
+        let mut f = Fake::new();
+        f.refuse_purpose_at_init = true;
+        let c = f.ctx(tool).await;
+        let r = c.c15().await;
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert!(r.detail.contains("C11"), "{}", r.detail);
+        assert_eq!(c.c16().await.status, Status::Pass);
     }
 
     #[tokio::test]
