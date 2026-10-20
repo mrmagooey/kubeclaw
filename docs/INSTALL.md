@@ -671,7 +671,7 @@ independent: widening one never widens the other.
   `kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity 20 --refill-per-second 0.05` (the same as
   `PUT /admin/quota` with `{"subject": {"channel_instance": "<instance id>"}, "kind": "llm_turn", "capacity": 20, "refill_per_second": 0.05}`, see `docs/ADMIN-API.md`).
   A `quota set --user anonymous --kind llm_turn` (principal) bucket also enables anonymous senders; the denial happens only when neither a principal nor a channel bucket exists. With neither, every unlinked sender gets `not permitted: this identity has no access on this channel`, whatever roles are bound. The wire text
-  is deliberately generic; the coordinator log and audit name the cause.
+  is deliberately generic; the coordinator log names the cause (`reason="anonymous_no_bucket"`).
 - **Rolling back:** an older coordinator binary on the `0033` schema does not know `needs_relink` (it re-trusts
   flagged identities in `resolve_principal`) or `adapter_attested` (it fails closed, but caps such a channel as
   unverified). Do not roll back without first moving every `adapter_attested` channel type to `none` and clearing
