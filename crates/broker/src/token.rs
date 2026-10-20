@@ -558,6 +558,26 @@ pub struct VerifyingKeyRing {
 }
 
 impl VerifyingKeyRing {
+    /// The same keys as a standard JWK Set (RFC 7517 / RFC 8037): one `OKP`/`Ed25519` JWK per `kid`, in `kid`
+    /// order, each `use: sig`, `alg: EdDSA`. `x` is the same base64url public key `/keys` publishes.
+    pub fn to_jwks(&self) -> serde_json::Value {
+        let keys: Vec<serde_json::Value> = self
+            .verifying_keys
+            .iter()
+            .map(|(kid, x)| {
+                serde_json::json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "kid": kid,
+                    "x": x,
+                    "use": "sig",
+                    "alg": "EdDSA",
+                })
+            })
+            .collect();
+        serde_json::json!({ "keys": keys })
+    }
+
     /// Verifies an identity token, fully fail-closed: unknown `kid`, bad
     /// signature, expiry, `typ != TYP_IDENTITY`, or an `aud` that isn't
     /// `expected_audience` are all `Err`, never an `IdentityClaims` built
@@ -1354,6 +1374,25 @@ impl VerifyingKeyRing {
 
 #[cfg(test)]
 mod tests {
+    /// Pinned JWKS vector: RFC 8032 test-vector public keys (the first is also RFC 8037's example key).
+    #[test]
+    fn jwks_pinned_vector_two_keys_in_kid_order() {
+        let ring: VerifyingKeyRing = serde_json::from_value(serde_json::json!({
+            "verifying_keys": {
+                "k2": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+                "k1": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            ring.to_jwks(),
+            serde_json::json!({"keys": [
+                {"kty":"OKP","crv":"Ed25519","kid":"k1","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","use":"sig","alg":"EdDSA"},
+                {"kty":"OKP","crv":"Ed25519","kid":"k2","x":"PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw","use":"sig","alg":"EdDSA"}
+            ]})
+        );
+    }
+
     use super::*;
     use crate::catalog::CredentialId;
     use std::time::Duration;

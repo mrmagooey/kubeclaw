@@ -25,6 +25,21 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 
+/// Sent on every request AFTER `initialize` (MCP 2025-06-18, "Protocol Version Header"): the version the server
+/// returned from `initialize`, else `MCP_PROTOCOL_VERSION`. Never on `initialize` itself.
+const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
+
+/// The version to send after `initialize`: the server's `protocolVersion` when it is a plausible header value,
+/// else this client's own constant.
+fn negotiated_version(init_result: &serde_json::Value) -> String {
+    init_result
+        .get("protocolVersion")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_graphic()))
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+        .to_string()
+}
+
 /// A cancel notification is best-effort and must never hold anything up.
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -54,12 +69,18 @@ struct SessionGuard {
     endpoint: String,
     token: String,
     session_id: Option<String>,
+    /// Negotiated `MCP-Protocol-Version` for every request after `initialize`.
+    protocol_version: String,
     cancel_request_id: Option<u64>,
 }
 
 impl SessionGuard {
     fn id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    fn version(&self) -> &str {
+        &self.protocol_version
     }
 
     fn arm_cancel(&mut self, request_id: u64) {
@@ -85,12 +106,14 @@ impl Drop for SessionGuard {
         let http = self.http.clone();
         let endpoint = std::mem::take(&mut self.endpoint);
         let token = std::mem::take(&mut self.token);
+        let version = std::mem::take(&mut self.protocol_version);
         handle.spawn(async move {
             if let Some(request_id) = cancel {
                 let mut req = http
                     .post(&endpoint)
                     .header("Authorization", format!("Bearer {token}"))
                     .header("Accept", "application/json, text/event-stream")
+                    .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                     .timeout(CANCEL_NOTIFY_TIMEOUT)
                     .json(&cancel_body(request_id));
                 if let Some(sid) = &session {
@@ -106,6 +129,7 @@ impl Drop for SessionGuard {
                 .delete(&endpoint)
                 .header("Authorization", format!("Bearer {token}"))
                 .header(MCP_SESSION_HEADER, session)
+                .header(MCP_PROTOCOL_VERSION_HEADER, &version)
                 .timeout(CANCEL_NOTIFY_TIMEOUT)
                 .send()
                 .await;
@@ -209,11 +233,21 @@ impl HttpMcpClient {
         method: &str,
         params: serde_json::Value,
         session_id: Option<&str>,
+        protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.send_with_id(id, endpoint, token, method, params, session_id, sensitive)
-            .await
+        self.send_with_id(
+            id,
+            endpoint,
+            token,
+            method,
+            params,
+            session_id,
+            protocol_version,
+            sensitive,
+        )
+        .await
     }
 
     /// Sends one JSON-RPC request and returns its `result` value plus any
@@ -232,6 +266,7 @@ impl HttpMcpClient {
         method: &str,
         params: serde_json::Value,
         session_id: Option<&str>,
+        protocol_version: Option<&str>,
         sensitive: SensitiveHeaders<'_>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let body = serde_json::json!({
@@ -251,6 +286,9 @@ impl HttpMcpClient {
             .json(&body);
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
+        }
+        if let Some(v) = protocol_version {
+            req = req.header(MCP_PROTOCOL_VERSION_HEADER, v);
         }
         req = sensitive.apply(req)?;
 
@@ -416,12 +454,13 @@ impl HttpMcpClient {
                 "version": env!("CARGO_PKG_VERSION"),
             },
         });
-        let (_result, session_id) = self
+        let (init_result, session_id) = self
             .send(
                 endpoint,
                 token,
                 "initialize",
                 params,
+                None,
                 None,
                 SensitiveHeaders::default(),
             )
@@ -431,6 +470,7 @@ impl HttpMcpClient {
             endpoint: endpoint.to_string(),
             token: token.to_string(),
             session_id,
+            protocol_version: negotiated_version(&init_result),
             cancel_request_id: None,
         };
         let body = serde_json::json!({
@@ -440,7 +480,7 @@ impl HttpMcpClient {
         // A transport failure fails the operation like a failed `initialize`. An HTTP refusal does not: compliant
         // servers answer 202, and failing hard would newly break lenient servers that never needed it.
         let status = self
-            .send_notification(endpoint, token, guard.id(), &body)
+            .send_notification(endpoint, token, guard.id(), Some(guard.version()), &body)
             .await?;
         if !status.is_success() {
             tracing::warn!(%endpoint, %status, "capability refused notifications/initialized; continuing");
@@ -455,11 +495,12 @@ impl HttpMcpClient {
         endpoint: &str,
         token: &str,
         session_id: Option<&str>,
+        protocol_version: Option<&str>,
         body: &serde_json::Value,
         what: &str,
     ) -> anyhow::Result<()> {
         let status = self
-            .send_notification(endpoint, token, session_id, body)
+            .send_notification(endpoint, token, session_id, protocol_version, body)
             .await?;
         if !status.is_success() {
             return Err(CapabilityError::err(
@@ -477,6 +518,7 @@ impl HttpMcpClient {
         endpoint: &str,
         token: &str,
         session_id: Option<&str>,
+        protocol_version: Option<&str>,
         body: &serde_json::Value,
     ) -> anyhow::Result<reqwest::StatusCode> {
         let mut req = self
@@ -487,6 +529,9 @@ impl HttpMcpClient {
             .json(body);
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
+        }
+        if let Some(v) = protocol_version {
+            req = req.header(MCP_PROTOCOL_VERSION_HEADER, v);
         }
         let resp = req.send().await.map_err(|e| {
             CapabilityError::err(
@@ -658,6 +703,7 @@ impl CapabilityClient for HttpMcpClient {
                     "tools/list",
                     params,
                     session.id(),
+                    Some(session.version()),
                     SensitiveHeaders::default(),
                 )
                 .await
@@ -675,6 +721,7 @@ impl CapabilityClient for HttpMcpClient {
                         "tools/list",
                         params,
                         session.id(),
+                        Some(session.version()),
                         SensitiveHeaders::default(),
                     ),
                 )
@@ -786,6 +833,7 @@ impl CapabilityClient for HttpMcpClient {
                 "tools/call",
                 params,
                 session.id(),
+                Some(session.version()),
                 sensitive,
             )
             .await;
@@ -835,6 +883,7 @@ impl CapabilityClient for HttpMcpClient {
             endpoint,
             token,
             session.id(),
+            Some(session.version()),
             &task_ended_body(external_id, status),
             "task notification",
         )

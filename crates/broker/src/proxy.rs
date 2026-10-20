@@ -29,9 +29,10 @@ use std::sync::Arc;
 
 use base64::Engine;
 
+use axum::handler::Handler;
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{rejection::BytesRejection, DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -187,13 +188,19 @@ pub struct AppState {
     pub dynamic: Option<Arc<crate::dynamic::DynamicEgress>>,
 }
 
+/// Largest request body the credential proxy (the router fallback, `/s/<uuid>` dynamic egress included)
+/// accepts: the 5 MiB blob cap plus multipart overhead. Applied to the fallback ONLY -- `/verify` keeps its own
+/// (axum default 2 MiB JSON, plus `MAX_VERIFY_MESSAGE_BYTES`) cap.
+pub const PROXY_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/keys", get(keys_handler))
+        .route("/keys.jwks", get(keys_jwks_handler))
         // Unauthenticated liveness/readiness probe target (deploy/base/broker.yaml).
         .route("/healthz", get(|| async { "ok" }))
         .route("/verify/:entry_id", post(verify_handler))
-        .fallback(proxy_handler)
+        .fallback(proxy_handler.layer(DefaultBodyLimit::max(PROXY_MAX_BODY_BYTES)))
         .with_state(state)
 }
 
@@ -205,6 +212,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// the one thing that trust tier is specifically meant to be able to fetch.
 async fn keys_handler(State(state): State<Arc<AppState>>) -> Json<VerifyingKeyRing> {
     Json(state.keyring.verifying_only())
+}
+
+/// `GET /keys.jwks`: the same verify-only key ring as `/keys`, as a standard RFC 7517 JWK Set (Ed25519 keys, RFC
+/// 8037) so JOSE libraries can consume it directly. Unauthenticated for the same reason as `/keys`.
+async fn keys_jwks_handler(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(state.keyring.verifying_only().to_jwks())
 }
 
 /// Spec §4.4's 1 MiB raw-body bound, plus slack for `basestring_template`'s
@@ -866,8 +879,26 @@ async fn proxy_handler(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    mut body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    // A body over `PROXY_MAX_BODY_BYTES` (or one that fails mid-read) is refused with the broker's opaque error
+    // shape, not axum's default rejection text.
+    let mut body = match body {
+        Ok(b) => b,
+        Err(rejection) => {
+            let status = rejection.status();
+            let public = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "request too large"
+            } else {
+                "bad request body"
+            };
+            return opaque_error(
+                status,
+                format!("proxy request body refused: {rejection}"),
+                public,
+            );
+        }
+    };
     // `/s/<uuid>[/...]` is the dynamic-service route, authorised only by a coordinator-signed descriptor in the token.
     // Handled here (the router fallback) rather than as an axum route so the raw, undecoded path reaches
     // `dynamic::handle`. The static catalog id `s` is reserved (startup refuses it), so nothing is shadowed.
@@ -1447,9 +1478,22 @@ mod verify_handler_tests {
     /// so a test that only cares about the catalog shape (Verify vs. Host,
     /// present vs. absent) doesn't repeat it.
     async fn test_app_with_catalog(catalog: Catalog) -> (Router, KeyRing, tempfile::TempDir) {
+        test_app_with_catalog_and_ring_inner(catalog, KeyRing::generate("k1")).await
+    }
+
+    async fn test_app_with_catalog_and_ring(
+        keyring: KeyRing,
+    ) -> (Router, KeyRing, tempfile::TempDir) {
+        let catalog = Catalog::from_json(&verify_catalog_json("v", "s", "k")).unwrap();
+        test_app_with_catalog_and_ring_inner(catalog, keyring).await
+    }
+
+    async fn test_app_with_catalog_and_ring_inner(
+        catalog: Catalog,
+        keyring: KeyRing,
+    ) -> (Router, KeyRing, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let catalog = catalog.into_servable(&[], None).unwrap();
-        let keyring = KeyRing::generate("k1");
         let state = Arc::new(AppState {
             catalog,
             keyring: keyring.clone(),
@@ -1783,6 +1827,99 @@ mod verify_handler_tests {
 
         let status = post_verify_status(&app, "slack-verify", &token, b"x", "not-hex").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    async fn post_raw(app: &Router, path: &str, len: usize) -> Response {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(ReqBody::from(vec![b'a'; len]))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_accepts_3_mib_and_refuses_9_mib_with_the_opaque_shape() {
+        let (app, _keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        // 3 MiB is over axum's 2 MiB default but under the proxy cap: it reaches routing (no such entry -> 404).
+        let ok = post_raw(&app, "/no-such-entry/x", 3 * 1024 * 1024).await;
+        assert_eq!(ok.status(), StatusCode::NOT_FOUND);
+        // The cap is exactly PROXY_MAX_BODY_BYTES.
+        let at_cap = post_raw(&app, "/no-such-entry/x", PROXY_MAX_BODY_BYTES).await;
+        assert_eq!(at_cap.status(), StatusCode::NOT_FOUND);
+        let over = post_raw(&app, "/no-such-entry/x", PROXY_MAX_BODY_BYTES + 1).await;
+        assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let big = post_raw(&app, "/no-such-entry/x", 9 * 1024 * 1024).await;
+        assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = http_body_util::BodyExt::collect(big.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&bytes[..], b"request too large");
+    }
+
+    #[tokio::test]
+    async fn the_proxy_body_limit_does_not_raise_verify_s_own_cap() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // 3 MiB of JSON: under the proxy cap, over /verify's own (axum default 2 MiB) limit.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(HeaderName::from_static(TOKEN_HEADER), &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(ReqBody::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "message": "a".repeat(3 * 1024 * 1024),
+                    "signature": "00",
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn keys_jwks_serves_the_same_ring_as_keys_including_after_rotation() {
+        let mut keyring = KeyRing::generate("k1");
+        keyring.rotate("k2");
+        let (state_app, _, _dir) = test_app_with_catalog_and_ring(keyring).await;
+        let get = |path: &'static str| {
+            let app = state_app.clone();
+            async move {
+                response_json(
+                    app.oneshot(Request::builder().uri(path).body(ReqBody::empty()).unwrap())
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let legacy = get("/keys").await;
+        let jwks = get("/keys.jwks").await;
+        let keys = jwks["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "both the retired and the active key: {jwks}");
+        for jwk in keys {
+            let kid = jwk["kid"].as_str().unwrap();
+            assert_eq!(jwk["x"], legacy["verifying_keys"][kid]);
+            assert_eq!(jwk["kty"], "OKP");
+            assert_eq!(jwk["crv"], "Ed25519");
+            assert_eq!(jwk["use"], "sig");
+            assert_eq!(jwk["alg"], "EdDSA");
+        }
+        assert_eq!(
+            keys.len(),
+            legacy["verifying_keys"].as_object().unwrap().len()
+        );
     }
 
     #[tokio::test]

@@ -1430,6 +1430,8 @@ struct LifecycleMcp {
     slow_page: Option<usize>,
     /// The `params` of every `tools/list` request, in order.
     list_params: Mutex<Vec<Value>>,
+    /// The `protocolVersion` the server answers `initialize` with.
+    init_version: &'static str,
 }
 
 impl LifecycleMcp {
@@ -1489,6 +1491,7 @@ fn lifecycle_defaults() -> LifecycleMcp {
         fail_page: None,
         slow_page: None,
         list_params: Mutex::new(Vec::new()),
+        init_version: "2025-06-18",
     }
 }
 
@@ -1510,7 +1513,7 @@ async fn lifecycle_post(
             StatusCode::OK,
             [("mcp-session-id", "sess-1")],
             Json(json!({"jsonrpc": "2.0", "id": id,
-                "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                "result": {"protocolVersion": s.init_version, "capabilities": {},
                            "serverInfo": {"name": "strict", "version": "1"}}})),
         )
             .into_response(),
@@ -1665,6 +1668,68 @@ async fn list_tools_sends_initialized_between_initialize_and_tools_list_then_del
     let del = s.headers_of("DELETE");
     assert_eq!(header(&del, "authorization"), "Bearer tok-9");
     assert_eq!(header(&del, "mcp-session-id"), "sess-1");
+}
+
+/// #129: every request after `initialize` carries `MCP-Protocol-Version`; `initialize` itself does not.
+fn assert_version_header_everywhere(s: &LifecycleMcp, expected: &str) {
+    let seen = s.seen.lock().unwrap();
+    assert!(seen.len() >= 4, "{:?}", s.labels());
+    for (label, headers) in seen.iter() {
+        let got = headers
+            .get("mcp-protocol-version")
+            .map(|v| v.to_str().unwrap());
+        if label == "initialize" {
+            assert_eq!(got, None, "initialize must not carry the header");
+        } else {
+            assert_eq!(
+                got,
+                Some(expected),
+                "{label} must carry the negotiated version"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_tools_sends_the_protocol_version_header_after_initialize_only() {
+    let (url, s) = spawn_lifecycle(lifecycle_defaults()).await;
+    HttpMcpClient::new(Duration::from_secs(5))
+        .list_tools(&url, "tok")
+        .await
+        .unwrap();
+    s.wait_for_delete().await;
+    assert_version_header_everywhere(&s, "2025-06-18");
+}
+
+#[tokio::test]
+async fn call_tool_sends_the_server_negotiated_protocol_version_header() {
+    let (url, s) = spawn_lifecycle(LifecycleMcp {
+        init_version: "2025-03-26",
+        ..lifecycle_defaults()
+    })
+    .await;
+    HttpMcpClient::new(Duration::from_secs(5))
+        .call_tool(
+            &url,
+            "tok",
+            "t",
+            json!({}),
+            None,
+            &kubeclaw_coordinator::CallContext::default(),
+        )
+        .await
+        .unwrap();
+    s.wait_for_delete().await;
+    assert_eq!(
+        s.labels(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "DELETE"
+        ]
+    );
+    assert_version_header_everywhere(&s, "2025-03-26");
 }
 
 #[tokio::test]
@@ -1993,6 +2058,7 @@ async fn a_dropped_call_sends_notifications_cancelled_before_the_session_delete(
     );
     let cancel = s.headers_of("notifications/cancelled");
     assert_eq!(header(&cancel, "mcp-session-id"), "sess-1");
+    assert_eq!(header(&cancel, "mcp-protocol-version"), "2025-06-18");
 }
 
 #[tokio::test]

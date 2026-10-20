@@ -422,6 +422,10 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   answer, so the integrity of the key set rests on the network: the mesh mTLS or NetworkPolicy that protects the
   path to the broker is the real control. This is plain-HTTP in-cluster traffic, see PROJECT-STATE risk 212. Anyone who can spoof the
   broker Service can hand you keys of their own.
+- **Keys as a JWKS.** `GET {broker_url}/keys.jwks` serves the same key ring as a standard JWK Set, so a JOSE library can use it
+  without glue code: `{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "<kid>", "x": "<base64url public key>",
+  "use": "sig", "alg": "EdDSA"}]}`, one entry per `kid`. It is unauthenticated, like `/keys`, and the same trust note applies.
+  `/keys` is unchanged.
 - **Token.** A JWT signed with EdDSA whose header names the `kid`. Verify
   the signature against that key, that it has not expired (no clock-skew
   leeway), that its type claim marks it an identity token, and that `aud`
@@ -1096,6 +1100,8 @@ the operator decides.
    then stamps the upstream secret. A token that does not name the entry is `403 credential not authorized`. The base URL
    is your own chart's configuration: set it from the entry's `base_url_envs` (for example
    `GITHUB_API_BASE_URL=http://broker.<kubeclaw-namespace>.svc.cluster.local:8443/github-api`); the exchange returns no URLs.
+   The broker accepts a request body of up to 8 MiB on this path (the same limit applies to dynamic `/s/<uuid>` egress). A larger body
+   is refused with `413 request too large` before it reaches the third party.
 5. **Refresh with the delegation.** One exchange yields both tokens with the same `expires_at`: cache them as a pair and
    exchange again a minute before it, and on a `401` or `403` from the broker. Refresh at most once per failed call and
    back off between attempts (seconds, growing): a revoked or never-granted credential keeps answering `403` however
@@ -1265,12 +1271,15 @@ This is the client behaviour of the coordinator's MCP client (`crates/coordinato
 server against it, not against the whole MCP specification. (The gateway's own `/mcp` endpoint, section 5a, is a different
 thing.)
 
-- **One protocol version, no negotiation.** `initialize` sends `protocolVersion` `2025-06-18` and discards your answer. If you
-  speak a different version, you still get the same requests.
+- **One protocol version, no negotiation.** `initialize` sends `protocolVersion` `2025-06-18`. If you speak a different version, you
+  still get the same requests; only the `MCP-Protocol-Version` header below echoes your answer.
 - **Headers.** Every request carries `Authorization: Bearer <identity token>` ([section 5b](#5b-verifying-the-identity-token)) and
   `Accept: application/json, text/event-stream`. Answer with either JSON or an SSE stream (Server-Sent Events, `text/event-stream`). `x-kubeclaw-delegation` rides on
   `tools/call` and hook calls only ([section 2](#2-in-turn-in-a-capability)). `x-kubeclaw-user-credentials` rides on `tools/call` only, and only for a capability that declares `user_credentials` ([Per-user credentials](#per-user-credentials)); the request `_meta` then also carries `kubeclaw/user_services`. If you return an `Mcp-Session-Id`, it is echoed on
   every later request of that session.
+- **`MCP-Protocol-Version` after `initialize`.** Every request after `initialize` carries `MCP-Protocol-Version`: the `protocolVersion`
+  your `initialize` answer returned, or `2025-06-18` if it returned none. That covers `notifications/initialized`, `tools/list`,
+  `tools/call`, hook calls, `notifications/cancelled` and the closing `DELETE`. `initialize` itself does not carry it.
 - **Lifecycle hook calls are the exception to the user headers.** `kubeclaw/on_principal_*` calls ([section 5m](#5m-principal-lifecycle-hooks)) carry the lifecycle identity token and NO `x-kubeclaw-delegation`, no `x-kubeclaw-user-credentials` and no request `_meta`.
 - **Attachments reach you only through `kubeclaw/on_attachment`.** A `tools/call` carries the model's arguments and nothing else about the user's attachments; there is no way for a tool to fetch their bytes ([section 5e](#5e-returning-content-what-the-model-and-the-user-each-see)).
 - **Redirects are never followed.** A 3xx from your endpoint is a failure, so serve the endpoint at the registered URL.
