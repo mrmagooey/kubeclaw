@@ -1808,7 +1808,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // `ON CONFLICT ... DO UPDATE`, not `DO NOTHING`: unlike a registered
     // tool's definition, a re-seeded capability's endpoint/hooks are
     // exactly what THIS run's fixture wants to be true, and a prior run's
-    // stale hooks list must not silently linger.
+    // stale hooks list must not silently linger. The same goes for a prior
+    // run's `hook_config` (#122 #123), which this flag cannot express: reset.
     for ((cap, uses), claims) in register_capabilities
         .iter()
         .zip(&capability_uses)
@@ -1818,7 +1819,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims) \
              VALUES ($1, $2, $3, '{}'::text[], $4, $5, $6) \
              ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks, \
-             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims",
+             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims, hook_config = '{}'::jsonb",
         )
         .bind(&cap.name)
         .bind(format!(
