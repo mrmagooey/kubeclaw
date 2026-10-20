@@ -522,6 +522,13 @@ mod tests {
         let other =
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw/x"}}"#;
         assert_eq!(post_body(&h, &life, other).await.0, 403, "kubeclaw/x");
+        let dotted_other =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw.x"}}"#;
+        assert_eq!(
+            post_body(&h, &life, dotted_other).await.0,
+            403,
+            "kubeclaw.x"
+        );
         let nameless = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#;
         assert_eq!(
             post_body(&h, &life, nameless).await.0,
