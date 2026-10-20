@@ -329,6 +329,23 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Forgets the per-process sent-marks of `turn_id` once its stored row is acked, failed or expired, so `stored_sent`
+    /// does not grow for the life of the process.
+    pub fn forget_stored_sends(&self, instance_id: &str, turn_id: &str) {
+        if let Some(state) = self.instances.lock().unwrap().get_mut(instance_id) {
+            state.stored_sent.retain(|(t, _)| t != turn_id);
+        }
+    }
+
+    /// Number of stored-send marks held for `instance_id` (tests).
+    pub fn stored_sent_len(&self, instance_id: &str) -> usize {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .map_or(0, |s| s.stored_sent.len())
+    }
+
     /// Live send of an end that is already stored (#155): to a live `acks` session if any, deduplicated by
     /// `(turn_id, "end")`. `Buffered` means "stored, nothing sent now": the attach/promote redelivery or the resend
     /// worker will send it. Never touches the in-memory `pending` queue.

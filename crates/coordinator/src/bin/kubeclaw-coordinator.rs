@@ -593,6 +593,13 @@ async fn run_server_inner(
     // store an end. Loaded before anything can send one.
     registry.load_acks_flags(kubeclaw_store::registry::load_acks_flags(&pool).await?);
     kubeclaw_coordinator::channel::outbox::wire(&registry, pool.clone());
+    // #155: the resend worker (a sweep at once, then every tick) resends unacknowledged stored channel ends, expires old ones
+    // and prunes finished rows.
+    let _channel_outbox_worker = kubeclaw_coordinator::channel::outbox::spawn_worker(
+        pool.clone(),
+        registry.clone(),
+        kubeclaw_coordinator::channel::outbox::WORKER_TICK,
+    );
 
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     sink.set_pool(pool.clone());

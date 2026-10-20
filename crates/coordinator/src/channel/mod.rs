@@ -804,8 +804,25 @@ async fn handle_connection_body(
                                 )
                                 .await;
                             }
-                            // Ack/Error: read and discarded, matching Task 1's
-                            // original scope.
+                            // #155: an `Ack` is honoured only from a session that declared `acks`;
+                            // from any other it is read and discarded with no database call. The
+                            // store call is spawned: this loop never blocks on the database.
+                            Some(ChannelPayload::Ack(ack)) => {
+                                if registry.session_declared_acks(&instance_id, session_id) {
+                                    let pool = deps.pool.clone();
+                                    let registry = registry.clone();
+                                    let instance_id = instance_id.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(e) =
+                                            outbox::handle_ack(&pool, &registry, &instance_id, ack)
+                                                .await
+                                        {
+                                            tracing::warn!(error = %e, instance_id = %instance_id, "recording a channel ack failed");
+                                        }
+                                    });
+                                }
+                            }
+                            // Adapter-sent Error: read and discarded.
                             _ => {}
                         }
                     }

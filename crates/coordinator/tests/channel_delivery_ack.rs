@@ -913,3 +913,482 @@ async fn the_previous_flag_comes_from_the_database_not_the_cache() {
         .unwrap()
         .is_empty());
 }
+
+// ---------------- Task 3: Ack handling and the resend worker ----------------
+
+use kubeclaw_coordinator::channel::outbox::{handle_ack, resend_pass, spawn_worker, sweep};
+use kubeclaw_proto::channel::{Ack, Error as WireError};
+
+fn ok_ack(turn: &str) -> Ack {
+    Ack {
+        turn_id: turn.into(),
+        ..Default::default()
+    }
+}
+
+fn err_ack(turn: &str, code: &str, message: &str) -> Ack {
+    Ack {
+        turn_id: turn.into(),
+        error: Some(WireError {
+            code: code.into(),
+            message: message.into(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn ack_msg(ack: Ack) -> ChannelMsg {
+    ChannelMsg {
+        payload: Some(channel_msg::Payload::Ack(ack)),
+    }
+}
+
+async fn audit_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE reason LIKE 'channel_delivery_failed%' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn state_of(pool: &PgPool, instance: &str, turn: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT state FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2",
+    )
+    .bind(instance)
+    .bind(turn)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// A stored end delivered once to an attached acks session (attempts = 1), channel drained.
+async fn stored_and_sent(
+    w: &World,
+    turn: &str,
+) -> (Rx, kubeclaw_coordinator::channel::registry::SessionId) {
+    finish_turn(&w.sink, "chan-a", turn, REF, "reply").await;
+    let (_t, id, mut rx) = attach(&w.registry, "chan-a", acking(), 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.turn_id == turn && r.attempts >= 1)
+    })
+    .await;
+    assert_eq!(drain_ends(&mut rx).len(), 1);
+    (rx, id)
+}
+
+fn later() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::hours(2)
+}
+
+#[tokio::test]
+async fn an_ack_deletes_the_row_prunes_the_sent_mark_and_stops_resends() {
+    let w = world().await;
+    let (mut rx, _id) = stored_and_sent(&w, "t1").await;
+    assert_eq!(w.registry.stored_sent_len("chan-a"), 1);
+    assert!(handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"))
+        .await
+        .unwrap());
+    assert_eq!(row_count(&w.pool, "chan-a").await, 0);
+    assert_eq!(
+        w.registry.stored_sent_len("chan-a"),
+        0,
+        "stored_sent is pruned on ack"
+    );
+    assert_eq!(
+        resend_pass(&w.pool, &w.registry, later())
+            .await
+            .unwrap()
+            .resent,
+        0
+    );
+    assert!(drain_ends(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_or_repeated_ack_is_a_no_op() {
+    let w = world().await;
+    let (_rx, _id) = stored_and_sent(&w, "t1").await;
+    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("nope"))
+        .await
+        .unwrap());
+    assert_eq!(row_count(&w.pool, "chan-a").await, 1);
+    assert!(handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"))
+        .await
+        .unwrap());
+    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"))
+        .await
+        .unwrap());
+    // A repeated error ack for a turn that already failed audits nothing more.
+    finish_turn(&w.sink, "chan-a", "t2", REF, "reply").await;
+    assert!(
+        handle_ack(&w.pool, &w.registry, "chan-a", err_ack("t2", "x", "m"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !handle_ack(&w.pool, &w.registry, "chan-a", err_ack("t2", "x", "m"))
+            .await
+            .unwrap()
+    );
+    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t2"))
+        .await
+        .unwrap());
+    assert_eq!(audit_rows(&w.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_ack_error_fails_the_row_audits_once_with_the_code_only_and_stops_resends() {
+    let w = world().await;
+    let (mut rx, _id) = stored_and_sent(&w, "t1").await;
+    assert!(handle_ack(
+        &w.pool,
+        &w.registry,
+        "chan-a",
+        err_ack("t1", "recipient_gone", "user \u{7}said SECRET-DETAIL")
+    )
+    .await
+    .unwrap());
+    assert_eq!(
+        state_of(&w.pool, "chan-a", "t1").await.as_deref(),
+        Some("failed")
+    );
+    let (code, msg, frame_null): (String, String, bool) = sqlx::query_as(
+        "SELECT failure_code, failure_message, end_frame IS NULL FROM channel_outbound WHERE turn_id = 't1'",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(code, "recipient_gone");
+    assert_eq!(
+        msg, "user said SECRET-DETAIL",
+        "control characters removed, stored in the database only"
+    );
+    assert!(frame_null);
+    let audits = audit_rows(&w.pool).await;
+    assert_eq!(audits.len(), 1);
+    assert!(audits[0].contains("instance=chan-a") && audits[0].contains("turn=t1"));
+    assert!(audits[0].contains("code=recipient_gone"));
+    assert!(
+        !audits[0].contains("SECRET-DETAIL"),
+        "the message never reaches the audit"
+    );
+    assert_eq!(w.registry.stored_sent_len("chan-a"), 0);
+    assert_eq!(
+        resend_pass(&w.pool, &w.registry, later())
+            .await
+            .unwrap()
+            .resent,
+        0
+    );
+    assert!(drain_ends(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn an_invalid_code_becomes_invalid_and_a_long_message_is_cut_to_512_chars() {
+    let w = world().await;
+    let (_rx, _id) = stored_and_sent(&w, "t1").await;
+    let long = "é".repeat(600);
+    handle_ack(
+        &w.pool,
+        &w.registry,
+        "chan-a",
+        err_ack("t1", "Bad Code!\n", &long),
+    )
+    .await
+    .unwrap();
+    let (code, msg): (String, String) = sqlx::query_as(
+        "SELECT failure_code, failure_message FROM channel_outbound WHERE turn_id = 't1'",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(code, "invalid");
+    assert_eq!(msg.chars().count(), 512);
+    assert!(audit_rows(&w.pool).await[0].ends_with("code=invalid"));
+}
+
+#[tokio::test]
+async fn an_ack_never_touches_another_instances_rows() {
+    let w = world().await;
+    let (_rx, _id) = stored_and_sent(&w, "t1").await;
+    // chan-plain's session names chan-a's turn: scoped by the session's own instance, so nothing happens.
+    assert!(
+        !handle_ack(&w.pool, &w.registry, "chan-plain", ok_ack("t1"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !handle_ack(&w.pool, &w.registry, "chan-plain", err_ack("t1", "x", "m"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        state_of(&w.pool, "chan-a", "t1").await.as_deref(),
+        Some("pending")
+    );
+    assert!(audit_rows(&w.pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_never_acked_row_is_resent_to_an_attached_acks_session_after_its_backoff() {
+    let w = world().await;
+    let (mut rx, _id) = stored_and_sent(&w, "t1").await;
+    // Not due yet.
+    assert_eq!(
+        resend_pass(&w.pool, &w.registry, chrono::Utc::now())
+            .await
+            .unwrap()
+            .resent,
+        0
+    );
+    let report = resend_pass(&w.pool, &w.registry, later()).await.unwrap();
+    assert_eq!(report.resent, 1);
+    let ends = drain_ends(&mut rx);
+    assert_eq!(ends.len(), 1, "the resend bypasses the per-process dedupe");
+    assert_eq!(ends[0].turn_id, "t1");
+    let rows = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
+    assert_eq!(rows[0].attempts, 2);
+}
+
+#[tokio::test]
+async fn nothing_is_resent_without_a_live_acks_session() {
+    let w = world().await;
+    finish_turn(&w.sink, "chan-a", "t1", REF, "x").await;
+    assert_eq!(
+        resend_pass(&w.pool, &w.registry, later())
+            .await
+            .unwrap()
+            .resent,
+        0
+    );
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-a", plain(), 8);
+    assert_eq!(
+        resend_pass(&w.pool, &w.registry, later())
+            .await
+            .unwrap()
+            .resent,
+        0
+    );
+    assert!(
+        drain_ends(&mut rx).is_empty(),
+        "a plain session never gets a stored end"
+    );
+}
+
+#[tokio::test]
+async fn the_resend_backoff_is_30s_doubling_to_a_cap_of_one_hour() {
+    let w = world().await;
+    finish_turn(&w.sink, "chan-a", "t1", REF, "x").await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM channel_outbound WHERE turn_id = 't1'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    for (attempts, expect) in [(0, 30), (1, 60), (2, 120), (6, 1920), (7, 3600), (20, 3600)] {
+        sqlx::query("UPDATE channel_outbound SET attempts = $1 WHERE id = $2")
+            .bind(attempts)
+            .bind(id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        kubeclaw_store::channel_outbound::mark_sent(&w.pool, id)
+            .await
+            .unwrap();
+        let secs: f64 = sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM (next_resend_at - now()))::float8 FROM channel_outbound WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert!(
+            (secs - expect as f64).abs() < 5.0,
+            "attempts {attempts}: {secs} vs {expect}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sweep_expires_old_pending_rows_and_prunes_old_done_rows() {
+    let w = world().await;
+    let (_rx, _id) = stored_and_sent(&w, "old").await;
+    finish_turn(&w.sink, "chan-a", "fresh", REF, "x").await;
+    sqlx::query(
+        "UPDATE channel_outbound SET enqueued_at = now() - interval '8 days' WHERE turn_id = 'old'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sweep(&w.pool, &w.registry, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(&w.pool, "chan-a", "old").await.as_deref(),
+        Some("expired")
+    );
+    assert_eq!(
+        state_of(&w.pool, "chan-a", "fresh").await.as_deref(),
+        Some("pending")
+    );
+    assert!(
+        audit_rows(&w.pool).await.is_empty(),
+        "expiry is not audited"
+    );
+    // A done row 6 days old stays; 8 days old goes.
+    sqlx::query(
+        "UPDATE channel_outbound SET done_at = now() - interval '6 days' WHERE turn_id = 'old'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sweep(&w.pool, &w.registry, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(state_of(&w.pool, "chan-a", "old").await.is_some());
+    sqlx::query(
+        "UPDATE channel_outbound SET done_at = now() - interval '8 days' WHERE turn_id = 'old'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sweep(&w.pool, &w.registry, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(state_of(&w.pool, "chan-a", "old").await.is_none());
+    assert_eq!(
+        state_of(&w.pool, "chan-a", "fresh").await.as_deref(),
+        Some("pending")
+    );
+}
+
+#[tokio::test]
+async fn expiry_forgets_the_sent_mark() {
+    let w = world().await;
+    let (_rx, _id) = stored_and_sent(&w, "old").await;
+    assert_eq!(w.registry.stored_sent_len("chan-a"), 1);
+    sqlx::query("UPDATE channel_outbound SET enqueued_at = now() - interval '8 days'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sweep(&w.pool, &w.registry, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(w.registry.stored_sent_len("chan-a"), 0);
+}
+
+#[tokio::test]
+async fn the_worker_runs_a_sweep_at_startup_and_resends_what_is_due() {
+    let w = world().await;
+    let (mut rx, _id) = stored_and_sent(&w, "due").await;
+    finish_turn(&w.sink, "chan-a", "stale", REF, "x").await;
+    sqlx::query("UPDATE channel_outbound SET next_resend_at = now() - interval '1 second' WHERE turn_id = 'due'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE channel_outbound SET enqueued_at = now() - interval '8 days' WHERE turn_id = 'stale'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // A one-hour tick: only the immediate startup sweep can do any of this inside the test.
+    let handle = spawn_worker(
+        w.pool.clone(),
+        w.registry.clone(),
+        Duration::from_secs(3600),
+    );
+    wait_for("startup sweep", || async {
+        state_of(&w.pool, "chan-a", "stale").await.as_deref() == Some("expired")
+    })
+    .await;
+    wait_for("startup resend", || async {
+        pending_for_instance(&w.pool, "chan-a", 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.turn_id == "due" && r.attempts == 2)
+    })
+    .await;
+    assert_eq!(
+        drain_ends(&mut rx)
+            .iter()
+            .filter(|e| e.turn_id == "due")
+            .count(),
+        1
+    );
+    handle.abort();
+}
+
+// ---- over the wire: the session read loop ----
+
+async fn xmin(pool: &PgPool, turn: &str) -> String {
+    sqlx::query_scalar("SELECT xmin::text FROM channel_outbound WHERE turn_id = $1")
+        .bind(turn)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn store_row(s: &Server_, turn: &str) {
+    let end = OutboundEnd {
+        turn_id: turn.into(),
+        text: "r".into(),
+        conversation_ref: REF.into(),
+        ..Default::default()
+    };
+    enqueue(&s.pool, "chan-a", turn, REF, &end.encode_to_vec())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_ack_over_the_wire_from_an_acks_session_deletes_the_row_and_an_error_ack_fails_it() {
+    let s = spawn(FakeLlm::scripted(vec![])).await;
+    load_or_create_conversation(&s.pool, "chan-a", REF)
+        .await
+        .unwrap();
+    store_row(&s, "ok").await;
+    store_row(&s, "bad").await;
+    let (tx, mut stream, _r) = connect(&s, acking()).await;
+    next_end(&mut stream).await;
+    next_end(&mut stream).await;
+    tx.send(ack_msg(ok_ack("ok"))).await.unwrap();
+    tx.send(ack_msg(err_ack("bad", "recipient_gone", "gone")))
+        .await
+        .unwrap();
+    wait_for("ack applied", || async {
+        state_of(&s.pool, "chan-a", "ok").await.is_none()
+            && state_of(&s.pool, "chan-a", "bad").await.as_deref() == Some("failed")
+    })
+    .await;
+    assert_eq!(audit_rows(&s.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_non_acks_sessions_ack_causes_no_database_write() {
+    let s = spawn(FakeLlm::scripted(vec![])).await;
+    load_or_create_conversation(&s.pool, "chan-a", REF)
+        .await
+        .unwrap();
+    // Session 1 (acks) is live and owns the row; session 2 (plain) sends Acks naming it.
+    let (_tx1, _stream1, _r) = connect(&s, acking()).await;
+    store_row(&s, "t1").await;
+    let (tx2, _stream2, _r) = connect(&s, plain()).await;
+    let before = xmin(&s.pool, "t1").await;
+    tx2.send(ack_msg(ok_ack("t1"))).await.unwrap();
+    tx2.send(ack_msg(err_ack("t1", "x", "m"))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        state_of(&s.pool, "chan-a", "t1").await.as_deref(),
+        Some("pending")
+    );
+    assert_eq!(
+        xmin(&s.pool, "t1").await,
+        before,
+        "the row was not written at all"
+    );
+    assert!(audit_rows(&s.pool).await.is_empty());
+}
