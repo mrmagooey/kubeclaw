@@ -115,6 +115,7 @@ fn a_capability(name: &str) -> CapabilityManifest {
         credentials: vec![],
         user_credentials: Vec::new(),
         hooks: vec!["kubeclaw/on_turn_pre".to_string()],
+        hook_config: Default::default(),
         identity_claims: None,
         workload: None,
     }
@@ -988,6 +989,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         credentials: vec![],
         user_credentials: Vec::new(),
         hooks: vec![],
+        hook_config: Default::default(),
         uses: Default::default(),
         identity_claims: Some(serde_json::from_value(serde_json::json!({"groups": true})).unwrap()),
         workload: None,
@@ -1282,4 +1284,106 @@ async fn capability_user_credentials_round_trip_and_a_change_is_reported_and_res
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Forgejo #122 #123: `hook_config` round trips, a change (and only a change, compared as JSONB so key order is moot) resets
+/// health, and a stored row with out-of-range or malformed members reads leniently through both read paths.
+#[tokio::test]
+async fn capability_hook_config_round_trips_is_change_detected_as_jsonb_and_reads_leniently() {
+    use kubeclaw_store::hook_names::HookKind;
+    let (pool, _c) = test_pool().await;
+    let mut m = a_capability("hookcap");
+    assert_eq!(
+        put_capability(&pool, &m).await.unwrap(),
+        PutOutcome::Created
+    );
+    assert!(get_capability(&pool, "hookcap")
+        .await
+        .unwrap()
+        .unwrap()
+        .hook_config
+        .is_empty());
+
+    m.hook_config = serde_json::from_value(serde_json::json!({
+        "kubeclaw.on_attachment": {"mime": ["image/*"]},
+        "kubeclaw.on_turn_pre": {"budget_secs": 20}
+    }))
+    .unwrap();
+    match put_capability(&pool, &m).await.unwrap() {
+        PutOutcome::Updated {
+            manifest_changed, ..
+        } => assert!(manifest_changed, "a hook_config change resets health"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        get_capability(&pool, "hookcap")
+            .await
+            .unwrap()
+            .unwrap()
+            .hook_config,
+        m.hook_config
+    );
+    // Identical re-put (BTreeMap order differs from the PUT body's key order; JSONB does not care): no change.
+    match put_capability(&pool, &m).await.unwrap() {
+        PutOutcome::Updated {
+            manifest_changed, ..
+        } => assert!(!manifest_changed),
+        other => panic!("{other:?}"),
+    }
+    let row = kubeclaw_store::capability::load_capability_manifest(&pool, "hookcap")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.hook_budget(HookKind::OnTurnPre),
+        std::time::Duration::from_secs(20)
+    );
+    assert_eq!(
+        row.hook_mime_filter(HookKind::OnAttachment),
+        Some(vec!["image/*".to_string()])
+    );
+    assert_eq!(
+        row.hook_budget(HookKind::OnTurnPost),
+        std::time::Duration::from_secs(10)
+    );
+
+    // A seeded row that skipped validation: clamp / ignore, never an error, on both read paths.
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'hookcap'")
+        .bind(serde_json::json!({
+            "kubeclaw.on_turn_pre": {"budget_secs": 0},
+            "kubeclaw/on_turn_post": {"budget_secs": 999},
+            "kubeclaw.on_attachment": {"mime": ["IMAGE/PNG", "*/*", "text/*", "text/*"]},
+            "kubeclaw.on_principal_erased": {"budget_secs": "soon"}
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = kubeclaw_store::capability::load_all_capability_manifests(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "hookcap")
+        .unwrap();
+    assert_eq!(
+        row.hook_budget(HookKind::OnTurnPre),
+        std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        row.hook_budget(HookKind::OnTurnPost),
+        std::time::Duration::from_secs(30)
+    );
+    assert_eq!(
+        row.hook_mime_filter(HookKind::OnAttachment),
+        Some(vec!["text/*".to_string()])
+    );
+    assert!(get_capability(&pool, "hookcap").await.unwrap().is_some());
+    sqlx::query("UPDATE capability_manifest SET hook_config = '[1]' WHERE name = 'hookcap'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = kubeclaw_store::capability::load_capability_manifest(&pool, "hookcap")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.hook_mime_filter(HookKind::OnAttachment), None);
 }

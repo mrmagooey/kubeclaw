@@ -2897,3 +2897,115 @@ async fn an_http_capability_endpoint_warns_and_an_https_one_does_not() {
         "https must not warn: {body}"
     );
 }
+
+/// Forgejo #122 #123: `hook_config` is validated at PUT, stored deduplicated, round-trips on GET and is omitted when empty.
+#[tokio::test]
+async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips_on_get() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |body: serde_json::Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let get = || {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .get(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let with = |hooks: serde_json::Value, hc: serde_json::Value| {
+        let mut v = capability_json("echo", &[]);
+        v["hooks"] = hooks;
+        v["hook_config"] = hc;
+        v
+    };
+    let hooks = serde_json::json!([
+        "kubeclaw.on_turn_pre",
+        "kubeclaw/on_attachment",
+        "kubeclaw.on_principal_erased"
+    ]);
+    // Refusals (each 400, nothing stored).
+    for bad in [
+        serde_json::json!({"kubeclaw.on_turn_post": {"budget_secs": 5}}), // not declared
+        serde_json::json!({"kubeclaw.on_principal_erased": {"budget_secs": 5}}),
+        serde_json::json!({"kubeclaw.on_turn_pre": {"mime": ["image/*"]}}),
+        serde_json::json!({"kubeclaw.on_attachment": {"mime": []}}),
+        serde_json::json!({"kubeclaw.on_attachment": {"mime": ["*/*"]}}),
+        serde_json::json!({"kubeclaw.on_attachment": {"mime": ["Image/PNG"]}}),
+        serde_json::json!({"kubeclaw.on_attachment": {"mime": ["image/png;q=1"]}}),
+        serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 0}}),
+        serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 31}}),
+        serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 5}, "kubeclaw/on_turn_pre": {"budget_secs": 6}}),
+    ] {
+        let r = put(with(hooks.clone(), bad.clone())).await;
+        assert_eq!(r.status(), 400, "{bad}: {}", r.text().await.unwrap());
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM capability_manifest")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // Accepted: either spelling keys a declared hook; duplicate MIME entries are deduplicated.
+    let good = serde_json::json!({
+        "kubeclaw/on_turn_pre": {"budget_secs": 20},
+        "kubeclaw.on_attachment": {"mime": ["image/*", "application/pdf", "image/*"]}
+    });
+    assert_eq!(put(with(hooks.clone(), good)).await.status(), 201);
+    let got = get().await;
+    assert_eq!(
+        got["hook_config"],
+        serde_json::json!({
+            "kubeclaw/on_turn_pre": {"budget_secs": 20},
+            "kubeclaw.on_attachment": {"mime": ["image/*", "application/pdf"]}
+        })
+    );
+    // Same content, different key order: not a change (health is not reset).
+    let health_row = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM capability_health WHERE name = 'echo'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    sqlx::query("INSERT INTO capability_health (name, status) VALUES ('echo', 'healthy')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reordered = serde_json::json!({
+        "kubeclaw.on_attachment": {"mime": ["image/*", "application/pdf"]},
+        "kubeclaw/on_turn_pre": {"budget_secs": 20}
+    });
+    assert_eq!(put(with(hooks.clone(), reordered)).await.status(), 200);
+    assert_eq!(health_row().await, 1, "an identical re-put keeps health");
+    // Changing only hook_config resets health.
+    let changed = serde_json::json!({"kubeclaw/on_turn_pre": {"budget_secs": 21}});
+    assert_eq!(put(with(hooks.clone(), changed)).await.status(), 200);
+    assert_eq!(health_row().await, 0, "a hook_config change resets health");
+    // Empty / absent hook_config is omitted from GET (byte-identical bodies).
+    assert_eq!(
+        put(with(hooks.clone(), serde_json::json!({})))
+            .await
+            .status(),
+        200
+    );
+    assert!(get().await.get("hook_config").is_none());
+}

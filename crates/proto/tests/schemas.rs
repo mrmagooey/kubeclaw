@@ -1202,3 +1202,42 @@ fn user_credentials_items_follow_the_service_name_pattern() {
     let too_many: Vec<String> = (0..65).map(|i| format!("s{i}")).collect();
     assert!(validate(SchemaKind::ManifestCapability, &with(json!(too_many))).is_err());
 }
+
+#[test]
+fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admin_route() {
+    let ok = |v: serde_json::Value| validate(SchemaKind::ManifestCapability, &cap_with(v)).is_ok();
+    assert!(ok(json!({"hook_config": {}})));
+    assert!(ok(json!({"hook_config": {
+        "kubeclaw.on_turn_pre": {"budget_secs": 1},
+        "kubeclaw/on_turn_post": {"budget_secs": 30},
+        "kubeclaw.on_attachment": {"mime": ["image/*", "application/pdf"]}
+    }})));
+    // Semantics per hook kind (budget on a lifecycle hook, mime on a turn hook) are the admin route's concern.
+    assert!(ok(
+        json!({"hook_config": {"kubeclaw.on_principal_erased": {"budget_secs": 5}}})
+    ));
+    for bad in [
+        json!({"hook_config": []}),
+        json!({"hook_config": {"kubeclaw.on_bogus": {}}}),
+        json!({"hook_config": {"on_turn_pre": {}}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": []}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 0}}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 31}}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": 1.5}}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"budget_secs": "5"}}}),
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"timeout": 5}}}),
+        json!({"hook_config": {"kubeclaw.on_attachment": {"mime": []}}}),
+        json!({"hook_config": {"kubeclaw.on_attachment": {"mime": "image/*"}}}),
+        json!({"hook_config": {"kubeclaw.on_attachment": {"mime": [1]}}}),
+    ] {
+        assert!(!ok(bad.clone()), "{bad}");
+    }
+    let seventeen: Vec<String> = (0..17).map(|i| format!("a/b{i}")).collect();
+    assert!(!ok(
+        json!({"hook_config": {"kubeclaw.on_attachment": {"mime": seventeen}}})
+    ));
+    let sixteen: Vec<String> = (0..16).map(|i| format!("a/b{i}")).collect();
+    assert!(ok(
+        json!({"hook_config": {"kubeclaw.on_attachment": {"mime": sixteen}}})
+    ));
+}

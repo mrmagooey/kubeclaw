@@ -8,6 +8,7 @@ pub mod audit;
 pub mod capability;
 pub mod capability_health;
 pub mod conversation;
+pub mod hook_config;
 pub mod hook_names;
 pub mod identity;
 pub mod inbound;

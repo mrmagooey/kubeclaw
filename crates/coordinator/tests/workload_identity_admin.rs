@@ -851,6 +851,7 @@ async fn a_stored_over_cap_manifest_loads_but_must_be_trimmed_on_re_put() {
             credentials: all.clone(),
             user_credentials: Vec::new(),
             hooks: vec![],
+            hook_config: Default::default(),
             uses: Uses::default(),
             identity_claims: None,
             workload: Some(WorkloadDecl {

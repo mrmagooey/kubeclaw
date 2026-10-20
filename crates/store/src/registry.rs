@@ -206,6 +206,10 @@ pub struct CapabilityManifest {
     pub user_credentials: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
+    /// Per-hook budget and MIME filter (forgejo #122 #123), keyed by hook name in either spelling. Omitted from GET when
+    /// empty. Validated at the admin route; read leniently everywhere else (`crate::hook_config`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
     #[serde(default)]
     pub uses: Uses,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,8 +559,8 @@ pub async fn put_capability_with_principal(
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
         sqlx::query_scalar(
-            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account) \
-             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text) \
+            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config) \
+             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb) \
              FROM capability_manifest WHERE name = $1",
         )
         .bind(&m.name)
@@ -569,20 +573,22 @@ pub async fn put_capability_with_principal(
         .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
         .bind(m.workload.as_ref().map(|w| w.namespace.as_str()))
         .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
+        .bind(serde_json::to_value(&m.hook_config)?)
         .fetch_one(&mut *tx)
         .await?
     } else {
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims,
             workload_namespace = EXCLUDED.workload_namespace,
-            workload_service_account = EXCLUDED.workload_service_account",
+            workload_service_account = EXCLUDED.workload_service_account,
+            hook_config = EXCLUDED.hook_config",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -594,6 +600,7 @@ pub async fn put_capability_with_principal(
     .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
     .bind(m.workload.as_ref().map(|w| w.namespace.as_str()))
     .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
+    .bind(serde_json::to_value(&m.hook_config)?)
     .execute(&mut *tx)
     .await;
     if let Err(e) = upserted {
@@ -667,6 +674,7 @@ type CapabilityRow = (
     Option<serde_json::Value>,
     Option<String>,
     Option<String>,
+    serde_json::Value,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
@@ -681,9 +689,11 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         identity_claims,
         workload_namespace,
         workload_service_account,
+        hook_config,
     ) = row;
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
+    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
     CapabilityManifest {
         name,
         image,
@@ -691,13 +701,14 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         credentials,
         user_credentials,
         hooks,
+        hook_config,
         uses,
         identity_claims,
         workload: workload_from_columns(workload_namespace, workload_service_account),
     }
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.

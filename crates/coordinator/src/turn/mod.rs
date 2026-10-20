@@ -921,7 +921,7 @@ async fn capability_user_credentials(
     let mut declared: Vec<String> = capability.user_credentials.clone();
     declared.sort();
     declared.dedup(); // a duplicated name must not double-audit or double-resolve
-    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
     let mut denied: Vec<&str> = Vec::new();
     for id in &declared {
         match authorize_credential(deps.policy.as_ref(), ctx, id).await {
@@ -2768,6 +2768,7 @@ mod claims_site_tests {
             identity_claims: Some(
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
             ),
+            hook_config: Default::default(),
         };
         let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
             .await
@@ -2803,6 +2804,7 @@ mod claims_site_tests {
             user_credentials: vec![],
             uses: Default::default(),
             identity_claims: None,
+            hook_config: Default::default(),
         };
         let ok = deps(&pool, &ring);
         assert!(

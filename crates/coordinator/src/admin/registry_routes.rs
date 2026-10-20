@@ -328,7 +328,7 @@ fn validate_capability_manifest(
     service_names: &std::collections::HashSet<String>,
 ) -> Result<CapabilityManifest, String> {
     validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
-    let manifest: CapabilityManifest = serde_json::from_value(body.clone())
+    let mut manifest: CapabilityManifest = serde_json::from_value(body.clone())
         .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
     if validation::is_reserved_name(&manifest.name) {
         return Err(format!(
@@ -363,6 +363,11 @@ fn validate_capability_manifest(
             "hook(s) declared in both the kubeclaw/ and kubeclaw. spellings: {doubled:?}; declare each hook once"
         ));
     }
+    let hc_errs = validation::hook_config_errors(&manifest.hooks, &manifest.hook_config);
+    if !hc_errs.is_empty() {
+        return Err(hc_errs.join("; "));
+    }
+    validation::dedupe_hook_mime(&mut manifest.hook_config);
     let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
     if !name_errs.is_empty() {
         return Err(name_errs.join("; "));

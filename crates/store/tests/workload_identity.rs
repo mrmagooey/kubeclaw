@@ -29,6 +29,7 @@ fn cap(name: &str, workload: Option<WorkloadDecl>) -> CapabilityManifest {
         credentials: vec![],
         user_credentials: Vec::new(),
         hooks: vec![],
+        hook_config: Default::default(),
         uses: Default::default(),
         identity_claims: None,
         workload,

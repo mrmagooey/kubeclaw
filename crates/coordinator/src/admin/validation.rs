@@ -588,9 +588,187 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
     errs
 }
 
+/// `hook_config` semantic validation (the schema checks the shape and the 1..=30 / 1..=16 bounds; forgejo #122 #123): every key
+/// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
+/// three turn hooks; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
+pub fn hook_config_errors(
+    hooks: &[String],
+    config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<String> {
+    use kubeclaw_store::hook_config::{
+        mime_entry_error, MAX_BUDGET_SECS, MAX_MIME_ENTRIES, MIN_BUDGET_SECS,
+    };
+    use kubeclaw_store::hook_names::{canonical, declared_spelling, HookKind};
+    let mut errs = Vec::new();
+    let mut seen: Vec<HookKind> = Vec::new();
+    for (key, c) in config {
+        let shown: String = key.chars().take(64).collect();
+        let Some(kind) = canonical(key) else {
+            errs.push(format!("hook_config key {shown:?} is not a hook name"));
+            continue;
+        };
+        if seen.contains(&kind) {
+            errs.push(format!(
+                "hook_config configures {} twice (once per spelling); configure each hook once",
+                kind.dotted()
+            ));
+            continue;
+        }
+        seen.push(kind);
+        if declared_spelling(hooks, kind).is_none() {
+            errs.push(format!(
+                "hook_config configures {}, which `hooks` does not declare",
+                kind.dotted()
+            ));
+        }
+        let turn = matches!(
+            kind,
+            HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnAttachment
+        );
+        if let Some(b) = c.budget_secs {
+            if !turn {
+                errs.push(format!(
+                    "hook_config budget_secs is only allowed on the turn hooks, not {}",
+                    kind.dotted()
+                ));
+            } else if !(MIN_BUDGET_SECS..=MAX_BUDGET_SECS).contains(&b) {
+                errs.push(format!(
+                    "hook_config budget_secs for {} must be {MIN_BUDGET_SECS}..={MAX_BUDGET_SECS}",
+                    kind.dotted()
+                ));
+            }
+        }
+        if let Some(mime) = &c.mime {
+            if kind != HookKind::OnAttachment {
+                errs.push(format!(
+                    "hook_config mime is only allowed on {}, not {}",
+                    HookKind::OnAttachment.dotted(),
+                    kind.dotted()
+                ));
+            } else if mime.is_empty() || mime.len() > MAX_MIME_ENTRIES {
+                errs.push(format!(
+                    "hook_config mime must list 1..={MAX_MIME_ENTRIES} entries (omit it to match every attachment)"
+                ));
+            } else {
+                for e in mime {
+                    if let Some(why) = mime_entry_error(e) {
+                        let shown: String = e.chars().take(64).collect();
+                        errs.push(format!("hook_config mime entry {shown:?} {why}"));
+                    }
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Drops repeated `mime` entries (first occurrence wins) so what is stored and returned by GET is already deduplicated.
+pub fn dedupe_hook_mime(
+    config: &mut std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) {
+    for c in config.values_mut() {
+        if let Some(m) = &mut c.mime {
+            let mut seen = std::collections::HashSet::new();
+            m.retain(|e| seen.insert(e.clone()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hc(
+        v: serde_json::Value,
+    ) -> std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig> {
+        serde_json::from_value(v).unwrap()
+    }
+    fn hooks(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn hook_config_errors_enforce_the_per_kind_rules() {
+        let all = hooks(&[
+            "kubeclaw.on_turn_pre",
+            "kubeclaw/on_turn_post",
+            "kubeclaw.on_attachment",
+            "kubeclaw.on_principal_erased",
+        ]);
+        let ok = hc(serde_json::json!({
+            "kubeclaw/on_turn_pre": {"budget_secs": 30},
+            "kubeclaw.on_turn_post": {"budget_secs": 1},
+            "kubeclaw/on_attachment": {"mime": ["image/*", "image/*", "application/pdf"], "budget_secs": 5},
+            "kubeclaw.on_principal_erased": {}
+        }));
+        assert_eq!(hook_config_errors(&all, &ok), Vec::<String>::new());
+        let bad = |v: serde_json::Value, needle: &str| {
+            let errs = hook_config_errors(&all, &hc(v.clone()));
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "{v}: wanted {needle:?} in {errs:?}"
+            );
+        };
+        bad(
+            serde_json::json!({"kubeclaw.on_principal_erased": {"budget_secs": 5}}),
+            "only allowed on the turn hooks",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {"mime": ["image/*"]}}),
+            "only allowed on",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_attachment": {"mime": []}}),
+            "1..=16",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 31}}),
+            "must be 1..=30",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 0}}),
+            "must be 1..=30",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_principal_enabled": {}}),
+            "does not declare",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_bogus": {}}),
+            "not a hook name",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {}, "kubeclaw/on_turn_pre": {}}),
+            "twice",
+        );
+        for entry in [
+            "Image/PNG",
+            "image/png ",
+            "image/png;q=1",
+            "*/*",
+            "image",
+            "image/p*",
+            "a b/c",
+        ] {
+            bad(
+                serde_json::json!({"kubeclaw.on_attachment": {"mime": [entry]}}),
+                "mime entry",
+            );
+        }
+    }
+
+    #[test]
+    fn dedupe_hook_mime_keeps_first_occurrences() {
+        let mut c = hc(
+            serde_json::json!({"kubeclaw.on_attachment": {"mime": ["b/*", "a/x", "b/*", "a/x"]}}),
+        );
+        dedupe_hook_mime(&mut c);
+        assert_eq!(
+            c["kubeclaw.on_attachment"].mime,
+            Some(vec!["b/*".to_string(), "a/x".to_string()])
+        );
+    }
 
     #[test]
     fn capability_name_errors_table() {

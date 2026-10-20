@@ -87,6 +87,7 @@ fn manifest(endpoint: &str, user_credentials: &[&str]) -> CapabilityManifest {
         credentials: vec![],
         user_credentials: user_credentials.iter().map(|s| s.to_string()).collect(),
         hooks: vec![],
+        hook_config: Default::default(),
         uses: Default::default(),
         identity_claims: None,
         workload: None,
