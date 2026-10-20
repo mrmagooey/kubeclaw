@@ -148,8 +148,9 @@ DEFAULT false`.
 ## 7. Inbound side (#171), for all adapters
 
 - Queued inbounds: the dedupe key is recorded before the queued `OutboundStart` is sent (today
-  it is recorded at dequeue). If the queued wait ends without the turn running (shutdown,
-  cancel, the queue being dropped), the key is released through the existing release path. If
+  it is recorded at dequeue). If the queued wait ends without the turn running because of shutdown, a revoked
+  credential or a re-link, the key is released through the existing release path; a cancelled
+  queued message keeps its key (existing rule: a replay must not resurrect a cancelled message). If
   the process dies first, the release does not happen and a replay is answered as a duplicate.
   Ruling: accepted; it is the same window running turns already have, and it is documented.
 - The user message row is still written later in the turn. A crash after the key is recorded
