@@ -93,20 +93,25 @@ pub struct HookRecord {
 
 /// The `content` of every record that succeeded and has something to say, in record order: what a turn splices into
 /// its prompt. The documented "not handled" reply (`[]`, or only blank text blocks) is skipped, so it never becomes an
-/// empty user message (a real LLM API rejects one).
+/// empty user message (a real LLM API rejects one). Content that is neither an array nor a non-blank string (`null`,
+/// `""`, a number, an object) is not a valid message either and is skipped too.
 pub fn injected_content(records: &[HookRecord]) -> Vec<serde_json::Value> {
     records
         .iter()
         .filter(|r| r.outcome == HookOutcome::Ok)
-        .filter(|r| {
-            r.content.as_array().is_none_or(|blocks| {
-                blocks.iter().any(|b| {
-                    !(b["type"] == "text" && b["text"].as_str().is_none_or(|t| t.trim().is_empty()))
-                })
-            })
-        })
+        .filter(|r| has_something_to_say(&r.content))
         .map(|r| r.content.clone())
         .collect()
+}
+
+fn has_something_to_say(content: &serde_json::Value) -> bool {
+    match content {
+        serde_json::Value::Array(blocks) => blocks.iter().any(|b| {
+            !(b["type"] == "text" && b["text"].as_str().is_none_or(|t| t.trim().is_empty()))
+        }),
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    }
 }
 
 /// #124: whether the audio in a message was handled. True when some capability that received an `audio/*`
@@ -540,9 +545,17 @@ mod tests {
                 HookOutcome::Ok,
                 serde_json::json!([{"type": "text", "text": "  "}]),
             ),
+            rec(false, HookOutcome::Ok, serde_json::json!("")),
+            rec(false, HookOutcome::Ok, serde_json::Value::Null),
+            rec(false, HookOutcome::Ok, serde_json::json!({})),
+            rec(false, HookOutcome::Ok, serde_json::json!(7)),
             rec(false, HookOutcome::Ok, text.clone()),
+            rec(false, HookOutcome::Ok, serde_json::json!("a summary")),
         ];
-        assert_eq!(injected_content(&records), vec![text]);
+        assert_eq!(
+            injected_content(&records),
+            vec![text, serde_json::json!("a summary")]
+        );
     }
 
     #[test]
