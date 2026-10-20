@@ -159,3 +159,52 @@ fn the_schema_files_the_docs_name_exist() {
         );
     }
 }
+
+/// The first run of digits after the `=` of `pub const NAME` in a Rust source file.
+fn const_number(rel: &str, name: &str) -> u64 {
+    let src = read_raw(rel);
+    let at = src
+        .find(&format!("pub const {name}"))
+        .unwrap_or_else(|| panic!("{rel} has no pub const {name}"));
+    let rest = &src[at..];
+    let decl = &rest[rest.find('=').expect("=")..rest.find(';').expect(";")];
+    decl.chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn the_documented_limits_match_the_code() {
+    let guide = read_norm(AG);
+    let s = section(&guide, "## 5n. Writing an attachment hook");
+    let cap = const_number(
+        "crates/coordinator/src/turn/hooks.rs",
+        "USER_MESSAGE_MAX_CHARS",
+    );
+    assert_eq!(
+        cap, 300,
+        "the user_message cap changed: update the guide and this gate"
+    );
+    assert!(s.contains(&format!("truncates to {cap} characters")));
+    let max = const_number("crates/store/src/hook_config.rs", "MAX_BUDGET_SECS");
+    assert!(
+        s.contains(&format!("`budget_secs` (1 to {max}")),
+        "the guide's budget cap is not {max}"
+    );
+    let default = const_number("crates/store/src/hook_config.rs", "DEFAULT_BUDGET_SECS");
+    assert!(
+        s.contains(&format!("The default is {default}")),
+        "the guide's default budget is not {default}"
+    );
+    let name = const_number(
+        "crates/coordinator/src/turn/rich.rs",
+        "MAX_ATTACHMENT_NAME_CHARS",
+    );
+    assert!(
+        s.contains(&format!("at most {name} characters")),
+        "the guide's name cap is not {name}"
+    );
+}

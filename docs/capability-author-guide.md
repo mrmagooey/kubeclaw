@@ -709,7 +709,7 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn
   was cancelled or timed out)`. Make tools idempotent or compensating.
 - **The turn's gateway token** (`x-kubeclaw-delegation`) stops working when the turn's cleanup ends,
-  which includes `on_turn_post`: up to about 10 s after the cancel (401 `turn_ended`, section 6), so a
+  which includes `on_turn_post`: up to about its budget (10 s by default, up to 30 s via `hook_config`) after the cancel (401 `turn_ended`, section 6), so a
   straggling workload of a cancelled turn can still use its token for that long.
 - **`on_turn_post` still runs** after a cancelled or timed-out turn, bounded by its own budget (10 s unless your manifest's `hook_config` says otherwise, [section 5n](#5n-writing-an-attachment-hook)).
   It runs even when the cancel landed BEFORE `on_turn_pre` ran: your post hook can fire for a turn whose
@@ -1539,7 +1539,7 @@ refused on the gateway's `/mcp`, whether or not it is one of the six hook names.
 | `index` | the block's position (0-based) in the original inbound attachment list. If your `mime` filter dropped some attachments, you see gaps: an audio file that was the second attachment still has `index` 1 |
 | `sha256` | hex digest of the bytes |
 | `size` | the byte length of the decoded content |
-| `name` | the advisory filename, only when the inbound supplied one (the field is absent otherwise). Two attachments with identical bytes both carry the first name, because names are keyed by content hash |
+| `name` | the advisory filename, sanitised by the coordinator (path stripped, control and format characters removed, at most 200 characters), only when the inbound supplied one (the field is absent otherwise). Two attachments with identical bytes both carry the first name, because names are keyed by content hash |
 
 The published JSON Schemas are `crates/proto/schemas/hook-on-attachment-args.schema.json` (the arguments),
 `hook-result.schema.json` (what you return) and `hook-lifecycle-args.schema.json` (the lifecycle hooks, [section 5m](#5m-principal-lifecycle-hooks)).
@@ -1590,7 +1590,7 @@ The coordinator strips control and format characters (bidi overrides, zero-width
 and truncates to 300 characters. The user sees `<your capability name>: <message>` as the turn error, and the error code on the wire stays
 `turn_error`. A non-string or empty (after cleaning) value falls back to the generic text. Transport errors, timeouts and oversize results are
 always generic. The message is third-party text shown to the user as plain text: do not put secrets in it, and assume a URL in it may be
-displayed. The raw message is never logged above DEBUG; the audit and log record name the capability only.
+displayed. The raw message is never logged above DEBUG; the log record names the capability only; no audit row is written for it.
 
 **What the user sees, and what is kept.** On success nothing about the hook is shown as such: the model's reply reflects your injected text. The
 hook results are not persisted with the conversation.

@@ -5,7 +5,7 @@
 //   MIME filter: an image + audio message reaches echo as ONE attachment, the audio, with its `name`
 //   and its `index` in the original list (so the image at index 0 leaves a gap).
 // - an attachment named `fail-user-message` makes echo return `isError` with
-//   `_meta["kubeclaw/user_message"]`; the channel's error text is `capability-echo: <message>`.
+//   `_meta["kubeclaw/user_message"]`; the channel's error text is `echo: <message>` (the label is the REGISTERED capability name, not the deployment's).
 // The gateway `/mcp` refusal of the dotted hook name lives next to the existing slash case in
 // tests/capability_composition.rs (it needs that file's broker/summarise helpers).
 //
@@ -233,9 +233,9 @@ fn a_dotted_on_attachment_with_an_audio_filter_receives_only_the_audio_by_name_a
 }
 
 /// An attachment named `fail-user-message` makes echo answer `isError` with a user message; the
-/// channel's turn error carries `capability-echo: <message>` instead of the generic text.
+/// channel's turn error carries `echo: <message>` instead of the generic text.
 #[test]
-fn a_failing_hook_with_a_user_message_surfaces_it_to_the_channel_labelled_with_the_capability(
+fn a_failing_hook_with_a_user_message_surfaces_it_to_the_channel_labelled_with_the_registered_capability_name(
 ) -> Result<()> {
     ensure_control_plane()?;
     echo_ready()?;
@@ -250,9 +250,9 @@ fn a_failing_hook_with_a_user_message_surfaces_it_to_the_channel_labelled_with_t
     assert!(
         text.contains(r#"code: "turn_error""#)
             && text.contains(
-                r#"message: "capability-echo: the echo capability refused this attachment on request""#
+                r#"message: "echo: the echo capability refused this attachment on request""#
             ),
-        "the hook's user message must reach the channel as `capability-echo: <message>`, got: {text}"
+        "the hook's user message must reach the channel as `echo: <message>`, got: {text}"
     );
     Ok(())
 }

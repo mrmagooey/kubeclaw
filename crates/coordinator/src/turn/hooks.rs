@@ -91,11 +91,20 @@ pub struct HookRecord {
     pub outcome: HookOutcome,
 }
 
-/// The `content` of every record that succeeded, in record order: what a turn splices into its prompt.
+/// The `content` of every record that succeeded and has something to say, in record order: what a turn splices into
+/// its prompt. The documented "not handled" reply (`[]`, or only blank text blocks) is skipped, so it never becomes an
+/// empty user message (a real LLM API rejects one).
 pub fn injected_content(records: &[HookRecord]) -> Vec<serde_json::Value> {
     records
         .iter()
         .filter(|r| r.outcome == HookOutcome::Ok)
+        .filter(|r| {
+            r.content.as_array().is_none_or(|blocks| {
+                blocks.iter().any(|b| {
+                    !(b["type"] == "text" && b["text"].as_str().is_none_or(|t| t.trim().is_empty()))
+                })
+            })
+        })
         .map(|r| r.content.clone())
         .collect()
 }
@@ -519,6 +528,21 @@ mod tests {
             meta: None,
             outcome,
         }
+    }
+
+    #[test]
+    fn injected_content_skips_the_not_handled_reply() {
+        let text = serde_json::json!([{"type": "text", "text": "hello"}]);
+        let records = [
+            rec(false, HookOutcome::Ok, serde_json::json!([])),
+            rec(
+                false,
+                HookOutcome::Ok,
+                serde_json::json!([{"type": "text", "text": "  "}]),
+            ),
+            rec(false, HookOutcome::Ok, text.clone()),
+        ];
+        assert_eq!(injected_content(&records), vec![text]);
     }
 
     #[test]
