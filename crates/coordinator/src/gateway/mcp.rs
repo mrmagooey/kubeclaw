@@ -474,7 +474,7 @@ async fn tools_call(
         });
     };
     let resource = format!("capability:{y}");
-    if raw.starts_with("kubeclaw/") {
+    if kubeclaw_store::hook_names::is_reserved_hook_prefix(raw) {
         return Err(refuse(
             state,
             principal,

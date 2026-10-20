@@ -166,6 +166,60 @@ async fn capability_tools_appear_qualified_and_hooks_are_hidden() {
     );
 }
 
+/// #130: a `kubeclaw.`-prefixed tool (a hook alias or any other name under the prefix) never reaches the model.
+#[tokio::test]
+async fn dotted_hook_names_are_hidden_from_the_model() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    seed_capability(
+        &pool,
+        "rag",
+        "http://rag.test/mcp",
+        &["kubeclaw.on_turn_pre"],
+    )
+    .await;
+    grant(&pool, &principal, "chan-a", "capability:rag").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a");
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let keyring = KeyRing::generate("test");
+    let hook = |n: &str| McpTool {
+        name: n.to_string(),
+        description: "hook".to_string(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    let fake = FakeCapability::new(
+        vec![
+            tool("search"),
+            hook("kubeclaw.on_turn_pre"),
+            hook("kubeclaw.on_attachment"),
+            hook("kubeclaw.not_a_hook"),
+        ],
+        HashMap::new(),
+    );
+    let visible = visible_tool_list(
+        &pool,
+        &policy,
+        &ctx,
+        &[],
+        &fake,
+        Some(&keyring),
+        TTL,
+        &kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
+    )
+    .await
+    .unwrap();
+    let names: Vec<&str> = visible.iter().map(|v| v.name.as_str()).collect();
+    assert!(names.contains(&"rag__search"), "control: {names:?}");
+    assert!(
+        !names.iter().any(|n| n.contains("kubeclaw")),
+        "dotted hooks must be hidden from the model: {names:?}"
+    );
+}
+
 #[tokio::test]
 async fn invalid_and_duplicate_qualified_tool_names_are_skipped_and_siblings_stay() {
     let (pool, _c) = test_pool().await;
@@ -656,7 +710,10 @@ async fn a_truncated_result_shows_the_appended_line_in_the_stored_tool_result() 
     let text = blocks[0]["content"].as_str().unwrap();
     let found = text.find("found it").expect("the capability's own text");
     let marker = text.find(MARKER_123).expect("the truncation line");
-    assert!(found < marker, "marker comes after the capability text: {text:?}");
+    assert!(
+        found < marker,
+        "marker comes after the capability text: {text:?}"
+    );
     assert!(text.ends_with(MARKER_123), "{text:?}");
     assert_eq!(blocks[0]["is_error"], false);
 }
@@ -670,7 +727,10 @@ async fn a_malformed_truncation_marker_does_not_fail_the_call() {
     let (_, blocks) = run_search_batch(fake, &["toolu_A"]).await;
     assert_eq!(blocks[0]["is_error"], false);
     let text = blocks[0]["content"].as_str().unwrap();
-    assert!(text.contains("found it") && !text.contains("truncated"), "{text:?}");
+    assert!(
+        text.contains("found it") && !text.contains("truncated"),
+        "{text:?}"
+    );
 }
 
 #[tokio::test]

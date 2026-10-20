@@ -69,6 +69,33 @@ fn accepts_the_three_real_hook_names() {
 }
 
 #[test]
+fn accepts_the_dotted_hook_aliases_and_rejects_a_dotted_near_miss() {
+    let base = |hooks: serde_json::Value| {
+        json!({"name":"rag","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                   "endpoint":"http://rag:8080/mcp","credentials":[],"hooks":hooks})
+    };
+    let ok = base(json!([
+        "kubeclaw.on_turn_pre",
+        "kubeclaw.on_attachment",
+        "kubeclaw.on_turn_post",
+        "kubeclaw.on_principal_disabled",
+        "kubeclaw.on_principal_enabled",
+        "kubeclaw.on_principal_erased"
+    ]));
+    assert!(validate(SchemaKind::ManifestCapability, &ok).is_ok());
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &base(json!(["kubeclaw.on_bogus"]))
+    )
+    .is_err());
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &base(json!(["kubeclaw.secretly_not_a_hook"]))
+    )
+    .is_err());
+}
+
+#[test]
 fn accepts_the_three_lifecycle_hook_names_and_rejects_a_fourth() {
     let ok = json!({"name":"rag","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                     "endpoint":"http://rag:8080/mcp","credentials":[],

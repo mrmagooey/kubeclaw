@@ -357,6 +357,12 @@ fn validate_capability_manifest(
     if !unknown_hooks.is_empty() {
         return Err(format!("unknown hook name(s): {unknown_hooks:?}"));
     }
+    let doubled = validation::doubly_declared_hooks(&manifest.hooks);
+    if !doubled.is_empty() {
+        return Err(format!(
+            "hook(s) declared in both the kubeclaw/ and kubeclaw. spellings: {doubled:?}; declare each hook once"
+        ));
+    }
     let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
     if !name_errs.is_empty() {
         return Err(name_errs.join("; "));

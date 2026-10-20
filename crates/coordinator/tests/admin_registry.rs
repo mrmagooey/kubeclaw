@@ -745,6 +745,56 @@ async fn putting_a_capability_declaring_the_lifecycle_hooks_is_201() {
     assert_eq!(stored.len(), 3);
 }
 
+/// #130: the dotted aliases are accepted and stored as declared; both spellings of one hook are a 400.
+#[tokio::test]
+async fn putting_dotted_hook_aliases_is_201_and_both_spellings_of_one_hook_is_400() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |hooks: &[&str]| {
+        let body = serde_json::json!({
+            "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{REAL_DIGEST}"),
+            "endpoint": "http://capability-echo:8080/mcp", "credentials": [], "hooks": hooks
+        });
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let both = put(&["kubeclaw/on_attachment", "kubeclaw.on_attachment"]).await;
+    assert_eq!(both.status(), 400);
+    let text = both.text().await.unwrap();
+    assert!(text.contains("kubeclaw.on_attachment"), "{text}");
+    let dotted = put(&["kubeclaw.on_attachment", "kubeclaw/on_turn_pre"]).await;
+    assert_eq!(
+        dotted.status(),
+        201,
+        "dotted and slash of DIFFERENT hooks mix"
+    );
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(hooks) FROM capability_manifest WHERE name = 'echo' ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        vec!["kubeclaw.on_attachment", "kubeclaw/on_turn_pre"]
+    );
+    let bogus = put(&["kubeclaw.on_bogus"]).await;
+    assert_eq!(bogus.status(), 400);
+}
+
 fn capability_json(name: &str, credentials: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "name": name,

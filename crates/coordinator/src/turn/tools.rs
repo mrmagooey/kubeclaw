@@ -122,8 +122,8 @@ pub fn admit_capability_tools(
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for tool in tools {
-        if tool.name.starts_with("kubeclaw/") {
-            // A hook (turn or lifecycle), not a model-visible tool: every `kubeclaw/` name is dropped.
+        if kubeclaw_store::hook_names::is_reserved_hook_prefix(&tool.name) {
+            // A hook (turn or lifecycle), not a model-visible tool: every `kubeclaw/` and `kubeclaw.` name is dropped.
             continue;
         }
         let qualified = qualify(capability, &tool.name);

@@ -47,6 +47,16 @@ impl HookKind {
         }
     }
 
+    /// The shared hook identity (both spellings live in `kubeclaw_store::hook_names`).
+    pub fn hook(&self) -> kubeclaw_store::hook_names::HookKind {
+        use kubeclaw_store::hook_names::HookKind as H;
+        match self {
+            HookKind::OnAttachment => H::OnAttachment,
+            HookKind::OnTurnPre => H::OnTurnPre,
+            HookKind::OnTurnPost => H::OnTurnPost,
+        }
+    }
+
     /// Fixed per kind by architecture §6.3 -- see module doc for why there
     /// is no per-capability override. `OnAttachment` is the one
     /// content-transforming hook; the other two are additive and fail
@@ -92,12 +102,15 @@ pub async fn run_hooks(
         kubeclaw_store::capability::CapabilityRow,
         String,
         Option<String>,
-        u64, // the health epoch, read before dialling (SD5)
+        u64,          // the health epoch, read before dialling (SD5)
+        &'static str, // the hook spelling this manifest declared
     )> = Vec::new();
     for row in rows {
-        if !row.hooks.iter().any(|h| h == kind.reserved_name()) {
+        // The spelling this manifest declared (dotted when both are stored) is the name the capability is called with.
+        let Some(declared) = kubeclaw_store::hook_names::declared_spelling(&row.hooks, kind.hook())
+        else {
             continue;
-        }
+        };
         if !authorize_capability(deps.policy.as_ref(), ctx, &row.name).await? {
             continue;
         }
@@ -126,7 +139,7 @@ pub async fn run_hooks(
             Err(e) => {
                 let err = anyhow::anyhow!(
                     "hook {} on capability '{}': minting identity failed: {e}",
-                    kind.reserved_name(),
+                    declared,
                     row.name
                 );
                 if kind.fails_closed() {
@@ -147,7 +160,7 @@ pub async fn run_hooks(
             Err(e) => {
                 let err = anyhow::anyhow!(
                     "hook {} on capability '{}': minting delegation failed: {e}",
-                    kind.reserved_name(),
+                    declared,
                     row.name
                 );
                 if kind.fails_closed() {
@@ -158,7 +171,7 @@ pub async fn run_hooks(
             }
         };
         let epoch = deps.health.epoch(&row.name);
-        to_call.push((row, token, delegation, epoch));
+        to_call.push((row, token, delegation, epoch, declared));
     }
 
     // Checked once, before any call: the payload is the same for every hook
@@ -189,16 +202,17 @@ pub async fn run_hooks(
         turn_id: Some(ctx.turn_id.0.clone()),
         ..Default::default()
     };
-    let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation, _)| {
-        deps.capabilities.call_tool(
-            &row.endpoint,
-            token,
-            kind.reserved_name(),
-            payload.clone(),
-            delegation.as_deref(),
-            &call_ctx,
-        )
-    }));
+    let calls =
+        futures::future::join_all(to_call.iter().map(|(row, token, delegation, _, declared)| {
+            deps.capabilities.call_tool(
+                &row.endpoint,
+                token,
+                declared,
+                payload.clone(),
+                delegation.as_deref(),
+                &call_ctx,
+            )
+        }));
     let results = match tokio::time::timeout(HOOK_PHASE_BUDGET, calls).await {
         Ok(results) => results,
         Err(_) => {
@@ -216,7 +230,7 @@ pub async fn run_hooks(
         }
     };
 
-    for ((row, _token, _delegation, epoch), result) in to_call.into_iter().zip(results) {
+    for ((row, _token, _delegation, epoch, declared), result) in to_call.into_iter().zip(results) {
         // Spec 9.1 site 3: an `Ok` with `is_error` is still a success signal (the server answered), although the hook
         // itself is treated as failed below.
         deps.health
@@ -234,11 +248,8 @@ pub async fn run_hooks(
                 // `Display` shows only the outermost message, so the specific
                 // failure (transport, isError) is folded into this one message
                 // rather than a cause `to_string()` would drop.
-                let err = anyhow::anyhow!(
-                    "hook {} on capability '{}' failed: {e}",
-                    kind.reserved_name(),
-                    row.name
-                );
+                let err =
+                    anyhow::anyhow!("hook {} on capability '{}' failed: {e}", declared, row.name);
                 if kind.fails_closed() {
                     return Err(err);
                 }

@@ -466,3 +466,68 @@ async fn a_hook_call_carries_the_turn_id_only() {
         }
     );
 }
+
+/// #130: a capability declaring the dotted spelling is called with the dotted name, for a turn hook and the fail-closed one.
+#[tokio::test]
+async fn a_dotted_declaration_is_called_with_the_dotted_name() {
+    for (kind, dotted) in [
+        (HookKind::OnTurnPre, "kubeclaw.on_turn_pre"),
+        (HookKind::OnAttachment, "kubeclaw.on_attachment"),
+    ] {
+        let (pool, _c) = test_pool().await;
+        let principal = insert_user(&pool, "alice").await;
+        insert_channel(&pool, "chan-a").await;
+        seed_capability(&pool, "rag", "http://rag.test/mcp", &[dotted]).await;
+        grant(&pool, &principal, "chan-a", "capability:rag").await;
+        let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+            .await
+            .unwrap();
+        let ctx = test_ctx(conv, principal, "chan-a");
+        let fake = working_capability(dotted);
+        let deps = test_deps(pool, fake.clone(), KeyRing::generate("test"));
+        let out = run_hooks(&deps, &ctx, kind, json!({})).await.unwrap();
+        assert_eq!(out.len(), 1, "{dotted}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].2, dotted, "called with the declared spelling");
+    }
+}
+
+/// #130: a manifest stored with both spellings (the CLI seed path skips validation) is called once, with the dotted name.
+#[tokio::test]
+async fn a_seeded_both_spellings_manifest_is_called_once_with_the_dotted_name() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    seed_capability(
+        &pool,
+        "rag",
+        "http://rag.test/mcp",
+        &["kubeclaw/on_turn_pre", "kubeclaw.on_turn_pre"],
+    )
+    .await;
+    grant(&pool, &principal, "chan-a", "capability:rag").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a");
+    let mut results = HashMap::new();
+    for n in ["kubeclaw/on_turn_pre", "kubeclaw.on_turn_pre"] {
+        results.insert(
+            n.to_string(),
+            CallResult {
+                content: json!([{"type": "text", "text": "x"}]),
+                is_error: false,
+            },
+        );
+    }
+    let fake = Arc::new(FakeCapability::new(vec![], results));
+    let deps = test_deps(pool, fake.clone(), KeyRing::generate("test"));
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "once, not once per spelling");
+    assert_eq!(calls[0].2, "kubeclaw.on_turn_pre");
+}

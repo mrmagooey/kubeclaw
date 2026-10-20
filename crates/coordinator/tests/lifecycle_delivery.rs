@@ -662,3 +662,66 @@ async fn several_principals_for_one_capability_are_all_delivered_in_one_pass() {
         assert_eq!(audits(&w.pool, u).await.len(), 1);
     }
 }
+
+/// #130: a dotted declaration is enqueued for and delivered with the dotted tool name.
+#[tokio::test]
+async fn a_dotted_declaration_is_enqueued_and_delivered_with_the_dotted_name() {
+    let w = world().await;
+    let server = mcp_server(ok_result()).await;
+    let u = insert_user(&w.pool, "u1", None, "disabled").await;
+    insert_cap(
+        &w.pool,
+        "echo",
+        &server.uri(),
+        &["kubeclaw.on_principal_disabled"],
+    )
+    .await;
+    enqueue(&w.pool, u, "disabled", Utc::now()).await;
+    assert_eq!(
+        deliver_pass(&w.deps).await.unwrap(),
+        PassReport {
+            delivered: 1,
+            ..Default::default()
+        }
+    );
+    let calls = tool_calls(&server).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].0["params"]["name"],
+        "kubeclaw.on_principal_disabled"
+    );
+}
+
+/// #130: the outbox row stores no hook string, so a manifest re-declared in the other spelling between enqueue and delivery is
+/// called with the NEW spelling, and does not count as `hook_not_declared`.
+#[tokio::test]
+async fn a_spelling_changed_between_enqueue_and_delivery_is_called_with_the_new_one() {
+    let w = world().await;
+    let server = mcp_server(ok_result()).await;
+    let u = insert_user(&w.pool, "u1", None, "disabled").await;
+    insert_cap(
+        &w.pool,
+        "echo",
+        &server.uri(),
+        &["kubeclaw/on_principal_disabled"],
+    )
+    .await;
+    enqueue(&w.pool, u, "disabled", Utc::now()).await;
+    sqlx::query("UPDATE capability_manifest SET hooks = '{kubeclaw.on_principal_disabled}' WHERE name = 'echo'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        deliver_pass(&w.deps).await.unwrap(),
+        PassReport {
+            delivered: 1,
+            ..Default::default()
+        }
+    );
+    let calls = tool_calls(&server).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].0["params"]["name"],
+        "kubeclaw.on_principal_disabled"
+    );
+}

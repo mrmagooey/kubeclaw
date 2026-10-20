@@ -41,6 +41,16 @@ impl LifecycleEvent {
         }
     }
 
+    /// The shared hook identity (both spellings live in `kubeclaw_store::hook_names`).
+    pub fn hook(&self) -> kubeclaw_store::hook_names::HookKind {
+        use kubeclaw_store::hook_names::HookKind;
+        match self {
+            Self::Disabled => HookKind::OnPrincipalDisabled,
+            Self::Enabled => HookKind::OnPrincipalEnabled,
+            Self::Erased => HookKind::OnPrincipalErased,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|e| e.as_str() == s)
     }
@@ -218,9 +228,12 @@ async fn deliver_one(deps: &LifecycleDeps, row: OutboxRow) -> Outcome {
     let Some(manifest) = manifest else {
         return give_up(deps, &row, "capability_unregistered", row.attempts).await;
     };
-    if !manifest.hooks.iter().any(|h| h == event.reserved_name()) {
+    // The outbox row stores no hook string: the spelling is resolved from the manifest NOW (it may differ from enqueue time).
+    let Some(hook_name) =
+        kubeclaw_store::hook_names::declared_spelling(&manifest.hooks, event.hook())
+    else {
         return give_up(deps, &row, "hook_not_declared", row.attempts).await;
-    }
+    };
     let result = match deps
         .keyring
         .mint_lifecycle_identity(&row.capability, LIFECYCLE_TOKEN_TTL)
@@ -230,7 +243,7 @@ async fn deliver_one(deps: &LifecycleDeps, row: OutboxRow) -> Outcome {
                 .call_tool(
                     &manifest.endpoint,
                     &token,
-                    event.reserved_name(),
+                    hook_name,
                     delivery_arguments(&row),
                     None,
                     &CallContext::default(),
@@ -380,8 +393,8 @@ mod tests {
         assert_eq!(ours, kubeclaw_store::lifecycle_outbox::EVENTS.to_vec());
         for e in LifecycleEvent::ALL {
             assert_eq!(
-                kubeclaw_store::lifecycle_outbox::hook_name(e.as_str()).as_deref(),
-                Some(e.reserved_name())
+                kubeclaw_store::lifecycle_outbox::hook_names(e.as_str()),
+                Some(e.hook().spellings())
             );
         }
     }

@@ -44,8 +44,10 @@ fn skip(id: &'static str, d: impl Into<String>) -> CheckResult {
     res(id, Status::Skip, d)
 }
 
+/// Reserved hook tool names: `kubeclaw/…` and its dotted alias `kubeclaw.…`. Duplicated from the store crate's
+/// `hook_names::is_reserved_hook_prefix` on purpose: this kit depends on nothing but the broker.
 pub fn is_reserved(name: &str) -> bool {
-    name.starts_with("kubeclaw/")
+    name.starts_with("kubeclaw/") || name.starts_with("kubeclaw.")
 }
 
 /// The coordinator exposes tools as `<audience>__<name>`: 1-64 chars of `[A-Za-z0-9_-]`.
@@ -784,6 +786,8 @@ mod tests {
         assert!(!qualified_name_ok("echo", "has space"));
         assert!(!qualified_name_ok("echo", &"a".repeat(70)));
         assert!(is_reserved("kubeclaw/on_x"));
+        assert!(is_reserved("kubeclaw.on_x"));
+        assert!(!is_reserved("kubeclaw_on_x"));
         assert!(!is_reserved("echo"));
     }
 
@@ -902,6 +906,14 @@ mod tests {
     async fn c3_reserved_skipped() {
         let mut f = Fake::new();
         f.tools = json!([{"name":"kubeclaw/on_turn_pre"},{"name":"ok_tool","inputSchema":{"type":"object"}}]);
+        let r = f.ctx(None).await.c3().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn c3_dotted_reserved_skipped() {
+        let mut f = Fake::new();
+        f.tools = json!([{"name":"kubeclaw.on_turn_pre"},{"name":"kubeclaw.on_attachment"},{"name":"ok_tool","inputSchema":{"type":"object"}}]);
         let r = f.ctx(None).await.c3().await;
         assert_eq!(r.status, Status::Pass, "{}", r.detail);
     }
