@@ -702,6 +702,81 @@ async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
     );
 }
 
+/// #124: a hook that RECEIVED the audio but returned no real text ("not handled": `[]` or whitespace) does not
+/// satisfy the audio requirement -- the turn fails with the audio error and never reaches the LLM.
+#[tokio::test]
+async fn audio_handled_by_a_hook_that_returns_no_text_fails_the_turn() {
+    for (label, content) in [
+        ("empty content", serde_json::json!([])),
+        (
+            "whitespace text",
+            serde_json::json!([{"type": "text", "text": " \n\t "}]),
+        ),
+    ] {
+        let (pool, _c) = test_pool().await;
+        let principal = insert_user(&pool, "alice").await;
+        insert_channel(&pool, "chan-a").await;
+        let sha = "e".repeat(64);
+        kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "audio/wav", 3, b"abc")
+            .await
+            .unwrap();
+        let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+            .await
+            .unwrap();
+        seed_capability(
+            &pool,
+            "silent",
+            "http://silent.test/mcp",
+            &["kubeclaw/on_attachment"],
+        )
+        .await;
+        grant(&pool, &principal, "chan-a", "capability:silent").await;
+        let mut results = HashMap::new();
+        results.insert(
+            "kubeclaw/on_attachment".to_string(),
+            CallResult {
+                content,
+                is_error: false,
+            },
+        );
+        let caps: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
+            Arc::new(FakeCapability::new(vec![], results));
+        let llm = Arc::new(FakeLlm::scripted(vec![text_reply("never reached")]));
+        let sink = Arc::new(RecordingSink::default());
+        let deps = test_deps(
+            pool.clone(),
+            llm.clone(),
+            caps,
+            Some(KeyRing::generate("test")),
+            sink.clone(),
+        );
+        let ctx = test_ctx(conv, principal, "chan-a", "t-1");
+        let outcome = run_turn(
+            &deps,
+            ctx,
+            Some("listen".to_string()),
+            vec![attachment_ref(&sha, "audio/wav", 3)],
+        )
+        .await;
+        assert!(outcome.is_ok(), "{label}");
+        let ended = sink
+            .ended
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("send_end was called");
+        assert_eq!(
+            ended.1.as_deref(),
+            Some(AudioTranscriptionUnavailable.to_string().as_str()),
+            "{label}: the audio error must reach the channel"
+        );
+        assert!(
+            llm.requests().is_empty(),
+            "{label}: the LLM must not be reached"
+        );
+    }
+}
+
 /// (fix round 3, quality review finding #1) Regression test for the
 /// render-cap escape: before the fix, an attachment-bearing user message's
 /// array-shaped content (A6) skipped `render`'s per-message `cap_text`

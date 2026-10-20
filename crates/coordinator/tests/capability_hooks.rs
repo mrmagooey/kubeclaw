@@ -784,7 +784,8 @@ async fn on_attachment_payloads_are_built_per_capability_from_its_mime_filter() 
         vec!["image/png", "audio/wav"]
     );
     assert_eq!(blocks("http://audio.test/mcp"), vec!["audio/wav"]);
-    // `index` is the position in the ORIGINAL list, untouched by a capability's filter.
+    // Pass-through only: the filter does not rewrite a block's `index` (the real builder's indexes are pinned by the
+    // `attachment_descriptors` unit tests in turn/mod.rs).
     let audio_args = &args
         .iter()
         .find(|(e, _)| e == "http://audio.test/mcp")

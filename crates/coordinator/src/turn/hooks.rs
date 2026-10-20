@@ -520,6 +520,18 @@ mod tests {
             HookOutcome::Ok,
             serde_json::json!([{"type": "text", "text": " \n\t"}, {"type": "image", "data": "x"}])
         )]));
+        // A non-text block that merely carries a `text` field does not count.
+        assert!(!audio_covered(&[rec(
+            true,
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "image", "text": "hello"}])
+        )]));
+        // Content that is not an array does not count.
+        assert!(!audio_covered(&[rec(
+            true,
+            HookOutcome::Ok,
+            serde_json::json!({"type": "text", "text": "hello"})
+        )]));
         // A failed outcome does not count.
         assert!(!audio_covered(&[rec(
             true,

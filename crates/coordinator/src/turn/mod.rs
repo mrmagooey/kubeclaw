@@ -3066,6 +3066,27 @@ mod attachment_block_tests {
     }
 
     #[test]
+    fn two_attachments_with_the_same_bytes_both_get_the_first_name() {
+        let r = |n: &str| AttachmentRef {
+            uri: "blob:sha256:aa".into(),
+            name: n.into(),
+            mime: "image/png".into(),
+            size: 1,
+            sha256: "aa".into(),
+        };
+        let names = inbound_names(&[r("first.png"), r("second.png")]);
+        let owned = [blob("aa", "image/png", 1), blob("aa", "image/png", 1)];
+        let resolved = HashMap::from([("aa".to_string(), "AA".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        assert_eq!(d[0].block["name"], "first.png");
+        assert_eq!(d[1].block["name"], "first.png");
+        assert_eq!(
+            (d[0].block["index"].clone(), d[1].block["index"].clone()),
+            (0.into(), 1.into())
+        );
+    }
+
+    #[test]
     fn a_blob_missing_from_the_resolved_set_is_an_error() {
         let owned = [blob("aa", "image/png", 1)];
         let err = attachment_descriptors(&owned, &HashMap::new(), &HashMap::new()).unwrap_err();
