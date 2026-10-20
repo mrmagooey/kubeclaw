@@ -939,3 +939,25 @@ async fn a_fail_open_is_error_never_surfaces_a_user_message() {
     assert_eq!(out[0].outcome, HookOutcome::IsError);
     assert!(injected_content(&out).is_empty());
 }
+
+/// A fail-open hook with an over-ceiling payload is skipped (never dialled, never fatal). Fail-open kinds carry one
+/// fixed payload, so every capability is over together; per-capability sizing only differs for on_attachment, which
+/// fails closed (see the_oversize_check_is_per_capability_payload).
+#[tokio::test]
+async fn a_fail_open_oversize_payload_is_skipped_not_fatal() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw.on_turn_pre";
+    seed_granted(&pool, &ctx, "a-ok", "http://ok.test/mcp", hook).await;
+    seed_granted(&pool, &ctx, "b-big", "http://big.test/mcp", hook).await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![],
+        one_result(hook, ok_result("x")),
+    ));
+    let deps = test_deps(pool, fake.clone(), keyring);
+    let huge = json!({"data": "x".repeat(MAX_INLINE_CONTENT_BYTES + 1)});
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, huge)
+        .await
+        .unwrap();
+    assert!(out.is_empty());
+    assert!(fake.calls().is_empty());
+}

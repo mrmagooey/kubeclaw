@@ -14,6 +14,7 @@
 //! broken one fails open -- "a RAG outage degrades the answer rather than
 //! taking the system down".
 
+use super::rich::is_format_char;
 use super::tools::authorize_capability;
 use super::{TurnContext, TurnDeps};
 use crate::capability::health::Source;
@@ -153,26 +154,20 @@ pub const USER_MESSAGE_MAX_CHARS: usize = 300;
 /// The `_meta` key a hook sets, on an `isError` result, to opt into a user-visible message.
 pub const USER_MESSAGE_META_KEY: &str = "kubeclaw/user_message";
 
-/// Unicode format characters (general category Cf).
-fn is_format_char(c: char) -> bool {
-    matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
-        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
-        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-}
-
 /// NFC-normalise, turn whitespace (including newlines and tabs) into single spaces, drop control (Cc) and format
 /// (Cf: bidi overrides, zero-width) characters, trim, then truncate to [`USER_MESSAGE_MAX_CHARS`] characters.
 /// `None` when nothing is left.
 pub fn sanitize_user_message(raw: &str) -> Option<String> {
+    // Control and format characters go BEFORE normalisation so a base and its combining mark separated by a
+    // zero-width character still compose. Whitespace (also Cc: \n, \t) is kept for the collapse below.
+    let kept = raw
+        .chars()
+        .filter(|c| c.is_whitespace() || !(c.is_control() || is_format_char(*c)));
     let mut out = String::new();
     let mut pending_space = false;
-    for c in raw.nfc() {
+    for c in kept.nfc() {
         if c.is_whitespace() {
             pending_space = !out.is_empty();
-        } else if c.is_control() || is_format_char(c) {
-            continue;
         } else {
             if pending_space {
                 out.push(' ');
@@ -485,6 +480,14 @@ mod tests {
         assert_eq!(
             sanitize_user_message(raw).as_deref(),
             Some("Too big file x")
+        );
+    }
+
+    #[test]
+    fn sanitize_composes_across_a_stripped_format_character() {
+        assert_eq!(
+            sanitize_user_message("e\u{200B}\u{301}").as_deref(),
+            Some("\u{e9}")
         );
     }
 

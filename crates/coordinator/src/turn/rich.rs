@@ -9,8 +9,8 @@
 //! fixed placeholder, never delivered and never echoed. No placeholder
 //! contains tool-supplied text, except the validated `uri` in `[link: …]`.
 
-use unicode_normalization::UnicodeNormalization;
 use std::collections::{BTreeSet, HashMap};
+use unicode_normalization::UnicodeNormalization;
 
 use base64::Engine;
 use serde_json::Value;
@@ -351,12 +351,12 @@ fn user_only_text(d: &Delivery, mime: &str, size: usize) -> String {
 /// Unicode format characters (category Cf) that can reorder or hide text:
 /// bidi embeddings/overrides/isolates, zero-width and joiner marks, BOM, soft
 /// hyphen, the tag block. No `unicode` crate, so the Cf set is listed.
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
-        | 0xE0001 | 0xE0020..=0xE007F)
+        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 pub const MAX_ATTACHMENT_NAME_CHARS: usize = 200;
@@ -370,7 +370,11 @@ pub fn sanitise_attachment_name(raw: &str) -> Option<String> {
         .filter(|c| !c.is_control() && !is_format_char(*c) && !matches!(c, '\u{2028}' | '\u{2029}'))
         .nfc()
         .collect();
-    let capped: String = cleaned.trim().chars().take(MAX_ATTACHMENT_NAME_CHARS).collect();
+    let capped: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_ATTACHMENT_NAME_CHARS)
+        .collect();
     let name = capped.trim();
     if name.is_empty() || name == "." || name == ".." {
         None
@@ -655,6 +659,16 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn is_format_char_covers_the_less_common_cf_ranges() {
+        for cp in [0x0890u32, 0x0891, 0x110CD, 0x13430, 0x1343F, 0x200B, 0x202E] {
+            assert!(is_format_char(char::from_u32(cp).unwrap()), "{cp:X}");
+        }
+        assert!(
+            !is_format_char('a') && !is_format_char('\u{0892}') && !is_format_char('\u{13440}')
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -665,18 +679,25 @@ mod tests {
 
     #[test]
     fn a_delivered_resource_blob_carries_a_sanitised_name_from_its_uri() {
-        let (_n, s) = norm(&res(vec![named_pdf("file:///tmp/out/../report.pdf?x=1#frag", "a")]));
+        let (_n, s) = norm(&res(vec![named_pdf(
+            "file:///tmp/out/../report.pdf?x=1#frag",
+            "a",
+        )]));
         assert_eq!(s.deliveries()[0].name.as_deref(), Some("report.pdf"));
     }
 
     #[test]
     fn a_hostile_tool_produced_name_is_sanitised() {
-        let (_n, s) = norm(&res(vec![named_pdf("file:///x/..%2F..%2Fetc%2Fpasswd\\..\\evil\u{202e}fdp.pdf", "h")]));
+        let (_n, s) = norm(&res(vec![named_pdf(
+            "file:///x/..%2F..%2Fetc%2Fpasswd\\..\\evil\u{202e}fdp.pdf",
+            "h",
+        )]));
         assert_eq!(s.deliveries()[0].name.as_deref(), Some("evilfdp.pdf"));
     }
 
     #[test]
-    fn unnameable_and_image_blocks_have_no_name_a_hint_never_leaks_and_a_repeat_keeps_the_first_name() {
+    fn unnameable_and_image_blocks_have_no_name_a_hint_never_leaks_and_a_repeat_keeps_the_first_name(
+    ) {
         let (_n, s) = norm(&res(vec![
             named_pdf("file:///a/", "empty-last-segment"),
             bin("image", "image/png", PNG, Some(json!(["user"]))),
@@ -686,8 +707,15 @@ mod tests {
         let names: Vec<Option<&str>> = s.deliveries().iter().map(|d| d.name.as_deref()).collect();
         assert_eq!(names, vec![None, None, Some("first.pdf")]);
         let hidden = json!({"type": "resource", "resource": {"uri": "file:///z/hidden.pdf", "mimeType": "application/pdf", "blob": b64(b"%PDF-1.7 h")}});
-        let (_n2, s2) = norm(&res(vec![hidden, bin("image", "image/png", PNG, Some(json!(["user"])))]));
-        assert_eq!(s2.deliveries()[0].name, None, "the model-only resource's hint did not leak onto the image");
+        let (_n2, s2) = norm(&res(vec![
+            hidden,
+            bin("image", "image/png", PNG, Some(json!(["user"]))),
+        ]));
+        assert_eq!(
+            s2.deliveries()[0].name,
+            None,
+            "the model-only resource's hint did not leak onto the image"
+        );
     }
 
     #[test]
@@ -715,16 +743,29 @@ mod tests {
             assert_eq!(sanitise_attachment_name(raw).as_deref(), *want, "{raw:?}");
         }
         let long = "a".repeat(500);
-        assert_eq!(sanitise_attachment_name(&long).unwrap().chars().count(), MAX_ATTACHMENT_NAME_CHARS);
+        assert_eq!(
+            sanitise_attachment_name(&long).unwrap().chars().count(),
+            MAX_ATTACHMENT_NAME_CHARS
+        );
         let multibyte = "\u{e9}".repeat(201);
-        assert_eq!(sanitise_attachment_name(&multibyte).unwrap().chars().count(), MAX_ATTACHMENT_NAME_CHARS, "capped by chars, never mid-codepoint");
+        assert_eq!(
+            sanitise_attachment_name(&multibyte)
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_ATTACHMENT_NAME_CHARS,
+            "capped by chars, never mid-codepoint"
+        );
     }
 
     #[test]
     fn sanitising_twice_changes_nothing() {
         for raw in ["../../etc/passwd", "e\u{301}.txt", "a b.txt"] {
             let once = sanitise_attachment_name(raw).unwrap();
-            assert_eq!(sanitise_attachment_name(&once).as_deref(), Some(once.as_str()));
+            assert_eq!(
+                sanitise_attachment_name(&once).as_deref(),
+                Some(once.as_str())
+            );
         }
     }
 
