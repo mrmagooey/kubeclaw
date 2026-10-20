@@ -213,13 +213,14 @@ fn disable_enable_disable_erase_reach_the_capability_in_order_and_an_erased_user
         .collect();
     assert_eq!(ids.len(), 4, "four distinct event ids: {all:?}");
 
-    // The outbox agrees: four rows, all delivered, none given up. Echo logs on receipt; the coordinator marks the row and writes the
+    // The outbox agrees: four rows, all delivered, none given up. Scoped to echo: any other capability
+    // registered on the shared cluster with lifecycle hooks gets its own rows for the same events. Echo logs on receipt; the coordinator marks the row and writes the
     // audit row afterwards in one transaction, so poll both until they settle.
     let delivered_sql = format!(
-        "SELECT count(*) FROM principal_lifecycle_outbox WHERE principal = '{principal}' AND delivered_at IS NOT NULL AND gave_up_at IS NULL"
+        "SELECT count(*) FROM principal_lifecycle_outbox WHERE principal = '{principal}' AND capability = 'echo' AND delivered_at IS NOT NULL AND gave_up_at IS NULL"
     );
     let audited_sql = format!(
-        "SELECT count(*) FROM authz_audit WHERE principal = '{principal}' AND via = 'lifecycle' AND reason LIKE '%outcome=delivered%'"
+        "SELECT count(*) FROM authz_audit WHERE principal = '{principal}' AND resource = 'capability:echo' AND via = 'lifecycle' AND reason LIKE '%outcome=delivered%'"
     );
     let deadline = Instant::now() + Duration::from_secs(15);
     let (delivered, audited) = loop {
@@ -249,7 +250,7 @@ fn disable_enable_disable_erase_reach_the_capability_in_order_and_an_erased_user
     // and the refusal queued nothing
     assert_eq!(
         psql_scalar(&format!(
-            "SELECT count(*) FROM principal_lifecycle_outbox WHERE principal = '{principal}'"
+            "SELECT count(*) FROM principal_lifecycle_outbox WHERE principal = '{principal}' AND capability = 'echo'"
         ))?,
         "4"
     );
