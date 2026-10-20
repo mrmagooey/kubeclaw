@@ -249,33 +249,22 @@ pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog
         .collect()
 }
 
-/// The `kubeclaw/on_*` names a capability's `hooks[]` may declare: `crate::turn::hooks::HookKind::reserved_name`'s three turn
-/// hooks plus `crate::lifecycle::LifecycleEvent::reserved_name`'s three principal-lifecycle hooks (six in all). A unit
-/// test below pins the list to both enums via exhaustive matches (not hardcoded strings), so adding a variant to either fails
-/// to compile until this list is updated too. Duplicated as a plain list rather than a call into those modules: the manifest
-/// validator has no reason to depend on turn-loop internals, and the lists are small enough that a test catching drift costs
-/// less than the coupling would.
-const KNOWN_HOOK_NAMES: &[&str] = &[
-    "kubeclaw/on_turn_pre",
-    "kubeclaw/on_attachment",
-    "kubeclaw/on_turn_post",
-    "kubeclaw/on_principal_disabled",
-    "kubeclaw/on_principal_enabled",
-    "kubeclaw/on_principal_erased",
-];
-
-/// Returns every hook name in `hooks` that is NOT one of the six known
-/// reserved names; empty means valid. The manifest JSON Schema's own
-/// `hooks[].enum` already rejects an unknown hook (R3's third bullet is
-/// belt-and-braces on top of that, the same posture `identity.rs`'s
-/// `InvalidProvider` documents for its own boundary) -- this function is
-/// exercised directly by its own unit test below, bypassing the schema
-/// layer entirely, so its rejection is proven independent of the schema.
+/// Returns every hook name in `hooks` that is NOT one of the twelve accepted names (the six hooks, each as `kubeclaw/on_x` or
+/// `kubeclaw.on_x`, see `kubeclaw_store::hook_names`); empty means valid. The manifest JSON Schema's own `hooks[].enum` already
+/// rejects an unknown hook; this is belt-and-braces, exercised directly by its own unit test.
 pub fn unknown_hooks(hooks: &[String]) -> Vec<String> {
     hooks
         .iter()
-        .filter(|h| !KNOWN_HOOK_NAMES.contains(&h.as_str()))
+        .filter(|h| kubeclaw_store::hook_names::canonical(h).is_none())
         .cloned()
+        .collect()
+}
+
+/// Hooks declared in both spellings in one manifest (a 400: say which you mean). Returned as the dotted names.
+pub fn doubly_declared_hooks(hooks: &[String]) -> Vec<&'static str> {
+    kubeclaw_store::hook_names::doubly_declared(hooks)
+        .into_iter()
+        .map(|k| k.dotted())
         .collect()
 }
 
@@ -599,9 +588,187 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
     errs
 }
 
+/// `hook_config` semantic validation (the schema checks the shape and the 1..=30 / 1..=16 bounds; forgejo #122 #123): every key
+/// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
+/// three turn hooks; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
+pub fn hook_config_errors(
+    hooks: &[String],
+    config: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<String> {
+    use kubeclaw_store::hook_config::{
+        mime_entry_error, MAX_BUDGET_SECS, MAX_MIME_ENTRIES, MIN_BUDGET_SECS,
+    };
+    use kubeclaw_store::hook_names::{canonical, declared_spelling, HookKind};
+    let mut errs = Vec::new();
+    let mut seen: Vec<HookKind> = Vec::new();
+    for (key, c) in config {
+        let shown: String = key.chars().take(64).collect();
+        let Some(kind) = canonical(key) else {
+            errs.push(format!("hook_config key {shown:?} is not a hook name"));
+            continue;
+        };
+        if seen.contains(&kind) {
+            errs.push(format!(
+                "hook_config configures {} twice (once per spelling); configure each hook once",
+                kind.dotted()
+            ));
+            continue;
+        }
+        seen.push(kind);
+        if declared_spelling(hooks, kind).is_none() {
+            errs.push(format!(
+                "hook_config configures {}, which `hooks` does not declare",
+                kind.dotted()
+            ));
+        }
+        let turn = matches!(
+            kind,
+            HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnAttachment
+        );
+        if let Some(b) = c.budget_secs {
+            if !turn {
+                errs.push(format!(
+                    "hook_config budget_secs is only allowed on the turn hooks, not {}",
+                    kind.dotted()
+                ));
+            } else if !(MIN_BUDGET_SECS..=MAX_BUDGET_SECS).contains(&b) {
+                errs.push(format!(
+                    "hook_config budget_secs for {} must be {MIN_BUDGET_SECS}..={MAX_BUDGET_SECS}",
+                    kind.dotted()
+                ));
+            }
+        }
+        if let Some(mime) = &c.mime {
+            if kind != HookKind::OnAttachment {
+                errs.push(format!(
+                    "hook_config mime is only allowed on {}, not {}",
+                    HookKind::OnAttachment.dotted(),
+                    kind.dotted()
+                ));
+            } else if mime.is_empty() || mime.len() > MAX_MIME_ENTRIES {
+                errs.push(format!(
+                    "hook_config mime must list 1..={MAX_MIME_ENTRIES} entries (omit it to match every attachment)"
+                ));
+            } else {
+                for e in mime {
+                    if let Some(why) = mime_entry_error(e) {
+                        let shown: String = e.chars().take(64).collect();
+                        errs.push(format!("hook_config mime entry {shown:?} {why}"));
+                    }
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Drops repeated `mime` entries (first occurrence wins) so what is stored and returned by GET is already deduplicated.
+pub fn dedupe_hook_mime(
+    config: &mut std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) {
+    for c in config.values_mut() {
+        if let Some(m) = &mut c.mime {
+            let mut seen = std::collections::HashSet::new();
+            m.retain(|e| seen.insert(e.clone()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hc(
+        v: serde_json::Value,
+    ) -> std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig> {
+        serde_json::from_value(v).unwrap()
+    }
+    fn hooks(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn hook_config_errors_enforce_the_per_kind_rules() {
+        let all = hooks(&[
+            "kubeclaw.on_turn_pre",
+            "kubeclaw/on_turn_post",
+            "kubeclaw.on_attachment",
+            "kubeclaw.on_principal_erased",
+        ]);
+        let ok = hc(serde_json::json!({
+            "kubeclaw/on_turn_pre": {"budget_secs": 30},
+            "kubeclaw.on_turn_post": {"budget_secs": 1},
+            "kubeclaw/on_attachment": {"mime": ["image/*", "image/*", "application/pdf"], "budget_secs": 5},
+            "kubeclaw.on_principal_erased": {}
+        }));
+        assert_eq!(hook_config_errors(&all, &ok), Vec::<String>::new());
+        let bad = |v: serde_json::Value, needle: &str| {
+            let errs = hook_config_errors(&all, &hc(v.clone()));
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "{v}: wanted {needle:?} in {errs:?}"
+            );
+        };
+        bad(
+            serde_json::json!({"kubeclaw.on_principal_erased": {"budget_secs": 5}}),
+            "only allowed on the turn hooks",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {"mime": ["image/*"]}}),
+            "only allowed on",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_attachment": {"mime": []}}),
+            "1..=16",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 31}}),
+            "must be 1..=30",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {"budget_secs": 0}}),
+            "must be 1..=30",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_principal_enabled": {}}),
+            "does not declare",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_bogus": {}}),
+            "not a hook name",
+        );
+        bad(
+            serde_json::json!({"kubeclaw.on_turn_pre": {}, "kubeclaw/on_turn_pre": {}}),
+            "twice",
+        );
+        for entry in [
+            "Image/PNG",
+            "image/png ",
+            "image/png;q=1",
+            "*/*",
+            "image",
+            "image/p*",
+            "a b/c",
+        ] {
+            bad(
+                serde_json::json!({"kubeclaw.on_attachment": {"mime": [entry]}}),
+                "mime entry",
+            );
+        }
+    }
+
+    #[test]
+    fn dedupe_hook_mime_keeps_first_occurrences() {
+        let mut c = hc(
+            serde_json::json!({"kubeclaw.on_attachment": {"mime": ["b/*", "a/x", "b/*", "a/x"]}}),
+        );
+        dedupe_hook_mime(&mut c);
+        assert_eq!(
+            c["kubeclaw.on_attachment"].mime,
+            Some(vec!["b/*".to_string(), "a/x".to_string()])
+        );
+    }
 
     #[test]
     fn capability_name_errors_table() {
@@ -1101,69 +1268,70 @@ mod tests {
         );
     }
 
-    /// Mutation that must make this fail: add a seventh string to `KNOWN_HOOK_NAMES`.
+    /// The shared mapping must cover every coordinator hook/lifecycle variant, in both spellings.
     #[test]
-    fn known_hook_names_is_pinned_to_every_hookkind_and_lifecycle_event_variant() {
+    fn hook_names_is_pinned_to_every_hookkind_and_lifecycle_event_variant() {
         use crate::lifecycle::LifecycleEvent;
         use crate::turn::hooks::HookKind;
+        use kubeclaw_store::hook_names as hn;
 
-        let all_kinds = [
+        let kinds = [
             HookKind::OnAttachment,
             HookKind::OnTurnPre,
             HookKind::OnTurnPost,
         ];
-        for k in &all_kinds {
+        for k in &kinds {
             match k {
                 HookKind::OnAttachment | HookKind::OnTurnPre | HookKind::OnTurnPost => {}
             }
         }
-        let all_events = [
+        let events = [
             LifecycleEvent::Disabled,
             LifecycleEvent::Enabled,
             LifecycleEvent::Erased,
         ];
-        for e in &all_events {
+        for e in &events {
             match e {
                 LifecycleEvent::Disabled | LifecycleEvent::Enabled | LifecycleEvent::Erased => {}
             }
         }
-
-        let expected: std::collections::BTreeSet<&str> = all_kinds
-            .iter()
-            .map(HookKind::reserved_name)
-            .chain(all_events.iter().map(LifecycleEvent::reserved_name))
-            .collect();
-        assert_eq!(
-            expected.len(),
-            all_kinds.len() + all_events.len(),
-            "no two variants share a reserved name"
-        );
-        assert_eq!(KNOWN_HOOK_NAMES.len(), 6);
-        assert_eq!(all_kinds.len() + all_events.len(), KNOWN_HOOK_NAMES.len());
-        let actual: std::collections::BTreeSet<&str> = KNOWN_HOOK_NAMES.iter().copied().collect();
-        assert_eq!(
-            expected, actual,
-            "KNOWN_HOOK_NAMES must equal every HookKind and LifecycleEvent variant's reserved_name(), as a set"
-        );
+        let mut seen = std::collections::BTreeSet::new();
+        for k in &kinds {
+            assert_eq!(hn::canonical(k.reserved_name()), Some(k.hook()));
+            assert_eq!(k.hook().slash(), k.reserved_name());
+            assert_eq!(hn::canonical(k.hook().dotted()), Some(k.hook()));
+            seen.insert(k.hook());
+        }
+        for e in &events {
+            assert_eq!(hn::canonical(e.reserved_name()), Some(e.hook()));
+            assert_eq!(e.hook().slash(), e.reserved_name());
+            assert_eq!(hn::canonical(e.hook().dotted()), Some(e.hook()));
+            seen.insert(e.hook());
+        }
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }
 
-    /// The JSON schema's hooks enum and `KNOWN_HOOK_NAMES` must not drift apart.
+    /// The JSON schema's hooks enum lists all twelve names and equals the Rust list.
     #[test]
-    fn manifest_schema_hooks_enum_equals_known_hook_names() {
+    fn manifest_schema_hooks_enum_equals_the_twelve_names() {
         let schema: serde_json::Value = serde_json::from_str(include_str!(
             "../../../proto/schemas/manifest-capability.schema.json"
         ))
         .unwrap();
-        let in_schema: std::collections::BTreeSet<&str> = schema["properties"]["hooks"]["items"]
-            ["enum"]
+        let in_schema: Vec<&str> = schema["properties"]["hooks"]["items"]["enum"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        let known: std::collections::BTreeSet<&str> = KNOWN_HOOK_NAMES.iter().copied().collect();
+        assert_eq!(in_schema.len(), 12);
+        let in_schema: std::collections::BTreeSet<&str> = in_schema.into_iter().collect();
+        let known: std::collections::BTreeSet<&str> = kubeclaw_store::hook_names::all_names()
+            .into_iter()
+            .collect();
         assert_eq!(in_schema, known);
-        for h in KNOWN_HOOK_NAMES {
+        for h in &known {
             let m = serde_json::json!({
                 "name": "c", "image": format!("r.example/c@sha256:{}", "0".repeat(64)),
                 "endpoint": "http://c:8080/mcp", "credentials": [], "hooks": [h]
@@ -1178,47 +1346,43 @@ mod tests {
 
     #[test]
     fn unknown_hooks_accepts_every_known_name_and_rejects_anything_else() {
-        // Positive control: every name in KNOWN_HOOK_NAMES itself is
-        // accepted (that this list is `HookKind`'s three plus `LifecycleEvent`'s three
-        // is proven independently by the pin test above).
+        let all: Vec<String> = kubeclaw_store::hook_names::all_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(unknown_hooks(&all), Vec::<String>::new());
+        // Mutation that must make this fail: return `Vec::new()` unconditionally.
         assert_eq!(
-            unknown_hooks(
-                &KNOWN_HOOK_NAMES
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-            ),
-            Vec::<String>::new()
-        );
-
-        // Mutation that must make this fail: return `Vec::new()`
-        // unconditionally instead of filtering.
-        assert_eq!(
-            unknown_hooks(&["kubeclaw/on_bogus".to_string()]),
-            vec!["kubeclaw/on_bogus".to_string()]
-        );
-    }
-
-    #[test]
-    fn unknown_hooks_accepts_each_lifecycle_name_and_rejects_a_near_miss() {
-        let ok: Vec<String> = [
-            "kubeclaw/on_principal_disabled",
-            "kubeclaw/on_principal_enabled",
-            "kubeclaw/on_principal_erased",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert_eq!(unknown_hooks(&ok), Vec::<String>::new());
-        assert_eq!(
-            unknown_hooks(&["kubeclaw/on_principal_deleted".to_string()]),
-            vec!["kubeclaw/on_principal_deleted".to_string()]
+            unknown_hooks(&[
+                "kubeclaw/on_bogus".to_string(),
+                "kubeclaw.on_bogus".to_string(),
+                "kubeclaw/on_principal_deleted".to_string(),
+            ]),
+            vec![
+                "kubeclaw/on_bogus".to_string(),
+                "kubeclaw.on_bogus".to_string(),
+                "kubeclaw/on_principal_deleted".to_string(),
+            ]
         );
     }
 
     #[test]
     fn unknown_hooks_on_an_empty_slice_reports_nothing() {
         assert_eq!(unknown_hooks(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn doubly_declared_hooks_flags_both_spellings_of_one_hook_only() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            doubly_declared_hooks(&v(&["kubeclaw/on_attachment", "kubeclaw.on_attachment"])),
+            vec!["kubeclaw.on_attachment"]
+        );
+        assert!(
+            doubly_declared_hooks(&v(&["kubeclaw/on_attachment", "kubeclaw.on_turn_pre"]))
+                .is_empty()
+        );
+        assert!(doubly_declared_hooks(&v(&["kubeclaw.on_attachment"])).is_empty());
     }
 
     #[test]

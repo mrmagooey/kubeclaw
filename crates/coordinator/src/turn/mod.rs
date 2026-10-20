@@ -335,30 +335,49 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
-/// A9: one MCP content block per attachment, wrapped under an
-/// `"attachments"` key (a JSON-RPC `arguments` object, matching
-/// `on_turn_pre`'s own `{}` convention -- never a bare array). Pure: both
-/// inputs are already fully resolved by the caller.
-fn attachment_hook_payload(
+/// A9: one MCP content block per attachment, each paired with its MIME so `on_attachment` can filter per capability and
+/// wrap the survivors under an `"attachments"` key (a JSON-RPC `arguments` object, matching `on_turn_pre`'s own `{}`
+/// convention -- never a bare array). Pure: both inputs are already fully resolved by the caller.
+fn attachment_descriptors(
     owned: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
-) -> serde_json::Value {
-    let blocks: Vec<serde_json::Value> = owned
-        .iter()
-        .map(|b| {
-            let kind = if b.mime.starts_with("image/") {
-                "image"
-            } else {
-                "audio"
-            };
-            serde_json::json!({
-                "type": kind,
-                "data": resolved.get(&b.sha256).cloned().unwrap_or_default(),
-                "mimeType": b.mime,
-            })
-        })
-        .collect();
-    serde_json::json!({ "attachments": blocks })
+    names: &HashMap<String, String>,
+) -> anyhow::Result<Vec<hooks::AttachmentDescriptor>> {
+    let mut out = Vec::with_capacity(owned.len());
+    // `index` is the position in the inbound's own list (`owned` is 1:1 with it), so it stays stable however a
+    // capability's MIME filter later narrows what it receives.
+    for (index, b) in owned.iter().enumerate() {
+        let kind = if b.mime.starts_with("image/") {
+            "image"
+        } else if b.mime.starts_with("audio/") {
+            "audio"
+        } else {
+            tracing::warn!(index, mime = %b.mime, "attachment MIME is neither image nor audio; not sent to hooks");
+            continue;
+        };
+        let data = resolved.get(&b.sha256).ok_or_else(|| {
+            anyhow::anyhow!(
+                "attachment sha256={} (index {index}) missing from the resolved set",
+                b.sha256
+            )
+        })?;
+        let mut block = serde_json::json!({
+            "type": kind,
+            "data": data,
+            "mimeType": b.mime,
+            "index": index,
+            "sha256": b.sha256,
+            "size": b.size,
+        });
+        if let Some(n) = names.get(&b.sha256) {
+            block["name"] = serde_json::json!(n);
+        }
+        out.push(hooks::AttachmentDescriptor {
+            mime: b.mime.clone(),
+            block,
+        });
+    }
+    Ok(out)
 }
 
 /// (fix round 2) Converts `err` -- `append_user_message_with_attachments`'s
@@ -921,7 +940,7 @@ async fn capability_user_credentials(
     let mut declared: Vec<String> = capability.user_credentials.clone();
     declared.sort();
     declared.dedup(); // a duplicated name must not double-audit or double-resolve
-    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
     let mut denied: Vec<&str> = Vec::new();
     for id in &declared {
         match authorize_credential(deps.policy.as_ref(), ctx, id).await {
@@ -1547,27 +1566,21 @@ async fn run_turn_body(
     // this turn builds, by `splice_prompt` via `hook_mark` below.
     let mut injected_context = Vec::new();
     if !owned_blobs.is_empty() {
-        let payload = attachment_hook_payload(&owned_blobs, &resolved);
-        let attachment_injected =
-            hooks::run_hooks(deps, ctx, hooks::HookKind::OnAttachment, payload).await?;
-        // A10: `OnAttachment` fails closed (an `Err` above already
-        // propagated via `?` on any registered-but-broken hook), so
-        // reaching here with an audio attachment and NO injected content
-        // can only mean no capability is registered for
-        // `kubeclaw/on_attachment` at all -- never that one ran and had
-        // nothing to say (a registered, authorized, successfully-dialled
-        // capability always contributes its own `content`, even an empty
-        // one, as a non-empty Vec entry).
+        let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
+        let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
+        let attachment_injected = hooks::injected_content(&records);
+        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the
+        // documented "not handled" and does not count.
         if owned_blobs.iter().any(|b| b.mime.starts_with("audio/"))
-            && attachment_injected.is_empty()
+            && !hooks::audio_covered(&records)
         {
             return Err(AudioTranscriptionUnavailable.into());
         }
         injected_context.extend(attachment_injected);
     }
-    injected_context.extend(
-        hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
-    );
+    injected_context.extend(hooks::injected_content(
+        &hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
+    ));
 
     // What this turn prompts with (spec §3/§7): the latest persisted
     // summary, if any, plus every message after it. Kept in memory and
@@ -1852,6 +1865,10 @@ fn refusal_reason(err: &anyhow::Error) -> Option<&'static str> {
 fn wire_error_text(err: &anyhow::Error) -> String {
     if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
         q.to_string()
+    } else if let Some(h) = err.downcast_ref::<hooks::HookFailed>() {
+        // #146: a fail-closed hook opted in to a user-visible message. Already sanitised and capped; the wire code
+        // stays `turn_error`. Third-party text: adapters must render it as plain text.
+        h.wire_text()
     } else if err.downcast_ref::<AnonymousQuotaDenied>().is_some() {
         // fu-11: same distinguishability rule as `QuotaExceeded` above,
         // for the anonymous fail-closed case specifically -- never a
@@ -2531,6 +2548,18 @@ mod wire_error_tests {
     }
 
     #[test]
+    fn hook_failed_reaches_the_wire_as_capability_colon_message_only() {
+        let err: anyhow::Error = hooks::HookFailed::new(
+            "capability-echo".into(),
+            "file too big".into(),
+            "hook x on capability 'capability-echo' failed: isError".into(),
+        )
+        .into();
+        assert_eq!(wire_error_text(&err), "capability-echo: file too big");
+        assert!(!is_refusal(&err));
+    }
+
+    #[test]
     fn attachment_not_owned_is_a5s_exact_text_and_never_contains_a_sha256() {
         let err: anyhow::Error = AttachmentNotOwned.into();
         let text = wire_error_text(&err);
@@ -2768,6 +2797,7 @@ mod claims_site_tests {
             identity_claims: Some(
                 serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
             ),
+            hook_config: Default::default(),
         };
         let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
             .await
@@ -2803,6 +2833,7 @@ mod claims_site_tests {
             user_credentials: vec![],
             uses: Default::default(),
             identity_claims: None,
+            hook_config: Default::default(),
         };
         let ok = deps(&pool, &ring);
         assert!(
@@ -2995,7 +3026,93 @@ mod end_path_tests {
 
 #[cfg(test)]
 mod attachment_block_tests {
-    use super::{attachment_block, inbound_names, AttachmentRef};
+    use super::{attachment_block, attachment_descriptors, inbound_names, AttachmentRef};
+    use std::collections::HashMap;
+
+    fn blob(sha: &str, mime: &str, size: i64) -> kubeclaw_store::attachment::BlobRow {
+        kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "c".into(),
+            sha256: sha.into(),
+            mime: mime.into(),
+            size,
+        }
+    }
+
+    #[test]
+    fn descriptors_carry_identity_fields_and_the_original_index() {
+        let owned = [
+            blob("aa", "application/pdf", 1),
+            blob("bb", "image/png", 3),
+            blob("cc", "audio/wav", 5),
+        ];
+        let resolved = HashMap::from([
+            ("aa".to_string(), "AA".to_string()),
+            ("bb".to_string(), "BB".to_string()),
+            ("cc".to_string(), "CC".to_string()),
+        ]);
+        let names = HashMap::from([("bb".to_string(), "p.png".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        // The unsupported MIME is dropped, but later indexes still count it.
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            d[0].block,
+            serde_json::json!({"type": "image", "data": "BB", "mimeType": "image/png",
+                "index": 1, "sha256": "bb", "size": 3, "name": "p.png"})
+        );
+        assert_eq!(d[1].block["type"], "audio");
+        assert_eq!(d[1].block["index"], 2);
+        assert_eq!(d[1].block["size"], 5);
+        assert!(d[1].block.get("name").is_none(), "name omitted when absent");
+    }
+
+    /// Drift pin (#131): the real descriptors, wrapped by the real payload builder, validate against
+    /// `hook-on-attachment-args.schema.json` (named and nameless, image and audio, a skipped MIME in front).
+    #[test]
+    fn real_attachment_payload_validates_against_the_on_attachment_schema() {
+        let sha = |c: char| c.to_string().repeat(64);
+        let owned = [
+            blob(&sha('a'), "application/pdf", 1),
+            blob(&sha('b'), "image/png", 3),
+            blob(&sha('c'), "audio/wav", 0),
+        ];
+        let resolved =
+            HashMap::from([sha('a'), sha('b'), sha('c')].map(|h| (h, "QQ==".to_string())));
+        let names = HashMap::from([(sha('b'), "p.png".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        let refs: Vec<&super::hooks::AttachmentDescriptor> = d.iter().collect();
+        let payload = super::hooks::attachments_payload(&refs);
+        assert_eq!(payload["attachments"].as_array().unwrap().len(), 2);
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &payload)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn two_attachments_with_the_same_bytes_both_get_the_first_name() {
+        let r = |n: &str| AttachmentRef {
+            uri: "blob:sha256:aa".into(),
+            name: n.into(),
+            mime: "image/png".into(),
+            size: 1,
+            sha256: "aa".into(),
+        };
+        let names = inbound_names(&[r("first.png"), r("second.png")]);
+        let owned = [blob("aa", "image/png", 1), blob("aa", "image/png", 1)];
+        let resolved = HashMap::from([("aa".to_string(), "AA".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        assert_eq!(d[0].block["name"], "first.png");
+        assert_eq!(d[1].block["name"], "first.png");
+        assert_eq!(
+            (d[0].block["index"].clone(), d[1].block["index"].clone()),
+            (0.into(), 1.into())
+        );
+    }
+
+    #[test]
+    fn a_blob_missing_from_the_resolved_set_is_an_error() {
+        let owned = [blob("aa", "image/png", 1)];
+        let err = attachment_descriptors(&owned, &HashMap::new(), &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("missing from the resolved set"));
+    }
 
     #[test]
     fn a_repeated_sha_keeps_its_first_sanitised_name() {

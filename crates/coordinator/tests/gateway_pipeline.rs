@@ -2163,7 +2163,15 @@ async fn tools_list_hides_invalid_names_and_dedupes_within_a_capability() {
 #[tokio::test]
 async fn tools_list_shows_only_the_intersection_and_never_hooks() {
     let rec = Recorder::default()
-        .with_tools(&ep("echo"), &["echo", "kubeclaw/on_turn_pre"])
+        .with_tools(
+            &ep("echo"),
+            &[
+                "echo",
+                "kubeclaw/on_turn_pre",
+                "kubeclaw.on_turn_pre",
+                "kubeclaw.x",
+            ],
+        )
         .with_tools(&ep("denied"), &["secret"])
         .with_tools(&ep("a"), &["b__c"])
         .with_tools(&ep("a__b"), &["c"]);
@@ -2484,6 +2492,16 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
     assert!(msg(&v).starts_with("hook_not_callable"));
     let (s, v) = call(&gw, &tok, "kubeclaw/on_turn_pre").await;
     assert_eq!(s, 400, "{v}");
+    // The dotted alias and any other `kubeclaw.`-prefixed name are fenced the same way (#130).
+    for dotted in [
+        "echo__kubeclaw.on_turn_pre",
+        "echo__kubeclaw.on_attachment",
+        "echo__kubeclaw.not_a_hook",
+    ] {
+        let (s, v) = call(&gw, &tok, dotted).await;
+        assert_eq!(s, 403, "{dotted}: {v}");
+        assert!(msg(&v).starts_with("hook_not_callable"), "{dotted}: {v}");
+    }
     let (s, _) = call(&gw, &tok, "nobody__x").await;
     assert_eq!(s, 400);
     assert_eq!(rec.calls().len(), 0, "no refusal dialled the callee");
@@ -2502,8 +2520,8 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
             "capability:summarise"
         )
         .await,
-        1,
-        "the hook refusal is audited"
+        4,
+        "each hook refusal is audited: the slash name and the three dotted ones"
     );
 }
 

@@ -2070,8 +2070,10 @@ dependencies = [
  "clap",
  "kubeclaw-broker",
  "kubeclaw-coordinator",
+ "kubeclaw-proto",
  "reqwest",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

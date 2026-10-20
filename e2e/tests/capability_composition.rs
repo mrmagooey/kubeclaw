@@ -1501,8 +1501,10 @@ fn mcp_tools_list_through_the_broker_hides_hooks() -> Result<()> {
         .collect();
     assert!(names.contains(&"echo__echo".to_string()), "{names:?}");
     assert!(
-        !names.iter().any(|n| n.contains("kubeclaw/")),
-        "hooks must never be listed: {names:?}"
+        !names
+            .iter()
+            .any(|n| n.contains("kubeclaw/") || n.contains("kubeclaw.")),
+        "hooks must never be listed (either spelling): {names:?}"
     );
     // control: the normal echo tool is callable through the same token
     let (status, v) = mcp_post(
@@ -1527,6 +1529,35 @@ fn mcp_tools_list_through_the_broker_hides_hooks() -> Result<()> {
     )?;
     assert_eq!(status, 403, "{v}");
     assert!(error_message(&v).starts_with("hook_not_callable"), "{v}");
+    Ok(())
+}
+
+/// The dotted hook spelling is fenced like the slash one: `echo__kubeclaw.on_turn_pre` through `/mcp` is
+/// refused with `hook_not_callable`, and so is any other `kubeclaw.`-prefixed name (control: a normal
+/// echo tool is callable through the same token).
+#[test]
+fn a_dotted_hook_name_is_not_callable_through_mcp() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-dotted")?;
+    let _restore = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let token = admin.service_token("mint", "mcp-dotted")?;
+    let (status, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "dotted control"}}),
+    )?;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    for name in ["echo__kubeclaw.on_turn_pre", "echo__kubeclaw.not_a_hook"] {
+        let (status, v) = mcp_post(&token, "tools/call", json!({"name": name, "arguments": {}}))?;
+        assert_eq!(status, 403, "{name}: {v}");
+        assert!(
+            error_message(&v).starts_with("hook_not_callable"),
+            "{name}: {v}"
+        );
+    }
     Ok(())
 }
 

@@ -9,7 +9,10 @@ use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::FakeLlm;
-use kubeclaw_coordinator::turn::hooks::{run_hooks, HookKind, MAX_INLINE_CONTENT_BYTES};
+use kubeclaw_coordinator::turn::hooks::{
+    injected_content, run_attachment_hooks, run_hooks, AttachmentDescriptor, HookFailed, HookKind,
+    HookOutcome, MAX_INLINE_CONTENT_BYTES,
+};
 use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
 use kubeclaw_policy::SqlPolicyEngine;
@@ -240,7 +243,12 @@ async fn a_failing_on_turn_pre_hook_does_not_fail_the_turn() {
     let out = run_hooks(&deps_erroring, &ctx, HookKind::OnTurnPre, json!({}))
         .await
         .expect("fail_open: a broken on_turn_pre must not fail the turn");
-    assert!(out.is_empty(), "a failed hook contributes no context");
+    assert!(
+        injected_content(&out).is_empty(),
+        "a failed hook contributes no context"
+    );
+    assert_eq!(out.len(), 1, "but it is recorded as called");
+    assert_eq!(out[0].outcome, HookOutcome::TransportError);
 
     // Positive control: a WORKING on_turn_pre does contribute, so the
     // assertion above is not passing because hooks never run at all.
@@ -465,4 +473,506 @@ async fn a_hook_call_carries_the_turn_id_only() {
             user_services: Default::default()
         }
     );
+}
+
+/// #130: a capability declaring the dotted spelling is called with the dotted name, for a turn hook and the fail-closed one.
+#[tokio::test]
+async fn a_dotted_declaration_is_called_with_the_dotted_name() {
+    for (kind, dotted) in [
+        (HookKind::OnTurnPre, "kubeclaw.on_turn_pre"),
+        (HookKind::OnAttachment, "kubeclaw.on_attachment"),
+    ] {
+        let (pool, _c) = test_pool().await;
+        let principal = insert_user(&pool, "alice").await;
+        insert_channel(&pool, "chan-a").await;
+        seed_capability(&pool, "rag", "http://rag.test/mcp", &[dotted]).await;
+        grant(&pool, &principal, "chan-a", "capability:rag").await;
+        let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+            .await
+            .unwrap();
+        let ctx = test_ctx(conv, principal, "chan-a");
+        let fake = working_capability(dotted);
+        let deps = test_deps(pool, fake.clone(), KeyRing::generate("test"));
+        let out = run_hooks(&deps, &ctx, kind, json!({})).await.unwrap();
+        assert_eq!(out.len(), 1, "{dotted}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].2, dotted, "called with the declared spelling");
+    }
+}
+
+/// #130: a manifest stored with both spellings (the CLI seed path skips validation) is called once, with the dotted name.
+#[tokio::test]
+async fn a_seeded_both_spellings_manifest_is_called_once_with_the_dotted_name() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    seed_capability(
+        &pool,
+        "rag",
+        "http://rag.test/mcp",
+        &["kubeclaw/on_turn_pre", "kubeclaw.on_turn_pre"],
+    )
+    .await;
+    grant(&pool, &principal, "chan-a", "capability:rag").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a");
+    let mut results = HashMap::new();
+    for n in ["kubeclaw/on_turn_pre", "kubeclaw.on_turn_pre"] {
+        results.insert(
+            n.to_string(),
+            CallResult {
+                content: json!([{"type": "text", "text": "x"}]),
+                is_error: false,
+            },
+        );
+    }
+    let fake = Arc::new(FakeCapability::new(vec![], results));
+    let deps = test_deps(pool, fake.clone(), KeyRing::generate("test"));
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "once, not once per spelling");
+    assert_eq!(calls[0].2, "kubeclaw.on_turn_pre");
+}
+
+// ---- per-capability budgets, filtered payloads, opt-in user message (#122 #123 #146) ----
+
+async fn set_hook_config(pool: &PgPool, name: &str, cfg: serde_json::Value) {
+    sqlx::query("UPDATE capability_manifest SET hook_config = $2 WHERE name = $1")
+        .bind(name)
+        .bind(cfg)
+        .execute(pool)
+        .await
+        .expect("set hook_config");
+}
+
+fn ok_result(text: &str) -> CallResult {
+    CallResult {
+        content: json!([{"type": "text", "text": text}]),
+        is_error: false,
+    }
+}
+
+fn one_result(hook: &str, r: CallResult) -> HashMap<String, CallResult> {
+    HashMap::from([(hook.to_string(), r)])
+}
+
+fn desc(mime: &str, name: &str) -> AttachmentDescriptor {
+    AttachmentDescriptor {
+        mime: mime.to_string(),
+        block: json!({"type": if mime.starts_with("audio/") {"audio"} else {"image"}, "data": "AAAA", "mimeType": mime, "name": name}),
+    }
+}
+
+/// A pool, a granted principal on one channel, and a context; capabilities are seeded by the caller.
+async fn setup(user: &str) -> (PgPool, kubeclaw_test_support::Guard, TurnContext, KeyRing) {
+    let (pool, c) = test_pool().await;
+    let principal = insert_user(&pool, user).await;
+    insert_channel(&pool, "chan-a").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a");
+    (pool, c, ctx, KeyRing::generate("test"))
+}
+
+async fn seed_granted(pool: &PgPool, ctx: &TurnContext, name: &str, endpoint: &str, hook: &str) {
+    seed_capability(pool, name, endpoint, &[hook]).await;
+    grant(
+        pool,
+        &ctx.principal,
+        "chan-a",
+        &format!("capability:{name}"),
+    )
+    .await;
+}
+
+/// A slow capability times out on ITS OWN budget; the fast one's result survives (fail-open), and the phase ends at the
+/// largest budget rather than at the slowest capability.
+#[tokio::test]
+async fn a_fail_open_timeout_drops_only_the_slow_capability() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    seed_granted(
+        &pool,
+        &ctx,
+        "fast",
+        "http://fast.test/mcp",
+        "kubeclaw.on_turn_pre",
+    )
+    .await;
+    seed_granted(
+        &pool,
+        &ctx,
+        "slow",
+        "http://slow.test/mcp",
+        "kubeclaw.on_turn_pre",
+    )
+    .await;
+    set_hook_config(
+        &pool,
+        "slow",
+        json!({"kubeclaw.on_turn_pre": {"budget_secs": 1}}),
+    )
+    .await;
+    let fake = Arc::new(
+        FakeCapability::new(
+            vec![],
+            one_result("kubeclaw.on_turn_pre", ok_result("hello")),
+        )
+        .with_delay("http://slow.test/mcp", Duration::from_secs(20)),
+    );
+    let deps = test_deps(pool, fake, keyring);
+    let started = std::time::Instant::now();
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    // Names sort fast < slow.
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        (out[0].capability.as_str(), out[0].outcome),
+        ("fast", HookOutcome::Ok)
+    );
+    assert_eq!(
+        (out[1].capability.as_str(), out[1].outcome),
+        ("slow", HookOutcome::Timeout)
+    );
+    assert_eq!(injected_content(&out).len(), 1, "the fast result is kept");
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(8),
+        "ended at the 1 s budget, not the 10 s default: {took:?}"
+    );
+}
+
+/// The phase lasts as long as the LARGEST budget among the called capabilities, not the sum or the default.
+#[tokio::test]
+async fn the_phase_ends_at_the_largest_budget() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    seed_granted(
+        &pool,
+        &ctx,
+        "a",
+        "http://a.test/mcp",
+        "kubeclaw/on_turn_pre",
+    )
+    .await;
+    seed_granted(
+        &pool,
+        &ctx,
+        "b",
+        "http://b.test/mcp",
+        "kubeclaw/on_turn_pre",
+    )
+    .await;
+    set_hook_config(
+        &pool,
+        "a",
+        json!({"kubeclaw/on_turn_pre": {"budget_secs": 1}}),
+    )
+    .await;
+    set_hook_config(
+        &pool,
+        "b",
+        json!({"kubeclaw/on_turn_pre": {"budget_secs": 3}}),
+    )
+    .await;
+    let fake = Arc::new(
+        FakeCapability::new(vec![], one_result("kubeclaw/on_turn_pre", ok_result("x")))
+            .with_delay("http://a.test/mcp", Duration::from_secs(30))
+            .with_delay("http://b.test/mcp", Duration::from_secs(30)),
+    );
+    let deps = test_deps(pool, fake, keyring);
+    let started = std::time::Instant::now();
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    assert!(out.iter().all(|r| r.outcome == HookOutcome::Timeout));
+    assert!(
+        took >= Duration::from_secs(3) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+}
+
+/// The fail-closed hook fails the turn if any called capability times out.
+#[tokio::test]
+async fn a_fail_closed_timeout_fails_the_turn_and_names_the_declared_spelling() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    seed_granted(
+        &pool,
+        &ctx,
+        "stt",
+        "http://stt.test/mcp",
+        "kubeclaw.on_attachment",
+    )
+    .await;
+    set_hook_config(
+        &pool,
+        "stt",
+        json!({"kubeclaw.on_attachment": {"budget_secs": 1}}),
+    )
+    .await;
+    let fake = Arc::new(
+        FakeCapability::new(vec![], one_result("kubeclaw.on_attachment", ok_result("x")))
+            .with_delay("http://stt.test/mcp", Duration::from_secs(20)),
+    );
+    let deps = test_deps(pool, fake, keyring);
+    let err = run_attachment_hooks(&deps, &ctx, &[desc("audio/wav", "a.wav")])
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("timed out") && msg.contains("kubeclaw.on_attachment"),
+        "{msg}"
+    );
+    assert!(
+        err.downcast_ref::<HookFailed>().is_none(),
+        "a timeout is generic to the user"
+    );
+}
+
+/// Each capability receives only the attachments its filter accepts; one with none is not called; `received_audio` follows.
+#[tokio::test]
+async fn on_attachment_payloads_are_built_per_capability_from_its_mime_filter() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw.on_attachment";
+    seed_granted(&pool, &ctx, "all", "http://all.test/mcp", hook).await;
+    seed_granted(&pool, &ctx, "audio", "http://audio.test/mcp", hook).await;
+    seed_granted(&pool, &ctx, "pdfonly", "http://pdf.test/mcp", hook).await;
+    set_hook_config(&pool, "audio", json!({hook: {"mime": ["audio/*"]}})).await;
+    set_hook_config(&pool, "pdfonly", json!({hook: {"mime": ["image/gif"]}})).await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![],
+        one_result(hook, ok_result("x")),
+    ));
+    let deps = test_deps(pool, fake.clone(), keyring);
+    let with_index = |mut d: AttachmentDescriptor, i: usize| {
+        d.block["index"] = json!(i);
+        d
+    };
+    let atts = [
+        with_index(desc("image/png", "i.png"), 0),
+        with_index(desc("audio/wav", "a.wav"), 1),
+    ];
+    let out = run_attachment_hooks(&deps, &ctx, &atts).await.unwrap();
+    let names: Vec<_> = out
+        .iter()
+        .map(|r| (r.capability.as_str(), r.received_audio, r.hook))
+        .collect();
+    assert_eq!(
+        names,
+        vec![("all", true, hook), ("audio", true, hook)],
+        "pdfonly is not called"
+    );
+    let args = fake.arguments();
+    assert_eq!(args.len(), 2);
+    let blocks = |ep: &str| -> Vec<String> {
+        args.iter().find(|(e, _)| e == ep).unwrap().1["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["mimeType"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        blocks("http://all.test/mcp"),
+        vec!["image/png", "audio/wav"]
+    );
+    assert_eq!(blocks("http://audio.test/mcp"), vec!["audio/wav"]);
+    // Pass-through only: the filter does not rewrite a block's `index` (the real builder's indexes are pinned by the
+    // `attachment_descriptors` unit tests in turn/mod.rs).
+    let audio_args = &args
+        .iter()
+        .find(|(e, _)| e == "http://audio.test/mcp")
+        .unwrap()
+        .1;
+    assert_eq!(audio_args["attachments"][0]["index"], 1);
+
+    // An image-only message: the audio-filtered capability is not called and records no audio.
+    let out = run_attachment_hooks(&deps, &ctx, &[desc("image/png", "i.png")])
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].capability.as_str(), out[0].received_audio),
+        ("all", false)
+    );
+}
+
+/// The 8 MiB check is on what a capability receives: a narrow filter is not failed for bytes it never gets.
+#[tokio::test]
+async fn the_oversize_check_is_per_capability_payload() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw/on_attachment";
+    seed_granted(&pool, &ctx, "audio", "http://audio.test/mcp", hook).await;
+    set_hook_config(&pool, "audio", json!({hook: {"mime": ["audio/*"]}})).await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![],
+        one_result(hook, ok_result("x")),
+    ));
+    let deps = test_deps(pool.clone(), fake, keyring);
+    let mut huge = desc("image/png", "big.png");
+    huge.block["data"] = json!("x".repeat(MAX_INLINE_CONTENT_BYTES + 1));
+    let atts = [huge, desc("audio/wav", "a.wav")];
+    let out = run_attachment_hooks(&deps, &ctx, &atts).await.unwrap();
+    assert_eq!(
+        out.len(),
+        1,
+        "the audio-only capability never receives the huge image"
+    );
+
+    // A capability with no filter DOES receive it, and the fail-closed hook fails, naming the declared spelling.
+    seed_granted(&pool, &ctx, "wide", "http://wide.test/mcp", hook).await;
+    let err = run_attachment_hooks(&deps, &ctx, &atts).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("too large") && msg.contains(hook) && msg.contains("'wide'"),
+        "{msg}"
+    );
+}
+
+/// Records carry the result `_meta` (via `call_tool_with_meta`) and the content.
+#[tokio::test]
+async fn records_carry_content_meta_and_outcome() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw.on_turn_pre";
+    seed_granted(&pool, &ctx, "rag", "http://rag.test/mcp", hook).await;
+    let fake = Arc::new(
+        FakeCapability::new(vec![], one_result(hook, ok_result("ctx")))
+            .with_meta(hook, json!({"k": 1})),
+    );
+    let deps = test_deps(pool, fake, keyring);
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let r = &out[0];
+    assert_eq!(r.capability, "rag");
+    assert_eq!(r.hook, hook);
+    assert!(!r.received_audio);
+    assert_eq!(r.content, json!([{"type": "text", "text": "ctx"}]));
+    assert_eq!(r.meta, Some(json!({"k": 1})));
+    assert_eq!(r.outcome, HookOutcome::Ok);
+}
+
+async fn on_attachment_is_error(meta: Option<serde_json::Value>) -> anyhow::Error {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw.on_attachment";
+    seed_granted(&pool, &ctx, "capability-echo", "http://echo.test/mcp", hook).await;
+    let mut fake = FakeCapability::new(
+        vec![],
+        one_result(
+            hook,
+            CallResult {
+                content: json!([{"type":"text","text":"internal detail"}]),
+                is_error: true,
+            },
+        ),
+    );
+    if let Some(m) = meta {
+        fake = fake.with_meta(hook, m);
+    }
+    let deps = test_deps(pool, Arc::new(fake), keyring);
+    run_attachment_hooks(&deps, &ctx, &[desc("audio/wav", "a.wav")])
+        .await
+        .unwrap_err()
+}
+
+#[tokio::test]
+async fn a_fail_closed_is_error_with_a_user_message_becomes_hook_failed() {
+    let err = on_attachment_is_error(Some(
+        json!({"kubeclaw/user_message": "  File\u{202E} too\n\n big\u{200B}  "}),
+    ))
+    .await;
+    let h = err.downcast_ref::<HookFailed>().expect("typed HookFailed");
+    assert_eq!(h.capability, "capability-echo");
+    assert_eq!(h.user_message, "File too big");
+    assert_eq!(h.wire_text(), "capability-echo: File too big");
+    assert!(
+        !err.to_string().contains("File"),
+        "Display (the log text) carries no third-party text"
+    );
+}
+
+#[tokio::test]
+async fn a_non_string_blank_or_absent_user_message_stays_generic() {
+    for meta in [
+        Some(json!({"kubeclaw/user_message": 42})),
+        Some(json!({"kubeclaw/user_message": "  \u{200B}\u{202E} \n"})),
+        Some(json!({"kubeclaw/user_message": null})),
+        Some(json!({"other": "x"})),
+        None,
+    ] {
+        let err = on_attachment_is_error(meta.clone()).await;
+        assert!(err.downcast_ref::<HookFailed>().is_none(), "{meta:?}");
+        assert!(err.to_string().contains("isError"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn the_user_message_is_capped_at_300_characters() {
+    let err = on_attachment_is_error(Some(
+        json!({"kubeclaw/user_message": "\u{e9}".repeat(1000)}),
+    ))
+    .await;
+    assert_eq!(
+        err.downcast_ref::<HookFailed>()
+            .unwrap()
+            .user_message
+            .chars()
+            .count(),
+        300
+    );
+}
+
+/// A fail-open hook's isError never produces a user-visible message, whatever its `_meta` says.
+#[tokio::test]
+async fn a_fail_open_is_error_never_surfaces_a_user_message() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw.on_turn_pre";
+    seed_granted(&pool, &ctx, "rag", "http://rag.test/mcp", hook).await;
+    let fake = FakeCapability::new(
+        vec![],
+        one_result(
+            hook,
+            CallResult {
+                content: json!([]),
+                is_error: true,
+            },
+        ),
+    )
+    .with_meta(hook, json!({"kubeclaw/user_message": "hi"}));
+    let deps = test_deps(pool, Arc::new(fake), keyring);
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(out[0].outcome, HookOutcome::IsError);
+    assert!(injected_content(&out).is_empty());
+}
+
+/// A fail-open hook with an over-ceiling payload is skipped (never dialled, never fatal). Fail-open kinds carry one
+/// fixed payload, so every capability is over together; per-capability sizing only differs for on_attachment, which
+/// fails closed (see the_oversize_check_is_per_capability_payload).
+#[tokio::test]
+async fn a_fail_open_oversize_payload_is_skipped_not_fatal() {
+    let (pool, _c, ctx, keyring) = setup("alice").await;
+    let hook = "kubeclaw.on_turn_pre";
+    seed_granted(&pool, &ctx, "a-ok", "http://ok.test/mcp", hook).await;
+    seed_granted(&pool, &ctx, "b-big", "http://big.test/mcp", hook).await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![],
+        one_result(hook, ok_result("x")),
+    ));
+    let deps = test_deps(pool, fake.clone(), keyring);
+    let huge = json!({"data": "x".repeat(MAX_INLINE_CONTENT_BYTES + 1)});
+    let out = run_hooks(&deps, &ctx, HookKind::OnTurnPre, huge)
+        .await
+        .unwrap();
+    assert!(out.is_empty());
+    assert!(fake.calls().is_empty());
 }

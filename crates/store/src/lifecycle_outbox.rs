@@ -9,11 +9,9 @@ use uuid::Uuid;
 /// The event strings of the outbox `event` column, in `LifecycleEvent` order. The coordinator pins its enum to this list.
 pub const EVENTS: [&str; 3] = ["disabled", "enabled", "erased"];
 
-/// The reserved hook name a capability declares to receive `event`; `None` for an unknown event.
-pub fn hook_name(event: &str) -> Option<String> {
-    EVENTS
-        .contains(&event)
-        .then(|| format!("kubeclaw/on_principal_{event}"))
+/// Both reserved spellings (dotted first) a capability may declare to receive `event`; `None` for an unknown event.
+pub fn hook_names(event: &str) -> Option<[&'static str; 2]> {
+    crate::hook_names::HookKind::for_lifecycle_event(event).map(|k| k.spellings())
 }
 
 /// One leased outbox row. `leased_until` is the lease stamp this lease wrote: every `mark_*` must present it.
@@ -29,7 +27,7 @@ pub struct OutboxRow {
     pub leased_until: DateTime<Utc>,
 }
 
-/// Writes one row per `capability_manifest` row declaring the event's hook, all sharing one fresh `event_id`, and returns the
+/// Writes one row per `capability_manifest` row declaring the event's hook in either spelling, all sharing one fresh `event_id`, and returns the
 /// row count. `occurred_at` is the transition instant the caller stamped (`status_changed_at` / `erased_at`). Runs on the caller's
 /// connection so it commits or rolls back with the state change.
 pub async fn enqueue_in_tx(
@@ -38,17 +36,17 @@ pub async fn enqueue_in_tx(
     event: &str,
     occurred_at: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
-    let hook =
-        hook_name(event).ok_or_else(|| anyhow::anyhow!("unknown lifecycle event {event:?}"))?;
+    let hooks =
+        hook_names(event).ok_or_else(|| anyhow::anyhow!("unknown lifecycle event {event:?}"))?;
     let res = sqlx::query(
         "INSERT INTO principal_lifecycle_outbox (event_id, principal, event, capability, occurred_at) \
-         SELECT $1, $2, $3, name, $4 FROM capability_manifest WHERE hooks @> ARRAY[$5::text]",
+         SELECT $1, $2, $3, name, $4 FROM capability_manifest WHERE hooks && $5::text[]",
     )
     .bind(Uuid::new_v4())
     .bind(principal)
     .bind(event)
     .bind(occurred_at)
-    .bind(&hook)
+    .bind(&hooks[..])
     .execute(conn)
     .await?;
     Ok(res.rows_affected())

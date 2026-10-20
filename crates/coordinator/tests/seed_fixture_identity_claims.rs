@@ -72,6 +72,13 @@ async fn the_seed_command_stores_identity_claims_for_capabilities_and_tools() {
             .identity_claims,
         None
     );
+    // a hook_config left by an earlier PUT (#122 #123); the re-seed below must reset it too
+    sqlx::query(
+        r#"UPDATE capability_manifest SET hook_config = '{"kubeclaw.on_turn_pre":{"budget_secs":20}}' WHERE name = 'echo'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     // a re-seed with the flag omitted CLEARS the previous declaration (ON CONFLICT replaces it)
     let out = tokio::task::spawn_blocking({
         let url = url.clone();
@@ -110,4 +117,10 @@ async fn the_seed_command_stores_identity_claims_for_capabilities_and_tools() {
             .identity_claims,
         None
     );
+    let hook_config: String =
+        sqlx::query_scalar("SELECT hook_config::text FROM capability_manifest WHERE name = 'echo'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hook_config, "{}");
 }

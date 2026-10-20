@@ -1,5 +1,6 @@
 pub mod checks;
 pub mod driver;
+pub mod hook_sample;
 pub mod keys;
 pub mod report;
 pub mod sse;
@@ -30,6 +31,7 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("C14", "no redirects (guide 5i)"),
     ("C15", "probe token refused on tools/call (guide 5m)"),
     ("C16", "lifecycle token refused on tools/call (guide 5m)"),
+    ("C17", "on_attachment hook (guide 5n)"),
 ];
 
 pub struct SuiteConfig {
@@ -39,6 +41,8 @@ pub struct SuiteConfig {
     /// Some = serve /keys on it (default mode); None = `--signing-key-file` mode.
     pub keys_listener: Option<tokio::net::TcpListener>,
     pub tool: Option<(String, serde_json::Value)>,
+    /// `--hook`: either spelling of `on_attachment`; enables C17.
+    pub hook: Option<String>,
     pub wait: Duration,
 }
 
@@ -55,6 +59,7 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         audience: cfg.audience,
         ring: cfg.ring,
         tool: cfg.tool,
+        hook: cfg.hook,
         serve_keys: serve,
     };
     // Wait for the capability to answer at all (any HTTP answer counts).
@@ -81,9 +86,10 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         }
         return SuiteReport { results };
     }
-    // C15/C16 run before C14 so C14 still sees every request; they are reported after it, in id order.
+    // C15-C17 run before C14 so C14 still sees every request; they are reported after it, in id order.
     let c15 = ctx.c15().await;
     let c16 = ctx.c16().await;
+    let c17 = ctx.c17().await;
     let results = vec![
         c1,
         ctx.c2().await,
@@ -101,6 +107,7 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         ctx.c14(),
         c15,
         c16,
+        c17,
     ];
     SuiteReport { results }
 }

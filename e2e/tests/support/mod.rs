@@ -410,7 +410,10 @@ pub fn ensure_control_plane() -> Result<()> {
         .map_err(|e| format!("could not read the coordinator's readyReplicas: {e:#}"))?;
         // An empty value is kubectl's real answer for zero ready replicas; >= 1 tolerates a surge rollout.
         if ready.trim().parse::<u32>().unwrap_or(0) >= 1 {
-            return Ok(());
+            // Postgres may have restarted since the binary that last brought the control plane up, and the
+            // coordinator's migrations then put the strict image CHECK back: relax it here too, so no
+            // binary's fixtures depend on which binary ran first.
+            return relax_tool_image_check_for_local_images().map_err(|e| format!("{e:#}"));
         }
         bring_up_broker_and_coordinator()
             .map(|_| ())

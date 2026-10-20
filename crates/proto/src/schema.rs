@@ -74,6 +74,9 @@ pub enum SchemaKind {
     ManifestCapability,
     ManifestChannel,
     ManifestChannelInstance,
+    HookOnAttachmentArgs,
+    HookLifecycleArgs,
+    HookResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +111,11 @@ static MANIFEST_CAPABILITY: Lazy<jsonschema::Validator> =
 static MANIFEST_CHANNEL: Lazy<jsonschema::Validator> = compiled!("manifest-channel.schema.json");
 static MANIFEST_CHANNEL_INSTANCE: Lazy<jsonschema::Validator> =
     compiled!("manifest-channel-instance.schema.json");
+static HOOK_ON_ATTACHMENT_ARGS: Lazy<jsonschema::Validator> =
+    compiled!("hook-on-attachment-args.schema.json");
+static HOOK_LIFECYCLE_ARGS: Lazy<jsonschema::Validator> =
+    compiled!("hook-lifecycle-args.schema.json");
+static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
 
 fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
     match kind {
@@ -118,6 +126,9 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::ManifestCapability => &MANIFEST_CAPABILITY,
         SchemaKind::ManifestChannel => &MANIFEST_CHANNEL,
         SchemaKind::ManifestChannelInstance => &MANIFEST_CHANNEL_INSTANCE,
+        SchemaKind::HookOnAttachmentArgs => &HOOK_ON_ATTACHMENT_ARGS,
+        SchemaKind::HookLifecycleArgs => &HOOK_LIFECYCLE_ARGS,
+        SchemaKind::HookResult => &HOOK_RESULT,
     }
 }
 

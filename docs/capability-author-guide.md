@@ -709,9 +709,9 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn
   was cancelled or timed out)`. Make tools idempotent or compensating.
 - **The turn's gateway token** (`x-kubeclaw-delegation`) stops working when the turn's cleanup ends,
-  which includes `on_turn_post`: up to about 10 s after the cancel (401 `turn_ended`, section 6), so a
+  which includes `on_turn_post`: up to about its budget (10 s by default, up to 30 s via `hook_config`) after the cancel (401 `turn_ended`, section 6), so a
   straggling workload of a cancelled turn can still use its token for that long.
-- **`on_turn_post` still runs** after a cancelled or timed-out turn, bounded by its usual 10 s budget.
+- **`on_turn_post` still runs** after a cancelled or timed-out turn, bounded by its own budget (10 s unless your manifest's `hook_config` says otherwise, [section 5n](#5n-writing-an-attachment-hook)).
   It runs even when the cancel landed BEFORE `on_turn_pre` ran: your post hook can fire for a turn whose
   pre hook never did, so do not assume the two are paired.
 - **One turn per conversation.** A capability never sees two concurrent turns of one conversation; it
@@ -1417,10 +1417,10 @@ and no cluster, and mints its own tokens.
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
     [--keys-bind 127.0.0.1:9100] [--signing-key-file keyring.json] \
-    [--tool <name> --arguments '{"text":"hi"}'] [--wait-secs 60]
+    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment] [--wait-secs 60]
 ```
 
-`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`.
+`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment` or `kubeclaw/on_attachment` (nothing else; a usage error otherwise) and turns on C17.
 
 **Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` and `GET /keys.jwks` on `--keys-bind`
 (default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
@@ -1456,6 +1456,7 @@ qualified-name pattern and the `inputSchema` check.
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 | C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
 | C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
+| C17 | on_attachment hook (5n) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (a 1x1 PNG and a short WAV, every field of section 5n) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
 
 C15 and C16 test the purpose fence. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
 platform stops a probe or lifecycle token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
@@ -1465,7 +1466,7 @@ platform stops a probe or lifecycle token from running a normal tool. A sketch o
 // only the lifecycle hooks (section 5m).
 let allowed = match claims.purpose.as_deref() {
     Some("probe") => false,
-    Some("lifecycle") => is_lifecycle_hook(tool), // kubeclaw/on_principal_{disabled,enabled,erased}
+    Some("lifecycle") => is_lifecycle_hook(tool), // kubeclaw/ or kubeclaw. on_principal_{disabled,enabled,erased}
     _ => true,
 };
 if !allowed {
@@ -1518,6 +1519,82 @@ On `disabled`: stop background work for the principal and keep its data. On `ena
 are never announced, and there is no replay. Every capability that declares a hook is told about every user, including users it was never granted to;
 the payload is a UUID and an event name only.
 "Can never be re-enabled" applies to erases completed after this feature shipped; re-running erase on an older tombstone marks it erased and announces `erased` once.
+
+## 5n. Writing an attachment hook
+
+An attachment hook turns what the user sent (a voice note, a photo) into content the model can use: a transcript, a caption, a
+description. Declare `kubeclaw.on_attachment` in the manifest's `hooks` array and serve a tool of that name. Both spellings are valid:
+`kubeclaw.on_attachment` is the preferred one and `kubeclaw/on_attachment` stays accepted. The same goes for every reserved hook
+(`kubeclaw.on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw.on_principal_disabled`, `kubeclaw.on_principal_enabled`,
+`kubeclaw.on_principal_erased`). Declaring both spellings of the same hook is a 400. The coordinator calls your capability with the
+spelling you declared, so serve that one (answering both is harmless). Any tool name that starts with `kubeclaw.` or `kubeclaw/` is never shown to the model and is
+refused on the gateway's `/mcp`, whether or not it is one of the six hook names.
+
+**The call.** `tools/call` of `kubeclaw.on_attachment` with `arguments` `{"attachments": [block, ...]}`. Each block has:
+
+| Field | Meaning |
+|---|---|
+| `type` | `image` for an `image/*` MIME, `audio` for an `audio/*` MIME. Any other MIME is never sent to a hook |
+| `data` | the bytes, base64 |
+| `mimeType` | the normalised MIME type |
+| `index` | the block's position (0-based) in the original inbound attachment list. If your `mime` filter dropped some attachments, you see gaps: an audio file that was the second attachment still has `index` 1 |
+| `sha256` | hex digest of the bytes |
+| `size` | the byte length of the decoded content |
+| `name` | the advisory filename, sanitised by the coordinator (path stripped, control and format characters removed, at most 200 characters), only when the inbound supplied one (the field is absent otherwise). Two attachments with identical bytes both carry the first name, because names are keyed by content hash |
+
+The published JSON Schemas are `crates/proto/schemas/hook-on-attachment-args.schema.json` (the arguments),
+`hook-result.schema.json` (what you return) and `hook-lifecycle-args.schema.json` (the lifecycle hooks, [section 5m](#5m-principal-lifecycle-hooks)).
+
+**Choose what you receive: `hook_config`.** An optional manifest field, an object keyed by hook name (either spelling; the key must be
+one of your `hooks`):
+
+```json
+{"name": "transcribe", "hooks": ["kubeclaw.on_attachment"],
+ "hook_config": {"kubeclaw.on_attachment": {"mime": ["audio/*"], "budget_secs": 25}}}
+```
+
+- `mime` (only for `on_attachment`): 1 to 16 entries, each `type/*` or `type/subtype`, lowercase, no spaces, no parameters (`;`), not `*/*`.
+  `type/*` matches any MIME starting with `type/`; others match exactly. Absent means every attachment; `[]` is refused. You receive only the
+  matching attachments, and a capability with no matching attachment is not called at all. The 8 MiB inline limit is checked against what you
+  receive, so a narrow filter is never failed for bytes it does not get.
+- `budget_secs` (1 to 30, only for the three turn hooks `on_attachment`, `on_turn_pre` and `on_turn_post`): how long the coordinator waits for
+  your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
+  the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
+  that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
+- Lifecycle hooks accept neither field. Two keys that name the same hook (one in each spelling) are a 400.
+
+**Return empty content for what you do not handle.** If you are handed an image and you only transcribe audio, answer
+`{"content": [], "isError": false}`. That is the documented "not handled" reply. A result with no `content` at all is treated as empty by the coordinator
+(the published schema is stricter and requires `content`, so send it). With a `mime` filter you rarely need this.
+
+**Several attachments, several capabilities.** You get all your matching attachments in one call, in the order the user sent them. The text blocks
+you return are injected as ONE user-role message for your capability (not one per attachment), after the messages of capabilities that sort before
+yours by name. Put the `index` or `name` in your text when it matters which attachment a line is about. Injected content is not stored in the
+conversation: the next turn does not see it unless you return it again.
+
+**Audio needs a transcript.** If the message has an audio attachment, at least one capability that was sent audio must return a text block with
+non-whitespace text. Otherwise the turn fails with a fixed "audio attachments need a transcription capability" error: an image captioner that
+received the audio and returned nothing for it does not count, and neither does a capability whose `mime` filter excluded the audio.
+
+**Error posture.** `on_attachment` fails closed: a transport error, a timeout, a 5xx, a result with `isError: true`, an over-size payload or a
+token the coordinator could not mint fails the turn. `on_turn_pre` and `on_turn_post` fail open (the capability's contribution is skipped).
+
+**Telling the user why: `kubeclaw/user_message`.** By default a failed hook gives the user the generic turn error. To explain a refusal, return
+`isError: true` with a string in the result's `_meta`:
+
+```json
+{"content": [{"type": "text", "text": "refused"}], "isError": true,
+ "_meta": {"kubeclaw/user_message": "That recording is longer than 10 minutes."}}
+```
+
+The coordinator strips control and format characters (bidi overrides, zero-width characters), normalises Unicode (NFC), collapses whitespace
+and truncates to 300 characters. The user sees `<your capability name>: <message>` as the turn error, and the error code on the wire stays
+`turn_error`. A non-string or empty (after cleaning) value falls back to the generic text. Transport errors, timeouts and oversize results are
+always generic. The message is third-party text shown to the user as plain text: do not put secrets in it, and assume a URL in it may be
+displayed. The raw message is never logged above DEBUG; the log record names the capability only; no audit row is written for it.
+
+**What the user sees, and what is kept.** On success nothing about the hook is shown as such: the model's reply reflects your injected text. The
+hook results are not persisted with the conversation.
 
 ## 6. What to expect
 

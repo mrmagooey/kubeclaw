@@ -90,6 +90,7 @@ async fn world_with(credentials: &[&str], broker_origin: &str) -> W {
             credentials: credentials.iter().map(|s| s.to_string()).collect(),
             user_credentials: Vec::new(),
             hooks: vec![],
+            hook_config: Default::default(),
             uses: Uses::default(),
             identity_claims: None,
             workload: Some(WorkloadDecl {

@@ -1,0 +1,293 @@
+//! Per-hook configuration of a capability manifest (`hook_config`, Forgejo #122 #123): a hook's own time budget and, for
+//! `on_attachment`, a MIME filter. The shape is validated at PUT (coordinator `admin::validation`); a STORED value is never
+//! re-validated (CLI-seeded rows skip validation), so every reader here is lenient: out-of-range budgets clamp, malformed MIME
+//! entries are ignored, and nothing returns an error.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::hook_names::{canonical, HookKind};
+
+/// The budget a hook gets when its capability sets none.
+pub const DEFAULT_BUDGET_SECS: u64 = 10;
+/// Inclusive bounds of a configured budget (enforced at PUT, clamped on read).
+pub const MIN_BUDGET_SECS: i64 = 1;
+pub const MAX_BUDGET_SECS: i64 = 30;
+/// Most MIME entries one `hook_config` may list (before deduplication).
+pub const MAX_MIME_ENTRIES: usize = 16;
+
+/// One hook's settings. Both members optional; an empty object is the same as no entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<Vec<String>>,
+}
+
+/// Why a MIME filter entry is refused, or `None` when it is `type/*` or `type/subtype`: lowercase, no whitespace, no
+/// parameters (`;`), not `*/*`.
+pub fn mime_entry_error(entry: &str) -> Option<&'static str> {
+    if entry.is_empty() {
+        return Some("is empty");
+    }
+    if entry.chars().any(char::is_whitespace) {
+        return Some("contains whitespace");
+    }
+    if entry.contains(';') {
+        return Some("carries parameters (';')");
+    }
+    if entry.chars().any(|c| c.is_uppercase()) {
+        return Some("is not lowercase");
+    }
+    if entry == "*/*" {
+        return Some("is '*/*' (omit `mime` to match every attachment)");
+    }
+    let mut parts = entry.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(t), Some(s), None) if !t.is_empty() && !s.is_empty() && t != "*" => {
+            if t.contains('*') || (s.contains('*') && s != "*") {
+                Some("has a wildcard other than a trailing '/*'")
+            } else {
+                None
+            }
+        }
+        _ => Some("is not 'type/*' or 'type/subtype'"),
+    }
+}
+
+/// True when `mime` passes `filter`: `type/*` matches any MIME starting `type/`, any other entry matches exactly. An empty
+/// filter matches nothing (callers hold `None` for "no filter").
+pub fn mime_matches(filter: &[String], mime: &str) -> bool {
+    filter.iter().any(|f| match f.strip_suffix('*') {
+        Some(prefix) if prefix.ends_with('/') => mime.starts_with(prefix),
+        _ => f == mime,
+    })
+}
+
+/// Lenient read of the stored JSONB: a non-object is empty; within an entry a mistyped member is dropped (with a warning) and
+/// the other member kept; an entry that is not an object is dropped.
+pub fn hook_config_from_db(
+    kind: &str,
+    name: &str,
+    value: serde_json::Value,
+) -> BTreeMap<String, HookConfig> {
+    let serde_json::Value::Object(map) = value else {
+        tracing::warn!(kind, name, "stored hook_config is not an object; ignored");
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let serde_json::Value::Object(members) = v else {
+            tracing::warn!(kind, name, hook = %k, "stored hook_config entry is not an object; ignored");
+            continue;
+        };
+        let mut c = HookConfig::default();
+        for (m, mv) in members {
+            match m.as_str() {
+                "budget_secs" => match serde_json::from_value::<i64>(mv) {
+                    Ok(b) => c.budget_secs = Some(b),
+                    Err(_) => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config budget_secs is malformed; ignored")
+                    }
+                },
+                "mime" => match serde_json::from_value::<Vec<String>>(mv) {
+                    Ok(l) => c.mime = Some(l),
+                    Err(_) => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config mime is malformed; ignored")
+                    }
+                },
+                _ => {
+                    tracing::warn!(kind, name, hook = %k, member = %m, "stored hook_config has an unknown member; ignored")
+                }
+            }
+        }
+        out.insert(k, c);
+    }
+    out
+}
+
+/// The entry for `kind`, whichever spelling keyed it (the first, in key order, if a seeded row has both).
+pub fn entry_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Option<&HookConfig> {
+    config
+        .iter()
+        .find(|(k, _)| canonical(k) == Some(kind))
+        .map(|(_, c)| c)
+}
+
+/// The effective budget: the configured one clamped to 1..=30 s, else the 10 s default.
+pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Duration {
+    let turn = matches!(
+        kind,
+        HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnAttachment
+    );
+    let secs = entry_for(config, kind)
+        .filter(|_| turn) // lifecycle hooks have no budget; a seeded value is ignored
+        .and_then(|c| c.budget_secs)
+        .map_or(DEFAULT_BUDGET_SECS, |b| {
+            b.clamp(MIN_BUDGET_SECS, MAX_BUDGET_SECS) as u64
+        });
+    Duration::from_secs(secs)
+}
+
+/// The MIME filter: valid entries only, deduplicated in first-seen order, at most `MAX_MIME_ENTRIES` examined. `None` when
+/// there is no filter or none of its entries is valid (a filter that cannot be read must not silence a hook).
+pub fn mime_filter_for(
+    config: &BTreeMap<String, HookConfig>,
+    kind: HookKind,
+) -> Option<Vec<String>> {
+    if kind != HookKind::OnAttachment {
+        return None; // only on_attachment honours a filter
+    }
+    let list = entry_for(config, kind)?.mime.as_ref()?;
+    let mut out: Vec<String> = Vec::new();
+    for e in list.iter().take(MAX_MIME_ENTRIES) {
+        if mime_entry_error(e).is_none() && !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cfg(v: serde_json::Value) -> BTreeMap<String, HookConfig> {
+        hook_config_from_db("capability", "c", v)
+    }
+
+    #[test]
+    fn mime_entries_follow_the_rules() {
+        for ok in ["image/*", "image/png", "application/pdf", "text/*"] {
+            assert_eq!(mime_entry_error(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "*/*",
+            "Image/png",
+            "image/png; q=1",
+            "image/png ",
+            " image/png",
+            "image",
+            "image/",
+            "/png",
+            "*/png",
+            "im*/png",
+            "image/p*",
+            "a/b/c",
+        ] {
+            assert!(mime_entry_error(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mime_matches_prefix_or_exact() {
+        let f = vec!["image/*".to_string(), "application/pdf".to_string()];
+        assert!(mime_matches(&f, "image/png"));
+        assert!(mime_matches(&f, "application/pdf"));
+        assert!(!mime_matches(&f, "application/pdfx"));
+        assert!(!mime_matches(&f, "imagex/png"));
+        assert!(!mime_matches(&f, "text/plain"));
+        assert!(!mime_matches(&[], "text/plain"));
+    }
+
+    #[test]
+    fn budget_defaults_clamps_and_accepts_either_spelling() {
+        let c = cfg(json!({}));
+        assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(10));
+        let c = cfg(json!({
+            "kubeclaw.on_turn_pre": {"budget_secs": 0},
+            "kubeclaw/on_turn_post": {"budget_secs": 999},
+            "kubeclaw/on_attachment": {"budget_secs": 7},
+        }));
+        assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(1));
+        assert_eq!(
+            budget_for(&c, HookKind::OnTurnPost),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            budget_for(&c, HookKind::OnAttachment),
+            Duration::from_secs(7)
+        );
+        let c = cfg(json!({"kubeclaw.on_turn_pre": {"budget_secs": -5}}));
+        assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn mime_filter_dedupes_and_ignores_malformed() {
+        let c = cfg(json!({"kubeclaw.on_attachment": {"mime":
+            ["image/*", "image/*", "BAD", "*/*", "application/pdf"]}}));
+        assert_eq!(
+            mime_filter_for(&c, HookKind::OnAttachment),
+            Some(vec!["image/*".to_string(), "application/pdf".to_string()])
+        );
+        let c = cfg(json!({"kubeclaw.on_attachment": {"mime": ["BAD", "*/*"]}}));
+        assert_eq!(mime_filter_for(&c, HookKind::OnAttachment), None);
+        let c = cfg(json!({"kubeclaw.on_attachment": {"mime": []}}));
+        assert_eq!(mime_filter_for(&c, HookKind::OnAttachment), None);
+        assert_eq!(
+            mime_filter_for(&cfg(json!({})), HookKind::OnAttachment),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_stored_values_never_error() {
+        assert!(cfg(json!([1, 2])).is_empty());
+        assert!(cfg(json!("x")).is_empty());
+        // Wrong types / unknown members drop that entry only.
+        let c = cfg(json!({
+            "kubeclaw.on_turn_pre": {"budget_secs": "ten"},
+            "kubeclaw.on_turn_post": {"budget_secs": 5},
+            "kubeclaw.on_attachment": {"mime": "image/*"},
+            "kubeclaw/on_principal_erased": {"bogus": 1},
+        }));
+        assert_eq!(budget_for(&c, HookKind::OnTurnPost), Duration::from_secs(5));
+        assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(10));
+        assert_eq!(mime_filter_for(&c, HookKind::OnAttachment), None);
+        assert!(!cfg(json!({"kubeclaw.on_turn_pre": 5})).contains_key("kubeclaw.on_turn_pre"));
+    }
+
+    #[test]
+    fn a_mistyped_member_drops_only_that_member() {
+        for bad in [json!("soon"), json!(1.5)] {
+            let c =
+                cfg(json!({"kubeclaw.on_attachment": {"budget_secs": bad, "mime": ["image/*"]}}));
+            assert_eq!(
+                mime_filter_for(&c, HookKind::OnAttachment),
+                Some(vec!["image/*".to_string()])
+            );
+            assert_eq!(
+                budget_for(&c, HookKind::OnAttachment),
+                Duration::from_secs(10)
+            );
+        }
+        let c = cfg(json!({"kubeclaw.on_attachment": {"budget_secs": 7, "mime": "image/*"}}));
+        assert_eq!(
+            budget_for(&c, HookKind::OnAttachment),
+            Duration::from_secs(7)
+        );
+        assert_eq!(mime_filter_for(&c, HookKind::OnAttachment), None);
+    }
+
+    #[test]
+    fn accessors_are_guarded_by_kind() {
+        let c = cfg(json!({
+            "kubeclaw.on_principal_erased": {"budget_secs": 25, "mime": ["image/*"]},
+            "kubeclaw.on_turn_pre": {"mime": ["image/*"]},
+            "kubeclaw.on_attachment": {"mime": ["image/*"]}
+        }));
+        assert_eq!(
+            budget_for(&c, HookKind::OnPrincipalErased),
+            Duration::from_secs(10)
+        );
+        assert_eq!(mime_filter_for(&c, HookKind::OnPrincipalErased), None);
+        assert_eq!(mime_filter_for(&c, HookKind::OnTurnPre), None);
+        assert!(mime_filter_for(&c, HookKind::OnAttachment).is_some());
+    }
+}

@@ -33,6 +33,7 @@ async fn any_token_server_fails_the_auth_checks() {
         ring: new_ring(),
         keys_listener: Some(keys),
         tool: Some(("echo".into(), serde_json::json!({}))),
+        hook: None,
         wait: Duration::from_secs(10),
     })
     .await;

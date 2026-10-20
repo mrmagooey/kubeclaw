@@ -19,9 +19,24 @@ pub struct CapabilityRow {
     pub user_credentials: Vec<String>,
     pub uses: crate::registry::Uses,
     pub identity_claims: Option<crate::registry::IdentityClaimsDecl>,
+    /// Per-hook settings (forgejo #122 #123), read leniently; use `hook_budget` / `hook_mime_filter`.
+    pub hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
 }
 
-/// (name, endpoint, hooks, user_credentials, uses, identity_claims)
+impl CapabilityRow {
+    /// The time budget of this capability's `kind` hook: its configured `budget_secs` clamped to 1..=30 s, else 10 s.
+    pub fn hook_budget(&self, kind: crate::hook_names::HookKind) -> std::time::Duration {
+        crate::hook_config::budget_for(&self.hook_config, kind)
+    }
+
+    /// The MIME filter of this capability's `kind` hook (only `on_attachment` honours one): the valid entries,
+    /// deduplicated; `None` = no filter (every attachment), which is also the answer when no entry is valid.
+    pub fn hook_mime_filter(&self, kind: crate::hook_names::HookKind) -> Option<Vec<String>> {
+        crate::hook_config::mime_filter_for(&self.hook_config, kind)
+    }
+}
+
+/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config)
 type CapabilitySqlRow = (
     String,
     String,
@@ -29,14 +44,16 @@ type CapabilitySqlRow = (
     Vec<String>,
     serde_json::Value,
     Option<serde_json::Value>,
+    serde_json::Value,
 );
 
 fn into_row(
-    (name, endpoint, hooks, user_credentials, uses, identity_claims): CapabilitySqlRow,
+    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config): CapabilitySqlRow,
 ) -> CapabilityRow {
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
         crate::registry::identity_claims_from_db("capability", &name, identity_claims);
+    let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
     CapabilityRow {
         name,
         endpoint,
@@ -44,6 +61,7 @@ fn into_row(
         user_credentials,
         uses,
         identity_claims,
+        hook_config,
     }
 }
 
@@ -51,7 +69,7 @@ pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
     let rows: Vec<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims FROM capability_manifest",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config FROM capability_manifest",
     )
     .fetch_all(pool)
     .await?;
@@ -64,7 +82,7 @@ pub async fn load_capability_manifest(
     name: &str,
 ) -> anyhow::Result<Option<CapabilityRow>> {
     let row: Option<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims FROM capability_manifest WHERE name = $1",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config FROM capability_manifest WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)

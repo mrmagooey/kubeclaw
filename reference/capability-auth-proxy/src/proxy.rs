@@ -149,12 +149,15 @@ pub async fn load_keys_until_ready(state: Arc<ProxyState>) {
 
 /// The purpose fence (conformance C15/C16): `verify_identity` accepts any `purpose`, so this proxy enforces it. A probe token
 /// is good for `initialize`, `notifications/*` and `tools/list` only, never a `tools/call`. A lifecycle token may also
-/// `tools/call` one of the three lifecycle hooks, and nothing else. Fails closed: a non-empty body that is not JSON-RPC
+/// `tools/call` one of the lifecycle hooks (either spelling), and nothing else. Fails closed: a non-empty body that is not JSON-RPC
 /// cannot be shown to be harmless.
-const LIFECYCLE_HOOKS: [&str; 3] = [
+const LIFECYCLE_HOOKS: [&str; 6] = [
     "kubeclaw/on_principal_disabled",
     "kubeclaw/on_principal_enabled",
     "kubeclaw/on_principal_erased",
+    "kubeclaw.on_principal_disabled",
+    "kubeclaw.on_principal_enabled",
+    "kubeclaw.on_principal_erased",
 ];
 
 fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
@@ -499,6 +502,13 @@ mod tests {
             200,
             "lifecycle token reaches a hook"
         );
+        let dotted = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw.on_principal_erased"}}"#;
+        assert_eq!(
+            post_body(&h, &life, dotted).await.0,
+            200,
+            "lifecycle token reaches a dotted hook"
+        );
+        assert_eq!(post_body(&h, &probe, dotted).await.0, 403);
         assert_eq!(
             post_body(&h, &probe, hook).await.0,
             403,
@@ -512,6 +522,13 @@ mod tests {
         let other =
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw/x"}}"#;
         assert_eq!(post_body(&h, &life, other).await.0, 403, "kubeclaw/x");
+        let dotted_other =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw.x"}}"#;
+        assert_eq!(
+            post_body(&h, &life, dotted_other).await.0,
+            403,
+            "kubeclaw.x"
+        );
         let nameless = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#;
         assert_eq!(
             post_body(&h, &life, nameless).await.0,
@@ -520,7 +537,7 @@ mod tests {
         );
         assert_eq!(
             up.received_requests().await.unwrap().len(),
-            3 * 2 + 2 + 1 + 1,
+            3 * 2 + 2 + 1 + 1 + 1,
             "the fenced calls never reached the upstream"
         );
     }

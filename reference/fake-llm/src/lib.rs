@@ -343,6 +343,21 @@ pub fn extract_text(content: &Value) -> String {
     }
 }
 
+/// The text of a message for the plain echo: a bare string as is, or EVERY `type: "text"` block of an array joined by
+/// newlines (#147), so a hook's injected text in a later block shows up in the reply. `extract_text` (first block only,
+/// used by directive detection, PAD and RECALL) is deliberately not this.
+fn join_text_blocks(content: &Value) -> String {
+    match content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => extract_text(other),
+    }
+}
+
 /// True if the conversation's LAST message carries a `tool_result` content
 /// block — the signal that this call is the follow-up the coordinator makes
 /// immediately after a tool ran, not the turn's opening call.
@@ -576,7 +591,14 @@ pub fn decide_reply(
             first_tool_result_text(messages)
         )));
     }
-    Ok(ScriptedReply::Text(format!("echo: {last_text}")))
+    // The echoed message is the same one as before (the last trailing user message, or none); only its text is now
+    // every text block rather than the first. Directive detection above already ran on `extract_text`.
+    let echoed = messages
+        .last()
+        .filter(|m| m.role == "user")
+        .map(|m| join_text_blocks(&m.content))
+        .unwrap_or(last_text);
+    Ok(ScriptedReply::Text(format!("echo: {echoed}")))
 }
 
 fn content_block(reply: &ScriptedReply) -> Value {
@@ -1207,8 +1229,59 @@ mod tests {
         );
     }
 
-    /// Positive control for the test above: when NEITHER trailing user
-    /// message is a directive, the plain-echo default still uses the
+    /// #147: every text block of the echoed message is joined by newlines.
+    #[test]
+    fn the_echoed_message_has_every_text_block_joined_by_newlines() {
+        let messages = vec![msg(
+            "user",
+            json!([{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]),
+        )];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: first\nsecond".into())
+        );
+        assert_eq!(
+            extract_text(&messages[0].content),
+            "first",
+            "extract_text (PAD/RECALL) still reads only the first block"
+        );
+    }
+
+    #[test]
+    fn a_directive_in_a_later_block_is_not_a_directive_and_is_echoed_not_executed() {
+        let messages = vec![msg(
+            "user",
+            json!([
+                {"type": "text", "text": "plain"},
+                {"type": "text", "text": "CALL_TOOL:echo__echo:{}"}
+            ]),
+        )];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: plain\nCALL_TOOL:echo__echo:{}".into())
+        );
+    }
+
+    #[test]
+    fn only_the_last_trailing_message_is_echoed_with_all_its_blocks() {
+        let messages = vec![
+            msg(
+                "user",
+                json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+            ),
+            msg(
+                "user",
+                json!([{"type": "text", "text": "c"}, {"type": "text", "text": "d"}]),
+            ),
+        ];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("echo: c\nd".into())
+        );
+    }
+
+    /// Positive control for `a_trailing_hook_injected_message_does_not_suppress_the_real_directive`:
+    /// when NEITHER trailing user message is a directive, the plain-echo default still uses the
     /// literal last message, unchanged from before this fix.
     #[test]
     fn trailing_non_directive_messages_still_echo_the_literal_last_one() {

@@ -3,7 +3,7 @@
 use chrono::{DateTime, Duration, Utc};
 use kubeclaw_store::capability::load_capability_manifest;
 use kubeclaw_store::lifecycle_outbox::{
-    enqueue_in_tx, hook_name, lease_due, mark_delivered, mark_gave_up, mark_retry, EVENTS,
+    enqueue_in_tx, hook_names, lease_due, mark_delivered, mark_gave_up, mark_retry, EVENTS,
 };
 use kubeclaw_test_support::fixtures::insert_user;
 use sqlx::PgPool;
@@ -44,19 +44,41 @@ async fn count(pool: &PgPool, sql: &str) -> i64 {
 #[tokio::test]
 async fn the_event_names_and_hook_names_are_exact() {
     assert_eq!(EVENTS, ["disabled", "enabled", "erased"]);
-    assert_eq!(
-        hook_name("disabled").as_deref(),
-        Some("kubeclaw/on_principal_disabled")
-    );
-    assert_eq!(
-        hook_name("enabled").as_deref(),
-        Some("kubeclaw/on_principal_enabled")
-    );
-    assert_eq!(
-        hook_name("erased").as_deref(),
-        Some("kubeclaw/on_principal_erased")
-    );
-    assert_eq!(hook_name("bogus"), None);
+    for e in EVENTS {
+        assert_eq!(
+            hook_names(e),
+            Some([
+                format!("kubeclaw.on_principal_{e}").leak() as &str,
+                format!("kubeclaw/on_principal_{e}").leak() as &str,
+            ])
+        );
+    }
+    assert_eq!(hook_names("bogus"), None);
+}
+
+#[tokio::test]
+async fn enqueue_matches_either_spelling_and_a_capability_declaring_both_once() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    insert_cap(&pool, "slash", &["kubeclaw/on_principal_erased"]).await;
+    insert_cap(&pool, "dotted", &["kubeclaw.on_principal_erased"]).await;
+    insert_cap(
+        &pool,
+        "both",
+        &[
+            "kubeclaw/on_principal_erased",
+            "kubeclaw.on_principal_erased",
+        ],
+    )
+    .await;
+    insert_cap(&pool, "other", &["kubeclaw.on_principal_enabled"]).await;
+    assert_eq!(enqueue(&pool, u, "erased").await, 3);
+    let caps: Vec<String> =
+        sqlx::query_scalar("SELECT capability FROM principal_lifecycle_outbox ORDER BY capability")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(caps, vec!["both", "dotted", "slash"]);
 }
 
 #[tokio::test]

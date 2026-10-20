@@ -1,0 +1,258 @@
+// e2e/tests/attachment_hook_contract.rs
+//
+// The attachment-hook contract update (docs/specs/2026-10-19-v2-attachment-hook-contract.md §9):
+// - capability-echo declared with the DOTTED `kubeclaw.on_attachment` and a `hook_config` audio-only
+//   MIME filter: an image + audio message reaches echo as ONE attachment, the audio, with its `name`
+//   and its `index` in the original list (so the image at index 0 leaves a gap).
+// - an attachment named `fail-user-message` makes echo return `isError` with
+//   `_meta["kubeclaw/user_message"]`; the channel's error text is `echo: <message>` (the label is the REGISTERED capability name, not the deployment's).
+// The gateway `/mcp` refusal of the dotted hook name lives next to the existing slash case in
+// tests/capability_composition.rs (it needs that file's broker/summarise helpers).
+//
+// Requires a cluster from `cd e2e && ./cluster-up.sh` with e2e/manifests/capability-echo.yaml applied,
+// and must run with `--test-threads=1`. Every test calls `ensure_control_plane()` and uses fresh users.
+mod support;
+
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use serde_json::{json, Value};
+
+use support::*;
+
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// A minimal valid 1x1 PNG (same bytes as tests/attachments.rs).
+const ONE_PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+const AUDIO_BYTES: &[u8] = b"pretend-this-is-a-wav-file-1234";
+
+fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-attachment-hook-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .expect("write temp file");
+    path
+}
+
+fn echo_ready() -> Result<()> {
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
+    }
+    Ok(())
+}
+
+/// A logged-in admin CLI session against the e2e coordinator.
+struct Admin {
+    binary: std::path::PathBuf,
+    addr: String,
+    token: String,
+    _pf: Vec<PortForward>,
+}
+
+impl Admin {
+    fn start(tag: &str) -> Result<Admin> {
+        let pg_pf = PortForward::start("postgres", 5432)?;
+        let database_url = format!(
+            "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+            pg_pf.local_port
+        );
+        let username = format!("hook-admin-{tag}");
+        let password = "correct-horse-battery-hook-e2e";
+        seed_local_admin_if_missing(&database_url, &username, password)
+            .context("seeding the hook-contract admin")?;
+        let admin_pf = PortForward::start("coordinator", 9002)?;
+        let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+        let binary = admin_cli_binary()?;
+        let (ok, token, stderr) = run_admin_cli(
+            &binary,
+            &addr,
+            &["login", "--username", &username, "--password-stdin"],
+            Some(&format!("{password}\n")),
+        )?;
+        if !ok {
+            bail!("kubeclaw-admin login failed: {stderr}");
+        }
+        Ok(Admin {
+            binary,
+            addr,
+            token,
+            _pf: vec![pg_pf, admin_pf],
+        })
+    }
+
+    /// `registry put capability` of a capability-echo manifest declaring `hooks` and, when given, `hook_config`.
+    fn put_echo(&self, hooks: Value, hook_config: Option<Value>) -> Result<()> {
+        let mut manifest = json!({
+            "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"),
+            "endpoint": ECHO_ENDPOINT, "credentials": [], "hooks": hooks,
+        });
+        if let Some(c) = hook_config {
+            manifest["hook_config"] = c;
+        }
+        let file = temp_file("echo-manifest", &manifest.to_string());
+        let result = run_admin_cli(
+            &self.binary,
+            &self.addr,
+            &[
+                "registry",
+                "put",
+                "capability",
+                "--file",
+                file.to_str().unwrap(),
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = std::fs::remove_file(&file);
+        let (ok, _out, stderr) = result?;
+        if !ok {
+            bail!("registry put capability echo failed: {stderr}");
+        }
+        Ok(())
+    }
+}
+
+/// On drop, puts echo back to a plain manifest (slash `on_attachment`, no `hook_config`), so a
+/// filter or a dotted declaration never leaks into the suites that run after this one.
+struct RestoreEcho<'a>(&'a Admin);
+
+impl Drop for RestoreEcho<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.put_echo(json!(["kubeclaw/on_attachment"]), None) {
+            eprintln!("RestoreEcho: restoring echo's manifest failed: {e:#}");
+        }
+    }
+}
+
+/// Seeds a fresh user and channel with echo registered (slash spelling, no filter), runs `register`
+/// (the admin `registry put` that makes the manifest the test needs), posts one message with
+/// `attachments` (channel-http's `{mime, data_base64, name?}`) and returns the final `done` text.
+fn send_with(
+    tag: &str,
+    attachments: Value,
+    register: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    let credential = seed_e2e_fixture_with_capability(
+        tag,
+        &format!("{tag}-user"),
+        &["capability:echo"],
+        &[("echo", ECHO_ENDPOINT, &["kubeclaw/on_attachment"])],
+    )?;
+    register()?;
+    let credential_file = temp_file(&format!("{tag}-credential"), &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(&binary, &coordinator_addr, tag, &credential_file)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&json!({
+            "user": "e2e-user",
+            "conversation": format!("conv-{tag}"),
+            "text": "look at these",
+            "idempotency_key": format!("{tag}-1"),
+            "attachments": attachments,
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message failed")?;
+    let status = resp.status();
+    let body = resp.text()?;
+    assert!(
+        status.is_success(),
+        "channel-http returned {status}: {body}"
+    );
+    let events = parse_sse_events(&body);
+    let done = events
+        .iter()
+        .find(|e| e["done"] == true)
+        .ok_or_else(|| anyhow!("HARNESS_BROKEN: no done event in SSE stream: {body}"))?;
+    let _ = std::fs::remove_file(&credential_file);
+    Ok(done["text"].as_str().unwrap_or_default().to_string())
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Dotted `kubeclaw.on_attachment` + an audio-only `hook_config` filter: echo is called with ONE
+/// attachment, the audio, which keeps its original index 1 and its name. The image is not sent to
+/// echo at all (the PNG's name never appears in echo's report).
+#[test]
+fn a_dotted_on_attachment_with_an_audio_filter_receives_only_the_audio_by_name_and_index(
+) -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = Admin::start("filter")?;
+    let _restore = RestoreEcho(&admin);
+    let text = send_with(
+        "hook-filter",
+        json!([
+            {"mime": "image/png", "data_base64": b64(ONE_PIXEL_PNG), "name": "photo.png"},
+            {"mime": "audio/wav", "data_base64": b64(AUDIO_BYTES), "name": "memo.wav"},
+        ]),
+        || {
+            admin.put_echo(
+                json!(["kubeclaw.on_attachment"]),
+                Some(json!({"kubeclaw.on_attachment": {"mime": ["audio/*"]}})),
+            )
+        },
+    )?;
+    assert!(
+        text.contains("attachments received: 1"),
+        "echo must receive exactly one attachment, got: {text}"
+    );
+    assert!(
+        text.contains("[1] name=memo.wav mimeType=audio/wav"),
+        "the audio keeps its original index (1) and its name, got: {text}"
+    );
+    assert!(
+        !text.contains("photo.png") && !text.contains("image/png"),
+        "the filtered-out image must not reach echo, got: {text}"
+    );
+    Ok(())
+}
+
+/// An attachment named `fail-user-message` makes echo answer `isError` with a user message; the
+/// channel's turn error carries `echo: <message>` instead of the generic text.
+#[test]
+fn a_failing_hook_with_a_user_message_surfaces_it_to_the_channel_labelled_with_the_registered_capability_name(
+) -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = Admin::start("usermsg")?;
+    let _restore = RestoreEcho(&admin);
+    let text = send_with(
+        "hook-usermsg",
+        json!([{"mime": "audio/wav", "data_base64": b64(AUDIO_BYTES), "name": "fail-user-message"}]),
+        || admin.put_echo(json!(["kubeclaw.on_attachment"]), None),
+    )?;
+    // channel-http renders a turn error as its Debug form: `Error { code: "turn_error", message: "..." }`.
+    assert!(
+        text.contains(r#"code: "turn_error""#)
+            && text.contains(
+                r#"message: "echo: the echo capability refused this attachment on request""#
+            ),
+        "the hook's user message must reach the channel as `echo: <message>`, got: {text}"
+    );
+    Ok(())
+}

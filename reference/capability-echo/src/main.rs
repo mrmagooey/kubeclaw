@@ -49,7 +49,8 @@ fn lifecycle_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
     if purpose == Some(kubeclaw_broker::PROBE_PURPOSE) {
         return Some("a probe token may not call tools");
     }
-    let is_hook = LIFECYCLE_HOOKS.contains(&tool);
+    // Either spelling (`kubeclaw/` or `kubeclaw.`) of a lifecycle hook is the hook.
+    let is_hook = LIFECYCLE_HOOKS.contains(&canonical_name(tool).as_ref());
     let is_lifecycle = purpose == Some(kubeclaw_broker::LIFECYCLE_PURPOSE);
     match (is_hook, is_lifecycle) {
         (true, false) => Some("lifecycle hooks require a lifecycle token"),
@@ -86,25 +87,86 @@ fn lifecycle_events_result(log: &Mutex<Vec<Value>>) -> Value {
 /// image (spec S1), so there is no real context to inject here.
 const HOOK_CONTEXT: &str = "reference-capability-echo: on_turn_pre context";
 
-/// Fixed text `kubeclaw/on_attachment` returns, naming the FIRST
-/// attachment it was handed (mimeType + decoded byte length) -- the same
-/// "prove real bytes actually arrived" role `HOOK_CONTEXT` plays for
-/// `on_turn_pre`, just with content this reference capability didn't
-/// choose, so the echoed values must trace back to the real payload.
-fn on_attachment_echo(arguments: &Value) -> String {
-    let first = arguments["attachments"]
+/// Longest sleep an `sleep-<n>` attachment may ask for, in seconds (the budget test needs more than a hook budget, not more
+/// than a turn).
+const MAX_TRIGGER_SLEEP_SECS: u64 = 40;
+
+/// Name of the attachment that makes `on_attachment` fail with a user-facing message.
+const FAIL_USER_MESSAGE_NAME: &str = "fail-user-message";
+
+/// The slash spelling of a reserved hook name (`kubeclaw.on_x` -> `kubeclaw/on_x`); anything else unchanged. The vehicle
+/// answers both spellings; internally everything is the slash one.
+fn canonical_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("kubeclaw.") {
+        Some(rest) => std::borrow::Cow::Owned(format!("kubeclaw/{rest}")),
+        None => std::borrow::Cow::Borrowed(name),
+    }
+}
+
+fn attachments_of(arguments: &Value) -> &[Value] {
+    arguments["attachments"]
         .as_array()
-        .and_then(|a| a.first())
-        .cloned()
-        .unwrap_or(json!({}));
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// `sleep-<n>` (n decimal digits only) on any attachment: how long to wait before answering, capped. The budget test uses it
+/// to outlast a hook budget.
+fn attachment_sleep(arguments: &Value) -> Option<Duration> {
+    attachments_of(arguments)
+        .iter()
+        .filter_map(|a| a["name"].as_str()?.strip_prefix("sleep-"))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map(|n| {
+            n.parse::<u64>()
+                .unwrap_or(u64::MAX)
+                .min(MAX_TRIGGER_SLEEP_SECS)
+        })
+        .next()
+        .map(Duration::from_secs)
+}
+
+/// `kubeclaw/on_attachment`: proves real bytes arrived. The first line names the FIRST attachment (mimeType + decoded byte
+/// length), then the count and, per block, `index`, `name` (only when present) and `mimeType`. Nothing image or audio in the
+/// call -> empty content. An attachment named `fail-user-message` -> `isError` with `_meta["kubeclaw/user_message"]`.
+fn on_attachment_result(arguments: &Value) -> Value {
+    let atts = attachments_of(arguments);
+    if atts.iter().any(|a| a["name"] == FAIL_USER_MESSAGE_NAME) {
+        let mut r = error_result("on_attachment: refusing on request".into());
+        r["_meta"] = json!({"kubeclaw/user_message": "the echo capability refused this attachment on request"});
+        return r;
+    }
+    if !atts
+        .iter()
+        .any(|a| matches!(a["type"].as_str(), Some("image" | "audio")))
+    {
+        return json!({"content": [], "isError": false});
+    }
+    let first = &atts[0];
     let mime_type = first["mimeType"].as_str().unwrap_or("unknown");
-    let data = first["data"].as_str().unwrap_or("");
     use base64::Engine;
     let decoded_len = base64::engine::general_purpose::STANDARD
-        .decode(data)
+        .decode(first["data"].as_str().unwrap_or(""))
         .map(|b| b.len())
         .unwrap_or(0);
-    format!("echo attachment {mime_type} {decoded_len}")
+    let mut text = format!(
+        "echo attachment {mime_type} {decoded_len}\nattachments received: {}",
+        atts.len()
+    );
+    for (i, a) in atts.iter().enumerate() {
+        // The block's own `index` (its position in the inbound's full list, #124) when the coordinator sent one, so a
+        // MIME-filtered list still names the original position; else the position in this call.
+        let index = a["index"].as_u64().map_or(i as u64, |n| n);
+        text.push_str(&format!("\n[{index}]"));
+        if let Some(n) = a["name"].as_str() {
+            text.push_str(&format!(" name={n}"));
+        }
+        text.push_str(&format!(
+            " mimeType={}",
+            a["mimeType"].as_str().unwrap_or("unknown")
+        ));
+    }
+    json!({"content": [{"type": "text", "text": text}], "isError": false})
 }
 
 struct Config {
@@ -322,7 +384,31 @@ fn jsonrpc_error_code(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Every `kubeclaw/on_*` hook entry is declared a second time under its dotted spelling (`kubeclaw.on_*`).
 fn tools_list_result() -> Value {
+    let mut list = slash_tools_list();
+    let tools = list["tools"].as_array_mut().unwrap();
+    let dotted: Vec<Value> = tools
+        .iter()
+        .filter(|t| {
+            t["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("kubeclaw/on_"))
+        })
+        .map(|t| {
+            let mut d = t.clone();
+            d["name"] = json!(t["name"]
+                .as_str()
+                .unwrap()
+                .replacen("kubeclaw/", "kubeclaw.", 1));
+            d
+        })
+        .collect();
+    tools.extend(dotted);
+    list
+}
+
+fn slash_tools_list() -> Value {
     json!({
         "tools": [
             {
@@ -460,8 +546,9 @@ fn claims_json(claims: &IdentityClaims) -> Value {
 /// S5: identity is never carried in MCP call arguments).
 fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<Value, String> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = canonical_name(name);
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    match name {
+    match name.as_ref() {
         "echo" => {
             let text = arguments.get("text").and_then(Value::as_str).unwrap_or("");
             Ok(json!({
@@ -494,10 +581,7 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             "content": [{"type": "text", "text": HOOK_CONTEXT}],
             "isError": false,
         })),
-        "kubeclaw/on_attachment" => Ok(json!({
-            "content": [{"type": "text", "text": on_attachment_echo(&arguments)}],
-            "isError": false,
-        })),
+        "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -745,6 +829,8 @@ async fn mcp_handler(
         );
     }
 
+    let canon = canonical_name(tool);
+    let tool: &str = canon.as_ref();
     if method == "tools/call" {
         if let Some(why) = lifecycle_fence(tool, claims.purpose.as_deref()) {
             return reply(StatusCode::OK, None, jsonrpc_error(id, why));
@@ -797,6 +883,12 @@ async fn mcp_handler(
     }
 
     let mut issued = None;
+
+    if method == "tools/call" && tool == "kubeclaw/on_attachment" {
+        if let Some(d) = attachment_sleep(&params.get("arguments").cloned().unwrap_or(json!({}))) {
+            tokio::time::sleep(d).await;
+        }
+    }
 
     let result = match method {
         "initialize" => {
@@ -969,17 +1061,146 @@ mod tests {
         assert_eq!(result["isError"], false);
     }
 
+    fn att_call(name: &str, attachments: Value) -> Value {
+        handle_tools_call(
+            &json!({"name": name, "arguments": {"attachments": attachments}}),
+            "principal",
+            &json!({}),
+        )
+        .unwrap()
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
     #[test]
     fn on_attachment_hook_echoes_the_first_attachments_mime_and_decoded_length() {
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(b"twelve bytes");
-        let params = json!({
-            "name": "kubeclaw/on_attachment",
-            "arguments": {"attachments": [{"type": "audio", "data": b64, "mimeType": "audio/wav"}]}
-        });
-        let result = handle_tools_call(&params, "principal", &json!({})).unwrap();
-        assert_eq!(result["content"][0]["text"], "echo attachment audio/wav 12");
+        let result = att_call(
+            "kubeclaw/on_attachment",
+            json!([{"type": "audio", "data": b64(b"twelve bytes"), "mimeType": "audio/wav"}]),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("echo attachment audio/wav 12"), "{text}");
         assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn on_attachment_reports_the_count_and_each_blocks_index_name_and_mime() {
+        let result = att_call(
+            "kubeclaw/on_attachment",
+            json!([
+                {"type": "audio", "data": b64(b"aa"), "mimeType": "audio/wav", "name": "memo.wav"},
+                {"type": "image", "data": b64(b"bbb"), "mimeType": "image/png"}
+            ]),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("attachments received: 2"), "{text}");
+        assert!(
+            text.contains("[0] name=memo.wav mimeType=audio/wav"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[1] mimeType=image/png") && !text.contains("[1] name="),
+            "an absent name is omitted, not invented: {text}"
+        );
+    }
+
+    #[test]
+    fn on_attachment_reports_the_blocks_own_index_when_present() {
+        let result = att_call(
+            "kubeclaw.on_attachment",
+            json!([
+                {"type": "audio", "data": b64(b"aa"), "mimeType": "audio/wav", "name": "memo.wav", "index": 1}
+            ]),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("[1] name=memo.wav mimeType=audio/wav") && !text.contains("[0]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn on_attachment_returns_empty_content_when_nothing_is_image_or_audio() {
+        let result = att_call(
+            "kubeclaw/on_attachment",
+            json!([{"type": "file", "data": b64(b"x"), "mimeType": "application/pdf"}]),
+        );
+        assert_eq!(result["content"], json!([]));
+        assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn the_dotted_hook_spellings_are_answered_like_the_slash_ones() {
+        let atts = json!([{"type": "audio", "data": b64(b"xy"), "mimeType": "audio/wav"}]);
+        assert_eq!(
+            att_call("kubeclaw.on_attachment", atts.clone()),
+            att_call("kubeclaw/on_attachment", atts)
+        );
+        let pre = |n: &str| {
+            handle_tools_call(&json!({"name": n, "arguments": {}}), "p", &json!({})).unwrap()
+        };
+        assert_eq!(pre("kubeclaw.on_turn_pre"), pre("kubeclaw/on_turn_pre"));
+        assert_eq!(
+            pre("kubeclaw.on_turn_pre")["content"][0]["text"],
+            HOOK_CONTEXT
+        );
+    }
+
+    #[test]
+    fn an_attachment_named_fail_user_message_is_an_error_with_a_user_message() {
+        let result = att_call(
+            "kubeclaw.on_attachment",
+            json!([{"type": "audio", "data": b64(b"x"), "mimeType": "audio/wav", "name": "fail-user-message"}]),
+        );
+        assert_eq!(result["isError"], true);
+        assert!(result["_meta"]["kubeclaw/user_message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()));
+        // Control: any other name has no `_meta` and no error.
+        let ok = att_call(
+            "kubeclaw.on_attachment",
+            json!([{"type": "audio", "data": b64(b"x"), "mimeType": "audio/wav", "name": "fine.wav"}]),
+        );
+        assert_eq!(ok["isError"], false);
+        assert!(ok.get("_meta").is_none());
+    }
+
+    #[test]
+    fn sleep_n_names_give_a_capped_sleep_and_nothing_else_does() {
+        let sleep = |name: &str| {
+            attachment_sleep(&json!({"attachments": [{"type": "audio", "name": name}]}))
+        };
+        assert_eq!(sleep("sleep-3"), Some(Duration::from_secs(3)));
+        assert_eq!(sleep("sleep-9999"), Some(Duration::from_secs(40)));
+        for other in [
+            "sleep-",
+            "sleep-x",
+            "sleep--1",
+            "xsleep-3",
+            "sleep-3.wav",
+            "fail",
+        ] {
+            assert_eq!(sleep(other), None, "{other}");
+        }
+        assert_eq!(attachment_sleep(&json!({})), None);
+    }
+
+    #[test]
+    fn tools_list_declares_the_dotted_hook_spellings_beside_the_slash_ones() {
+        let names: Vec<String> = tools_list_result()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for h in ["on_turn_pre", "on_attachment", "on_principal_erased"] {
+            for p in ["kubeclaw/", "kubeclaw."] {
+                assert!(names.contains(&format!("{p}{h}")), "{p}{h} in {names:?}");
+            }
+        }
     }
 
     #[test]
@@ -1926,6 +2147,25 @@ mod tests {
                 "positive control: {hook}"
             );
         }
+    }
+
+    #[test]
+    fn the_dotted_lifecycle_spellings_are_fenced_like_the_slash_ones() {
+        for hook in LIFECYCLE_HOOKS {
+            let dotted = hook.replacen("kubeclaw/", "kubeclaw.", 1);
+            assert_eq!(
+                lifecycle_fence(&dotted, Some("lifecycle")),
+                None,
+                "{dotted}"
+            );
+            for purpose in [None, Some("probe"), Some("other")] {
+                assert!(
+                    lifecycle_fence(&dotted, purpose).is_some(),
+                    "{dotted} with purpose {purpose:?}"
+                );
+            }
+        }
+        assert!(lifecycle_fence("kubeclaw.on_turn_pre", Some("lifecycle")).is_some());
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub struct FakeCapability {
     results: HashMap<String, CallResult>,
     unreachable: bool,
     metas: HashMap<String, serde_json::Value>,
+    delays: HashMap<String, std::time::Duration>,
+    args: Mutex<Vec<(String, serde_json::Value)>>,
     /// Every call this fake saw: ((endpoint, token, tool), delegation),
     /// recorded as ONE tuple under ONE lock so a call and the delegation it
     /// presented can never drift apart under concurrent hook calls. `tool`
@@ -40,6 +42,8 @@ impl FakeCapability {
             results,
             unreachable: false,
             metas: HashMap::new(),
+            delays: HashMap::new(),
+            args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
             user_tokens: Mutex::new(Vec::new()),
@@ -59,6 +63,8 @@ impl FakeCapability {
             results: HashMap::new(),
             unreachable: true,
             metas: HashMap::new(),
+            delays: HashMap::new(),
+            args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             ctxs: Mutex::new(Vec::new()),
             user_tokens: Mutex::new(Vec::new()),
@@ -108,6 +114,20 @@ impl FakeCapability {
     pub fn with_meta(mut self, tool: &str, meta: serde_json::Value) -> Self {
         self.metas.insert(tool.to_string(), meta);
         self
+    }
+
+    /// Every `tools/call` to `endpoint` sleeps this long before answering (a slow capability, for budget tests).
+    pub fn with_delay(mut self, endpoint: &str, delay: std::time::Duration) -> Self {
+        self.delays.insert(endpoint.to_string(), delay);
+        self
+    }
+
+    /// The (endpoint, arguments) of every `call_tool` / `call_tool_with_meta`, in call order.
+    pub fn arguments(&self) -> Vec<(String, serde_json::Value)> {
+        self.args
+            .lock()
+            .expect("FakeCapability args mutex poisoned")
+            .clone()
     }
 
     fn record(&self, endpoint: &str, token: &str, tool: &str, delegation: Option<&str>) {
@@ -200,11 +220,18 @@ impl CapabilityClient for FakeCapability {
         endpoint: &str,
         token: &str,
         tool: &str,
-        _arguments: serde_json::Value,
+        arguments: serde_json::Value,
         delegation: Option<&str>,
         call: &CallContext,
     ) -> anyhow::Result<CallResult> {
         self.record(endpoint, token, tool, delegation);
+        self.args
+            .lock()
+            .expect("FakeCapability args mutex poisoned")
+            .push((endpoint.to_string(), arguments));
+        if let Some(d) = self.delays.get(endpoint) {
+            tokio::time::sleep(*d).await;
+        }
         self.ctxs
             .lock()
             .expect("FakeCapability ctxs mutex poisoned")
