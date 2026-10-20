@@ -122,8 +122,8 @@ Minimal sequence:
    `OutboundChunk`, then one `OutboundEnd`; render them. Bind each reply to its
    message by that `idempotency_key`, never by arrival order (together with the `conversation_ref`: the key is only unique within a conversation and sender, section 3).
 
-`Ack` and `Error` are reserved: the coordinator discards what you send and sends nothing
-of its own, so they are not part of the sequence (section 3). `Presence` is sent only to an adapter
+`Ack` is part of the sequence only if you declared `Features.acks` (section 3, "Durable delivery"); otherwise it, like an
+adapter-sent `Error`, is reserved and discarded. `Presence` is sent only to an adapter
 that declared `Features.presence` (section 2, section 3).
 
 Credential rejection: a missing, wrong, rotated or revoked credential makes the
@@ -197,10 +197,10 @@ the secret backends, for anything sensitive). An instance may carry an optional
   no attachments or links are present. Show the user the error message, EXCEPT for the codes
   section 10's table marks as not rendered (`duplicate_delivery`, and `unsupported_control`, which
   is a bug in your adapter to fix, not to show).
-- `Ack` and `Error` (as an adapter-sent frame) are RESERVED, with no effect today: the coordinator
-  reads and discards them. Their semantics (rendered vs durable, repeated, redelivered) are
-  undefined, so do not build on them; sending an `Ack` is harmless. (The `Error` inside
-  `OutboundEnd` is a different thing and is honoured, section 10.)
+- `Ack` is honoured only on a session that declared `Features.acks` (see "Durable delivery" below); on any other
+  session it is read and discarded and has no effect, so sending one is harmless. An adapter-sent top-level `Error` is
+  RESERVED for everyone: read and discarded. (The `Error` inside `OutboundEnd` is a different thing and is honoured,
+  section 10.)
 - `Presence` (coordinator to adapter, only if you declared `Features.presence`) carries
   `conversation_ref`, `typing` and no idempotency key. `Presence` carries `turn_id` (field 3), the
   same id you already received on that turn's `OutboundStart` (Start is always sent before the turn
@@ -250,12 +250,55 @@ Reconnect (the adapter's job; the coordinator never dials you): when the stream
 drops, reconnect and send `Register` again (features may change). Backoff is
 your choice; the reference adapter starts at 500 ms, doubles to 30 s, and caps
 a credential rejection at 2 s, re-reading the credential file on every attempt.
-While no session is live the coordinator buffers `OutboundStart` and
+What happens to frames while no session is live depends on the mode you registered in.
+
+**Default mode (no `Features.acks`): in-memory, best effort.** The coordinator buffers `OutboundStart` and
 `OutboundEnd` frames per instance (up to 256; the oldest is dropped past that)
 and flushes them in order when a session attaches. `OutboundChunk` frames are
-dropped, not buffered. Delivery of a given `(turn_id, kind)` to an instance is
+dropped, not buffered. The buffer lives in coordinator memory only, so a coordinator restart loses it. Delivery of a given `(turn_id, kind)` to an instance is
 deduplicated by the coordinator while its process runs; adapters should still
 dedupe by `turn_id`, since a restart of either side can repeat an end.
+
+### Durable delivery (`Features.acks`)
+
+Declare `Features.acks` (field 9, echoed in `Registered.effective_features`) to get at-least-once delivery of every
+`OutboundEnd`. Both `Features.acks` and `Ack.error` (field 3) are new, additive wire fields: a coordinator that predates them
+ignores them and behaves as in default mode.
+
+- **Stored.** For an `acks` instance the coordinator writes each End to the database (`channel_outbound`) before it sends it, so a
+  coordinator restart or an adapter outage does not lose it. Starts and Chunks are not stored; with no live `acks` session a
+  Start is dropped (the End carries the `conversation_ref`, so accept an End without its Start, section 7). Because the End is
+  stored, the `outbound_buffer_frames` limit (256) bounds only the in-memory Start queue of default mode, which an `acks` instance does
+  not use: it is not a cap on how many Ends are kept.
+- **Delivered and redelivered.** A live session of the instance receives the End as it is produced. A session that attaches (or is
+  promoted, section 7) is sent every pending End of the instance in order. An End that is not acked is resent with a backoff of
+  `min(30 s << min(attempts, 7), 1 h)`, to the instance's live `acks` session. A pending End that is still unacked after 7 days
+  expires and is dropped (logged at WARN).
+- **What an Ack means.** `Ack{turn_id}` means "the end was handed to the adapter's own delivery surface; durability after that is the adapter's". It is
+  not a read receipt and the coordinator keeps no copy after it: the row (and the reply text in it) is deleted. Send it when the end is rendered, queued
+  in your own durable store, or handed to the platform, not before.
+- **`Ack.error`.** `Ack{turn_id, error{code, message}}` is a terminal failure to render: the coordinator stops resending, records it
+  (one audit row, `channel_delivery_failed`, carrying the code only) and keeps the failed row, without its text, for 7 days. Use it
+  only when retrying cannot help, for example `recipient_gone` (the recipient, room or request the end was for no longer exists). `code` must match
+  `^[a-z0-9_]{1,64}$` or it is recorded as `invalid`; `message` is stripped of control characters, cut to 512 characters and kept only in the
+  database, never in logs. An `Ack` for an unknown, already acked or already failed turn is a no-op.
+- **Duplicates are possible.** Delivery is at-least-once: a live send and an attach-time redelivery, a resend before your Ack arrived, or a
+  coordinator restart can each repeat an End. Dedupe by `turn_id` and ack the repeat again (without rendering twice). An End with
+  `error.code = "duplicate_delivery"` is an End like any other: you do not render it (section 10), but you must still ack it.
+- **Per session, per instance.** Only a session that declared `acks` has its Acks honoured and is sent stored Ends; an `Ack` from a session
+  that did not declare it causes no database write. The store-or-not decision is per instance and follows the latest `Register`. In a mixed
+  rolling upgrade (some replicas `acks`, some not) stored Ends go only to `acks` sessions, and the originating-session pin of section 7 is ignored for Ends of an
+  `acks` instance. If the instance later registers WITHOUT `acks` (true to false), its pending rows are marked expired and logged at WARN, never sent to a
+  non-`acks` session, unless an `acks` session of the instance is still live (then they are kept for it). Do not flip an adapter back and forth.
+- **Not durable by design.** An End for a conversation that does not exist or was erased (a refusal for a conversation that was never created,
+  `duplicate_delivery` for one, an auth refusal) is sent live if a session exists and otherwise dropped. A database error while storing falls back to
+  default mode's in-memory path for that End. Erasing a conversation deletes its pending Ends, and a turn that finishes after the erase does not
+  store its reply.
+- **Strict binding.** With acks, an End that arrives without its Start must never be bound to an unrelated pending request: render it as an
+  unsolicited end for its `conversation_ref` (as `reference/channel-http` does, putting it in a per-conversation inbox) rather than guessing.
+- **The `channel-http` inbox is a reference-vehicle feature.** `GET /v1/conversations/{conversation_ref}/inbox` returns and clears the
+  unsolicited Ends of a conversation (at most 32 per conversation, the oldest dropped). It is unauthenticated and scoped by `conversation_ref`
+  only: it exists to exercise this contract. A production adapter must authenticate the caller before it hands out an End.
 
 ### Inbound limits
 
@@ -734,10 +777,18 @@ not ignored.
   and an id that is not a UUID is `400` (INSTALL).
 - **Steering is cancel plus a new message.** Mid-turn injection is not supported (G5b).
 
-**Delivery guarantees.** Before a turn starts, a message lives only in coordinator memory and its
+**Delivery guarantees.** Outbound, the guarantee is the mode you registered in: in-memory best effort by default, or at-least-once for
+Ends with `Features.acks` (section 3, "Durable delivery"). Inbound, as follows. A message's `idempotency_key` is recorded before
+the message's `OutboundStart` is sent (#171): a Start you have seen means the key is recorded. A queued message's key is recorded when it is queued (it
+used to be recorded when it started running), so a replay of a queued message is answered as a duplicate. If the queued wait ends without the turn running because of
+shutdown, a revoked credential or a re-link, the key is released; a message the user cancelled while queued keeps its key. Before a turn is admitted, a message lives only in coordinator memory and its
 `idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
-messages with the same keys: a message that had not started runs (at-least-once before start); one
-whose turn had started is dropped (at-most-once after start; a crash mid-turn loses that turn). How a
+messages with the same keys: a message that had not been admitted runs (at-least-once before start); one
+whose key was recorded is dropped (at-most-once after that; a crash mid-turn loses that turn). Two crash windows are
+accepted and not fixed: (1) a queued message whose key is recorded is released only if the process lives, so a coordinator crash while it waits answers its replay as a duplicate;
+(2) the key is recorded before the user message row is written, so a crash between the two loses the message and its replay is answered as a duplicate. A recovered handler panic after a key is
+recorded also leaves the key recorded. On a graceful stop (you half-close the stream) the coordinator waits up to 10 s for your in-flight inbound messages to be
+admitted (their Start or refusal End sent) before it detaches the session; the session stays live meanwhile. How a
 replay looks on the wire depends on where the message was, but it is never silent:
 - a replay the coordinator drops on arrival (its key is already recorded, or already running or
   queued, including a replay on a NEW session after you reconnected) is answered with an
