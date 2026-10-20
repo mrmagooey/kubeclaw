@@ -2758,6 +2758,27 @@ mod ownership_tests {
         }
     }
 
+    /// #154: UNSPECIFIED is GROUP for the DM gate (`dm_only`, `/secret`, link redemption) and
+    /// not-GROUP for ownership claiming on `oidc_jwt`. Both are intended; this pins them together
+    /// so neither changes alone. The proto and the adapter guide say the same.
+    #[test]
+    fn unspecified_is_group_for_the_dm_gate_and_not_group_for_ownership_claiming() {
+        use super::device::conversation_is_direct;
+        use kubeclaw_proto::channel::ConversationKind as K;
+        use kubeclaw_store::Verification as V;
+        let unspecified = K::Unspecified as i32;
+        assert!(!conversation_is_direct(unspecified));
+        assert!(may_claim(V::OidcJwt, unspecified));
+        // An unknown future value behaves the same way.
+        assert!(!conversation_is_direct(99));
+        assert!(may_claim(V::OidcJwt, 99));
+        // DIRECT passes both; GROUP fails both.
+        assert!(conversation_is_direct(K::Direct as i32));
+        assert!(may_claim(V::OidcJwt, K::Direct as i32));
+        assert!(!conversation_is_direct(K::Group as i32));
+        assert!(!may_claim(V::OidcJwt, K::Group as i32));
+    }
+
     #[test]
     fn only_run_accepted_creates_conversations_and_it_goes_through_claim_or_load() {
         // Built from parts so this test's own source never matches.

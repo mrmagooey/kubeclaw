@@ -77,7 +77,9 @@ message AttachmentRef {
 message Features {
   bool streaming = 1;
   bool attachments = 2;
+  // RESERVED: declaring it has no effect today; no message carries thread data, and the coordinator neither sends nor reads it.
   bool threads = 3;
+  // RESERVED: declaring it has no effect today; no message carries reaction data, and the coordinator neither sends nor reads it.
   bool reactions = 4;
   uint32 max_message_bytes = 5;
   // The adapter can render `OutboundEnd.consulted_links`. A coordinator
@@ -130,8 +132,9 @@ enum Control {
   CONTROL_CANCEL = 1;
 }
 
-// Whether the conversation is one-to-one. ADAPTER-ASSERTED. proto3: an adapter that never sets it sends UNSPECIFIED (0); a
-// coordinator treats UNSPECIFIED and every value it does not know as GROUP (fail closed).
+// Whether the conversation is one-to-one. ADAPTER-ASSERTED. proto3: an adapter that never sets it sends UNSPECIFIED (0).
+// UNSPECIFIED (and every value the coordinator does not know) is treated as GROUP for `dm_only`, `/secret` and link redemption
+// (fail closed). For conversation ownership on an `oidc_jwt` channel it is treated as not-GROUP: the conversation gets an owner.
 enum ConversationKind {
   CONVERSATION_KIND_UNSPECIFIED = 0;
   CONVERSATION_KIND_DIRECT = 1;
