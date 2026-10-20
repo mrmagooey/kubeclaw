@@ -144,7 +144,7 @@ ignore any it receives anyway.
 | `attachments` | render `OutboundEnd.attachments` |
 | `threads` | reserved: declaring it has no effect today. `threads` and `reactions` are reserved: no message carries thread or reaction data, and the coordinator neither sends nor reads either flag. |
 | `reactions` | reserved: declaring it has no effect today (see `threads`). |
-| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. Conformance refuses an `Inbound.text` over the declared `max_message_bytes`, and declaring 0 skips the check. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
+| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. Conformance fails an adapter that sends an `Inbound.text` over the declared `max_message_bytes`, and declaring 0 skips the check. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 | `presence` | render a typing indicator, declared as `presence` (field 8) in `Features`; the coordinator sends `Presence` only to an adapter that declared it |
@@ -1048,7 +1048,7 @@ mounted from. The reference adapters do not renew by themselves; a production ad
 
 **A token cannot be revoked within its lifetime.** The broker keeps no deny list. Tokens already issued stay valid for opening new tunnels until
 they expire, even after the instance's credential is rotated or the instance is deleted. Signing-key rotation is the revocation path:
-retiring the key that signed a token (INSTALL, "Keyring rotation") makes that token refuse. Keep the TTL short (`ttl_secs` on mint and renewal) so the window is small;
+retiring the key that signed a token (INSTALL, "Keyring rotation") makes that token refuse; it also invalidates every other live token that key signed until it is renewed (INSTALL, "Keyring rotation"). Keep the TTL short (`ttl_secs` on mint and renewal) so the window is small;
 renewing at 80% of a short lifetime costs one call.
 
 ## 16a. Using the CONNECT tunnel
@@ -1081,7 +1081,7 @@ Rules to know:
 
 - **Authority matching.** The broker compares your authority to the entry's `tunnel_host` and `tunnel_port` exactly: ASCII-lowercased, one
   trailing dot stripped, and the port must be explicit (there is no default port). `API.Chat.Example.:443` matches `api.chat.example:443`; `api.chat.example` alone is a `400`.
-- **8 tunnels per entry.** The cap is per catalog entry, across all adapters that use it, and is not configurable.
+- **8 tunnels per entry.** The cap is per catalog entry and per broker process (per replica), not across all adapters, and is not configurable.
 - **300 seconds idle.** A tunnel with no bytes in either direction for 300 seconds is closed by the broker. Send a keepalive of your protocol
   well inside that, and reconnect when a tunnel drops.
 - **One host and port per entry.** A transport that talks to several hosts needs one catalog entry for each, all in your type's `allowed_entries`
@@ -1178,7 +1178,7 @@ work with your adapter unchanged.
 | `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
 | `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
 | `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |
-| `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc |
+| `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc, channel-local |
 | `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 
