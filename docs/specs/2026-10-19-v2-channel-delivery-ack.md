@@ -58,8 +58,11 @@ lease); encryption of stored reply text beyond the database's own at-rest protec
   every Register to the value that session declared (latest Register wins). The coordinator
   keeps an in-memory copy per instance, loaded from the database at startup and updated on
   Register, so the end path never queries the database to decide.
-- Register flipping `acks` true → false marks the instance's pending rows `expired`
-  (logged at WARN with the count); they are never sent to a non-`acks` session.
+- Register flipping `acks` true → false marks the instance's pending rows `expired` (logged at WARN
+  with the count) unless an `acks` session of the instance is still live (rolling upgrade: an old
+  replica reconnecting must not discard rows a new replica will deliver); they are never sent to a
+  non-`acks` session. The flag write takes the previous value from the database
+  (`UPDATE … RETURNING`), not from the cache.
 - Mixed sessions (rolling upgrade): stored ends go only to `acks` sessions. If the instance
   flag is true and only non-`acks` sessions are live, ends are stored and nothing is sent to
   the non-`acks` sessions until an `acks` session attaches (or the flag flips to false).
@@ -78,8 +81,10 @@ index `(channel_instance_id, id) WHERE state = 'pending'` and one on `(next_rese
 state = 'pending'`; and `ALTER TABLE channel_instance ADD COLUMN acks BOOLEAN NOT NULL
 DEFAULT false`.
 
-- `end_frame` is the proto-encoded `OutboundEnd` exactly as shaped for the instance (features
-  gating applied). Starts are not stored.
+- `end_frame` is the proto-encoded `OutboundEnd` with its rich content intact (not yet gated by
+  features). It is shaped for the destination session's declared features at send time (live,
+  redelivery and resend alike), so a frame stored before any adapter registered is never
+  permanently degraded. Starts are not stored.
 - An ack DELETEs the row (no reply text kept after delivery). A failure or expiry sets
   `state`, `done_at`, and nulls `end_frame`. A pruner deletes `failed`/`expired` rows 7 days
   after `done_at`.
@@ -110,6 +115,12 @@ DEFAULT false`.
     that end.
 - For `acks` instances the originating-session pin is ignored for ends: a stored end goes to a
   live `acks` session, never to a non-`acks` one.
+- A live send of a stored end that reaches a session counts as a send: the row's `attempts` and
+  `next_resend_at` are advanced (by instance and turn), so the resend worker does not resend it
+  before the first backoff.
+- Redelivery on attach/promote sends a stored end to the new session even if this process already
+  sent it to a different (now gone) session: the per-process dedupe for stored ends is keyed by
+  `(turn_id, session)`.
 - All sends of a stored end go through the registry so the per-process
   `(turn_id, "end")` dedupe covers the race between the live send and attach-time
   redelivery. Resends after backoff use an explicit registry entry point that bypasses the
