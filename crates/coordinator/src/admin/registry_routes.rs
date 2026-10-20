@@ -498,6 +498,13 @@ pub async fn put_capability_route(
     )
     .await?;
 
+    // #133, before the schema so the error carries `field: name`. New puts only: stored manifests are never re-validated.
+    if let Some(n) = body.get("name").and_then(|n| n.as_str()) {
+        let errs = validation::capability_name_errors(n);
+        if !errs.is_empty() {
+            return Err(AdminError::bad_request("invalid_name", errs.join("; ")).with_field("name"));
+        }
+    }
     let service_names = operator_service_names(&state.pool).await?;
     let manifest = validate_capability_manifest(
         &body,
@@ -549,6 +556,7 @@ pub async fn put_capability_route(
     }
     log_capability_put(&principal, &manifest, &outcome);
     let mut warnings = validation::identity_claims_warnings(manifest.identity_claims.as_ref());
+    warnings.extend(validation::endpoint_warnings(&manifest.endpoint));
     if let Some(svc_id) = svc_id {
         // The principal was created (or found) by the put itself; the default buckets are (re)ensured here (spec
         // §6.4): no bucket = unmetered. A failure is a 500 with the manifest stored, and an idempotent re-put repairs it.

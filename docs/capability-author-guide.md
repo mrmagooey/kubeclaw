@@ -938,6 +938,7 @@ Add a `workload` field to the manifest you `put` ([section 1](#1-declare-uses)):
 }
 ```
 
+- `name` is lowercase letters and digits in groups joined by single underscores (`^[a-z0-9]+(_[a-z0-9]+)*$`): no `__`, no leading or trailing `_`, at most 61 characters. The model sees your tools as `<name>__<tool>`, which must fit 64 characters, so `__` would make the split ambiguous. A `put` of a name that breaks a rule is refused with a `400` naming the field `name`; a manifest stored before these rules still works until you put it again.
 - `image` must be digest-pinned, but it is a provenance field only. KubeClaw stores and logs it and never checks it against
   the pod you actually run (PROJECT-STATE risk 211), so for an externally deployed capability it is informational.
 - `namespace` is a DNS-1123 label (at most 63 characters) and `service_account` a DNS-1123 subdomain (at most 253).
@@ -1142,6 +1143,7 @@ platform hands each call a short-lived token for THAT user's key. You never see 
 1. **Declare** operator service templates in your manifest: `"user_credentials": ["github", "jira"]`. A manifest may name at most
    sixteen distinct names (`kubeclaw-admin registry put` refuses more, and any name that is not a valid service name, with a `400`).
    Names are not looked up at registration: a template may be created later.
+   The limit is on DISTINCT names (repeats are ignored), and the manifest schema's looser outer bound of 64 entries is not the limit you will hit.
 2. **The operator** creates each template as a `per_user` service (`kubeclaw-admin service add <name> --url <https url> --auth bearer
    --per-user`) and grants `credential:<name>` to the users who may use it. **The user** keys it once, in a direct message:
    `/secret <name>` (and `/secret <name> <value>`).
@@ -1234,7 +1236,7 @@ systems for you. A capability that needs catalog-credentialed egress for its own
 ### TLS
 
 `http` is accepted for in-cluster endpoints, which means the 60-second identity token and the 35-second delegation token
-cross the cluster in the clear. For `https` the operator sets `KUBECLAW_CAPABILITY_CA_BUNDLE` (a PEM file path) on the
+cross the cluster in the clear. A `put` with an `http` endpoint succeeds but its response carries a `warnings` entry saying so. For `https` the operator sets `KUBECLAW_CAPABILITY_CA_BUNDLE` (a PEM file path) on the
 coordinator; hostname verification stays on, so your certificate must be valid for `<service>.<namespace>.svc.cluster.local`.
 The bundle is global: it adds roots for every capability.
 

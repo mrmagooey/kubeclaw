@@ -502,6 +502,43 @@ pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<S
     errs
 }
 
+/// #133: a capability name is joined to a tool name as `<name>__<tool>` (at most 64 characters), so a name may not contain
+/// `__`, start or end with `_`, or exceed 61 characters (leaving room for `__` and a one-character tool name). Checked on PUT
+/// only; stored manifests are never re-validated (R216). The charset itself is the schema's job.
+pub fn capability_name_errors(name: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if name.contains("__") {
+        errs.push(format!(
+            "capability name {name:?} must not contain \"__\" (it separates the name from the tool name)"
+        ));
+    }
+    if name.starts_with('_') || name.ends_with('_') {
+        errs.push(format!(
+            "capability name {name:?} must not start or end with \"_\""
+        ));
+    }
+    if name.len() > MAX_CAPABILITY_NAME_LEN {
+        errs.push(format!(
+            "capability name must be at most {MAX_CAPABILITY_NAME_LEN} characters so \"<name>__<tool>\" fits 64"
+        ));
+    }
+    errs
+}
+
+/// 64 (model tool-name limit) - 2 (`__`) - 1 (a one-character tool name).
+const MAX_CAPABILITY_NAME_LEN: usize = 61;
+
+/// #136: the identity and delegation tokens cross the network to a plain `http` endpoint unencrypted. Accepted (in-cluster
+/// plaintext is the documented default), but the put response says so. An unparsable URL is `endpoint_errors`' business.
+pub fn endpoint_warnings(endpoint: &str) -> Vec<String> {
+    match reqwest::Url::parse(endpoint) {
+        Ok(url) if url.scheme() == "http" => vec![
+            "endpoint uses plain http; the identity and delegation tokens travel unencrypted (use https, or a service mesh, unless the endpoint is in-cluster)".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// G6a SD8: a put never re-enables a principal; a `disabled` one (e.g. retired by an earlier capability delete) is
 /// reported in the put response so the operator knows the capability cannot exchange yet.
 pub fn workload_warnings(capability: &str, principal_status: Option<&str>) -> Vec<String> {
@@ -565,6 +602,66 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capability_name_errors_table() {
+        let long = |n: usize| "a".repeat(n);
+        let (l61, l62) = ("a".repeat(61), "a".repeat(62));
+        for ok in ["echo", "my_cap", "a1_b2_c3", "9lives", l61.as_str()] {
+            assert!(capability_name_errors(ok).is_empty(), "{ok}");
+        }
+        for bad in ["a__b", "_a", "a_", "a___b", l62.as_str()] {
+            assert_eq!(capability_name_errors(bad).len(), 1, "{bad}");
+        }
+        // Each rule names itself so the operator knows what to fix.
+        assert!(capability_name_errors("a__b")[0].contains("__"));
+        assert!(capability_name_errors("_a")[0].contains("start or end"));
+        assert!(capability_name_errors(&l62)[0].contains("61"));
+    }
+
+    #[test]
+    fn endpoint_warnings_flag_only_plain_http() {
+        let w = endpoint_warnings("http://cap.ns.svc.cluster.local:8080/mcp");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("http"), "{w:?}");
+        assert!(endpoint_warnings("https://cap.example/mcp").is_empty());
+        assert!(endpoint_warnings("nonsense").is_empty());
+    }
+
+    /// #134: the schema's `user_credentials` item pattern and `valid_service_name` must agree.
+    #[test]
+    fn user_credentials_schema_pattern_agrees_with_valid_service_name() {
+        use crate::secrets::service_spec::valid_service_name;
+        let (l63, l64) = ("a".repeat(63), "a".repeat(64));
+        let sample = [
+            "github",
+            "jira-2",
+            "0a",
+            "a",
+            "a-b-c",
+            "-a",
+            "a_b",
+            "A",
+            "aB",
+            "a.b",
+            "a b",
+            "",
+            "a-",
+            l63.as_str(),
+            l64.as_str(),
+        ];
+        for name in sample {
+            let doc = serde_json::json!({
+                "name": "c", "image": format!("ghcr.io/x@sha256:{}", "a".repeat(64)),
+                "endpoint": "http://c:8080/mcp", "credentials": [], "hooks": [],
+                "user_credentials": [name]
+            });
+            let schema_ok =
+                kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::ManifestCapability, &doc)
+                    .is_ok();
+            assert_eq!(schema_ok, valid_service_name(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn user_credentials_errors_count_distinct_names_and_check_each() {

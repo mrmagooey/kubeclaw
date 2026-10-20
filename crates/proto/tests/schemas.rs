@@ -1116,3 +1116,51 @@ fn user_credentials_must_be_an_array_of_strings_and_a_typo_is_refused() {
     )
     .is_err());
 }
+
+fn cap_named(name: &str) -> serde_json::Value {
+    json!({"name": name, "image": DIGEST_IMAGE, "endpoint": "http://c:8080/mcp",
+           "credentials": [], "hooks": []})
+}
+
+/// #133: names with `__`, a leading or trailing `_`, or over 61 characters are refused.
+#[test]
+fn capability_name_pattern_and_max_length() {
+    for ok in ["echo", "my_cap", "a1_b2", &"a".repeat(61)] {
+        assert!(
+            validate(SchemaKind::ManifestCapability, &cap_named(ok)).is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in ["a__b", "_a", "a_", "A", "a-b", "", &"a".repeat(62)] {
+        assert!(
+            validate(SchemaKind::ManifestCapability, &cap_named(bad)).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// #134: each `user_credentials` item follows the service-name pattern.
+#[test]
+fn user_credentials_items_follow_the_service_name_pattern() {
+    let with = |names: serde_json::Value| {
+        let mut m = cap_named("c");
+        m["user_credentials"] = names;
+        m
+    };
+    assert!(validate(
+        SchemaKind::ManifestCapability,
+        &with(json!(["github", "jira-2", "0a"]))
+    )
+    .is_ok());
+    for bad in ["-a", "a_b", "A", "a.b", ""] {
+        assert!(
+            validate(SchemaKind::ManifestCapability, &with(json!([bad]))).is_err(),
+            "{bad:?}"
+        );
+    }
+    // maxItems stays a loose outer bound of 64 (the code enforces 16 DISTINCT names).
+    let many: Vec<String> = (0..64).map(|i| format!("s{i}")).collect();
+    assert!(validate(SchemaKind::ManifestCapability, &with(json!(many))).is_ok());
+    let too_many: Vec<String> = (0..65).map(|i| format!("s{i}")).collect();
+    assert!(validate(SchemaKind::ManifestCapability, &with(json!(too_many))).is_err());
+}
