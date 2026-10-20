@@ -605,7 +605,6 @@ mod tests {
 
     #[test]
     fn capability_name_errors_table() {
-        let long = |n: usize| "a".repeat(n);
         let (l61, l62) = ("a".repeat(61), "a".repeat(62));
         for ok in ["echo", "my_cap", "a1_b2_c3", "9lives", l61.as_str()] {
             assert!(capability_name_errors(ok).is_empty(), "{ok}");

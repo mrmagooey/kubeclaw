@@ -791,6 +791,47 @@ async fn putting_a_capability_named_with_the_reserved_prefix_is_400_control_an_o
     assert_eq!(ok.status(), 201);
 }
 
+/// #136: the put response carries the plain-http endpoint warning; an https endpoint gets none. Mutation that must
+/// make this fail: drop the `endpoint_warnings` extend in the capability put route.
+#[tokio::test]
+async fn a_capability_put_with_an_http_endpoint_warns_and_an_https_one_does_not() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |name: &'static str, endpoint: &'static str| {
+        let mut m = capability_json(name, &[]);
+        m["endpoint"] = serde_json::json!(endpoint);
+        client
+            .put(format!("http://{addr}/admin/registry/capabilities/{name}"))
+            .bearer_auth(&token)
+            .json(&m)
+            .send()
+    };
+
+    let r = put("plain", "http://plain.caps.svc.cluster.local:8080/mcp")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        body["warnings"],
+        serde_json::json!(["endpoint uses plain http; the identity and delegation tokens travel unencrypted (use https, or a service mesh, unless the endpoint is in-cluster)"])
+    );
+
+    let r = put("tls", "https://tls.caps.svc.cluster.local:8443/mcp")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let text = r.text().await.unwrap();
+    assert!(
+        !text.contains("plain http"),
+        "an https endpoint draws no http warning: {text}"
+    );
+}
+
 /// R3, the catalog credential-id check applied to a capability manifest --
 /// the same `validation::unknown_credential_ids` call site as the tool
 /// credential-id test above, but `validate_capability_manifest`'s own call
