@@ -82,7 +82,8 @@ Design input (code map with file:line): scratchpad `triage/b-design-input.md`.
 
 - Each block carries `type`, `data`, `mimeType` (unchanged) plus `index` (position in the
   inbound's attachment list, 0-based), `sha256`, `size` (bytes), and `name` when the inbound
-  supplied one (omitted otherwise).
+  supplied one (omitted otherwise; two attachments with identical bytes both carry the
+  first name, since names are keyed by content hash).
 - `type` is derived explicitly: `image/*` → `image`, `audio/*` → `audio`; any other MIME is not
   sent to hooks (logged; unreachable with today's upload allow-list).
 - #132 hardening: the payload builder returns an error instead of `unwrap_or_default` for a
