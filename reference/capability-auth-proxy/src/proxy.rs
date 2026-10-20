@@ -508,6 +508,16 @@ mod tests {
             post_body(&h, &life, &format!("[{hook},{call}]")).await.0,
             403
         );
+        // Only the three lifecycle hooks, not any `kubeclaw/` name; a call naming no tool is refused too.
+        let other =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw/x"}}"#;
+        assert_eq!(post_body(&h, &life, other).await.0, 403, "kubeclaw/x");
+        let nameless = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#;
+        assert_eq!(
+            post_body(&h, &life, nameless).await.0,
+            403,
+            "no params.name"
+        );
         assert_eq!(
             up.received_requests().await.unwrap().len(),
             3 * 2 + 2 + 1 + 1,
