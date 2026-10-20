@@ -360,8 +360,8 @@ impl ConnectionRegistry {
 
     /// Live send of an end that is already stored (#155): to the originating session `target` when it is live and
     /// declared `acks` (#54), else to the most recent live `acks` session; deduplicated by `(turn_id, session)`.
-    /// `Buffered` means "stored, nothing sent now": the attach/promote redelivery or the resend
-    /// worker will send it. Never touches the in-memory `pending` queue.
+    /// `Buffered` means "stored, nothing sent now": the attach/promote redelivery or the resend worker will send it.
+    /// Never touches the in-memory `pending` queue.
     pub fn route_stored_end(
         &self,
         instance_id: &str,

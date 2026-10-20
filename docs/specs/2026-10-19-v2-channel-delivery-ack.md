@@ -114,8 +114,9 @@ DEFAULT false`.
   - database error: log at WARN and fall back to today's in-memory path (bounded at 256) for
     that end.
 - The live send of a stored end goes to the originating session when it is live and declared `acks`
-  (#54), else to the most recent live `acks` session; redelivery on attach/promote and resends after
-  backoff go to the most recent live `acks` session; never to a non-`acks` one.
+  (#54), else to the most recent live `acks` session; redelivery on attach/promote goes to the
+  attaching session, resends after backoff to the most recent live `acks` session; never to a
+  non-`acks` one.
 - A live send of a stored end that reaches a session counts as a send: the row's `attempts` and
   `next_resend_at` are advanced (by instance and turn), so the resend worker does not resend it
   before the first backoff.
