@@ -335,15 +335,14 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
-/// A9: one MCP content block per attachment, wrapped under an
-/// `"attachments"` key (a JSON-RPC `arguments` object, matching
-/// `on_turn_pre`'s own `{}` convention -- never a bare array). Pure: both
-/// inputs are already fully resolved by the caller.
-fn attachment_hook_payload(
+/// A9: one MCP content block per attachment, each paired with its MIME so `on_attachment` can filter per capability and
+/// wrap the survivors under an `"attachments"` key (a JSON-RPC `arguments` object, matching `on_turn_pre`'s own `{}`
+/// convention -- never a bare array). Pure: both inputs are already fully resolved by the caller.
+fn attachment_descriptors(
     owned: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
-) -> serde_json::Value {
-    let blocks: Vec<serde_json::Value> = owned
+) -> Vec<hooks::AttachmentDescriptor> {
+    owned
         .iter()
         .map(|b| {
             let kind = if b.mime.starts_with("image/") {
@@ -351,14 +350,16 @@ fn attachment_hook_payload(
             } else {
                 "audio"
             };
-            serde_json::json!({
-                "type": kind,
-                "data": resolved.get(&b.sha256).cloned().unwrap_or_default(),
-                "mimeType": b.mime,
-            })
+            hooks::AttachmentDescriptor {
+                mime: b.mime.clone(),
+                block: serde_json::json!({
+                    "type": kind,
+                    "data": resolved.get(&b.sha256).cloned().unwrap_or_default(),
+                    "mimeType": b.mime,
+                }),
+            }
         })
-        .collect();
-    serde_json::json!({ "attachments": blocks })
+        .collect()
 }
 
 /// (fix round 2) Converts `err` -- `append_user_message_with_attachments`'s
@@ -921,7 +922,7 @@ async fn capability_user_credentials(
     let mut declared: Vec<String> = capability.user_credentials.clone();
     declared.sort();
     declared.dedup(); // a duplicated name must not double-audit or double-resolve
-    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
     let mut denied: Vec<&str> = Vec::new();
     for id in &declared {
         match authorize_credential(deps.policy.as_ref(), ctx, id).await {
@@ -1547,9 +1548,9 @@ async fn run_turn_body(
     // this turn builds, by `splice_prompt` via `hook_mark` below.
     let mut injected_context = Vec::new();
     if !owned_blobs.is_empty() {
-        let payload = attachment_hook_payload(&owned_blobs, &resolved);
+        let descriptors = attachment_descriptors(&owned_blobs, &resolved);
         let attachment_injected =
-            hooks::run_hooks(deps, ctx, hooks::HookKind::OnAttachment, payload).await?;
+            hooks::injected_content(&hooks::run_attachment_hooks(deps, ctx, &descriptors).await?);
         // A10: `OnAttachment` fails closed (an `Err` above already
         // propagated via `?` on any registered-but-broken hook), so
         // reaching here with an audio attachment and NO injected content
@@ -1565,9 +1566,9 @@ async fn run_turn_body(
         }
         injected_context.extend(attachment_injected);
     }
-    injected_context.extend(
-        hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
-    );
+    injected_context.extend(hooks::injected_content(
+        &hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
+    ));
 
     // What this turn prompts with (spec §3/§7): the latest persisted
     // summary, if any, plus every message after it. Kept in memory and
@@ -1852,6 +1853,10 @@ fn refusal_reason(err: &anyhow::Error) -> Option<&'static str> {
 fn wire_error_text(err: &anyhow::Error) -> String {
     if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
         q.to_string()
+    } else if let Some(h) = err.downcast_ref::<hooks::HookFailed>() {
+        // #146: a fail-closed hook opted in to a user-visible message. Already sanitised and capped; the wire code
+        // stays `turn_error`. Third-party text: adapters must render it as plain text.
+        h.wire_text()
     } else if err.downcast_ref::<AnonymousQuotaDenied>().is_some() {
         // fu-11: same distinguishability rule as `QuotaExceeded` above,
         // for the anonymous fail-closed case specifically -- never a
@@ -2528,6 +2533,18 @@ mod wire_error_tests {
             wire_error_text(&err),
             "audio attachments need a transcription capability; none is enabled"
         );
+    }
+
+    #[test]
+    fn hook_failed_reaches_the_wire_as_capability_colon_message_only() {
+        let err: anyhow::Error = hooks::HookFailed::new(
+            "capability-echo".into(),
+            "file too big".into(),
+            "hook x on capability 'capability-echo' failed: isError".into(),
+        )
+        .into();
+        assert_eq!(wire_error_text(&err), "capability-echo: file too big");
+        assert!(!is_refusal(&err));
     }
 
     #[test]

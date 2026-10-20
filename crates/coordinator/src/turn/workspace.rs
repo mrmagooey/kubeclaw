@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 /// Builds the attachment list for a `needs_workspace: true` registry
 /// tool call from the turn's already-resolved `owned_blobs`/`resolved`
-/// (the SAME two values `attachment_hook_payload` already uses, A3 --
+/// (the SAME two values `attachment_descriptors` already uses, A3 --
 /// no second blob-store read). `Err` carries a plain, opaque message
 /// the model can relay as-is; it is never a truncation -- either the
 /// whole set fits under both caps, or none of it is sent.
