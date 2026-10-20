@@ -589,7 +589,6 @@ fn features_acks_defaults_to_false_and_survives_a_roundtrip() {
 
 #[test]
 fn ack_error_roundtrips_and_is_compatible_with_an_old_ack_in_both_directions() {
-    use prost::Message as _;
     let ack = Ack {
         turn_id: "t1".into(),
         native_message_id: "n1".into(),
@@ -615,4 +614,23 @@ fn ack_error_roundtrips_and_is_compatible_with_an_old_ack_in_both_directions() {
     .unwrap();
     assert_eq!(from_old.turn_id, "t2");
     assert!(from_old.error.is_none());
+}
+
+#[test]
+fn features_with_acks_decode_in_an_old_adapter_shape_ignoring_field_9() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldFeatures {
+        #[prost(bool, tag = "1")]
+        streaming: bool,
+        #[prost(bool, tag = "2")]
+        attachments: bool,
+    }
+    let new = Features {
+        streaming: true,
+        attachments: true,
+        acks: true,
+        ..Default::default()
+    };
+    let old = OldFeatures::decode(&new.encode_to_vec()[..]).unwrap();
+    assert!(old.streaming && old.attachments);
 }

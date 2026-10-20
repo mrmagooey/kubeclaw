@@ -32,11 +32,9 @@ pub enum EnqueueOutcome {
 const ROW_COLS: &str =
     "id, channel_instance_id, turn_id, conversation_ref, end_frame, attempts, enqueued_at";
 
-fn truncate_chars(s: &str, max: usize) -> &str {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
+/// Drops control characters (Postgres rejects NUL in text) and keeps at most `max` characters.
+fn clean(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 /// Stores `end_frame` iff the conversation still exists. Idempotent on `(instance, turn_id)`: a repeat is `Stored` and keeps
@@ -126,8 +124,8 @@ pub async fn fail(
     )
     .bind(instance)
     .bind(turn_id)
-    .bind(truncate_chars(code, MAX_FAILURE_CODE_CHARS))
-    .bind(truncate_chars(message, MAX_FAILURE_MESSAGE_CHARS))
+    .bind(clean(code, MAX_FAILURE_CODE_CHARS))
+    .bind(clean(message, MAX_FAILURE_MESSAGE_CHARS))
     .execute(db)
     .await?;
     Ok(res.rows_affected() == 1)

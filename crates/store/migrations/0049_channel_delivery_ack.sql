@@ -19,7 +19,8 @@ CREATE TABLE channel_outbound (
     failure_message     TEXT,
     enqueued_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     done_at             TIMESTAMPTZ,
-    UNIQUE (channel_instance_id, turn_id)
+    UNIQUE (channel_instance_id, turn_id),
+    CHECK (state <> 'pending' OR end_frame IS NOT NULL)
 );
 CREATE INDEX channel_outbound_pending_idx ON channel_outbound (channel_instance_id, id) WHERE state = 'pending';
 CREATE INDEX channel_outbound_resend_idx ON channel_outbound (next_resend_at) WHERE state = 'pending';

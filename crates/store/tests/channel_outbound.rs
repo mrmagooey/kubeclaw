@@ -132,6 +132,7 @@ async fn fail_stores_capped_values_nulls_the_frame_and_is_a_noop_when_not_pendin
     put(&pool, "chan-a", "t1").await;
     // Another instance's failure for the same turn id touches nothing.
     assert!(!fail(&pool, "chan-b", "t1", "c", "m").await.unwrap());
+    assert_eq!(state_of(&pool, "chan-a", "t1").await.unwrap().0, "pending");
     let code = "c".repeat(100);
     let msg = "é".repeat(600); // multibyte: a byte cut would split a char
     assert!(fail(&pool, "chan-a", "t1", &code, &msg).await.unwrap());
@@ -318,4 +319,74 @@ async fn rows_cascade_with_their_channel_instance() {
         .await
         .unwrap();
     assert!(state_of(&pool, "chan-a", "t1").await.is_none());
+}
+
+#[tokio::test]
+async fn fail_strips_nul_and_control_characters_before_storing() {
+    let (pool, _g) = setup().await;
+    put(&pool, "chan-a", "t1").await;
+    assert!(fail(&pool, "chan-a", "t1", "co\0de\n", "mess\0age\x07 ok")
+        .await
+        .unwrap());
+    let (c, m): (String, String) = sqlx::query_as(
+        "SELECT failure_code, failure_message FROM channel_outbound WHERE turn_id = 't1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((c.as_str(), m.as_str()), ("code", "message ok"));
+}
+
+#[tokio::test]
+async fn due_resends_orders_by_instance_then_id() {
+    let (pool, _g) = setup().await;
+    for (i, t) in [
+        ("chan-b", "b1"),
+        ("chan-a", "a1"),
+        ("chan-b", "b2"),
+        ("chan-a", "a2"),
+    ] {
+        put(&pool, i, t).await;
+    }
+    let got: Vec<_> = due_resends(&pool, Utc::now() + Duration::seconds(1), 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.turn_id)
+        .collect();
+    assert_eq!(got, ["a1", "a2", "b1", "b2"]);
+}
+
+#[tokio::test]
+async fn enqueue_blocks_behind_an_in_flight_erase_then_reports_no_conversation() {
+    let (pool, _g) = setup().await;
+    // An erase transaction past its conversation FOR UPDATE, not yet committed.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM conversation WHERE channel_instance_id = 'chan-a' AND conversation_ref = $1 FOR UPDATE")
+        .bind(REF)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let p = pool.clone();
+    let mut h = tokio::spawn(async move { put(&p, "chan-a", "late").await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut h)
+            .await
+            .is_err(),
+        "enqueue must wait for the erase"
+    );
+    sqlx::query("DELETE FROM channel_outbound WHERE channel_instance_id = 'chan-a'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM conversation WHERE channel_instance_id = 'chan-a' AND conversation_ref = $1",
+    )
+    .bind(REF)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(h.await.unwrap(), EnqueueOutcome::NoConversation);
+    assert!(state_of(&pool, "chan-a", "late").await.is_none());
 }
