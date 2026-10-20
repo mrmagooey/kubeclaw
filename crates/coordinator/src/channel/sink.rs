@@ -371,47 +371,34 @@ impl RegistryOutboundSink {
         })
     }
 
-    /// Spec §6.3 / R8: the ONE place declared Features decide what extras a channel receives. No recorded features ==
-    /// none declared (fail closed). An error end never carries rich content, whatever the caller passed (spec §6.3).
+    /// Builds the End with its rich content intact. An error end never carries rich content, whatever the caller passed
+    /// (spec §6.3). The declared `Features` gate (`apply_features`) is applied separately, at send time.
     fn shape_end(
         turn_id: &str,
         text: &str,
-        error: &Option<WireError>,
-        rich: &OutboundRich,
+        error: Option<WireError>,
+        rich: OutboundRich,
         parts: &EndParts,
-        features: Features,
     ) -> OutboundEnd {
         let rich = if error.is_some() {
             OutboundRich::default()
         } else {
-            rich.clone()
-        };
-        let (attachments, text) = match (rich.attachments.is_empty(), features.attachments) {
-            (true, _) => (vec![], text.to_string()),
-            (false, true) => (rich.attachments, text.to_string()),
-            (false, false) => (
-                vec![],
-                append_note(text, &no_attachments_note(rich.attachments.len())),
-            ),
-        };
-        let consulted_links = if features.consulted_links {
-            rich.consulted_links
-        } else {
-            vec![]
+            rich
         };
         OutboundEnd {
             turn_id: turn_id.to_string(),
-            text,
-            attachments,
-            error: error.clone(),
-            consulted_links,
+            text: text.to_string(),
+            attachments: rich.attachments,
+            error,
+            consulted_links: rich.consulted_links,
             inbound_consumed_secret: parts.consumed_secret,
             conversation_ref: parts.conversation_ref.clone(),
         }
     }
 
     /// The shared terminal step: releases the turn's binding, gates rich content by the declared `Features`, routes.
-    /// For an instance whose adapter declared `acks` the end is stored first (#155, spec §6).
+    /// For an instance whose adapter declared `acks` the end is stored first, with its rich content intact (#155,
+    /// spec §6); the gate is then applied by the registry per destination session.
     async fn finish(
         &self,
         turn_id: &str,
@@ -428,20 +415,15 @@ impl RegistryOutboundSink {
                 .features_for(instance_id, parts.target)
                 .unwrap_or_default()
         };
+        let end = Self::shape_end(turn_id, text, error, rich, &parts);
         let store_in = self
             .pool
             .get()
             .filter(|_| self.registry.instance_acks(instance_id));
         let Some(pool) = store_in else {
-            let end = Self::shape_end(turn_id, text, &error, &rich, &parts, pinned_features());
+            let end = apply_features(end, &pinned_features());
             return self.registry.route_end_to(instance_id, end, parts.target);
         };
-        // The stored frame is shaped for the instance's `acks` sessions: the originating pin plays no part.
-        let features = self
-            .registry
-            .stored_end_features(instance_id)
-            .unwrap_or_default();
-        let end = Self::shape_end(turn_id, text, &error, &rich, &parts, features);
         let frame = end.encode_to_vec();
         match kubeclaw_store::channel_outbound::enqueue(
             pool,
@@ -452,11 +434,26 @@ impl RegistryOutboundSink {
         )
         .await
         {
-            Ok(EnqueueOutcome::Stored) => self.registry.route_stored_end(instance_id, end),
+            Ok(EnqueueOutcome::Stored) => {
+                let outcome = self.registry.route_stored_end(instance_id, end);
+                if outcome == RouteOutcome::Delivered {
+                    // A live send counts as a send: back the resend worker off from it.
+                    if let Err(e) = kubeclaw_store::channel_outbound::mark_sent_by_turn(
+                        pool,
+                        instance_id,
+                        turn_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, instance_id, turn_id, "recording a live end send failed");
+                    }
+                }
+                outcome
+            }
             Ok(EnqueueOutcome::NoConversation) => {
                 // Not durable by design (refusal, duplicate or auth-refusal end for a conversation that was never
                 // created, or an erased one): live to the originating session if any, else dropped.
-                let end = Self::shape_end(turn_id, text, &error, &rich, &parts, pinned_features());
+                let end = apply_features(end, &pinned_features());
                 let outcome = self
                     .registry
                     .route_end_unbuffered_to(instance_id, end, parts.target);
@@ -471,11 +468,26 @@ impl RegistryOutboundSink {
             }
             Err(e) => {
                 tracing::warn!(error = %e, instance_id, turn_id, "storing a channel end failed; using the in-memory path");
-                let end = Self::shape_end(turn_id, text, &error, &rich, &parts, pinned_features());
+                let end = apply_features(end, &pinned_features());
                 self.registry.route_end_to(instance_id, end, parts.target)
             }
         }
     }
+}
+
+/// Spec §6.3 / R8: the ONE place declared Features decide what extras a channel receives. No recorded features == none
+/// declared (fail closed). Attachments the session cannot take become a note appended to the text; links are dropped
+/// unless `consulted_links` was declared.
+pub(super) fn apply_features(mut end: OutboundEnd, features: &Features) -> OutboundEnd {
+    if !end.attachments.is_empty() && !features.attachments {
+        let note = no_attachments_note(end.attachments.len());
+        end.attachments.clear();
+        end.text = append_note(&end.text, &note);
+    }
+    if !features.consulted_links {
+        end.consulted_links.clear();
+    }
+    end
 }
 
 /// The note alone when there is no text, else the text, a blank line, the note.

@@ -509,7 +509,7 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
             MetadataValue::try_from("the-real-credential").unwrap(),
         );
         let _resp = client.session(req).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_sessions(&registry, "chan-cred", 1).await;
         assert_eq!(
             registry.route_end(
                 "chan-cred",

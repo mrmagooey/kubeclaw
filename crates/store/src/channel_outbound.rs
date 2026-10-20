@@ -96,6 +96,25 @@ pub async fn mark_sent(db: impl PgExecutor<'_>, id: i64) -> anyhow::Result<bool>
     Ok(res.rows_affected() == 1)
 }
 
+/// `mark_sent` addressed by `(instance, turn_id)`, for a live send that has no row id. `true` iff THIS instance's row was
+/// still pending (a racing ack that already deleted it makes this a no-op).
+pub async fn mark_sent_by_turn(
+    db: impl PgExecutor<'_>,
+    instance: &str,
+    turn_id: &str,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE channel_outbound SET attempts = attempts + 1, \
+             next_resend_at = now() + LEAST(30 * (1 << LEAST(attempts, 7)), 3600) * interval '1 second' \
+         WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending'",
+    )
+    .bind(instance)
+    .bind(turn_id)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// The adapter rendered the end: delete the row (no reply text is kept). `true` iff THIS instance's pending row existed.
 pub async fn ack(db: impl PgExecutor<'_>, instance: &str, turn_id: &str) -> anyhow::Result<bool> {
     let res = sqlx::query(

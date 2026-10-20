@@ -390,3 +390,55 @@ async fn enqueue_blocks_behind_an_in_flight_erase_then_reports_no_conversation()
     assert_eq!(h.await.unwrap(), EnqueueOutcome::NoConversation);
     assert!(state_of(&pool, "chan-a", "late").await.is_none());
 }
+
+#[tokio::test]
+async fn mark_sent_by_turn_advances_attempts_and_backoff_and_is_a_noop_once_acked() {
+    let (pool, _g) = setup().await;
+    put(&pool, "chan-a", "t1").await;
+    put(&pool, "chan-b", "t1").await;
+    assert!(
+        kubeclaw_store::channel_outbound::mark_sent_by_turn(&pool, "chan-a", "t1")
+            .await
+            .unwrap()
+    );
+    let rows = pending_for_instance(&pool, "chan-a", 10).await.unwrap();
+    assert_eq!(rows[0].attempts, 1);
+    assert!(
+        due_resends(&pool, Utc::now(), 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.channel_instance_id != "chan-a"),
+        "no longer due: the backoff is in the future"
+    );
+    assert_eq!(
+        pending_for_instance(&pool, "chan-b", 10).await.unwrap()[0].attempts,
+        0,
+        "another instance's row with the same turn id is untouched"
+    );
+    assert!(ack(&pool, "chan-a", "t1").await.unwrap());
+    assert!(
+        !kubeclaw_store::channel_outbound::mark_sent_by_turn(&pool, "chan-a", "t1")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn set_acks_returning_previous_reports_the_old_value_in_the_same_statement() {
+    let (pool, _g) = setup().await;
+    use kubeclaw_store::registry::set_acks_returning_previous as swap;
+    assert_eq!(swap(&pool, "chan-a", true).await.unwrap(), Some(false));
+    assert_eq!(swap(&pool, "chan-a", true).await.unwrap(), Some(true));
+    assert_eq!(swap(&pool, "chan-a", false).await.unwrap(), Some(true));
+    assert_eq!(swap(&pool, "missing", true).await.unwrap(), None);
+    assert_eq!(
+        load_acks_flags(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, a)| *a)
+            .count(),
+        0
+    );
+}

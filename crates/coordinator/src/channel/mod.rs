@@ -522,7 +522,8 @@ fn build_registered(
 }
 
 /// #155: stores the `acks` value this Register declared (latest wins) and updates the in-memory copy. Flipping true to
-/// false expires the instance's pending stored ends, which are never sent to a non-`acks` session. `false` = the flag
+/// false expires the instance's pending stored ends (never sent to a non-`acks` session) unless an `acks` session is still
+/// live. `false` = the flag
 /// could not be stored and the session must not attach.
 async fn record_acks(
     pool: &sqlx::PgPool,
@@ -530,13 +531,29 @@ async fn record_acks(
     instance_id: &str,
     declared: bool,
 ) -> bool {
-    if let Err(e) = kubeclaw_store::registry::set_acks(pool, instance_id, declared).await {
-        tracing::error!(error = %e, instance_id, "recording the declared acks flag failed");
-        return false;
+    // The previous value comes from the database (the same statement that writes the new one), not the cache.
+    let previous =
+        match kubeclaw_store::registry::set_acks_returning_previous(pool, instance_id, declared).await
+        {
+            Ok(previous) => previous,
+            Err(e) => {
+                tracing::error!(error = %e, instance_id, "recording the declared acks flag failed");
+                return false;
+            }
+        };
+    if previous.is_none() {
+        tracing::debug!(instance_id, "acks flag not recorded: no such channel instance row");
     }
-    let previous = registry.set_instance_acks(instance_id, declared);
-    // An unknown previous value (cache not loaded) is treated as possibly true: expiring nothing is cheap.
-    if !declared && previous != Some(false) {
+    registry.set_instance_acks(instance_id, declared);
+    if !declared && previous == Some(true) {
+        if registry.has_acks_session(instance_id) {
+            // Rolling upgrade: an old replica reconnecting must not discard rows a new replica will deliver.
+            tracing::info!(
+                instance_id,
+                "adapter registered without acks while an acks session is live: keeping its stored ends"
+            );
+            return true;
+        }
         match kubeclaw_store::channel_outbound::expire_instance(pool, instance_id).await {
             Ok(0) => {}
             Ok(n) => tracing::warn!(

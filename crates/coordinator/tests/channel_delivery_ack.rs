@@ -461,36 +461,147 @@ async fn redelivery_sends_in_id_order_stops_at_a_full_channel_and_resumes_past_w
     );
 }
 
+fn rich_with_attachment() -> OutboundRich {
+    OutboundRich {
+        attachments: vec![kubeclaw_proto::channel::AttachmentRef {
+            uri: format!("blob:sha256:{}", "a".repeat(64)),
+            mime: "image/png".into(),
+            size: 3,
+            sha256: "a".repeat(64),
+            ..Default::default()
+        }],
+        consulted_links: vec![kubeclaw_proto::channel::Link {
+            uri: "https://example.test".into(),
+            title: "t".into(),
+        }],
+    }
+}
+
+async fn finish_with_rich(w: &World, turn: &str) -> RouteOutcome {
+    w.sink.bind_turn(turn, "chan-a");
+    w.sink.send_start(turn, REF).await.unwrap();
+    w.sink
+        .send_end(turn, "body", None, rich_with_attachment())
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn a_stored_end_goes_out_with_the_acks_sessions_features() {
+async fn an_end_stored_with_no_session_keeps_its_rich_content_and_is_gated_by_the_attaching_session(
+) {
     let w = world().await;
+    assert_eq!(finish_with_rich(&w, "t1").await, RouteOutcome::Buffered);
+    let stored = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
+    let stored = OutboundEnd::decode(stored[0].end_frame.as_slice()).unwrap();
+    assert_eq!(
+        stored.attachments.len(),
+        1,
+        "stored whole, not gated by default features"
+    );
+    assert_eq!(stored.consulted_links.len(), 1);
+    // A session declaring attachments and links receives it whole.
     let (_t, _id, mut rx) = attach(
         &w.registry,
         "chan-a",
         Features {
+            attachments: true,
             consulted_links: true,
             ..acking()
         },
         8,
     );
-    let rich = OutboundRich {
-        attachments: vec![],
-        consulted_links: vec![kubeclaw_proto::channel::Link {
-            uri: "https://example.test".into(),
-            title: "t".into(),
-        }],
-    };
-    w.sink.bind_turn("t1", "chan-a");
-    w.sink.send_start("t1", REF).await.unwrap();
-    w.sink.send_end("t1", "x", None, rich).await.unwrap();
-    let ends = drain_ends(&mut rx);
-    assert_eq!(ends[0].consulted_links.len(), 1);
-    let rows = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
-    let stored = OutboundEnd::decode(rows[0].end_frame.as_slice()).unwrap();
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10).await.unwrap()[0].attempts == 1
+    })
+    .await;
+    let got = drain_ends(&mut rx);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].attachments.len(), 1);
+    assert_eq!(got[0].consulted_links.len(), 1);
+    assert_eq!(got[0].text, "body");
+}
+
+#[tokio::test]
+async fn the_same_stored_end_goes_to_a_session_without_attachments_as_a_note() {
+    let w = world().await;
+    assert_eq!(finish_with_rich(&w, "t1").await, RouteOutcome::Buffered);
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-a", acking(), 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10).await.unwrap()[0].attempts == 1
+    })
+    .await;
+    let got = drain_ends(&mut rx);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].attachments.is_empty() && got[0].consulted_links.is_empty());
+    assert!(
+        got[0].text.starts_with("body\n\n"),
+        "note appended: {:?}",
+        got[0].text
+    );
+    // The row still holds the whole end for a later, richer session.
+    let stored = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
     assert_eq!(
-        stored.consulted_links.len(),
+        OutboundEnd::decode(stored[0].end_frame.as_slice())
+            .unwrap()
+            .attachments
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_live_send_counts_as_a_send_attempts_one_and_the_resend_is_backed_off() {
+    let w = world().await;
+    let (_t, _id, mut rx) = attach(&w.registry, "chan-a", acking(), 8);
+    assert_eq!(
+        finish_turn(&w.sink, "chan-a", "t1", REF, "x").await,
+        RouteOutcome::Delivered
+    );
+    assert_eq!(drain_ends(&mut rx).len(), 1);
+    let rows = pending_for_instance(&w.pool, "chan-a", 10).await.unwrap();
+    assert_eq!(rows[0].attempts, 1);
+    let due = kubeclaw_store::channel_outbound::due_resends(&w.pool, chrono::Utc::now(), 10)
+        .await
+        .unwrap();
+    assert!(
+        due.is_empty(),
+        "next_resend_at is in the future after a live send"
+    );
+    // A racing ack that already deleted the row makes the bookkeeping a no-op.
+    assert!(
+        kubeclaw_store::channel_outbound::ack(&w.pool, "chan-a", "t1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !kubeclaw_store::channel_outbound::mark_sent_by_turn(&w.pool, "chan-a", "t1")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_end_sent_live_to_a_session_that_dropped_unacked_is_redelivered_once_to_the_next_acks_session(
+) {
+    let w = world().await;
+    let (t1, _id, mut rx1) = attach(&w.registry, "chan-a", acking(), 8);
+    assert_eq!(
+        finish_turn(&w.sink, "chan-a", "t1", REF, "x").await,
+        RouteOutcome::Delivered
+    );
+    assert_eq!(drain_ends(&mut rx1).len(), 1);
+    w.registry.disconnect("chan-a", &t1);
+    drop(rx1);
+    let (_t2, _id2, mut rx2) = attach(&w.registry, "chan-a", acking(), 8);
+    wait_for("redelivery", || async {
+        pending_for_instance(&w.pool, "chan-a", 10).await.unwrap()[0].attempts == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        drain_ends(&mut rx2).len(),
         1,
-        "the stored frame is exactly what was sent"
+        "exactly once to the new session"
     );
 }
 
@@ -753,4 +864,52 @@ async fn a_real_turn_on_an_acks_session_is_stored_and_delivered_once() {
             .is_err(),
         "no second copy"
     );
+}
+
+#[tokio::test]
+async fn a_plain_register_while_an_acks_session_is_live_keeps_the_stored_rows() {
+    let s = spawn(FakeLlm::scripted(vec![])).await;
+    load_or_create_conversation(&s.pool, "chan-a", REF)
+        .await
+        .unwrap();
+    let (_tx_new, _stream_new, _r) = connect(&s, acking()).await;
+    let end = OutboundEnd {
+        turn_id: "keep".into(),
+        conversation_ref: REF.into(),
+        ..Default::default()
+    };
+    enqueue(&s.pool, "chan-a", "keep", REF, &end.encode_to_vec())
+        .await
+        .unwrap();
+    // An old replica reconnects without acks: latest Register wins for the flag, but the live acks session still owns the row.
+    let (_tx_old, _stream_old, _r) = connect(&s, plain()).await;
+    assert!(!acks_column(&s.pool).await);
+    let rows = pending_for_instance(&s.pool, "chan-a", 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "not expired while an acks session is live");
+}
+
+#[tokio::test]
+async fn the_previous_flag_comes_from_the_database_not_the_cache() {
+    let s = spawn(FakeLlm::scripted(vec![])).await;
+    load_or_create_conversation(&s.pool, "chan-a", REF)
+        .await
+        .unwrap();
+    // The column says true (e.g. written by a previous process) but this process's cache never heard of it.
+    kubeclaw_store::registry::set_acks(&s.pool, "chan-a", true)
+        .await
+        .unwrap();
+    assert!(!s.registry.instance_acks("chan-a"));
+    let end = OutboundEnd {
+        turn_id: "old".into(),
+        conversation_ref: REF.into(),
+        ..Default::default()
+    };
+    enqueue(&s.pool, "chan-a", "old", REF, &end.encode_to_vec())
+        .await
+        .unwrap();
+    let (_tx, _stream, _r) = connect(&s, plain()).await;
+    assert!(pending_for_instance(&s.pool, "chan-a", 10)
+        .await
+        .unwrap()
+        .is_empty());
 }

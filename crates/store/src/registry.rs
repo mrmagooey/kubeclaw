@@ -1292,6 +1292,23 @@ pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<
     Ok(true)
 }
 
+/// `set_acks` that also returns the value the column held before the write (`None`: no such instance), read and
+/// replaced in one statement so concurrent Registers each see the other's value.
+pub async fn set_acks_returning_previous(
+    db: impl sqlx::PgExecutor<'_>,
+    instance: &str,
+    acks: bool,
+) -> anyhow::Result<Option<bool>> {
+    Ok(sqlx::query_scalar(
+        "WITH old AS (SELECT acks FROM channel_instance WHERE id = $1 FOR UPDATE) \
+         UPDATE channel_instance SET acks = $2 FROM old WHERE id = $1 RETURNING old.acks",
+    )
+    .bind(instance)
+    .bind(acks)
+    .fetch_optional(db)
+    .await?)
+}
+
 /// #155: records the `Features.acks` the instance's latest Register declared. `true` iff the instance exists.
 pub async fn set_acks(
     db: impl sqlx::PgExecutor<'_>,

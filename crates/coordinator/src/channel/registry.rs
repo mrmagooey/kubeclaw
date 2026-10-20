@@ -122,6 +122,9 @@ struct InstanceState {
     features: Features,
     pending: VecDeque<Pending>,
     delivered: HashSet<MsgKey>,
+    /// #155: stored ends already sent, keyed by `(turn_id, session)`, so a NEW session gets an end that an earlier,
+    /// now-gone session was sent but never acked.
+    stored_sent: HashSet<(String, SessionId)>,
 }
 
 impl InstanceState {
@@ -146,6 +149,7 @@ impl InstanceState {
             features,
             pending: VecDeque::new(),
             delivered: HashSet::new(),
+            stored_sent: HashSet::new(),
         }
     }
 }
@@ -264,18 +268,6 @@ impl ConnectionRegistry {
             })
     }
 
-    /// The features a stored end is shaped for: the most recent live `acks` session's, else the last features the
-    /// instance declared. `None` for an instance this process has never seen attach.
-    pub fn stored_end_features(&self, instance_id: &str) -> Option<Features> {
-        let instances = self.instances.lock().unwrap();
-        let state = instances.get(instance_id)?;
-        Some(
-            Self::acks_dest(state, None)
-                .map(|s| s.features)
-                .unwrap_or(state.features),
-        )
-    }
-
     /// The live `acks` session a stored end goes to: `session` when named (it must be live and have declared `acks`),
     /// else the most recently attached one. The originating-session pin plays no part (#155).
     fn acks_dest(state: &InstanceState, session: Option<SessionId>) -> Option<&LiveSession> {
@@ -304,24 +296,27 @@ impl ConnectionRegistry {
         bypass_delivered: bool,
         fire_redelivered: bool,
     ) -> StoredSend {
-        let key: MsgKey = (end.turn_id.clone(), END_KIND);
         let mut instances = self.instances.lock().unwrap();
         let Some(state) = instances.get_mut(instance_id) else {
             return StoredSend::UnknownInstance;
         };
-        if !bypass_delivered && state.delivered.contains(&key) {
-            return StoredSend::Deduped;
-        }
-        let Some(sender) = Self::acks_dest(state, session).map(|s| s.sender.clone()) else {
+        let Some(dest) = Self::acks_dest(state, session) else {
             return StoredSend::NoAcksSession;
         };
+        let (dest_id, sender, features) = (dest.id, dest.sender.clone(), dest.features);
+        let key = (end.turn_id.clone(), dest_id);
+        if !bypass_delivered && state.stored_sent.contains(&key) {
+            return StoredSend::Deduped;
+        }
+        // The stored end keeps its rich content; the destination's declared features gate it here, at send time.
+        let end = super::sink::apply_features(end, &features);
         let msg = CoordinatorMsg {
             payload: Some(CoordinatorPayload::OutboundEnd(end)),
         };
         match sender.try_send(Ok(msg)) {
             Ok(()) => {
                 let turn_id = key.0.clone();
-                state.delivered.insert(key);
+                state.stored_sent.insert(key);
                 if fire_redelivered {
                     if let Some(hook) = self.on_redelivered.lock().unwrap().as_ref() {
                         hook(&turn_id);
@@ -2427,23 +2422,70 @@ mod acks_tests {
         assert_eq!(r.set_instance_acks("new", true), None);
     }
 
+    fn end_with_attachment(t: &str) -> OutboundEnd {
+        OutboundEnd {
+            turn_id: t.into(),
+            text: "see attached".into(),
+            attachments: vec![kubeclaw_proto::channel::AttachmentRef {
+                uri: "blob:x".into(),
+                mime: "image/png".into(),
+                ..Default::default()
+            }],
+            consulted_links: vec![kubeclaw_proto::channel::Link {
+                uri: "https://e.test".into(),
+                title: "t".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn only_end(rx: &mut mpsc::Receiver<Reply>) -> OutboundEnd {
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::OutboundEnd(e)) => e,
+            other => panic!("expected OutboundEnd, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn stored_ends_are_shaped_for_the_acks_sessions_features() {
+    fn a_stored_end_is_gated_by_the_destination_sessions_declared_features_at_send_time() {
         let r = ConnectionRegistry::new();
-        assert!(r.stored_end_features("chan").is_none());
-        let (tx_a, _rx_a) = mpsc::channel(4);
-        r.attach_session(
-            "chan".into(),
-            Features {
-                attachments: true,
-                ..acking()
-            },
-            tx_a,
-            "h".into(),
-        );
-        let (tx_p, _rx_p) = mpsc::channel(4);
-        r.attach_session("chan".into(), plain(), tx_p, "h".into());
-        assert!(r.stored_end_features("chan").unwrap().attachments);
+        let (tx_no, mut rx_no) = mpsc::channel(4);
+        let (_t, no) = r.attach_session("chan".into(), acking(), tx_no, "h".into());
+        let sent = r.redeliver_stored_end("chan", no, end_with_attachment("t1"));
+        assert_eq!(sent, StoredSend::Sent);
+        let got = only_end(&mut rx_no);
+        assert!(got.attachments.is_empty() && got.consulted_links.is_empty());
+        assert!(got.text.starts_with("see attached\n\n"), "the note is appended: {:?}", got.text);
+        // The same stored end to a session that declared attachments and links goes out whole.
+        let (tx_yes, mut rx_yes) = mpsc::channel(4);
+        let full = Features {
+            attachments: true,
+            consulted_links: true,
+            ..acking()
+        };
+        let (_t2, yes) = r.attach_session("chan".into(), full, tx_yes, "h".into());
+        assert_eq!(r.redeliver_stored_end("chan", yes, end_with_attachment("t1")), StoredSend::Sent);
+        let got = only_end(&mut rx_yes);
+        assert_eq!(got.attachments.len(), 1);
+        assert_eq!(got.consulted_links.len(), 1);
+        assert_eq!(got.text, "see attached");
+    }
+
+    #[test]
+    fn a_stored_end_sent_to_a_gone_session_is_sent_again_to_a_new_one_but_not_twice_to_the_same() {
+        let r = ConnectionRegistry::new();
+        let (tx1, rx1) = mpsc::channel(4);
+        let (t1, s1) = r.attach_session("chan".into(), acking(), tx1, "h".into());
+        assert_eq!(r.route_stored_end("chan", end("t1")), RouteOutcome::Delivered);
+        assert_eq!(r.redeliver_stored_end("chan", s1, end("t1")), StoredSend::Deduped);
+        r.disconnect("chan", &t1);
+        drop(rx1);
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let (_t2, s2) = r.attach_session("chan".into(), acking(), tx2, "h".into());
+        assert_eq!(r.redeliver_stored_end("chan", s2, end("t1")), StoredSend::Sent);
+        assert_eq!(r.redeliver_stored_end("chan", s2, end("t1")), StoredSend::Deduped);
+        assert_eq!(end_turn(rx2.try_recv().unwrap()), "t1");
+        assert!(rx2.try_recv().is_err());
     }
 
     #[test]
