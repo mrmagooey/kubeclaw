@@ -1,4 +1,4 @@
-//! The suite's own `/keys` endpoint (broker shape) and the tokens it signs.
+//! The suite's own `/keys` and `/keys.jwks` endpoints (broker shapes) and the tokens it signs.
 use axum::{extract::State, routing::get, Json, Router};
 use base64::Engine;
 use kubeclaw_broker::{KeyRing, VerifyingKeyRing};
@@ -11,12 +11,23 @@ pub type SharedRing = Arc<Mutex<KeyRing>>;
 pub const PRINCIPAL: &str = "00000000-0000-4000-8000-000000000109";
 const TTL: Duration = Duration::from_secs(120);
 
-/// Serves `GET /keys` (the verifying half of `ring`) on `listener` until dropped.
+/// Serves `GET /keys` and `GET /keys.jwks` (the verifying half of `ring`, in the broker's two shapes) on `listener` until dropped.
 pub async fn serve_keys(listener: tokio::net::TcpListener, ring: SharedRing) {
     async fn keys(State(r): State<SharedRing>) -> Json<VerifyingKeyRing> {
         Json(r.lock().unwrap_or_else(|e| e.into_inner()).verifying_only())
     }
-    let app = Router::new().route("/keys", get(keys)).with_state(ring);
+    async fn jwks(State(r): State<SharedRing>) -> Json<serde_json::Value> {
+        Json(
+            r.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .verifying_only()
+                .to_jwks(),
+        )
+    }
+    let app = Router::new()
+        .route("/keys", get(keys))
+        .route("/keys.jwks", get(jwks))
+        .with_state(ring);
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("conformance /keys server stopped: {e}");
     }
@@ -43,11 +54,19 @@ pub fn short_lived_token(ring: &SharedRing, audience: &str) -> anyhow::Result<St
     mint(ring, audience, Duration::from_secs(1))
 }
 
-/// Validly signed, but `typ=broker`, so an identity verifier must refuse it.
-pub fn broker_typ_token(ring: &SharedRing) -> anyhow::Result<String> {
+/// Validly signed, identity-shaped, with the RIGHT `aud`, but `typ` is `typ` (broker or tunnel): only a
+/// verifier that checks `typ` can refuse it.
+pub fn wrong_typ_token(ring: &SharedRing, audience: &str, typ: &str) -> anyhow::Result<String> {
     ring.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .mint("conformance", PRINCIPAL, &[], TTL)
+        .mint_identity_with_other_typ(typ, PRINCIPAL, audience, TTL)
+}
+
+/// The coordinator's lifecycle-delivery identity (`purpose = "lifecycle"`).
+pub fn lifecycle_token(ring: &SharedRing, audience: &str) -> anyhow::Result<String> {
+    ring.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mint_lifecycle_identity(audience, TTL)
 }
 
 /// Claims the served kid but is signed by an unrelated key.
@@ -133,14 +152,56 @@ mod tests {
     }
 
     #[test]
-    fn broker_typ_token_rejected_as_identity() {
+    fn wrong_typ_token_has_the_right_aud_and_is_refused_for_typ_alone() {
         let r = ring();
         let vk = r.lock().unwrap().verifying_only();
-        let t = broker_typ_token(&r).unwrap();
-        // Signature is valid for the broker's own verifier...
-        r.lock().unwrap().verify(&t).unwrap();
-        // ...but it is not an identity token.
-        assert!(vk.verify_identity(&t, "echo").is_err());
+        for typ in ["broker", "tunnel"] {
+            let t = wrong_typ_token(&r, "echo", typ).unwrap();
+            let err = vk.verify_identity(&t, "echo").unwrap_err().to_string();
+            assert!(
+                err.contains("typ"),
+                "{typ}: refused for typ, not aud: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_token_verifies_with_lifecycle_purpose() {
+        let r = ring();
+        let vk = r.lock().unwrap().verifying_only();
+        let c = vk
+            .verify_identity(&lifecycle_token(&r, "echo").unwrap(), "echo")
+            .unwrap();
+        assert_eq!(c.purpose.as_deref(), Some("lifecycle"));
+    }
+
+    #[tokio::test]
+    async fn jwks_served_with_the_same_keys_including_after_rotation() {
+        let r = ring();
+        let base = serve(&r).await;
+        rotate(&r, "conformance-2");
+        let jwks: serde_json::Value = reqwest::get(format!("{base}.jwks"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (raw, _) = fetch(&base).await;
+        let keys = jwks["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "{jwks}");
+        for k in keys {
+            let kid = k["kid"].as_str().unwrap();
+            assert_eq!(k["x"], raw["verifying_keys"][kid]);
+            assert_eq!(
+                (
+                    k["kty"].as_str(),
+                    k["crv"].as_str(),
+                    k["use"].as_str(),
+                    k["alg"].as_str()
+                ),
+                (Some("OKP"), Some("Ed25519"), Some("sig"), Some("EdDSA"))
+            );
+        }
     }
 
     #[test]

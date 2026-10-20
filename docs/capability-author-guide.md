@@ -1422,7 +1422,7 @@ kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-ca
 
 `--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`.
 
-**Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` on `--keys-bind`
+**Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` and `GET /keys.jwks` on `--keys-bind`
 (default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
 (the suite prints the line), then run the suite; it polls `--url` for up to `--wait-secs` (default 60) until your capability
 answers.
@@ -1449,11 +1449,25 @@ qualified-name pattern and the `inputSchema` check.
 | C7 | forged token (5b) | a token signed by a key not in `/keys` (same kid) is rejected |
 | C8 | wrong audience (5b) | a validly signed token for another audience is rejected |
 | C9 | expired token (5b) | a validly signed token whose `exp` has passed is rejected; the coordinator allows no clock-skew leeway, so do not add any |
-| C10 | wrong token type (5b) | a validly signed non-identity (broker) token is rejected; this token carries no `aud` |
+| C10 | wrong token type (5b) | a validly signed broker-typ token and tunnel-typ token, both with the correct `aud`, are rejected; only a `typ` check can refuse them |
 | C11 | probe token (health) | the health-probe identity (`sub` `kubeclaw-probe`) is accepted for initialize and tools/list |
 | C12 | key rotation (5b) | after the suite rotates to a new kid, a token from the new key is accepted (you refresh on an unknown kid); up to 3 attempts 1 s apart, to allow for your refresh cooldown; SKIP in `--signing-key-file` mode |
 | C13 | session close (5i) | if you issued `Mcp-Session-Id`, `DELETE` answers 200, 202, 204, 404 or 405; SKIP if you issue none |
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
+| C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
+| C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
+
+C15 and C16 test the purpose fence. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
+platform stops a probe or lifecycle token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
+
+```rust
+// `claims` came from verify_identity (section 5b). Hook tools are the exception, see 5m.
+if matches!(claims.purpose.as_deref(), Some("probe") | Some("lifecycle")) && !is_lifecycle_hook(tool) {
+    return jsonrpc_error(id, "this token may not call tools"); // or HTTP 403
+}
+```
+
+The suite also serves `GET /keys.jwks` (the same keys as a JWK Set, see section 5b) next to `/keys`, so a capability that uses a JOSE library can be tested too.
 
 **Compatibility.** The tag `vX.Y.Z` is the version of the manifest schema, the identity and delegation token claims, the reserved hook set and the
 conformance suite. There is no version field in the manifest. While the version is `0.x`, additive changes (a new optional manifest field, a new claim, a new

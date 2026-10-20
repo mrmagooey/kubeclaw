@@ -1,4 +1,5 @@
-//! The auth checks are a real guard: a server that accepts any bearer must fail C6-C10.
+//! The auth checks are a real guard: a server that accepts any bearer must fail C6-C10 and the purpose-fence
+//! checks C15-C16 (it runs the named tool for a probe and a lifecycle token).
 mod common;
 
 use common::*;
@@ -31,7 +32,7 @@ async fn any_token_server_fails_the_auth_checks() {
         audience: "echo".into(),
         ring: new_ring(),
         keys_listener: Some(keys),
-        tool: None,
+        tool: Some(("echo".into(), serde_json::json!({}))),
         wait: Duration::from_secs(10),
     })
     .await;
@@ -39,7 +40,7 @@ async fn any_token_server_fails_the_auth_checks() {
     println!("{rendered}");
     assert_eq!(report.exit_code(), 1, "{rendered}");
     let get = |id: &str| report.results.iter().find(|r| r.id == id).unwrap();
-    for id in ["C6", "C7", "C8", "C9", "C10"] {
+    for id in ["C6", "C7", "C8", "C9", "C10", "C15", "C16"] {
         let r = get(id);
         assert_eq!(r.status, Status::Fail, "{id}: {rendered}");
         assert!(r.detail.contains("accepted"), "{id}: {}", r.detail);

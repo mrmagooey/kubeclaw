@@ -1,6 +1,6 @@
 //! TEST FIXTURE, not a product and not a template. A minimal MCP server that accepts ANY bearer
 //! token (even none) and verifies nothing. tests/nonconforming_stub.rs runs the suite against it to
-//! prove the auth checks C6-C10 fail for a capability that skips verification.
+//! prove the auth checks C6-C10 and the fence checks C15-C16 fail for a capability that skips verification.
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};

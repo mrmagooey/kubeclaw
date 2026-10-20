@@ -11,7 +11,7 @@ name = "kubeclaw-conformance-capability"
 path = "src/main.rs"
 
 # TEST FIXTURE, not a product: a minimal MCP server that accepts any bearer. Used by
-# tests/nonconforming_stub.rs to prove the auth checks (C6-C10) are a real guard.
+# tests/nonconforming_stub.rs to prove the auth checks (C6-C10, C15-C16) are a real guard.
 [[bin]]
 name = "nonconforming-any-token-stub"
 path = "src/bin/nonconforming_any_token_stub.rs"

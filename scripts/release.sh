@@ -15,6 +15,7 @@ REMOTE="${RELEASE_REMOTE:-forgejo}"
 BRANCH="${RELEASE_BRANCH:-v2}"
 REGISTRY_HOST="${RELEASE_REGISTRY_HOST:-forge.example}"
 IMAGE_REPO="${RELEASE_IMAGE_REPO:-$REGISTRY_HOST/mrmagooey/kubeclaw-conformance-channel}"
+CAP_IMAGE_REPO="${RELEASE_CAP_IMAGE_REPO:-$REGISTRY_HOST/mrmagooey/kubeclaw-conformance-capability}"
 NETRC_FILE="${NETRC:-$HOME/.netrc}"
 PACKAGING_CMD="${RELEASE_PACKAGING_CMD:-$ROOT/scripts/check-packaging.sh}"
 VERIFY_CMD="${RELEASE_VERIFY_CMD:-$ROOT/scripts/verify-release-artifacts.sh}"
@@ -43,6 +44,8 @@ API="$FORGE_URL/api/v1/repos/$REPO"
 DIST="$ROOT/dist"
 IMAGE_LOCAL="kubeclaw-conformance-channel:$VERSION"
 BIN_NAME="kubeclaw-conformance-channel-$TAG-x86_64-linux-musl"
+CAP_IMAGE_LOCAL="kubeclaw-conformance-capability:$VERSION"
+CAP_BIN_NAME="kubeclaw-conformance-capability-$TAG-x86_64-linux-musl"
 
 workspace_version() {
   awk '/^\[/{f=($0=="[workspace.package]")} f && /^version[ ]*=/{gsub(/[" ]/,"",$0); sub(/^version=/,"",$0); print; exit}' Cargo.toml
@@ -97,29 +100,35 @@ preflight() {
     || die "no docker credentials for $REGISTRY_HOST (run: docker login $REGISTRY_HOST)"
 }
 
+# extract_kit TARGET IMAGE BINARY OUTNAME: build the Dockerfile TARGET, copy its static binary to dist/, check it, checksum it.
+extract_kit() {
+  local target="$1" image="$2" binary="$3" out="$4" cid
+  log "build image $image (host docker)"
+  DOCKER_BUILDKIT=1 docker build --load --provenance=false --sbom=false --target "$target" \
+    -t "$image" -f e2e/images.Dockerfile "$ROOT"
+  cid="$(docker create "$image")"
+  docker cp "$cid:/usr/local/bin/$binary" "$DIST/$out"
+  docker rm "$cid" >/dev/null
+  chmod +x "$DIST/$out"
+  [ "$(head -c4 "$DIST/$out" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || die "$out is not an ELF executable"
+  # glibc ldd says 'statically linked' for static-pie, 'not a dynamic executable' for non-PIE.
+  ldd "$DIST/$out" 2>&1 | grep -Eq 'not a dynamic executable|statically linked' || die "$out is not statically linked"
+  (cd "$DIST" && sha256sum "$out" > "$out.sha256")
+}
+
 build() {
   unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONTEXT MINIKUBE_ACTIVE_DOCKERD
   rm -rf "$DIST"; mkdir -p "$DIST"
   log "cargo test (proto + conformance)"
-  cargo test -p kubeclaw-proto -p kubeclaw-conformance-channel
+  cargo test -p kubeclaw-proto -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability
   log "packaging check"
   "$PACKAGING_CMD"
-  log "build image $IMAGE_LOCAL (host docker)"
-  DOCKER_BUILDKIT=1 docker build --load --provenance=false --sbom=false --target conformance-channel \
-    -t "$IMAGE_LOCAL" -f e2e/images.Dockerfile "$ROOT"
-  local cid
-  cid="$(docker create "$IMAGE_LOCAL")"
-  docker cp "$cid:/usr/local/bin/kubeclaw-conformance-channel" "$DIST/$BIN_NAME"
-  docker rm "$cid" >/dev/null
-  chmod +x "$DIST/$BIN_NAME"
-  [ "$(head -c4 "$DIST/$BIN_NAME" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || die "$BIN_NAME is not an ELF executable"
-  # glibc ldd says 'statically linked' for static-pie, 'not a dynamic executable' for non-PIE.
-  ldd "$DIST/$BIN_NAME" 2>&1 | grep -Eq 'not a dynamic executable|statically linked' || die "$BIN_NAME is not statically linked"
-  (cd "$DIST" && sha256sum "$BIN_NAME" > "$BIN_NAME.sha256")
+  extract_kit conformance-channel "$IMAGE_LOCAL" kubeclaw-conformance-channel "$BIN_NAME"
+  extract_kit conformance-capability "$CAP_IMAGE_LOCAL" kubeclaw-conformance-capability "$CAP_BIN_NAME"
   awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > "$DIST/RELEASE_NOTES-$TAG.md"
   grep -q '[^[:space:]]' "$DIST/RELEASE_NOTES-$TAG.md" || die "the CHANGELOG section for $VERSION is empty"
   log "verify the built artifacts"
-  "$VERIFY_CMD" "$DIST/$BIN_NAME" "$IMAGE_LOCAL"
+  "$VERIFY_CMD" "$DIST/$BIN_NAME" "$IMAGE_LOCAL" "$DIST/$CAP_BIN_NAME" "$CAP_IMAGE_LOCAL"
 }
 
 # JSON-escape a string: backslash, quote and every control char U+0001-U+001F (NUL cannot occur in a bash string).
@@ -167,8 +176,9 @@ which runs, in order:
   git tag -a $TAG -m "KubeClaw $TAG"
   git push $REMOTE refs/tags/$TAG
   curl --netrc-file $NETRC_FILE -X POST $API/releases
-  curl --netrc-file $NETRC_FILE -X POST -F attachment=@... $API/releases/ID/assets?name=...   (binary, .sha256)
+  curl --netrc-file $NETRC_FILE -X POST -F attachment=@... $API/releases/ID/assets?name=...   (both kits: binary, .sha256)
   docker tag $IMAGE_LOCAL $IMAGE_REPO:$VERSION && docker push $IMAGE_REPO:$VERSION
+  docker tag $CAP_IMAGE_LOCAL $CAP_IMAGE_REPO:$VERSION && docker push $CAP_IMAGE_REPO:$VERSION
 TXT
 }
 
@@ -199,10 +209,10 @@ publish() {
   rel="$(curl -fsS --netrc-file "$NETRC_FILE" "$API/releases/tags/$TAG")"
   id="$(grep -o '"id":[0-9]*' <<<"$rel" | head -1 | cut -d: -f2 || true)"
   [ -n "$id" ] || die "cannot read the release id from the API response"
-  for f in "$BIN_NAME" "$BIN_NAME.sha256"; do
+  for f in "$BIN_NAME" "$BIN_NAME.sha256" "$CAP_BIN_NAME" "$CAP_BIN_NAME.sha256"; do
     if grep -q "\"name\":\"$f\"" <<<"$rel"; then
       echo "asset $f exists; skipping"
-      if [ "$f" = "$BIN_NAME" ]; then   # a rebuilt binary must be the published one, or the .sha256 would lie
+      if [ "$f" = "$BIN_NAME" ] || [ "$f" = "$CAP_BIN_NAME" ]; then   # a rebuilt binary must be the published one, or the .sha256 would lie
         url="$(grep -o "\"browser_download_url\":\"[^\"]*/$f\"" <<<"$rel" | head -1 | sed -E 's/^"browser_download_url":"//;s/"$//' || true)"
         [ -n "$url" ] || die "cannot find the download URL of the published $f"
         tmp="$(mktemp)"
@@ -214,9 +224,11 @@ publish() {
     else post_201 "upload $f" -F "attachment=@$DIST/$f" "$API/releases/$id/assets?name=$f"; fi
   done
 
-  STEP="5/5 image"; log "5/5 image $IMAGE_REPO:$VERSION"
+  STEP="5/5 image"; log "5/5 images $IMAGE_REPO:$VERSION and $CAP_IMAGE_REPO:$VERSION"
   if docker manifest inspect "$IMAGE_REPO:$VERSION" >/dev/null 2>&1; then echo "image exists; skipping"
   else docker tag "$IMAGE_LOCAL" "$IMAGE_REPO:$VERSION"; docker push "$IMAGE_REPO:$VERSION"; fi
+  if docker manifest inspect "$CAP_IMAGE_REPO:$VERSION" >/dev/null 2>&1; then echo "capability image exists; skipping"
+  else docker tag "$CAP_IMAGE_LOCAL" "$CAP_IMAGE_REPO:$VERSION"; docker push "$CAP_IMAGE_REPO:$VERSION"; fi
   DONE=1
   echo "published $TAG"
   cat <<TXT
@@ -225,6 +237,7 @@ Next steps (before closing #41):
   1. From a network OUTSIDE the forge's LAN: scripts/verify-consumer.sh --tag $TAG
      (a PASS from the LAN only proves the LAN path).
   2. docker run the published image $IMAGE_REPO:$VERSION against an adapter.
+  3. docker run --rm $CAP_IMAGE_REPO:$VERSION --help (the capability kit).
 TXT
 }
 

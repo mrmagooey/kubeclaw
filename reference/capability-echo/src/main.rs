@@ -43,8 +43,12 @@ const LIFECYCLE_HOOKS: [&str; 3] = [
 static LIFECYCLE_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 /// The fence section 5m asks a capability to build, because `verify_identity` accepts ANY purpose: the lifecycle hooks need
-/// `purpose = "lifecycle"`, and a lifecycle token is good for nothing else. `Some(reason)` = refuse the call.
+/// `purpose = "lifecycle"`, and a lifecycle token is good for nothing else. A probe token (`purpose = "probe"`) is
+/// good for `initialize` and `tools/list` only, never a `tools/call` (conformance C15). `Some(reason)` = refuse the call.
 fn lifecycle_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
+    if purpose == Some(kubeclaw_broker::PROBE_PURPOSE) {
+        return Some("a probe token may not call tools");
+    }
     let is_hook = LIFECYCLE_HOOKS.contains(&tool);
     let is_lifecycle = purpose == Some(kubeclaw_broker::LIFECYCLE_PURPOSE);
     match (is_hook, is_lifecycle) {
@@ -1934,11 +1938,24 @@ mod tests {
                 );
             }
         }
-        for purpose in [None, Some("probe")] {
-            assert_eq!(
-                lifecycle_fence("echo", purpose),
-                None,
-                "positive control: ordinary tools stay open"
+        assert_eq!(
+            lifecycle_fence("echo", None),
+            None,
+            "positive control: ordinary tools stay open"
+        );
+    }
+
+    #[test]
+    fn a_probe_token_is_refused_on_every_tools_call() {
+        for tool in [
+            "echo",
+            "whoami",
+            "no-such-tool",
+            "kubeclaw/on_principal_erased",
+        ] {
+            assert!(
+                lifecycle_fence(tool, Some("probe")).is_some(),
+                "a probe token must not call {tool}"
             );
         }
     }

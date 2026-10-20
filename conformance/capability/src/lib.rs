@@ -28,6 +28,8 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("C12", "key rotation (guide 5b)"),
     ("C13", "session close (guide 5i)"),
     ("C14", "no redirects (guide 5i)"),
+    ("C15", "probe token refused on tools/call (guide 5m)"),
+    ("C16", "lifecycle token refused on tools/call (guide 5m)"),
 ];
 
 pub struct SuiteConfig {
@@ -79,6 +81,9 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         }
         return SuiteReport { results };
     }
+    // C15/C16 run before C14 so C14 still sees every request; they are reported after it, in id order.
+    let c15 = ctx.c15().await;
+    let c16 = ctx.c16().await;
     let results = vec![
         c1,
         ctx.c2().await,
@@ -94,6 +99,8 @@ pub async fn run_capability_suite(cfg: SuiteConfig) -> SuiteReport {
         ctx.c12().await,
         ctx.c13().await,
         ctx.c14(),
+        c15,
+        c16,
     ];
     SuiteReport { results }
 }

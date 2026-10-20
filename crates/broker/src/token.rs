@@ -994,6 +994,37 @@ impl KeyRing {
         )
     }
 
+    /// For the capability conformance kit (check C10): an identity-SHAPED token (with the right `aud`, a principal and
+    /// `channel_instance`/`conversation_ref`) whose `typ` is `typ` instead of `identity`, so only a verifier that checks `typ`
+    /// refuses it. Refuses `typ == identity` (that is `mint_identity`). Like every mint it only signs with the ring's key.
+    pub fn mint_identity_with_other_typ(
+        &self,
+        typ: &str,
+        principal: &str,
+        audience: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            typ != TYP_IDENTITY,
+            "mint_identity_with_other_typ is for non-identity types"
+        );
+        let wire = IdentityTokenClaims {
+            typ: typ.to_string(),
+            aud: audience.to_string(),
+            sub: principal.to_string(),
+            channel_instance: "conformance".to_string(),
+            conversation_ref: "conformance".to_string(),
+            exp: Self::expiry_secs(ttl)?,
+            channel_verified: None,
+            channel_trust: None,
+            username: None,
+            email: None,
+            groups: None,
+            purpose: None,
+        };
+        self.sign(&wire)
+    }
+
     // ponytail: eight positional arguments is the honest shape of the one shared signer (as `build_job_spec`).
     #[allow(clippy::too_many_arguments)]
     fn mint_identity_wire(
@@ -3209,6 +3240,28 @@ mod tests {
             "no principal claims on a lifecycle token"
         );
         assert!(c.channel_trust.is_none());
+    }
+
+    #[test]
+    fn an_other_typ_identity_shaped_token_has_the_right_aud_and_is_refused_only_for_its_typ() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity_with_other_typ(TYP_BROKER, "p", "docs", Duration::from_secs(60))
+            .unwrap();
+        let p = payload_json(&tok);
+        assert_eq!(
+            (p["typ"].as_str(), p["aud"].as_str()),
+            (Some("broker"), Some("docs"))
+        );
+        let err = ring
+            .verifying_only()
+            .verify_identity(&tok, "docs")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("typ"), "refused for typ, not aud: {err}");
+        assert!(ring
+            .mint_identity_with_other_typ(TYP_IDENTITY, "p", "docs", Duration::from_secs(60))
+            .is_err());
     }
 
     #[test]

@@ -1,8 +1,8 @@
-//! The 14 capability checks (C1-C14). One `async fn` per check on [`Ctx`].
+//! The 16 capability checks (C1-C16). One `async fn` per check on [`Ctx`].
 use crate::driver::{Driver, Rpc};
 use crate::keys::{
-    active_kid, broker_typ_token, forged_token, identity_token, probe_token, rotate,
-    short_lived_token, SharedRing,
+    active_kid, forged_token, identity_token, lifecycle_token, probe_token, rotate,
+    short_lived_token, wrong_typ_token, SharedRing,
 };
 use crate::report::{CheckResult, Status};
 use crate::CHECKS;
@@ -401,11 +401,26 @@ impl Ctx {
         .await
     }
 
+    /// The tokens carry the RIGHT `aud` (and are validly signed), so only a `typ` check can refuse them.
     pub async fn c10(&self) -> CheckResult {
-        let t = broker_typ_token(&self.ring).map(Some);
-        let note = "; the token is a broker-typ token with no `aud` claim, so the rejection may come from the audience check rather than the type check";
-        self.expect_rejection("C10", t.map_err(|e| e.to_string()), note, note)
-            .await
+        for typ in ["broker", "tunnel"] {
+            let t = wrong_typ_token(&self.ring, &self.audience, typ).map(Some);
+            let r = self
+                .expect_rejection(
+                    "C10",
+                    t.map_err(|e| e.to_string()),
+                    "",
+                    &format!("; a {typ}-typ token with the correct `aud` must be refused: check `typ == \"identity\"` as well as the audience"),
+                )
+                .await;
+            if r.status != Status::Pass {
+                return r;
+            }
+        }
+        pass(
+            "C10",
+            "broker-typ and tunnel-typ tokens with the correct `aud` were rejected",
+        )
     }
 
     pub async fn c11(&self) -> CheckResult {
@@ -494,6 +509,62 @@ impl Ctx {
         }
     }
 
+    /// C15 / C16: a probe (or lifecycle) token is a valid identity token, but a normal tool must refuse it.
+    async fn fence(
+        &self,
+        id: &'static str,
+        token: anyhow::Result<String>,
+        what: &str,
+    ) -> CheckResult {
+        let Some((name, args)) = &self.tool else {
+            return skip(id, "no --tool given");
+        };
+        let token = match token {
+            Ok(t) => t,
+            Err(e) => return fail(id, format!("minting token: {e}")),
+        };
+        let o = match self.driver.open(&token).await {
+            Ok(o) => o,
+            Err(e) => return fail(id, e),
+        };
+        if !matches!(o.init_rpc, Ok(Rpc::Result(_))) {
+            return match classify_rejection(o.init.status, &o.init_rpc) {
+                Ok(d) => pass(
+                    id,
+                    format!("{what} token refused already at initialize: {d}"),
+                ),
+                Err(d) => fail(id, format!("initialize with the {what} token: {d}")),
+            };
+        }
+        let params = json!({"name": name, "arguments": args, "_meta": meta()});
+        let r = match self
+            .driver
+            .call(&token, o.session.as_deref(), "tools/call", params)
+            .await
+        {
+            Err(e) => fail(id, e),
+            Ok((reply, rpc)) => match classify_rejection(reply.status, &rpc) {
+                Ok(d) => pass(id, format!("{what} token refused on tools/call of {name:?}: {d}")),
+                Err(d) => fail(
+                    id,
+                    format!("{d}; a {what} token must not run a normal tool: refuse `purpose == \"{what}\"` on every other tools/call (guide 5m)"),
+                ),
+            },
+        };
+        self.close(&token, o.session.as_deref()).await;
+        r
+    }
+
+    pub async fn c15(&self) -> CheckResult {
+        let t = probe_token(&self.ring, &self.audience);
+        self.fence("C15", t, "probe").await
+    }
+
+    pub async fn c16(&self) -> CheckResult {
+        let t = lifecycle_token(&self.ring, &self.audience);
+        self.fence("C16", t, "lifecycle").await
+    }
+
     /// Runs last so it sees every request the suite made.
     pub fn c14(&self) -> CheckResult {
         let r = self.driver.redirects();
@@ -535,6 +606,13 @@ mod tests {
         call_result: Value,
         redirect_list: bool,
         init_reject: Arc<Mutex<usize>>,
+        /// Refuse (401) a bearer-less request or one whose `aud` is not "echo".
+        check_aud: bool,
+        /// Refuse (401) a bearer whose `typ` is not "identity".
+        check_typ: bool,
+        /// Refuse (JSON-RPC error) a `tools/call` carrying `purpose` probe / lifecycle.
+        fence_probe: bool,
+        fence_lifecycle: bool,
         log: Arc<Mutex<Vec<Value>>>,
     }
 
@@ -551,14 +629,26 @@ mod tests {
                 call_result: json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
                 redirect_list: false,
                 init_reject: Default::default(),
+                check_aud: false,
+                check_typ: false,
+                fence_probe: false,
+                fence_lifecycle: false,
                 log: Default::default(),
             }
         }
 
         async fn spawn(&self) -> String {
             let f = self.clone();
-            let h: Handler = Arc::new(move |m: &Method, _, body: Value| {
+            let h: Handler = Arc::new(move |m: &Method, hd, body: Value| {
                 f.log.lock().unwrap().push(body.clone());
+                let claims = bearer_claims(hd);
+                if f.check_aud || f.check_typ {
+                    let aud_ok = claims["aud"] == "echo";
+                    let typ_ok = claims["typ"] == "identity";
+                    if (f.check_aud && !aud_ok) || (f.check_typ && !typ_ok) {
+                        return (401, vec![], "denied".into());
+                    }
+                }
                 if m == Method::DELETE {
                     return (f.del, vec![], String::new());
                 }
@@ -620,6 +710,12 @@ mod tests {
                         Unknown::IsError => reply(json!({"result":{"content":[],"isError":true}})),
                         Unknown::Success => reply(json!({"result":{"content":[]}})),
                     },
+                    "tools/call"
+                        if (f.fence_probe && claims["purpose"] == "probe")
+                            || (f.fence_lifecycle && claims["purpose"] == "lifecycle") =>
+                    {
+                        reply(json!({"error":{"code":-32001,"message":"purpose fence"}}))
+                    }
                     "tools/call" => reply(json!({"result":f.call_result})),
                     _ => reply(json!({"error":{"code":-32601,"message":"nope"}})),
                 }
@@ -636,6 +732,22 @@ mod tests {
         Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate(
             "conformance-1",
         )))
+    }
+
+    /// The JWT payload of the `Authorization: Bearer` header (signature NOT checked: a fake), or Null.
+    fn bearer_claims(hd: &axum::http::HeaderMap) -> Value {
+        use base64::Engine;
+        hd.get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|t| t.split('.').nth(1))
+            .and_then(|p| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(p)
+                    .ok()
+            })
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null)
     }
 
     fn ctx_for(url: &str, tool: Option<(String, Value)>) -> Ctx {
@@ -711,7 +823,7 @@ mod tests {
             wait: Duration::ZERO,
         })
         .await;
-        assert_eq!(rep.results.len(), 14);
+        assert_eq!(rep.results.len(), 16);
         for (r, (id, _)) in rep.results.iter().zip(CHECKS) {
             assert_eq!(r.id, *id);
         }
@@ -752,6 +864,8 @@ mod tests {
         }
         assert_eq!(st(10), Status::Pass);
         assert_eq!(st(11), Status::Skip);
+        assert_eq!(st(14), Status::Skip, "C15 needs --tool");
+        assert_eq!(st(15), Status::Skip, "C16 needs --tool");
     }
 
     #[tokio::test]
@@ -890,10 +1004,10 @@ mod tests {
         let r = g.ctx(None).await.c2().await;
         assert!(r.detail.contains("tools/*"), "{}", r.detail);
         let c = f.ctx(None).await;
-        // accept-anything fake: C10 fails and the detail explains the aud caveat.
+        // accept-anything fake: C10 fails and the detail says to check `typ`.
         let r = c.c10().await;
         assert_eq!(r.status, Status::Fail);
-        assert!(r.detail.contains("no `aud` claim"), "{}", r.detail);
+        assert!(r.detail.contains("check `typ"), "{}", r.detail);
         c.c3().await;
         let r = c.c14();
         assert!(
@@ -911,6 +1025,53 @@ mod tests {
             "{}",
             r.detail
         );
+    }
+
+    #[tokio::test]
+    async fn c10_fails_a_verifier_that_checks_aud_but_not_typ() {
+        let mut f = Fake::new();
+        f.check_aud = true;
+        let r = f.ctx(None).await.c10().await;
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert!(r.detail.contains("accepted"), "{}", r.detail);
+        // control: the same fake that also checks typ passes, so the failure above is the typ gap alone.
+        f.check_typ = true;
+        let r = f.ctx(None).await.c10().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn fence_checks_skip_without_tool_and_pass_when_fenced() {
+        let tool = Some(("t".to_string(), json!({})));
+        let mut f = Fake::new();
+        f.fence_probe = true;
+        f.fence_lifecycle = true;
+        let c = f.ctx(None).await;
+        assert_eq!(c.c15().await.status, Status::Skip);
+        assert_eq!(c.c16().await.status, Status::Skip);
+        let c = f.ctx(tool).await;
+        let (a, b) = (c.c15().await, c.c16().await);
+        assert_eq!(a.status, Status::Pass, "{}", a.detail);
+        assert_eq!(b.status, Status::Pass, "{}", b.detail);
+    }
+
+    #[tokio::test]
+    async fn fence_checks_fail_a_server_that_accepts_those_tokens_on_tools_call() {
+        let tool = Some(("t".to_string(), json!({})));
+        // Only the probe fence: C15 passes, C16 fails (and vice versa), so each check tests its own token.
+        let mut f = Fake::new();
+        f.fence_probe = true;
+        let c = f.ctx(tool.clone()).await;
+        assert_eq!(c.c15().await.status, Status::Pass);
+        let r = c.c16().await;
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert!(r.detail.contains("accepted"), "{}", r.detail);
+        let mut f = Fake::new();
+        f.fence_lifecycle = true;
+        let c = f.ctx(tool).await;
+        let r = c.c15().await;
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert_eq!(c.c16().await.status, Status::Pass);
     }
 
     #[tokio::test]
