@@ -328,8 +328,10 @@ Grant `admin:capabilities`, read. List of capability manifests, each with a `hea
 Grant `admin:capabilities`, admin. Body: the capability manifest. Refused when a capability declares a
 `workload.namespace` equal to the coordinator's own namespace. An optional `user_credentials` array names operator per_user service templates (at most 16 distinct, valid service names; `400` otherwise).
 
-The manifest fields. Each is explained, with examples, in the [capability author guide](capability-author-guide.md#the-manifest); the guide is the
-authority and this table only lists what a `PUT` itself checks. Every refusal below is a `400` unless noted. The JSON schema is `crates/proto/schemas/manifest-capability.schema.json`,
+The manifest fields. The [capability author guide](capability-author-guide.md) is the authority on what each field means
+([`uses`](capability-author-guide.md#1-declare-uses), [`identity_claims`](capability-author-guide.md#5c-principal-claims-who-is-the-user),
+[`credentials`](capability-author-guide.md#third-party-credentials), [`user_credentials`](capability-author-guide.md#per-user-credentials),
+[`hooks`](capability-server-guide.md#6-hooks), [`endpoint` and `workload`](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart)); this table only lists what a `PUT` itself checks. Every refusal below is a `400` unless noted. The JSON schema is `crates/proto/schemas/manifest-capability.schema.json`,
 and an unknown field is refused.
 
 | Field | Type | Meaning | Refused with `400` when |
@@ -337,12 +339,12 @@ and an unknown field is refused.
 | `name` | string | the capability's name; the `aud` of its identity token | not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-` |
 | `image` | string | digest-pinned image reference (provenance only, never verified) | not `<ref>@sha256:<64 hex>` |
 | `endpoint` | string | the MCP URL the coordinator calls | not a valid URL, or a scheme other than `http`/`https`; with `workload`, see below |
-| `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog, or an id naming a tunnel or verify-only entry |
-| `user_credentials` | array of strings | per-user service templates | more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog (unless it names an operator service), or an id naming a tunnel or verify-only entry |
+| `user_credentials` | array of strings | per-user service templates | more than 64 raw entries (schema `maxItems`), more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `hooks` | array of strings | reserved hook names the capability serves | a name that is not one of the six reserved hooks |
 | `identity_claims` | object | which principal claims the identity token carries (`username`, `email`, `groups`) | `groups` is an object with neither `prefixes` nor `sources` |
-| `uses` | object | gateway access: `llm`, `embeddings`, `chat`, `tasks`, `capabilities` | `capabilities` names the manifest's own name or a reserved name |
-| `workload` | object | `namespace` and `service_account` of a capability that exchanges a ServiceAccount token | the namespace is the coordinator's own; the endpoint host is not exactly `<service>.<namespace>.svc.cluster.local`, has userinfo, or is an IP address; the pair belongs to another capability (`409`) |
+| `uses` | object | gateway access: `llm`, `embeddings`, `chat`, `tasks`, `capabilities` | `capabilities` names the manifest's own name, a reserved name (`kubeclaw` and anything starting `kubeclaw_` or `kubeclaw-`), or a capability that is not registered |
+| `workload` | object | `namespace` and `service_account` of a capability that exchanges a ServiceAccount token | the namespace is the coordinator's own; the endpoint host is not exactly `<service>.<namespace>.svc.cluster.local`, has userinfo, or is an IP address; the pair belongs to another capability (`409`); `403 escalation_refused` when the change would give a ServiceAccount the grants the caller does not hold |
 
 These are the checks at `PUT` time. They are not re-run later, so a Service renamed or a catalog entry removed after the `PUT` is not noticed here.
 A manifest with no `workload` gets only the scheme check on `endpoint`; give it a fully qualified `<service>.<namespace>.svc.cluster.local` host anyway, because the coordinator's

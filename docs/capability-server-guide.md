@@ -22,7 +22,7 @@ You are semi-trusted. You hold no LLM credential; you reach the model only throu
 
 Implement `initialize`, `tools/list` and `tools/call` over HTTP POST at the endpoint. Answer with JSON or SSE. Be stateless: every
 operation is a fresh session. Do not answer the endpoint with a redirect: the coordinator never follows one. Keep each response under 1 MiB and each request
-under 30 s. Answer `notifications/initialized` with any 2xx (202 is usual) and answer the closing `DELETE` with 2xx, 404 or 405: every
+under 30 s. Answer `notifications/initialized` with any 2xx (202 is usual) and answer the closing `DELETE` with 200, 202, 204, 404 or 405: every
 operation sends both. The coordinator today logs an HTTP refusal of `notifications/initialized` and continues, and ignores the result of the `DELETE`, but other MCP clients are strict, so answer both. The exact client behaviour, including pagination, id matching and tool-name rules, is
 [section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you).
 

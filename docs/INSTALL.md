@@ -309,8 +309,7 @@ What breaks without each variable (all read in `CoordinatorConfig::from_env`; no
 | `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | No Matrix verifier: turns on a `matrix_event` channel are refused. |
 | `KUBECLAW_BROKER_VERIFY_BASE_URL` | No `signed_webhook` verifier: turns on a `signed_webhook` channel are refused. |
 
-Two mistakes with the admin variables do stop startup: setting `KUBECLAW_ADMIN_OIDC_AUDIENCE` with no admin or install-wide issuer and JWKS URL to fall back on, and setting it equal to `KUBECLAW_OIDC_AUDIENCE`. The broker catalog needs an
-`oidc-jwks` passthrough entry (and `matrix-verify` for Matrix) only when you set the matching variable.
+Two mistakes with the admin variables do stop startup: setting `KUBECLAW_ADMIN_OIDC_AUDIENCE` with no admin or install-wide issuer and JWKS URL to fall back on, and setting it equal to `KUBECLAW_OIDC_AUDIENCE`. The broker catalog needs the entry your `KUBECLAW_BROKER_OIDC_JWKS_URL` points at (and the fixed `matrix-verify` entry for Matrix) only when you set the matching variable.
 
 If you want group-based RBAC to work over OIDC (a role bound to
 `--subject-kind group`, populated from your IdP's own group claim), set
@@ -1323,9 +1322,9 @@ A manual delete of the user row bypasses the erase path: it cascades to the conv
 in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
 `user erase`.
 
-The erase reaches KubeClaw's own data only. No registered capability is told that a user was disabled or erased, so a capability that
-keeps per-user data (memory, an index, a workspace database) must expire it by its own retention policy
-(`docs/capability-author-guide.md`, section 5j).
+The erase reaches KubeClaw's own data only. A capability that declares the principal-lifecycle hooks is told that a user was disabled or erased
+(`docs/capability-author-guide.md`, section 5m), but events are not retroactive: a capability that keeps per-user data (memory, an index, a workspace database)
+still needs its own retention policy or a periodic reconcile to cover users disabled or erased before it registered (section 5j).
 
 Other retention behaviour, unrelated to the erase lists above:
 

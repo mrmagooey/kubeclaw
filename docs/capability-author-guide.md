@@ -677,7 +677,7 @@ and `https` only, no userinfo, deduplicated). They are shown as "links the tools
 consulted": unverified, not citations, and never fetched by KubeClaw. See
 `docs/channel-adapter-guide.md` for how adapters render them.
 
-**Tools cannot fetch the user's attachments.** A message's attachment bytes reach a capability only through the `kubeclaw/on_attachment` hook
+**Capability tools cannot fetch the user's attachments.** A message's attachment bytes reach a capability only through the `kubeclaw/on_attachment` hook
 ([capability server guide, section 6](capability-server-guide.md#6-hooks)). A tool call carries only the arguments the model wrote; there is no attachment handle or fetch
 route for it to use, so a tool cannot re-read or re-process an attachment later with different parameters. If a tool needs the content, have the hook return it
 (for example a transcript) so the model can pass what it needs in the tool's arguments.
@@ -1445,7 +1445,7 @@ qualified-name pattern and the `inputSchema` check.
 conformance suite. There is no version field in the manifest. While the version is `0.x`, additive changes (a new optional manifest field, a new claim, a new
 hook) ship as a patch release (`0.1.y`). Anything that breaks an existing capability bumps the minor and is listed under "Changed" in `CHANGELOG.md`: a
 removed or renamed field, claim or hook, a changed meaning, or a new suite check that fails a capability that passed the previous release's checks. Read the changelog
-when you move to a newer tag. Capabilities must ignore unknown claims, unknown `_meta` keys and unknown tool arguments. The manifest schema sets
+when you move to a newer tag. A capability should ignore unknown tool arguments and token claims, because additive changes add them. The manifest schema sets
 `additionalProperties: false`, so a manifest that uses a field your coordinator does not know is refused loudly at `registry put` with a `400`, never silently ignored.
 
 ## 5m. Principal lifecycle hooks
