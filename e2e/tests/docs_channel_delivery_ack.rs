@@ -39,6 +39,8 @@ fn guide_documents_both_modes_and_the_ack_contract() {
             "`outbound_buffer_frames` limit (256) bounds only the in-memory Start queue",
             "`Features.acks` (field 9, echoed in `Registered.effective_features`)",
             "`Ack.error` (field 3)",
+            "receives Starts but never the stored End",
+            "an End can also occasionally arrive twice right after it was first sent",
         ],
     );
 }

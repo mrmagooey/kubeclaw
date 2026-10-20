@@ -244,14 +244,21 @@ pub async fn sweep(
     registry: &ConnectionRegistry,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ResendReport> {
-    // Expire first, so an expired row is never resent.
-    for (instance, turn) in
-        kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await?
-    {
-        tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
-        registry.forget_stored_sends(&instance, &turn);
+    // Expire first, so an expired row is never resent. A failure here or in the prune must not starve resends: log and
+    // carry on to the resend pass.
+    match kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await {
+        Ok(expired) => {
+            for (instance, turn) in expired {
+                tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
+                registry.forget_stored_sends(&instance, &turn);
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "expiring old stored channel ends failed; continuing"),
     }
-    kubeclaw_store::channel_outbound::prune_done_older_than(pool, PRUNE_AFTER).await?;
+    if let Err(e) = kubeclaw_store::channel_outbound::prune_done_older_than(pool, PRUNE_AFTER).await
+    {
+        tracing::warn!(error = %e, "pruning finished stored channel ends failed; continuing");
+    }
     let report = resend_pass(pool, registry, now).await?;
     Ok(report)
 }

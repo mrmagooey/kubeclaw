@@ -1267,6 +1267,31 @@ async fn sweep_expires_old_pending_rows_and_prunes_old_done_rows() {
 }
 
 #[tokio::test]
+async fn a_failing_prune_does_not_stop_the_resend_pass() {
+    let w = world().await;
+    let (mut rx, _id) = stored_and_sent(&w, "due").await;
+    sqlx::query("UPDATE channel_outbound SET next_resend_at = now() - interval '1 second' WHERE turn_id = 'due'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    // Make every DELETE on the table fail, so the prune errors.
+    sqlx::query("CREATE FUNCTION boom_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER boom BEFORE DELETE ON channel_outbound FOR EACH STATEMENT EXECUTE FUNCTION boom_delete()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let report = sweep(&w.pool, &w.registry, chrono::Utc::now())
+        .await
+        .expect("a failing prune must not fail the sweep");
+    assert_eq!(report.resent, 1, "the due row was still resent");
+    assert!(rx.try_recv().is_ok(), "the resent end reached the session");
+}
+
+#[tokio::test]
 async fn expiry_forgets_the_sent_mark() {
     let w = world().await;
     let (_rx, _id) = stored_and_sent(&w, "old").await;

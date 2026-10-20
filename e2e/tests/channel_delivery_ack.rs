@@ -9,8 +9,9 @@
 //! cluster Deployment, so "scaled to 0" is dropping the process and "scaled to 1" is starting a new one on the same
 //! instance id. There is therefore no replica count to restore; the guard below deletes the schedule on every exit.
 //!
-//! The failure path (`Ack.error`, resend backoff, expiry) is not repeated here: `fake-llm`'s `DELAY_MS` holds a turn
-//! open but cannot make an adapter fail to render, and the coordinator integration tests (in-process + pg) cover it.
+//! The failure path is the second test: a message carrying `DELAY_MS:<n>` keeps the turn open in `fake-llm`; the client
+//! drops its HTTP request meanwhile, so channel-http finds the End's bound request gone and sends
+//! `Ack{error: recipient_gone}`. Resend backoff and expiry are covered by the coordinator integration tests (in-process + pg).
 //!
 //! Requires a cluster from `cd e2e && ./cluster-up.sh` and `--test-threads=1`, like every suite in this directory.
 mod support;
@@ -30,19 +31,20 @@ const FIRE_LEAD_SECS: i64 = 25;
 
 /// Deletes this test's schedules (scoped by its own channel instance and conversation, so a failure before the
 /// schedule id is parsed cannot leak them) with their invoke roles, and its outbound rows, on every exit.
-struct ScheduleGuard;
+struct ScheduleGuard(&'static str, &'static str);
 
 impl Drop for ScheduleGuard {
     fn drop(&mut self) {
+        let (channel, conversation) = (self.0, self.1);
         let scope = format!(
-            "SELECT id FROM schedule WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{CONVERSATION}'"
+            "SELECT id FROM schedule WHERE channel_instance_id = '{channel}' AND conversation_ref = '{conversation}'"
         );
         for sql in [
             format!(
                 "DELETE FROM role WHERE EXISTS (SELECT 1 FROM ({scope}) m WHERE role.name LIKE 'schedule-invoke-' || m.id::text || '-%')"
             ),
-            format!("DELETE FROM schedule WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{CONVERSATION}'"),
-            format!("DELETE FROM channel_outbound WHERE channel_instance_id = '{CHANNEL}'"),
+            format!("DELETE FROM schedule WHERE channel_instance_id = '{channel}' AND conversation_ref = '{conversation}'"),
+            format!("DELETE FROM channel_outbound WHERE channel_instance_id = '{channel}'"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
                 eprintln!("channel_delivery_ack cleanup failed ({sql}): {e:#}");
@@ -87,7 +89,7 @@ fn a_schedule_end_stored_while_disconnected_survives_a_coordinator_restart_and_i
 
     let credential = seed_e2e_fixture(CHANNEL, USER, &["kubeclaw/schedule_turn"], &[])?;
     let credential_file = write_temp_credential("delivery-ack", &credential);
-    let _guard = ScheduleGuard;
+    let _guard = ScheduleGuard(CHANNEL, CONVERSATION);
     // Pre-clean: a crashed earlier run must not leave a row that makes the polls below vacuous.
     psql_scalar(&format!(
         "DELETE FROM channel_outbound WHERE channel_instance_id = '{CHANNEL}'"
@@ -174,5 +176,80 @@ fn a_schedule_end_stored_while_disconnected_survives_a_coordinator_restart_and_i
         1,
         "exactly one End carries the schedule's reply: {body}"
     );
+    Ok(())
+}
+
+const GONE_USER: &str = "delivery-ack-gone-user";
+const GONE_CHANNEL: &str = "delivery-ack-gone-http";
+const GONE_CONVERSATION: &str = "conv-delivery-ack-gone";
+
+#[test]
+fn a_reply_whose_request_was_dropped_is_failed_recipient_gone_and_audited_once() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = shared_ring();
+    let marker = unique("gonemark");
+    let credential = seed_e2e_fixture(GONE_CHANNEL, GONE_USER, &[], &[])?;
+    let credential_file = write_temp_credential("delivery-ack-gone", &credential);
+    let _guard = ScheduleGuard(GONE_CHANNEL, GONE_CONVERSATION);
+    psql_scalar(&format!(
+        "DELETE FROM channel_outbound WHERE channel_instance_id = '{GONE_CHANNEL}'"
+    ))?;
+
+    let binary = channel_http_binary()?;
+    let pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", pf.local_port),
+        GONE_CHANNEL,
+        &credential_file,
+    )?;
+
+    // fake-llm holds the reply for 8 s (the directive is read from the last user message); the client gives up after 2 s.
+    let sent = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": NATIVE_USER,
+            "conversation": GONE_CONVERSATION,
+            "text": format!("DELAY_MS:8000 {marker}"),
+            "idempotency_key": unique("gone"),
+        }))
+        .timeout(Duration::from_secs(2))
+        .send();
+    assert!(
+        sent.is_err(),
+        "the request must time out (be dropped) mid-turn"
+    );
+    drop(sent);
+
+    let turn = wait_until(
+        "the End's row failed with recipient_gone",
+        Duration::from_secs(60),
+        Duration::from_secs(2),
+        || {
+            let row = psql_scalar(&format!(
+                "SELECT turn_id FROM channel_outbound WHERE channel_instance_id = '{GONE_CHANNEL}' \
+                 AND state = 'failed' AND failure_code = 'recipient_gone'"
+            ))?;
+            Ok((!row.is_empty()).then_some(row))
+        },
+        || {
+            format!(
+                "rows = {:?}\nadapter log:\n{}",
+                psql_scalar(&format!(
+                    "SELECT state || '/' || coalesce(failure_code, '') FROM channel_outbound WHERE channel_instance_id = '{GONE_CHANNEL}'"
+                )),
+                adapter.log()
+            )
+        },
+    )?;
+    assert!(
+        !turn.contains('\n'),
+        "exactly one failed row expected, got {turn:?}"
+    );
+    let audits = psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE reason LIKE 'channel_delivery_failed%' \
+         AND reason LIKE '%turn={turn} %' AND reason LIKE '%code=recipient_gone%'"
+    ))?;
+    assert_eq!(audits, "1", "exactly one audit row for the failed turn");
     Ok(())
 }

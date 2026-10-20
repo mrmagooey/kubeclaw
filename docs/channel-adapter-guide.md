@@ -283,12 +283,12 @@ ignores them and behaves as in default mode.
   `^[a-z0-9_]{1,64}$` or it is recorded as `invalid`; `message` is stripped of control and format characters, cut to 512 characters and kept only in the
   database, never in logs. An `Ack` for an unknown, already acked or already failed turn is a no-op.
 - **Duplicates are possible.** Delivery is at-least-once: a live send and an attach-time redelivery, a resend before your Ack arrived, or a
-  coordinator restart can each repeat an End. Dedupe by `turn_id` and ack the repeat again (without rendering twice). An End with
+  coordinator restart can each repeat an End; an End can also occasionally arrive twice right after it was first sent. Dedupe by `turn_id` and ack the repeat again (without rendering twice). An End with
   `error.code = "duplicate_delivery"` is an End like any other: you do not render it (section 10), but you must still ack it.
 - **Per session, per instance.** Only a session that declared `acks` has its Acks honoured and is sent stored Ends; an `Ack` from a session
   that did not declare it causes no database write. The store-or-not decision is per instance and follows the latest `Register`. In a mixed
   rolling upgrade (some replicas `acks`, some not) stored Ends go only to `acks` sessions, and the originating-session pin of section 7 is ignored for Ends of an
-  `acks` instance. If the instance later registers WITHOUT `acks` (true to false), its pending rows are marked expired and logged at WARN, never sent to a
+  `acks` instance. A session that did not declare `acks` but is attached to an `acks`-flagged instance (a mixed rolling upgrade) receives Starts but never the stored End: the End waits for an `acks` session. If the instance later registers WITHOUT `acks` (true to false), its pending rows are marked expired and logged at WARN, never sent to a
   non-`acks` session, unless an `acks` session of the instance is still live (then they are kept for it). Do not flip an adapter back and forth.
 - **Not durable by design.** An End for a conversation that does not exist or was erased (a refusal for a conversation that was never created,
   `duplicate_delivery` for one, an auth refusal) is sent live if a session exists and otherwise dropped. A database error while storing falls back to
