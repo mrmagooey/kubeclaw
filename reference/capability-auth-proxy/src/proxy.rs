@@ -149,8 +149,14 @@ pub async fn load_keys_until_ready(state: Arc<ProxyState>) {
 
 /// The purpose fence (conformance C15/C16): `verify_identity` accepts any `purpose`, so this proxy enforces it. A probe token
 /// is good for `initialize`, `notifications/*` and `tools/list` only, never a `tools/call`. A lifecycle token may also
-/// `tools/call` a reserved hook name (`kubeclaw/...`), and nothing else. Fails closed: a non-empty body that is not JSON-RPC
+/// `tools/call` one of the three lifecycle hooks, and nothing else. Fails closed: a non-empty body that is not JSON-RPC
 /// cannot be shown to be harmless.
+const LIFECYCLE_HOOKS: [&str; 3] = [
+    "kubeclaw/on_principal_disabled",
+    "kubeclaw/on_principal_enabled",
+    "kubeclaw/on_principal_erased",
+];
+
 fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
     let Some(purpose) = purpose else { return false };
     if body.is_empty() {
@@ -162,7 +168,7 @@ fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
             && !(lifecycle
                 && m["params"]["name"]
                     .as_str()
-                    .is_some_and(|n| n.starts_with("kubeclaw/")))
+                    .is_some_and(|n| LIFECYCLE_HOOKS.contains(&n)))
     };
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(serde_json::Value::Array(batch)) => batch.iter().any(refused),

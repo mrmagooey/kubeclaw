@@ -116,7 +116,7 @@ fn capability_author_guide() {
             "| C16 | lifecycle token refused on tools/call (5m) |",
             "C15 and C16 test the purpose fence.",
             "so only your capability can enforce it",
-            "**Compatibility.**",
+            "Read the changelog when you move to a newer tag.",
             "or a new suite check that fails a capability that passed the previous release's checks",
         ],
     );
@@ -157,7 +157,7 @@ fn channel_adapter_guide() {
             "Serve the coordinator listeners over TLS",
             "| `threads` | reserved: declaring it has no effect today.",
             "the coordinator neither sends nor reads either flag",
-            "Conformance fails an adapter that sends an `Inbound.text` over the declared `max_message_bytes`, and declaring 0 skips th",
+            "Conformance fails an adapter that sends an `Inbound.text` over the declared `max_message_bytes`, and declaring 0 skips the check.",
             "(including `consulted_links`, `redaction` and `presence`)",
             "inline that text into `Inbound.text` yourself",
             "the coordinator does not look `reply_to` up",
@@ -179,7 +179,7 @@ fn channel_adapter_guide() {
             "## 16a. Using the CONNECT tunnel",
             "x-kubeclaw-token: <tunnel token>",
             "**Authority matching.**",
-            "**8 tunnels per entry.**",
+            "The cap is per catalog entry and per broker process (per replica), not across all adapters, and is not configurable.",
             "**300 seconds idle.**",
             "**One host and port per entry.**",
             "The token is checked when the tunnel opens. An open tunnel is not cut when the token expires.",
@@ -199,5 +199,5 @@ fn deploy_templates() {
         &["name: broker-tunnel-egress", "NetworkPolicies are additive: this ADDS egress rules to the broker"],
     );
     let r = read_norm("deploy/reference/broker-egress-to-capability-namespace.yaml");
-    assert_mentions("broker-egress-to-capability-namespace.yaml", &r, &["kind: NetworkPolicy"]);
+    assert_mentions("broker-egress-to-capability-namespace.yaml", &r, &["Without a matching clause the broker's connection is dropped at the network layer"]);
 }

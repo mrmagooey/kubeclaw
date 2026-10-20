@@ -66,9 +66,14 @@ fn conversation_get_returns_the_row_and_a_coded_404() -> Result<()> {
     ))?;
     let id = psql_scalar(&format!("SELECT id FROM conversation WHERE conversation_ref = '{conv_ref}'"))?;
 
-    let row = admin.json(&["conversation", "get", &id])?;
-    ensure!(row["id"] == id.as_str() && row["ref"] == conv_ref.as_str(), "get returns the row: {row}");
-    ensure!(row["instance"] == instance.as_str(), "get names the instance: {row}");
+    // The CLI prints one TSV line: id, instance, ref, owner, created_at.
+    let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &["conversation", "get", &id, "--token", &admin.token], None)?;
+    ensure!(ok, "conversation get failed: {err}");
+    let cols: Vec<&str> = out.lines().last().unwrap_or("").split('\t').collect();
+    ensure!(
+        cols.len() >= 3 && cols[0] == id && cols[1] == instance && cols[2] == conv_ref,
+        "get prints id, instance and ref: {out:?}"
+    );
 
     // The same row over HTTP.
     let resp = client()?
@@ -77,7 +82,10 @@ fn conversation_get_returns_the_row_and_a_coded_404() -> Result<()> {
         .send()?;
     ensure!(resp.status().as_u16() == 200, "GET /admin/conversations/:id: {}", resp.status());
     let http_row: Value = resp.json()?;
-    ensure!(http_row["id"] == id.as_str(), "http row: {http_row}");
+    ensure!(
+        http_row["id"] == id.as_str() && http_row["instance"] == instance.as_str() && http_row["ref"] == conv_ref.as_str(),
+        "http row: {http_row}"
+    );
 
     // An unknown id is a coded 404, and the CLI prefixes it.
     let missing = "00000000-0000-4000-8000-000000000000";
@@ -199,5 +207,14 @@ fn a_blob_upload_with_the_channel_prefixed_headers_succeeds() -> Result<()> {
         .body(bytes)
         .send()?;
     ensure!(resp.status().as_u16() == 401, "a mixed pair is refused: {}", resp.status());
+    // The reverse mix: the legacy instance header with only a channel-prefixed credential.
+    let resp = c
+        .post(&url)
+        .header("x-kubeclaw-instance", &instance)
+        .header("x-kubeclaw-channel-credential", &credential)
+        .header("content-type", "image/png")
+        .body(b"reverse mix".to_vec())
+        .send()?;
+    ensure!(resp.status().as_u16() == 401, "the reverse mixed pair is refused: {}", resp.status());
     Ok(())
 }
