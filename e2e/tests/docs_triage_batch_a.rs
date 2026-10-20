@@ -75,7 +75,7 @@ fn admin_api() {
             "### GET /admin/conversations/:id",
             "`404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.",
             "this table only lists what a `PUT` itself checks",
-            "not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-`",
+            "containing `__`, starting or ending with `_`, or longer than 61 characters (`400 invalid_name`, `field: name`)",
             "more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$`",
             "These are the checks at `PUT` time. They are not re-run later",
             "A manifest with no `workload` gets only the scheme check on `endpoint`",

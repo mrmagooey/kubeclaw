@@ -1461,8 +1461,14 @@ C15 and C16 test the purpose fence. `verify_identity` accepts any `purpose`, so 
 platform stops a probe or lifecycle token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
 
 ```rust
-// `claims` came from verify_identity (section 5b). Hook tools are the exception, see 5m.
-if matches!(claims.purpose.as_deref(), Some("probe") | Some("lifecycle")) && !is_lifecycle_hook(tool) {
+// `claims` came from verify_identity (section 5b). A probe token never calls a tool; a lifecycle token may call
+// only the lifecycle hooks (section 5m).
+let allowed = match claims.purpose.as_deref() {
+    Some("probe") => false,
+    Some("lifecycle") => is_lifecycle_hook(tool), // kubeclaw/on_principal_{disabled,enabled,erased}
+    _ => true,
+};
+if !allowed {
     return jsonrpc_error(id, "this token may not call tools"); // or HTTP 403
 }
 ```

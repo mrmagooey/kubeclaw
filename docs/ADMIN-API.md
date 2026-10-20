@@ -342,7 +342,7 @@ and an unknown field is refused.
 
 | Field | Type | Meaning | Refused with `400` when |
 |---|---|---|---|
-| `name` | string | the capability's name; the `aud` of its identity token | not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-` |
+| `name` | string | the capability's name; the `aud` of its identity token | not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-`; also (a newly PUT name, including a re-PUT of a stored one) containing `__`, starting or ending with `_`, or longer than 61 characters (`400 invalid_name`, `field: name`) |
 | `image` | string | digest-pinned image reference (provenance only, never verified) | not `<ref>@sha256:<64 hex>` |
 | `endpoint` | string | the MCP URL the coordinator calls | not a valid URL, or a scheme other than `http`/`https`; with `workload`, see below |
 | `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog (unless it names an operator service), or an id naming a tunnel or verify-only entry |
@@ -668,8 +668,9 @@ routes' plain-text refusals.
 
 ### POST /v1/blobs
 
-Channel credential. Uploads an attachment: `Authorization: Bearer <channel credential>`, `x-kubeclaw-instance:
-<instance id>`, `Content-Type` an allowed image or `audio/*` type, raw bytes (at most 5 MiB) as the body. See
+Channel credential. Uploads an attachment: `x-kubeclaw-channel-instance: <instance id>` and
+`x-kubeclaw-channel-credential: <channel credential>` (the older `x-kubeclaw-instance` with `Authorization: Bearer` is
+still accepted when neither channel-prefixed header is present; never a mix), `Content-Type` an allowed image or `audio/*` type, raw bytes (at most 5 MiB) as the body. See
 `docs/channel-adapter-guide.md`.
 
 ### GET /v1/blobs/:sha256

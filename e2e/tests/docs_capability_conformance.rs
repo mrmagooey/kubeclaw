@@ -80,7 +80,7 @@ fn section_5l_documents_the_typ_and_purpose_fence_checks_and_jwks() {
         "| C15 | probe token refused on tools/call (5m)",
         "| C16 | lifecycle token refused on tools/call (5m)",
         "only your capability can enforce it",
-        "Some(\"probe\") | Some(\"lifecycle\")",
+        "Some(\"lifecycle\") => is_lifecycle_hook(tool)",
         "GET /keys.jwks",
     ]);
 }
