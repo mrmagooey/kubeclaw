@@ -4,6 +4,7 @@ mod device;
 pub(crate) use device::valid_native;
 pub mod gate;
 pub mod history;
+pub mod outbox;
 pub mod registry;
 pub mod sink;
 
@@ -290,6 +291,9 @@ impl ChannelServiceImpl {
         deps: Arc<TurnDeps>,
         sink: Arc<RegistryOutboundSink>,
     ) -> Self {
+        // #155: ends of `acks` instances are stored through this pool and redelivered when an `acks` session attaches.
+        sink.set_pool(deps.pool.clone());
+        outbox::wire(&registry, deps.pool.clone());
         ChannelServiceImpl {
             registry,
             deps,
@@ -517,6 +521,37 @@ fn build_registered(
     }
 }
 
+/// #155: stores the `acks` value this Register declared (latest wins) and updates the in-memory copy. Flipping true to
+/// false expires the instance's pending stored ends, which are never sent to a non-`acks` session. `false` = the flag
+/// could not be stored and the session must not attach.
+async fn record_acks(
+    pool: &sqlx::PgPool,
+    registry: &ConnectionRegistry,
+    instance_id: &str,
+    declared: bool,
+) -> bool {
+    if let Err(e) = kubeclaw_store::registry::set_acks(pool, instance_id, declared).await {
+        tracing::error!(error = %e, instance_id, "recording the declared acks flag failed");
+        return false;
+    }
+    let previous = registry.set_instance_acks(instance_id, declared);
+    // An unknown previous value (cache not loaded) is treated as possibly true: expiring nothing is cheap.
+    if !declared && previous != Some(false) {
+        match kubeclaw_store::channel_outbound::expire_instance(pool, instance_id).await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(
+                instance_id,
+                expired = n,
+                "adapter registered without acks: expired its stored undelivered ends"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, instance_id, "expiring stored ends after acks was dropped failed")
+            }
+        }
+    }
+    true
+}
+
 async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -591,6 +626,12 @@ async fn handle_connection_body(
                     return;
                 }
             };
+            if !record_acks(&deps.pool, &registry, &register.instance_id, features.acks).await {
+                let _ = tx
+                    .send(Err(Status::internal("channel registration failed")))
+                    .await;
+                return;
+            }
             tracing::info!(
                 instance_id = %register.instance_id,
                 version = %register.version,

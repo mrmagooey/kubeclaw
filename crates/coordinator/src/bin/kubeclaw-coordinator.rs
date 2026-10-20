@@ -589,7 +589,13 @@ async fn run_server_inner(
         }));
     }
 
+    // #155: the cached per-instance `acks` flags, so the end path never queries the database to decide whether to
+    // store an end. Loaded before anything can send one.
+    registry.load_acks_flags(kubeclaw_store::registry::load_acks_flags(&pool).await?);
+    kubeclaw_coordinator::channel::outbox::wire(&registry, pool.clone());
+
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+    sink.set_pool(pool.clone());
 
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));

@@ -13,8 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
-    Error as WireError, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
+    Error as WireError, Features, OutboundChunk, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
 };
+use kubeclaw_proto::prost::Message;
+use kubeclaw_store::channel_outbound::EnqueueOutcome;
+use sqlx::PgPool;
 
 use super::registry::{ConnectionRegistry, RouteOutcome, SessionId};
 use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
@@ -63,11 +66,22 @@ pub struct RegistryOutboundSink {
     /// Per-turn originating session (S6, #54), set by the Inbound path. A turn with none recorded (scheduled, task delivery,
     /// follow-up) follows the instance's current session. Released by `forget_turn`, which `finish` calls.
     turn_sessions: Mutex<HashMap<String, SessionId>>,
+    /// #155: where ends of `acks` instances are stored. Unset (tests, or before wiring) = every end takes the in-memory path.
+    pool: std::sync::OnceLock<PgPool>,
+}
+
+/// What `take_end_parts` releases about a turn at its terminal message.
+struct EndParts {
+    instance_id: String,
+    conversation_ref: String,
+    consumed_secret: bool,
+    target: Option<SessionId>,
 }
 
 impl RegistryOutboundSink {
     pub fn new(registry: Arc<ConnectionRegistry>) -> Self {
         RegistryOutboundSink {
+            pool: std::sync::OnceLock::new(),
             registry,
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
@@ -75,6 +89,11 @@ impl RegistryOutboundSink {
             consumed: Mutex::new(Default::default()),
             turn_sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Gives the sink the pool it stores `acks` instances' ends in. The first call wins; later ones are ignored.
+    pub fn set_pool(&self, pool: PgPool) {
+        let _ = self.pool.set(pool);
     }
 
     /// Records how `turn_id`'s Start is to be correlated; read (not consumed) by `send_start`, so a repeated Start
@@ -291,15 +310,17 @@ impl OutboundSink for RegistryOutboundSink {
         error: Option<String>,
         rich: OutboundRich,
     ) -> anyhow::Result<RouteOutcome> {
-        Ok(self.finish(
-            turn_id,
-            text,
-            error.map(|message| WireError {
-                code: crate::turn::TURN_ERROR_CODE.to_string(),
-                message,
-            }),
-            rich,
-        ))
+        Ok(self
+            .finish(
+                turn_id,
+                text,
+                error.map(|message| WireError {
+                    code: crate::turn::TURN_ERROR_CODE.to_string(),
+                    message,
+                }),
+                rich,
+            )
+            .await)
     }
 
     async fn send_end_coded(
@@ -308,34 +329,26 @@ impl OutboundSink for RegistryOutboundSink {
         code: &str,
         message: &str,
     ) -> anyhow::Result<RouteOutcome> {
-        Ok(self.finish(
-            turn_id,
-            "",
-            Some(WireError {
-                code: code.to_string(),
-                message: message.to_string(),
-            }),
-            OutboundRich::default(),
-        ))
+        Ok(self
+            .finish(
+                turn_id,
+                "",
+                Some(WireError {
+                    code: code.to_string(),
+                    message: message.to_string(),
+                }),
+                OutboundRich::default(),
+            )
+            .await)
     }
 }
 
 impl RegistryOutboundSink {
-    /// The shared terminal step: releases the turn's binding (so a second End for the
-    /// same turn is unroutable: one End by construction), gates rich content by the
-    /// declared `Features`, routes. This is the former body of `send_end`, moved verbatim
-    /// apart from taking an already-built `WireError`.
-    fn finish(
-        &self,
-        turn_id: &str,
-        text: &str,
-        error: Option<WireError>,
-        rich: OutboundRich,
-    ) -> RouteOutcome {
-        // Released here, not resolved via `instance_for`: this is the
-        // turn's terminal message, so there is nothing left for this
-        // `turn_id` to route after it -- leaving the entry behind would
-        // leak one map entry per turn for the life of the process.
+    /// Releases the turn's bindings at its terminal message (so a second End for the same turn is unroutable: one End
+    /// by construction). `None` = never bound.
+    fn take_end_parts(&self, turn_id: &str) -> Option<EndParts> {
+        // Released here, not resolved via `instance_for`: this is the turn's terminal message, so there is nothing
+        // left for this `turn_id` to route after it -- leaving the entry behind would leak one map entry per turn.
         let instance_id = self.turn_instances.lock().unwrap().remove(turn_id);
         let conversation_ref = self
             .turn_conversations
@@ -348,27 +361,31 @@ impl RegistryOutboundSink {
         // read BEFORE `forget_turn` releases the pin
         let target = self.target_of(turn_id);
         self.forget_turn(turn_id);
-        let Some(instance_id) = instance_id else {
-            // Never bound (e.g. `bind_turn` was never called for this
-            // `turn_id`) -- there is no instance to route to, which is the
-            // same "nothing received this" fact `UnknownInstance` already
-            // names on the registry's own side of this call.
-            return RouteOutcome::UnknownInstance;
-        };
-        // An error end never carries rich content, whatever the caller passed
-        // (spec §6.3): attachments, links and the note are all dropped.
+        // Never bound (e.g. `bind_turn` was never called) has no instance to route to: the same "nothing received
+        // this" fact `UnknownInstance` names on the registry's side.
+        instance_id.map(|instance_id| EndParts {
+            instance_id,
+            conversation_ref,
+            consumed_secret,
+            target,
+        })
+    }
+
+    /// Spec §6.3 / R8: the ONE place declared Features decide what extras a channel receives. No recorded features ==
+    /// none declared (fail closed). An error end never carries rich content, whatever the caller passed (spec §6.3).
+    fn shape_end(
+        turn_id: &str,
+        text: &str,
+        error: &Option<WireError>,
+        rich: &OutboundRich,
+        parts: &EndParts,
+        features: Features,
+    ) -> OutboundEnd {
         let rich = if error.is_some() {
             OutboundRich::default()
         } else {
-            rich
+            rich.clone()
         };
-        // Spec §6.3 / R8: the ONE place declared Features decide what extras a
-        // channel receives. No recorded features == none declared (fail closed;
-        // `send_chunk`'s legacy default is deliberately not shared).
-        let features = self
-            .registry
-            .features_for(&instance_id, target)
-            .unwrap_or_default();
         let (attachments, text) = match (rich.attachments.is_empty(), features.attachments) {
             (true, _) => (vec![], text.to_string()),
             (false, true) => (rich.attachments, text.to_string()),
@@ -382,19 +399,82 @@ impl RegistryOutboundSink {
         } else {
             vec![]
         };
-        self.registry.route_end_to(
-            &instance_id,
-            OutboundEnd {
-                turn_id: turn_id.to_string(),
-                text,
-                attachments,
-                error,
-                consulted_links,
-                inbound_consumed_secret: consumed_secret,
-                conversation_ref,
-            },
-            target,
+        OutboundEnd {
+            turn_id: turn_id.to_string(),
+            text,
+            attachments,
+            error: error.clone(),
+            consulted_links,
+            inbound_consumed_secret: parts.consumed_secret,
+            conversation_ref: parts.conversation_ref.clone(),
+        }
+    }
+
+    /// The shared terminal step: releases the turn's binding, gates rich content by the declared `Features`, routes.
+    /// For an instance whose adapter declared `acks` the end is stored first (#155, spec §6).
+    async fn finish(
+        &self,
+        turn_id: &str,
+        text: &str,
+        error: Option<WireError>,
+        rich: OutboundRich,
+    ) -> RouteOutcome {
+        let Some(parts) = self.take_end_parts(turn_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        let instance_id = parts.instance_id.as_str();
+        let pinned_features = || {
+            self.registry
+                .features_for(instance_id, parts.target)
+                .unwrap_or_default()
+        };
+        let store_in = self
+            .pool
+            .get()
+            .filter(|_| self.registry.instance_acks(instance_id));
+        let Some(pool) = store_in else {
+            let end = Self::shape_end(turn_id, text, &error, &rich, &parts, pinned_features());
+            return self.registry.route_end_to(instance_id, end, parts.target);
+        };
+        // The stored frame is shaped for the instance's `acks` sessions: the originating pin plays no part.
+        let features = self
+            .registry
+            .stored_end_features(instance_id)
+            .unwrap_or_default();
+        let end = Self::shape_end(turn_id, text, &error, &rich, &parts, features);
+        let frame = end.encode_to_vec();
+        match kubeclaw_store::channel_outbound::enqueue(
+            pool,
+            instance_id,
+            turn_id,
+            &parts.conversation_ref,
+            &frame,
         )
+        .await
+        {
+            Ok(EnqueueOutcome::Stored) => self.registry.route_stored_end(instance_id, end),
+            Ok(EnqueueOutcome::NoConversation) => {
+                // Not durable by design (refusal, duplicate or auth-refusal end for a conversation that was never
+                // created, or an erased one): live to the originating session if any, else dropped.
+                let end = Self::shape_end(turn_id, text, &error, &rich, &parts, pinned_features());
+                let outcome = self
+                    .registry
+                    .route_end_unbuffered_to(instance_id, end, parts.target);
+                if outcome == RouteOutcome::Dropped {
+                    tracing::debug!(
+                        instance_id,
+                        turn_id,
+                        "end of a conversation with no stored state dropped: no live session"
+                    );
+                }
+                outcome
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, instance_id, turn_id, "storing a channel end failed; using the in-memory path");
+                let end = Self::shape_end(turn_id, text, &error, &rich, &parts, pinned_features());
+                self.registry.route_end_to(instance_id, end, parts.target)
+            }
+        }
     }
 }
 
