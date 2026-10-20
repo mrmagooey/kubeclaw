@@ -1375,8 +1375,14 @@ async fn a_non_acks_sessions_ack_causes_no_database_write() {
         .await
         .unwrap();
     // Session 1 (acks) is live and owns the row; session 2 (plain) sends Acks naming it.
-    let (_tx1, _stream1, _r) = connect(&s, acking()).await;
     store_row(&s, "t1").await;
+    let (_tx1, mut stream1, _r) = connect(&s, acking()).await;
+    next_end(&mut stream1).await;
+    // The attach redelivery's own bookkeeping (mark_sent) must be done before the row's version is sampled.
+    wait_for("redelivery bookkeeping", || async {
+        pending_for_instance(&s.pool, "chan-a", 10).await.unwrap()[0].attempts == 1
+    })
+    .await;
     let (tx2, _stream2, _r) = connect(&s, plain()).await;
     let before = xmin(&s.pool, "t1").await;
     tx2.send(ack_msg(ok_ack("t1"))).await.unwrap();
