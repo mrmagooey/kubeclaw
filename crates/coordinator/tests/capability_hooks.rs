@@ -751,7 +751,14 @@ async fn on_attachment_payloads_are_built_per_capability_from_its_mime_filter() 
         one_result(hook, ok_result("x")),
     ));
     let deps = test_deps(pool, fake.clone(), keyring);
-    let atts = [desc("image/png", "i.png"), desc("audio/wav", "a.wav")];
+    let with_index = |mut d: AttachmentDescriptor, i: usize| {
+        d.block["index"] = json!(i);
+        d
+    };
+    let atts = [
+        with_index(desc("image/png", "i.png"), 0),
+        with_index(desc("audio/wav", "a.wav"), 1),
+    ];
     let out = run_attachment_hooks(&deps, &ctx, &atts).await.unwrap();
     let names: Vec<_> = out
         .iter()
@@ -777,6 +784,13 @@ async fn on_attachment_payloads_are_built_per_capability_from_its_mime_filter() 
         vec!["image/png", "audio/wav"]
     );
     assert_eq!(blocks("http://audio.test/mcp"), vec!["audio/wav"]);
+    // `index` is the position in the ORIGINAL list, untouched by a capability's filter.
+    let audio_args = &args
+        .iter()
+        .find(|(e, _)| e == "http://audio.test/mcp")
+        .unwrap()
+        .1;
+    assert_eq!(audio_args["attachments"][0]["index"], 1);
 
     // An image-only message: the audio-filtered capability is not called and records no audio.
     let out = run_attachment_hooks(&deps, &ctx, &[desc("image/png", "i.png")])

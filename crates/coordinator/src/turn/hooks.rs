@@ -100,6 +100,22 @@ pub fn injected_content(records: &[HookRecord]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// #124: whether the audio in a message was handled. True when some capability that received an `audio/*`
+/// attachment answered successfully with at least one MCP text block whose text is not blank. Empty `content` is
+/// the documented "not handled" reply, and a capability that received only images never counts.
+pub fn audio_covered(records: &[HookRecord]) -> bool {
+    records
+        .iter()
+        .filter(|r| r.received_audio && r.outcome == HookOutcome::Ok)
+        .any(|r| {
+            r.content.as_array().is_some_and(|blocks| {
+                blocks.iter().any(|b| {
+                    b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                })
+            })
+        })
+}
+
 /// One attachment as `on_attachment` sees it: the MIME the per-capability filter is matched against, and the ready
 /// MCP content block sent for it.
 #[derive(Debug, Clone)]
@@ -473,6 +489,49 @@ async fn run_phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rec(received_audio: bool, outcome: HookOutcome, content: serde_json::Value) -> HookRecord {
+        HookRecord {
+            capability: "c".into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio,
+            content,
+            meta: None,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn audio_coverage_needs_a_text_block_from_a_capability_that_received_audio() {
+        let text = serde_json::json!([{"type": "text", "text": "hello"}]);
+        // A no-filter capability that got the audio and returned [] does not cover it.
+        assert!(!audio_covered(&[rec(
+            true,
+            HookOutcome::Ok,
+            serde_json::json!([])
+        )]));
+        // No records at all (nobody registered).
+        assert!(!audio_covered(&[]));
+        // An image captioner that got only the image does not count, even with text.
+        assert!(!audio_covered(&[rec(false, HookOutcome::Ok, text.clone())]));
+        // Whitespace-only text and non-text blocks do not count.
+        assert!(!audio_covered(&[rec(
+            true,
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": " \n\t"}, {"type": "image", "data": "x"}])
+        )]));
+        // A failed outcome does not count.
+        assert!(!audio_covered(&[rec(
+            true,
+            HookOutcome::IsError,
+            text.clone()
+        )]));
+        // A transcriber with text passes, alongside an empty captioner.
+        assert!(audio_covered(&[
+            rec(false, HookOutcome::Ok, serde_json::json!([])),
+            rec(true, HookOutcome::Ok, text),
+        ]));
+    }
 
     #[test]
     fn sanitize_strips_bidi_and_zero_width_and_collapses_whitespace() {
