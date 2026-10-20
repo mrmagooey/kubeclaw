@@ -215,11 +215,11 @@ fn a_reply_whose_request_was_dropped_is_failed_recipient_gone_and_audited_once()
         }))
         .timeout(Duration::from_secs(2))
         .send();
-    assert!(
-        sent.is_err(),
-        "the request must time out (be dropped) mid-turn"
-    );
-    drop(sent);
+    // The SSE head may arrive before the timeout; reading the body then times out instead. Either
+    // way the connection is closed here, mid-turn, which drops the adapter's render channel.
+    if let Ok(response) = sent {
+        let _ = response.text();
+    }
 
     let turn = wait_until(
         "the End's row failed with recipient_gone",
