@@ -800,3 +800,39 @@ async fn the_tick_returns_while_a_scheduled_turn_runs_and_that_turn_holds_the_sl
         .await
         .unwrap();
 }
+
+/// #151: an anonymous sender with no `schedule_create` bucket is refused with the unchanged generic text; the log names
+/// the cause as `anonymous_no_bucket`.
+#[tokio::test]
+async fn schedule_create_by_an_anonymous_sender_logs_the_anonymous_no_bucket_reason() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let log = shared_log_buf();
+    let channel = format!("chan-anon-{}", uuid::Uuid::new_v4());
+    insert_channel(&pool, &channel, "none").await;
+    let ctx = turn_ctx(
+        &pool,
+        PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+        &channel,
+        "room",
+    )
+    .await;
+    let err =
+        kubeclaw_coordinator::schedule::handle_schedule_turn(&pool, &ctx, serde_json::json!({}))
+            .await
+            .expect_err("refused");
+    assert!(
+        err.to_string()
+            .contains(kubeclaw_coordinator::quota::ANONYMOUS_DENIED_MESSAGE),
+        "wire text unchanged: {err}"
+    );
+    assert!(
+        !err.to_string().contains("anonymous_no_bucket"),
+        "the reason never reaches the user text"
+    );
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("anonymous_no_bucket") && l.contains(&channel)),
+        "log names the reason: {text}"
+    );
+}

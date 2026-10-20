@@ -268,7 +268,7 @@ or writes anything, so the refusal is identical for every caller and for any tok
 |---|---|---|
 | `Inbound.text` | 262144 bytes (256 KiB), counted in UTF-8 bytes, not characters. Checked when `control` is `CONTROL_NONE`; a CANCEL's text is ignored and not limited (`max_inbound_text_bytes`) | `message_too_large` |
 | `Inbound.conversation_ref` | 1 to 512 bytes, no NUL character (`max_conversation_ref_bytes`). Empty, longer, or containing NUL is refused, on a CANCEL too | `invalid_conversation_ref` |
-| `Inbound.native_identity` | On `none` and `adapter_attested` instances: at most 256 characters, no control character (including NUL and newline). An empty value is not judged by this limit (it behaves as it always did on each scheme). Not checked on `oidc_jwt` or `matrix_event`, where the verified identity is used and the field is not | `invalid_native_identity` |
+| `Inbound.native_identity` | On `none` and `adapter_attested` instances: at most 256 characters, no control character (including NUL and newline). An empty value is not judged by this limit (it behaves as it always did on each scheme). Not checked on `oidc_jwt`, `matrix_event` or `signed_webhook`, where the verified identity is used and the field is not | `invalid_native_identity` |
 | `Inbound.idempotency_key`, `Inbound.native_message_id` | No limit of their own; they are bounded only by the 1 MiB frame below. The coordinator hashes the idempotency key into a fixed 64-character digest, so a long key costs nothing at rest, but keep both short (an id, not a payload) | none |
 | One inbound gRPC frame | 1048576 bytes (1 MiB), the whole encoded frame. Attachments are not inside it: they go on the blob listener (section 4) and only their refs travel in the frame | gRPC status, see below |
 

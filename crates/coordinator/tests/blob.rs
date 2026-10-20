@@ -625,3 +625,54 @@ async fn channel_prefixed_header_pair_works_for_upload_and_fetch_and_wins_over_t
         .unwrap();
     assert_eq!(half.status(), 401);
 }
+
+#[tokio::test]
+async fn a_present_but_incomplete_or_unparsable_channel_header_is_401_never_a_legacy_fallback() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-ha", "secret-ha").await;
+    insert_channel_with_credential(&pool, "chan-hb", "secret-hb").await;
+    let base = spawn_blob_server(pool).await;
+    let client = reqwest::Client::new();
+    let sha = "d".repeat(64);
+    let url = format!("{base}/v1/blobs/{sha}");
+    // Positive control: the legacy pair alone passes auth (unknown hash is the empty 404).
+    let ok = client
+        .get(&url)
+        .header("x-kubeclaw-instance", "chan-ha")
+        .header("authorization", "Bearer secret-ha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 404);
+    // Credential-only half pair, with a valid legacy pair alongside: 401.
+    let half = client
+        .get(&url)
+        .header("x-kubeclaw-channel-credential", "secret-ha")
+        .header("x-kubeclaw-instance", "chan-ha")
+        .header("authorization", "Bearer secret-ha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(half.status(), 401);
+    // Both channel headers present but not visible ASCII, valid legacy pair alongside: 401.
+    let bad = reqwest::header::HeaderValue::from_bytes(b"chan-\x80").unwrap();
+    let unparsable = client
+        .get(&url)
+        .header("x-kubeclaw-channel-instance", bad.clone())
+        .header("x-kubeclaw-channel-credential", bad)
+        .header("x-kubeclaw-instance", "chan-ha")
+        .header("authorization", "Bearer secret-ha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unparsable.status(), 401);
+    // Legacy pair mixed across instances: instance A with the credential of B.
+    let mixed = client
+        .get(&url)
+        .header("x-kubeclaw-instance", "chan-ha")
+        .header("authorization", "Bearer secret-hb")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed.status(), 401);
+}

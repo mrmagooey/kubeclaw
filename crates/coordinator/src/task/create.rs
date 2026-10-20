@@ -142,7 +142,10 @@ async fn run(
     {
         QuotaDecision::Allow => None,
         QuotaDecision::Exceeded { .. } => Some("quota"),
-        QuotaDecision::AnonymousDenied => Some("anonymous"),
+        QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, instance_id = %ctx.channel_instance, "task creation refused: anonymous sender with no task_create bucket");
+            Some("anonymous")
+        }
     };
     // (4) The pinned context, never the capability's `_meta`.
     let outcome = task::create_task(

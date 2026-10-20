@@ -183,28 +183,32 @@ const INSTANCE_HEADER: &str = "x-kubeclaw-instance";
 /// used exclusively (a missing half is a 401); the two pairs are never mixed.
 #[allow(clippy::result_large_err)]
 fn blob_auth(headers: &HeaderMap) -> Result<(String, String), axum::response::Response> {
+    // Present means present, parsable or not: an unreadable channel-prefixed header is a 401, never a reason
+    // to fall back to the legacy pair.
+    if headers.contains_key(CHANNEL_INSTANCE_HEADER)
+        || headers.contains_key(CHANNEL_CREDENTIAL_HEADER)
+    {
+        let get = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        return match (get(CHANNEL_INSTANCE_HEADER), get(CHANNEL_CREDENTIAL_HEADER)) {
+            (Some(i), Some(c)) => Ok((i, c)),
+            _ => Err((
+                StatusCode::UNAUTHORIZED,
+                "x-kubeclaw-channel-instance and x-kubeclaw-channel-credential must both be present and valid",
+            )
+                .into_response()),
+        };
+    }
     let get = |name: &str| {
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    let (new_i, new_c) = (get(CHANNEL_INSTANCE_HEADER), get(CHANNEL_CREDENTIAL_HEADER));
-    if new_i.is_some() || new_c.is_some() {
-        return match (new_i, new_c) {
-            (Some(i), Some(c)) => Ok((i, c)),
-            (None, _) => Err((
-                StatusCode::UNAUTHORIZED,
-                "missing x-kubeclaw-channel-instance header",
-            )
-                .into_response()),
-            (_, None) => Err((
-                StatusCode::UNAUTHORIZED,
-                "missing x-kubeclaw-channel-credential header",
-            )
-                .into_response()),
-        };
-    }
     let Some(instance_id) = get(INSTANCE_HEADER) else {
         return Err((
             StatusCode::UNAUTHORIZED,

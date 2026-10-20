@@ -118,6 +118,7 @@ pub async fn handle_schedule_turn(
         // fu-11: never a numeric retry-after for the anonymous fail-closed
         // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, instance_id = %ctx.channel_instance, "schedule_create refused: anonymous sender with no schedule_create bucket");
             anyhow::bail!("{SCHEDULE_TURN_TOOL}: {}", quota::ANONYMOUS_DENIED_MESSAGE);
         }
     }
@@ -468,6 +469,7 @@ async fn prepare_fire(
         // fu-11: never a numeric retry-after for the anonymous fail-closed
         // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
+            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, schedule_id = ?row.id, "scheduled turn refused: anonymous sender with no schedule_fire bucket");
             return deny(deps, row, quota::ANONYMOUS_DENIED_MESSAGE)
                 .await
                 .map(Prepared::Done);
