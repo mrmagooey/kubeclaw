@@ -66,6 +66,7 @@ impl Config {
                 threads: false,
                 reactions: false,
                 max_message_bytes: MAX_MESSAGE_BYTES,
+                acks: false,
             }),
         }
     }

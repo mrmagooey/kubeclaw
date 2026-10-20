@@ -859,6 +859,7 @@ async fn post_message(
                         .send(Outbox::Ack(Ack {
                             turn_id: turn_id.clone(),
                             native_message_id: format!("web:{idem}"),
+                            error: None,
                         }))
                         .await;
                     let _ = render_tx

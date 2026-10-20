@@ -128,6 +128,7 @@ impl Config {
                 consulted_links: self.declare_consulted_links,
                 redaction: false,
                 presence: self.declare_presence,
+                acks: false,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
@@ -1226,6 +1227,7 @@ async fn post_message(
                         .send(Outbox::Ack(Ack {
                             turn_id: turn_id.clone(),
                             native_message_id: format!("http:{idem}"),
+                            error: None,
                         }))
                         .await;
                     let _ = render_tx
