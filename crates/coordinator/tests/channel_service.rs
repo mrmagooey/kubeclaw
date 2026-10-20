@@ -3373,6 +3373,86 @@ async fn a_queued_message_ended_by_shutdown_releases_its_recorded_key() {
     );
 }
 
+#[tokio::test]
+async fn a_queued_duplicate_gets_start_and_end_and_does_not_block_the_next_message() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-qd", "cred").await;
+    link_identity_with_grants(&pool, "chan-qd", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-qd", "cred").await;
+    send_in(&tx, inbound_from("alice-native", "conv", "k1")).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1));
+    let dup = scoped_key(&pool, "chan-qd", "conv", "alice-native", "dq").await;
+    assert!(kubeclaw_store::inbound::mark_inbound_seen(&pool, "chan-qd", &dup)
+        .await
+        .unwrap());
+    // Behind the running k1 this would queue; its key is already recorded.
+    send_in(&tx, inbound_from("alice-native", "conv", "dq")).await;
+    expect_duplicate_pair(&mut stream, "dq").await;
+    send_in(&tx, inbound_from("alice-native", "conv", "k3")).await;
+    let s3 = recv_start(&mut stream).await;
+    assert!(s3.queued, "k3 queues normally behind k1");
+    assert_eq!(
+        deps.turn_control.snapshot().len(),
+        2,
+        "k1 running + k3 queued: the duplicate's waiter was removed"
+    );
+    release.add_permits(2);
+    assert!(recv_end(&mut stream).await.error.is_none());
+    assert!(recv_end(&mut stream).await.error.is_none());
+    assert_eq!(started.recv().await, Some(2), "k3 ran");
+}
+
+#[tokio::test]
+async fn a_queued_message_whose_key_cannot_be_recorded_is_refused_and_does_not_block_the_next() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-qf", "cred").await;
+    link_identity_with_grants(&pool, "chan-qf", "alice-native", &[]).await;
+    let (llm, mut started, release) = gated();
+    let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-qf", "cred").await;
+    send_in(&tx, inbound_from("alice-native", "conv", "k1")).await;
+    recv_start(&mut stream).await;
+    assert_eq!(started.recv().await, Some(1));
+    // k1's key is recorded; from now on every insert into inbound_seen fails.
+    sqlx::query(
+        "CREATE FUNCTION fail_seen() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_seen BEFORE INSERT ON inbound_seen \
+         FOR EACH ROW EXECUTE FUNCTION fail_seen()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    send_in(&tx, inbound_from("alice-native", "conv", "k2")).await;
+    let start = recv_start(&mut stream).await;
+    let end = recv_end(&mut stream).await;
+    assert_eq!(end.turn_id, start.turn_id);
+    assert!(!start.queued);
+    assert_eq!(coded(&end).0, IDENTITY_UNAVAILABLE_CODE);
+    assert_eq!(
+        deps.turn_control.snapshot().len(),
+        1,
+        "only k1: the refused message holds no queue entry"
+    );
+    sqlx::query("DROP TRIGGER fail_seen ON inbound_seen")
+        .execute(&pool)
+        .await
+        .unwrap();
+    send_in(&tx, inbound_from("alice-native", "conv", "k3")).await;
+    assert!(recv_start(&mut stream).await.queued);
+    release.add_permits(2);
+    assert!(recv_end(&mut stream).await.error.is_none());
+    assert!(recv_end(&mut stream).await.error.is_none());
+}
+
 /// A server whose first inbound hangs in PREPARE for `prepare` (a verifier that never answers), with the
 /// session's graceful-stop wait set to `drain`.
 async fn hanging_prepare_server(
@@ -3444,9 +3524,15 @@ async fn a_half_closed_session_detaches_on_timeout_and_the_handler_carries_on() 
     let (tx, mut stream) = connect_and_register(addr, "chan-eof-t", "cred").await;
     send_in(&tx, test_inbound("native", b"$hanging-event".to_vec())).await;
     drop(tx);
+    let t0 = std::time::Instant::now();
     let closed = tokio::time::timeout(Duration::from_millis(1200), stream.message())
         .await
         .expect("the session detached after the drain timeout, before the handler answered");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(80),
+        "the session waited for the drain timeout before detaching: {:?}",
+        t0.elapsed()
+    );
     assert!(matches!(closed, Ok(None)), "clean close: {closed:?}");
     // The handler kept running: its Start and End buffer for the next session.
     let (_tx2, mut stream2) = connect_and_register(addr, "chan-eof-t", "cred").await;

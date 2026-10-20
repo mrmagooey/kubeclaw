@@ -833,6 +833,11 @@ async fn a_queued_message_whose_owner_turned_needs_relink_ends_coded_and_release
         started.try_recv().is_err(),
         "the queued message never reached the LLM"
     );
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM inbound_seen")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(seen, 1, "only m1's key remains: m2's queued key was released (#171)");
     // The slot was released: another identity's message in the SAME conversation runs.
     release.add_permits(1);
     h.send(H::inb(ACI_B, "conv-q", "m3", "third")).await;
