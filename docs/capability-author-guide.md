@@ -1465,7 +1465,7 @@ platform stops a probe or lifecycle token from running a normal tool. A sketch o
 // only the lifecycle hooks (section 5m).
 let allowed = match claims.purpose.as_deref() {
     Some("probe") => false,
-    Some("lifecycle") => is_lifecycle_hook(tool), // kubeclaw/on_principal_{disabled,enabled,erased}
+    Some("lifecycle") => is_lifecycle_hook(tool), // kubeclaw/ or kubeclaw. on_principal_{disabled,enabled,erased}
     _ => true,
 };
 if !allowed {

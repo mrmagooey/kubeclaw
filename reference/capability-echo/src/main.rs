@@ -49,7 +49,8 @@ fn lifecycle_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
     if purpose == Some(kubeclaw_broker::PROBE_PURPOSE) {
         return Some("a probe token may not call tools");
     }
-    let is_hook = LIFECYCLE_HOOKS.contains(&tool);
+    // Either spelling (`kubeclaw/` or `kubeclaw.`) of a lifecycle hook is the hook.
+    let is_hook = LIFECYCLE_HOOKS.contains(&canonical_name(tool).as_ref());
     let is_lifecycle = purpose == Some(kubeclaw_broker::LIFECYCLE_PURPOSE);
     match (is_hook, is_lifecycle) {
         (true, false) => Some("lifecycle hooks require a lifecycle token"),
@@ -2128,6 +2129,25 @@ mod tests {
                 "positive control: {hook}"
             );
         }
+    }
+
+    #[test]
+    fn the_dotted_lifecycle_spellings_are_fenced_like_the_slash_ones() {
+        for hook in LIFECYCLE_HOOKS {
+            let dotted = hook.replacen("kubeclaw/", "kubeclaw.", 1);
+            assert_eq!(
+                lifecycle_fence(&dotted, Some("lifecycle")),
+                None,
+                "{dotted}"
+            );
+            for purpose in [None, Some("probe"), Some("other")] {
+                assert!(
+                    lifecycle_fence(&dotted, purpose).is_some(),
+                    "{dotted} with purpose {purpose:?}"
+                );
+            }
+        }
+        assert!(lifecycle_fence("kubeclaw.on_turn_pre", Some("lifecycle")).is_some());
     }
 
     #[test]
