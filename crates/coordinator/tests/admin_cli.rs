@@ -215,7 +215,8 @@ async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added(
         "an ungranted principal must not be able to list users"
     );
     assert_eq!(
-        before.stderr, "not authorized: this operation requires the `read admin:users` permission",
+        before.stderr,
+        "not authorized: this operation requires the `read admin:users` permission (forbidden)",
         "the refusal prints the server's message, which names the missing grant"
     );
 
@@ -1944,7 +1945,7 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
     );
     assert!(!unknown.status_ok);
     assert!(
-        unknown.stderr.starts_with("no schedule with id `"),
+        unknown.stderr.starts_with("not found: no schedule with id `"),
         "{}",
         unknown.stderr
     );
@@ -2120,7 +2121,7 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     );
     assert!(!unknown.status_ok);
     assert!(
-        unknown.stderr.starts_with("no task with id `"),
+        unknown.stderr.starts_with("not found: no task with id `"),
         "{}",
         unknown.stderr
     );
@@ -2437,7 +2438,10 @@ async fn a_failed_command_prints_the_servers_message() {
         None,
     );
     assert!(!missing.status_ok);
-    assert_eq!(missing.stderr, "no role named `ghost-role`");
+    assert_eq!(
+        missing.stderr,
+        "not found: no role named `ghost-role` (not_found)"
+    );
 
     let path = std::env::temp_dir().join(format!("kc-errors-{}.json", std::process::id()));
     std::fs::write(

@@ -329,7 +329,10 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     {
         Ok(QuotaDecision::Allow) => {}
         Ok(QuotaDecision::Exceeded { .. }) => return defer(deps, &row).await,
-        Ok(QuotaDecision::AnonymousDenied) => return end_refused(deps, &row, "anonymous").await,
+        Ok(QuotaDecision::AnonymousDenied) => {
+            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, task = %row.id.0, "task result refused: anonymous sender with no llm_turn bucket");
+            return end_refused(deps, &row, "anonymous").await;
+        }
         Err(e) => {
             tracing::warn!(task = %row.id.0, error = ?e, "the llm_turn quota peek failed; deferring");
             return defer(deps, &row).await;

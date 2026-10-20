@@ -302,6 +302,35 @@ pub async fn list_conversations(
         .collect())
 }
 
+/// One conversation as the admin list row shows it, or `None` when the id is unknown.
+pub async fn get_conversation_admin(
+    pool: &PgPool,
+    id: uuid::Uuid,
+) -> anyhow::Result<Option<ConversationAdminRow>> {
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           WHERE c.id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+            id,
+            instance,
+            conversation_ref,
+            owner_username,
+            created_at,
+        },
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOwner {
     Set,

@@ -624,6 +624,11 @@ fn the_deployed_coordinator_refuses_seventeen_distinct_user_credentials_and_an_i
         ],
         None,
     )?;
-    ensure!(!ok && err.contains("not a valid service name"), "{err}");
+    // The schema's item pattern now mirrors `valid_service_name` (#134), so the
+    // refusal arrives from schema validation, naming the item and its pattern.
+    ensure!(
+        !ok && err.contains("/user_credentials/0") && err.contains("Bad_Name"),
+        "{err}"
+    );
     Ok(())
 }

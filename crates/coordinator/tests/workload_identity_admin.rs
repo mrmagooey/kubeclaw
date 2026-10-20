@@ -75,9 +75,10 @@ fn manifest(name: &str, endpoint: &str, workload: Option<(&str, &str)>) -> Value
 /// the ServiceAccount use the dashed form of the capability name.
 fn ext(name: &str) -> Value {
     let dns = name.replace('_', "-");
+    // https: these tests pin workload warnings, not the #136 plain-http endpoint warning.
     manifest(
         name,
-        &format!("http://{dns}.acme-docs.svc.cluster.local:8080/mcp"),
+        &format!("https://{dns}.acme-docs.svc.cluster.local:8080/mcp"),
         Some(("acme-docs", dns.as_str())),
     )
 }
@@ -914,7 +915,7 @@ async fn a_workload_put_warns_for_each_declared_credential_the_principal_is_not_
     grant_role(&e.pool, "user", &svc, "invoke", "credential:*").await;
     assert_eq!(e.put("docs_index", &m).await, (200, String::new()));
     // A legacy capability (no workload) has no exchange, hence no warning.
-    let mut legacy = manifest("legacy_cap", "http://legacy-cap:8080/mcp", None);
+    let mut legacy = manifest("legacy_cap", "https://legacy-cap:8080/mcp", None);
     legacy["credentials"] = json!(["c00"]);
     assert_eq!(e.put("legacy_cap", &legacy).await, (201, String::new()));
     // The warning reads the grants without an audit row.

@@ -79,15 +79,32 @@ pub async fn list_conversations_route(
     .await
     .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
-    Ok(Json(page.map(|r| {
-        serde_json::json!({
-            "id": r.id.to_string(),
-            "instance": r.instance,
-            "ref": r.conversation_ref,
-            "owner": r.owner_username,
-            "created_at": r.created_at.to_rfc3339(),
-        })
-    })))
+    Ok(Json(page.map(|r| conversation_json(&r))))
+}
+
+pub async fn get_conversation_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
+    let id = parse_id(&id)?;
+    let row = conversation::get_conversation_admin(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| AdminError::not_found(format!("no conversation `{id}`")).with_field("id"))?;
+    Ok(Json(conversation_json(&row)))
+}
+
+fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id.to_string(),
+        "instance": r.instance,
+        "ref": r.conversation_ref,
+        "owner": r.owner_username,
+        "created_at": r.created_at.to_rfc3339(),
+    })
 }
 
 pub async fn delete_conversation_route(

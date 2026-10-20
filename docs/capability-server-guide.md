@@ -22,8 +22,8 @@ You are semi-trusted. You hold no LLM credential; you reach the model only throu
 
 Implement `initialize`, `tools/list` and `tools/call` over HTTP POST at the endpoint. Answer with JSON or SSE. Be stateless: every
 operation is a fresh session. Do not answer the endpoint with a redirect: the coordinator never follows one. Keep each response under 1 MiB and each request
-under 30 s. Answer `notifications/initialized` with any 2xx (202 is usual) and answer the closing `DELETE` with 2xx or 405: every
-operation sends both. The coordinator today logs an HTTP refusal of `notifications/initialized` and continues, and ignores the result of the `DELETE`, but other MCP clients are strict, so answer both. The exact client behaviour, including pagination, id matching and tool-name rules, is
+under 30 s. Answer `notifications/initialized` with any 2xx (202 is usual) and answer the closing `DELETE` with 200, 202, 204, 404 or 405: every
+operation sends both. The coordinator today logs an HTTP refusal of `notifications/initialized` and continues, and ignores the result of the `DELETE`, but other MCP clients are strict, so answer both. After `initialize` the coordinator sends `MCP-Protocol-Version` (the version your `initialize` answer returned, else `2025-06-18`) on every request, including the notification and the `DELETE`. The exact client behaviour, including pagination, id matching and tool-name rules, is
 [section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you).
 
 A minimal exchange for a tool named `echo` (after `initialize` and `notifications/initialized`). Each pair is a request from the coordinator
@@ -96,6 +96,7 @@ The failure policy is fixed per hook kind. You cannot change it, because the man
   by the usual 30 s request timeout. When the phase budget runs out, a fail-closed hook fails the turn and a fail-open hook is skipped.
 - **Size.** The coordinator inlines at most 8 MiB of attachment content into one hook call (`MAX_INLINE_CONTENT_BYTES`). Over that,
   `on_attachment` fails the turn.
+- **Attachments reach you only here.** The bytes of a user's attachment arrive through `kubeclaw/on_attachment` and nowhere else. A tool cannot fetch them: a `tools/call` carries the model's arguments only. If a tool needs the content, return it from the hook (a transcript, say): the model sees the hook's result and can pass what it needs as tool arguments.
 - **Order.** Capabilities are called in name order; the results are injected in that order.
 - **Identity and delegation.** A hook call carries the same bearer identity token as a tool call, and the delegation header if your
   manifest declares `uses`.

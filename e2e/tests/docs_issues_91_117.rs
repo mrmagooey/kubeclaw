@@ -176,11 +176,14 @@ fn limits_of_the_contract_are_documented() {
         "per capability, not per tool", "`capability:<name>`", "separate capabilities",
         "no user claims", "different users", "refuse at call time",
         "always shared", "Per-user credentials are the exception", "`user_credentials`",
-        "no principal-lifecycle signal", "retention policy", "next turn is refused",
+        "Principal-lifecycle events are opt-in and not retroactive", "retention policy", "next turn is refused",
     ]);
+    assert_absent("docs/capability-author-guide.md section 5j", section, &["no principal-lifecycle signal"]);
+    assert_mentions("docs/capability-author-guide.md section 5j (lifecycle)", section, &["not retroactive", "#5m-principal-lifecycle-hooks"]);
     let install = read_norm("docs/INSTALL.md");
+    assert_absent("docs/INSTALL.md (erase)", &install, &["No registered capability is told"]);
     assert_mentions("docs/INSTALL.md (erase and registry sections)", &install, &[
-        "No registered capability is told", "section 5j", "`image` is a provenance field",
+        "A capability that declares the principal-lifecycle hooks is told that a user was disabled or erased", "events are not retroactive", "section 5m", "section 5j", "`image` is a provenance field",
     ]);
     // Per-tool authorization really is per capability in the code the guide describes.
     let tools = read_raw("crates/coordinator/src/turn/tools.rs");

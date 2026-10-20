@@ -70,6 +70,21 @@ users tool access.
   which also describes retention); send a user's ID token only to the coordinator, in `Inbound.signed_payload`; and send a refresh
   token only to the IdP's token endpoint, through the broker. See also [`oidc_jwt` channels](#oidc_jwt-channels).
 
+### State of a `credential_mode: local` adapter
+
+An adapter whose channel type is `credential_mode: local` keeps the account's own secret on its side: a device secret, a session key
+store, a login token for the third-party account. That is account material, not a platform secret. The rule above names the platform's
+secrets (the OIDC client secret, LLM or API keys, anything the broker injects); the device secret of a `local` type is the user's or
+operator's own account, and the adapter has to hold it to act as that account. It is still sensitive, so the operator owns its protection:
+
+- **Keep it on a PersistentVolumeClaim**, not in the container filesystem. Set `fsGroup` on the pod so the non-root user can write the
+  volume, and keep `readOnlyRootFilesystem: true` for everything else.
+- **Encrypt it at rest.** Use an encrypted StorageClass or encrypt the file in the adapter; the cluster does not do it for you.
+- **Back it up.** Losing the volume loses the device registration; re-registering may need the user's phone or a new account.
+- **Run one writer.** Use `strategy: Recreate` and one replica, so two pods never write the same store at once.
+- **One live instance per account.** Two live instances on one account double-deliver and corrupt each other's session state.
+- Never log it, and never put it in `Register`, in an `Inbound`, or in the instance `config`.
+
 ## 1. What an adapter is
 
 A process that dials the coordinator's `ChannelService.Session` gRPC stream,
@@ -85,6 +100,12 @@ rotate-credential`). It authenticates you to the coordinator (gRPC 9000, `Histor
 reaches a third-party system through the broker, the operator separately mints a *tunnel/broker token* (`kubeclaw-admin
 channel-token mint`), which does expire and which you renew yourself with the session credential (section 16). A token is never a
 substitute for the credential, or the other way round. Both are secrets: see the checklist. INSTALL step 12 has the operator commands.
+
+**Rotate the session credential on a schedule.** It does not expire and it also lets its holder mint tunnel and broker tokens, so treat
+it as the most valuable secret in the adapter pod. Rotate it at least every 90 days and after any suspected leak
+(`kubeclaw-admin channel-instance rotate-credential`; the old value is refused at once and a running adapter re-reads the file, see
+section 18). Serve the coordinator listeners over TLS (`KUBECLAW_LISTENER_TLS_CERT_FILE` and `_KEY_FILE`) or run adapter and coordinator
+behind a service mesh, so the credential is never sent in the clear.
 
 Minimal sequence:
 
@@ -121,9 +142,9 @@ ignore any it receives anyway.
 |---|---|
 | `streaming` | render `OutboundChunk` deltas as they arrive (chunks are sent only if `Features.streaming` was declared at `Register`) |
 | `attachments` | render `OutboundEnd.attachments` |
-| `threads` | support threaded conversations |
-| `reactions` | support reactions |
-| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
+| `threads` | reserved: declaring it has no effect today. `threads` and `reactions` are reserved: no message carries thread or reaction data, and the coordinator neither sends nor reads either flag. |
+| `reactions` | reserved: declaring it has no effect today (see `threads`). |
+| `max_message_bytes` | have a per-message size limit (0 = none). **The coordinator does not enforce or split on it**: it is advisory, and the adapter must split or truncate to fit its own surface. The reference adapter rejects an over-long inbound message. Conformance fails an adapter that sends an `Inbound.text` over the declared `max_message_bytes`, and declaring 0 skips the check. This is your surface's limit and is separate from the coordinator's own hard limit on `Inbound.text` (256 KiB, `Registered.limits.max_inbound_text_bytes`; section 3, "Inbound limits"). |
 | `consulted_links` | render `OutboundEnd.consulted_links` (field 6) |
 | `redaction` | can remove a user's message from the conversation when the coordinator sends `Redact` (`Features.redaction`, field 7) |
 | `presence` | render a typing indicator, declared as `presence` (field 8) in `Features`; the coordinator sends `Presence` only to an adapter that declared it |
@@ -132,8 +153,8 @@ An old adapter that never heard of field 6 simply does not declare it.
 
 `Register` is authoritative. The channel manifest's own `features` object
 (set by the operator at `registry put channel`) is optional and informational;
-if present it accepts the same flags (including `consulted_links` and
-`redaction`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
+if present it accepts the same flags (including `consulted_links`,
+`redaction` and `presence`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
 The manifest's `image` is optional too. A channel instance's `config` is
 optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
 `Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
@@ -196,7 +217,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   event when `KUBECLAW_CHANNEL_DECLARE_PRESENCE=true`; that is a test vehicle, not a pattern to copy.
 - Inbound `reply_to` is carried on the wire but not used by the coordinator today. `Inbound.ts` is
   Unix epoch MILLISECONDS on the adapter's clock; the coordinator does not read it today. Fill both
-  if your surface has them.
+  if your surface has them. To give the model the text a user quoted or replied to, inline that text into `Inbound.text` yourself (for example a labelled `> quoted` block before the new text); the coordinator does not look `reply_to` up.
 
 Liveness and attachment (the adapter's job; the coordinator will not notice a half-open path for you):
 
@@ -221,7 +242,7 @@ Transport security: the coordinator's gRPC listener (9000) is plaintext by defau
 adapters' connections to it. The coordinator can serve TLS on 9000 (`KUBECLAW_LISTENER_TLS_CERT_FILE` +
 `KUBECLAW_LISTENER_TLS_KEY_FILE`, docs/INSTALL.md "Network exposure and listener TLS"); an adapter of your own then
 dials `https://` with a gRPC client that trusts the serving CA. The reference adapters do not yet accept `https://`
-addresses or a CA file: run them behind a service mesh or a TLS-terminating sidecar if you turn listener TLS on.
+addresses or a CA file: run them behind a service mesh or a TLS-terminating sidecar if you turn listener TLS on. On a shared cluster, use listener TLS or a mesh: the channel credential crosses 9000 and 9001 on every call.
 The coordinator answers the standard `grpc.health.v1.Health/Check` on 9000, which an adapter may use as a readiness
 check before it opens a `Session`.
 
@@ -247,6 +268,8 @@ or writes anything, so the refusal is identical for every caller and for any tok
 |---|---|---|
 | `Inbound.text` | 262144 bytes (256 KiB), counted in UTF-8 bytes, not characters. Checked when `control` is `CONTROL_NONE`; a CANCEL's text is ignored and not limited (`max_inbound_text_bytes`) | `message_too_large` |
 | `Inbound.conversation_ref` | 1 to 512 bytes, no NUL character (`max_conversation_ref_bytes`). Empty, longer, or containing NUL is refused, on a CANCEL too | `invalid_conversation_ref` |
+| `Inbound.native_identity` | On `none` and `adapter_attested` instances: at most 256 characters, no control character (including NUL and newline). An empty value is not judged by this limit (it behaves as it always did on each scheme). Not checked on `oidc_jwt`, `matrix_event` or `signed_webhook`, where the verified identity is used and the field is not | `invalid_native_identity` |
+| `Inbound.idempotency_key`, `Inbound.native_message_id` | No limit of their own; they are bounded only by the 1 MiB frame below. The coordinator hashes the idempotency key into a fixed 64-character digest, so a long key costs nothing at rest, but keep both short (an id, not a payload) | none |
 | One inbound gRPC frame | 1048576 bytes (1 MiB), the whole encoded frame. Attachments are not inside it: they go on the blob listener (section 4) and only their refs travel in the frame | gRPC status, see below |
 
 A text or `conversation_ref` refusal is an ordinary rejected message: you get an `OutboundStart` (carrying the refused
@@ -293,11 +316,16 @@ turn); an empty key means no dedupe. Generate one stable key per user message an
 Upload first, then reference. `<blob base>` is the base URL of the
 coordinator's blob HTTP listener, supplied to your adapter by the operator (the
 reference adapter requires it in `KUBECLAW_BLOB_BASE_URL` and trims a trailing
-slash). `POST <blob base>/v1/blobs` with headers `x-kubeclaw-instance:
-<instance id>` and `Authorization: Bearer <credential>` (the SAME credential you
-use on the gRPC stream), `Content-Type` set to the attachment's mime, body at
+slash). `POST <blob base>/v1/blobs` with headers `x-kubeclaw-channel-instance:
+<instance id>` and `x-kubeclaw-channel-credential: <credential>` (the SAME headers
+and the SAME credential you use on the gRPC stream and on `POST /v1/channel-token`), `Content-Type` set to the attachment's mime, body at
 most 5 MiB. The response is `{uri, mime, size, sha256}`. Put the returned refs
 in `Inbound.attachments`.
+
+The channel-prefixed pair is the primary form. The older pair, `x-kubeclaw-instance: <instance id>` with
+`Authorization: Bearer <credential>`, is a legacy alias and is still accepted on both the upload and the fetch. If either
+channel-prefixed header is present the coordinator uses the channel-prefixed pair only, never a mix (so a channel-prefixed
+instance with only a legacy credential is a `401`).
 
 `AttachmentRef.name` (field 5) is an optional, advisory filename. The coordinator sanitises names on Inbound and on every
 tool-produced outbound ref (last path segment, no control or format characters, NFC, at most 200 characters; a name that cleans
@@ -320,7 +348,7 @@ stored and returned `mime` is `image/png`. Then:
 | `application/pdf`, `text/plain`, `image/svg+xml`, anything else, a missing or non-ASCII `Content-Type` | refused, `415` |
 
 The asymmetry with section 5 is intentional: the coordinator can PRODUCE a PDF or a text file for the user, but it does not accept
-one from you. Inbound documents are not supported; convert on your side (or tell the user). The bytes are **not sniffed**
+one from you. Inbound documents are not supported; convert on your side (or tell the user). When your adapter refuses a file type, it tells the user itself, on the platform, in plain words (for example "I can read images and audio, not PDFs"): the coordinator never sees a refused file, so it cannot explain it for you. The bytes are **not sniffed**
 against the claimed type: a body that is not really a PNG is stored as the type you declared.
 
 **Limits.** At most 5 MiB (5242880 bytes) per upload; at most 16 requests are handled at the same time on the blob listener (uploads, fetches and token renewals share the gate); a request that has not
@@ -331,7 +359,7 @@ costs the coordinator nothing.
 |---|---|
 | `201` | stored; JSON `{uri, mime, size, sha256}` (`mime` is the normalised type) |
 | `400` | the request body could not be read (interrupted or malformed). Retry once; if it repeats, the client is sending a bad body |
-| `401` | `x-kubeclaw-instance` or the `Authorization: Bearer` header is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
+| `401` | `x-kubeclaw-channel-instance` or `x-kubeclaw-channel-credential` (or, for the legacy pair, `x-kubeclaw-instance` or `Authorization: Bearer`) is missing, or the credential does not match that instance. same channel credential as on `Session`; may be rotated or revoked: re-read it as for a rejected `Session` (section 1); do not retry with the same one |
 | `408` | the 120 second timeout. Retry once; split or shrink the upload on a slow link |
 | `413` | the body is over 5 MiB. Tell the user the file is too large; do not retry |
 | `415` | the type is not accepted (checked before the credential, so a bad type with a bad credential is `415`). Convert, or tell the user the type is unsupported; do not retry |
@@ -355,7 +383,7 @@ Adapter duty first. For each `AttachmentRef` in `OutboundEnd.attachments`
 1. Authorize the requesting user against the `conversation_ref` of the turn
    before fetching or releasing anything (risk 150: a blob is instance-wide).
 2. Fetch `GET <blob base>/v1/blobs/<sha256>` (same `<blob base>` and
-   `x-kubeclaw-instance` + `Authorization: Bearer` headers as section 4). A 404
+   `x-kubeclaw-channel-instance` + `x-kubeclaw-channel-credential` headers as section 4; the legacy pair is also accepted). A 404
    means unknown and is indistinguishable from another instance's blob.
 3. **You MUST serve the bytes to the user as an attachment with
    `X-Content-Type-Options: nosniff` and the stored `Content-Type`, and MUST
@@ -494,7 +522,7 @@ the code `conversation_not_owned` (message: `this conversation belongs to anothe
 naming the owner). The check runs before deduplication, `/secret` and LINK handling, so a refused message consumes nothing and its
 idempotency key is not recorded.
 
-An adapter that hosts rooms on an `oidc_jwt` channel must send `conversation_kind` GROUP for rooms: UNSPECIFIED now means 1:1 and
+An adapter that hosts rooms on an `oidc_jwt` channel must send `conversation_kind` GROUP for rooms: for ownership on `oidc_jwt`, UNSPECIFIED means not-GROUP, so the conversation is treated as 1:1 and
 gets an owner (a behaviour change from earlier releases, where nothing was bound). Conversations that exist at upgrade stay shared:
 no owner was ever recorded for them, so they remain open to any verified user of the instance until an operator binds one with
 `kubeclaw-admin conversation set-owner` (INSTALL, "Retention"). A disabled user is refused on every verification scheme. The ownership check is skipped for CANCEL: a non-owner's CANCEL
@@ -641,6 +669,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
   | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
   | `invalid_conversation_ref` | `conversation_ref` is empty, over 512 bytes, or contains NUL; section 3, "Inbound limits" | yes |
+  | `invalid_native_identity` | `native_identity` is over 256 characters or contains a control character, on a `none` or `adapter_attested` instance; section 3, "Inbound limits" | yes |
 
   **The set of codes is open.** This table is what the coordinator sends today, not a closed enum: a later release may add codes
   (the secret and link-code flows, for example, already use their own). Handle a code you do not know by rendering the
@@ -805,7 +834,7 @@ What you must do:
    rate-limited per instance (30 per minute); an unknown kind applies nothing.
 5. **`conversation_kind`.** Set `CONVERSATION_KIND_DIRECT` for one-to-one conversations and
    `CONVERSATION_KIND_GROUP` for groups. A coordinator treats anything else (including UNSPECIFIED) as
-   GROUP; lying is a trust breach. An adapter that sends no `conversation_kind` cannot redeem link codes
+   GROUP for `dm_only`, `/secret` and link redemption (UNSPECIFIED is also not-GROUP for ownership claiming on `oidc_jwt`, section 8a); lying is a trust breach. An adapter that sends no `conversation_kind` cannot redeem link codes
    and, on an `adapter_attested` instance, gets every message refused (`group_tools_disabled`).
 6. **Link codes.** Do not forward, log or store a link code; send it as a normal message from the user.
    It will be intercepted; do not echo it.
@@ -852,6 +881,15 @@ running turns, minted delegation tokens, background tasks and schedules owned by
 `attested` instances are `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
 `group_tools_disabled` before any gate or the model. The bot does not run tools, and sends no model reply,
 in groups on an attested instance (risk 241).
+
+### Anonymous senders need a quota bucket
+
+A sender that is not linked to a user is the anonymous principal, and a quota bucket must exist for it or it is refused. Anonymous
+senders need a `channel_instance` `llm_turn` quota bucket on your instance. Without one, every message from an unlinked sender ends with
+`not permitted: this identity has no access on this channel`, whatever the roles and ceilings say. The operator creates it with
+`kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity <n> --refill-per-second <r>` (INSTALL, section 11a).
+The wire text is the same generic one for every cause, so it does not tell the user (or you) that a bucket is missing; the coordinator's log names the specific reason
+(`reason="anonymous_no_bucket"` on the turn's `turn finished` and failure lines; there is no audit row for it). Show the End error text to the user verbatim.
 
 ## 14. Credentials pasted in chat (`/secret`) and redaction
 
@@ -1016,6 +1054,48 @@ adapter (a broker token, `KUBECLAW_BROKER_TOKEN_FILE`) re-reads its file on ever
 something that holds the channel credential (a sidecar or CronJob) calls this route and updates the Secret the file is
 mounted from. The reference adapters do not renew by themselves; a production adapter should.
 
+**A token cannot be revoked within its lifetime.** The broker keeps no deny list. Tokens already issued stay valid for opening new tunnels until
+they expire, even after the instance's credential is rotated or the instance is deleted. Signing-key rotation is the revocation path:
+retiring the key that signed a token (INSTALL, "Keyring rotation") makes that token refuse; it also invalidates every other live token that key signed until it is renewed (INSTALL, "Keyring rotation"). Keep the TTL short (`ttl_secs` on mint and renewal) so the window is small;
+renewing at 80% of a short lifetime costs one call.
+
+## 16a. Using the CONNECT tunnel
+
+An adapter of a `credential_mode: local` channel type reaches its third-party host through the broker's HTTP `CONNECT` tunnel. The
+broker checks the token and the destination, then relays raw bytes. TLS, if the protocol uses it, is yours end to end: the broker does not terminate it.
+
+Send the request to the broker's tunnel address (`KUBECLAW_BROKER_CONNECT_ADDR`, `host:port`, for example `broker.kubeclaw.svc.cluster.local:8443`):
+
+```
+CONNECT api.chat.example:443 HTTP/1.1
+Host: api.chat.example:443
+x-kubeclaw-token: <tunnel token>
+```
+
+The request line carries the authority of the upstream, always with its port. `x-kubeclaw-token` carries the tunnel token minted for your
+instance (section 16 renews it; the entry you CONNECT to must be one of the token's `entries`). On `200` the connection is now a raw byte pipe to the upstream.
+
+| Status | Meaning |
+|---|---|
+| `200` | the tunnel is open; start your protocol (TLS handshake first, if any) |
+| `400` | the request line has no authority or no valid port. Fix the request; do not retry |
+| `401` | no `x-kubeclaw-token` header. Send one |
+| `403` | the token is not valid for tunnels (bad signature, expired, the wrong kind), it does not name this entry, or the destination was refused by the broker's address checks. Renew the token (section 16); if it keeps happening, ask the operator |
+| `404` | no catalog entry has this host and port. Check the authority against the entry's `tunnel_host` and `tunnel_port` |
+| `502` | the broker could not connect to the upstream. Back off and retry |
+| `503` | 8 tunnels are already open for this entry. Close one or wait |
+
+Rules to know:
+
+- **Authority matching.** The broker compares your authority to the entry's `tunnel_host` and `tunnel_port` exactly: ASCII-lowercased, one
+  trailing dot stripped, and the port must be explicit (there is no default port). `API.Chat.Example.:443` matches `api.chat.example:443`; `api.chat.example` alone is a `400`.
+- **8 tunnels per entry.** The cap is per catalog entry and per broker process (per replica), not across all adapters, and is not configurable.
+- **300 seconds idle.** A tunnel with no bytes in either direction for 300 seconds is closed by the broker. Send a keepalive of your protocol
+  well inside that, and reconnect when a tunnel drops.
+- **One host and port per entry.** A transport that talks to several hosts needs one catalog entry for each, all in your type's `allowed_entries`
+  (INSTALL, "Several hosts for one `local` channel").
+- The token is checked when the tunnel opens. An open tunnel is not cut when the token expires.
+
 ## 17. Consuming the contract
 
 The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.proto` (package `kubeclaw.channel.v1`, no imports),
@@ -1078,6 +1158,12 @@ Point your adapter's coordinator address at it (`http://127.0.0.1:9000`). With t
 works too. Routes 1 and 2 exist only after the release is published; before that, use route 3 with `--rev <sha>` or
 `cargo run -p kubeclaw-conformance-channel -- 127.0.0.1:9000` from a checkout.
 
+Until v0.1.0 is published, build the harness from source at a commit:
+
+```bash
+cargo install --git https://github.com/mrmagooey/kubeclaw.git --rev <sha> --locked --bin kubeclaw-conformance-channel kubeclaw-conformance-channel
+```
+
 It prints `PASS`, `FAIL` and `WARN` lines and exits 0 if every check passes, 1 if a check failed and 2 if a check could not be decided. What each check proves, what is advisory, and the scheme
 options are in section 9. A Rust adapter can also call `run_channel_suite` from its own tests (the crate is a library too; see
 `conformance/channel/tests/reference_adapter.rs`).
@@ -1100,6 +1186,7 @@ work with your adapter unchanged.
 | `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
 | `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
 | `KUBECLAW_BLOB_BASE_URL` | base URL of the coordinator's blob listener (9001), for attachments | channel-http: yes | channel-http |
+| `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc, channel-local |
 | `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 

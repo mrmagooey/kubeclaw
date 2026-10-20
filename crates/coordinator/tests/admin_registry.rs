@@ -791,6 +791,47 @@ async fn putting_a_capability_named_with_the_reserved_prefix_is_400_control_an_o
     assert_eq!(ok.status(), 201);
 }
 
+/// #136: the put response carries the plain-http endpoint warning; an https endpoint gets none. Mutation that must
+/// make this fail: drop the `endpoint_warnings` extend in the capability put route.
+#[tokio::test]
+async fn a_capability_put_with_an_http_endpoint_warns_and_an_https_one_does_not() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |name: &'static str, endpoint: &'static str| {
+        let mut m = capability_json(name, &[]);
+        m["endpoint"] = serde_json::json!(endpoint);
+        client
+            .put(format!("http://{addr}/admin/registry/capabilities/{name}"))
+            .bearer_auth(&token)
+            .json(&m)
+            .send()
+    };
+
+    let r = put("plain", "http://plain.caps.svc.cluster.local:8080/mcp")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        body["warnings"],
+        serde_json::json!(["endpoint uses plain http; the identity and delegation tokens travel unencrypted (use https, or a service mesh, unless the endpoint is in-cluster)"])
+    );
+
+    let r = put("tls", "https://tls.caps.svc.cluster.local:8443/mcp")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let text = r.text().await.unwrap();
+    assert!(
+        !text.contains("plain http"),
+        "an https endpoint draws no http warning: {text}"
+    );
+}
+
 /// R3, the catalog credential-id check applied to a capability manifest --
 /// the same `validation::unknown_credential_ids` call site as the tool
 /// credential-id test above, but `validate_capability_manifest`'s own call
@@ -2676,4 +2717,133 @@ async fn capability_user_credentials_are_validated_stored_and_round_trip_on_get(
         .await
         .unwrap();
     assert!(got.get("user_credentials").is_none(), "{got}");
+}
+
+/// #133 / #134 / #136 harness: an admin with the capability grant.
+async fn capability_admin() -> (
+    PgPool,
+    kubeclaw_test_support::Guard,
+    std::net::SocketAddr,
+    reqwest::Client,
+    String,
+) {
+    let (pool, guard) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    (pool, guard, addr, client, token)
+}
+
+/// #133: names that would make the `<name>__<tool>` qualified name ambiguous or too long are refused with
+/// `field: name`; the boundary (61 chars, single inner underscore) is accepted.
+#[tokio::test]
+async fn putting_a_capability_with_an_ambiguous_or_overlong_name_is_400_with_field_name() {
+    let (_pool, _c, addr, client, token) = capability_admin().await;
+    for bad in ["a__b", "_a", "a_", &"a".repeat(62)] {
+        let r = client
+            .put(format!("http://{addr}/admin/registry/capabilities/{bad}"))
+            .bearer_auth(&token)
+            .json(&capability_json(bad, &[]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{bad}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["field"], "name", "{bad}: {body}");
+    }
+    for ok in ["a_b", &"a".repeat(61)] {
+        let (s, text) = put_json(
+            &client,
+            format!("http://{addr}/admin/registry/capabilities/{ok}"),
+            &token,
+            &capability_json(ok, &[]),
+        )
+        .await;
+        assert_eq!(s, 201, "{ok}: {text}");
+    }
+}
+
+/// Review focus 5: a manifest stored before the rules existed still loads and lists, and a PUT of a different
+/// capability still succeeds. Only a new put of the offending name is checked.
+#[tokio::test]
+async fn a_stored_capability_with_a_now_invalid_name_still_loads_lists_and_does_not_block_other_puts(
+) {
+    let (pool, _c, addr, client, token) = capability_admin().await;
+    let legacy: kubeclaw_store::registry::CapabilityManifest =
+        serde_json::from_value(capability_json("legacy__cap", &[])).unwrap();
+    kubeclaw_store::registry::put_capability(&pool, &legacy)
+        .await
+        .unwrap();
+
+    let got = client
+        .get(format!(
+            "http://{addr}/admin/registry/capabilities/legacy__cap"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status(), 200);
+    let list: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/capabilities"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list.to_string().contains("legacy__cap"), "{list}");
+    assert!(
+        kubeclaw_store::registry::get_capability(&pool, "legacy__cap")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let (s, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/capabilities/other"),
+        &token,
+        &capability_json("other", &[]),
+    )
+    .await;
+    assert_eq!(s, 201, "{text}");
+    // Re-putting the legacy name is the one thing that is refused.
+    let (s, _) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/capabilities/legacy__cap"),
+        &token,
+        &capability_json("legacy__cap", &[]),
+    )
+    .await;
+    assert_eq!(s, 400);
+}
+
+/// #136: a plain-http endpoint is accepted with a warning naming `http`; https carries no such warning.
+#[tokio::test]
+async fn an_http_capability_endpoint_warns_and_an_https_one_does_not() {
+    let (_pool, _c, addr, client, token) = capability_admin().await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    let (s, text) = put_json(&client, url.clone(), &token, &capability_json("echo", &[])).await;
+    assert_eq!(s, 201, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let warnings = body["warnings"].as_array().expect("http warns").clone();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("http")),
+        "{warnings:?}"
+    );
+    let mut https = capability_json("echo", &[]);
+    https["endpoint"] = "https://capability-echo:8443/mcp".into();
+    let (s, text) = put_json(&client, url, &token, &https).await;
+    assert_eq!(s, 200, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        body.get("warnings").is_none(),
+        "https must not warn: {body}"
+    );
 }

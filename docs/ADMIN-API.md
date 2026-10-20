@@ -48,7 +48,8 @@ Every admin route answers failures with one JSON body, except the deliberate bod
 
 `code` is a stable `snake_case` string for programs; `message` is for people. `field` names the request field (or
 query parameter) the error is about, when there is one. A `403` for a missing grant adds `required_permission`
-(`admin:<x>`) and `required_verb` (`read` or `admin`).
+(`admin:<x>`) and `required_verb` (`read` or `admin`). `kubeclaw-admin` prints the `message` followed by the `code` in
+parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
@@ -56,7 +57,7 @@ query parameter) the error is about, when there is one. A `403` for a missing gr
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
-| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased` | the request conflicts with current state |
+| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
@@ -158,7 +159,7 @@ items (all pages merged; it is JSON, not tab-separated text, so a script parses 
 ### POST /admin/users
 
 Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a user with none cannot log in locally).
-`201` with the user. `409` when the username exists.
+`201` with the user. `409` when the username exists. An erased user's row stays as a disabled tombstone, so its username stays taken: a `POST` with it answers `409`.
 
 ### GET /admin/users/:username
 
@@ -172,11 +173,11 @@ grants. `404` for an unknown user.
 ### POST /admin/users/:username/disable
 
 Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
-administrator or the caller themself; `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
+administrator (`409`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
 
 ### POST /admin/users/:username/enable
 
-Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
+Admin. No body. Re-enables the user (sessions issued before are not revived). Idempotent. Enabling your own account returns `409 cannot_enable_self`. Returns the user. Enabling a user that was erased returns `409` with code `user_erased` (an erased user stays a disabled tombstone; this applies to erases completed after #99 shipped, and re-running erase on an older tombstone marks it). Real status changes and the first complete erase are announced to capabilities declaring the `kubeclaw/on_principal_*` hooks (capability author guide section 5m).
 
 ### POST /admin/users/:username/erase
 
@@ -186,7 +187,7 @@ user's running and queued turns and running tasks, erases each conversation the 
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
 and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
 Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
-Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
+Tombstones are permanent and usernames are not reusable: there is no user delete, and the retained row is what makes a re-login refuse. A harness that creates users (an e2e suite, say) should give each one a unique username or reset its own database. Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
 
 `200` with the counts:
 
@@ -198,7 +199,7 @@ Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepte
 | Status | `code` | When |
 |---|---|---|
 | 404 | `not_found` | no such user (`field` `username`) |
-| 409 | (none) | the caller is the target ("cannot erase your own account"); this one has no `code`, so do not key on it |
+| 409 | `cannot_erase_self` | the caller is the target ("cannot erase your own account") |
 | 409 | `user_not_disabled` | the user is still active: `POST /admin/users/:username/disable` first |
 | 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
 | 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
@@ -217,6 +218,11 @@ the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, cr
 `owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
 user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
 `kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
+
+### GET /admin/conversations/:id
+
+Read. Returns one `{id, instance, ref, owner, created_at}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
+not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.
 
 ### DELETE /admin/conversations/:id
 
@@ -327,6 +333,28 @@ Grant `admin:capabilities`, read. List of capability manifests, each with a `hea
 
 Grant `admin:capabilities`, admin. Body: the capability manifest. Refused when a capability declares a
 `workload.namespace` equal to the coordinator's own namespace. An optional `user_credentials` array names operator per_user service templates (at most 16 distinct, valid service names; `400` otherwise).
+
+The manifest fields. The [capability author guide](capability-author-guide.md) is the authority on what each field means
+([`uses`](capability-author-guide.md#1-declare-uses), [`identity_claims`](capability-author-guide.md#5c-principal-claims-who-is-the-user),
+[`credentials`](capability-author-guide.md#third-party-credentials), [`user_credentials`](capability-author-guide.md#per-user-credentials),
+[`hooks`](capability-server-guide.md#6-hooks), [`endpoint` and `workload`](capability-author-guide.md#5h-deploying-your-capability-with-its-own-chart)); this table only lists what a `PUT` itself checks. Every refusal below is a `400` unless noted. The JSON schema is `crates/proto/schemas/manifest-capability.schema.json`,
+and an unknown field is refused.
+
+| Field | Type | Meaning | Refused with `400` when |
+|---|---|---|---|
+| `name` | string | the capability's name; the `aud` of its identity token | not `^[a-z0-9_]+$`, or `kubeclaw`, or starting `kubeclaw_` or `kubeclaw-`; also (a newly PUT name, including a re-PUT of a stored one) containing `__`, starting or ending with `_`, or longer than 61 characters (`400 invalid_name`, `field: name`) |
+| `image` | string | digest-pinned image reference (provenance only, never verified) | not `<ref>@sha256:<64 hex>` |
+| `endpoint` | string | the MCP URL the coordinator calls | not a valid URL, or a scheme other than `http`/`https`; with `workload`, see below |
+| `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog (unless it names an operator service), or an id naming a tunnel or verify-only entry |
+| `user_credentials` | array of strings | per-user service templates | more than 64 raw entries (schema `maxItems`), more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `hooks` | array of strings | reserved hook names the capability serves | a name that is not one of the six reserved hooks |
+| `identity_claims` | object | which principal claims the identity token carries (`username`, `email`, `groups`) | `groups` is an object with neither `prefixes` nor `sources` |
+| `uses` | object | gateway access: `llm`, `embeddings`, `chat`, `tasks`, `capabilities` | `capabilities` names the manifest's own name, a reserved name (`kubeclaw` and anything starting `kubeclaw_` or `kubeclaw-`), or a capability that is not registered |
+| `workload` | object | `namespace` and `service_account` of a capability that exchanges a ServiceAccount token | the namespace is the coordinator's own; the endpoint host is not exactly `<service>.<namespace>.svc.cluster.local`, has userinfo, or is an IP address; the pair belongs to another capability (`409`); `403 escalation_refused` when the change would give a ServiceAccount the grants the caller does not hold |
+
+These are the checks at `PUT` time. They are not re-run later, so a Service renamed or a catalog entry removed after the `PUT` is not noticed here.
+A manifest with no `workload` gets only the scheme check on `endpoint`; give it a fully qualified `<service>.<namespace>.svc.cluster.local` host anyway, because the coordinator's
+resolver has no search domains and a short name fails at call time.
 
 ### GET /admin/registry/capabilities/:name
 
@@ -640,8 +668,9 @@ routes' plain-text refusals.
 
 ### POST /v1/blobs
 
-Channel credential. Uploads an attachment: `Authorization: Bearer <channel credential>`, `x-kubeclaw-instance:
-<instance id>`, `Content-Type` an allowed image or `audio/*` type, raw bytes (at most 5 MiB) as the body. See
+Channel credential. Uploads an attachment: `x-kubeclaw-channel-instance: <instance id>` and
+`x-kubeclaw-channel-credential: <channel credential>` (the older `x-kubeclaw-instance` with `Authorization: Bearer` is
+still accepted when neither channel-prefixed header is present; never a mix), `Content-Type` an allowed image or `audio/*` type, raw bytes (at most 5 MiB) as the body. See
 `docs/channel-adapter-guide.md`.
 
 ### GET /v1/blobs/:sha256

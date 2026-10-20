@@ -567,7 +567,10 @@ pub async fn start(
     {
         Ok(QuotaDecision::Allow) => None,
         Ok(QuotaDecision::Exceeded { .. }) => Some("quota"),
-        Ok(QuotaDecision::AnonymousDenied) => Some("anonymous"),
+        Ok(QuotaDecision::AnonymousDenied) => {
+            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, instance_id = %ctx.channel_instance, "task creation refused: anonymous sender with no task_create bucket");
+            Some("anonymous")
+        }
         Err(e) => {
             tracing::error!(error = ?e, "the task_create quota check failed");
             return tool_error(JOB_REGISTRATION_FAILED_TEXT);

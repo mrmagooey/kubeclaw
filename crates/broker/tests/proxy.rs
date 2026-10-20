@@ -169,13 +169,16 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_for_handler = hits.clone();
-    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
-        let hits = hits_for_handler.clone();
-        async move {
-            hits.fetch_add(1, Ordering::SeqCst);
-            echo_or_101_handler(uri, headers, body).await
-        }
-    });
+    let app = axum::Router::new()
+        .fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let hits = hits_for_handler.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                echo_or_101_handler(uri, headers, body).await
+            }
+        })
+        // The test upstream must not impose its own (2 MiB default) body limit: the body-limit tests send more.
+        .layer(axum::extract::DefaultBodyLimit::disable());
     tokio::spawn(async move {
         axum_server::bind_rustls(addr, config)
             .serve(app.into_make_service())
@@ -3495,4 +3498,78 @@ async fn a_mint_until_token_is_honoured_for_its_credentials_refused_for_others_a
         1,
         "neither refused token reached the upstream"
     );
+}
+
+/// #127: a 3 MiB body (over axum's 2 MiB default) passes through the credential proxy to the upstream; 9 MiB is
+/// refused by the broker with a 413 and never reaches the upstream.
+#[tokio::test]
+async fn proxy_forwards_a_3_mib_body_and_refuses_9_mib() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(upstream, dir.path(), KeyRing::generate("k1"), false).await;
+    let client = reqwest::Client::new();
+
+    let ok = client
+        .post(format!("http://{broker}/open/whatever"))
+        .body("a".repeat(3 * 1024 * 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = ok.json().await.unwrap();
+    assert_eq!(echoed["body"].as_str().unwrap().len(), 3 * 1024 * 1024);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let too_big = client
+        .post(format!("http://{broker}/open/whatever"))
+        .body("a".repeat(9 * 1024 * 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(too_big.text().await.unwrap(), "request too large");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the oversized body must not reach the upstream"
+    );
+}
+
+/// #141: `/keys.jwks` serves the same ring as `/keys` as a standard JWK Set.
+#[tokio::test]
+async fn keys_jwks_matches_keys_for_the_same_ring() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut keyring = KeyRing::generate("k1");
+    keyring.rotate("k2");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+    let client = reqwest::Client::new();
+
+    let legacy: serde_json::Value = client
+        .get(format!("http://{broker}/keys"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jwks: serde_json::Value = client
+        .get(format!("http://{broker}/keys.jwks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let keys = jwks["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    for jwk in keys {
+        assert_eq!(
+            jwk["x"],
+            legacy["verifying_keys"][jwk["kid"].as_str().unwrap()]
+        );
+        assert_eq!(jwk["kty"], "OKP");
+        assert_eq!(jwk["alg"], "EdDSA");
+    }
+    assert!(!jwks.to_string().contains("signing"));
 }

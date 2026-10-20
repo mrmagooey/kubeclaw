@@ -103,11 +103,12 @@ impl ProxyState {
 
     /// Verify against the cached keys; on failure refetch once and retry once (an unknown `kid` after a rotation
     /// looks like a bad token until the refresh is tried).
-    async fn verify_with_refresh(&self, token: &str) -> Result<(), String> {
+    /// Ok(purpose of the verified token) (`Some("probe")`, `Some("lifecycle")`, or `None` for an ordinary token).
+    async fn verify_with_refresh(&self, token: &str) -> Result<Option<String>, String> {
         let aud = &self.cfg.capability_name;
         if let Some(k) = self.keys.read().await.as_ref() {
-            if k.verify_identity(token, aud).is_ok() {
-                return Ok(());
+            if let Ok(c) = k.verify_identity(token, aud) {
+                return Ok(c.purpose);
             }
         }
         {
@@ -122,7 +123,7 @@ impl ProxyState {
         match self.keys.read().await.as_ref() {
             Some(k) => k
                 .verify_identity(token, aud)
-                .map(|_| ())
+                .map(|c| c.purpose)
                 .map_err(|e| e.to_string()),
             None => Err("no keys".into()),
         }
@@ -143,6 +144,36 @@ pub async fn load_keys_until_ready(state: Arc<ProxyState>) {
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// The purpose fence (conformance C15/C16): `verify_identity` accepts any `purpose`, so this proxy enforces it. A probe token
+/// is good for `initialize`, `notifications/*` and `tools/list` only, never a `tools/call`. A lifecycle token may also
+/// `tools/call` one of the three lifecycle hooks, and nothing else. Fails closed: a non-empty body that is not JSON-RPC
+/// cannot be shown to be harmless.
+const LIFECYCLE_HOOKS: [&str; 3] = [
+    "kubeclaw/on_principal_disabled",
+    "kubeclaw/on_principal_enabled",
+    "kubeclaw/on_principal_erased",
+];
+
+fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
+    let Some(purpose) = purpose else { return false };
+    if body.is_empty() {
+        return false;
+    }
+    let lifecycle = purpose == kubeclaw_broker::LIFECYCLE_PURPOSE;
+    let refused = |m: &serde_json::Value| {
+        m["method"] == "tools/call"
+            && !(lifecycle
+                && m["params"]["name"]
+                    .as_str()
+                    .is_some_and(|n| LIFECYCLE_HOOKS.contains(&n)))
+    };
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Array(batch)) => batch.iter().any(refused),
+        Ok(m) => refused(&m),
+        Err(_) => true,
     }
 }
 
@@ -174,10 +205,13 @@ async fn mcp(State(s): State<Arc<ProxyState>>, req: Request) -> Response {
     if !s.keys_loaded().await {
         return (StatusCode::UNAUTHORIZED, "identity keys not loaded yet").into_response();
     }
-    if let Err(why) = s.verify_with_refresh(token).await {
-        tracing::warn!(reason = %why, "identity token rejected");
-        return (StatusCode::UNAUTHORIZED, "identity token rejected").into_response();
-    }
+    let purpose = match s.verify_with_refresh(token).await {
+        Ok(p) => p,
+        Err(why) => {
+            tracing::warn!(reason = %why, "identity token rejected");
+            return (StatusCode::UNAUTHORIZED, "identity token rejected").into_response();
+        }
+    };
     let upstream_token = match read_upstream_token(&s.cfg.upstream_token_file) {
         Ok(t) => t,
         Err(e) => {
@@ -193,6 +227,10 @@ async fn mcp(State(s): State<Arc<ProxyState>>, req: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     };
+    if fenced_purpose_call(purpose.as_deref(), &body) {
+        tracing::warn!(?purpose, "probe/lifecycle token refused on tools/call");
+        return (StatusCode::FORBIDDEN, "this token may not call tools").into_response();
+    }
     let resp = s
         .http
         .request(method, &s.cfg.upstream_url)
@@ -409,6 +447,82 @@ mod tests {
         let (code, body) = status_with(&h, &t).await;
         assert_eq!(code, 503, "{body}");
         assert_eq!(body, "upstream credential unavailable");
+    }
+
+    async fn post_body(h: &Harness, token: &str, body: &str) -> (u16, String) {
+        let r = reqwest::Client::new()
+            .post(format!("{}/mcp", h.base))
+            .header("authorization", format!("Bearer {token}"))
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn fence_refuses_with_403_and_does_not_forward() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let up = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&up)
+            .await;
+        let h = harness(&broker.uri(), &format!("{}/mcp", up.uri()), true, true).await;
+        let ttl = Duration::from_secs(60);
+        let probe = ring.mint_probe_identity(AUD, ttl).unwrap();
+        let life = ring.mint_lifecycle_identity(AUD, ttl).unwrap();
+        let normal = mint(&ring, AUD, ttl);
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}"#;
+        let batch = format!("[{call}]");
+        for t in [&probe, &life] {
+            for b in [call, batch.as_str(), "not json"] {
+                assert_eq!(post_body(&h, t, b).await.0, 403, "{b}");
+            }
+            // initialize, tools/list, a notification and an empty body (DELETE-like) still pass through
+            for m in ["initialize", "tools/list", "notifications/initialized"] {
+                let b = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{m}"}}"#);
+                assert_eq!(post_body(&h, t, &b).await.0, 200, "{m}");
+            }
+            assert_eq!(post_body(&h, t, "").await.0, 200);
+        }
+        assert_eq!(
+            post_body(&h, &normal, call).await.0,
+            200,
+            "ordinary token still calls tools"
+        );
+        // A lifecycle token may call a reserved hook name, a probe token may not, and a mixed batch is refused.
+        let hook = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw/on_principal_erased"}}"#;
+        assert_eq!(
+            post_body(&h, &life, hook).await.0,
+            200,
+            "lifecycle token reaches a hook"
+        );
+        assert_eq!(
+            post_body(&h, &probe, hook).await.0,
+            403,
+            "probe token never calls tools"
+        );
+        assert_eq!(
+            post_body(&h, &life, &format!("[{hook},{call}]")).await.0,
+            403
+        );
+        // Only the three lifecycle hooks, not any `kubeclaw/` name; a call naming no tool is refused too.
+        let other =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kubeclaw/x"}}"#;
+        assert_eq!(post_body(&h, &life, other).await.0, 403, "kubeclaw/x");
+        let nameless = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#;
+        assert_eq!(
+            post_body(&h, &life, nameless).await.0,
+            403,
+            "no params.name"
+        );
+        assert_eq!(
+            up.received_requests().await.unwrap().len(),
+            3 * 2 + 2 + 1 + 1,
+            "the fenced calls never reached the upstream"
+        );
     }
 
     #[tokio::test]

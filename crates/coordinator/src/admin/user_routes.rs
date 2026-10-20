@@ -228,11 +228,10 @@ async fn set_user_status_route(
     // already use for "this write is structurally refused", not a 400 (the
     // request itself is well-formed).
     if target_id == principal.0 {
-        return Err((
-            StatusCode::CONFLICT,
+        return Err(AdminError::conflict(
+            format!("cannot_{action}_self"),
             format!("cannot {action} your own account"),
-        )
-            .into());
+        ));
     }
 
     // (b) A10: the target-user escalation guard, identical in shape to
@@ -343,11 +342,10 @@ pub async fn erase_user_route(
         );
     };
     if target == principal.0 {
-        return Err((
-            StatusCode::CONFLICT,
-            "cannot erase your own account".to_string(),
-        )
-            .into());
+        return Err(AdminError::conflict(
+            "cannot_erase_self",
+            "cannot erase your own account",
+        ));
     }
     let not_allowed = || {
         AdminError::new(

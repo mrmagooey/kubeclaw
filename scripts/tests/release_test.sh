@@ -92,6 +92,9 @@ make_case dry; run_release 0.1.0
 check "dry run exits 0" "$RC"
 outward; check "dry run issues no tag/push/POST/image push" "$((1 - $?))"   # outward must be nonzero
 [ -s "$C/work/dist/kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl.sha256" ]; check "dry run writes the checksum" "$?"
+[ -s "$C/work/dist/kubeclaw-conformance-capability-v0.1.0-x86_64-linux-musl.sha256" ]; check "dry run writes the capability kit checksum" "$?"
+grep -q 'docker build .*--target conformance-capability' "$C/log"; check "dry run builds the capability kit image target" "$?"
+grep -q 'cargo test .*kubeclaw-conformance-capability' "$C/log"; check "dry run tests the capability kit" "$?"
 [ -s "$C/work/dist/RELEASE_NOTES-v0.1.0.md" ]; check "dry run writes release notes" "$?"
 echo "$OUT" | grep -q -- '--publish'; check "dry run prints the publish command" "$?"
 
@@ -129,6 +132,9 @@ a=$(line 'assets?name=kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl$'); 
 [ -n "$t" ] && [ -n "$p" ] && [ -n "$r" ] && [ -n "$a" ] && [ -n "$s" ] && [ -n "$i" ] \
   && [ "$t" -lt "$p" ] && [ "$p" -lt "$r" ] && [ "$r" -lt "$a" ] && [ "$a" -lt "$s" ] && [ "$s" -lt "$i" ]
 check "publish order: tag, push tag, release, binary, checksum, image" "$?"
+ca=$(line 'assets?name=kubeclaw-conformance-capability-v0.1.0-x86_64-linux-musl$'); cs=$(line 'assets?name=kubeclaw-conformance-capability-v0.1.0-x86_64-linux-musl.sha256'); ci=$(line 'docker push forgejo.test/mrmagooey/kubeclaw-conformance-capability:0.1.0')
+[ -n "$ca" ] && [ -n "$cs" ] && [ -n "$ci" ] && [ "$r" -lt "$ca" ] && [ "$ca" -lt "$cs" ] && [ "$cs" -lt "$ci" ]
+check "publish also uploads the capability kit binary + checksum and pushes its image" "$?"
 [ -f "$C/work/dist/release-body.json" ] && python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); assert b["tag_name"]=="v0.1.0" and "backslash" in b["body"] and "\"release\"" in b["body"] and "\ttab \r cr \x01 soh" in b["body"]' "$C/work/dist/release-body.json"
 check "release body is valid JSON (quotes, backslashes, tab, CR, SOH preserved)" "$?"
 grep -q -- '--netrc-file' "$C/log"; check "forge calls use --netrc-file" "$?"
@@ -150,22 +156,23 @@ done_state() { # publish once, put the tag on the (real) remote, empty the log
   "$REAL_GIT" -C "$C/work" push -q forgejo refs/tags/v0.1.0; : > "$C/log"
 }
 BIN=kubeclaw-conformance-channel-v0.1.0-x86_64-linux-musl
+CAP=kubeclaw-conformance-capability-v0.1.0-x86_64-linux-musl
 done_state allskip
-STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN $BIN.sha256" STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
+STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN $BIN.sha256 $CAP $CAP.sha256" STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
 check "resume with everything done exits 0" "$RC"
 outward; check "resume with everything done: no tag/push/POST/image push" "$((1 - $?))"
 for w in "release exists" "asset $BIN exists" "image exists"; do echo "$OUT" | grep -q "$w"; check "resume skips: $w" "$?"; done
 
 # only the binary was uploaded before the failure, same bytes -> upload only the checksum
 done_state halfdone
-STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN" STUB_ASSET_CONTENT=$ELFC STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
+STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN $CAP $CAP.sha256" STUB_ASSET_CONTENT=$ELFC STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
 check "resume uploads the missing checksum" "$RC"
 grep -q "assets?name=$BIN.sha256" "$C/log"; check "checksum uploaded" "$?"
 grep -q "assets?name=$BIN\$" "$C/log"; check "binary not re-uploaded" "$((1 - $?))"
 
 # published binary differs from the rebuilt one -> refuse, never upload a lying checksum
 done_state mismatch
-STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN" STUB_ASSET_CONTENT=DIFFERENT STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
+STUB_RELEASE_EXISTS=1 STUB_ASSETS="$BIN $CAP $CAP.sha256" STUB_ASSET_CONTENT=DIFFERENT STUB_IMAGE_EXISTS=1 run_release 0.1.0 --publish --resume
 [ "$RC" != 0 ]; check "binary mismatch on resume: exits non-zero" "$?"
 echo "$OUT" | grep -q 'does not match'; check "binary mismatch on resume: says so" "$?"
 grep -q "assets?name=.*sha256" "$C/log"; check "binary mismatch on resume: no checksum uploaded" "$((1 - $?))"

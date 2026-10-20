@@ -234,8 +234,7 @@ async fn list_needs_read_and_delete_and_set_owner_need_admin() {
     let id = conv(&pool, "r1", None).await;
     let reader = seed_local_user(&pool, "reader", "correct-horse-battery-303").await;
     grant(&pool, &reader, "read", "admin:conversations").await;
-    let nobody = seed_local_user(&pool, "nobody", "correct-horse-battery-304").await;
-    let _ = nobody;
+    seed_local_user(&pool, "nobody", "correct-horse-battery-304").await;
     let addr = spawn_admin(
         pool.clone(),
         Arc::new(TurnControl::default()),
@@ -566,4 +565,66 @@ async fn set_owner_refuses_a_non_oidc_channel_and_a_malformed_body() {
         .unwrap();
     assert!(bad.status().is_client_error());
     assert!(bad.json::<Value>().await.unwrap()["code"].is_string());
+}
+
+#[tokio::test]
+async fn get_returns_the_list_row_and_404s_400s_and_403s() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let alice = seed_local_user(&pool, "alice-get", "correct-horse-battery-320").await;
+    let owned = conv(&pool, "r-owned", Some(alice)).await;
+    let shared = conv(&pool, "r-shared", None).await;
+    seed_local_user(&pool, "nobody-get", "correct-horse-battery-321").await;
+    let addr = spawn_admin(
+        pool.clone(),
+        Arc::new(TurnControl::default()),
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let rt = root_token(&pool, addr, &client).await;
+    let get = |t: String, id: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/admin/conversations/{id}"))
+                .bearer_auth(t)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let r = get(rt.clone(), owned.to_string()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let row: Value = r.json().await.unwrap();
+    let listed: Value = client
+        .get(format!("http://{addr}/admin/conversations?ref=r-owned"))
+        .bearer_auth(&rt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row, listed["items"][0], "the same row the list shows");
+    assert_eq!(row["owner"], "alice-get");
+    assert_eq!(row["instance"], "c1");
+    assert_eq!(row["ref"], "r-owned");
+    let row: Value = get(rt.clone(), shared.to_string())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(row["owner"].is_null());
+
+    let r = get(rt.clone(), Uuid::new_v4().to_string()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "not_found");
+    let r = get(rt, "not-a-uuid".to_string()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "invalid_id");
+
+    let nt = login(&client, addr, "nobody-get", "correct-horse-battery-321").await;
+    let r = get(nt, owned.to_string()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
 }

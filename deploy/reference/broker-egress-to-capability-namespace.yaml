@@ -1,0 +1,33 @@
+# Reference NetworkPolicy: let the BROKER reach a credentialed upstream that lives inside the cluster, for example a
+# capability or an API server in another namespace that a catalog `Host` entry points at (docs/capability-author-guide.md,
+# "Third-party credentials: an upstream inside the cluster").
+# A TEMPLATE, not part of any kustomization: apply it in the KUBECLAW namespace after replacing the three placeholders
+#   UPSTREAM_NS   = the namespace the upstream Service runs in
+#   UPSTREAM_APP  = the value of the upstream pods' `app` label
+#   UPSTREAM_PORT = the port the upstream POD listens on (the Service's targetPort, not its port)
+# NetworkPolicies are additive: this adds one allowed destination to what `broker-egress` (deploy/base/networkpolicy.yaml)
+# already allows. It does not open anything else. Keep ONE such policy per upstream so each can be removed with its catalog entry.
+# Without a matching clause the broker's connection is dropped at the network layer, even though the catalog entry exists,
+# and the caller sees an opaque `502 upstream request failed`. The catalog entry's host must be the upstream's
+# `<service>.<namespace>.svc.cluster.local` name: the broker's own DNS (deploy/base/broker-dns.yaml) answers that zone itself.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-to-capability-namespace
+  # namespace: <the kubeclaw namespace>
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: UPSTREAM_NS
+          podSelector:
+            matchLabels:
+              app: UPSTREAM_APP
+      ports:
+        - protocol: TCP
+          port: UPSTREAM_PORT

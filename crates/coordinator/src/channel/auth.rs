@@ -3,12 +3,10 @@
 pub const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 
 /// Extracts the per-instance credential from gRPC metadata. A connection
-/// with no credential at all is rejected outright. Verifying the
-/// credential's *value* against the credential store needs a Postgres
-/// lookup and a broker-issued per-instance credential to check it against
-/// -- both land in a later task; this enforces presence only, matching the
-/// scope M1's conformance fake coordinator already used for the identical
-/// check (`conformance/channel/src/lib.rs`'s `MISSING_CREDENTIAL_REJECTED`).
+/// with no credential at all is rejected outright (`UNAUTHENTICATED`).
+/// This function checks presence only; the credential's *value* is
+/// verified against the stored digest by `verify_channel_credential`
+/// (a hash compared in constant time), not here.
 // `tonic::Status` is large; matches the identical allow on kubeclaw-proto's
 // generated `channel` module, which returns the same error type.
 #[allow(clippy::result_large_err)]

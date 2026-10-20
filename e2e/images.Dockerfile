@@ -38,13 +38,13 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
       -p capability-echo -p capability-summarise -p capability-external \
       -p capability-auth-proxy \
       -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
-      -p kubeclaw-conformance-channel \
+      -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability \
  && cargo-fresh.sh commit \
  && mkdir /out \
  && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
              capability-auth-proxy fake-upstream-mcp \
              tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm \
-             kubeclaw-conformance-channel; do \
+             kubeclaw-conformance-channel kubeclaw-conformance-capability; do \
       cp "target/release/$b" /out/; \
     done
 
@@ -133,6 +133,14 @@ USER nonroot:nonroot
 EXPOSE 9000
 ENTRYPOINT ["/usr/local/bin/kubeclaw-conformance-channel"]
 CMD ["0.0.0.0:9000"]
+
+# Released capability conformance kit (scripts/release.sh builds this target; not part of the e2e image set).
+# It serves /keys and /keys.jwks on --keys-bind (default 127.0.0.1:9100); pass --keys-bind 0.0.0.0:9100 in a container.
+FROM gcr.io/distroless/static-debian12:nonroot AS conformance-capability
+COPY --from=builder-musl /out/kubeclaw-conformance-capability /usr/local/bin/kubeclaw-conformance-capability
+USER nonroot:nonroot
+EXPOSE 9100
+ENTRYPOINT ["/usr/local/bin/kubeclaw-conformance-capability"]
 
 # ---- runtime stages: distroless cc (glibc binaries) ----
 FROM gcr.io/distroless/cc-debian12:nonroot AS channel-local

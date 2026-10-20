@@ -256,6 +256,9 @@ For each real upstream:
    catalog says it's allowed. This three-way coupling (catalog /
    `broker-egress` / `KUBECLAW_INTERNAL_RANGES`, next point) is accepted
    risk R2 — kept in sync by hand, no generator exists yet.
+   For an in-cluster upstream that lives in another namespace (a capability, say), `deploy/reference/broker-egress-to-capability-namespace.yaml` is a
+   template for the extra clause, and the entry's host must be its `<service>.<namespace>.svc.cluster.local` name. A missing clause shows up as an opaque
+   `502 upstream request failed` (capability author guide, "Third-party credentials").
 3. For a `Range` entry specifically, `KUBECLAW_INTERNAL_RANGES` (step 3)
    must already be correct and the new range must be disjoint from it, or
    the broker refuses to start (`Catalog::validate_ranges`).
@@ -263,12 +266,50 @@ For each real upstream:
    ConfigMap change (there is no hot reload; kubelet's own periodic
    ConfigMap refresh is not fast enough to rely on).
 
+### Several hosts for one `local` channel (#149)
+
+A Tunnel catalog entry names exactly one `tunnel_host` and `tunnel_port`, and the broker matches the CONNECT authority against it exactly. A
+`credential_mode: local` transport that talks to several hosts (an API host, a storage host, a websocket host) therefore needs one entry per
+host:port, all named in the channel type's `allowed_entries`, and one egress clause per entry in `broker-tunnel-egress`. Three pieces, kept in sync by hand:
+
+```jsonc
+// 1. broker-catalog ConfigMap: one Tunnel entry per host:port
+{ "id": "chat-api", "tunnel_host": "api.chat.example",     "tunnel_port": 443 },
+{ "id": "chat-cdn", "tunnel_host": "storage.chat.example", "tunnel_port": 443 }
+
+// 2. channel type manifest (registry put channel): list every entry
+{ "type": "chat", "credential_mode": "local", "allowed_entries": ["chat-api", "chat-cdn"], ... }
+```
+
+```bash
+# 3. mint one token naming both entries (omit --entry to mint every entry in allowed_entries)
+kubeclaw-admin channel-token mint --channel-type chat --entry chat-api --entry chat-cdn \
+  --workload chat-1 --principal chat-1 --credential-out token.txt
+```
+
+Then add one egress clause per entry in `broker-tunnel-egress`. `deploy/components/tunnel-egress/` is a template NetworkPolicy (`broker-tunnel-egress`) with
+placeholder IP/CIDR clauses; copy it into your overlay, replace the addresses and enable it as a component, like `dynamic-egress`.
+**A NetworkPolicy has no FQDN match.** It can only name an IP or CIDR, so you resolve each host yourself and update the clause when the
+addresses change; the broker's own resolve-and-check at connect time is the authoritative control, the policy is the second layer.
+The adapter side of the tunnel is the channel adapter guide, section 16a.
+
 If you don't need OIDC or Matrix, delete
 `KUBECLAW_OIDC_ISSUER`/`KUBECLAW_OIDC_AUDIENCE`/`KUBECLAW_BROKER_OIDC_JWKS_URL`/
 `KUBECLAW_BROKER_MATRIX_VERIFY_URL` from `deploy/base/coordinator.yaml`'s
 container env (they are read as `Option`s in `CoordinatorConfig::from_env`,
 `crates/coordinator/src/config.rs` — a coordinator with none of them set
 still starts) and skip the corresponding catalog entries.
+
+What breaks without each variable (all read in `CoordinatorConfig::from_env`; none stops the coordinator from starting):
+
+| Missing | What stops working |
+|---|---|
+| `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` or `KUBECLAW_BROKER_OIDC_JWKS_URL` (any one of the three) | The install-wide OIDC verifier is not built. A channel instance with `oidc_jwt` verification and no per-instance `oidc` override cannot verify identity: its turns are refused. Local-account login and API keys are unaffected. |
+| `KUBECLAW_ADMIN_OIDC_AUDIENCE` | Admin OIDC login is disabled (`501 admin_oidc_disabled`); there is no fallback to the channel verifier. Local admin login still works. |
+| `KUBECLAW_BROKER_MATRIX_VERIFY_URL` | No Matrix verifier: turns on a `matrix_event` channel are refused. |
+| `KUBECLAW_BROKER_VERIFY_BASE_URL` | No `signed_webhook` verifier: turns on a `signed_webhook` channel are refused. |
+
+Two mistakes with the admin variables do stop startup: setting `KUBECLAW_ADMIN_OIDC_AUDIENCE` with no admin or install-wide issuer and JWKS URL to fall back on, and setting it equal to `KUBECLAW_OIDC_AUDIENCE`. The broker catalog needs the entry your `KUBECLAW_BROKER_OIDC_JWKS_URL` points at (and the fixed `matrix-verify` entry for Matrix) only when you set the matching variable.
 
 If you want group-based RBAC to work over OIDC (a role bound to
 `--subject-kind group`, populated from your IdP's own group claim), set
@@ -623,6 +664,14 @@ independent: widening one never widens the other.
   audited, and the response lists warnings naming what the empty cap narrows. It can NARROW instances that
   relied on a widened `unverified-ceiling`. **Upgrade the adapter first** (it must send
   `conversation_kind`, see `docs/channel-adapter-guide.md` section 13), or every message is refused.
+- **Instances are DM-only.** An `adapter_attested` instance is `dm_only`: a message whose `conversation_kind` is not DIRECT ends with
+  `group_tools_disabled`, and the bot sends no model reply and runs no tools in groups (`group_tools_disabled`).
+- **Anonymous senders need a quota bucket.** A sender who is not linked to a user is the anonymous principal, and it is refused unless a
+  `channel_instance` `llm_turn` quota bucket exists for the instance. Anonymous senders need a `channel_instance` `llm_turn` quota bucket:
+  `kubeclaw-admin quota set --channel-instance <instance id> --kind llm_turn --capacity 20 --refill-per-second 0.05` (the same as
+  `PUT /admin/quota` with `{"subject": {"channel_instance": "<instance id>"}, "kind": "llm_turn", "capacity": 20, "refill_per_second": 0.05}`, see `docs/ADMIN-API.md`).
+  A `quota set --user anonymous --kind llm_turn` (principal) bucket also enables anonymous senders; the denial happens only when neither a principal nor a channel bucket exists. With neither, every unlinked sender gets `not permitted: this identity has no access on this channel`, whatever roles are bound. The wire text
+  is deliberately generic; the coordinator log names the cause (`reason="anonymous_no_bucket"`).
 - **Rolling back:** an older coordinator binary on the `0033` schema does not know `needs_relink` (it re-trusts
   flagged identities in `resolve_principal`) or `adapter_attested` (it fails closed, but caps such a channel as
   unverified). Do not roll back without first moving every `adapter_attested` channel type to `none` and clearing
@@ -716,6 +765,11 @@ returns no credential. Lose it and you mint a replacement with `kubeclaw-admin c
 Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
 `x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
 listener (9001).
+
+**Rotate on a schedule, and use TLS.** The session credential never expires and it can also mint broker tokens through renewal, so rotate it at
+least every 90 days and after any suspected leak (`channel-instance rotate-credential`, which refuses the old value at once and ends the live session).
+The coordinator's listeners are plaintext by default: turn on listener TLS or run adapters behind a service mesh (see "Network exposure and listener
+TLS") so the credential is never sent in the clear.
 
 Two different secrets belong to an instance; do not mix them up:
 
@@ -859,6 +913,10 @@ A running adapter renews its own token, so nobody re-mints by hand every day: it
 lifetime. Raise the maximum with the coordinator's environment (for example `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS=604800`); it is
 read at startup. Every mint and renewal writes an `authz_audit` row (`resource = channel-token:<instance>`).
 
+**Issued tokens cannot be revoked within their TTL.** The broker holds no deny list: a token that was already issued stays valid for opening new
+tunnels until it expires, even after `rotate-credential` or after the channel instance is deleted (accepted risk 58). Signing-key rotation is the
+revocation path: retire the key that signed the token (see "Keyring rotation" below). Retiring a signing key also invalidates every other live token it signed until that token is renewed. Keep `--ttl-secs` short, and rely on renewal, so the window is small.
+
 The admin REST API (every route, grant, body and error, the session lifetime, and why a browser needs a same-origin proxy)
 is documented in `docs/ADMIN-API.md`.
 
@@ -935,16 +993,22 @@ spec:
             - name: KUBECLAW_CHANNEL_INSTANCE_ID
               value: "my-adapter-1"
             - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
-              value: /var/run/kubeclaw/credential
+              value: /var/run/kubeclaw/secrets/credential
             - name: KUBECLAW_BROKER_TOKEN_FILE
-              value: /var/run/kubeclaw/broker/token
+              value: /var/run/kubeclaw/secrets/token
           volumeMounts:
-            - {name: credentials, mountPath: /var/run/kubeclaw/credential, subPath: credential, readOnly: true}
-            - {name: credentials, mountPath: /var/run/kubeclaw/broker/token, subPath: token, readOnly: true}
+            # Mount the Secret as a DIRECTORY. Never use `subPath` for a credential: kubelet does not update a subPath mount, so a
+            # rotated credential or a renewed token would never reach the running pod.
+            - {name: credentials, mountPath: /var/run/kubeclaw/secrets, readOnly: true}
       volumes:
         - name: credentials
           secret: {secretName: my-adapter-credentials}
 ```
+
+Mount the Secret as a directory, not with `subPath`, and point the two environment variables at the files inside it. Kubelet refreshes a
+directory mount of a Secret on its sync period, so a rotated credential or a renewed token reaches the running pod after a delay of up to about a
+minute, with no restart; an adapter that re-reads the file on each attempt (section 18 of the adapter guide) then picks it up. A `subPath` mount is never
+refreshed.
 
 The adapter reaches a catalog entry as `http://broker.kubeclaw.svc.cluster.local:8443/<entry-id>/<path>`, presenting its broker
 token (the e2e `channel-web` adapter reads it from `KUBECLAW_BROKER_TOKEN_FILE`).
@@ -956,7 +1020,7 @@ ingress controller) and `ADAPTER_PORT` (the TCP port the adapter listens on), an
 ingress only, so the adapter's egress stays exactly the stock set. Add a `podSelector` beside the `namespaceSelector` to narrow the source further.
 
 **Where adapter state belongs.** Keep conversation state in the coordinator (read it back with `History`; the adapter guide
-has the contract). Anything else the adapter must remember (sessions, cursors) goes on an adapter-local volume. A database or
+has the contract). Anything else the adapter must remember (sessions, cursors) goes on an adapter-local volume. For a `credential_mode: local` adapter that volume also holds the account's own device secret: it is account material, not a platform secret, so it may live there, but it needs a PersistentVolumeClaim, a pod `fsGroup`, encryption at rest and a backup, one replica with `strategy: Recreate`, and one live instance per account (adapter guide, "State of a `credential_mode: local` adapter"). A database or
 cache of the adapter's own is not reachable under the T1 egress policy, and the base policy is not widened for it: giving the
 adapter a route to one needs an operator-owned egress policy that deliberately weakens the T1 guarantee, which this repository does not ship.
 
@@ -1110,7 +1174,7 @@ The per-turn log lines (`turn started`, `turn finished`, their fields and the re
 
 **The coordinator's listeners are plaintext by default.** 9000 (gRPC channel sessions), 9001 (blob upload and channel-token
 renewal) and 9002 (admin REST) carry admin passwords, session and API-key bearer tokens, channel credentials and ID
-tokens. Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
+tokens. The channel session credential on 9000 and 9001 never expires, so on a shared cluster use listener TLS or a mesh for it, and rotate it on a schedule (section 12). Nothing encrypts them unless you do one of the following (use at least one on a shared cluster):
 
 1. **NetworkPolicy (shipped).** `coordinator-gateway-ingress` (`deploy/base/coordinator.yaml`) admits 9000 and 9001 only from
    pods **in the same namespace** labelled `kubeclaw.io/workload: "true"` (every channel adapter, capability and tool Job
@@ -1226,8 +1290,8 @@ conversation as its owner and refuses any other user with `conversation_not_owne
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
 `kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`. All three need the grant
-`admin:conversations`: Read for `ls`, Admin for `rm` and `set-owner`.
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`, and `conversation get <id>` shows one. All need the grant
+`admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
 `kubeclaw-admin user disable`; you cannot erase yourself, the anonymous principal or a service principal) cancels the user's running
@@ -1258,9 +1322,9 @@ A manual delete of the user row bypasses the erase path: it cascades to the conv
 in-flight turn cancel, and the blobs are reclaimed by the unreferenced-blob sweep rather than in the same transaction. Use
 `user erase`.
 
-The erase reaches KubeClaw's own data only. No registered capability is told that a user was disabled or erased, so a capability that
-keeps per-user data (memory, an index, a workspace database) must expire it by its own retention policy
-(`docs/capability-author-guide.md`, section 5j).
+The erase reaches KubeClaw's own data only. A capability that declares the principal-lifecycle hooks is told that a user was disabled or erased
+(`docs/capability-author-guide.md`, section 5m), but events are not retroactive: a capability that keeps per-user data (memory, an index, a workspace database)
+still needs its own retention policy or a periodic reconcile to cover users disabled or erased before it registered (section 5j).
 
 Other retention behaviour, unrelated to the erase lists above:
 
@@ -1927,10 +1991,13 @@ capability can make LLM calls as the original user. Migration `0029_background_t
    ```json
    {"name": "echo",
     "image": "ghcr.io/kubeclaw/echo@sha256:<64 hex digits>",
-    "endpoint": "http://capability-echo:8080/mcp",
+    "endpoint": "http://capability-echo.<ns>.svc.cluster.local:8080/mcp",
     "credentials": [], "hooks": [],
     "uses": {"llm": true, "tasks": true}}
    ```
+
+   Replace `<ns>` with the Service's namespace and keep the fully qualified `.svc.cluster.local` host: the coordinator's resolver has no search domains, so a short
+   name such as `capability-echo` registers fine and then fails at call time.
 
    ```bash
    kubeclaw-admin registry put capability --file /tmp/echo.json

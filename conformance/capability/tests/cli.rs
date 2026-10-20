@@ -55,7 +55,7 @@ async fn cli_passes_echo_with_exit_zero() {
     );
     assert_eq!(
         stdout.trim_end().lines().last(),
-        Some("14 passed, 0 failed, 0 skipped"),
+        Some("16 passed, 0 failed, 0 skipped"),
         "{stdout}"
     );
     assert!(stdout.contains("PASS C13"), "{stdout}");
@@ -86,7 +86,7 @@ async fn cli_unreachable_capability_exits_one() {
     assert!(stdout.contains("FAIL C1"), "{stdout}");
     assert_eq!(
         stdout.trim_end().lines().last(),
-        Some("0 passed, 1 failed, 13 skipped"),
+        Some("0 passed, 1 failed, 15 skipped"),
         "{stdout}"
     );
 }

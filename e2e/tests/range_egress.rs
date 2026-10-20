@@ -28,7 +28,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 const NAMESPACE: &str = "kubeclaw-e2e";
@@ -581,9 +581,18 @@ fn non_probe_hit_count(logs: &str) -> usize {
     logs.lines().filter(|l| !l.contains("kube-probe")).count()
 }
 
-fn echo_upstream_non_probe_hits() -> usize {
-    let logs = kubectl(&["logs", "deployment/echo-upstream", "-n", NAMESPACE]).unwrap_or_default();
-    non_probe_hit_count(&logs)
+/// Unreadable logs must fail the test with their cause, never read as a hit count. Observed: with the
+/// pod's log file gone from the node, `kubectl logs` exits 0 and prints the error as its only line, which
+/// counted as one "hit". The readiness probe logs every 3 s, so readable logs always hold a kube-probe line.
+fn echo_upstream_non_probe_hits() -> Result<usize> {
+    let logs = kubectl(&["logs", "deployment/echo-upstream", "-n", NAMESPACE])
+        .context("reading echo-upstream's logs to count hits")?;
+    ensure!(
+        logs.contains("kube-probe"),
+        "echo-upstream's logs are unreadable (no kube-probe line): {}",
+        logs.lines().next().unwrap_or("<empty>")
+    );
+    Ok(non_probe_hit_count(&logs))
 }
 
 /// A redirect from the in-range upstream naming an in-cluster address must
@@ -599,7 +608,7 @@ fn a_redirect_to_an_internal_address_is_not_followed() -> Result<()> {
     let ip = range_target_ip()?;
     let token = mint(&[RANGE_ENTRY])?;
 
-    let hits_before = echo_upstream_non_probe_hits();
+    let hits_before = echo_upstream_non_probe_hits()?;
 
     let target = format!("http://echo-upstream.{NAMESPACE}.svc.cluster.local:8080/get");
     let redirect_url = broker_url(&format!(
@@ -612,7 +621,7 @@ fn a_redirect_to_an_internal_address_is_not_followed() -> Result<()> {
         "the broker must return the upstream's 3xx unfollowed"
     );
 
-    let hits_after_redirect = echo_upstream_non_probe_hits();
+    let hits_after_redirect = echo_upstream_non_probe_hits()?;
     assert_eq!(
         hits_after_redirect, hits_before,
         "echo-upstream saw a real (non-kube-probe) hit after the redirect probe -- the broker may have followed the redirect"
@@ -628,7 +637,7 @@ fn a_redirect_to_an_internal_address_is_not_followed() -> Result<()> {
         None,
     )?;
     assert_eq!(control_status, 200);
-    let hits_after_control = echo_upstream_non_probe_hits();
+    let hits_after_control = echo_upstream_non_probe_hits()?;
     assert_eq!(
         hits_after_control,
         hits_before + 1,

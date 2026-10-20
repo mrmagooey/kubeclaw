@@ -272,11 +272,11 @@ async fn erase_refuses_self_anonymous_service_unknown_and_a_dominating_target() 
     .await;
     let client = reqwest::Client::new();
     let nt = login(&client, addr, "narrow", "correct-horse-battery-311").await;
-    assert_eq!(
-        erase(&client, addr, &nt, "narrow").await.status(),
-        reqwest::StatusCode::CONFLICT,
-        "self"
-    );
+    let me = erase(&client, addr, &nt, "narrow").await;
+    assert_eq!(me.status(), reqwest::StatusCode::CONFLICT, "self");
+    let me: Value = me.json().await.unwrap();
+    assert_eq!(me["code"], "cannot_erase_self");
+    assert_eq!(me["message"], "cannot erase your own account");
     assert_eq!(
         erase(&client, addr, &nt, "anonymous").await.status(),
         reqwest::StatusCode::UNPROCESSABLE_ENTITY

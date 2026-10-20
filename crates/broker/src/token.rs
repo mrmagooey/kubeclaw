@@ -558,6 +558,26 @@ pub struct VerifyingKeyRing {
 }
 
 impl VerifyingKeyRing {
+    /// The same keys as a standard JWK Set (RFC 7517 / RFC 8037): one `OKP`/`Ed25519` JWK per `kid`, in `kid`
+    /// order, each `use: sig`, `alg: EdDSA`. `x` is the same base64url public key `/keys` publishes.
+    pub fn to_jwks(&self) -> serde_json::Value {
+        let keys: Vec<serde_json::Value> = self
+            .verifying_keys
+            .iter()
+            .map(|(kid, x)| {
+                serde_json::json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "kid": kid,
+                    "x": x,
+                    "use": "sig",
+                    "alg": "EdDSA",
+                })
+            })
+            .collect();
+        serde_json::json!({ "keys": keys })
+    }
+
     /// Verifies an identity token, fully fail-closed: unknown `kid`, bad
     /// signature, expiry, `typ != TYP_IDENTITY`, or an `aud` that isn't
     /// `expected_audience` are all `Err`, never an `IdentityClaims` built
@@ -974,6 +994,38 @@ impl KeyRing {
         )
     }
 
+    /// FOR THE CAPABILITY CONFORMANCE KIT ONLY (check C10); not part of the supported API. An identity-SHAPED token (with the right `aud`, a principal and
+    /// `channel_instance`/`conversation_ref`) whose `typ` is `typ` instead of `identity`, so only a verifier that checks `typ`
+    /// refuses it. Refuses `typ == identity` (that is `mint_identity`). Like every mint it only signs with the ring's key.
+    #[doc(hidden)]
+    pub fn mint_identity_with_other_typ(
+        &self,
+        typ: &str,
+        principal: &str,
+        audience: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            typ != TYP_IDENTITY,
+            "mint_identity_with_other_typ is for non-identity types"
+        );
+        let wire = IdentityTokenClaims {
+            typ: typ.to_string(),
+            aud: audience.to_string(),
+            sub: principal.to_string(),
+            channel_instance: "conformance".to_string(),
+            conversation_ref: "conformance".to_string(),
+            exp: Self::expiry_secs(ttl)?,
+            channel_verified: None,
+            channel_trust: None,
+            username: None,
+            email: None,
+            groups: None,
+            purpose: None,
+        };
+        self.sign(&wire)
+    }
+
     // ponytail: eight positional arguments is the honest shape of the one shared signer (as `build_job_spec`).
     #[allow(clippy::too_many_arguments)]
     fn mint_identity_wire(
@@ -1354,6 +1406,25 @@ impl VerifyingKeyRing {
 
 #[cfg(test)]
 mod tests {
+    /// Pinned JWKS vector: RFC 8032 test-vector public keys (the first is also RFC 8037's example key).
+    #[test]
+    fn jwks_pinned_vector_two_keys_in_kid_order() {
+        let ring: VerifyingKeyRing = serde_json::from_value(serde_json::json!({
+            "verifying_keys": {
+                "k2": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+                "k1": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            ring.to_jwks(),
+            serde_json::json!({"keys": [
+                {"kty":"OKP","crv":"Ed25519","kid":"k1","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","use":"sig","alg":"EdDSA"},
+                {"kty":"OKP","crv":"Ed25519","kid":"k2","x":"PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw","use":"sig","alg":"EdDSA"}
+            ]})
+        );
+    }
+
     use super::*;
     use crate::catalog::CredentialId;
     use std::time::Duration;
@@ -3170,6 +3241,28 @@ mod tests {
             "no principal claims on a lifecycle token"
         );
         assert!(c.channel_trust.is_none());
+    }
+
+    #[test]
+    fn an_other_typ_identity_shaped_token_has_the_right_aud_and_is_refused_only_for_its_typ() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity_with_other_typ(TYP_BROKER, "p", "docs", Duration::from_secs(60))
+            .unwrap();
+        let p = payload_json(&tok);
+        assert_eq!(
+            (p["typ"].as_str(), p["aud"].as_str()),
+            (Some("broker"), Some("docs"))
+        );
+        let err = ring
+            .verifying_only()
+            .verify_identity(&tok, "docs")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("typ"), "refused for typ, not aud: {err}");
+        assert!(ring
+            .mint_identity_with_other_typ(TYP_IDENTITY, "p", "docs", Duration::from_secs(60))
+            .is_err());
     }
 
     #[test]
