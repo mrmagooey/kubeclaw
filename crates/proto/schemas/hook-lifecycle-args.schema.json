@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookLifecycleArguments",
+  "description": "The `arguments` of a principal-lifecycle hook call (on_principal_disabled / enabled / erased). additionalProperties is false: this is the exact object the outbox worker builds. `event_id` is stable across redeliveries, so a receiver can dedupe on it.",
+  "type": "object",
+  "required": ["principal", "event", "event_id", "occurred_at"],
+  "additionalProperties": false,
+  "properties": {
+    "principal": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "event": { "enum": ["disabled", "enabled", "erased"] },
+    "event_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "occurred_at": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$" }
+  }
+}

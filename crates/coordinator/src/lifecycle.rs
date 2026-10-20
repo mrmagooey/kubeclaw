@@ -514,6 +514,28 @@ mod tests {
         }
     }
 
+    /// Drift pin (#131): the real builder's output validates against `hook-lifecycle-args.schema.json`, for every event.
+    #[test]
+    fn delivery_arguments_validate_against_the_lifecycle_schema() {
+        for e in LifecycleEvent::ALL {
+            let row = kubeclaw_store::lifecycle_outbox::OutboxRow {
+                id: 1,
+                event_id: uuid::Uuid::new_v4(),
+                principal: uuid::Uuid::new_v4(),
+                event: e.as_str().into(),
+                capability: "echo".into(),
+                occurred_at: Utc.timestamp_opt(1_800_000_000, 0).unwrap(),
+                attempts: 0,
+                leased_until: Utc::now(),
+            };
+            kubeclaw_proto::validate(
+                kubeclaw_proto::SchemaKind::HookLifecycleArgs,
+                &delivery_arguments(&row),
+            )
+            .unwrap_or_else(|err| panic!("{}: {err}", e.as_str()));
+        }
+    }
+
     #[test]
     fn the_arguments_are_exactly_principal_event_event_id_occurred_at() {
         let row = kubeclaw_store::lifecycle_outbox::OutboxRow {

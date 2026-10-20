@@ -3065,6 +3065,27 @@ mod attachment_block_tests {
         assert!(d[1].block.get("name").is_none(), "name omitted when absent");
     }
 
+    /// Drift pin (#131): the real descriptors, wrapped by the real payload builder, validate against
+    /// `hook-on-attachment-args.schema.json` (named and nameless, image and audio, a skipped MIME in front).
+    #[test]
+    fn real_attachment_payload_validates_against_the_on_attachment_schema() {
+        let sha = |c: char| c.to_string().repeat(64);
+        let owned = [
+            blob(&sha('a'), "application/pdf", 1),
+            blob(&sha('b'), "image/png", 3),
+            blob(&sha('c'), "audio/wav", 0),
+        ];
+        let resolved =
+            HashMap::from([sha('a'), sha('b'), sha('c')].map(|h| (h, "QQ==".to_string())));
+        let names = HashMap::from([(sha('b'), "p.png".to_string())]);
+        let d = attachment_descriptors(&owned, &resolved, &names).unwrap();
+        let refs: Vec<&super::hooks::AttachmentDescriptor> = d.iter().collect();
+        let payload = super::hooks::attachments_payload(&refs);
+        assert_eq!(payload["attachments"].as_array().unwrap().len(), 2);
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &payload)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
     #[test]
     fn two_attachments_with_the_same_bytes_both_get_the_first_name() {
         let r = |n: &str| AttachmentRef {

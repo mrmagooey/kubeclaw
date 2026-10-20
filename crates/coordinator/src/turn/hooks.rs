@@ -226,6 +226,12 @@ pub async fn run_attachment_hooks(
     .await
 }
 
+/// The `arguments` object of one `on_attachment` call (pinned to `hook-on-attachment-args.schema.json`).
+pub(super) fn attachments_payload(selected: &[&AttachmentDescriptor]) -> serde_json::Value {
+    let blocks: Vec<&serde_json::Value> = selected.iter().map(|a| &a.block).collect();
+    serde_json::json!({ "attachments": blocks })
+}
+
 enum Payload<'a> {
     Fixed(serde_json::Value),
     Attachments(&'a [AttachmentDescriptor]),
@@ -283,8 +289,7 @@ async fn run_phase(
                     continue;
                 }
                 let audio = selected.iter().any(|a| a.mime.starts_with("audio/"));
-                let blocks: Vec<&serde_json::Value> = selected.iter().map(|a| &a.block).collect();
-                (serde_json::json!({ "attachments": blocks }), audio)
+                (attachments_payload(&selected), audio)
             }
         };
         if !authorize_capability(deps.policy.as_ref(), ctx, &row.name).await? {
@@ -489,6 +494,21 @@ async fn run_phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drift pin (#131): the schema's `_meta` key is the constant the runtime reads.
+    #[test]
+    fn hook_result_schema_names_the_user_message_key_the_runtime_reads() {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../proto/schemas/hook-result.schema.json"
+        ))
+        .unwrap();
+        assert!(raw["properties"]["_meta"]["properties"]
+            .get(USER_MESSAGE_META_KEY)
+            .is_some());
+        let r = serde_json::json!({"content": [], "isError": true,
+            "_meta": {USER_MESSAGE_META_KEY: "nope"}});
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &r).unwrap();
+    }
 
     fn rec(received_audio: bool, outcome: HookOutcome, content: serde_json::Value) -> HookRecord {
         HookRecord {

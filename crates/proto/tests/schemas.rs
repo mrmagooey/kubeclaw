@@ -1241,3 +1241,102 @@ fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admi
         json!({"hook_config": {"kubeclaw.on_attachment": {"mime": sixteen}}})
     ));
 }
+
+const SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn att_block() -> serde_json::Value {
+    json!({"type":"image","data":"AA==","mimeType":"image/png","index":0,"sha256":SHA,"size":1,"name":"a.png"})
+}
+
+#[test]
+fn on_attachment_args_accept_a_full_and_a_nameless_block() {
+    let mut nameless = att_block();
+    nameless.as_object_mut().unwrap().remove("name");
+    let audio = json!({"type":"audio","data":"AA==","mimeType":"audio/wav","index":3,"sha256":SHA,"size":0});
+    let v = json!({"attachments":[att_block(), nameless, audio]});
+    assert!(validate(SchemaKind::HookOnAttachmentArgs, &v).is_ok());
+}
+
+#[test]
+fn on_attachment_args_reject_drift() {
+    let bad = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut b = att_block();
+        f(&mut b);
+        validate(
+            SchemaKind::HookOnAttachmentArgs,
+            &json!({"attachments":[b]}),
+        )
+        .is_err()
+    };
+    assert!(bad(&|b| {
+        b.as_object_mut().unwrap().remove("sha256");
+    }));
+    assert!(bad(&|b| b["index"] = json!(-1)));
+    assert!(bad(&|b| b["size"] = json!(-1)));
+    assert!(bad(&|b| b["type"] = json!("video")));
+    assert!(bad(&|b| b["sha256"] = json!("AA")));
+    assert!(bad(&|b| b["extra"] = json!(1)));
+    assert!(
+        bad(&|b| b["mimeType"] = json!("audio/wav")),
+        "type/mime mismatch"
+    );
+    // Top level: bare array, empty list, extra key.
+    assert!(validate(SchemaKind::HookOnAttachmentArgs, &json!([att_block()])).is_err());
+    assert!(validate(SchemaKind::HookOnAttachmentArgs, &json!({"attachments":[]})).is_err());
+    assert!(validate(
+        SchemaKind::HookOnAttachmentArgs,
+        &json!({"attachments":[att_block()],"x":1})
+    )
+    .is_err());
+}
+
+fn lifecycle() -> serde_json::Value {
+    json!({"principal":"0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d","event":"erased",
+           "event_id":"6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e",
+           "occurred_at":"2026-10-19T12:00:00.123456Z"})
+}
+
+#[test]
+fn lifecycle_args_accept_and_reject() {
+    assert!(validate(SchemaKind::HookLifecycleArgs, &lifecycle()).is_ok());
+    for (k, v) in [
+        ("event", json!("deleted")),
+        ("principal", json!("not-a-uuid")),
+        ("event_id", json!(7)),
+        ("occurred_at", json!("yesterday")),
+        ("extra", json!(true)),
+    ] {
+        let mut b = lifecycle();
+        b[k] = v;
+        assert!(validate(SchemaKind::HookLifecycleArgs, &b).is_err(), "{k}");
+    }
+    let mut b = lifecycle();
+    b.as_object_mut().unwrap().remove("event_id");
+    assert!(validate(SchemaKind::HookLifecycleArgs, &b).is_err());
+}
+
+#[test]
+fn hook_result_accepts_empty_content_user_message_and_extra_keys() {
+    for v in [
+        json!({"content":[]}),
+        json!({"content":[{"type":"text","text":"a caption"}],"isError":false}),
+        json!({"content":[],"isError":true,"_meta":{"kubeclaw/user_message":"too large","other":1}}),
+        json!({"content":[],"structuredContent":{"a":1},"vendor":true}),
+    ] {
+        assert!(validate(SchemaKind::HookResult, &v).is_ok(), "{v}");
+    }
+}
+
+#[test]
+fn hook_result_rejects_malformed() {
+    for v in [
+        json!({}),
+        json!({"content":"x"}),
+        json!({"content":[{"type":"text"}]}),
+        json!({"content":[],"isError":"yes"}),
+        json!({"content":[],"_meta":{"kubeclaw/user_message":5}}),
+        json!({"content":[],"_meta":"x"}),
+    ] {
+        assert!(validate(SchemaKind::HookResult, &v).is_err(), "{v}");
+    }
+}
