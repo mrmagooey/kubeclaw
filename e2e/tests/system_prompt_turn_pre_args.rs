@@ -183,7 +183,7 @@ fn start_adapter(instance: &str, credential: &str) -> Result<(ChannelHttpProcess
         instance,
         &credential_file,
     )?;
-    let _ = std::fs::remove_file(&credential_file);
+    // Kept: channel-http reads the credential file per request, not once at start.
     Ok((adapter, coord_pf))
 }
 
