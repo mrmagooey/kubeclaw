@@ -1561,7 +1561,22 @@ one of your `hooks`):
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
+- `include_text` (boolean, only for `on_turn_pre`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`. It is
+  refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre, not {hook}", and a stored value that is not
+  a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_text widened"), because the capability then
+  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}`.
 - Lifecycle hooks accept neither field. Two keys that name the same hook (one in each spelling) are a 400.
+
+**`on_turn_pre` arguments.** `tools/call` of `kubeclaw.on_turn_pre` carries `{"turn_kind": "inbound" | "scheduled" | "task_result", "first_turn": <bool>, "text"?: <string>}`
+(schema `crates/proto/schemas/hook-on-turn-pre-args.schema.json`). `turn_kind` is `"inbound"` for a user message, `"scheduled"` for a schedule
+firing and `"task_result"` for a finished background task. `first_turn` is true on the conversation's first turn and false for a task result.
+`text` is present only when your `hook_config` sets `include_text`, and then only when the turn has text. A server whose `inputSchema` forbids extra
+properties must now allow these (a strict schema makes the call fail, and `on_turn_pre` fails open).
+
+**Retrieval before the model.** To fetch context for a turn (documents, memory, account facts), declare `on_turn_pre` with `include_text: true`,
+search on `text`, and return the hits as text blocks; the coordinator injects them ahead of the model call. Use `first_turn` to send a one-off
+briefing only once. Injected context is per turn and is not stored: the next turn does not see it unless you return it again. Skip your lookup when
+`turn_kind` is not `"inbound"`.
 
 **Return empty content for what you do not handle.** If you are handed an image and you only transcribe audio, answer
 `{"content": [], "isError": false}`. That is the documented "not handled" reply. A result with no `content` at all is treated as empty by the coordinator

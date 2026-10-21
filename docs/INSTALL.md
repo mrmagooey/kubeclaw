@@ -747,6 +747,33 @@ Session lifetime, logout and brute-force protection:
   password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
   A failed credential check on `/authenticate` is a `401` with no body at all, so it cannot be used to tell unknown users from wrong passwords. (Every other admin route answers a bad token with a JSON `401`, `{"code":"unauthorized","message":"missing or invalid bearer token"}`; `type: oidc` when admin OIDC is not configured is `501 admin_oidc_disabled`, see "Upgrade notes".)
 
+### Operator system prompt
+
+Two places set the system prompt the model receives on a turn: the **channel instance's** `system_prompt` field and the
+deployment-wide default `KUBECLAW_DEFAULT_SYSTEM_PROMPT`. Precedence: instance prompt, else the deployment default, else none.
+The value is read on every turn, so a change applies to the next turn with no restart.
+
+- **Instance field.** `system_prompt` in the `channel-instance put` file: a non-blank string of at most `32768` UTF-8 bytes with no NUL
+  (otherwise the `PUT` is a `400`). A `PUT` is a full replace, so **a `PUT` without `system_prompt` clears it** and the instance falls back
+  to the default; read the current file with `channel-instance get` and send it back whole when you change another field.
+  `GET` and `list` return the field.
+- **Deployment default.** Set it on the coordinator in your own overlay (a blank value counts as unset):
+
+  ```yaml
+  patches:
+    - target: {kind: Deployment, name: coordinator}
+      patch: |-
+        - op: add
+          path: /spec/template/spec/containers/0/env/-
+          value: {name: KUBECLAW_DEFAULT_SYSTEM_PROMPT, value: "You are the support assistant for Example Corp."}
+  ```
+
+  A default longer than `32768` bytes stops the coordinator at startup with an error naming the variable; it is never truncated or ignored.
+- **Where it goes.** It is sent as the model request's `system` on conversation turns only; the compaction (summarising) request never carries
+  it. It is never passed to capabilities, hooks or channels and never logged (the audit and log lines carry only its byte length).
+- **Who can read it.** It is operator configuration, not a secret: anyone holding `admin:channel_instances` read access sees it through
+  `GET` and `list`, and the model can repeat it to a user who asks. Never put credentials in it.
+
 ### Create a channel instance and its session credential
 
 A channel *type* (`registry put channel`, a manifest) says what an adapter is; a channel *instance* is one deployed
@@ -1664,7 +1691,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
 | `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
 | `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
-| `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own; at most `32768` bytes, longer stops the coordinator at startup. | all |
+| `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own (precedence: instance prompt, else the deployment default, else none). Blank counts as unset; at most `32768` bytes, longer stops the coordinator at startup (it is never truncated). See "Operator system prompt". | all |
 | `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
 | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | `4096` | Byte budget of one encoded identity token; positive integer. | all |
 | `KUBECLAW_CAPABILITY_CA_BUNDLE` | unset | PEM file of extra CA roots for `https` capability endpoints (built-in roots stay enabled). Unreadable or empty is an error. | all |

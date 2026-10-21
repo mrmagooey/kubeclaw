@@ -81,14 +81,16 @@ who may reach `capability:<your name>`. The three principal-lifecycle hooks are 
 | Hook | When | Arguments | You return | On failure |
 |---|---|---|---|---|
 | `kubeclaw.on_attachment` | before the model runs, first, only if the message has attachments | `{"attachments": [{"type": "image" or "audio", "data": "<base64>", "mimeType": "<mime>", "index": <position in the original list>, "sha256": "<hex>", "size": <bytes>, "name": "<optional filename>"}]}`, only the attachments matching your `hook_config` `mime` filter | content blocks (for example a transcript); empty `content` for attachments you do not handle | fail closed: the turn fails |
-| `kubeclaw.on_turn_pre` | before the model runs, after `on_attachment` | `{}` | content blocks to inject as context | fail open: the turn continues without it |
+| `kubeclaw.on_turn_pre` | before the model runs, after `on_attachment` | `{"turn_kind": "inbound" or "scheduled" or "task_result", "first_turn": <bool>, "text": "<the turn's text>"}`; `text` only when your `hook_config` sets `include_text` (see below), otherwise the key is absent | content blocks to inject as context | fail open: the turn continues without it |
 | `kubeclaw.on_turn_post` | after the reply was sent | `{}` | ignored | fail open (logged) |
 | `kubeclaw.on_principal_disabled` | after a user is disabled (not on an idempotent repeat) | `{"principal","event","event_id","occurred_at"}` | ignored (`isError: true` or an error is retried) | retried with backoff for up to 7 days |
 | `kubeclaw.on_principal_enabled` | after a user is re-enabled | as above | as above | as above |
 | `kubeclaw.on_principal_erased` | after a user's erase completes for the first time | as above | as above | as above |
 
 **`hook_config`.** An optional manifest field keyed by hook name: `{"kubeclaw.on_attachment": {"mime": ["audio/*"], "budget_secs": 20}}`.
-`mime` (1 to 16 entries) is for `on_attachment` only; `budget_secs` (1 to 30) is for the three turn hooks only. The full rules are in the author guide.
+`mime` (1 to 16 entries) is for `on_attachment` only; `budget_secs` (1 to 30) is for the three turn hooks only; `include_text` (boolean, default false) is for `on_turn_pre` only and is refused on any other hook ("hook_config include_text is only allowed on `kubeclaw.on_turn_pre`"). The full rules are in the author guide.
+
+`on_turn_pre` arguments: `turn_kind` says what started the turn, `first_turn` is true when this is the conversation's first turn (false for a task result), and `text` is the turn's user text, sent only to capabilities that opted in with `include_text` and absent otherwise. Without the opt-in no capability receives the user's words. Use `text` and `first_turn` for retrieval before the model (author guide, "Retrieval before the model"); injected context is per turn and is not stored.
 
 The failure policy is fixed per hook kind. You cannot change it, because the manifest has nowhere to carry an override. The lifecycle hooks are delivered from a durable outbox, not from a turn.
 

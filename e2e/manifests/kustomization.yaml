@@ -57,6 +57,11 @@ patches:
         value:
           name: KUBECLAW_BACKGROUND_JOBS_MAX
           value: "4"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_DEFAULT_SYSTEM_PROMPT
+          value: e2e-default
   - path: broker-egress-patch.yaml
     target:
       kind: NetworkPolicy
