@@ -31,7 +31,7 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("C14", "no redirects (guide 5i)"),
     ("C15", "probe token refused on tools/call (guide 5m)"),
     ("C16", "lifecycle token refused on tools/call (guide 5m)"),
-    ("C17", "on_attachment hook (guide 5n)"),
+    ("C17", "hook call (guide 5n / server guide hooks)"),
 ];
 
 pub struct SuiteConfig {
@@ -41,7 +41,7 @@ pub struct SuiteConfig {
     /// Some = serve /keys on it (default mode); None = `--signing-key-file` mode.
     pub keys_listener: Option<tokio::net::TcpListener>,
     pub tool: Option<(String, serde_json::Value)>,
-    /// `--hook`: either spelling of `on_attachment`; enables C17.
+    /// `--hook`: either spelling of `on_attachment` or `on_turn_pre`; enables C17.
     pub hook: Option<String>,
     pub wait: Duration,
 }

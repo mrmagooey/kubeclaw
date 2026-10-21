@@ -20,9 +20,19 @@ pub fn sample_arguments() -> Value {
     ]})
 }
 
-/// Either spelling of the attachment hook: the only values `--hook` accepts.
+/// The `arguments` of the C17 `tools/call` for an `on_turn_pre` hook.
+pub fn sample_turn_pre_arguments() -> Value {
+    json!({"turn_kind": "inbound", "first_turn": true, "text": "What is the refund policy?"})
+}
+
+/// Either spelling of the attachment hook (with [`is_turn_pre_hook`], the only values `--hook` accepts).
 pub fn is_attachment_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_attachment" | "kubeclaw.on_attachment")
+}
+
+/// Either spelling of the turn-pre hook.
+pub fn is_turn_pre_hook(name: &str) -> bool {
+    matches!(name, "kubeclaw/on_turn_pre" | "kubeclaw.on_turn_pre")
 }
 
 /// `Ok(detail)` if `r` is a valid hook result for a non-error reply (MCP content, `isError` absent or false).
@@ -65,6 +75,22 @@ mod tests {
             &sample_arguments(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_turn_pre_sample_matches_its_args_schema() {
+        let a = sample_turn_pre_arguments();
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPreArgs, &a).unwrap();
+        assert_eq!(a["text"], "What is the refund policy?");
+    }
+
+    #[test]
+    fn turn_pre_hook_names() {
+        assert!(is_turn_pre_hook("kubeclaw/on_turn_pre"));
+        assert!(is_turn_pre_hook("kubeclaw.on_turn_pre"));
+        for n in ["on_turn_pre", "kubeclaw/on_attachment", ""] {
+            assert!(!is_turn_pre_hook(n), "{n}");
+        }
     }
 
     #[test]

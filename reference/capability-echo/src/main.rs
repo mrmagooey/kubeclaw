@@ -577,13 +577,24 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             Ok(result)
         }
         "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
-        "kubeclaw/on_turn_pre" => Ok(json!({
-            "content": [{"type": "text", "text": HOOK_CONTEXT}],
-            "isError": false,
-        })),
+        "kubeclaw/on_turn_pre" => Ok(on_turn_pre_result(&arguments)),
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
+}
+
+/// `kubeclaw/on_turn_pre`: the fixed context block, plus (only for a non-empty JSON-object `arguments`) a second block
+/// `on_turn_pre args: <compact json>` so a test sees exactly what the coordinator sent.
+fn on_turn_pre_result(arguments: &Value) -> Value {
+    let mut content = vec![json!({"type": "text", "text": HOOK_CONTEXT})];
+    if arguments.as_object().is_some_and(|o| !o.is_empty()) {
+        let text = format!(
+            "on_turn_pre args: {}",
+            serde_json::to_string(arguments).unwrap_or_default()
+        );
+        content.push(json!({"type": "text", "text": text}));
+    }
+    json!({"content": content, "isError": false})
 }
 
 /// `slow_task` (G5b): a result carrying a task handle. The arguments are echoed into `_meta` AS GIVEN (defaults only
@@ -1058,6 +1069,32 @@ mod tests {
         let params = json!({"name": "kubeclaw/on_turn_pre", "arguments": {"anything": 1}});
         let result = handle_tools_call(&params, "someone", &json!({})).unwrap();
         assert_eq!(result["content"][0]["text"], HOOK_CONTEXT);
+        assert_eq!(result["isError"], false);
+        // The old output exactly: one block, for missing, null, empty and non-object arguments.
+        for p in [
+            json!({"name": "kubeclaw/on_turn_pre"}),
+            json!({"name": "kubeclaw/on_turn_pre", "arguments": null}),
+            json!({"name": "kubeclaw/on_turn_pre", "arguments": {}}),
+            json!({"name": "kubeclaw/on_turn_pre", "arguments": [1]}),
+        ] {
+            let r = handle_tools_call(&p, "someone", &json!({})).unwrap();
+            assert_eq!(r["content"].as_array().unwrap().len(), 1, "{p}");
+            assert_eq!(r["content"][0]["text"], HOOK_CONTEXT);
+        }
+    }
+
+    #[test]
+    fn on_turn_pre_hook_reports_non_empty_arguments_in_a_second_block() {
+        let args = json!({"turn_kind": "inbound", "first_turn": true});
+        let params = json!({"name": "kubeclaw/on_turn_pre", "arguments": args});
+        let result = handle_tools_call(&params, "someone", &json!({})).unwrap();
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["text"], HOOK_CONTEXT);
+        let text = content[1]["text"].as_str().unwrap();
+        let rest = text.strip_prefix("on_turn_pre args: ").expect("prefix");
+        assert_eq!(serde_json::from_str::<Value>(rest).unwrap(), args);
+        assert_eq!(content[1]["type"], "text");
         assert_eq!(result["isError"], false);
     }
 
