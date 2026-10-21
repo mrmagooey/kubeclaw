@@ -76,6 +76,7 @@ pub enum SchemaKind {
     ManifestChannelInstance,
     HookOnAttachmentArgs,
     HookLifecycleArgs,
+    HookOnTurnPreArgs,
     HookResult,
 }
 
@@ -115,6 +116,8 @@ static HOOK_ON_ATTACHMENT_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-attachment-args.schema.json");
 static HOOK_LIFECYCLE_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-lifecycle-args.schema.json");
+static HOOK_ON_TURN_PRE_ARGS: Lazy<jsonschema::Validator> =
+    compiled!("hook-on-turn-pre-args.schema.json");
 static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
 
 fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
@@ -128,6 +131,7 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::ManifestChannelInstance => &MANIFEST_CHANNEL_INSTANCE,
         SchemaKind::HookOnAttachmentArgs => &HOOK_ON_ATTACHMENT_ARGS,
         SchemaKind::HookLifecycleArgs => &HOOK_LIFECYCLE_ARGS,
+        SchemaKind::HookOnTurnPreArgs => &HOOK_ON_TURN_PRE_ARGS,
         SchemaKind::HookResult => &HOOK_RESULT,
     }
 }

@@ -827,6 +827,7 @@ mod d0_tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            kind: crate::turn::TurnKind::Inbound,
             native_identity: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),

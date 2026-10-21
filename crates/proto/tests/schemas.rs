@@ -1369,3 +1369,24 @@ fn hook_result_rejects_malformed() {
         assert!(validate(SchemaKind::HookResult, &v).is_err(), "{v}");
     }
 }
+
+#[test]
+fn on_turn_pre_args_accept_with_and_without_text() {
+    for kind in ["inbound", "scheduled", "task_result"] {
+        let v = json!({"turn_kind": kind, "first_turn": false});
+        assert!(validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok(), "{kind}");
+    }
+    let v = json!({"turn_kind":"inbound","first_turn":true,"text":""});
+    assert!(validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok());
+}
+
+#[test]
+fn on_turn_pre_args_reject_drift() {
+    let bad = |v: serde_json::Value| validate(SchemaKind::HookOnTurnPreArgs, &v).is_err();
+    assert!(bad(json!({"turn_kind":"inbound","first_turn":true,"extra":1})));
+    assert!(bad(json!({"turn_kind":"nope","first_turn":true})));
+    assert!(bad(json!({"turn_kind":"inbound"})), "first_turn is required");
+    assert!(bad(json!({"first_turn":true})), "turn_kind is required");
+    assert!(bad(json!({"turn_kind":"inbound","first_turn":"yes"})));
+    assert!(bad(json!({"turn_kind":"inbound","first_turn":true,"text":1})));
+}

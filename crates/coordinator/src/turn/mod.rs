@@ -40,6 +40,24 @@ use tools::{
     ToolSource, VisibleTool,
 };
 
+/// What started a turn; sent to `on_turn_pre` capabilities as `turn_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    Inbound,
+    Scheduled,
+    TaskResult,
+}
+
+impl TurnKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnKind::Inbound => "inbound",
+            TurnKind::Scheduled => "scheduled",
+            TurnKind::TaskResult => "task_result",
+        }
+    }
+}
+
 /// An already-resolved turn: `conversation`, `principal`, `channel_instance`
 /// and `conversation_ref` are pinned before `run_turn` is ever called.
 /// Inbound turns resolve these from the wire message (architecture §7 steps
@@ -57,6 +75,8 @@ pub struct TurnContext {
     /// The admitting Inbound's `native_identity`, as the adapter supplied it; stored on the user message row for `History`.
     /// `None` for turns no Inbound started (schedules, task follow-ups).
     pub native_identity: Option<String>,
+    /// What started this turn (inbound message, schedule, or task result).
+    pub kind: TurnKind,
 }
 
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
@@ -1583,8 +1603,20 @@ async fn run_turn_body(
         }
         injected_context.extend(attachment_injected);
     }
+    // `first_turn` is read AFTER the turn's own user row exists (above); a task result is never first.
+    let first_turn = match current_message_id {
+        Some(id) if ctx.kind != TurnKind::TaskResult => {
+            kubeclaw_store::conversation::is_first_message(&deps.pool, ctx.conversation, id).await?
+        }
+        _ => false,
+    };
+    let pre_text = match ctx.kind {
+        TurnKind::TaskResult => None,
+        _ => user_message.clone(),
+    };
     injected_context.extend(hooks::injected_content(
-        &hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
+        &hooks::run_turn_pre_hooks(deps, ctx, hooks::turn_pre_args(ctx.kind, first_turn), pre_text)
+            .await?,
     ));
 
     // What this turn prompts with (spec §3/§7): the latest persisted
@@ -2778,6 +2810,7 @@ mod claims_site_tests {
 
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
+            kind: TurnKind::Inbound,
             native_identity: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),

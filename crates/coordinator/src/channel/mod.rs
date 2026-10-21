@@ -2090,6 +2090,7 @@ async fn run_accepted(
         }
     };
     let ctx = TurnContext {
+        kind: crate::turn::TurnKind::Inbound,
         origin: crate::secrets::resolve::TurnOrigin { direct: m.direct },
         conversation,
         principal: m.principal,

@@ -287,6 +287,7 @@ pub async fn turn_ctx(
     conversation_ref: &str,
 ) -> TurnContext {
     TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: load_or_create_conversation(pool, channel, conversation_ref)

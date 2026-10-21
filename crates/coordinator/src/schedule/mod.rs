@@ -562,6 +562,7 @@ async fn prepare_fire(
     // onward, built directly from the schedule row -- no `Inbound` is
     // synthesized anywhere in this path.
     let ctx = TurnContext {
+        kind: crate::turn::TurnKind::Scheduled,
         native_identity: None,
         origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a scheduled turn is never DIRECT (spec 5.1)
         conversation,

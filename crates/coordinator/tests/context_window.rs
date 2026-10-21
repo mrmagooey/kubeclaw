@@ -246,6 +246,7 @@ fn turn_ctx(
     turn_id: &str,
 ) -> TurnContext {
     TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
