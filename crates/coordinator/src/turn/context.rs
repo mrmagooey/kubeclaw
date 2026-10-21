@@ -1054,6 +1054,20 @@ mod tests {
     }
 
     #[test]
+    fn a_tiny_system_prompt_does_not_move_a_compaction_boundary() {
+        // Six rows (each under the render cap) of 7_999 tokens: 47_994, 6 under the 48_000 threshold.
+        let tail: Vec<_> = (1..=6).map(|i| user(i, &"x".repeat(31_994))).collect();
+        let (r, _elided) = render(&tail, W);
+        let none = estimate(None, &tail, &r, None, &[], &[], None);
+        let tiny = estimate(None, &tail, &r, None, &[], &[], Some("e2e-default"));
+        assert_eq!(none, threshold(W) - 6);
+        assert!(
+            none <= threshold(W) && tiny <= threshold(W),
+            "{none} vs {tiny}"
+        );
+    }
+
+    #[test]
     fn the_system_prompt_adds_chars_over_four_to_the_fallback_estimate() {
         let tail = vec![user(1, "hi")];
         let (r, _elided) = render(&tail, W);
