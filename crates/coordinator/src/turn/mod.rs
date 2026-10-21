@@ -295,6 +295,8 @@ pub struct TurnDeps {
     /// scheduler and the admin surface (one registry per process).
     pub turn_control: Arc<control::TurnControl>,
     pub model: String,
+    /// `KUBECLAW_DEFAULT_SYSTEM_PROMPT`: sent as `system` on instances with no prompt of their own.
+    pub default_system_prompt: Option<String>,
     /// The context window (in tokens) this turn's prompts are sized
     /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
     /// of erroring once history grows past a hard row count, the turn loop
@@ -1167,6 +1169,7 @@ async fn build_prompt(
     hook_mark: i64,
     injected: &[serde_json::Value],
     tool_defs: &[ToolDef],
+    system: Option<&str>,
     current_message_id: Option<i64>,
     resolved_images: &HashMap<String, String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
@@ -1190,6 +1193,7 @@ async fn build_prompt(
             ctxw.summary.as_ref().map(|s| s.inserted_after),
             injected,
             tool_defs,
+            system,
         );
         if e <= context::threshold(window) {
             return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
@@ -1591,6 +1595,13 @@ async fn run_turn_body(
     // drift from what a later turn (or this one, on its next prompt) would
     // load fresh from the database.
     let mut ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    // The operator system prompt, read once per turn; only the main loop's requests carry it.
+    let system = system_prompt::effective_system_prompt(
+        kubeclaw_store::registry::channel_instance_system_prompt(&deps.pool, &ctx.channel_instance)
+            .await?
+            .as_deref(),
+        deps.default_system_prompt.as_deref(),
+    );
     // Pinned once, before this turn's loop appends anything -- see
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
@@ -1638,6 +1649,7 @@ async fn run_turn_body(
             hook_mark,
             &injected_context,
             &tool_defs,
+            system.as_deref(),
             current_message_id,
             &resolved,
             turn_rich.model_images(),
@@ -1645,7 +1657,7 @@ async fn run_turn_body(
         .await?;
         let req = CompletionRequest {
             model: deps.model.clone(),
-            system: None,
+            system: system.clone(),
             messages,
             tools: tool_defs.clone(),
             max_tokens: 4096,
@@ -2753,6 +2765,7 @@ mod claims_site_tests {
             identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
             model: "m".into(),
             context_window_tokens: 200_000,
+            default_system_prompt: None,
             live_turns: Default::default(),
             turn_control: Default::default(),
             oidc: None,

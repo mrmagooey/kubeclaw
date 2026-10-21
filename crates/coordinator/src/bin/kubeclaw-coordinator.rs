@@ -426,6 +426,11 @@ async fn run_server_inner(
             .ok()
             .as_deref(),
     )?;
+    // An oversized default prompt stops startup, never truncated (spec §3.2).
+    let default_system_prompt =
+        kubeclaw_coordinator::turn::system_prompt::default_system_prompt_from_env(|k| {
+            std::env::var(k).ok()
+        })?;
 
     let config = CoordinatorConfig::from_env()?;
     // Optional TLS on 9000/9001/9002 (docs/INSTALL.md "Listener TLS"). Loaded eagerly so a bad
@@ -836,6 +841,7 @@ async fn run_server_inner(
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         identity_token_max_bytes: config.gateway.identity_token_max_bytes,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
+        default_system_prompt,
         context_window_tokens,
         live_turns: live_turns.clone(),
         turn_control: turn_control.clone(),

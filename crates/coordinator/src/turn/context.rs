@@ -534,6 +534,7 @@ pub fn estimate(
     inserted_after: Option<i64>,
     injected: &[serde_json::Value],
     tools: &[ToolDef],
+    system: Option<&str>,
 ) -> u64 {
     assert_eq!(
         rendered.len(),
@@ -562,6 +563,7 @@ pub fn estimate(
                 + rendered_from(0)
                 + injected_tokens
                 + tools_tokens
+                + system.map_or(0, |s| s.chars().count().div_ceil(CHARS_PER_TOKEN) as u64)
         }
     }
 }
@@ -1032,7 +1034,7 @@ mod tests {
         let (r, _elided) = render(&tail, W);
         let from_anchor = tokens_of(&r[1].content) + tokens_of(&r[2].content);
         assert_eq!(
-            estimate(None, &tail, &r, None, &[], &[]),
+            estimate(None, &tail, &r, None, &[], &[], None),
             1000 + from_anchor
         );
     }
@@ -1042,13 +1044,32 @@ mod tests {
         let tail = vec![asst_text(5, "a", Some(190_000)), user(6, "q")];
         let (r, _elided) = render(&tail, W);
         let s = frame_summary("S", &[]);
-        let stale = estimate(Some(&s), &tail, &r, Some(6), &[], &[]);
+        let stale = estimate(Some(&s), &tail, &r, Some(6), &[], &[], None);
         assert!(
             stale < 1000,
             "the stale anchor must fall back to chars/4: {stale}"
         );
-        let fresh = estimate(Some(&s), &tail, &r, Some(4), &[], &[]);
+        let fresh = estimate(Some(&s), &tail, &r, Some(4), &[], &[], None);
         assert!(fresh >= 190_000);
+    }
+
+    #[test]
+    fn the_system_prompt_adds_chars_over_four_to_the_fallback_estimate() {
+        let tail = vec![user(1, "hi")];
+        let (r, _elided) = render(&tail, W);
+        let base = estimate(None, &tail, &r, None, &[], &[], None);
+        let sys = "s".repeat(4_000);
+        assert_eq!(
+            estimate(None, &tail, &r, None, &[], &[], Some(&sys)) - base,
+            1_000
+        );
+        // An anchored estimate is the provider's count; the system prompt is already in it.
+        let anchored = vec![asst_text(2, "a", Some(1000))];
+        let (ra, _e) = render(&anchored, W);
+        assert_eq!(
+            estimate(None, &anchored, &ra, None, &[], &[], Some(&sys)),
+            estimate(None, &anchored, &ra, None, &[], &[], None)
+        );
     }
 
     #[test]
@@ -1057,7 +1078,8 @@ mod tests {
         let (r, _elided) = render(&tail, W);
         let inj = vec![serde_json::json!("i".repeat(4_000))];
         assert_eq!(
-            estimate(None, &tail, &r, None, &inj, &[]) - estimate(None, &tail, &r, None, &[], &[]),
+            estimate(None, &tail, &r, None, &inj, &[], None)
+                - estimate(None, &tail, &r, None, &[], &[], None),
             tokens_of(&inj[0])
         );
     }
@@ -1106,7 +1128,7 @@ mod tests {
     fn estimate_asserts_rendered_is_index_aligned_with_tail() {
         let tail = vec![user(1, "q")];
         let mismatched: Vec<Message> = vec![];
-        estimate(None, &tail, &mismatched, None, &[], &[]);
+        estimate(None, &tail, &mismatched, None, &[], &[], None);
     }
 
     #[test]

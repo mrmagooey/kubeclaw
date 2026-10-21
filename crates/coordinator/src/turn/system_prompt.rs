@@ -16,9 +16,69 @@ pub fn system_prompt_problem(s: &str) -> Option<&'static str> {
     }
 }
 
+/// The deployment default prompt from `KUBECLAW_DEFAULT_SYSTEM_PROMPT`: unset, empty or whitespace-only is no
+/// default; over the cap is an error (never truncated). The value is not trimmed.
+pub fn parse_default_system_prompt(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) if s.len() > SYSTEM_PROMPT_MAX_BYTES => Err(format!(
+            "KUBECLAW_DEFAULT_SYSTEM_PROMPT is longer than {SYSTEM_PROMPT_MAX_BYTES} bytes"
+        )),
+        Some(s) => Ok(Some(s.to_string())),
+    }
+}
+
+/// Startup's read of the default prompt through `get`, so a test can drive the function `main` calls.
+pub fn default_system_prompt_from_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
+    parse_default_system_prompt(get("KUBECLAW_DEFAULT_SYSTEM_PROMPT").as_deref())
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// The prompt a turn sends: the instance's, else the deployment default.
+pub fn effective_system_prompt(instance: Option<&str>, default: Option<&str>) -> Option<String> {
+    instance.or(default).map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_prompt_prefers_the_instance_then_the_default() {
+        assert_eq!(
+            effective_system_prompt(Some("i"), Some("d")).as_deref(),
+            Some("i")
+        );
+        assert_eq!(
+            effective_system_prompt(Some("i"), None).as_deref(),
+            Some("i")
+        );
+        assert_eq!(
+            effective_system_prompt(None, Some("d")).as_deref(),
+            Some("d")
+        );
+        assert_eq!(effective_system_prompt(None, None), None);
+    }
+
+    #[test]
+    fn default_prompt_parsing() {
+        assert_eq!(parse_default_system_prompt(None), Ok(None));
+        assert_eq!(parse_default_system_prompt(Some("")), Ok(None));
+        assert_eq!(parse_default_system_prompt(Some("  \n")), Ok(None));
+        // Not trimmed.
+        assert_eq!(
+            parse_default_system_prompt(Some(" x ")),
+            Ok(Some(" x ".to_string()))
+        );
+        assert_eq!(
+            parse_default_system_prompt(Some(&"a".repeat(32769))),
+            Err("KUBECLAW_DEFAULT_SYSTEM_PROMPT is longer than 32768 bytes".to_string())
+        );
+        assert!(parse_default_system_prompt(Some(&"a".repeat(32768))).is_ok());
+    }
 
     #[test]
     fn accepts_a_normal_prompt() {

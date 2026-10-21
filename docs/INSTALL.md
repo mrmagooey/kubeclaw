@@ -1664,6 +1664,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
 | `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
 | `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
+| `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own; at most `32768` bytes, longer stops the coordinator at startup. | all |
 | `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
 | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | `4096` | Byte budget of one encoded identity token; positive integer. | all |
 | `KUBECLAW_CAPABILITY_CA_BUNDLE` | unset | PEM file of extra CA roots for `https` capability endpoints (built-in roots stay enabled). Unreadable or empty is an error. | all |

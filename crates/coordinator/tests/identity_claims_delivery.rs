@@ -159,6 +159,7 @@ fn deps(w: &World, script: Vec<Vec<StreamEvent>>, max_bytes: usize) -> TurnDeps 
         identity_token_max_bytes: max_bytes,
         model: "test-model".into(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
