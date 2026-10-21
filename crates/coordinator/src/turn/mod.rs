@@ -11,6 +11,7 @@ pub mod live;
 pub mod presence;
 pub mod read_message;
 pub mod rich;
+pub mod system_prompt;
 pub mod tools;
 pub(crate) mod workspace;
 

@@ -2080,3 +2080,54 @@ async fn verifier_dependent_instances_succeed_when_the_verifiers_are_configured(
         assert_eq!(r.status(), reqwest::StatusCode::CREATED, "{ty}");
     }
 }
+
+/// Spec 2026-10-20 §3.1: `system_prompt` round-trips through PUT/GET, an
+/// oversized or blank one is a 400 naming the field, and unset is absent.
+#[tokio::test]
+async fn system_prompt_round_trips_and_is_validated() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-sysprompt", "correct-horse-battery-sp").await;
+    seed_channel_manifest(&pool, "http").await;
+    let url = format!("http://{addr}/admin/channel-instances/sp-1");
+    let put = |body: Value| client.put(&url).bearer_auth(&token).json(&body).send();
+
+    let too_big = "é".repeat(16384) + "a"; // 32769 bytes, 16385 chars
+    let resp = put(json!({"id": "sp-1", "type": "http", "system_prompt": too_big}))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(resp.text().await.unwrap().contains("system_prompt"));
+    let resp = put(json!({"id": "sp-1", "type": "http", "system_prompt": "  \n"}))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(resp.text().await.unwrap().contains("system_prompt"));
+
+    let resp = put(json!({"id": "sp-1", "type": "http", "system_prompt": "be brief"}))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["system_prompt"], "be brief");
+
+    let resp = put(json!({"id": "sp-1", "type": "http"})).await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let got: Value = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got.get("system_prompt").is_none(), "got: {got}");
+}

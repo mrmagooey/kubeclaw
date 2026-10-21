@@ -406,6 +406,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -443,6 +444,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
         fetched,
         ChannelInstance {
             oidc: None,
+            system_prompt: None,
             id: "inst-1".to_string(),
             type_: "http".to_string(),
             config: serde_json::json!({"k": "v"}),
@@ -473,6 +475,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -488,6 +491,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         "inst-2",
         "http",
         &serde_json::json!({"new": true}),
+        None,
         None,
         None,
         None,
@@ -528,6 +532,7 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -537,6 +542,7 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
         "inst-3",
         "matrix",
         &serde_json::json!({}),
+        None,
         None,
         None,
         None,
@@ -567,6 +573,7 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
         "inst-4",
         "http",
         &serde_json::json!({}),
+        None,
         None,
         None,
         None,
@@ -623,6 +630,7 @@ async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -675,6 +683,7 @@ async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
         "inst-6",
         "http",
         &serde_json::json!({}),
+        None,
         None,
         None,
         None,
@@ -747,6 +756,7 @@ async fn put_channel_instance_persists_verification_credential_and_namespace() {
         Some("slack-prod-signing-secret"),
         Some("T0123456"),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -774,6 +784,7 @@ async fn put_channel_instance_with_no_verification_fields_leaves_them_null() {
         "http-1",
         "http",
         &serde_json::json!({}),
+        None,
         None,
         None,
         None,
@@ -809,6 +820,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         Some("shared-secret"),
         Some("T1"),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -821,6 +833,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         None,
         Some("shared-secret"),
         Some("T2"),
+        None,
         None,
     )
     .await
@@ -850,6 +863,7 @@ async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
             id,
             "http",
             &serde_json::json!({}),
+            None,
             None,
             None,
             None,
@@ -1139,6 +1153,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1148,9 +1163,11 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         .unwrap();
     assert_eq!(got.ceiling_role.as_deref(), Some("my-cap"));
 
-    put_channel_instance(&pool, "inst-cap", "http", &cfg, None, None, None, None)
-        .await
-        .unwrap();
+    put_channel_instance(
+        &pool, "inst-cap", "http", &cfg, None, None, None, None, None,
+    )
+    .await
+    .unwrap();
     let got = get_channel_instance(&pool, "inst-cap")
         .await
         .unwrap()
@@ -1163,6 +1180,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         "http",
         &cfg,
         Some("no-such-role"),
+        None,
         None,
         None,
         None,
@@ -1192,6 +1210,7 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
         None,
         None,
         Some(&o),
+        None,
     )
     .await
     .unwrap();
@@ -1206,6 +1225,7 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
         "oidc-1",
         "http",
         &serde_json::json!({}),
+        None,
         None,
         None,
         None,
@@ -1386,4 +1406,72 @@ async fn capability_hook_config_round_trips_is_change_detected_as_jsonb_and_read
         .unwrap()
         .unwrap();
     assert_eq!(row.hook_mime_filter(HookKind::OnAttachment), None);
+}
+
+#[tokio::test]
+async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_without_it() {
+    use kubeclaw_store::registry::{channel_instance_system_prompt, list_channel_instances};
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    let cfg = serde_json::json!({});
+    assert_eq!(
+        channel_instance_system_prompt(&pool, "sp-1").await.unwrap(),
+        None,
+        "a missing instance reads None"
+    );
+    put_channel_instance(
+        &pool,
+        "sp-1",
+        "http",
+        &cfg,
+        None,
+        None,
+        None,
+        None,
+        Some("be brief"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        get_channel_instance(&pool, "sp-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .system_prompt
+            .as_deref(),
+        Some("be brief")
+    );
+    assert_eq!(
+        channel_instance_system_prompt(&pool, "sp-1")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("be brief")
+    );
+    let listed = list_channel_instances(&pool).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|i| i.id == "sp-1")
+            .unwrap()
+            .system_prompt
+            .as_deref(),
+        Some("be brief")
+    );
+    put_channel_instance(&pool, "sp-1", "http", &cfg, None, None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        channel_instance_system_prompt(&pool, "sp-1").await.unwrap(),
+        None,
+        "a PUT omitting system_prompt clears it"
+    );
+    assert_eq!(
+        get_channel_instance(&pool, "sp-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .system_prompt,
+        None
+    );
 }

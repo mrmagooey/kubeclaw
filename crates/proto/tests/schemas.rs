@@ -359,6 +359,17 @@ fn accepts_a_channel_instance_ceiling_role_and_rejects_an_empty_one() {
     assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
 }
 
+/// Spec 2026-10-20 §3.1: `system_prompt` is an optional non-empty string.
+#[test]
+fn accepts_a_channel_instance_system_prompt_and_rejects_an_empty_or_non_string_one() {
+    let ok = json!({"id":"http-s","type":"http","system_prompt":"be brief"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &ok).is_ok());
+    let empty = json!({"id":"http-s","type":"http","system_prompt":""});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &empty).is_err());
+    let non_string = json!({"id":"http-s","type":"http","system_prompt":7});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
+}
+
 /// Forgejo #18/#20: a channel manifest needs neither `features` nor `image`.
 #[test]
 fn accepts_a_channel_manifest_without_features_or_image() {

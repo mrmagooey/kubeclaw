@@ -984,6 +984,10 @@ pub struct ChannelInstance {
     /// verification on this instance; `None` uses the install-wide verifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<serde_json::Value>,
+    /// Operator system prompt for this instance's turns (migration 0050);
+    /// `None` = none set (the deployment default, if any, applies).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
 }
 
 /// The outcome of `put_channel_instance` (A4): a fresh instance gets a
@@ -1061,6 +1065,7 @@ pub async fn put_channel_instance(
     verification_credential: Option<&str>,
     verification_namespace: Option<&str>,
     oidc: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1091,7 +1096,7 @@ pub async fn put_channel_instance(
             // its own `rotate_channel_instance_credential`).
             sqlx::query(
                 "UPDATE channel_instance SET config = $2, verification_credential = $3, \
-                 verification_namespace = $4, oidc = $5, ceiling_role = $6 WHERE id = $1",
+                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7 WHERE id = $1",
             )
             .bind(id)
             .bind(config)
@@ -1099,6 +1104,7 @@ pub async fn put_channel_instance(
             .bind(verification_namespace)
             .bind(oidc)
             .bind(ceiling_role)
+            .bind(system_prompt)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1109,8 +1115,8 @@ pub async fn put_channel_instance(
             let hashed = hash_credential(&credential);
             sqlx::query(
                 "INSERT INTO channel_instance \
-                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
             .bind(id)
             .bind(type_)
@@ -1120,6 +1126,7 @@ pub async fn put_channel_instance(
             .bind(verification_namespace)
             .bind(oidc)
             .bind(ceiling_role)
+            .bind(system_prompt)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1136,11 +1143,20 @@ type ChannelInstanceRow = (
     Option<String>,
     Option<serde_json::Value>,
     Option<String>,
+    Option<String>,
 );
 
 fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
-    let (id, type_, config, verification_credential, verification_namespace, oidc, ceiling_role) =
-        row;
+    let (
+        id,
+        type_,
+        config,
+        verification_credential,
+        verification_namespace,
+        oidc,
+        ceiling_role,
+        system_prompt,
+    ) = row;
     ChannelInstance {
         id,
         type_,
@@ -1149,11 +1165,25 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
         verification_credential,
         verification_namespace,
         oidc,
+        system_prompt,
     }
 }
 
 const CHANNEL_INSTANCE_COLUMNS: &str =
-    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role";
+    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt";
+
+/// The instance's operator system prompt, `None` when unset (or no such instance).
+pub async fn channel_instance_system_prompt(
+    pool: &PgPool,
+    id: &str,
+) -> anyhow::Result<Option<String>> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT system_prompt FROM channel_instance WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.flatten())
+}
 
 /// The instance's `oidc` override, `None` when it has none (or does not exist).
 pub async fn channel_instance_oidc(

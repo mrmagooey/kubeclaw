@@ -430,7 +430,8 @@ struct ChannelInstanceArgs {
 #[derive(Subcommand)]
 enum ChannelInstanceAction {
     /// Upsert a channel instance from a JSON file shaped `{"id", "type",
-    /// "config"}`. A credential is minted and printed ONLY on create.
+    /// "config"}` (plus optional `ceiling_role`, `oidc`, `system_prompt`, ...). A
+    /// credential is minted and printed ONLY on create.
     Put {
         #[arg(long)]
         file: std::path::PathBuf,
