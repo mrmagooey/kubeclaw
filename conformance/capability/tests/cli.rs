@@ -163,7 +163,7 @@ async fn cli_usage_errors_exit_two() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // --hook takes only the attachment hook, in either spelling.
+    // --hook takes only the attachment and turn-pre hooks, in either spelling.
     let out = harness()
         .args([
             "--url",
@@ -171,7 +171,7 @@ async fn cli_usage_errors_exit_two() {
             "--audience",
             "echo",
             "--hook",
-            "kubeclaw.on_turn_pre",
+            "kubeclaw.on_principal_erased",
         ])
         .output()
         .await

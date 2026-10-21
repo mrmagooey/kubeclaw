@@ -300,6 +300,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -309,6 +310,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -419,6 +421,7 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -428,6 +431,7 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -599,6 +603,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -608,6 +613,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -753,6 +759,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -762,6 +769,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -850,6 +858,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -859,6 +868,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -944,6 +954,7 @@ async fn deps_and_ctx_with_anthropic_provider(
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -953,6 +964,7 @@ async fn deps_and_ctx_with_anthropic_provider(
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -1192,6 +1204,7 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -1207,6 +1220,7 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
             run_turn(
                 &deps,
                 TurnContext {
+                    kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
                     native_identity: None,
                     origin: Default::default(),
                     conversation: conv,
@@ -1325,6 +1339,7 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -1334,6 +1349,7 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -1480,6 +1496,7 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -1489,6 +1506,7 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
         health: kubeclaw_coordinator::capability::health::CapabilityHealth::disabled(),
     };
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,

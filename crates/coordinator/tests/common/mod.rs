@@ -206,6 +206,7 @@ pub fn test_deps(pool: PgPool) -> TurnDeps {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -286,6 +287,7 @@ pub async fn turn_ctx(
     conversation_ref: &str,
 ) -> TurnContext {
     TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: load_or_create_conversation(pool, channel, conversation_ref)

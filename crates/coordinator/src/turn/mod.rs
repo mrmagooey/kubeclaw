@@ -11,6 +11,7 @@ pub mod live;
 pub mod presence;
 pub mod read_message;
 pub mod rich;
+pub mod system_prompt;
 pub mod tools;
 pub(crate) mod workspace;
 
@@ -39,6 +40,24 @@ use tools::{
     ToolSource, VisibleTool,
 };
 
+/// What started a turn; sent to `on_turn_pre` capabilities as `turn_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    Inbound,
+    Scheduled,
+    TaskResult,
+}
+
+impl TurnKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnKind::Inbound => "inbound",
+            TurnKind::Scheduled => "scheduled",
+            TurnKind::TaskResult => "task_result",
+        }
+    }
+}
+
 /// An already-resolved turn: `conversation`, `principal`, `channel_instance`
 /// and `conversation_ref` are pinned before `run_turn` is ever called.
 /// Inbound turns resolve these from the wire message (architecture §7 steps
@@ -56,6 +75,8 @@ pub struct TurnContext {
     /// The admitting Inbound's `native_identity`, as the adapter supplied it; stored on the user message row for `History`.
     /// `None` for turns no Inbound started (schedules, task follow-ups).
     pub native_identity: Option<String>,
+    /// What started this turn (inbound message, schedule, or task result).
+    pub kind: TurnKind,
 }
 
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
@@ -294,6 +315,8 @@ pub struct TurnDeps {
     /// scheduler and the admin surface (one registry per process).
     pub turn_control: Arc<control::TurnControl>,
     pub model: String,
+    /// `KUBECLAW_DEFAULT_SYSTEM_PROMPT`: sent as `system` on instances with no prompt of their own.
+    pub default_system_prompt: Option<String>,
     /// The context window (in tokens) this turn's prompts are sized
     /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
     /// of erroring once history grows past a hard row count, the turn loop
@@ -1166,6 +1189,7 @@ async fn build_prompt(
     hook_mark: i64,
     injected: &[serde_json::Value],
     tool_defs: &[ToolDef],
+    system: Option<&str>,
     current_message_id: Option<i64>,
     resolved_images: &HashMap<String, String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
@@ -1189,6 +1213,7 @@ async fn build_prompt(
             ctxw.summary.as_ref().map(|s| s.inserted_after),
             injected,
             tool_defs,
+            system,
         );
         if e <= context::threshold(window) {
             return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
@@ -1578,8 +1603,20 @@ async fn run_turn_body(
         }
         injected_context.extend(attachment_injected);
     }
+    // `first_turn` is read AFTER the turn's own user row exists (above); a task result is never first.
+    let first_turn = match current_message_id {
+        Some(id) if ctx.kind != TurnKind::TaskResult => {
+            kubeclaw_store::conversation::is_first_message(&deps.pool, ctx.conversation, id).await?
+        }
+        _ => false,
+    };
+    let pre_text = match ctx.kind {
+        TurnKind::TaskResult => None,
+        _ => user_message.clone(),
+    };
     injected_context.extend(hooks::injected_content(
-        &hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
+        &hooks::run_turn_pre_hooks(deps, ctx, hooks::turn_pre_args(ctx.kind, first_turn), pre_text)
+            .await?,
     ));
 
     // What this turn prompts with (spec §3/§7): the latest persisted
@@ -1590,6 +1627,13 @@ async fn run_turn_body(
     // drift from what a later turn (or this one, on its next prompt) would
     // load fresh from the database.
     let mut ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    // The operator system prompt, read once per turn; only the main loop's requests carry it.
+    let system = system_prompt::effective_system_prompt(
+        kubeclaw_store::registry::channel_instance_system_prompt(&deps.pool, &ctx.channel_instance)
+            .await?
+            .as_deref(),
+        deps.default_system_prompt.as_deref(),
+    );
     // Pinned once, before this turn's loop appends anything -- see
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
@@ -1637,6 +1681,7 @@ async fn run_turn_body(
             hook_mark,
             &injected_context,
             &tool_defs,
+            system.as_deref(),
             current_message_id,
             &resolved,
             turn_rich.model_images(),
@@ -1644,7 +1689,7 @@ async fn run_turn_body(
         .await?;
         let req = CompletionRequest {
             model: deps.model.clone(),
-            system: None,
+            system: system.clone(),
             messages,
             tools: tool_defs.clone(),
             max_tokens: 4096,
@@ -2752,6 +2797,7 @@ mod claims_site_tests {
             identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
             model: "m".into(),
             context_window_tokens: 200_000,
+            default_system_prompt: None,
             live_turns: Default::default(),
             turn_control: Default::default(),
             oidc: None,
@@ -2764,6 +2810,7 @@ mod claims_site_tests {
 
     fn ctx_for(principal: uuid::Uuid) -> TurnContext {
         TurnContext {
+            kind: TurnKind::Inbound,
             native_identity: None,
             origin: Default::default(),
             conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),

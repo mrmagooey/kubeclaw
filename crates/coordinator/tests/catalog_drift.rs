@@ -142,6 +142,7 @@ async fn seed_channel_instance_with_verification_credential(
         Some(credential_id),
         Some("T1"),
         None,
+        None,
     )
     .await
     .unwrap();

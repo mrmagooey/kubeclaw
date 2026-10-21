@@ -281,7 +281,7 @@ fn map_workload_taken(e: sqlx::Error) -> anyhow::Error {
     e.into()
 }
 
-/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account` of the row
+/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config` of the row
 /// `put_capability` replaces.
 type ExistingCapability = (
     Vec<String>,
@@ -289,6 +289,7 @@ type ExistingCapability = (
     Option<serde_json::Value>,
     Option<String>,
     Option<String>,
+    serde_json::Value,
 );
 
 fn workload_from_columns(ns: Option<String>, sa: Option<String>) -> Option<WorkloadDecl> {
@@ -338,6 +339,9 @@ pub enum PutOutcome {
         old_identity_claims: Option<IdentityClaimsDecl>,
         /// Capability puts only; `put_tool` reports empty.
         old_user_credentials: Vec<String>,
+        /// Capability puts only (`put_tool` reports empty): the stored `hook_config`, read leniently, so the route can
+        /// log a widening of `include_text`.
+        old_hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
         /// Capability puts only: whether any manifest column differs from the stored row; `put_tool` always reports
         /// `true` (tools have no health and never read it).
         manifest_changed: bool,
@@ -427,6 +431,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             old_credentials,
             old_identity_claims: identity_claims_from_db("tool", &m.name, old_claims),
             old_user_credentials: Vec::new(),
+            old_hook_config: Default::default(),
             manifest_changed: true,
         },
         None => PutOutcome::Created,
@@ -546,7 +551,7 @@ pub async fn put_capability_with_principal(
         .execute(&mut *tx)
         .await?;
     let existing: Option<ExistingCapability> = sqlx::query_as(
-        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account \
+        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config \
          FROM capability_manifest WHERE name = $1",
     )
     .bind(&m.name)
@@ -554,7 +559,7 @@ pub async fn put_capability_with_principal(
     .await?;
     let old_workload = existing
         .as_ref()
-        .and_then(|(_, _, _, ns, sa)| workload_from_columns(ns.clone(), sa.clone()));
+        .and_then(|(_, _, _, ns, sa, _)| workload_from_columns(ns.clone(), sa.clone()));
     // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
@@ -652,12 +657,19 @@ pub async fn put_capability_with_principal(
     }
     tx.commit().await?;
     let outcome = match existing {
-        Some((old_credentials, old_user_credentials, old_claims, _, _)) => PutOutcome::Updated {
-            old_credentials,
-            old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
-            old_user_credentials,
-            manifest_changed: changed,
-        },
+        Some((old_credentials, old_user_credentials, old_claims, _, _, old_hook_config)) => {
+            PutOutcome::Updated {
+                old_credentials,
+                old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
+                old_user_credentials,
+                old_hook_config: crate::hook_config::hook_config_from_db(
+                    "capability",
+                    &m.name,
+                    old_hook_config,
+                ),
+                manifest_changed: changed,
+            }
+        }
         None => PutOutcome::Created,
     };
     Ok((outcome, principal))
@@ -963,7 +975,7 @@ fn generate_credential() -> String {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ChannelInstance {
     pub id: String,
     #[serde(rename = "type")]
@@ -984,6 +996,27 @@ pub struct ChannelInstance {
     /// verification on this instance; `None` uses the install-wide verifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<serde_json::Value>,
+    /// Operator system prompt for this instance's turns (migration 0050);
+    /// `None` = none set (the deployment default, if any, applies).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+}
+
+/// Manual `Debug`: `system_prompt` prints as its byte length, never its content.
+impl std::fmt::Debug for ChannelInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let prompt = self.system_prompt.as_ref().map(|p| format!("<{} bytes>", p.len()));
+        f.debug_struct("ChannelInstance")
+            .field("id", &self.id)
+            .field("type_", &self.type_)
+            .field("config", &self.config)
+            .field("ceiling_role", &self.ceiling_role)
+            .field("verification_credential", &self.verification_credential)
+            .field("verification_namespace", &self.verification_namespace)
+            .field("oidc", &self.oidc)
+            .field("system_prompt", &prompt)
+            .finish()
+    }
 }
 
 /// The outcome of `put_channel_instance` (A4): a fresh instance gets a
@@ -1061,6 +1094,7 @@ pub async fn put_channel_instance(
     verification_credential: Option<&str>,
     verification_namespace: Option<&str>,
     oidc: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1091,7 +1125,7 @@ pub async fn put_channel_instance(
             // its own `rotate_channel_instance_credential`).
             sqlx::query(
                 "UPDATE channel_instance SET config = $2, verification_credential = $3, \
-                 verification_namespace = $4, oidc = $5, ceiling_role = $6 WHERE id = $1",
+                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7 WHERE id = $1",
             )
             .bind(id)
             .bind(config)
@@ -1099,6 +1133,7 @@ pub async fn put_channel_instance(
             .bind(verification_namespace)
             .bind(oidc)
             .bind(ceiling_role)
+            .bind(system_prompt)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1109,8 +1144,8 @@ pub async fn put_channel_instance(
             let hashed = hash_credential(&credential);
             sqlx::query(
                 "INSERT INTO channel_instance \
-                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
             .bind(id)
             .bind(type_)
@@ -1120,6 +1155,7 @@ pub async fn put_channel_instance(
             .bind(verification_namespace)
             .bind(oidc)
             .bind(ceiling_role)
+            .bind(system_prompt)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1136,11 +1172,20 @@ type ChannelInstanceRow = (
     Option<String>,
     Option<serde_json::Value>,
     Option<String>,
+    Option<String>,
 );
 
 fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
-    let (id, type_, config, verification_credential, verification_namespace, oidc, ceiling_role) =
-        row;
+    let (
+        id,
+        type_,
+        config,
+        verification_credential,
+        verification_namespace,
+        oidc,
+        ceiling_role,
+        system_prompt,
+    ) = row;
     ChannelInstance {
         id,
         type_,
@@ -1149,11 +1194,25 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
         verification_credential,
         verification_namespace,
         oidc,
+        system_prompt,
     }
 }
 
 const CHANNEL_INSTANCE_COLUMNS: &str =
-    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role";
+    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt";
+
+/// The instance's operator system prompt, `None` when unset (or no such instance).
+pub async fn channel_instance_system_prompt(
+    pool: &PgPool,
+    id: &str,
+) -> anyhow::Result<Option<String>> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT system_prompt FROM channel_instance WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.flatten())
+}
 
 /// The instance's `oidc` override, `None` when it has none (or does not exist).
 pub async fn channel_instance_oidc(

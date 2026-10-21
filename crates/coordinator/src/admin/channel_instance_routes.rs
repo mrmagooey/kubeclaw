@@ -22,6 +22,7 @@ use kubeclaw_store::registry::{
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use crate::turn::system_prompt::system_prompt_problem;
 use kubeclaw_policy::Verb;
 
 const GRANT: &str = "admin:channel_instances";
@@ -145,6 +146,7 @@ type PutBody = (
     Option<String>,
     Option<String>,
     Option<serde_json::Value>,
+    Option<String>,
 );
 
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
@@ -170,6 +172,10 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     let verification_credential = non_blank(body["verification_credential"].as_str());
     let verification_namespace = non_blank(body["verification_namespace"].as_str());
     let oidc = body.get("oidc").cloned();
+    let system_prompt = body["system_prompt"].as_str().map(str::to_string);
+    if let Some(problem) = system_prompt.as_deref().and_then(system_prompt_problem) {
+        return Err(problem.to_string());
+    }
     Ok((
         type_,
         config,
@@ -177,6 +183,7 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         verification_credential,
         verification_namespace,
         oidc,
+        system_prompt,
     ))
 }
 
@@ -304,8 +311,15 @@ pub async fn put_channel_instance_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
-    let (type_, config, ceiling_role, verification_credential, verification_namespace, oidc) =
-        validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let (
+        type_,
+        config,
+        ceiling_role,
+        verification_credential,
+        verification_namespace,
+        oidc,
+        system_prompt,
+    ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -380,6 +394,7 @@ pub async fn put_channel_instance_route(
         verification_credential.as_deref(),
         verification_namespace.as_deref(),
         oidc.as_ref(),
+        system_prompt.as_deref(),
     )
     .await
     {
@@ -387,6 +402,7 @@ pub async fn put_channel_instance_route(
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
                 outcome = "created", channel_type = %type_,
+                system_prompt_bytes = system_prompt.as_deref().map_or(0, str::len),
                 "admin registry put -- credential minted, never logged"
             );
             Ok((
@@ -399,6 +415,7 @@ pub async fn put_channel_instance_route(
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
                 outcome = "updated", channel_type = %type_,
+                system_prompt_bytes = system_prompt.as_deref().map_or(0, str::len),
                 "admin registry put"
             );
             Ok((

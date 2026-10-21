@@ -137,6 +137,7 @@ fn test_ctx(
     channel_instance: &str,
 ) -> TurnContext {
     TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation,
@@ -192,6 +193,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -975,4 +977,234 @@ async fn a_fail_open_oversize_payload_is_skipped_not_fatal() {
         .unwrap();
     assert!(out.is_empty());
     assert!(fake.calls().is_empty());
+}
+
+// ---- on_turn_pre arguments (turn_kind, first_turn, opt-in text) ----
+
+mod turn_pre_args {
+    use super::*;
+    use kubeclaw_coordinator::llm::StreamEvent;
+    use kubeclaw_coordinator::turn::{run_turn, TurnKind};
+    use std::sync::Mutex;
+
+    const HOOK: &str = "kubeclaw/on_turn_pre";
+
+    fn reply() -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Usage { input_tokens: 10 },
+            StreamEvent::TextDelta("ok".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ]
+    }
+
+    /// One principal on `chan-a` with the named capabilities granted, each declaring `on_turn_pre`, and `include_text`
+    /// opted in for the names in `with_text`.
+    async fn world(
+        pool: &PgPool,
+        caps: &[&str],
+        with_text: &[&str],
+    ) -> (PrincipalId, kubeclaw_coordinator::ids::ConversationId) {
+        let principal = insert_user(pool, "alice").await;
+        insert_channel(pool, "chan-a").await;
+        for name in caps {
+            seed_capability(pool, name, &format!("http://{name}.test/mcp"), &[HOOK]).await;
+            grant(pool, &principal, "chan-a", &format!("capability:{name}")).await;
+            if with_text.contains(name) {
+                set_hook_config(pool, name, json!({HOOK: {"include_text": true}})).await;
+            }
+        }
+        let conv = load_or_create_conversation(pool, "chan-a", "thread-1")
+            .await
+            .unwrap();
+        (principal, conv)
+    }
+
+    fn deps_for(pool: &PgPool, fake: Arc<FakeCapability>, replies: usize) -> TurnDeps {
+        let mut d = test_deps(pool.clone(), fake, KeyRing::generate("test"));
+        d.llm = Arc::new(FakeLlm::scripted((0..replies).map(|_| reply()).collect()));
+        d
+    }
+
+    fn ctx(
+        conv: kubeclaw_coordinator::ids::ConversationId,
+        p: PrincipalId,
+        kind: TurnKind,
+        n: u32,
+    ) -> TurnContext {
+        let mut c = test_ctx(conv, p, "chan-a");
+        c.kind = kind;
+        c.turn_id = TurnId(format!("t-{n}"));
+        c
+    }
+
+    async fn run(deps: &TurnDeps, ctx: TurnContext, text: &str) {
+        run_turn(deps, ctx, Some(text.to_string()), Vec::new())
+            .await
+            .expect("run_turn");
+    }
+
+    fn args_of(fake: &FakeCapability, endpoint: &str) -> Vec<serde_json::Value> {
+        fake.arguments()
+            .into_iter()
+            .filter(|(e, _)| e == endpoint)
+            .map(|(_, a)| a)
+            .collect()
+    }
+
+    fn fake() -> Arc<FakeCapability> {
+        working_capability(HOOK)
+    }
+
+    #[tokio::test]
+    async fn first_inbound_turn_then_a_later_one_without_text_when_not_opted_in() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["rag"], &[]).await;
+        let fake = fake();
+        let deps = deps_for(&pool, fake.clone(), 2);
+        run(&deps, ctx(conv, p, TurnKind::Inbound, 1), "hello").await;
+        run(&deps, ctx(conv, p, TurnKind::Inbound, 2), "again").await;
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![
+                json!({"turn_kind": "inbound", "first_turn": true}),
+                json!({"turn_kind": "inbound", "first_turn": false}),
+            ],
+            "the user row exists before first_turn is computed; no text without the opt-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_opted_in_row_gets_text_when_two_rows_share_a_turn() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["aaa", "zzz"], &["aaa"]).await;
+        let fake = fake();
+        let deps = deps_for(&pool, fake.clone(), 1);
+        run(&deps, ctx(conv, p, TurnKind::Inbound, 1), "secret words").await;
+        assert_eq!(
+            args_of(&fake, "http://aaa.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "first_turn": true, "text": "secret words"})]
+        );
+        assert_eq!(
+            args_of(&fake, "http://zzz.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "first_turn": true})],
+            "a row without include_text never sees the text"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_inbound_text_is_sent_as_an_empty_string() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["rag"], &["rag"]).await;
+        let fake = fake();
+        let deps = deps_for(&pool, fake.clone(), 1);
+        run(&deps, ctx(conv, p, TurnKind::Inbound, 1), "").await;
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "first_turn": true, "text": ""})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_turn_reports_its_kind_and_the_payload_as_text() {
+        // Built directly (kind: Scheduled, user_message = the payload), the shape `schedule::run_scheduled` hands run_turn.
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["rag"], &["rag"]).await;
+        let fake = fake();
+        let deps = deps_for(&pool, fake.clone(), 1);
+        run(&deps, ctx(conv, p, TurnKind::Scheduled, 1), "daily digest").await;
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![json!({"turn_kind": "scheduled", "first_turn": true, "text": "daily digest"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_result_turn_is_never_first_and_never_carries_text() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["rag"], &["rag"]).await;
+        let fake = fake();
+        let deps = deps_for(&pool, fake.clone(), 1);
+        // A fresh conversation WITH a user row: only the kind makes first_turn false and text absent.
+        run(&deps, ctx(conv, p, TurnKind::TaskResult, 1), "result body").await;
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![json!({"turn_kind": "task_result", "first_turn": false})]
+        );
+        // And with no user message at all (the real follow-up shape).
+        let deps2 = deps_for(&pool, fake.clone(), 1);
+        run_turn(&deps2, ctx(conv, p, TurnKind::TaskResult, 2), None, Vec::new())
+            .await
+            .expect("run_turn");
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp")[1],
+            json!({"turn_kind": "task_result", "first_turn": false})
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Logs;
+        fn make_writer(&'a self) -> Logs {
+            self.clone()
+        }
+    }
+    fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let guard = tracing::subscriber::set_default(sub);
+        (logs, guard)
+    }
+    fn text_of(l: &Logs) -> String {
+        String::from_utf8_lossy(&l.0.lock().unwrap()).into_owned()
+    }
+
+    #[tokio::test]
+    async fn an_oversized_text_skips_that_capability_warns_and_the_turn_completes() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["rag"], &["rag"]).await;
+        let fake = fake();
+        let deps = deps_for(&pool, fake.clone(), 1);
+        let (logs, _g) = capture();
+        let big = "x".repeat(MAX_INLINE_CONTENT_BYTES + 1);
+        run(&deps, ctx(conv, p, TurnKind::Inbound, 1), &big).await;
+        assert!(
+            args_of(&fake, "http://rag.test/mcp").is_empty(),
+            "the over-ceiling payload is never sent"
+        );
+        let out = text_of(&logs);
+        assert!(
+            out.contains("WARN") && out.contains("'rag'"),
+            "a WARN names the capability: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_on_turn_pre_hook_warns_naming_the_capability_and_the_turn_completes() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &["rag"], &[]).await;
+        let deps = deps_for(&pool, erroring_capability(), 1);
+        let (logs, _g) = capture();
+        run(&deps, ctx(conv, p, TurnKind::Inbound, 1), "hi").await;
+        let out = text_of(&logs);
+        assert!(
+            out.contains("WARN") && out.contains("'rag'"),
+            "a WARN names the capability: {out}"
+        );
+    }
 }

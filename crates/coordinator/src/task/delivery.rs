@@ -375,6 +375,7 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     // 8. Run.
     Ok(Attempt::Run(Box::new(FollowUp {
         ctx: TurnContext {
+            kind: crate::turn::TurnKind::TaskResult,
             native_identity: None,
             origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a task follow-up is never DIRECT (spec 5.1)
             conversation: ConversationId(conversation),

@@ -159,6 +159,7 @@ fn deps(w: &World, script: Vec<Vec<StreamEvent>>, max_bytes: usize) -> TurnDeps 
         identity_token_max_bytes: max_bytes,
         model: "test-model".into(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -197,6 +198,7 @@ fn call_script(caps: &[&str]) -> Vec<Vec<StreamEvent>> {
 
 async fn ctx(w: &World, user: PrincipalId, thread: &str, turn: &str) -> TurnContext {
     TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: load_or_create_conversation(&w.pool, "chan-ic", thread)

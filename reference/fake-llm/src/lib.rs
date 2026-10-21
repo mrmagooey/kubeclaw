@@ -515,13 +515,24 @@ pub fn decide_reply(
                 .unwrap_or_default(),
         ));
     }
+    if messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .is_some_and(|m| extract_text(&m.content) == "SHOW_SYSTEM")
+    {
+        return Ok(ScriptedReply::Text(format!(
+            "system: {}",
+            system.unwrap_or("<none>")
+        )));
+    }
     // Scan backward over the trailing run of consecutive "user"-role
     // messages for one carrying a CALL_TOOL directive, rather than looking
     // only at the literal last message. The coordinator's `on_turn_pre`
     // hook (turn/mod.rs step 7) appends a capability's injected context as
     // its OWN trailing "user"-role message, right after the real inbound
-    // message, with no framing to distinguish the two (`CompletionRequest`
-    // sends `system: None`) -- so once any capability with that hook is
+    // message, with no framing to distinguish the two (the request's
+    // `system`, if any, is the operator prompt, not hook context) -- so once any capability with that hook is
     // registered, the literal last message is the hook's content, not the
     // human's own text, for every turn. A real LLM reads the whole
     // trailing context, not only its final byte, and would still act on an
@@ -1552,6 +1563,39 @@ mod tests {
             decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
             ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
         );
+    }
+
+    #[test]
+    fn show_system_echoes_the_request_system_or_none() {
+        let m = vec![wm("user", json!("SHOW_SYSTEM"))];
+        assert_eq!(
+            decide_reply(Some("be brief"), &m).unwrap(),
+            ScriptedReply::Text("system: be brief".to_string())
+        );
+        assert_eq!(
+            decide_reply(None, &m).unwrap(),
+            ScriptedReply::Text("system: <none>".to_string())
+        );
+        // Only an exact directive: other text (even surrounding whitespace) is not a SHOW_SYSTEM request.
+        for text in ["please SHOW_SYSTEM", " SHOW_SYSTEM\n"] {
+            let other = vec![wm("user", json!(text))];
+            assert_ne!(
+                decide_reply(Some("be brief"), &other).unwrap(),
+                ScriptedReply::Text("system: be brief".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn the_summarize_system_prefix_wins_over_show_system() {
+        let m = vec![
+            wm("user", json!("SHOW_SYSTEM")),
+            wm("user", json!("Write the updated summary now.")),
+        ];
+        match decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap() {
+            ScriptedReply::Text(t) => assert!(t.starts_with("SUMMARY: "), "{t}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

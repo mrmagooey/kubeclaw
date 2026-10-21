@@ -359,6 +359,17 @@ fn accepts_a_channel_instance_ceiling_role_and_rejects_an_empty_one() {
     assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
 }
 
+/// Spec 2026-10-20 §3.1: `system_prompt` is an optional non-empty string.
+#[test]
+fn accepts_a_channel_instance_system_prompt_and_rejects_an_empty_or_non_string_one() {
+    let ok = json!({"id":"http-s","type":"http","system_prompt":"be brief"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &ok).is_ok());
+    let empty = json!({"id":"http-s","type":"http","system_prompt":""});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &empty).is_err());
+    let non_string = json!({"id":"http-s","type":"http","system_prompt":7});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
+}
+
 /// Forgejo #18/#20: a channel manifest needs neither `features` nor `image`.
 #[test]
 fn accepts_a_channel_manifest_without_features_or_image() {
@@ -1232,6 +1243,24 @@ fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admi
     ] {
         assert!(!ok(bad.clone()), "{bad}");
     }
+    // include_text: a boolean (only-on-on_turn_pre is the admin route's concern).
+    assert!(ok(
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}})
+    ));
+    assert!(ok(
+        json!({"hook_config": {"kubeclaw/on_turn_pre": {"include_text": false}}})
+    ));
+    for bad in ["yes", "true"] {
+        assert!(!ok(
+            json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": bad}}})
+        ));
+    }
+    assert!(!ok(
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": 1}}})
+    ));
+    assert!(!ok(
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": null}}})
+    ));
     let seventeen: Vec<String> = (0..17).map(|i| format!("a/b{i}")).collect();
     assert!(!ok(
         json!({"hook_config": {"kubeclaw.on_attachment": {"mime": seventeen}}})
@@ -1339,4 +1368,25 @@ fn hook_result_rejects_malformed() {
     ] {
         assert!(validate(SchemaKind::HookResult, &v).is_err(), "{v}");
     }
+}
+
+#[test]
+fn on_turn_pre_args_accept_with_and_without_text() {
+    for kind in ["inbound", "scheduled", "task_result"] {
+        let v = json!({"turn_kind": kind, "first_turn": false});
+        assert!(validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok(), "{kind}");
+    }
+    let v = json!({"turn_kind":"inbound","first_turn":true,"text":""});
+    assert!(validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok());
+}
+
+#[test]
+fn on_turn_pre_args_reject_drift() {
+    let bad = |v: serde_json::Value| validate(SchemaKind::HookOnTurnPreArgs, &v).is_err();
+    assert!(bad(json!({"turn_kind":"inbound","first_turn":true,"extra":1})));
+    assert!(bad(json!({"turn_kind":"nope","first_turn":true})));
+    assert!(bad(json!({"turn_kind":"inbound"})), "first_turn is required");
+    assert!(bad(json!({"first_turn":true})), "turn_kind is required");
+    assert!(bad(json!({"turn_kind":"inbound","first_turn":"yes"})));
+    assert!(bad(json!({"turn_kind":"inbound","first_turn":true,"text":1})));
 }

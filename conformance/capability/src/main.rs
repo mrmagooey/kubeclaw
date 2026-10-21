@@ -32,7 +32,7 @@ struct Args {
     /// JSON arguments for --tool (default {})
     #[arg(long, requires = "tool")]
     arguments: Option<String>,
-    /// Opt in to C17: call this hook (`kubeclaw.on_attachment` or `kubeclaw/on_attachment`) with a built-in sample payload
+    /// Opt in to C17: call this hook (`kubeclaw.on_attachment`/`kubeclaw.on_turn_pre`, or the `/` spelling) with a built-in sample payload
     #[arg(long, value_parser = parse_hook)]
     hook: Option<String>,
     #[arg(long, default_value_t = 60)]
@@ -55,10 +55,13 @@ fn keys_bind_ignored(a: &Args) -> bool {
 }
 
 fn parse_hook(s: &str) -> Result<String, String> {
-    if kubeclaw_conformance_capability::hook_sample::is_attachment_hook(s) {
+    use kubeclaw_conformance_capability::hook_sample::{is_attachment_hook, is_turn_pre_hook};
+    if is_attachment_hook(s) || is_turn_pre_hook(s) {
         Ok(s.to_string())
     } else {
-        Err("--hook accepts only kubeclaw.on_attachment or kubeclaw/on_attachment".into())
+        Err("--hook accepts only kubeclaw.on_attachment, kubeclaw/on_attachment, \
+             kubeclaw.on_turn_pre or kubeclaw/on_turn_pre"
+            .into())
     }
 }
 
@@ -152,14 +155,19 @@ mod tests {
     }
 
     #[test]
-    fn hook_accepts_either_attachment_spelling_only() {
+    fn hook_accepts_either_attachment_or_turn_pre_spelling_only() {
         let base = ["x", "--url", "u", "--audience", "a"];
-        for ok in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+        for ok in [
+            "kubeclaw.on_attachment",
+            "kubeclaw/on_attachment",
+            "kubeclaw.on_turn_pre",
+            "kubeclaw/on_turn_pre",
+        ] {
             let mut v = base.to_vec();
             v.extend(["--hook", ok]);
             assert_eq!(Args::try_parse_from(v).unwrap().hook.as_deref(), Some(ok));
         }
-        for bad in ["on_attachment", "kubeclaw.on_turn_pre", ""] {
+        for bad in ["on_attachment", "on_turn_pre", "kubeclaw.on_principal_erased", ""] {
             let mut v = base.to_vec();
             v.extend(["--hook", bad]);
             assert!(Args::try_parse_from(v).is_err(), "{bad}");

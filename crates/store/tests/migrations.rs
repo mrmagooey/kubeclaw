@@ -2849,3 +2849,31 @@ async fn migration_0046_adds_the_capability_user_credentials_column_defaulting_t
         "a pre-0046 style insert reads back as empty"
     );
 }
+
+#[tokio::test]
+async fn migration_0050_adds_a_nullable_text_system_prompt_to_channel_instance() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (nullable, data_type): (String, String) = sqlx::query_as(
+        "SELECT is_nullable, data_type FROM information_schema.columns \
+         WHERE table_name = 'channel_instance' AND column_name = 'system_prompt'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((nullable.as_str(), data_type.as_str()), ("YES", "text"));
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification) VALUES ('http', 'ghcr.io/x/http@sha256:0000000000000000000000000000000000000000000000000000000000000000', 'brokered', 'none')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A pre-0050 style insert (no system_prompt) reads back NULL.
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ('old', 'http', '{}', NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let got: Option<String> =
+        sqlx::query_scalar("SELECT system_prompt FROM channel_instance WHERE id = 'old'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(got, None);
+}

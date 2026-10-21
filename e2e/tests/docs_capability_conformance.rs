@@ -79,7 +79,7 @@ fn section_5l_documents_the_typ_and_purpose_fence_checks_and_jwks() {
         "| C10 | wrong token type (5b) | a validly signed broker-typ token and tunnel-typ token, both with the correct `aud`",
         "| C15 | probe token refused on tools/call (5m)",
         "| C16 | lifecycle token refused on tools/call (5m)",
-        "| C17 | on_attachment hook (5n) | with `--hook`",
+        "| C17 | hook call (5n / server guide hooks) | with `--hook`",
         "--hook",
         "only your capability can enforce it",
         "Some(\"lifecycle\") => is_lifecycle_hook(tool)",

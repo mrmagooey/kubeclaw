@@ -713,6 +713,7 @@ fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -757,6 +758,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     let sink = Arc::new(RecordingSink::default());
     let deps = turn_deps(pool.clone(), FakeLlm::scripted(vec![]), sink.clone());
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -804,6 +806,7 @@ async fn a_disabled_principals_turn_is_refused_not_permitted_and_never_reaches_t
     ]]);
     let deps2 = turn_deps(pool.clone(), llm, sink2.clone());
     let ctx2 = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,

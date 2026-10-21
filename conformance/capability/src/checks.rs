@@ -577,7 +577,7 @@ impl Ctx {
         self.fence("C16", t, "lifecycle", true).await
     }
 
-    /// C17 (opt-in `--hook`): the attachment hook answers the built-in sample payload with a valid, non-error hook result.
+    /// C17 (opt-in `--hook`): the attachment or turn-pre hook answers its built-in sample payload with a valid, non-error hook result.
     pub async fn c17(&self) -> CheckResult {
         let Some(hook) = &self.hook else {
             return skip("C17", "no --hook given");
@@ -586,7 +586,12 @@ impl Ctx {
             Ok(x) => x,
             Err(r) => return r,
         };
-        let params = json!({"name": hook, "arguments": crate::hook_sample::sample_arguments(), "_meta": meta()});
+        let arguments = if crate::hook_sample::is_turn_pre_hook(hook) {
+            crate::hook_sample::sample_turn_pre_arguments()
+        } else {
+            crate::hook_sample::sample_arguments()
+        };
+        let params = json!({"name": hook, "arguments": arguments, "_meta": meta()});
         let r = match self
             .driver
             .call(&token, session.as_deref(), "tools/call", params)
@@ -1055,6 +1060,25 @@ mod tests {
         }
         f.call_result = json!({"content": []});
         assert_eq!(hooked(f.ctx(None).await).c17().await.status, Status::Pass);
+    }
+
+    #[tokio::test]
+    async fn c17_sends_the_turn_pre_sample_to_an_on_turn_pre_hook() {
+        let f = Fake::new();
+        let mut c = f.ctx(None).await;
+        c.hook = Some("kubeclaw/on_turn_pre".into());
+        let r = c.c17().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+        let log = f.log.lock().unwrap().clone();
+        let call = log
+            .iter()
+            .find(|b| b["params"]["name"] == "kubeclaw/on_turn_pre")
+            .expect("hook called by the declared spelling");
+        assert_eq!(
+            call["params"]["arguments"],
+            crate::hook_sample::sample_turn_pre_arguments()
+        );
+        assert!(call["params"]["arguments"]["attachments"].is_null());
     }
 
     #[tokio::test]

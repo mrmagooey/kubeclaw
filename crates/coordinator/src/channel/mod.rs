@@ -2090,6 +2090,7 @@ async fn run_accepted(
         }
     };
     let ctx = TurnContext {
+        kind: crate::turn::TurnKind::Inbound,
         origin: crate::secrets::resolve::TurnOrigin { direct: m.direct },
         conversation,
         principal: m.principal,
@@ -2773,6 +2774,7 @@ mod prepare_admit_tests {
             identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
             model: "m".into(),
             context_window_tokens: 200_000,
+            default_system_prompt: None,
             live_turns: Default::default(),
             turn_control: Default::default(),
             oidc: None,

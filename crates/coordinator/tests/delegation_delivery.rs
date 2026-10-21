@@ -248,6 +248,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
             kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".into(),
         context_window_tokens: 200_000,
+        default_system_prompt: None,
         live_turns: Default::default(),
         turn_control: Default::default(),
         oidc: None,
@@ -260,6 +261,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         .await
         .unwrap();
     let ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: conv,
@@ -529,6 +531,7 @@ async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
     .await
     .expect("valid ctx -> ok");
     let bad_ctx = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: r.ctx.conversation,
@@ -805,6 +808,7 @@ async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
     let pre: &[&str] = &["kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"];
     let r = rig(&[("rag", pre, serde_json::json!({"llm": true}))]).await;
     let again = TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: r.ctx.conversation,

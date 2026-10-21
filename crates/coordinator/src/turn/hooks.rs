@@ -16,7 +16,7 @@
 
 use super::rich::is_format_char;
 use super::tools::authorize_capability;
-use super::{TurnContext, TurnDeps};
+use super::{TurnContext, TurnDeps, TurnKind};
 use crate::capability::health::Source;
 use crate::capability::CallContext;
 use kubeclaw_store::capability::load_all_capability_manifests;
@@ -240,6 +240,41 @@ pub async fn run_attachment_hooks(
     .await
 }
 
+/// `on_turn_pre`: every capability receives `args` (`turn_kind`, `first_turn`); `text` is added per row, and only for a
+/// capability whose `hook_config` opted in with `include_text`. `text: None` (task result, no user row) adds nothing.
+pub async fn run_turn_pre_hooks(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    args: serde_json::Value,
+    text: Option<String>,
+) -> anyhow::Result<Vec<HookRecord>> {
+    run_phase(
+        deps,
+        ctx,
+        HookKind::OnTurnPre,
+        Payload::TurnPre { args, text },
+    )
+    .await
+}
+
+/// The base `on_turn_pre` arguments (pinned to `hook-on-turn-pre-args.schema.json`, minus the opt-in `text`).
+pub fn turn_pre_args(kind: TurnKind, first_turn: bool) -> serde_json::Value {
+    serde_json::json!({ "turn_kind": kind.as_str(), "first_turn": first_turn })
+}
+
+/// One row's `on_turn_pre` arguments: `args`, plus `text` only when the row opted in and there is text to send.
+pub(super) fn turn_pre_row_payload(
+    args: &serde_json::Value,
+    text: Option<&str>,
+    include_text: bool,
+) -> serde_json::Value {
+    let mut payload = args.clone();
+    if let (true, Some(t)) = (include_text, text) {
+        payload["text"] = serde_json::Value::String(t.to_string());
+    }
+    payload
+}
+
 /// The `arguments` object of one `on_attachment` call (pinned to `hook-on-attachment-args.schema.json`).
 pub(super) fn attachments_payload(selected: &[&AttachmentDescriptor]) -> serde_json::Value {
     let blocks: Vec<&serde_json::Value> = selected.iter().map(|a| &a.block).collect();
@@ -249,6 +284,11 @@ pub(super) fn attachments_payload(selected: &[&AttachmentDescriptor]) -> serde_j
 enum Payload<'a> {
     Fixed(serde_json::Value),
     Attachments(&'a [AttachmentDescriptor]),
+    /// Built per row (never shared): `text` reaches only rows that opted in.
+    TurnPre {
+        args: serde_json::Value,
+        text: Option<String>,
+    },
 }
 
 struct Planned {
@@ -293,6 +333,10 @@ async fn run_phase(
         // This capability's own payload: for `on_attachment` only the attachments its filter accepts.
         let (payload, received_audio) = match &source {
             Payload::Fixed(p) => (p.clone(), false),
+            Payload::TurnPre { args, text } => (
+                turn_pre_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
+                false,
+            ),
             Payload::Attachments(all) => {
                 let filter = row.hook_mime_filter(kind.hook());
                 let selected: Vec<&AttachmentDescriptor> = all
@@ -522,6 +566,51 @@ mod tests {
         let r = serde_json::json!({"content": [], "isError": true,
             "_meta": {USER_MESSAGE_META_KEY: "nope"}});
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &r).unwrap();
+    }
+
+    #[test]
+    fn turn_pre_args_carry_the_kind_and_first_turn_flag() {
+        assert_eq!(
+            turn_pre_args(TurnKind::Inbound, true),
+            serde_json::json!({"turn_kind": "inbound", "first_turn": true})
+        );
+        assert_eq!(
+            turn_pre_args(TurnKind::TaskResult, false),
+            serde_json::json!({"turn_kind": "task_result", "first_turn": false})
+        );
+    }
+
+    #[test]
+    fn turn_kind_strings() {
+        assert_eq!(TurnKind::Inbound.as_str(), "inbound");
+        assert_eq!(TurnKind::Scheduled.as_str(), "scheduled");
+        assert_eq!(TurnKind::TaskResult.as_str(), "task_result");
+    }
+
+    /// Review focus 1: the shared `args` never gains `text` through one row, and a row that did not opt in never gets it.
+    #[test]
+    fn text_reaches_only_the_row_that_opted_in() {
+        let args = turn_pre_args(TurnKind::Inbound, true);
+        let with = turn_pre_row_payload(&args, Some("hi"), true);
+        let without = turn_pre_row_payload(&args, Some("hi"), false);
+        assert_eq!(with["text"], "hi");
+        assert!(without.get("text").is_none());
+        assert!(args.get("text").is_none(), "the shared args are untouched");
+        let no_text = turn_pre_row_payload(&args, None, true);
+        assert!(no_text.get("text").is_none(), "opted in but nothing to send");
+    }
+
+    #[test]
+    fn row_payloads_validate_against_the_on_turn_pre_schema() {
+        for (kind, first, text) in [
+            (TurnKind::Inbound, true, Some("")),
+            (TurnKind::Scheduled, true, Some("payload")),
+            (TurnKind::TaskResult, false, None),
+        ] {
+            let p = turn_pre_row_payload(&turn_pre_args(kind, first), text, true);
+            kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPreArgs, &p)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
     }
 
     fn rec(received_audio: bool, outcome: HookOutcome, content: serde_json::Value) -> HookRecord {
