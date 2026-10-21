@@ -1503,3 +1503,23 @@ async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_wi
         None
     );
 }
+
+#[test]
+fn channel_instance_debug_never_prints_the_system_prompt() {
+    use kubeclaw_store::registry::ChannelInstance;
+    let mut ci = ChannelInstance {
+        id: "i".into(),
+        type_: "http".into(),
+        config: serde_json::json!({}),
+        ceiling_role: None,
+        verification_credential: None,
+        verification_namespace: None,
+        oidc: None,
+        system_prompt: Some("top-secret-prompt".into()),
+    };
+    let shown = format!("{ci:?}");
+    assert!(!shown.contains("top-secret-prompt"), "{shown}");
+    assert!(shown.contains("system_prompt: Some(\"<17 bytes>\")"), "{shown}");
+    ci.system_prompt = None;
+    assert!(format!("{ci:?}").contains("system_prompt: None"));
+}

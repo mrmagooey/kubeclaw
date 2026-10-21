@@ -209,8 +209,8 @@ pub fn widened_identity_claims(
     added
 }
 
-/// Spec §4.4: true when `new` turns `include_text` on for `on_turn_pre` where `old` had it off or absent (a new capability
-/// has no `old`). Disclosure only widens; turning it off or leaving it on is not an event.
+/// Spec §4.4: true when `new` turns `include_text` on for `on_turn_pre` where `old` had it off or absent (a new
+/// capability has no `old`). Disclosure only widens; turning it off or leaving it on is not an event.
 pub fn widened_include_text(
     old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
     new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,

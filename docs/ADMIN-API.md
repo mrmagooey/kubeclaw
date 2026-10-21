@@ -387,12 +387,15 @@ Grant `admin:channel_instances`.
 
 ### GET /admin/channel-instances
 
-Read. List of instances `{id, type, config, ...}`.
+Read. List of instances `{id, type, config, ...}`; an instance's `system_prompt` is included when set and omitted when
+unset (operator configuration, not a secret).
 
 ### PUT /admin/channel-instances/:id
 
 Admin. Body: `{"id": "<:id>", "type": "<channel type>", "config": {...}}` plus optional `verification_credential` and
-`verification_namespace` (signed-webhook channels). `201` on create, with a one-time `credential` (the adapter's
+`verification_namespace` (signed-webhook channels), and an optional `system_prompt` (the operator system prompt for the
+instance's turns): at most 32768 UTF-8 bytes, not whitespace-only, no NUL, otherwise `400` naming `system_prompt`. A `PUT`
+is a full replace, so a `PUT` without `system_prompt` clears it. `201` on create, with a one-time `credential` (the adapter's
 bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
 `id` that differs from the URL, or a signing secret another instance already uses. A channel type whose
 verification scheme this coordinator has no verifier for (`oidc_jwt` without the OIDC settings and without an

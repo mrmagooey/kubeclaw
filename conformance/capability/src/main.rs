@@ -59,7 +59,9 @@ fn parse_hook(s: &str) -> Result<String, String> {
     if is_attachment_hook(s) || is_turn_pre_hook(s) {
         Ok(s.to_string())
     } else {
-        Err("--hook accepts only kubeclaw.on_attachment, kubeclaw/on_attachment, kubeclaw.on_turn_pre or kubeclaw/on_turn_pre".into())
+        Err("--hook accepts only kubeclaw.on_attachment, kubeclaw/on_attachment, \
+             kubeclaw.on_turn_pre or kubeclaw/on_turn_pre"
+            .into())
     }
 }
 

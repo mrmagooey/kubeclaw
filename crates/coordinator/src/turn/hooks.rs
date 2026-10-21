@@ -555,6 +555,20 @@ mod tests {
 
     /// Drift pin (#131): the schema's `_meta` key is the constant the runtime reads.
     #[test]
+    fn hook_result_schema_names_the_user_message_key_the_runtime_reads() {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../proto/schemas/hook-result.schema.json"
+        ))
+        .unwrap();
+        assert!(raw["properties"]["_meta"]["properties"]
+            .get(USER_MESSAGE_META_KEY)
+            .is_some());
+        let r = serde_json::json!({"content": [], "isError": true,
+            "_meta": {USER_MESSAGE_META_KEY: "nope"}});
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &r).unwrap();
+    }
+
+    #[test]
     fn turn_pre_args_carry_the_kind_and_first_turn_flag() {
         assert_eq!(
             turn_pre_args(TurnKind::Inbound, true),
@@ -597,20 +611,6 @@ mod tests {
             kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPreArgs, &p)
                 .unwrap_or_else(|e| panic!("{e}"));
         }
-    }
-
-    #[test]
-    fn hook_result_schema_names_the_user_message_key_the_runtime_reads() {
-        let raw: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../proto/schemas/hook-result.schema.json"
-        ))
-        .unwrap();
-        assert!(raw["properties"]["_meta"]["properties"]
-            .get(USER_MESSAGE_META_KEY)
-            .is_some());
-        let r = serde_json::json!({"content": [], "isError": true,
-            "_meta": {USER_MESSAGE_META_KEY: "nope"}});
-        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookResult, &r).unwrap();
     }
 
     fn rec(received_audio: bool, outcome: HookOutcome, content: serde_json::Value) -> HookRecord {

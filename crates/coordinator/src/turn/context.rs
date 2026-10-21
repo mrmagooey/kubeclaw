@@ -550,7 +550,9 @@ pub fn estimate(
     let rendered_from =
         |i: usize| -> u64 { rendered[i..].iter().map(|m| tokens_of(&m.content)).sum() };
     match anchor {
-        // The anchor row is the OUTPUT of its prompt, so it is counted too.
+        // The anchor row is the OUTPUT of its prompt, so it is counted too. The measured anchor reflects the PREVIOUS
+        // request's system prompt: one raised between turns is only counted from the next assistant row (accepted:
+        // bounded by the 32 KiB cap).
         Some((i, m)) => {
             m.prompt_tokens.unwrap_or(0).max(0) as u64 + rendered_from(i) + injected_tokens
         }

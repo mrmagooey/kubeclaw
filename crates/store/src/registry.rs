@@ -975,7 +975,7 @@ fn generate_credential() -> String {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ChannelInstance {
     pub id: String,
     #[serde(rename = "type")]
@@ -1000,6 +1000,23 @@ pub struct ChannelInstance {
     /// `None` = none set (the deployment default, if any, applies).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+}
+
+/// Manual `Debug`: `system_prompt` prints as its byte length, never its content.
+impl std::fmt::Debug for ChannelInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let prompt = self.system_prompt.as_ref().map(|p| format!("<{} bytes>", p.len()));
+        f.debug_struct("ChannelInstance")
+            .field("id", &self.id)
+            .field("type_", &self.type_)
+            .field("config", &self.config)
+            .field("ceiling_role", &self.ceiling_role)
+            .field("verification_credential", &self.verification_credential)
+            .field("verification_namespace", &self.verification_namespace)
+            .field("oidc", &self.oidc)
+            .field("system_prompt", &prompt)
+            .finish()
+    }
 }
 
 /// The outcome of `put_channel_instance` (A4): a fresh instance gets a

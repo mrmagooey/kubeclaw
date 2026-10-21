@@ -31,6 +31,24 @@ fn install_documents_the_system_prompt() {
             "instance prompt, else the deployment default, else none",
             "operator configuration, not a secret",
             "Never put credentials in it",
+            "patches: - target: {kind: Deployment, name: coordinator}",
+            "name: KUBECLAW_DEFAULT_SYSTEM_PROMPT, value:",
+            "it is never truncated or ignored",
+        ],
+    );
+}
+
+#[test]
+fn admin_api_documents_the_system_prompt() {
+    assert_mentions(
+        "ADMIN-API.md",
+        &read_norm("docs/ADMIN-API.md"),
+        &[
+            "`system_prompt`",
+            "at most 32768 UTF-8 bytes",
+            "not whitespace-only, no NUL",
+            "a `PUT` without `system_prompt` clears it",
+            "operator configuration, not a secret",
         ],
     );
 }
@@ -53,6 +71,11 @@ fn guides_document_the_on_turn_pre_arguments_and_include_text() {
         );
     }
     assert_mentions(
+        "capability-server-guide.md",
+        &read_norm("docs/capability-server-guide.md"),
+        &["retrieval before the model (author guide, \"Retrieval before the model\")"],
+    );
+    assert_mentions(
         "capability-author-guide.md",
         &read_norm("docs/capability-author-guide.md"),
         &["Retrieval before the model", "not stored"],
@@ -68,6 +91,7 @@ fn changelog_records_the_feature_and_the_upgrade_notes() {
             "`KUBECLAW_DEFAULT_SYSTEM_PROMPT`",
             "`include_text`",
             "a channel-instance `PUT` without `system_prompt` clears it",
+            "whose `inputSchema` forbids extra properties fails the call, and the hook fails open",
         ],
     );
 }

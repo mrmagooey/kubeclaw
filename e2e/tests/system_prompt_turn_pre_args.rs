@@ -2,19 +2,21 @@
 //
 // The operator system prompt and the `kubeclaw/on_turn_pre` arguments
 // (docs/specs/2026-10-20-v2-system-prompt-and-turn-pre-args.md §6):
-// - a channel instance's `system_prompt`, set through the real admin `channel-instance put`, is what the model sees (fake-llm
-//   answers `system: <system>` to a last user text of exactly `SHOW_SYSTEM`); a PUT without it clears it and the deployment
-//   default (`KUBECLAW_DEFAULT_SYSTEM_PROMPT=e2e-default`, e2e/manifests/kustomization.yaml) shows instead.
-// - capability-echo, registered through the real admin `registry put capability`, receives `{turn_kind, first_turn}` and,
-//   after a re-put with `hook_config include_text`, also `text`. The coordinator splices the hook's output as the last user
-//   message and fake-llm echoes every text block of it, so the turn's final text carries echo's `on_turn_pre args: <json>`.
+// - a channel instance's `system_prompt`, set through the real admin `channel-instance put`, is what the model sees
+//   (fake-llm answers `system: <system>` to a last user text of exactly `SHOW_SYSTEM`); a PUT without it clears it
+//   and the deployment default (`KUBECLAW_DEFAULT_SYSTEM_PROMPT=e2e-default`, e2e/manifests/kustomization.yaml) shows
+//   instead.
+// - capability-echo, registered through the real admin `registry put capability`, receives `{turn_kind, first_turn}`
+//   and, after a re-put with `hook_config include_text`, also `text`. The coordinator splices the hook's output as
+//   the last user message and fake-llm echoes every text block of it, so the turn's final text carries echo's
+//   `on_turn_pre args: <json>`.
 //
-// The system-prompt test uses an instance with NO on_turn_pre capability: the hook's injection would otherwise be the last user
-// message and `SHOW_SYSTEM` would not be the directive. Registers capability `echo` (the vehicle verifies `aud == echo`) and
-// restores its original registration on drop.
+// The system-prompt test uses an instance with NO on_turn_pre capability: the hook's injection would otherwise be the
+// last user message and `SHOW_SYSTEM` would not be the directive. Registers capability `echo` (the vehicle verifies
+// `aud == echo`) and restores its original registration on drop.
 //
-// Requires a cluster from `cd e2e && ./cluster-up.sh` with e2e/manifests/capability-echo.yaml applied, and must run with
-// `--test-threads=1`.
+// Requires a cluster from `cd e2e && ./cluster-up.sh` with e2e/manifests/capability-echo.yaml applied, and must run
+// with `--test-threads=1`.
 mod support;
 
 use std::io::Write;
@@ -89,17 +91,27 @@ fn echo_manifest(hook_config: Option<Value>) -> Value {
 /// On drop, puts the shared `echo` registration back as it was before this file touched it.
 struct RestoreEcho<'a> {
     admin: &'a AdminSession,
-    original: Option<Value>,
+    /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = the snapshot
+    /// failed, so restore nothing rather than delete a registration that may exist.
+    original: Option<Option<Value>>,
 }
 
 impl<'a> RestoreEcho<'a> {
     fn snapshot(admin: &'a AdminSession) -> Self {
-        let original = admin.json(&["registry", "get", "capability", "--name", "echo"]).ok().map(|mut v| {
-            if let Some(o) = v.as_object_mut() {
-                o.remove("health"); // served, not part of the manifest
+        let original = match admin.json(&["registry", "get", "capability", "--name", "echo"]) {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("health"); // served, not part of the manifest
+                }
+                Some(Some(v))
             }
-            v
-        });
+            // The admin CLI prefixes a 404 with "not found:"; only that proves echo is absent.
+            Err(e) if format!("{e:#}").contains("not found:") => Some(None),
+            Err(e) => {
+                eprintln!("RestoreEcho: snapshot of echo's registration failed, it will not be restored: {e:#}");
+                None
+            }
+        };
         RestoreEcho { admin, original }
     }
 }
@@ -107,8 +119,9 @@ impl<'a> RestoreEcho<'a> {
 impl Drop for RestoreEcho<'_> {
     fn drop(&mut self) {
         let result = match &self.original {
-            Some(m) => admin_put(self.admin, &["registry", "put", "capability"], m),
-            None => run_admin_cli(
+            None => return,
+            Some(Some(m)) => admin_put(self.admin, &["registry", "put", "capability"], m),
+            Some(None) => run_admin_cli(
                 &self.admin.binary,
                 &self.admin.addr,
                 &["registry", "delete", "capability", "--name", "echo", "--token", &self.admin.token],
@@ -205,14 +218,15 @@ fn on_turn_pre_receives_turn_kind_and_first_turn_and_text_only_after_include_tex
     ensure_control_plane()?;
     echo_ready()?;
     let instance = "http-e2e-tpa-args";
+    // Snapshot before the fixture seeds `echo`, so the restore target is the pre-test state.
+    let admin = admin_session("tpa-admin-args", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
     let credential = seed_e2e_fixture_with_capability(
         instance,
         "tpa-args-user",
         &["capability:echo"],
         &[("echo", ECHO_ENDPOINT, &["kubeclaw/on_turn_pre"])],
     )?;
-    let admin = admin_session("tpa-admin-args", ADMIN_PASSWORD)?;
-    let _restore = RestoreEcho::snapshot(&admin);
     // Through the real validation path: no hook_config yet.
     admin_put(&admin, &["registry", "put", "capability"], &echo_manifest(None))?;
     let (adapter, _pf) = start_adapter(instance, &credential)?;
