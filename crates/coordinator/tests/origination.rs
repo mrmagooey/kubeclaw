@@ -519,6 +519,84 @@ async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_aga
     );
 }
 
+/// #155: a scheduled result is durable for an `acks` instance. The schedule's conversation exists when the End is produced,
+/// so the End is stored even though no adapter is attached; `pending_delivery` stays set (stored is not delivered), and
+/// when an `acks` session attaches the stored End is redelivered and the redelivery hook clears the flag.
+#[tokio::test]
+async fn a_scheduled_result_for_an_acks_instance_is_stored_then_redelivered_and_clears_pending_delivery(
+) {
+    let (pool, _db) = test_pool().await;
+    let (_principal, channel, schedule_id) = due_schedule_fixture_with(
+        &pool,
+        kubeclaw_store::schedule::Trigger::Cron("* * * * * *".to_string()),
+    )
+    .await;
+
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    kubeclaw_coordinator::channel::outbox::wire(&registry, pool.clone());
+    registry.set_instance_acks(&channel, true);
+    let hook_pool = pool.clone();
+    registry.set_on_redelivered(Arc::new(move |turn_id: &str| {
+        let pool = hook_pool.clone();
+        let turn_id = turn_id.to_string();
+        tokio::spawn(async move {
+            kubeclaw_store::schedule::clear_pending_delivery_by_last_turn_id(&pool, &turn_id)
+                .await
+                .expect("clear_pending_delivery_by_last_turn_id");
+        });
+    }));
+    let sink = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(
+        registry.clone(),
+    ));
+    sink.set_pool(pool.clone());
+    let mut deps = test_deps(pool.clone());
+    deps.outbound = sink;
+    let deps = Arc::new(deps);
+
+    let now = chrono::Utc::now();
+    let first = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
+    assert_eq!(first, FireOutcome::Ran);
+    let rows = kubeclaw_store::channel_outbound::pending_for_instance(&pool, &channel, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the scheduled End was stored: its conversation existed"
+    );
+    assert_eq!(rows[0].conversation_ref, WATCH_CONV);
+    assert!(
+        pending_delivery(&pool, schedule_id).await,
+        "stored is not delivered: the schedule stays suppressed"
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let features = kubeclaw_proto::channel::Features {
+        acks: true,
+        ..test_features()
+    };
+    registry.attach(channel.clone(), features, tx, "h".to_string());
+    let mut cleared = false;
+    for _ in 0..100 {
+        if !pending_delivery(&pool, schedule_id).await {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(cleared, "a redelivered stored End clears pending_delivery");
+    let mut ends = 0;
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(e)) =
+            msg.unwrap().payload
+        {
+            assert_eq!(e.turn_id, rows[0].turn_id);
+            ends += 1;
+        }
+    }
+    assert_eq!(ends, 1, "delivered exactly once");
+}
+
 #[tokio::test]
 async fn deny_case_revoked_grant() {
     let (pool, _db) = test_pool().await;

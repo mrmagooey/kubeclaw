@@ -1085,6 +1085,44 @@ async fn a_pending_result_waits_for_the_adapter_after_a_restart_and_is_delivered
     assert_eq!(d.llm.requests().len(), 1);
 }
 
+/// #155: a task follow-up is durable for an `acks` instance: its conversation exists when the End is produced, so the End
+/// is stored (here the only live session is a plain one, so it is stored and not sent) and an `acks` session gets it.
+#[tokio::test]
+async fn a_task_follow_up_end_for_an_acks_instance_is_stored_under_its_conversation() {
+    let d = world(1).await;
+    let row = completed(&d, "acks", text("scan done"), false).await;
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    registry.set_instance_acks("chan-1", true);
+    let sink = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(
+        registry.clone(),
+    ));
+    sink.set_pool(d.pool.clone());
+    let mut deps = rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        sink,
+    );
+    deps.turn_control = d.deps.turn_control.clone();
+    let deps = Arc::new(deps);
+    // A live session (plain, so a stored End is not sent to it) lets the follow-up start.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    registry.attach("chan-1".into(), Default::default(), tx, "h".into());
+    let outcomes = tokio::time::timeout(HANG, task_tick_and_wait(&deps))
+        .await
+        .unwrap();
+    assert_eq!(outcomes, vec![(row.id, DeliveryOutcome::Started)]);
+    let stored = kubeclaw_store::channel_outbound::pending_for_instance(&d.pool, "chan-1", 10)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "the follow-up's End was stored");
+    assert_eq!(stored[0].conversation_ref, "c1");
+    assert!(
+        next_outbound_end(&mut rx).is_none(),
+        "a plain session never receives a stored End"
+    );
+}
+
 /// Spec 5.1 / P8: a task follow-up is an originated turn, never DIRECT, so a tool that needs the user's own key is refused with no
 /// Job even for a keyed, enabled, fully granted user.
 #[tokio::test]

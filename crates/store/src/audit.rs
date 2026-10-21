@@ -158,6 +158,27 @@ pub async fn insert_exchange_audit(
     Ok(())
 }
 
+/// A system-originated event with no acting principal (`principal` NULL). Verb is `admin` (the verb CHECK allows only
+/// invoke/read/admin; `admin` is what the lifecycle worker's rows use), verdict `allow`. #155 uses it for
+/// `channel_delivery_failed`.
+pub async fn insert_system_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    resource: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES (NULL, 'admin', $1, 'allow', $2, $3, now())",
+    )
+    .bind(resource)
+    .bind(reason)
+    .bind(via)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// G7 identity/key/link/scheme-change audit (spec section 12): like `insert_exchange_audit` (verb fixed `invoke`), `via` set by the
 /// coordinator (`channel:<instance>` for channel-originated events), never from request input.
 pub async fn insert_identity_audit(

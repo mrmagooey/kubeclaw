@@ -55,6 +55,25 @@ const END_KIND: &str = "end";
 /// `type_complexity` lint.
 type RedeliveredHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Observer fired (under the registry lock, so it must only spawn) when a session that declared `Features.acks` becomes
+/// the instance's routing target by `attach_session` or by promotion: the stored ends are redelivered to it (#155).
+type AcksSessionHook = Arc<dyn Fn(&str, SessionId) + Send + Sync>;
+
+/// What `redeliver_stored_end` / `resend_stored_end` did with one stored end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredSend {
+    /// Written to a live `acks` session's channel.
+    Sent,
+    /// `(turn_id, "end")` was already delivered by this process; nothing was sent (redelivery only).
+    Deduped,
+    /// The target's channel is full: stop and let the resend worker continue later.
+    Full,
+    /// No live `acks` session to send to (none attached, or the named one is gone / did not declare `acks`).
+    NoAcksSession,
+    /// No state for this instance in this process.
+    UnknownInstance,
+}
+
 /// Identifies one live `Session` stream of an instance, so a reply can be pinned to the session its message came from (#54).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
@@ -103,6 +122,9 @@ struct InstanceState {
     features: Features,
     pending: VecDeque<Pending>,
     delivered: HashSet<MsgKey>,
+    /// #155: stored ends already sent, keyed by `(turn_id, session)`, so a NEW session gets an end that an earlier,
+    /// now-gone session was sent but never acked.
+    stored_sent: HashSet<(String, SessionId)>,
 }
 
 impl InstanceState {
@@ -127,6 +149,7 @@ impl InstanceState {
             features,
             pending: VecDeque::new(),
             delivered: HashSet::new(),
+            stored_sent: HashSet::new(),
         }
     }
 }
@@ -149,6 +172,10 @@ pub struct ConnectionRegistry {
     /// by default -- a registry with nothing wired in (every test in this
     /// module) just skips the call.
     on_redelivered: Mutex<Option<RedeliveredHook>>,
+    /// #155: per-instance copy of `channel_instance.acks` (loaded at startup, updated on every `Register`), so the end
+    /// path never queries the database to decide whether to store. Never held together with `instances`.
+    acks_flags: Mutex<HashMap<String, bool>>,
+    on_acks_session: Mutex<Option<AcksSessionHook>>,
     next_session: std::sync::atomic::AtomicU64,
 }
 
@@ -163,6 +190,8 @@ impl ConnectionRegistry {
         ConnectionRegistry {
             instances: Mutex::new(HashMap::new()),
             on_redelivered: Mutex::new(None),
+            acks_flags: Mutex::new(HashMap::new()),
+            on_acks_session: Mutex::new(None),
             next_session: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -177,6 +206,219 @@ impl ConnectionRegistry {
     /// one.
     pub fn set_on_redelivered(&self, hook: RedeliveredHook) {
         *self.on_redelivered.lock().unwrap() = Some(hook);
+    }
+
+    /// Registers the observer fired when an `acks` session becomes an instance's routing target (attach or promotion).
+    /// It runs under the registry lock and must return immediately (spawn the database work).
+    pub fn set_on_acks_session(&self, hook: AcksSessionHook) {
+        *self.on_acks_session.lock().unwrap() = Some(hook);
+    }
+
+    fn notify_acks_session(&self, instance_id: &str, session: SessionId) {
+        if let Some(hook) = self.on_acks_session.lock().unwrap().as_ref() {
+            hook(instance_id, session);
+        }
+    }
+
+    /// Loads the persisted `acks` flags (startup). Replaces nothing a `Register` already set.
+    pub fn load_acks_flags(&self, flags: impl IntoIterator<Item = (String, bool)>) {
+        let mut cache = self.acks_flags.lock().unwrap();
+        for (instance, acks) in flags {
+            cache.entry(instance).or_insert(acks);
+        }
+    }
+
+    /// Records the `acks` value a `Register` declared (latest wins); returns the previous cached value.
+    pub fn set_instance_acks(&self, instance_id: &str, acks: bool) -> Option<bool> {
+        self.acks_flags
+            .lock()
+            .unwrap()
+            .insert(instance_id.to_string(), acks)
+    }
+
+    /// Whether the instance's ends are stored (the cached `channel_instance.acks`).
+    pub fn instance_acks(&self, instance_id: &str) -> bool {
+        self.acks_flags
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether the instance has at least one live session that declared `Features.acks`.
+    pub fn has_acks_session(&self, instance_id: &str) -> bool {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .is_some_and(|s| Self::acks_dest(s, None).is_some())
+    }
+
+    /// Instances that currently have a live `acks` session.
+    pub fn acks_session_instances(&self) -> Vec<String> {
+        self.instances
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| Self::acks_dest(s, None).is_some())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Whether session `session` of `instance_id` declared `Features.acks` (false for an unknown or ended session).
+    pub fn session_declared_acks(&self, instance_id: &str, session: SessionId) -> bool {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .is_some_and(|s| {
+                s.sessions
+                    .iter()
+                    .any(|l| l.id == session && l.features.acks)
+            })
+    }
+
+    /// The live `acks` session a stored end goes to: `session` when named (it must be live and have declared `acks`),
+    /// else the most recently attached one. Callers choose: the live send prefers the originating session
+    /// (#54), redelivery names the attaching session, resends take the most recent.
+    fn acks_dest(state: &InstanceState, session: Option<SessionId>) -> Option<&LiveSession> {
+        let live = |s: &&LiveSession| !s.sender.is_closed() && !s.token.is_cancelled();
+        match session {
+            Some(id) => state
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .filter(live)
+                .filter(|s| s.features.acks),
+            None => state
+                .sessions
+                .iter()
+                .rev()
+                .filter(live)
+                .find(|s| s.features.acks),
+        }
+    }
+
+    fn send_stored(
+        &self,
+        instance_id: &str,
+        end: OutboundEnd,
+        session: Option<SessionId>,
+        bypass_delivered: bool,
+        fire_redelivered: bool,
+    ) -> StoredSend {
+        let mut instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get_mut(instance_id) else {
+            return StoredSend::UnknownInstance;
+        };
+        let Some(dest) = Self::acks_dest(state, session) else {
+            return StoredSend::NoAcksSession;
+        };
+        let (dest_id, sender, features) = (dest.id, dest.sender.clone(), dest.features);
+        let key = (end.turn_id.clone(), dest_id);
+        if !bypass_delivered && state.stored_sent.contains(&key) {
+            return StoredSend::Deduped;
+        }
+        // The stored end keeps its rich content; the destination's declared features gate it here, at send time.
+        let end = super::sink::apply_features(end, &features);
+        let msg = CoordinatorMsg {
+            payload: Some(CoordinatorPayload::OutboundEnd(end)),
+        };
+        match sender.try_send(Ok(msg)) {
+            Ok(()) => {
+                let turn_id = key.0.clone();
+                state.stored_sent.insert(key);
+                if fire_redelivered {
+                    if let Some(hook) = self.on_redelivered.lock().unwrap().as_ref() {
+                        hook(&turn_id);
+                    }
+                }
+                StoredSend::Sent
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => StoredSend::Full,
+            Err(_) => StoredSend::NoAcksSession,
+        }
+    }
+
+    /// Forgets the per-process sent-marks of `turn_id` once its stored row is acked, failed or expired, so `stored_sent`
+    /// does not grow for the life of the process.
+    pub fn forget_stored_sends(&self, instance_id: &str, turn_id: &str) {
+        if let Some(state) = self.instances.lock().unwrap().get_mut(instance_id) {
+            state.stored_sent.retain(|(t, _)| t != turn_id);
+        }
+    }
+
+    /// Number of stored-send marks held for `instance_id` (tests).
+    pub fn stored_sent_len(&self, instance_id: &str) -> usize {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .map_or(0, |s| s.stored_sent.len())
+    }
+
+    /// Live send of an end that is already stored (#155): to the originating session `target` when it is live and
+    /// declared `acks` (#54), else to the most recent live `acks` session; deduplicated by `(turn_id, session)`.
+    /// `Buffered` means "stored, nothing sent now": the attach/promote redelivery or the resend worker will send it.
+    /// Never touches the in-memory `pending` queue.
+    pub fn route_stored_end(
+        &self,
+        instance_id: &str,
+        end: OutboundEnd,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        let pinned = target.filter(|id| {
+            self.instances
+                .lock()
+                .unwrap()
+                .get(instance_id)
+                .is_some_and(|s| Self::acks_dest(s, Some(*id)).is_some())
+        });
+        match self.send_stored(instance_id, end, pinned, false, false) {
+            StoredSend::Sent => RouteOutcome::Delivered,
+            StoredSend::Deduped => RouteOutcome::Deduped,
+            StoredSend::Full | StoredSend::NoAcksSession | StoredSend::UnknownInstance => {
+                RouteOutcome::Buffered
+            }
+        }
+    }
+
+    /// Redelivery of a stored end to `session` (the `acks` session that just attached or was promoted), deduplicated
+    /// against ends this process already delivered. Fires `on_redelivered`, as a redelivered buffered end always has.
+    pub fn redeliver_stored_end(
+        &self,
+        instance_id: &str,
+        session: SessionId,
+        end: OutboundEnd,
+    ) -> StoredSend {
+        self.send_stored(instance_id, end, Some(session), false, true)
+    }
+
+    /// Resend of a stored end to the instance's most recent live `acks` session, BYPASSING the `delivered` set (the
+    /// adapter did not ack the earlier send). Fires `on_redelivered`.
+    pub fn resend_stored_end(&self, instance_id: &str, end: OutboundEnd) -> StoredSend {
+        self.send_stored(instance_id, end, None, true, true)
+    }
+
+    /// Like `route_end_to` but never buffers: a durable-incapable end (no conversation to store it under) is delivered
+    /// to a live session or `Dropped`.
+    pub fn route_end_unbuffered_to(
+        &self,
+        instance_id: &str,
+        msg: OutboundEnd,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        let turn_id = msg.turn_id.clone();
+        self.route(
+            instance_id,
+            (turn_id, END_KIND),
+            CoordinatorMsg {
+                payload: Some(CoordinatorPayload::OutboundEnd(msg)),
+            },
+            target,
+            false,
+        )
     }
 
     /// Drains `state.pending` into `sender`, in queue order, each delivered at
@@ -260,11 +502,14 @@ impl ConnectionRegistry {
             return false;
         };
         let s = &state.sessions[idx];
-        let (token, sender, features) = (s.token.clone(), s.sender.clone(), s.features);
+        let (token, sender, features, id) = (s.token.clone(), s.sender.clone(), s.features, s.id);
         state.cancel = Some(token);
         state.sender = Some(sender.clone());
         state.features = features;
         self.drain_pending(state, &sender);
+        if features.acks {
+            self.notify_acks_session(instance_id, id);
+        }
         tracing::info!(instance_id, "promoted live channel session");
         true
     }
@@ -309,6 +554,7 @@ impl ConnectionRegistry {
             self.next_session
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
+        let instance_id_for_hook = instance_id.clone();
         let mut instances = self.instances.lock().unwrap();
         let state = instances
             .entry(instance_id)
@@ -325,6 +571,9 @@ impl ConnectionRegistry {
             features,
         });
         self.drain_pending(state, &sender);
+        if features.acks {
+            self.notify_acks_session(&instance_id_for_hook, id);
+        }
         (token, id)
     }
 
@@ -548,6 +797,8 @@ impl ConnectionRegistry {
         target: Option<SessionId>,
     ) -> RouteOutcome {
         let turn_id = msg.turn_id.clone();
+        // #155: an `acks` instance never queues a Start in memory (its End is stored and carries the conversation_ref).
+        let buffer = !self.instance_acks(instance_id);
         self.route(
             instance_id,
             (turn_id, START_KIND),
@@ -555,6 +806,7 @@ impl ConnectionRegistry {
                 payload: Some(CoordinatorPayload::OutboundStart(msg)),
             },
             target,
+            buffer,
         )
     }
 
@@ -577,6 +829,7 @@ impl ConnectionRegistry {
                 payload: Some(CoordinatorPayload::OutboundEnd(msg)),
             },
             target,
+            true,
         )
     }
 
@@ -699,6 +952,7 @@ impl ConnectionRegistry {
         key: MsgKey,
         msg: CoordinatorMsg,
         target: Option<SessionId>,
+        buffer: bool,
     ) -> RouteOutcome {
         let mut instances = self.instances.lock().unwrap();
         let Some(state) = instances.get_mut(instance_id) else {
@@ -728,6 +982,9 @@ impl ConnectionRegistry {
                 state.delivered.insert(key);
                 return RouteOutcome::Delivered;
             }
+        }
+        if !buffer {
+            return RouteOutcome::Dropped;
         }
         if state.pending.len() >= MAX_PENDING_PER_INSTANCE {
             state.pending.pop_front();
@@ -1892,5 +2149,442 @@ mod tests {
         let _ = rx_b.try_recv(); // B has room; A stays wedged
         let _ = r.route_end_to("chan", end("b2"), Some(b)); // triggers a drain
         assert_eq!(turn_of(rx_b.try_recv().unwrap()), "b1", "b1 is not blocked by A's a1");
+    }
+}
+
+/// #155: stored ends for instances whose adapter declared `Features.acks`.
+#[cfg(test)]
+mod acks_tests {
+    use super::*;
+
+    fn plain() -> Features {
+        Features {
+            streaming: true,
+            max_message_bytes: 65_536,
+            ..Default::default()
+        }
+    }
+
+    fn acking() -> Features {
+        Features {
+            acks: true,
+            ..plain()
+        }
+    }
+
+    fn end(t: &str) -> OutboundEnd {
+        OutboundEnd {
+            turn_id: t.into(),
+            text: format!("reply {t}"),
+            ..Default::default()
+        }
+    }
+
+    fn start(t: &str) -> OutboundStart {
+        OutboundStart {
+            turn_id: t.into(),
+            ..Default::default()
+        }
+    }
+
+    fn end_turn(m: Reply) -> String {
+        match m.unwrap().payload {
+            Some(CoordinatorPayload::OutboundEnd(e)) => e.turn_id,
+            other => panic!("expected OutboundEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sessions_track_whether_they_declared_acks() {
+        let r = ConnectionRegistry::new();
+        assert!(!r.has_acks_session("chan"));
+        let (tx_p, _rx_p) = mpsc::channel(4);
+        let (_t, plain_id) = r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert!(!r.has_acks_session("chan"));
+        assert!(!r.session_declared_acks("chan", plain_id));
+        let (tx_a, _rx_a) = mpsc::channel(4);
+        let (token_a, acks_id) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        assert!(r.has_acks_session("chan"));
+        assert!(r.session_declared_acks("chan", acks_id));
+        assert!(!r.session_declared_acks("chan", plain_id));
+        assert!(
+            !r.session_declared_acks("other", acks_id),
+            "another instance's lookup is false"
+        );
+        r.disconnect("chan", &token_a);
+        assert!(!r.has_acks_session("chan"));
+        assert!(
+            !r.session_declared_acks("chan", acks_id),
+            "an ended session no longer counts"
+        );
+    }
+
+    #[test]
+    fn a_stored_end_goes_only_to_a_live_acks_session_never_to_a_newer_plain_one() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_p, mut rx_p) = mpsc::channel(4);
+        r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        // The plain session attached last, so it is the current routing target.
+        r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), None),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(end_turn(rx_a.try_recv().unwrap()), "t1");
+        assert!(
+            rx_p.try_recv().is_err(),
+            "a plain session never receives a stored end"
+        );
+    }
+
+    #[test]
+    fn a_stored_end_live_send_prefers_the_originating_acks_session() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (_ta, a) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        r.attach_session("chan".into(), acking(), tx_b, "h".into());
+        // B attached last, but the reply is pinned to A (#54).
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), Some(a)),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(end_turn(rx_a.try_recv().unwrap()), "t1");
+        assert!(rx_b.try_recv().is_err(), "the pinned reply never goes to another session");
+    }
+
+    #[test]
+    fn a_stored_end_live_send_falls_back_when_the_originating_session_is_gone_or_plain() {
+        let r = ConnectionRegistry::new();
+        let (tx_a, _rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (tx_p, mut rx_p) = mpsc::channel(4);
+        let (token_a, a) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        let (_tb, _b) = r.attach_session("chan".into(), acking(), tx_b, "h".into());
+        let (_tp, p) = r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        r.disconnect("chan", &token_a);
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), Some(a)),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(end_turn(rx_b.try_recv().unwrap()), "t1");
+        assert_eq!(
+            r.route_stored_end("chan", end("t2"), Some(p)),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(end_turn(rx_b.try_recv().unwrap()), "t2");
+        assert!(rx_p.try_recv().is_err());
+    }
+
+    #[test]
+    fn with_only_plain_sessions_live_a_stored_end_is_buffered_and_never_queued_in_memory() {
+        let r = ConnectionRegistry::new();
+        let (tx_p, mut rx_p) = mpsc::channel(4);
+        r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), None),
+            RouteOutcome::Buffered
+        );
+        assert!(rx_p.try_recv().is_err());
+        // The end lives only in the database: an acks session attaching later gets nothing from the in-memory drain.
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        assert!(
+            rx_a.try_recv().is_err(),
+            "no in-memory pending queue for stored ends"
+        );
+        assert!(r.instances.lock().unwrap()["chan"].pending.is_empty());
+    }
+
+    #[test]
+    fn a_stored_end_for_an_instance_this_process_never_saw_is_buffered() {
+        let r = ConnectionRegistry::new();
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), None),
+            RouteOutcome::Buffered
+        );
+    }
+
+    #[test]
+    fn an_acks_instance_drops_a_start_with_no_live_session_instead_of_queueing_it() {
+        let r = ConnectionRegistry::new();
+        r.set_instance_acks("chan", true);
+        let (tx, rx) = mpsc::channel(4);
+        let (token, _) = r.attach_session("chan".into(), acking(), tx, "h".into());
+        r.disconnect("chan", &token);
+        drop(rx);
+        assert_eq!(r.route_start("chan", start("t1")), RouteOutcome::Dropped);
+        let (tx2, mut rx2) = mpsc::channel(4);
+        r.attach_session("chan".into(), acking(), tx2, "h".into());
+        assert!(rx2.try_recv().is_err(), "the dropped Start is not replayed");
+        // A live acks session still gets its Start.
+        assert_eq!(r.route_start("chan", start("t2")), RouteOutcome::Delivered);
+    }
+
+    #[test]
+    fn a_start_to_a_full_channel_of_an_acks_instance_is_dropped_not_buffered() {
+        let r = ConnectionRegistry::new();
+        r.set_instance_acks("chan", true);
+        let (tx, mut rx) = mpsc::channel(1);
+        r.attach_session("chan".into(), acking(), tx, "h".into());
+        assert_eq!(r.route_start("chan", start("t1")), RouteOutcome::Delivered);
+        assert_eq!(r.route_start("chan", start("t2")), RouteOutcome::Dropped);
+        let _ = rx.try_recv();
+        assert!(r.instances.lock().unwrap()["chan"].pending.is_empty());
+    }
+
+    #[test]
+    fn a_non_acks_instance_still_buffers_a_start_unchanged() {
+        let r = ConnectionRegistry::new();
+        let (tx, rx) = mpsc::channel(4);
+        let (token, _) = r.attach_session("chan".into(), plain(), tx, "h".into());
+        r.disconnect("chan", &token);
+        drop(rx);
+        assert_eq!(r.route_start("chan", start("t1")), RouteOutcome::Buffered);
+    }
+
+    #[test]
+    fn a_live_send_and_the_attach_redelivery_of_the_same_end_deliver_once() {
+        let r = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_t, id) = r.attach_session("chan".into(), acking(), tx, "h".into());
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), None),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(
+            r.redeliver_stored_end("chan", id, end("t1")),
+            StoredSend::Deduped
+        );
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t1");
+        assert!(rx.try_recv().is_err(), "exactly one copy");
+        // The other order: redelivery first, then the live route.
+        assert_eq!(
+            r.redeliver_stored_end("chan", id, end("t2")),
+            StoredSend::Sent
+        );
+        assert_eq!(r.route_stored_end("chan", end("t2"), None), RouteOutcome::Deduped);
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t2");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn resend_bypasses_the_delivered_set() {
+        let r = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        r.attach_session("chan".into(), acking(), tx, "h".into());
+        assert_eq!(
+            r.route_stored_end("chan", end("t1"), None),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(r.resend_stored_end("chan", end("t1")), StoredSend::Sent);
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t1");
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t1");
+        // A resend never reaches a plain-only instance.
+        let r2 = ConnectionRegistry::new();
+        let (tx_p, mut rx_p) = mpsc::channel(4);
+        r2.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert_eq!(
+            r2.resend_stored_end("chan", end("t1")),
+            StoredSend::NoAcksSession
+        );
+        assert!(rx_p.try_recv().is_err());
+        assert_eq!(
+            ConnectionRegistry::new().resend_stored_end("nope", end("t1")),
+            StoredSend::UnknownInstance
+        );
+    }
+
+    #[test]
+    fn redelivery_stops_at_a_full_channel_and_a_later_retry_still_sends() {
+        let r = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_t, id) = r.attach_session("chan".into(), acking(), tx, "h".into());
+        assert_eq!(
+            r.redeliver_stored_end("chan", id, end("t1")),
+            StoredSend::Sent
+        );
+        assert_eq!(
+            r.redeliver_stored_end("chan", id, end("t2")),
+            StoredSend::Full
+        );
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t1");
+        // Full did not poison the dedupe set: the retry sends.
+        assert_eq!(
+            r.redeliver_stored_end("chan", id, end("t2")),
+            StoredSend::Sent
+        );
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t2");
+    }
+
+    #[test]
+    fn redelivery_to_a_plain_or_ended_session_sends_nothing() {
+        let r = ConnectionRegistry::new();
+        let (tx_p, mut rx_p) = mpsc::channel(4);
+        let (_t, plain_id) = r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert_eq!(
+            r.redeliver_stored_end("chan", plain_id, end("t1")),
+            StoredSend::NoAcksSession
+        );
+        assert!(rx_p.try_recv().is_err());
+        let (tx_a, rx_a) = mpsc::channel(4);
+        let (_t, acks_id) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        drop(rx_a);
+        assert_eq!(
+            r.redeliver_stored_end("chan", acks_id, end("t1")),
+            StoredSend::NoAcksSession
+        );
+    }
+
+    #[test]
+    fn on_redelivered_fires_for_redelivered_and_resent_ends_but_not_the_live_send() {
+        let r = ConnectionRegistry::new();
+        let fired = Arc::new(Mutex::new(Vec::<String>::new()));
+        let f = fired.clone();
+        r.set_on_redelivered(Arc::new(move |t: &str| {
+            f.lock().unwrap().push(t.to_string())
+        }));
+        let (tx, _rx) = mpsc::channel(8);
+        let (_t, id) = r.attach_session("chan".into(), acking(), tx, "h".into());
+        assert_eq!(
+            r.route_stored_end("chan", end("live"), None),
+            RouteOutcome::Delivered
+        );
+        assert!(fired.lock().unwrap().is_empty());
+        assert_eq!(
+            r.redeliver_stored_end("chan", id, end("again")),
+            StoredSend::Sent
+        );
+        assert_eq!(r.resend_stored_end("chan", end("live")), StoredSend::Sent);
+        assert_eq!(
+            *fired.lock().unwrap(),
+            vec!["again".to_string(), "live".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_acks_session_hook_fires_on_attach_and_promotion_of_an_acks_session_only() {
+        let r = ConnectionRegistry::new();
+        let calls = Arc::new(Mutex::new(Vec::<(String, SessionId)>::new()));
+        let c = calls.clone();
+        r.set_on_acks_session(Arc::new(move |i: &str, s: SessionId| {
+            c.lock().unwrap().push((i.to_string(), s))
+        }));
+        let (tx_p, _rx_p) = mpsc::channel(4);
+        r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a plain session triggers no redelivery"
+        );
+        let (tx_a, _rx_a) = mpsc::channel(4);
+        let (_ta, a) = r.attach_session("chan".into(), acking(), tx_a, "h".into());
+        assert_eq!(*calls.lock().unwrap(), vec![("chan".to_string(), a)]);
+        // A newer plain session becomes current; when it ends the acks session is promoted and told.
+        let (tx_p2, _rx_p2) = mpsc::channel(4);
+        let (tp2, _) = r.attach_session("chan".into(), plain(), tx_p2, "h".into());
+        calls.lock().unwrap().clear();
+        r.disconnect("chan", &tp2);
+        assert_eq!(*calls.lock().unwrap(), vec![("chan".to_string(), a)]);
+    }
+
+    #[test]
+    fn the_acks_flag_cache_is_set_by_register_and_loaded_without_overriding_it() {
+        let r = ConnectionRegistry::new();
+        assert!(!r.instance_acks("chan"));
+        r.load_acks_flags(vec![("chan".to_string(), true), ("b".to_string(), false)]);
+        assert!(r.instance_acks("chan"));
+        assert_eq!(r.set_instance_acks("chan", false), Some(true));
+        r.load_acks_flags(vec![("chan".to_string(), true)]);
+        assert!(
+            !r.instance_acks("chan"),
+            "a Register that already ran wins over the startup load"
+        );
+        assert_eq!(r.set_instance_acks("new", true), None);
+    }
+
+    fn end_with_attachment(t: &str) -> OutboundEnd {
+        OutboundEnd {
+            turn_id: t.into(),
+            text: "see attached".into(),
+            attachments: vec![kubeclaw_proto::channel::AttachmentRef {
+                uri: "blob:x".into(),
+                mime: "image/png".into(),
+                ..Default::default()
+            }],
+            consulted_links: vec![kubeclaw_proto::channel::Link {
+                uri: "https://e.test".into(),
+                title: "t".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn only_end(rx: &mut mpsc::Receiver<Reply>) -> OutboundEnd {
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::OutboundEnd(e)) => e,
+            other => panic!("expected OutboundEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stored_end_is_gated_by_the_destination_sessions_declared_features_at_send_time() {
+        let r = ConnectionRegistry::new();
+        let (tx_no, mut rx_no) = mpsc::channel(4);
+        let (_t, no) = r.attach_session("chan".into(), acking(), tx_no, "h".into());
+        let sent = r.redeliver_stored_end("chan", no, end_with_attachment("t1"));
+        assert_eq!(sent, StoredSend::Sent);
+        let got = only_end(&mut rx_no);
+        assert!(got.attachments.is_empty() && got.consulted_links.is_empty());
+        assert!(got.text.starts_with("see attached\n\n"), "the note is appended: {:?}", got.text);
+        // The same stored end to a session that declared attachments and links goes out whole.
+        let (tx_yes, mut rx_yes) = mpsc::channel(4);
+        let full = Features {
+            attachments: true,
+            consulted_links: true,
+            ..acking()
+        };
+        let (_t2, yes) = r.attach_session("chan".into(), full, tx_yes, "h".into());
+        assert_eq!(r.redeliver_stored_end("chan", yes, end_with_attachment("t1")), StoredSend::Sent);
+        let got = only_end(&mut rx_yes);
+        assert_eq!(got.attachments.len(), 1);
+        assert_eq!(got.consulted_links.len(), 1);
+        assert_eq!(got.text, "see attached");
+    }
+
+    #[test]
+    fn a_stored_end_sent_to_a_gone_session_is_sent_again_to_a_new_one_but_not_twice_to_the_same() {
+        let r = ConnectionRegistry::new();
+        let (tx1, rx1) = mpsc::channel(4);
+        let (t1, s1) = r.attach_session("chan".into(), acking(), tx1, "h".into());
+        assert_eq!(r.route_stored_end("chan", end("t1"), None), RouteOutcome::Delivered);
+        assert_eq!(r.redeliver_stored_end("chan", s1, end("t1")), StoredSend::Deduped);
+        r.disconnect("chan", &t1);
+        drop(rx1);
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let (_t2, s2) = r.attach_session("chan".into(), acking(), tx2, "h".into());
+        assert_eq!(r.redeliver_stored_end("chan", s2, end("t1")), StoredSend::Sent);
+        assert_eq!(r.redeliver_stored_end("chan", s2, end("t1")), StoredSend::Deduped);
+        assert_eq!(end_turn(rx2.try_recv().unwrap()), "t1");
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn route_end_unbuffered_delivers_live_or_drops() {
+        let r = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (token, id) = r.attach_session("chan".into(), plain(), tx, "h".into());
+        assert_eq!(
+            r.route_end_unbuffered_to("chan", end("t1"), Some(id)),
+            RouteOutcome::Delivered
+        );
+        assert_eq!(end_turn(rx.try_recv().unwrap()), "t1");
+        r.disconnect("chan", &token);
+        drop(rx);
+        assert_eq!(
+            r.route_end_unbuffered_to("chan", end("t2"), None),
+            RouteOutcome::Dropped
+        );
+        assert!(r.instances.lock().unwrap()["chan"].pending.is_empty());
     }
 }
