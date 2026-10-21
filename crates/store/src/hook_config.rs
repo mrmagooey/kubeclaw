@@ -18,7 +18,7 @@ pub const MAX_BUDGET_SECS: i64 = 30;
 /// Most MIME entries one `hook_config` may list (before deduplication).
 pub const MAX_MIME_ENTRIES: usize = 16;
 
-/// One hook's settings. Both members optional; an empty object is the same as no entry.
+/// One hook's settings. All members optional; an empty object is the same as no entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookConfig {
@@ -26,6 +26,9 @@ pub struct HookConfig {
     pub budget_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<Vec<String>>,
+    /// `on_turn_pre` only: opt in to receiving the turn's text in the hook arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_text: Option<bool>,
 }
 
 /// Why a MIME filter entry is refused, or `None` when it is `type/*` or `type/subtype`: lowercase, no whitespace, no
@@ -100,6 +103,13 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config mime is malformed; ignored")
                     }
                 },
+                // Disclosure fails closed: a non-boolean reads as off.
+                "include_text" => match mv {
+                    serde_json::Value::Bool(b) => c.include_text = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config include_text is not a boolean; read as false")
+                    }
+                },
                 _ => {
                     tracing::warn!(kind, name, hook = %k, member = %m, "stored hook_config has an unknown member; ignored")
                 }
@@ -131,6 +141,12 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
             b.clamp(MIN_BUDGET_SECS, MAX_BUDGET_SECS) as u64
         });
     Duration::from_secs(secs)
+}
+
+/// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre` honours it, and only an explicit `true`.
+pub fn include_text_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnTurnPre
+        && entry_for(config, kind).and_then(|c| c.include_text) == Some(true)
 }
 
 /// The MIME filter: valid entries only, deduplicated in first-seen order, at most `MAX_MIME_ENTRIES` examined. `None` when
@@ -216,6 +232,34 @@ mod tests {
         );
         let c = cfg(json!({"kubeclaw.on_turn_pre": {"budget_secs": -5}}));
         assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn include_text_is_on_only_for_an_explicit_true_on_on_turn_pre() {
+        for spelling in ["kubeclaw.on_turn_pre", "kubeclaw/on_turn_pre"] {
+            let c = cfg(json!({ spelling: {"include_text": true} }));
+            assert!(include_text_for(&c, HookKind::OnTurnPre), "{spelling}");
+            let c = cfg(json!({ spelling: {"include_text": false} }));
+            assert!(!include_text_for(&c, HookKind::OnTurnPre), "{spelling}");
+        }
+        assert!(!include_text_for(&cfg(json!({})), HookKind::OnTurnPre));
+        assert!(!include_text_for(
+            &cfg(json!({"kubeclaw.on_turn_pre": {}})),
+            HookKind::OnTurnPre
+        ));
+        // Seeded on another kind: never honoured.
+        let c = cfg(json!({"kubeclaw.on_turn_post": {"include_text": true}}));
+        assert!(!include_text_for(&c, HookKind::OnTurnPost));
+        assert!(!include_text_for(&c, HookKind::OnTurnPre));
+    }
+
+    #[test]
+    fn malformed_include_text_reads_false_and_keeps_the_rest() {
+        for bad in [json!("yes"), json!(1), json!(null), json!([true])] {
+            let c = cfg(json!({"kubeclaw.on_turn_pre": {"include_text": bad, "budget_secs": 5}}));
+            assert!(!include_text_for(&c, HookKind::OnTurnPre), "{bad}");
+            assert_eq!(budget_for(&c, HookKind::OnTurnPre), Duration::from_secs(5));
+        }
     }
 
     #[test]

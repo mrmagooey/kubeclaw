@@ -1243,6 +1243,24 @@ fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admi
     ] {
         assert!(!ok(bad.clone()), "{bad}");
     }
+    // include_text: a boolean (only-on-on_turn_pre is the admin route's concern).
+    assert!(ok(
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}})
+    ));
+    assert!(ok(
+        json!({"hook_config": {"kubeclaw/on_turn_pre": {"include_text": false}}})
+    ));
+    for bad in ["yes", "true"] {
+        assert!(!ok(
+            json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": bad}}})
+        ));
+    }
+    assert!(!ok(
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": 1}}})
+    ));
+    assert!(!ok(
+        json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": null}}})
+    ));
     let seventeen: Vec<String> = (0..17).map(|i| format!("a/b{i}")).collect();
     assert!(!ok(
         json!({"hook_config": {"kubeclaw.on_attachment": {"mime": seventeen}}})

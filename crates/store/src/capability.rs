@@ -34,6 +34,11 @@ impl CapabilityRow {
     pub fn hook_mime_filter(&self, kind: crate::hook_names::HookKind) -> Option<Vec<String>> {
         crate::hook_config::mime_filter_for(&self.hook_config, kind)
     }
+
+    /// Whether this capability's `kind` hook opted in to receiving the turn's text (`include_text`; only `on_turn_pre`).
+    pub fn hook_include_text(&self, hook: crate::hook_names::HookKind) -> bool {
+        crate::hook_config::include_text_for(&self.hook_config, hook)
+    }
 }
 
 /// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config)

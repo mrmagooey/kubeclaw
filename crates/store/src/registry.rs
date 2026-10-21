@@ -281,7 +281,7 @@ fn map_workload_taken(e: sqlx::Error) -> anyhow::Error {
     e.into()
 }
 
-/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account` of the row
+/// `credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config` of the row
 /// `put_capability` replaces.
 type ExistingCapability = (
     Vec<String>,
@@ -289,6 +289,7 @@ type ExistingCapability = (
     Option<serde_json::Value>,
     Option<String>,
     Option<String>,
+    serde_json::Value,
 );
 
 fn workload_from_columns(ns: Option<String>, sa: Option<String>) -> Option<WorkloadDecl> {
@@ -338,6 +339,9 @@ pub enum PutOutcome {
         old_identity_claims: Option<IdentityClaimsDecl>,
         /// Capability puts only; `put_tool` reports empty.
         old_user_credentials: Vec<String>,
+        /// Capability puts only (`put_tool` reports empty): the stored `hook_config`, read leniently, so the route can
+        /// log a widening of `include_text`.
+        old_hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
         /// Capability puts only: whether any manifest column differs from the stored row; `put_tool` always reports
         /// `true` (tools have no health and never read it).
         manifest_changed: bool,
@@ -427,6 +431,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             old_credentials,
             old_identity_claims: identity_claims_from_db("tool", &m.name, old_claims),
             old_user_credentials: Vec::new(),
+            old_hook_config: Default::default(),
             manifest_changed: true,
         },
         None => PutOutcome::Created,
@@ -546,7 +551,7 @@ pub async fn put_capability_with_principal(
         .execute(&mut *tx)
         .await?;
     let existing: Option<ExistingCapability> = sqlx::query_as(
-        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account \
+        "SELECT credentials, user_credentials, identity_claims, workload_namespace, workload_service_account, hook_config \
          FROM capability_manifest WHERE name = $1",
     )
     .bind(&m.name)
@@ -554,7 +559,7 @@ pub async fn put_capability_with_principal(
     .await?;
     let old_workload = existing
         .as_ref()
-        .and_then(|(_, _, _, ns, sa)| workload_from_columns(ns.clone(), sa.clone()));
+        .and_then(|(_, _, _, ns, sa, _)| workload_from_columns(ns.clone(), sa.clone()));
     // G6c SD12: did the manifest CHANGE? A SQL row comparison inside the transaction (under the advisory lock), so an
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
@@ -652,12 +657,19 @@ pub async fn put_capability_with_principal(
     }
     tx.commit().await?;
     let outcome = match existing {
-        Some((old_credentials, old_user_credentials, old_claims, _, _)) => PutOutcome::Updated {
-            old_credentials,
-            old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
-            old_user_credentials,
-            manifest_changed: changed,
-        },
+        Some((old_credentials, old_user_credentials, old_claims, _, _, old_hook_config)) => {
+            PutOutcome::Updated {
+                old_credentials,
+                old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
+                old_user_credentials,
+                old_hook_config: crate::hook_config::hook_config_from_db(
+                    "capability",
+                    &m.name,
+                    old_hook_config,
+                ),
+                manifest_changed: changed,
+            }
+        }
         None => PutOutcome::Created,
     };
     Ok((outcome, principal))

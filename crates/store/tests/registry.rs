@@ -90,6 +90,7 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
             old_credentials: vec!["echo-passthrough".to_string()],
             old_user_credentials: vec![],
             old_identity_claims: None,
+            old_hook_config: Default::default(),
             manifest_changed: true,
         }
     );
@@ -1346,10 +1347,37 @@ async fn capability_hook_config_round_trips_is_change_detected_as_jsonb_and_read
     // Identical re-put (BTreeMap order differs from the PUT body's key order; JSONB does not care): no change.
     match put_capability(&pool, &m).await.unwrap() {
         PutOutcome::Updated {
-            manifest_changed, ..
-        } => assert!(!manifest_changed),
+            manifest_changed,
+            old_hook_config,
+            ..
+        } => {
+            assert!(!manifest_changed);
+            assert_eq!(
+                old_hook_config, m.hook_config,
+                "the previous hook_config comes back"
+            );
+        }
         other => panic!("{other:?}"),
     }
+    m.hook_config =
+        serde_json::from_value(serde_json::json!({"kubeclaw.on_turn_pre": {"include_text": true}}))
+            .unwrap();
+    assert!(matches!(
+        put_capability(&pool, &m).await.unwrap(),
+        PutOutcome::Updated { .. }
+    ));
+    let row = kubeclaw_store::capability::load_capability_manifest(&pool, "hookcap")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.hook_include_text(HookKind::OnTurnPre));
+    assert!(!row.hook_include_text(HookKind::OnTurnPost));
+    m.hook_config = serde_json::from_value(serde_json::json!({
+        "kubeclaw.on_attachment": {"mime": ["image/*"]},
+        "kubeclaw.on_turn_pre": {"budget_secs": 20}
+    }))
+    .unwrap();
+    put_capability(&pool, &m).await.unwrap();
     let row = kubeclaw_store::capability::load_capability_manifest(&pool, "hookcap")
         .await
         .unwrap()
