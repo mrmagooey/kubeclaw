@@ -23,7 +23,7 @@ fn tool_guide_documents_requires_approval() {
         "tool-author-guide.md",
         &read_norm("docs/tool-author-guide.md"),
         &[
-            "requires_approval",
+            "### `requires_approval`",
             "/approve <code>",
             "/deny <code>",
             "The user declined this tool call.",
@@ -33,7 +33,7 @@ fn tool_guide_documents_requires_approval() {
             "The approval request could not be delivered to the user, so the tool call was not run.",
             "The approval could not be recorded, so the tool call was not run.",
             "receives exactly the approved arguments",
-            "scheduled and task-result turns are denied automatically",
+            "Scheduled and task-result turns are denied automatically",
             "a coordinator restart drops a pending approval",
             "4000 bytes",
             "a flagged background tool is approved once, before the Job starts",
@@ -47,12 +47,12 @@ fn capability_guide_documents_approval_tools() {
         "capability-author-guide.md",
         &read_norm("docs/capability-author-guide.md"),
         &[
-            "approval_tools",
-            "\"*\"",
+            "## 5f-1. Approval for sensitive tools (`approval_tools`)",
+            "\"approval_tools\": [\"*\"]",
             "use \"*\" for capabilities whose tool names may change",
-            "hooks are never gated",
+            "Hooks are never gated",
             "approval_required: this tool requires user approval and cannot be called by a workload",
-            "a cancelled or timed-out pending call never reaches the capability",
+            "A cancelled or timed-out pending call never reaches the capability",
             "matches no tool in this listing",
         ],
     );
@@ -63,7 +63,12 @@ fn admin_api_lists_both_fields() {
     assert_mentions(
         "ADMIN-API.md",
         &read_norm("docs/ADMIN-API.md"),
-        &["requires_approval", "approval_tools", "returned as false", "400"],
+        &[
+            "a non-boolean `requires_approval` is refused with `400`",
+            "a stored `false` is returned as false, never omitted",
+            "| `approval_tools` | array of strings |",
+            "or an item not matching `^(\\*|[A-Za-z0-9_-]{1,64})$`",
+        ],
     );
 }
 
@@ -73,13 +78,14 @@ fn adapter_guide_notes() {
         "channel-adapter-guide.md",
         &read_norm("docs/channel-adapter-guide.md"),
         &[
-            "no adapter change is required",
-            "/approve and /deny are ordinary text intercepted by the coordinator",
-            "not DM-only",
+            "No adapter change is required",
+            "`/approve` and `/deny` are ordinary text intercepted by the coordinator",
+            "and are not DM-only",
+            "in a conversation owned by another user the command is refused with `conversation_not_owned`",
             "one-shot Start + End pairs on fresh turn ids",
             "not stored in the coordinator's durable outbox or history",
             "an adapter's own transcript may keep them",
-            "must not assume one in-flight turn_id per conversation_ref",
+            "must not assume one in-flight `turn_id` per `conversation_ref`",
         ],
     );
 }
@@ -89,7 +95,7 @@ fn install_documents_the_timeout() {
     assert_mentions(
         "INSTALL.md",
         &read_norm("docs/INSTALL.md"),
-        &["KUBECLAW_APPROVAL_TIMEOUT_SECONDS", "120", "10..=3600", "digits only"],
+        &["| `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` | `120` |", "`10..=3600`, digits only; anything else aborts startup"],
     );
 }
 
@@ -114,10 +120,9 @@ fn changelog_entry() {
         &read_norm("CHANGELOG.md"),
         &[
             "0052_tool_approval.sql",
-            "requires_approval",
-            "approval_tools",
-            "KUBECLAW_APPROVAL_TIMEOUT_SECONDS",
-            "approval_required",
+            "a tool manifest flag `requires_approval` and a capability manifest list `approval_tools`",
+            "`KUBECLAW_APPROVAL_TIMEOUT_SECONDS` sets the wait (default 120)",
+            "403 `approval_required`",
             "a message that starts with /approve or /deny is now intercepted",
             "register the new fields only after the coordinator upgrade",
         ],

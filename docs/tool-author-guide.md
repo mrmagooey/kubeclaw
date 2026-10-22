@@ -121,7 +121,9 @@ The flow, for a turn the user started:
 
 Only the sender of the message that started the turn can answer. A linked user is bound by principal (any of their own
 devices may answer); an unlinked or anonymous sender is bound by principal and native identity. In a group conversation
-everyone sees the prompt, but only that sender's reply counts. A wrong code or wrong sender never cancels the pending
+everyone sees the prompt, but only that sender's reply counts: in a shared (unowned) conversation another member's
+`/approve` gets the no-match reply, and in a conversation owned by a different user it is refused with
+`conversation_not_owned`, as any message from a non-owner is. A wrong code or wrong sender never cancels or consumes the pending
 request. The prompt and the commands are delivered live only: the coordinator does not store them or resend them, and if
 no adapter session is live the call is refused as undeliverable.
 
@@ -136,10 +138,11 @@ What the model sees when the call does not run (an error tool result, the turn c
 | the prompt was not delivered | `The approval request could not be delivered to the user, so the tool call was not run.` |
 | the audit row could not be written | `The approval could not be recorded, so the tool call was not run.` |
 
-* **No user present.** Note that scheduled and task-result turns are denied automatically: nobody is there to answer.
+* **No user present.** Scheduled and task-result turns are denied automatically, because nobody is there to answer.
 * **Too large.** The canonical arguments must fit in 4000 bytes, because the user has to read them in full.
 * **Retries.** A second call to the same tool in the same turn after a refusal returns the same text at once, without a
-  new prompt. A model that keeps retrying other flagged tools is bounded by MAX_TURN_ITERATIONS (25) and the turn deadline.
+  new prompt. The one exception is the audit-record-failed refusal (`The approval could not be recorded, ...`), which is not
+  remembered, so a retry prompts again. A model that keeps retrying other flagged tools is bounded by MAX_TURN_ITERATIONS (25) and the turn deadline.
 * **Cancel and deadline.** A cancel or the turn deadline while a call is pending drops it; the tool never runs and a later
   `/approve` gets the no-match reply.
 * **Audit.** Every decision writes one audit row (resource `approval:<tool>`, reasons `approved`, `declined`, `expired`,

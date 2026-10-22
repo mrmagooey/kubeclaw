@@ -315,7 +315,7 @@ Grant `admin:tools`, read. List of tool manifests.
 
 ### PUT /admin/registry/tools/:name
 
-Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean is refused with `400`.
+Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean `requires_approval` is refused with `400`.
 
 ### GET /admin/registry/tools/:name
 

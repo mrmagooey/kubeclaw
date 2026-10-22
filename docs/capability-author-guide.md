@@ -738,11 +738,11 @@ the user who started the turn:
 * The list is not checked against `tools/list`, because tools are dynamic. An item that is not `"*"` and names no listed tool
   logs a WARN, "approval_tools item matches no tool in this listing", on each listing (a turn and the gateway). A renamed tool
   is therefore left ungated: use "*" for capabilities whose tool names may change.
-* Note that hooks are never gated: the reserved `kubeclaw/` and `kubeclaw.` tools are not model-visible, and `"*"` does not cover them.
+* Hooks are never gated: the reserved `kubeclaw/` and `kubeclaw.` tools are not model-visible, and `"*"` does not cover them.
 * The flow, the prompt, the `/approve <code>` and `/deny <code>` commands and the texts the model sees are in the
   [tool author guide](tool-author-guide.md#requires_approval); they are the same for a capability tool.
 * **Your view.** You do not see any of it. On a decline, timeout, missing user or undeliverable prompt your `tools/call` is
-  simply never made; on approval you receive exactly the approved arguments. Note that a cancelled or timed-out pending call never
+  simply never made; on approval you receive exactly the approved arguments. A cancelled or timed-out pending call never
   reaches the capability.
 * **Workloads.** A workload calling your tool through the gateway `/mcp` has no human to ask, so a gated tool is refused with
   HTTP 403 and `approval_required: this tool requires user approval and cannot be called by a workload`. The check runs
