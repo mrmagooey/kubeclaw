@@ -674,7 +674,12 @@ async fn visible_capability_tools(
 
 /// `approval_tools` items that are not `"*"` and name no tool of `listed` (a typo here silently gates nothing).
 pub fn unmatched_approval_items<'a>(row: &'a CapabilityRow, listed: &[crate::capability::McpTool]) -> Vec<&'a str> {
-    row.approval_tools
+    unmatched_items(&row.approval_tools, listed)
+}
+
+/// `unmatched_approval_items` over a bare list (the gateway reads the registry manifest, not a `CapabilityRow`).
+pub fn unmatched_items<'a>(items: &'a [String], listed: &[crate::capability::McpTool]) -> Vec<&'a str> {
+    items
         .iter()
         .map(String::as_str)
         .filter(|i| *i != "*" && !listed.iter().any(|t| t.name == *i))

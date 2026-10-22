@@ -29,7 +29,7 @@ impl CapabilityRow {
     /// Whether a call to this capability's own tool `raw_tool` needs the user's approval (spec 3.2): `"*"` or an exact,
     /// case-sensitive item. Hooks never reach this (they are not model-visible).
     pub fn approval_gated(&self, raw_tool: &str) -> bool {
-        self.approval_tools.iter().any(|i| i == "*" || i == raw_tool)
+        crate::registry::approval_list_gates(&self.approval_tools, raw_tool)
     }
 
     /// The time budget of this capability's `kind` hook: its configured `budget_secs` clamped to 1..=30 s, else 10 s.

@@ -197,6 +197,12 @@ pub struct ToolManifest {
     pub requires_approval: bool,
 }
 
+/// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
+/// The one copy of the predicate (the turn loop's `CapabilityRow` and the workload gateway both call it).
+pub fn approval_list_gates(items: &[String], raw: &str) -> bool {
+    items.iter().any(|i| i == "*" || i == raw)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CapabilityManifest {
     pub name: String,

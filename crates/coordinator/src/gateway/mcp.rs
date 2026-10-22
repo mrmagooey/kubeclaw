@@ -373,20 +373,24 @@ async fn tools_list(
             cap.endpoint,
             identity_for(state, &claims, y)?,
             state.health.epoch(y),
+            cap.approval_tools,
         ));
     }
     let listed = futures::future::join_all(
         dials
             .iter()
-            .map(|(_, endpoint, identity, _)| state.capabilities.list_tools(endpoint, identity)),
+            .map(|(_, endpoint, identity, _, _)| state.capabilities.list_tools(endpoint, identity)),
     )
     .await;
-    for ((y, _, _, epoch), result) in dials.iter().zip(listed) {
+    for ((y, _, _, epoch, approval_tools), result) in dials.iter().zip(listed) {
         state
             .health
             .record_outcome(y, *epoch, Source::Listing, &result);
         match result {
             Ok(tools) => {
+                for item in crate::turn::tools::unmatched_items(approval_tools, &tools) {
+                    tracing::warn!(capability = %y, item = %item, "approval_tools item matches no tool in this listing");
+                }
                 for (qualified, t) in crate::turn::tools::admit_capability_tools(y, tools) {
                     producers.entry(qualified).or_default().push(t);
                 }
@@ -500,6 +504,23 @@ async fn tools_call(
         )
         .await);
     };
+    // No human is present on this path: a tool its capability gates behind /approve is refused before quota, minting or a
+    // dial. The audit row names the tool; if it cannot be written the refusal still stands (fail closed).
+    if kubeclaw_store::registry::approval_list_gates(&cap.approval_tools, raw) {
+        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+            &state.pool,
+            principal.0,
+            &format!("{y}__{raw}"),
+            "workload_call",
+            claims.turn_id.as_deref(),
+            &claims.via,
+        )
+        .await
+        {
+            tracing::error!(error = ?e, capability = ?y, "writing the approval refusal audit row failed; refusing anyway");
+        }
+        return Err(Reason::ApprovalRequired);
+    }
     // Steps 6-9 for target `capability:Y` (`tool_invocation` quota against `sub`).
     admit_target(
         state,

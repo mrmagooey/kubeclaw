@@ -18,6 +18,8 @@ pub enum Reason {
     NotDeclared,
     NotPermitted,
     HookNotCallable,
+    /// The callee tool is covered by its capability's `approval_tools`; no human is present on the gateway.
+    ApprovalRequired,
     WrongKind,
     AnonymousDenied,
     TargetUnknown,
@@ -126,6 +128,11 @@ impl Reason {
                 S::FORBIDDEN,
                 "permission_error",
                 "hook_not_callable: reserved hook names cannot be called",
+            ),
+            Reason::ApprovalRequired => (
+                S::FORBIDDEN,
+                "permission_error",
+                "approval_required: this tool requires user approval and cannot be called by a workload",
             ),
             Reason::WrongKind => (
                 S::FORBIDDEN,
@@ -272,7 +279,7 @@ impl Reason {
             | BodyTooLarge
             | TaskNotRunning => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable | WrongKind | AnonymousDenied | TargetUnknown => "permission_error",
+            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown => "permission_error",
             NotFound | OperationNotConfigured => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
@@ -454,6 +461,7 @@ mod tests {
             (Reason::NotDeclared, S::FORBIDDEN, "permission_error"),
             (Reason::NotPermitted, S::FORBIDDEN, "permission_error"),
             (Reason::HookNotCallable, S::FORBIDDEN, "permission_error"),
+            (Reason::ApprovalRequired, S::FORBIDDEN, "permission_error"),
             (Reason::WrongKind, S::FORBIDDEN, "permission_error"),
             (Reason::AnonymousDenied, S::FORBIDDEN, "permission_error"),
             (Reason::TargetUnknown, S::FORBIDDEN, "permission_error"),
@@ -527,6 +535,20 @@ mod tests {
     fn code_is_the_message_prefix_used_in_audit_rows() {
         assert_eq!(Reason::NotDeclared.code(), "not_declared");
         assert_eq!(Reason::TurnEnded.code(), "turn_ended");
+    }
+
+    #[tokio::test]
+    async fn approval_required_renders_the_exact_message_in_both_envelopes() {
+        const M: &str = "approval_required: this tool requires user approval and cannot be called by a workload";
+        assert_eq!(Reason::ApprovalRequired.code(), "approval_required");
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::ApprovalRequired.render(shape);
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["message"], M);
+            assert_eq!(v["error"]["type"], "permission_error");
+        }
     }
 
     #[test]
@@ -655,6 +677,12 @@ mod tests {
                 S::FORBIDDEN,
                 "permission_error",
                 "hook_not_callable",
+            ),
+            (
+                Reason::ApprovalRequired,
+                S::FORBIDDEN,
+                "permission_error",
+                "approval_required",
             ),
             (
                 Reason::OperationNotConfigured,
@@ -795,12 +823,13 @@ mod tests {
             Reason::ExchangeRateLimited { .. } => 32,
             Reason::TokenReviewUnavailable => 33,
             Reason::CredentialCheckUnavailable => 34,
+            Reason::ApprovalRequired => 35,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..35).collect::<Vec<_>>(),
+            (0..36).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
