@@ -1234,6 +1234,12 @@ struct SeedFixtureArgs {
     /// conflict too, so a re-seed always replaces a previous run's `uses`.
     #[arg(long = "capability-uses")]
     capability_uses: Vec<String>,
+    /// TEST-ONLY. `<capability name>:<tool,tool|*>`, repeatable. Sets
+    /// `capability_manifest.approval_tools` (docs/specs/2026-10-22-v2-tool-approval.md)
+    /// for a capability named in a `--register-capability` entry. Absent = empty.
+    /// Applied on conflict too.
+    #[arg(long = "capability-approval-tools")]
+    capability_approval_tools: Vec<String>,
     /// TEST-ONLY (spec §13 C9). Same, for `tool_manifest.uses` and a
     /// `--register-tool` entry.
     #[arg(long = "tool-uses")]
@@ -1408,6 +1414,47 @@ fn resolve_uses(
         .collect())
 }
 
+/// TEST-ONLY. `<name>:<tool,tool|*>`; items obey the manifest schema (`*` or `[A-Za-z0-9_-]{1,64}`),
+/// no duplicates, at most 64.
+fn parse_approval_tools_override(spec: &str) -> anyhow::Result<(String, Vec<String>)> {
+    let (name, list) = spec
+        .split_once(':')
+        .with_context(|| format!("--capability-approval-tools must be <name>:<tool,tool|*>, got {spec:?}"))?;
+    let items: Vec<String> = list.split(',').map(|i| i.trim().to_string()).collect();
+    anyhow::ensure!(items.len() <= 64, "approval tools for {name:?}: at most 64 items");
+    for (n, i) in items.iter().enumerate() {
+        let ok = i == "*" || ((1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        anyhow::ensure!(ok, "approval tools for {name:?}: bad item {i:?}");
+        anyhow::ensure!(!items[..n].contains(i), "approval tools for {name:?}: duplicate item {i:?}");
+    }
+    Ok((name.to_string(), items))
+}
+
+/// TEST-ONLY. The `approval_tools` to seed per registered capability: the matching override, else empty.
+fn resolve_approval_tools(specs: &[String], registered: &[&str]) -> anyhow::Result<Vec<serde_json::Value>> {
+    let overrides = specs
+        .iter()
+        .map(|s| parse_approval_tools_override(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (name, _) in &overrides {
+        anyhow::ensure!(
+            registered.contains(&name.as_str()),
+            "--capability-approval-tools names {name:?}, which this call did not register"
+        );
+    }
+    Ok(registered
+        .iter()
+        .map(|n| {
+            overrides
+                .iter()
+                .rev()
+                .find(|(o, _)| o == n)
+                .map(|(_, v)| serde_json::json!(v))
+                .unwrap_or_else(|| serde_json::json!([]))
+        })
+        .collect())
+}
+
 struct ParsedTool {
     name: String,
     image: String,
@@ -1558,6 +1605,13 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
         "--capability-uses",
+    )?;
+    let capability_approval_tools = resolve_approval_tools(
+        &args.capability_approval_tools,
+        &register_capabilities
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
     )?;
     let tool_identity_claims = resolve_identity_claims(
         &args.tool_identity_claims,
@@ -1830,16 +1884,17 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // exactly what THIS run's fixture wants to be true, and a prior run's
     // stale hooks list must not silently linger. The same goes for a prior
     // run's `hook_config` (#122 #123), which this flag cannot express: reset.
-    for ((cap, uses), claims) in register_capabilities
+    for (((cap, uses), claims), approval) in register_capabilities
         .iter()
         .zip(&capability_uses)
         .zip(&capability_identity_claims)
+        .zip(&capability_approval_tools)
     {
         sqlx::query(
-            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims) \
-             VALUES ($1, $2, $3, '{}'::text[], $4, $5, $6) \
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims, approval_tools) \
+             VALUES ($1, $2, $3, '{}'::text[], $4, $5, $6, $7) \
              ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks, \
-             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims, hook_config = '{}'::jsonb",
+             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims, approval_tools = EXCLUDED.approval_tools, hook_config = '{}'::jsonb",
         )
         .bind(&cap.name)
         .bind(format!(
@@ -1853,6 +1908,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .bind(uses)
         // TEST-ONLY `--capability-identity-claims`: applied on conflict too.
         .bind(claims)
+        // TEST-ONLY `--capability-approval-tools`: applied on conflict too.
+        .bind(approval)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting capability_manifest '{}'", cap.name))?;
@@ -2081,6 +2138,35 @@ mod tests {
         );
         assert_eq!(got[1], serde_json::json!({"llm": true}));
         assert!(resolve_uses(&specs, &["a"], "--x").is_err());
+    }
+
+    #[test]
+    fn approval_tools_override_parses_valid_specs() {
+        let ok = |s| parse_approval_tools_override(s).unwrap();
+        assert_eq!(ok("echo:echo"), ("echo".into(), vec!["echo".to_string()]));
+        assert_eq!(ok("echo:echo,whoami").1, vec!["echo", "whoami"]);
+        assert_eq!(ok("echo:*").1, vec!["*"]);
+        assert_eq!(ok("echo: a , b").1, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn approval_tools_override_rejects_bad_specs() {
+        for bad in ["echo", "echo:", "echo:a,,b", "echo:kubeclaw/x", "echo:a.b", "echo:a,a", "echo:a b"] {
+            assert!(parse_approval_tools_override(bad).is_err(), "{bad}");
+        }
+        let long = format!("echo:{}", "a".repeat(65));
+        assert!(parse_approval_tools_override(&long).is_err());
+        let many = format!("echo:{}", (0..65).map(|i| format!("t{i}")).collect::<Vec<_>>().join(","));
+        assert!(parse_approval_tools_override(&many).is_err());
+    }
+
+    #[test]
+    fn resolve_approval_tools_defaults_empty_and_rejects_unregistered_names() {
+        let specs = vec!["b:x,y".to_string()];
+        let got = resolve_approval_tools(&specs, &["a", "b"]).unwrap();
+        assert_eq!(got[0], serde_json::json!([]));
+        assert_eq!(got[1], serde_json::json!(["x", "y"]));
+        assert!(resolve_approval_tools(&specs, &["a"]).is_err());
     }
 
     #[test]
