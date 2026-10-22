@@ -504,31 +504,17 @@ async fn tools_call(
         )
         .await);
     };
-    // No human is present on this path: a tool its capability gates behind /approve is refused before quota, minting or a
-    // dial. The audit row names the tool; if it cannot be written the refusal still stands (fail closed).
-    if kubeclaw_store::registry::approval_list_gates(&cap.approval_tools, raw) {
-        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
-            &state.pool,
-            principal.0,
-            &format!("{y}__{raw}"),
-            "workload_call",
-            claims.turn_id.as_deref(),
-            &claims.via,
-        )
-        .await
-        {
-            tracing::error!(error = ?e, capability = ?y, "writing the approval refusal audit row failed; refusing anyway");
-        }
-        return Err(Reason::ApprovalRequired);
-    }
+    // A gated tool is refused inside admit_target_gated, after the policy authorize and before any quota.
+    let gated = kubeclaw_store::registry::approval_list_gates(&cap.approval_tools, raw).then(|| format!("{y}__{raw}"));
     // Steps 6-9 for target `capability:Y` (`tool_invocation` quota against `sub`).
-    admit_target(
+    super::admit_target_gated(
         state,
         &claims,
         principal,
         &channel,
         &Target::Capability(y.to_string()),
         Some(QuotaKind::ToolInvocation),
+        gated.as_deref(),
     )
     .await?;
 

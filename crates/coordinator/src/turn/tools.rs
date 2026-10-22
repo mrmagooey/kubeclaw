@@ -678,7 +678,10 @@ pub fn unmatched_approval_items<'a>(row: &'a CapabilityRow, listed: &[crate::cap
 }
 
 /// `unmatched_approval_items` over a bare list (the gateway reads the registry manifest, not a `CapabilityRow`).
-pub fn unmatched_items<'a>(items: &'a [String], listed: &[crate::capability::McpTool]) -> Vec<&'a str> {
+pub fn unmatched_items<'a>(
+    items: &'a [String],
+    listed: &[crate::capability::McpTool],
+) -> Vec<&'a str> {
     items
         .iter()
         .map(String::as_str)

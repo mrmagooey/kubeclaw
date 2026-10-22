@@ -279,7 +279,11 @@ impl Reason {
             | BodyTooLarge
             | TaskNotRunning => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown => "permission_error",
+            | HookNotCallable
+            | ApprovalRequired
+            | WrongKind
+            | AnonymousDenied
+            | TargetUnknown => "permission_error",
             NotFound | OperationNotConfigured => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
