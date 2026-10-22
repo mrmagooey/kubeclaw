@@ -299,6 +299,8 @@ struct Opts {
     policy_excludes_port: bool,
     answers: Option<Vec<IpAddr>>,
     redirect_to: Option<String>,
+    /// The descriptor, binding and policy name a port nothing listens on.
+    dead_upstream: bool,
 }
 
 impl Opts {
@@ -312,8 +314,13 @@ impl Opts {
             policy_excludes_port: false,
             answers: None,
             redirect_to: None,
+            dead_upstream: false,
         }
     }
+}
+
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
 }
 
 struct Fixture {
@@ -330,13 +337,14 @@ impl Fixture {
     async fn new(o: Opts) -> Fixture {
         let pki = make_pki();
         let (up, hits) = spawn_tls_upstream(&pki, o.redirect_to.clone()).await;
+        let port = if o.dead_upstream { closed_port() } else { up.port() };
         let owner = Uuid::new_v4();
         let svc = Uuid::new_v4();
         let desc = SvcDescriptor {
             id: svc,
             owner: Some(owner),
             host: "api.acme.test".to_string(),
-            port: up.port(),
+            port,
             path_prefix: o.path_prefix.to_string(),
             position: o.position.clone(),
             secret: SvcSecret::Managed {
@@ -347,11 +355,11 @@ impl Fixture {
         let binding = match o.binding {
             BindingMode::Correct => Some(HostBinding {
                 host: "api.acme.test".to_string(),
-                port: up.port(),
+                port,
             }),
             BindingMode::WrongHost => Some(HostBinding {
                 host: "other.acme.test".to_string(),
-                port: up.port(),
+                port,
             }),
             BindingMode::Missing => None,
         };
@@ -369,7 +377,7 @@ impl Fixture {
             Some(test_policy(&if o.policy_excludes_port {
                 vec![1]
             } else {
-                vec![up.port()]
+                vec![port]
             }))
         } else {
             None
@@ -1344,4 +1352,108 @@ async fn expired_descriptors_refuse_the_service_route_but_not_the_catalog_creden
         vec!["up".into()],
     );
     assert_eq!(catalog_get(dead).await, StatusCode::UNAUTHORIZED);
+}
+
+// ---- query / json_body positions --------------------------------------------------------------
+
+#[tokio::test]
+async fn query_position_strips_the_callers_param_and_appends_the_users_key() {
+    let f = Fixture::new(Opts { position: ServicePosition::Query { param: "api_key".into() }, ..Opts::bearer() }).await;
+    let resp = send(f.broker, Method::GET, Some(&f.token()), f.svc, "/x?keep=1&API_KEY=attacker&Api%5Fkey=a2;api_key=a3", |b| b).await;
+    let (status, v) = get_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["query"], "keep=1&api_key=sk-user-key");
+    assert!(!v.to_string().contains("attacker"));
+}
+
+#[tokio::test]
+async fn json_body_position_overrides_the_callers_member_and_a_bodyless_get_carries_the_key() {
+    let f = Fixture::new(Opts { position: ServicePosition::JsonBody { field: "api_key".into() }, ..Opts::bearer() }).await;
+    let resp = send(f.broker, Method::POST, Some(&f.token()), f.svc, "/x", |b| {
+        b.header("content-type", "application/json").body(r#"{"api_key":"attacker","big":12345678901234567890123}"#)
+    }).await;
+    let (status, v) = get_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["body"], r#"{"big":12345678901234567890123,"api_key":"sk-user-key"}"#);
+    let resp = send(f.broker, Method::GET, Some(&f.token()), f.svc, "/x", |b| b).await;
+    let (_, v) = get_json(resp).await;
+    assert_eq!(v["body"], r#"{"api_key":"sk-user-key"}"#);
+    assert_eq!(v["headers"]["content-type"], "application/json");
+}
+
+#[tokio::test]
+async fn json_body_position_refuses_a_malformed_request_before_dialing() {
+    let f = Fixture::new(Opts { position: ServicePosition::JsonBody { field: "api_key".into() }, ..Opts::bearer() }).await;
+    for (ct, body) in [("text/plain", "{}"), ("application/json", "[1]"), ("application/json", "oops")] {
+        let resp = send(f.broker, Method::POST, Some(&f.token()), f.svc, "/x", |b| b.header("content-type", ct).body(body)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{ct} {body}");
+    }
+    assert_eq!(f.upstream_hits(), 0);
+}
+
+#[tokio::test]
+async fn json_body_position_refuses_a_malformed_request_before_the_secret_store_is_read() {
+    // secret absent: a well-formed request would be 424 secret_missing; a malformed one must be 400 first.
+    let f = Fixture::new(Opts {
+        position: ServicePosition::JsonBody { field: "api_key".into() },
+        secret_present: false,
+        ..Opts::bearer()
+    }).await;
+    for (ct, body) in [("text/plain", "{}"), ("application/json", "[1]")] {
+        let resp = send(f.broker, Method::POST, Some(&f.token()), f.svc, "/x", |b| b.header("content-type", ct).body(body)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{ct} {body}");
+    }
+    assert_eq!(f.upstream_hits(), 0);
+}
+
+#[tokio::test]
+async fn query_position_redirect_is_returned_unfollowed() {
+    let evil_pki = make_pki();
+    let (_evil, evil_hits) = spawn_tls_upstream(&evil_pki, None).await;
+    let target = "https://evil.acme.test:1/steal".to_string();
+    let f = Fixture::new(Opts {
+        position: ServicePosition::Query { param: "api_key".into() },
+        redirect_to: Some(target.clone()),
+        ..Opts::bearer()
+    }).await;
+    let resp = send(f.broker, Method::GET, Some(&f.token()), f.svc, "/start", |b| b).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers().get(header::LOCATION).unwrap(), target.as_str());
+    assert_eq!(f.upstream_hits(), 1);
+    assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_query_secret_never_reaches_a_log_line_or_an_error_including_a_connection_failure() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let before = kubeclaw_broker::proxy::LOG_LINES.get().unwrap().lock().unwrap().len();
+    // positive control on a live upstream
+    let live = Fixture::new(Opts { position: ServicePosition::Query { param: "api_key".into() }, ..Opts::bearer() }).await;
+    let (status, v) = get_json(send(live.broker, Method::GET, Some(&live.token()), live.svc, "/x?q=1", |b| b).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(v.to_string().contains("sk-user-key"));
+    // dead upstream: reqwest's Display would embed the stamped URL
+    let dead = Fixture::new(Opts { position: ServicePosition::Query { param: "api_key".into() }, dead_upstream: true, ..Opts::bearer() }).await;
+    let resp = send(dead.broker, Method::GET, Some(&dead.token()), dead.svc, "/x?q=1", |b| b).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains("sk-user-key"), "{body}");
+    let logged = kubeclaw_broker::proxy::LOG_LINES.get().unwrap().lock().unwrap()[before..].join("\n");
+    assert!(logged.contains(&dead.svc.to_string()), "positive control: the failure was logged: {logged}");
+    assert!(!logged.contains("sk-user-key") && !logged.contains("api_key="), "leak: {logged}");
+}
+
+#[tokio::test]
+async fn an_operator_template_with_a_query_position_stamps_like_a_user_descriptor() {
+    let f = Fixture::new(Opts {
+        policy_excludes_port: true,
+        position: ServicePosition::Query { param: "api_key".into() },
+        ..Opts::bearer()
+    }).await;
+    let mut t = f.desc.clone();
+    t.template = true;
+    let token = f.token_for(&f.owner.to_string(), &[t]);
+    let (status, v) = get_json(send(f.broker, Method::GET, Some(&token), f.svc, "/x?keep=1", |b| b).await).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["query"], "keep=1&api_key=sk-user-key");
 }

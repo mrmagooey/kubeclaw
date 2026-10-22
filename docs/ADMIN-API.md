@@ -588,7 +588,7 @@ Grant `admin:services`, read. List of services. Filters: `user=<username>` or `o
 
 ### POST /admin/services
 
-Grant `admin:services`, admin. Body `{"name": "...", "url": "https://...", "auth": "bearer|header:<Name>|basic:<user>|body:<field>",
+Grant `admin:services`, admin. Body `{"name": "...", "url": "https://...", "auth": "bearer|header:<Name>|basic:<user>|body:<field>|query:<param>|json:<field>",
 "secret": "<shared secret name>", "per_user": false}`. Creates an operator service, active at once. The URL must be
 https with a DNS host. `201` with the service; `400` for a bad URL, `auth` or an unknown secret; `409` for a
 duplicate name.

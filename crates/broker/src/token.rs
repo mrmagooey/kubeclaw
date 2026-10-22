@@ -111,6 +111,10 @@ pub enum ServicePosition {
     Header { name: String },
     Basic { username: String },
     Body { field: String },
+    /// Query parameter `param` set to the secret; the caller's pairs for it (any spelling) are removed.
+    Query { param: String },
+    /// Top-level JSON member `field` set to the secret; the caller's members of that name are removed.
+    JsonBody { field: String },
 }
 
 /// Where the secret behind a descriptor lives. `Managed` secrets are addressed by the broker from the descriptor's

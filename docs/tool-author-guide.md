@@ -269,8 +269,15 @@ a static catalog credential and passes through unchanged.
 
 **What your tool does.** Send the request to `$KUBECLAW_SERVICE_URL<path>` with the capability header and nothing else secret. The
 broker removes any `Host`, `Authorization`, hop-by-hop and position header you send, stamps the stored key in the service's
-position, builds `https://<host>:<port><path_prefix>/<rest>` itself, passes the query through, never follows a redirect (you get
+position, builds `https://<host>:<port><path_prefix>/<rest>` itself, passes the query through (except the credential parameter of a `query:<param>` service, which the broker strips and re-appends), never follows a redirect (you get
 the 3xx) and answers with the upstream's response. You cannot choose the destination: it is fixed when the service is created.
+
+The operator picks where the key goes with `--auth`: `bearer`, `header:<Name>`, `basic:<username>`, `body:<field>`,
+`query:<param>` or `json:<field>`. A key placed with `query:<param>` is part of the URL the upstream receives, and an upstream can
+echo the URL back (a `Location` header or an error body). The key can come back in responses; a tool must not log or show a
+response field that may carry the URL. Because the broker never follows redirects, the key is not forwarded to another host, but the
+3xx is returned to you as is. With `json:<field>` the broker sets that top-level member of your JSON object body (an empty body
+counts as `{}`).
 `reference/tool-http-request` also shows the habits that matter: do not follow redirects, bound the response you read, and refuse
 `.`/`..` path segments in the model's `path`.
 

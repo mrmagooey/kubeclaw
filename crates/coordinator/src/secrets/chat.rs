@@ -270,6 +270,14 @@ pub(crate) fn describe_position(p: &ServicePosition) -> String {
             "the `{}` field of the request body",
             render_field(field, valid_body_field)
         ),
+        ServicePosition::Query { param } => format!(
+            "the `{}` query parameter of the request URL",
+            render_field(param, valid_body_field)
+        ),
+        ServicePosition::JsonBody { field } => format!(
+            "the `{}` field of the JSON request body",
+            render_field(field, valid_body_field)
+        ),
     }
 }
 
@@ -1165,6 +1173,16 @@ mod tests {
             field: "api_key".into()
         })
         .contains("`api_key`"));
+        assert_eq!(
+            describe_position(&ServicePosition::Query { param: "api_key".into() }),
+            "the `api_key` query parameter of the request URL"
+        );
+        assert_eq!(
+            describe_position(&ServicePosition::JsonBody { field: "api_key".into() }),
+            "the `api_key` field of the JSON request body"
+        );
+        // an unrenderable name (markup) is replaced, never echoed
+        assert!(!describe_position(&ServicePosition::Query { param: "a`**b".into() }).contains("**"));
     }
 
     #[test]

@@ -429,15 +429,17 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     };
 
     // Credential stamping -- reuses proxy_handler's stamp_credential
-    // unmodified. A WS handshake has no body; the Header position (the
-    // only one W5 allows for a websocket entry) never touches it anyway.
+    // A WS handshake has no body; the positions W5 allows for a websocket entry (header, named header, query)
+    // never touch it.
     let mut out_headers = strip_inbound_auth_headers(&headers);
+    let mut query: Option<String> = uri.query().map(str::to_owned);
     if let Some(secret_ref) = &entry.credential_ref {
         let mut empty_body = axum::body::Bytes::new();
         if let Err(resp) = stamp_credential(
             entry,
             secret_ref,
             &*state.secrets,
+            &mut query,
             &mut empty_body,
             &mut out_headers,
         )
@@ -527,7 +529,7 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     });
 
     let mut path_and_query = upstream_path.clone();
-    if let Some(q) = uri.query() {
+    if let Some(q) = query.as_deref() {
         path_and_query.push('?');
         path_and_query.push_str(q);
     }

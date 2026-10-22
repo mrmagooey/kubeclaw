@@ -99,6 +99,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Gate-6 comment above `tokio-rustls`).
 kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls"] }
 k8s-openapi = { version = "0.23", features = ["latest"] }
+futures-util = "0.3"
 
 [features]
 # D3 W16: gates the ONE constructor
@@ -137,5 +138,3 @@ kubeclaw-broker = { path = ".", features = ["test-support"] }
 # Task 3: real-Vault integration tests (tests/vault_dev.rs) use the shared Vault dev-server
 # fixture in test-support (the only crate allowed to start containers). Needs a local Docker daemon.
 kubeclaw-test-support = { path = "../test-support" }
-# Task 3 fix round: join_all / stream::iter in tests/vault_mock.rs (already in Cargo.lock).
-futures-util = "0.3"

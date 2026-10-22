@@ -42,6 +42,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
+use crate::position;
 use crate::secrets::{SecretError, SecretLocator, StoredSecret, CODE_SECRET_STORE_UNAVAILABLE};
 use crate::token::{Claims, KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
@@ -646,15 +647,15 @@ pub(crate) fn verify_capability_token(
 // `Err` only on an already-rare failure path (secret store down, malformed
 // request body, unencodable header) -- not worth the extra indirection.
 //
-// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this unmodified for
-// its own (always-empty-body) credential stamping -- see that function's
-// own doc comment for why the `Body`/`Basic` branches here are harmless
-// even though a WS handshake has no meaningful body to stamp into.
+// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this for its own (always-empty-body) credential stamping; a
+// websocket entry is limited at catalog load to header, named header and query, so the body positions never run there.
+// `query` is the caller's raw query on entry and the query to send upstream on exit.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn stamp_credential(
     entry: &CatalogEntry,
     secret_ref: &SecretRef,
     secrets: &dyn SecretStore,
+    query: &mut Option<String>,
     body: &mut Bytes,
     out_headers: &mut HeaderMap,
 ) -> Result<(), Response> {
@@ -744,8 +745,48 @@ pub(crate) async fn stamp_credential(
                 })?;
             out_headers.insert(header::AUTHORIZATION, value);
         }
+        CredentialPosition::NamedHeader { name } => {
+            let secret = read_static_secret(secrets, secret_ref)
+                .await
+                .map_err(|e| secret_error_response(&entry.id, &e))?;
+            position::put_header(out_headers, name, secret.value.as_str()).map_err(|why| {
+                opaque_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("entry '{}': {why}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+        }
+        CredentialPosition::Query { param } => {
+            let secret = read_static_secret(secrets, secret_ref)
+                .await
+                .map_err(|e| secret_error_response(&entry.id, &e))?;
+            *query = Some(position::stamp_query(
+                query.as_deref(),
+                param,
+                secret.value.as_str(),
+            ));
+        }
+        CredentialPosition::JsonBody { field } => {
+            // Refuse a malformed request before the secret store is read (same discipline as `basic`).
+            position::check_json_request(out_headers, body)
+                .map_err(|why| json_refusal(&entry.id, why))?;
+            let secret = read_static_secret(secrets, secret_ref)
+                .await
+                .map_err(|e| secret_error_response(&entry.id, &e))?;
+            position::stamp_json_body(field, secret.value.as_str(), body, out_headers)
+                .map_err(|why| json_refusal(&entry.id, why))?;
+        }
     }
     Ok(())
+}
+
+fn json_refusal(entry_id: &str, why: position::JsonStampError) -> Response {
+    opaque_error(
+        StatusCode::BAD_REQUEST,
+        format!("entry '{entry_id}': {}", why.0),
+        "request malformed",
+    )
 }
 
 /// I10: the one response a `Host` destination's internal-range denial ever
@@ -870,7 +911,9 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
     }
     // Stream, don't buffer: this is what makes an SSE/streaming LLM response usable through the broker.
     builder
-        .body(Body::from_stream(resp.bytes_stream()))
+        .body(Body::from_stream(
+            futures_util::TryStreamExt::map_err(resp.bytes_stream(), |e| e.without_url()),
+        ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -1071,6 +1114,7 @@ async fn proxy_handler(
         }
     }
 
+    let mut query: Option<String> = uri.query().map(str::to_owned);
     if let Some(secret_ref) = &entry.credential_ref {
         // All of this block's failure branches funnel through this single
         // `Err(Response)` exit below, rather than each `return`ing directly
@@ -1082,6 +1126,7 @@ async fn proxy_handler(
             entry,
             secret_ref,
             &*state.secrets,
+            &mut query,
             &mut body,
             &mut out_headers,
         )
@@ -1115,7 +1160,7 @@ async fn proxy_handler(
     // own log line), and a resolver/literal-IP denial gets exactly one
     // line, "denied", never preceded by a spurious "allowed".
 
-    // Reattach the query string (if any) verbatim. Routing and the
+    // Reattach the query string (if any): the caller's verbatim unless a `query` position stamped it. Routing and the
     // traversal check above both operate on `uri.path()`/`upstream_path`
     // only, never on the query — a `..` inside a query string can't smuggle
     // past the segment check because it never becomes part of `upstream_path`,
@@ -1125,7 +1170,7 @@ async fn proxy_handler(
         "{}://{}:{}{}",
         entry.scheme, dial_host, dial_port, upstream_path
     );
-    if let Some(query) = uri.query() {
+    if let Some(query) = query.as_deref() {
         upstream_url.push('?');
         upstream_url.push_str(query);
     }
@@ -1194,7 +1239,12 @@ async fn proxy_handler(
             } else {
                 opaque_error(
                     StatusCode::BAD_GATEWAY,
-                    format!("upstream request to entry '{}' failed: {e}", entry.id),
+                    // reqwest's Display embeds the full URL, query (and so a query-position secret) included.
+                    format!(
+                        "upstream request to entry '{}' failed: {}",
+                        entry.id,
+                        e.without_url()
+                    ),
                     "upstream request failed",
                 )
             }

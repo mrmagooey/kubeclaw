@@ -1230,6 +1230,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "form_urlencoded",
+ "futures-util",
  "hmac",
  "http-body-util",
  "hyper",

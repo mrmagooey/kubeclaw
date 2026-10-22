@@ -289,6 +289,8 @@ pub(crate) fn validate_position(p: &ServicePosition) -> Result<(), DescriptorRef
                 && !username.chars().any(char::is_control)
         }
         ServicePosition::Body { field } => !field.is_empty() && field.len() <= 128,
+        ServicePosition::Query { param } => crate::position::valid_name(param),
+        ServicePosition::JsonBody { field } => crate::position::valid_name(field),
     };
     if ok {
         Ok(())
@@ -405,29 +407,34 @@ fn sensitive_value(s: &str) -> Result<HeaderValue, &'static str> {
 /// value for the stamped header/field has already been or is removed here
 /// (`Authorization` and `Host` were stripped by
 /// `strip_inbound_auth_headers` before this runs).
+/// Why stamping failed: `Secret` is a server-side fault (the secret cannot be placed), `Malformed` is the caller's request.
+#[derive(Debug)]
+pub(crate) enum StampError {
+    Secret(&'static str),
+    Malformed(&'static str),
+}
+
 pub(crate) fn stamp_dynamic(
     position: &ServicePosition,
     secret: &str,
+    query: &mut Option<String>,
     body: &mut Bytes,
     headers: &mut HeaderMap,
-) -> Result<(), &'static str> {
+) -> Result<(), StampError> {
     match position {
         ServicePosition::Bearer => {
             let v = Zeroizing::new(format!("Bearer {secret}"));
-            headers.insert(header::AUTHORIZATION, sensitive_value(&v)?);
+            headers.insert(header::AUTHORIZATION, sensitive_value(&v).map_err(StampError::Secret)?);
         }
         ServicePosition::Header { name } => {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| "descriptor header name is invalid")?;
-            headers.remove(&name);
-            headers.insert(name, sensitive_value(secret)?);
+            crate::position::put_header(headers, name, secret).map_err(StampError::Secret)?;
         }
         ServicePosition::Basic { username } => {
             let raw = Zeroizing::new(format!("{username}:{secret}"));
             let encoded =
                 Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()));
             let v = Zeroizing::new(format!("Basic {}", encoded.as_str()));
-            headers.insert(header::AUTHORIZATION, sensitive_value(&v)?);
+            headers.insert(header::AUTHORIZATION, sensitive_value(&v).map_err(StampError::Secret)?);
         }
         ServicePosition::Body { field } => {
             // Discard any caller-supplied value for the field, then insert the
@@ -442,6 +449,12 @@ pub(crate) fn stamp_dynamic(
                 .finish();
             *body = Bytes::from(encoded);
             headers.remove(header::CONTENT_LENGTH);
+        }
+        ServicePosition::Query { param } => {
+            *query = Some(crate::position::stamp_query(query.as_deref(), param, secret));
+        }
+        ServicePosition::JsonBody { field } => {
+            crate::position::stamp_json_body(field, secret, body, headers).map_err(|e| StampError::Malformed(e.0))?;
         }
     }
     Ok(())
@@ -827,7 +840,7 @@ pub(crate) async fn handle(
         url.push('?');
         url.push_str(query);
     }
-    let parsed = match reqwest::Url::parse(&url) {
+    let mut parsed = match reqwest::Url::parse(&url) {
         Ok(u) => u,
         Err(e) => {
             audit(&claims, svc_id, desc.owner, &dest, "denied");
@@ -849,6 +862,22 @@ pub(crate) async fn handle(
             StatusCode::FORBIDDEN,
             CODE_DESTINATION_DENIED,
             format!("dynamic service {svc_id}: parsed upstream URL does not match the descriptor"),
+        );
+    }
+
+    let mut out_headers = strip_inbound_auth_headers(&headers);
+    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
+        out_headers.remove(&name);
+    }
+    // Refuse a malformed json_body request before the secret store is read (same discipline as the static path).
+    if matches!(desc.position, ServicePosition::JsonBody { .. })
+        && crate::position::check_json_request(&out_headers, &body).is_err()
+    {
+        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        return opaque_error(
+            StatusCode::BAD_REQUEST,
+            format!("dynamic service {svc_id}: request body is not a JSON object"),
+            "request malformed",
         );
     }
 
@@ -891,19 +920,25 @@ pub(crate) async fn handle(
         );
     }
 
-    let mut out_headers = strip_inbound_auth_headers(&headers);
-    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
-        out_headers.remove(&name);
-    }
-    if let Err(why) = stamp_dynamic(&desc.position, &stored.value, &mut body, &mut out_headers) {
+    let mut query: Option<String> = uri.query().map(str::to_owned);
+    if let Err(e) = stamp_dynamic(&desc.position, &stored.value, &mut query, &mut body, &mut out_headers) {
         audit(&claims, svc_id, desc.owner, &dest, "denied");
-        return opaque_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("dynamic service {svc_id}: {why}"),
-            "secret unavailable",
-        );
+        return match e {
+            StampError::Secret(why) => opaque_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("dynamic service {svc_id}: {why}"),
+                "secret unavailable",
+            ),
+            StampError::Malformed(why) => opaque_error(
+                StatusCode::BAD_REQUEST,
+                format!("dynamic service {svc_id}: {why}"),
+                "request malformed",
+            ),
+        };
     }
     drop(stored);
+    // The query is part of the URL the upstream sees: use the stamped one. Setting it cannot move the authority checked above.
+    parsed.set_query(query.as_deref());
 
     let upstream_req = dynamic
         .client
@@ -938,7 +973,7 @@ pub(crate) async fn handle(
         }
         Err(e) => opaque_error(
             StatusCode::BAD_GATEWAY,
-            format!("dynamic service {svc_id}: upstream request failed: {e}"),
+            format!("dynamic service {svc_id}: upstream request failed: {}", e.without_url()),
             "upstream request failed",
         ),
     }
@@ -1616,7 +1651,7 @@ mod tests {
     fn stamp_bearer_replaces_client_authorization_and_marks_it_sensitive() {
         let mut headers = hdrs(&[("authorization", "Bearer attacker")]);
         let mut body = Bytes::new();
-        stamp_dynamic(&ServicePosition::Bearer, "sk-1", &mut body, &mut headers).unwrap();
+        stamp_dynamic(&ServicePosition::Bearer, "sk-1", &mut None, &mut body, &mut headers).unwrap();
         let v = headers.get("authorization").unwrap();
         assert_eq!(v, "Bearer sk-1");
         assert!(v.is_sensitive());
@@ -1634,6 +1669,7 @@ mod tests {
                 name: "X-Api-Key".to_string(),
             },
             "sk-2",
+            &mut None,
             &mut body,
             &mut headers,
         )
@@ -1653,6 +1689,7 @@ mod tests {
                 username: "alice".to_string(),
             },
             "sk-3",
+            &mut None,
             &mut body,
             &mut headers,
         )
@@ -1678,6 +1715,7 @@ mod tests {
                 field: "api_key".to_string(),
             },
             "sk 4&",
+            &mut None,
             &mut body,
             &mut headers,
         )
@@ -1696,11 +1734,56 @@ mod tests {
         assert!(stamp_dynamic(
             &ServicePosition::Bearer,
             "line1\nline2",
+            &mut None,
             &mut body,
             &mut headers
         )
         .is_err());
         assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn stamp_query_strips_the_callers_param_in_every_spelling_and_appends_the_secret() {
+        let mut q = Some("keep=1&API_KEY=x&api%5Fkey=y;api_key=z".to_string());
+        let mut body = Bytes::new();
+        let mut headers = HeaderMap::new();
+        stamp_dynamic(&ServicePosition::Query { param: "api_key".into() }, "sk 5&", &mut q, &mut body, &mut headers).unwrap();
+        assert_eq!(q.as_deref(), Some("keep=1&api_key=sk+5%26"));
+        assert!(body.is_empty() && headers.is_empty());
+    }
+
+    #[test]
+    fn stamp_query_with_no_caller_query() {
+        let mut q = None;
+        stamp_dynamic(&ServicePosition::Query { param: "k".into() }, "v", &mut q, &mut Bytes::new(), &mut HeaderMap::new()).unwrap();
+        assert_eq!(q.as_deref(), Some("k=v"));
+    }
+
+    #[test]
+    fn stamp_json_body_rewrites_the_object_and_refuses_a_bad_request_as_malformed() {
+        let mut headers = hdrs(&[("content-length", "30"), ("content-type", "application/json")]);
+        let mut body = Bytes::from_static(br#"{"api_key":"attacker","n":1.0}"#);
+        stamp_dynamic(&ServicePosition::JsonBody { field: "api_key".into() }, "sk-6", &mut None, &mut body, &mut headers).unwrap();
+        assert_eq!(&body[..], br#"{"n":1.0,"api_key":"sk-6"}"#);
+        assert!(headers.get("content-length").is_none());
+        for (ct, b) in [("text/plain", "{}"), ("application/json", "[]")] {
+            let mut h = hdrs(&[("content-type", ct)]);
+            let mut body = Bytes::from(b);
+            let e = stamp_dynamic(&ServicePosition::JsonBody { field: "f".into() }, "s", &mut None, &mut body, &mut h).unwrap_err();
+            assert!(matches!(e, StampError::Malformed(_)), "{ct} {b}");
+        }
+    }
+
+    #[test]
+    fn position_validation_covers_query_and_json_names() {
+        for ok in ["a", "api.key-1_x"] {
+            assert_eq!(validate_position(&ServicePosition::Query { param: ok.into() }), Ok(()));
+            assert_eq!(validate_position(&ServicePosition::JsonBody { field: ok.into() }), Ok(()));
+        }
+        for bad in ["", "a b", "a=b", &"a".repeat(65)] {
+            assert!(validate_position(&ServicePosition::Query { param: bad.into() }).is_err(), "{bad:?}");
+            assert!(validate_position(&ServicePosition::JsonBody { field: bad.into() }).is_err(), "{bad:?}");
+        }
     }
 
     // ---- paths ---------------------------------------------------------------
