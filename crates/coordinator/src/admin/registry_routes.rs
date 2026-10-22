@@ -67,7 +67,7 @@ fn log_identity_claims_widening(
     }
 }
 
-/// Spec §4.4: one `info` audit line when a PUT newly turns on `include_text` (the capability starts receiving turn text).
+/// Spec §4.4: one `info` audit line when a PUT newly turns on `include_text` for a turn hook (the capability starts receiving turn text).
 fn log_include_text_widening(
     principal: &PrincipalId,
     kind: &str,
@@ -75,9 +75,9 @@ fn log_include_text_widening(
     old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
     new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
 ) {
-    if validation::widened_include_text(old, new) {
+    for hook in validation::widened_include_text(old, new) {
         tracing::info!(
-            admin = %principal.0, kind, name = %name,
+            admin = %principal.0, kind, name = %name, hook = hook.dotted(),
             "admin registry hook include_text widened"
         );
     }

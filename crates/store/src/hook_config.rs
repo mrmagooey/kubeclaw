@@ -143,9 +143,10 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
     Duration::from_secs(secs)
 }
 
-/// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre` honours it, and only an explicit `true`.
+/// Whether `kind`'s hook opted in to receiving the turn's text: only `on_turn_pre` and `on_turn_post` honour it (each
+/// from its own entry), and only an explicit `true`.
 pub fn include_text_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
-    kind == HookKind::OnTurnPre
+    matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnPost)
         && entry_for(config, kind).and_then(|c| c.include_text) == Some(true)
 }
 
@@ -235,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn include_text_is_on_only_for_an_explicit_true_on_on_turn_pre() {
+    fn include_text_is_on_only_for_an_explicit_true_on_the_turn_hooks() {
         for spelling in ["kubeclaw.on_turn_pre", "kubeclaw/on_turn_pre"] {
             let c = cfg(json!({ spelling: {"include_text": true} }));
             assert!(include_text_for(&c, HookKind::OnTurnPre), "{spelling}");
@@ -247,10 +248,30 @@ mod tests {
             &cfg(json!({"kubeclaw.on_turn_pre": {}})),
             HookKind::OnTurnPre
         ));
-        // Seeded on another kind: never honoured.
+        // Each turn hook reads only its own entry.
         let c = cfg(json!({"kubeclaw.on_turn_post": {"include_text": true}}));
-        assert!(!include_text_for(&c, HookKind::OnTurnPost));
+        assert!(include_text_for(&c, HookKind::OnTurnPost));
         assert!(!include_text_for(&c, HookKind::OnTurnPre));
+        let c = cfg(json!({"kubeclaw.on_turn_pre": {"include_text": true}}));
+        assert!(include_text_for(&c, HookKind::OnTurnPre));
+        assert!(!include_text_for(&c, HookKind::OnTurnPost));
+        // Seeded on a kind that does not honour it: never.
+        let c = cfg(json!({"kubeclaw.on_attachment": {"include_text": true}}));
+        assert!(!include_text_for(&c, HookKind::OnAttachment));
+    }
+
+    #[test]
+    fn on_turn_post_include_text_follows_the_same_rules() {
+        for spelling in ["kubeclaw.on_turn_post", "kubeclaw/on_turn_post"] {
+            let c = cfg(json!({ spelling: {"include_text": true} }));
+            assert!(include_text_for(&c, HookKind::OnTurnPost), "{spelling}");
+            let c = cfg(json!({ spelling: {"include_text": false} }));
+            assert!(!include_text_for(&c, HookKind::OnTurnPost), "{spelling}");
+        }
+        assert!(!include_text_for(&cfg(json!({})), HookKind::OnTurnPost));
+        let c = cfg(json!({"kubeclaw.on_turn_post": {"include_text": "yes", "budget_secs": 5}}));
+        assert!(!include_text_for(&c, HookKind::OnTurnPost));
+        assert_eq!(budget_for(&c, HookKind::OnTurnPost), Duration::from_secs(5));
     }
 
     #[test]

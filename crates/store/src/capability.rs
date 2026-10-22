@@ -35,7 +35,7 @@ impl CapabilityRow {
         crate::hook_config::mime_filter_for(&self.hook_config, kind)
     }
 
-    /// Whether this capability's `kind` hook opted in to receiving the turn's text (`include_text`; only `on_turn_pre`).
+    /// Whether this capability's `kind` hook opted in to receiving the turn's text (`include_text`; `on_turn_pre` and `on_turn_post`).
     pub fn hook_include_text(&self, hook: crate::hook_names::HookKind) -> bool {
         crate::hook_config::include_text_for(&self.hook_config, hook)
     }

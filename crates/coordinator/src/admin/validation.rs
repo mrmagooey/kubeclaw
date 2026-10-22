@@ -209,16 +209,18 @@ pub fn widened_identity_claims(
     added
 }
 
-/// Spec §4.4: true when `new` turns `include_text` on for `on_turn_pre` where `old` had it off or absent (a new
-/// capability has no `old`). Disclosure only widens; turning it off or leaving it on is not an event.
+/// Spec §4.4: the turn hooks (pre, then post) for which `new` turns `include_text` on where `old` had it off or absent
+/// (a new capability has no `old`). Disclosure only widens; turning it off or leaving it on is not an event.
 pub fn widened_include_text(
     old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
     new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
-) -> bool {
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
     use kubeclaw_store::hook_config::include_text_for;
     use kubeclaw_store::hook_names::HookKind;
-    include_text_for(new, HookKind::OnTurnPre)
-        && !old.is_some_and(|o| include_text_for(o, HookKind::OnTurnPre))
+    [HookKind::OnTurnPre, HookKind::OnTurnPost]
+        .into_iter()
+        .filter(|&k| include_text_for(new, k) && !old.is_some_and(|o| include_text_for(o, k)))
+        .collect()
 }
 
 /// Spec §4.6: non-fatal warnings returned in the put response body.
@@ -651,10 +653,11 @@ pub fn hook_config_errors(
                 ));
             }
         }
-        if c.include_text.is_some() && kind != HookKind::OnTurnPre {
+        if c.include_text.is_some() && !matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnPost) {
             errs.push(format!(
-                "hook_config include_text is only allowed on {}, not {}",
+                "hook_config include_text is only allowed on {} and {}, not {}",
                 HookKind::OnTurnPre.dotted(),
+                HookKind::OnTurnPost.dotted(),
                 kind.dotted()
             ));
         }
@@ -708,21 +711,25 @@ mod tests {
     }
 
     #[test]
-    fn include_text_is_only_allowed_on_on_turn_pre() {
+    fn include_text_is_only_allowed_on_the_turn_hooks() {
         let all = hooks(&[
             "kubeclaw.on_turn_pre",
             "kubeclaw/on_turn_post",
             "kubeclaw.on_attachment",
             "kubeclaw.on_principal_erased",
         ]);
-        for key in ["kubeclaw.on_turn_pre", "kubeclaw/on_turn_pre"] {
+        for key in [
+            "kubeclaw.on_turn_pre",
+            "kubeclaw/on_turn_pre",
+            "kubeclaw.on_turn_post",
+            "kubeclaw/on_turn_post",
+        ] {
             let h = hooks(&[key]);
             let c = hc(serde_json::json!({ key: {"include_text": true} }));
             assert_eq!(hook_config_errors(&h, &c), Vec::<String>::new(), "{key}");
         }
         for (key, dotted) in [
             ("kubeclaw.on_attachment", "kubeclaw.on_attachment"),
-            ("kubeclaw/on_turn_post", "kubeclaw.on_turn_post"),
             (
                 "kubeclaw.on_principal_erased",
                 "kubeclaw.on_principal_erased",
@@ -732,7 +739,7 @@ mod tests {
             assert_eq!(
                 hook_config_errors(&all, &c),
                 vec![format!(
-                    "hook_config include_text is only allowed on kubeclaw.on_turn_pre, not {dotted}"
+                    "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, not {dotted}"
                 )],
                 "{key}"
             );
@@ -746,15 +753,26 @@ mod tests {
         let off = hc(serde_json::json!({"kubeclaw.on_turn_pre": {"include_text": false}}));
         let bare = hc(serde_json::json!({"kubeclaw.on_turn_pre": {}}));
         let none = hc(serde_json::json!({}));
-        assert!(widened_include_text(None, &on)); // new capability
-        assert!(widened_include_text(Some(&none), &on));
-        assert!(widened_include_text(Some(&bare), &on));
-        assert!(widened_include_text(Some(&off), &on));
-        assert!(!widened_include_text(Some(&on), &on));
-        assert!(!widened_include_text(Some(&on), &on_slash)); // respelled, still on
-        assert!(!widened_include_text(Some(&on), &off));
-        assert!(!widened_include_text(None, &off));
-        assert!(!widened_include_text(None, &none));
+        use kubeclaw_store::hook_names::HookKind::{OnTurnPost as Post, OnTurnPre as Pre};
+        assert_eq!(widened_include_text(None, &on), vec![Pre]); // new capability
+        assert_eq!(widened_include_text(Some(&none), &on), vec![Pre]);
+        assert_eq!(widened_include_text(Some(&bare), &on), vec![Pre]);
+        assert_eq!(widened_include_text(Some(&off), &on), vec![Pre]);
+        assert!(widened_include_text(Some(&on), &on).is_empty());
+        assert!(widened_include_text(Some(&on), &on_slash).is_empty()); // respelled, still on
+        assert!(widened_include_text(Some(&on), &off).is_empty());
+        assert!(widened_include_text(None, &off).is_empty());
+        assert!(widened_include_text(None, &none).is_empty());
+        let post = hc(serde_json::json!({"kubeclaw.on_turn_post": {"include_text": true}}));
+        let both = hc(serde_json::json!({
+            "kubeclaw.on_turn_pre": {"include_text": true},
+            "kubeclaw/on_turn_post": {"include_text": true}
+        }));
+        assert_eq!(widened_include_text(None, &post), vec![Post]);
+        assert_eq!(widened_include_text(None, &both), vec![Pre, Post]);
+        assert_eq!(widened_include_text(Some(&on), &both), vec![Post]); // only post newly on
+        assert_eq!(widened_include_text(Some(&post), &both), vec![Pre]);
+        assert!(widened_include_text(Some(&both), &both).is_empty());
     }
 
     #[test]
