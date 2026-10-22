@@ -25,7 +25,13 @@ pub fn sample_turn_pre_arguments() -> Value {
     json!({"turn_kind": "inbound", "first_turn": true, "text": "What is the refund policy?"})
 }
 
-/// Either spelling of the attachment hook (with [`is_turn_pre_hook`], the only values `--hook` accepts).
+/// The `arguments` of the C17 `tools/call` for an `on_turn_post` hook (an opted-in capability's view: `text` and `reply`).
+pub fn sample_turn_post_arguments() -> Value {
+    json!({"turn_kind": "inbound", "outcome": "completed", "text": "What is the refund policy?",
+           "reply": "Refunds are available within 30 days."})
+}
+
+/// Either spelling of the attachment hook (with the turn-pre and turn-post checks, the only values `--hook` accepts).
 pub fn is_attachment_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_attachment" | "kubeclaw.on_attachment")
 }
@@ -33,6 +39,11 @@ pub fn is_attachment_hook(name: &str) -> bool {
 /// Either spelling of the turn-pre hook.
 pub fn is_turn_pre_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_turn_pre" | "kubeclaw.on_turn_pre")
+}
+
+/// Either spelling of the turn-post hook.
+pub fn is_turn_post_hook(name: &str) -> bool {
+    matches!(name, "kubeclaw/on_turn_post" | "kubeclaw.on_turn_post")
 }
 
 /// `Ok(detail)` if `r` is a valid hook result for a non-error reply (MCP content, `isError` absent or false).
@@ -82,6 +93,24 @@ mod tests {
         let a = sample_turn_pre_arguments();
         kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPreArgs, &a).unwrap();
         assert_eq!(a["text"], "What is the refund policy?");
+    }
+
+    #[test]
+    fn the_turn_post_sample_matches_its_args_schema() {
+        let a = sample_turn_post_arguments();
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &a).unwrap();
+        for k in ["turn_kind", "outcome", "text", "reply"] {
+            assert!(a[k].is_string(), "{k}");
+        }
+    }
+
+    #[test]
+    fn turn_post_hook_names() {
+        assert!(is_turn_post_hook("kubeclaw/on_turn_post"));
+        assert!(is_turn_post_hook("kubeclaw.on_turn_post"));
+        for n in ["on_turn_post", "kubeclaw/on_turn_pre", ""] {
+            assert!(!is_turn_post_hook(n), "{n}");
+        }
     }
 
     #[test]
