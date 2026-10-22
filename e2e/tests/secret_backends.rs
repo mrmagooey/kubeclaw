@@ -909,7 +909,11 @@ fn query_and_json_positions_work_on_a_user_service() -> Result<()> {
     let conv = unique("conv-pos");
 
     let added = s.add_service(WHO_A, &conv, "qpos", &acme_url(), "query:api_key")?;
-    ensure!(!added.contains("failed"), "adding qpos (query:api_key) was refused: {}", scrub(&added));
+    ensure!(
+        added.contains("tool result received") && added.contains("next_step"),
+        "adding qpos (query:api_key) did not succeed: {}",
+        scrub(&added)
+    );
     let preview = s.say(WHO_A, &conv, "/secret qpos")?;
     ensure!(preview.text.contains("`api_key` query parameter"), "the preview must say where the key goes: {}", scrub(&preview.text));
     let kq = unique("sk-q");
@@ -920,7 +924,11 @@ fn query_and_json_positions_work_on_a_user_service() -> Result<()> {
     ensure!(!text.contains("attacker"), "caller values must be stripped: {}", scrub(&text));
 
     let added = s.add_service(WHO_A, &conv, "jpos", &acme_url(), "json:api_key")?;
-    ensure!(!added.contains("failed"), "adding jpos (json:api_key) was refused: {}", scrub(&added));
+    ensure!(
+        added.contains("tool result received") && added.contains("next_step"),
+        "adding jpos (json:api_key) did not succeed: {}",
+        scrub(&added)
+    );
     let preview = s.say(WHO_A, &conv, "/secret jpos")?;
     ensure!(preview.text.contains("`api_key` field of the JSON request body"), "{}", scrub(&preview.text));
     let kj = unique("sk-j");
