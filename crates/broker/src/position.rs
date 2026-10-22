@@ -1,6 +1,5 @@
 //! Where the broker places a credential: query parameter, JSON body member, named header. Pure functions shared by the static
 //! (`proxy.rs`, `websocket.rs`) and dynamic (`dynamic.rs`) stamping paths so the two cannot drift (spec 4).
-#![allow(dead_code)] // consumers land in the next task
 
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};

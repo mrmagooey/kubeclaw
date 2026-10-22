@@ -124,6 +124,41 @@ fn accepts_a_valid_range_entry() {
 }
 
 #[test]
+fn position_objects_are_validated_in_both_catalog_arms() {
+    let wrap = |range: bool, pos: serde_json::Value| {
+        if range {
+            json!({"entries":[{"id":"r","cidr":"192.168.49.0/24","ports":[1],"position":pos,"base_url_envs":{}}]})
+        } else {
+            json!({"entries":[{"id":"h","host":"example.com","port":443,"position":pos,"base_url_envs":{}}]})
+        }
+    };
+    for range in [false, true] {
+        for ok in [
+            json!({"type":"header","name":"X-Token"}),
+            json!({"type":"query","param":"api_key"}),
+            json!({"type":"json_body","field":"api_key"}),
+        ] {
+            assert!(validate(SchemaKind::Catalog, &wrap(range, ok.clone())).is_ok(), "range={range} {ok}");
+        }
+        for bad in [
+            json!({"type":"header","name":""}),
+            json!({"type":"header","name":"a".repeat(65)}),
+            json!({"type":"header","name":"bad name"}),
+            json!({"type":"header","name":"a_b"}),
+            json!({"type":"query","param":""}),
+            json!({"type":"query","param":"a b"}),
+            json!({"type":"json_body","field":"a/b"}),
+            json!({"type":"header","name":"X","extra":1}),
+            json!({"type":"header"}),
+            json!({"type":"cookie","name":"x"}),
+            json!({"type":"query","name":"x"}),
+        ] {
+            assert!(validate(SchemaKind::Catalog, &wrap(range, bad.clone())).is_err(), "range={range} {bad}");
+        }
+    }
+}
+
+#[test]
 fn rejects_a_catalog_entry_carrying_both_host_and_cidr() {
     // Spec E2: a mixed entry is rejected by the schema, not by application
     // code -- it must match neither oneOf branch (host+port present makes

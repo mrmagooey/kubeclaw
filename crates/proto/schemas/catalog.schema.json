@@ -38,6 +38,33 @@
                       "type": { "const": "basic" },
                       "username_field": { "type": "string", "minLength": 1 }
                     }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["type", "name"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "const": "header" },
+                      "name": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$" }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["type", "param"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "const": "query" },
+                      "param": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["type", "field"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "const": "json_body" },
+                      "field": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" }
+                    }
                   }
                 ]
               },
@@ -112,6 +139,33 @@
                     "properties": {
                       "type": { "const": "basic" },
                       "username_field": { "type": "string", "minLength": 1 }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["type", "name"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "const": "header" },
+                      "name": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$" }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["type", "param"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "const": "query" },
+                      "param": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["type", "field"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "const": "json_body" },
+                      "field": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" }
                     }
                   }
                 ]

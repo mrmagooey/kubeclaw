@@ -57,6 +57,21 @@ async fn ws_echo_upstream() -> (
     Arc<std::sync::Mutex<Option<String>>>,
     CertificateDer<'static>,
 ) {
+    let (addr, hits, auth, cert, _seen) = ws_echo_upstream_capturing().await;
+    (addr, hits, auth, cert)
+}
+
+/// The last handshake's `(path and query, x-ws-token header)` as the upstream saw it.
+type SeenHandshake = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
+/// `ws_echo_upstream` plus the last handshake's request target and `x-ws-token` header.
+async fn ws_echo_upstream_capturing() -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Option<String>>>,
+    CertificateDer<'static>,
+    SeenHandshake,
+) {
     ensure_crypto_provider();
     let CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec![
         "localhost".to_string(),
@@ -86,18 +101,31 @@ async fn ws_echo_upstream() -> (
     let last_authorization: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
 
+    let seen: SeenHandshake = Arc::new(std::sync::Mutex::new(None));
+
     #[derive(Clone)]
     struct S {
         hits: Arc<AtomicUsize>,
         last_authorization: Arc<std::sync::Mutex<Option<String>>>,
+        seen: SeenHandshake,
     }
 
     async fn ws_handler(
         ws: WebSocketUpgrade,
         State(s): State<S>,
+        uri: axum::http::Uri,
         headers: axum::http::HeaderMap,
     ) -> impl IntoResponse {
         s.hits.fetch_add(1, Ordering::SeqCst);
+        *s.seen.lock().unwrap() = Some((
+            uri.path_and_query()
+                .map(|p| p.to_string())
+                .unwrap_or_default(),
+            headers
+                .get("x-ws-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        ));
         let auth = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -133,6 +161,7 @@ async fn ws_echo_upstream() -> (
     let state = S {
         hits: hits.clone(),
         last_authorization: last_authorization.clone(),
+        seen: seen.clone(),
     };
     let app = axum::Router::new()
         .route("/ws", axum::routing::get(ws_handler))
@@ -144,7 +173,7 @@ async fn ws_echo_upstream() -> (
             .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
-    (addr, hits, last_authorization, cert_der)
+    (addr, hits, last_authorization, cert_der, seen)
 }
 
 /// Plain (non-WS) HTTPS echo upstream, for the non-101-relay test --
@@ -494,6 +523,123 @@ async fn the_workloads_own_forged_authorization_header_never_reaches_upstream() 
         Some("Bearer s3cr3t-ws"),
         "the workload's own forged Authorization must never survive -- only the broker's own stamp"
     );
+}
+
+fn ws_pos_entries(upstream: SocketAddr) -> Vec<CatalogEntry> {
+    let entry = |id: &str, position| CatalogEntry {
+        id: id.to_string(),
+        destination: Destination::Host {
+            host: local_non_loopback_ipv4().to_string(),
+            port: upstream.port(),
+        },
+        scheme: UpstreamScheme::Https,
+        position,
+        base_url_envs: Default::default(),
+        credential_ref: Some(SecretRef {
+            kind: "Secret".to_string(),
+            name: "ws-upstream-key".to_string(),
+            key: "token".to_string(),
+        }),
+        websocket: true,
+    };
+    vec![
+        entry(
+            "ws-query",
+            CredentialPosition::Query {
+                param: "token".into(),
+            },
+        ),
+        entry(
+            "ws-namedhdr",
+            CredentialPosition::NamedHeader {
+                name: "X-Ws-Token".into(),
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_websocket_query_position_sends_the_stamped_query_not_the_callers() {
+    let (upstream, _hits, _auth, cert, seen) = ws_echo_upstream_capturing().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_ws_broker_with_extra_entries(
+        upstream,
+        vec![cert],
+        dir.path(),
+        keyring.clone(),
+        ws_pos_entries(upstream),
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = keyring
+        .mint(
+            "w",
+            "alice",
+            &[CredentialId("ws-query".into())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let (status, _) = ws_roundtrip(
+        broker,
+        "/ws-query/ws?keep=1&TOKEN=attacker&to%6Ben=attacker2",
+        Some(&token),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 101);
+    let (uri, _) = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the upstream saw the handshake");
+    assert_eq!(uri, "/ws?keep=1&token=s3cr3t-ws");
+}
+
+#[tokio::test]
+async fn a_websocket_named_header_position_stamps_the_raw_secret_over_a_forged_value() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream, _hits, _auth, cert, seen) = ws_echo_upstream_capturing().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_ws_broker_with_extra_entries(
+        upstream,
+        vec![cert],
+        dir.path(),
+        keyring.clone(),
+        ws_pos_entries(upstream),
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = keyring
+        .mint(
+            "w",
+            "alice",
+            &[CredentialId("ws-namedhdr".into())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let mut stream = tokio::net::TcpStream::connect(broker).await.unwrap();
+    let req = format!(
+        "GET /ws-namedhdr/ws HTTP/1.1\r\nHost: {broker}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         {}: {token}\r\nX-Ws-Token: attacker\r\n\r\n",
+        kubeclaw_proto::TOKEN_HEADER
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).contains(" 101 "),
+        "{}",
+        String::from_utf8_lossy(&buf[..n])
+    );
+    let (_, hdr) = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the upstream saw the handshake");
+    assert_eq!(hdr.as_deref(), Some("s3cr3t-ws"));
 }
 
 /// W4/connect.rs T8 parity: no activity for longer than the idle timeout

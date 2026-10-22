@@ -48,6 +48,13 @@ pub enum CredentialPosition {
     Body { field: String },
     /// Stamp `Authorization: Basic base64(<username_field's body value>:<secret>)`.
     Basic { username_field: String },
+    /// `{"type":"header","name":N}`: stamp the RAW secret (no `Bearer ` prefix) into header N. The bare string `"header"`
+    /// above is `Authorization: Bearer`; do not confuse the two.
+    NamedHeader { name: String },
+    /// `{"type":"query","param":P}`: set query parameter P to the secret, removing every caller pair that names P.
+    Query { param: String },
+    /// `{"type":"json_body","field":F}`: set top-level JSON member F to the secret, removing the caller's.
+    JsonBody { field: String },
 }
 
 #[derive(Deserialize)]
@@ -61,6 +68,10 @@ enum CredentialPositionRepr {
         field: Option<String>,
         #[serde(default)]
         username_field: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        param: Option<String>,
     },
 }
 
@@ -79,6 +90,8 @@ impl<'de> Deserialize<'de> for CredentialPosition {
                 kind,
                 field,
                 username_field,
+                name,
+                param,
             } => match kind.as_str() {
                 "body" => field
                     .map(|field| CredentialPosition::Body { field })
@@ -90,6 +103,20 @@ impl<'de> Deserialize<'de> for CredentialPosition {
                     .ok_or_else(|| {
                         D::Error::custom("credential position 'basic' requires a 'username_field'")
                     }),
+                "header" => name
+                    .map(|name| CredentialPosition::NamedHeader { name })
+                    .ok_or_else(|| {
+                        D::Error::custom(
+                            "credential position 'header' as an object requires a 'name' (the bare string \"header\" \
+                             means Authorization: Bearer)",
+                        )
+                    }),
+                "query" => param
+                    .map(|param| CredentialPosition::Query { param })
+                    .ok_or_else(|| D::Error::custom("credential position 'query' requires a 'param'")),
+                "json_body" => field
+                    .map(|field| CredentialPosition::JsonBody { field })
+                    .ok_or_else(|| D::Error::custom("credential position 'json_body' requires a 'field'")),
                 other => Err(D::Error::custom(format!(
                     "unknown credential position type {other:?}"
                 ))),
@@ -116,6 +143,24 @@ impl Serialize for CredentialPosition {
                 let mut m = serializer.serialize_map(Some(2))?;
                 m.serialize_entry("type", "basic")?;
                 m.serialize_entry("username_field", username_field)?;
+                m.end()
+            }
+            CredentialPosition::NamedHeader { name } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("type", "header")?;
+                m.serialize_entry("name", name)?;
+                m.end()
+            }
+            CredentialPosition::Query { param } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("type", "query")?;
+                m.serialize_entry("param", param)?;
+                m.end()
+            }
+            CredentialPosition::JsonBody { field } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("type", "json_body")?;
+                m.serialize_entry("field", field)?;
                 m.end()
             }
         }
@@ -485,17 +530,32 @@ fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<S
     None
 }
 
-/// D3 W5: a WS handshake is a bodyless GET, so `Body`/`Basic` credential
-/// positions (which stamp into a form body) are meaningless for a
-/// `websocket: true` entry. Fails closed at catalog-load time rather
-/// than silently no-opping or erroring confusingly at request time.
+/// Catalog-load checks on `position`. A named header must clear the reserved-header list (the schema pins only charset
+/// and length). D3 W5: a WS handshake is a bodyless GET, so `Body`/`Basic`/`JsonBody` positions (which stamp into a
+/// body) are meaningless for a `websocket: true` entry; fail closed at load rather than no-op or error at request time.
 fn validate_websocket_position(catalog: &Catalog) -> anyhow::Result<()> {
     for entry in &catalog.entries {
-        if entry.websocket && !matches!(entry.position, CredentialPosition::Header) {
+        if let CredentialPosition::NamedHeader { name } = &entry.position {
+            if !crate::dynamic::header_name_allowed_for_auth(name) {
+                anyhow::bail!(
+                    "catalog entry {:?} names header {name:?} as its credential position; that header is reserved and \
+                     cannot carry a credential",
+                    entry.id
+                );
+            }
+        }
+        if entry.websocket
+            && !matches!(
+                entry.position,
+                CredentialPosition::Header
+                    | CredentialPosition::NamedHeader { .. }
+                    | CredentialPosition::Query { .. }
+            )
+        {
             anyhow::bail!(
-                "catalog entry {:?} sets websocket: true with a body/basic credential \
-                 position; a WebSocket handshake carries no body, so a websocket entry may \
-                 only use position: header (or omit position, which defaults to header)",
+                "catalog entry {:?} sets websocket: true with a body/basic/json_body credential position; a WebSocket \
+                 handshake carries no body, so a websocket entry may only use position: header, a named header or a \
+                 query parameter (or omit position, which defaults to header)",
                 entry.id
             );
         }
@@ -762,6 +822,136 @@ mod tests {
                 }
             ]
         })
+    }
+
+    fn one_host_entry(position: serde_json::Value, websocket: bool) -> serde_json::Value {
+        let mut e = json!({
+            "id": "e1", "host": "api.example.com", "port": 443, "position": position, "base_url_envs": {},
+            "credential_ref": { "kind": "Secret", "name": "s", "key": "k" }
+        });
+        if websocket {
+            e["websocket"] = json!(true);
+        }
+        json!({ "entries": [e] })
+    }
+
+    #[test]
+    fn every_position_round_trips() {
+        for (j, want) in [
+            (json!("header"), CredentialPosition::Header),
+            (
+                json!({"type":"header","name":"X-Subscription-Token"}),
+                CredentialPosition::NamedHeader {
+                    name: "X-Subscription-Token".into(),
+                },
+            ),
+            (
+                json!({"type":"query","param":"api_key"}),
+                CredentialPosition::Query {
+                    param: "api_key".into(),
+                },
+            ),
+            (
+                json!({"type":"json_body","field":"api_key"}),
+                CredentialPosition::JsonBody {
+                    field: "api_key".into(),
+                },
+            ),
+            (
+                json!({"type":"body","field":"f"}),
+                CredentialPosition::Body { field: "f".into() },
+            ),
+            (
+                json!({"type":"basic","username_field":"u"}),
+                CredentialPosition::Basic {
+                    username_field: "u".into(),
+                },
+            ),
+        ] {
+            let got: CredentialPosition = serde_json::from_value(j.clone()).unwrap();
+            assert_eq!(got, want);
+            assert_eq!(serde_json::to_value(&got).unwrap(), j);
+        }
+    }
+
+    #[test]
+    fn unknown_or_incomplete_positions_are_refused() {
+        for bad in [
+            json!("bearer"),
+            json!("Header"),
+            json!({"type":"cookie","name":"x"}),
+            json!({"type":"header"}),
+            json!({"type":"query"}),
+            json!({"type":"json_body"}),
+            json!({"type":"future_kind","name":"x"}),
+        ] {
+            assert!(
+                serde_json::from_value::<CredentialPosition>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_load_accepts_the_new_positions_and_refuses_bad_names() {
+        for ok in [
+            json!({"type":"header","name":"X-Subscription-Token"}),
+            json!({"type":"query","param":"api_key"}),
+            json!({"type":"json_body","field":"a.b-c_d"}),
+        ] {
+            assert!(
+                Catalog::from_json(&one_host_entry(ok.clone(), false)).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            json!({"type":"header","name":""}),
+            json!({"type":"header","name":"bad name"}),
+            json!({"type":"header","name":"a_b"}),
+            json!({"type":"header","name":"a".repeat(65)}),
+            json!({"type":"header","name":"Host"}),
+            json!({"type":"header","name":"Cookie"}),
+            json!({"type":"header","name":"Proxy-Authorization"}),
+            json!({"type":"header","name":"x-kubeclaw-token"}),
+            json!({"type":"header","name":"Transfer-Encoding"}),
+            json!({"type":"query","param":""}),
+            json!({"type":"query","param":"a b"}),
+            json!({"type":"query","param":"a=b"}),
+            json!({"type":"query","param":"a".repeat(65)}),
+            json!({"type":"query","extra":1,"param":"x"}),
+            json!({"type":"json_body","field":""}),
+            json!({"type":"json_body","field":"a/b"}),
+        ] {
+            assert!(
+                Catalog::from_json(&one_host_entry(bad.clone(), false)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_entries_allow_header_named_header_and_query_only() {
+        assert!(Catalog::from_json(&one_host_entry(json!("header"), true)).is_ok());
+        assert!(Catalog::from_json(&one_host_entry(
+            json!({"type":"header","name":"X-Token"}),
+            true
+        ))
+        .is_ok());
+        assert!(Catalog::from_json(&one_host_entry(
+            json!({"type":"query","param":"token"}),
+            true
+        ))
+        .is_ok());
+        for bad in [
+            json!({"type":"json_body","field":"f"}),
+            json!({"type":"body","field":"f"}),
+            json!({"type":"basic","username_field":"u"}),
+        ] {
+            assert!(
+                Catalog::from_json(&one_host_entry(bad.clone(), true)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -241,6 +241,20 @@ async fn spawn_broker(
         },
     ];
     if with_range_entries {
+        entries.push(pos_range_entry(
+            "ranged-pos-query",
+            upstream.port(),
+            CredentialPosition::Query {
+                param: "api_key".into(),
+            },
+        ));
+        entries.push(pos_range_entry(
+            "ranged-pos-json",
+            upstream.port(),
+            CredentialPosition::JsonBody {
+                field: "api_key".into(),
+            },
+        ));
         entries.push(CatalogEntry {
             websocket: false,
             id: "ranged".to_string(),
@@ -443,6 +457,39 @@ async fn spawn_broker(
             credential_ref: None,
         },
     );
+    entries.push(pos_host_entry(
+        "pos-header",
+        upstream.port(),
+        CredentialPosition::NamedHeader {
+            name: "X-Subscription-Token".into(),
+        },
+    ));
+    entries.push(pos_host_entry(
+        "pos-query",
+        upstream.port(),
+        CredentialPosition::Query {
+            param: "api_key".into(),
+        },
+    ));
+    entries.push(pos_host_entry(
+        "pos-json",
+        upstream.port(),
+        CredentialPosition::JsonBody {
+            field: "api_key".into(),
+        },
+    ));
+    // A closed port: a connection error whose reqwest Display would embed the stamped URL.
+    let dead_port = {
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    entries.push(pos_host_entry(
+        "pos-query-dead",
+        dead_port,
+        CredentialPosition::Query {
+            param: "api_key".into(),
+        },
+    ));
     let catalog = Catalog { entries };
     // "203.0.113.0/24" (RFC 5737 TEST-NET-3) satisfies validate_ranges'
     // fail-closed "a Range entry needs a declared internal range" guard,
@@ -503,6 +550,39 @@ async fn spawn_broker(
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     broker_addr
+}
+
+fn secret_ref_up() -> Option<SecretRef> {
+    Some(SecretRef {
+        kind: "Secret".to_string(),
+        name: "upstream-key".to_string(),
+        key: "token".to_string(),
+    })
+}
+
+fn pos_host_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogEntry {
+    CatalogEntry {
+        websocket: false,
+        id: id.to_string(),
+        destination: Destination::Host {
+            host: local_non_loopback_ipv4().to_string(),
+            port,
+        },
+        scheme: UpstreamScheme::Https,
+        position,
+        base_url_envs: Default::default(),
+        credential_ref: secret_ref_up(),
+    }
+}
+
+fn pos_range_entry(id: &str, port: u16, position: CredentialPosition) -> CatalogEntry {
+    CatalogEntry {
+        destination: Destination::Range {
+            cidr: format!("{}/32", local_non_loopback_ipv4()),
+            ports: vec![port],
+        },
+        ..pos_host_entry(id, port, position)
+    }
 }
 
 fn write_upstream_secret(dir: &std::path::Path) {
@@ -2104,14 +2184,7 @@ async fn a_host_entry_whose_hostname_resolves_into_the_deny_list_is_forbidden_wi
     );
 }
 
-/// Spec E14: the broker must never follow a redirect -- an upstream inside
-/// an approved range (or, today, even a plain Host entry) could otherwise
-/// redirect the secret-holding broker to an in-cluster address. A 3xx must
-/// come back to the caller unfollowed, `Location` header included, and the
-/// upstream must have been dialed exactly once (proving the broker never
-/// made a second hop to the address it named).
-#[tokio::test]
-async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
+async fn spawn_redirect_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     ensure_crypto_provider();
     let CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -2147,6 +2220,18 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
             .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
+    (addr, hits)
+}
+
+/// Spec E14: the broker must never follow a redirect -- an upstream inside
+/// an approved range (or, today, even a plain Host entry) could otherwise
+/// redirect the secret-holding broker to an in-cluster address. A 3xx must
+/// come back to the caller unfollowed, `Location` header included, and the
+/// upstream must have been dialed exactly once (proving the broker never
+/// made a second hop to the address it named).
+#[tokio::test]
+async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
+    let (addr, hits) = spawn_redirect_upstream().await;
 
     let dir = tempfile::tempdir().unwrap();
     let keyring = KeyRing::generate("k1");
@@ -2178,6 +2263,255 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
     // The upstream (which issued the redirect) was dialed exactly once --
     // the broker never made a second hop to the Location it named.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+const KEY: &str = "s3cr3t-upstream-key";
+
+async fn token_for(keyring: &KeyRing, id: &str) -> String {
+    keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId(id.to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn named_header_position_stamps_the_raw_secret_and_discards_every_caller_value() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/pos-header/anything"))
+        .header("x-kubeclaw-token", token_for(&keyring, "pos-header").await)
+        .header("X-Subscription-Token", "attacker-1")
+        .header("x-subscription-token", "attacker-2")
+        .header("authorization", "Bearer attacker-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        echoed["headers"]["x-subscription-token"], KEY,
+        "raw value, no Bearer prefix: {echoed}"
+    );
+    assert_eq!(
+        echoed["authorization"],
+        serde_json::Value::Null,
+        "the bare Authorization is not stamped: {echoed}"
+    );
+    assert!(!echoed.to_string().contains("attacker"), "{echoed}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn query_position_strips_every_spelling_of_the_param_and_appends_the_secret() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), true).await;
+    for (route, host) in [
+        ("pos-query", String::new()),
+        (
+            "ranged-pos-query",
+            format!("{}:{}", local_non_loopback_ipv4(), upstream.port()),
+        ),
+    ] {
+        let path = if host.is_empty() {
+            format!("/{route}/anything")
+        } else {
+            format!("/{route}/{host}/anything")
+        };
+        let resp = reqwest::Client::new()
+            .get(format!("http://{broker}{path}?keep=1&API_KEY=attacker&Api%5Fkey=attacker2&z=%20a;api_key=attacker3&api%5fKEY"))
+            .header("x-kubeclaw-token", token_for(&keyring, route).await)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{route}");
+        let echoed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            echoed["query"],
+            format!("keep=1&z=%20a&api_key={KEY}").as_str(),
+            "{route}: {echoed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_body_position_rewrites_the_body_and_a_get_with_no_body_still_carries_the_key() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), true).await;
+    let c = reqwest::Client::new();
+    // POST: duplicates removed, other members verbatim
+    let resp = c
+        .post(format!("http://{broker}/pos-json/anything"))
+        .header("x-kubeclaw-token", token_for(&keyring, "pos-json").await)
+        .header("content-type", "application/json")
+        .body(r#"{"keep":12345678901234567890123,"api_key":"attacker","f":1.0,"api_key":"attacker2"}"#)
+        .send()
+        .await
+        .unwrap();
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        echoed["body"],
+        format!(r#"{{"keep":12345678901234567890123,"f":1.0,"api_key":"{KEY}"}}"#).as_str()
+    );
+    assert_eq!(echoed["headers"]["content-type"], "application/json");
+    // GET with no body and no content type, through a Range entry
+    let resp = c
+        .get(format!(
+            "http://{broker}/ranged-pos-json/{}:{}/anything",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .header(
+            "x-kubeclaw-token",
+            token_for(&keyring, "ranged-pos-json").await,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["body"], format!(r#"{{"api_key":"{KEY}"}}"#).as_str());
+    assert_eq!(echoed["headers"]["content-type"], "application/json");
+}
+
+#[tokio::test]
+async fn json_body_position_refuses_a_malformed_request_before_dialing() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+    let c = reqwest::Client::new();
+    for (ct, body) in [
+        ("text/plain", "{}"),
+        ("application/json", "[1]"),
+        ("application/json", "not json"),
+        ("application/json", "5"),
+    ] {
+        let resp = c
+            .post(format!("http://{broker}/pos-json/anything"))
+            .header("x-kubeclaw-token", token_for(&keyring, "pos-json").await)
+            .header("content-type", ct)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{ct} {body}"
+        );
+        let text = resp.text().await.unwrap();
+        assert!(
+            text.contains("request malformed") && !text.contains(KEY) && !text.contains("pos-json"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a refused request never dials the upstream"
+    );
+}
+
+#[tokio::test]
+async fn a_query_secret_never_reaches_a_log_line_or_an_error_including_a_connection_failure() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+    let c = reqwest::Client::new();
+    // positive control: the query entry works and the secret reaches the upstream
+    let ok = c
+        .get(format!("http://{broker}/pos-query/anything?q=1"))
+        .header("x-kubeclaw-token", token_for(&keyring, "pos-query").await)
+        .send()
+        .await
+        .unwrap();
+    assert!(ok.text().await.unwrap().contains(KEY));
+    // the dead upstream: reqwest's own Display would embed ".../anything?q=1&api_key=<secret>"
+    let dead = c
+        .get(format!("http://{broker}/pos-query-dead/anything?q=1"))
+        .header(
+            "x-kubeclaw-token",
+            token_for(&keyring, "pos-query-dead").await,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dead.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let dead_body = dead.text().await.unwrap();
+    assert!(
+        !dead_body.contains(KEY),
+        "client response leaked the secret: {dead_body}"
+    );
+    let logged = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[before..]
+        .join("\n");
+    assert!(
+        logged.contains("pos-query-dead"),
+        "positive control: the connection failure was logged: {logged}"
+    );
+    assert!(
+        !logged.contains(KEY),
+        "secret leaked into a log line: {logged}"
+    );
+    assert!(
+        !logged.contains("api_key="),
+        "the stamped query must not be logged at all: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_from_a_query_position_entry_is_returned_unfollowed() {
+    let (addr, hits) = spawn_redirect_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(addr, dir.path(), keyring.clone(), false).await;
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("http://{broker}/pos-query/go"))
+        .header("x-kubeclaw-token", token_for(&keyring, "pos-query").await)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        resp.headers().get(axum::http::header::LOCATION).unwrap(),
+        "http://127.0.0.1:1/internal"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the broker made no second hop carrying the key"
+    );
 }
 
 /// W15: `proxy_handler` has no upgrade machinery of its own (Task 1 of the
