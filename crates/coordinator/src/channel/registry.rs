@@ -810,6 +810,25 @@ impl ConnectionRegistry {
         )
     }
 
+    /// `route_start_to` that never buffers (not even for a non-`acks` instance): live to a session or `Dropped`.
+    pub fn route_start_unbuffered_to(
+        &self,
+        instance_id: &str,
+        msg: OutboundStart,
+        target: Option<SessionId>,
+    ) -> RouteOutcome {
+        let turn_id = msg.turn_id.clone();
+        self.route(
+            instance_id,
+            (turn_id, START_KIND),
+            CoordinatorMsg {
+                payload: Some(CoordinatorPayload::OutboundStart(msg)),
+            },
+            target,
+            false,
+        )
+    }
+
     pub fn route_end(&self, instance_id: &str, msg: OutboundEnd) -> RouteOutcome {
         self.route_end_to(instance_id, msg, None)
     }

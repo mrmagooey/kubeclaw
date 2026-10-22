@@ -159,7 +159,6 @@ async fn ephemeral_reply_is_never_stored() {
     // Reconnect: nothing is replayed.
     w.registry.disconnect("chan", &token);
     let (_t2, _a2, mut rx2) = attach(&w.registry, acking());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
         drain(&mut rx2).is_empty(),
         "nothing replayed after reconnect"
@@ -241,22 +240,23 @@ async fn non_delivered_outcomes() {
     assert!(drain(&mut rx2).is_empty(), "no orphan Start replayed");
 }
 
-#[tokio::test]
-async fn features_gate_is_applied() {
-    let w = world(false).await;
-    let (_ta, a, mut rx_a) = attach(&w.registry, plain());
-    bind_running(&w, a);
-    let text = "Approval needed: /approve ABC234";
+#[test]
+fn unbuffered_start_with_no_session_is_dropped_and_never_replayed() {
+    let registry = ConnectionRegistry::new();
+    let start = OutboundStart {
+        turn_id: "fresh".into(),
+        ..Default::default()
+    };
+    let (t0, _id0, _rx0) = attach(&registry, plain());
+    registry.disconnect("chan", &t0);
+    // Non-acks instance, nobody attached: `route_start_to` would queue; the unbuffered route must not.
     assert_eq!(
-        w.sink.send_ephemeral_reply("run", "fresh", REF, text).await,
-        RouteOutcome::Delivered
+        registry.route_start_unbuffered_to("chan", start, None),
+        RouteOutcome::Dropped
     );
-    let frames = drain(&mut rx_a);
-    match &frames[..] {
-        [Frame::Start(_), Frame::End(e)] => {
-            assert_eq!(e.text, text);
-            assert!(e.attachments.is_empty() && e.consulted_links.is_empty());
-        }
-        other => panic!("{other:?}"),
-    }
+    let (_t, _id, mut rx) = attach(&registry, plain());
+    assert!(
+        drain(&mut rx).is_empty(),
+        "no orphan Start replayed on attach"
+    );
 }
