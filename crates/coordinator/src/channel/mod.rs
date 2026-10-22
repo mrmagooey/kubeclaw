@@ -1382,6 +1382,11 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             .as_ref()
             .map_or(inbound.text.as_str(), |c| c.text.as_str());
         if let Some(command) = crate::turn::approval::parse_command(effective) {
+            // Same owner the turn gate registers with: `TurnContext::native_identity` is the storable form (absent = "").
+            let owner = Owner::new(
+                verified.principal,
+                storable_native_identity(inbound.native_identity.clone()).as_deref().unwrap_or(""),
+            );
             return Admit::Approval { command, owner, idem };
         }
     }
