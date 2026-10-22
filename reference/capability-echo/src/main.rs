@@ -625,7 +625,8 @@ fn handle_tools_call_for(
     }
 }
 
-/// [`handle_tools_call_for`] outside any conversation, for tests that don't care which one.
+/// [`handle_tools_call_for`] outside any conversation, for tests that don't care which one. Never record `on_turn_post`
+/// through it: every caller shares the empty conversation key in the static `POST_LOG`.
 #[cfg(test)]
 fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<Value, String> {
     handle_tools_call_for(params, principal, claims, "")
@@ -1332,7 +1333,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        for h in ["on_turn_pre", "on_attachment", "on_principal_erased"] {
+        for h in ["on_turn_pre", "on_turn_post", "on_attachment", "on_principal_erased"] {
             for p in ["kubeclaw/", "kubeclaw."] {
                 assert!(names.contains(&format!("{p}{h}")), "{p}{h} in {names:?}");
             }
