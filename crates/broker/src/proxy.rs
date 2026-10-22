@@ -911,7 +911,9 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
     }
     // Stream, don't buffer: this is what makes an SSE/streaming LLM response usable through the broker.
     builder
-        .body(Body::from_stream(resp.bytes_stream()))
+        .body(Body::from_stream(
+            futures_util::TryStreamExt::map_err(resp.bytes_stream(), |e| e.without_url()),
+        ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

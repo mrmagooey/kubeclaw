@@ -438,7 +438,7 @@ Catalog entry `position` values (the broker stamps the stored secret in one of s
 |---|---|
 | `"header"` | `Authorization: Bearer <secret>` |
 | `{"type": "header", "name": "<Name>"}` | header `<Name>` with the raw secret, no prefix |
-| `{"type": "query", "param": "<name>"}` | query parameter `<name>` with the percent-encoded secret |
+| `{"type": "query", "param": "<name>"}` | query parameter `<name>` with the form-urlencoded secret (a space becomes `+`) |
 | `{"type": "json_body", "field": "<name>"}` | top-level JSON body member `<name>` with the secret as a string |
 | `{"type": "body", "field": "<name>"}` | form field `<name>` set to the secret; any value the caller sent for it is discarded |
 | `{"type": "basic", "username_field": "<name>"}` | reads the username from that form field and stamps `Authorization: Basic` |
@@ -447,12 +447,14 @@ Note that the bare string "header" always means `Authorization: Bearer <secret>`
 no prefix.
 
 A `query` position removes every caller pair that an upstream could read as the parameter (ASCII case-insensitive,
-percent-decoded, `+` as space, `&` and `;` separators, duplicates and `no-=` forms) and appends `<param>=<percent-encoded secret>`.
+percent-decoded, `+` as space, `&` and `;` separators, duplicates and `no-=` forms) and appends `<param>=<form-urlencoded secret>` (a space becomes `+`).
+Query keys are matched ASCII case-insensitively, so an upstream that folds Unicode case in query keys could still see a caller-supplied value.
 
 A `json_body` position needs Content-Type `application/json` or a `+json` type (or none, in which case the broker sets
 `application/json`); an empty body is treated as `{}` for any method, including GET; any other body must be a JSON object or the
 broker answers 400 `request malformed`. It removes every top-level member named `field` (exact, case-sensitive) and appends the
-secret as a string; every other member keeps its exact text and order.
+secret as a string; every other member keeps its exact text and order. Member names are matched exactly, so an upstream that matches JSON keys
+case-insensitively could still see a caller-supplied value.
 
 Names: `param` and `field` are 1 to 64 characters of `[A-Za-z0-9._-]`; a header `name` is 1 to 64 of `[A-Za-z0-9-]` and may not be
 a hop-by-hop header, `Host`, `Cookie`, `proxy-*` or `x-kubeclaw-*`. An invalid name stops the broker at start.
@@ -2714,7 +2716,7 @@ Restrictions applied at creation, for operator and user services alike: the URL 
 at least two labels whose last label starts with a letter (see "single-label hosts" below), the path may not contain dot segments
 (`.`, `..`, or their `%2e` spellings), the authority may not contain `@`, and control characters and whitespace are refused. The
 auth position is restricted too: a header name matches `[A-Za-z0-9-]{1,64}` (and is not a framing, hop-by-hop, `Host`,
-`Cookie`, `proxy-*` or `x-kubeclaw-*` header), a basic username `[A-Za-z0-9._@+-]{1,64}`, a body field `[A-Za-z0-9._-]{1,64}`.
+`Cookie`, `proxy-*` or `x-kubeclaw-*` header), a basic username `[A-Za-z0-9._@+-]{1,64}`, a body, query or json field `[A-Za-z0-9._-]{1,64}` (`body:<field>`, `query:<param>`, `json:<field>`).
 
 * **Single-label hosts and IP literals are refused for dynamic services.** `localhost`, `vault`, `db` and `10.1.2.3` cannot be
   dynamic service hosts or `host_patterns` entries. For an internal address use a static catalog `Host` or `Range` entry instead.

@@ -865,6 +865,22 @@ pub(crate) async fn handle(
         );
     }
 
+    let mut out_headers = strip_inbound_auth_headers(&headers);
+    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
+        out_headers.remove(&name);
+    }
+    // Refuse a malformed json_body request before the secret store is read (same discipline as the static path).
+    if matches!(desc.position, ServicePosition::JsonBody { .. })
+        && crate::position::check_json_request(&out_headers, &body).is_err()
+    {
+        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        return opaque_error(
+            StatusCode::BAD_REQUEST,
+            format!("dynamic service {svc_id}: request body is not a JSON object"),
+            "request malformed",
+        );
+    }
+
     let stored = match state.secrets.get(&authorized.locator).await {
         Ok(s) => s,
         Err(SecretError::NotFound) => {
@@ -904,10 +920,6 @@ pub(crate) async fn handle(
         );
     }
 
-    let mut out_headers = strip_inbound_auth_headers(&headers);
-    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
-        out_headers.remove(&name);
-    }
     let mut query: Option<String> = uri.query().map(str::to_owned);
     if let Err(e) = stamp_dynamic(&desc.position, &stored.value, &mut query, &mut body, &mut out_headers) {
         audit(&claims, svc_id, desc.owner, &dest, "denied");

@@ -1392,6 +1392,21 @@ async fn json_body_position_refuses_a_malformed_request_before_dialing() {
 }
 
 #[tokio::test]
+async fn json_body_position_refuses_a_malformed_request_before_the_secret_store_is_read() {
+    // secret absent: a well-formed request would be 424 secret_missing; a malformed one must be 400 first.
+    let f = Fixture::new(Opts {
+        position: ServicePosition::JsonBody { field: "api_key".into() },
+        secret_present: false,
+        ..Opts::bearer()
+    }).await;
+    for (ct, body) in [("text/plain", "{}"), ("application/json", "[1]")] {
+        let resp = send(f.broker, Method::POST, Some(&f.token()), f.svc, "/x", |b| b.header("content-type", ct).body(body)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{ct} {body}");
+    }
+    assert_eq!(f.upstream_hits(), 0);
+}
+
+#[tokio::test]
 async fn query_position_redirect_is_returned_unfollowed() {
     let evil_pki = make_pki();
     let (_evil, evil_hits) = spawn_tls_upstream(&evil_pki, None).await;

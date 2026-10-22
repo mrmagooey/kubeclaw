@@ -249,6 +249,13 @@ async fn spawn_broker(
             },
         ));
         entries.push(pos_range_entry(
+            "ranged-pos-header",
+            upstream.port(),
+            CredentialPosition::NamedHeader {
+                name: "X-Subscription-Token".into(),
+            },
+        ));
+        entries.push(pos_range_entry(
             "ranged-pos-json",
             upstream.port(),
             CredentialPosition::JsonBody {
@@ -2305,6 +2312,34 @@ async fn named_header_position_stamps_the_raw_secret_and_discards_every_caller_v
         serde_json::Value::Null,
         "the bare Authorization is not stamped: {echoed}"
     );
+    assert!(!echoed.to_string().contains("attacker"), "{echoed}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn named_header_position_on_a_range_entry_stamps_the_raw_secret_and_discards_caller_values() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), true).await;
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged-pos-header/{}:{}/anything",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token_for(&keyring, "ranged-pos-header").await)
+        .header("X-Subscription-Token", "attacker-1")
+        .header("x-subscription-token", "attacker-2")
+        .header("authorization", "Bearer attacker-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["headers"]["x-subscription-token"], KEY, "raw value: {echoed}");
+    assert_eq!(echoed["authorization"], serde_json::Value::Null, "{echoed}");
     assert!(!echoed.to_string().contains("attacker"), "{echoed}");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
