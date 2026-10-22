@@ -275,6 +275,48 @@ pub(super) fn turn_pre_row_payload(
     payload
 }
 
+/// `on_turn_post`: every capability receives `args` (`turn_kind`, `outcome`); `text` and `reply` are added per row, and
+/// only for a capability whose `hook_config` opted in with `include_text`. `None` adds nothing.
+pub async fn run_turn_post_hooks(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    args: serde_json::Value,
+    text: Option<String>,
+    reply: Option<String>,
+) -> anyhow::Result<Vec<HookRecord>> {
+    run_phase(
+        deps,
+        ctx,
+        HookKind::OnTurnPost,
+        Payload::TurnPost { args, text, reply },
+    )
+    .await
+}
+
+/// The base `on_turn_post` arguments (pinned to `hook-on-turn-post-args.schema.json`, minus the opt-in fields).
+pub fn turn_post_args(kind: TurnKind, outcome: &'static str) -> serde_json::Value {
+    serde_json::json!({ "turn_kind": kind.as_str(), "outcome": outcome })
+}
+
+/// One row's `on_turn_post` arguments: `args`, plus `text` and `reply` only when the row opted in and each is present.
+pub(super) fn turn_post_row_payload(
+    args: &serde_json::Value,
+    text: Option<&str>,
+    reply: Option<&str>,
+    include_text: bool,
+) -> serde_json::Value {
+    let mut payload = args.clone();
+    if include_text {
+        if let Some(t) = text {
+            payload["text"] = serde_json::Value::String(t.to_string());
+        }
+        if let Some(r) = reply {
+            payload["reply"] = serde_json::Value::String(r.to_string());
+        }
+    }
+    payload
+}
+
 /// The `arguments` object of one `on_attachment` call (pinned to `hook-on-attachment-args.schema.json`).
 pub(super) fn attachments_payload(selected: &[&AttachmentDescriptor]) -> serde_json::Value {
     let blocks: Vec<&serde_json::Value> = selected.iter().map(|a| &a.block).collect();
@@ -288,6 +330,12 @@ enum Payload<'a> {
     TurnPre {
         args: serde_json::Value,
         text: Option<String>,
+    },
+    /// Built per row (never shared): `text` and `reply` reach only rows that opted in.
+    TurnPost {
+        args: serde_json::Value,
+        text: Option<String>,
+        reply: Option<String>,
     },
 }
 
@@ -335,6 +383,15 @@ async fn run_phase(
             Payload::Fixed(p) => (p.clone(), false),
             Payload::TurnPre { args, text } => (
                 turn_pre_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
+                false,
+            ),
+            Payload::TurnPost { args, text, reply } => (
+                turn_post_row_payload(
+                    args,
+                    text.as_deref(),
+                    reply.as_deref(),
+                    row.hook_include_text(kind.hook()),
+                ),
                 false,
             ),
             Payload::Attachments(all) => {
@@ -610,6 +667,42 @@ mod tests {
             let p = turn_pre_row_payload(&turn_pre_args(kind, first), text, true);
             kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPreArgs, &p)
                 .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
+    #[test]
+    fn turn_post_args_carry_the_kind_and_outcome() {
+        assert_eq!(
+            turn_post_args(TurnKind::Scheduled, "failed"),
+            serde_json::json!({"turn_kind": "scheduled", "outcome": "failed"})
+        );
+    }
+
+    #[test]
+    fn post_text_and_reply_reach_only_the_row_that_opted_in() {
+        let args = turn_post_args(TurnKind::Inbound, "completed");
+        let with = turn_post_row_payload(&args, Some("hi"), Some("yo"), true);
+        assert_eq!((&with["text"], &with["reply"]), (&"hi".into(), &"yo".into()));
+        let without = turn_post_row_payload(&args, Some("hi"), Some("yo"), false);
+        assert_eq!(without, args);
+        assert_eq!(args.as_object().unwrap().len(), 2, "the shared args are untouched");
+        let empty_reply = turn_post_row_payload(&args, None, Some(""), true);
+        assert_eq!(empty_reply["reply"], "");
+        assert!(empty_reply.get("text").is_none());
+        let none = turn_post_row_payload(&args, None, None, true);
+        assert_eq!(none, args);
+    }
+
+    #[test]
+    fn row_payloads_validate_against_the_on_turn_post_schema() {
+        for outcome in ["completed", "refused", "failed", "cancelled"] {
+            for kind in [TurnKind::Inbound, TurnKind::Scheduled, TurnKind::TaskResult] {
+                for (text, reply) in [(None, None), (Some("t"), None), (None, Some("")), (Some(""), Some("r"))] {
+                    let p = turn_post_row_payload(&turn_post_args(kind, outcome), text, reply, true);
+                    kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnTurnPostArgs, &p)
+                        .unwrap_or_else(|e| panic!("{p}: {e}"));
+                }
+            }
         }
     }
 

@@ -163,7 +163,7 @@ async fn cli_usage_errors_exit_two() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // --hook takes only the attachment and turn-pre hooks, in either spelling.
+    // --hook takes only the attachment, turn-pre and turn-post hooks, in either spelling.
     let out = harness()
         .args([
             "--url",

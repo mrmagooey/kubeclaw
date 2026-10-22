@@ -1417,10 +1417,10 @@ and no cluster, and mints its own tokens.
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
     [--keys-bind 127.0.0.1:9100] [--signing-key-file keyring.json] \
-    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre] [--wait-secs 60]
+    [--tool <name> --arguments '{"text":"hi"}'] [--hook kubeclaw.on_attachment|kubeclaw.on_turn_pre|kubeclaw.on_turn_post] [--wait-secs 60]
 ```
 
-`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre` or `kubeclaw/on_turn_pre` (nothing else; a usage error otherwise) and turns on C17.
+`--url` must be an absolute `http` or `https` URL. `--arguments` requires `--tool`. `--hook` takes `kubeclaw.on_attachment`, `kubeclaw/on_attachment`, `kubeclaw.on_turn_pre`, `kubeclaw/on_turn_pre`, `kubeclaw.on_turn_post` or `kubeclaw/on_turn_post` (nothing else; a usage error otherwise) and turns on C17.
 
 **Keys, default mode.** The suite generates a key ring (kid `conformance-1`) and serves `GET /keys` and `GET /keys.jwks` on `--keys-bind`
 (default `127.0.0.1:9100`) in the broker's shape. Start your capability with `KUBECLAW_BROKER_URL=http://127.0.0.1:9100`
@@ -1456,7 +1456,7 @@ qualified-name pattern and the `inputSchema` check.
 | C14 | no redirects (5i) | none of the suite's requests got a 3xx |
 | C15 | probe token refused on tools/call (5m) | with `--tool`: a `purpose` = `probe` token is rejected on `tools/call` of that tool (it stays accepted on initialize and tools/list, C11); SKIP otherwise |
 | C16 | lifecycle token refused on tools/call (5m) | with `--tool`: a `purpose` = `lifecycle` token is rejected on `tools/call` of that tool; SKIP otherwise |
-| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
+| C17 | hook call (5n / server guide hooks) | with `--hook`: `tools/call` of that hook with the suite's built-in sample payload (for `on_attachment` a 1x1 PNG and a short WAV, every field of section 5n; for `on_turn_pre` `{"turn_kind":"inbound","first_turn":true,"text":...}`; for `on_turn_post` `{"turn_kind":"inbound","outcome":"completed","text":...,"reply":...}`) returns a result with a `content` array of MCP blocks (a `text` block has a string `text`; an empty array is allowed) and `isError` absent or `false`; SKIP without `--hook` |
 
 C15 and C16 test the purpose fence. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
 platform stops a probe or lifecycle token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
@@ -1561,10 +1561,10 @@ one of your `hooks`):
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
-- `include_text` (boolean, only for `on_turn_pre`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`. It is
-  refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre, not {hook}", and a stored value that is not
+- `include_text` (boolean, only for `on_turn_pre` and `on_turn_post`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`, and your
+  `on_turn_post` arguments carry `text` and `reply`. It is refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, not {hook}", and a stored value that is not
   a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_text widened"), because the capability then
-  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}`.
+  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}` (or `kubeclaw.on_turn_post`).
 - Lifecycle hooks accept neither field. Two keys that name the same hook (one in each spelling) are a 400.
 
 **`on_turn_pre` arguments.** `tools/call` of `kubeclaw.on_turn_pre` carries `{"turn_kind": "inbound" | "scheduled" | "task_result", "first_turn": <bool>, "text"?: <string>}`
@@ -1577,6 +1577,13 @@ properties must now allow these (a strict schema makes the call fail, and `on_tu
 search on `text`, and return the hits as text blocks; the coordinator injects them ahead of the model call. Use `first_turn` to send a one-off
 briefing only once. Injected context is per turn and is not stored: the next turn does not see it unless you return it again. Skip your lookup when
 `turn_kind` is not `"inbound"`.
+
+**Learning from turns.** `tools/call` of `kubeclaw.on_turn_post` runs after the turn's final message and always carries
+`{"turn_kind": ..., "outcome": "completed" | "refused" | "failed" | "cancelled"}` (schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`);
+with `include_text: true` it also carries `text` (the user's words; absent for a task result) and `reply` (the final assistant text as sent; present
+only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent, but `reply` is model-authored and may quote tool output.
+The result is ignored and the hook fails open, so keep it quick; it is not retried. If you store `text` or `reply`, declare
+`kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties; otherwise the call fails and is logged as a WARN each turn.
 
 **Return empty content for what you do not handle.** If you are handed an image and you only transcribe audio, answer
 `{"content": [], "isError": false}`. That is the documented "not handled" reply. A result with no `content` at all is treated as empty by the coordinator

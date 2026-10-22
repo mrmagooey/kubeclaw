@@ -6,6 +6,7 @@
 //!   - `kubeclaw/on_turn_pre` — a reserved hook, proving the hook path AND
 //!     that it is hidden from the model (the coordinator strips every
 //!     `kubeclaw/`-prefixed name out of what it shows the LLM, per spec S6).
+//!   - `kubeclaw/on_turn_post` — records its arguments per conversation; the next `on_turn_pre` reports them.
 //!   - `kubeclaw/on_principal_{disabled,enabled,erased}` — the principal-lifecycle
 //!     hooks (forgejo #99). They need a `purpose = "lifecycle"` token, and such a
 //!     token is refused everywhere else. Each delivery is recorded in memory.
@@ -27,7 +28,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use kubeclaw_broker::{IdentityClaims, VerifyingKeyRing};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -41,6 +42,30 @@ const LIFECYCLE_HOOKS: [&str; 3] = [
     "kubeclaw/on_principal_erased",
 ];
 static LIFECYCLE_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// The most conversations whose last `on_turn_post` arguments are remembered; at the cap the OLDEST is evicted.
+const MAX_POST_RECORDS: usize = 256;
+
+/// Last `on_turn_post` arguments per conversation (insertion order, oldest first). A static for the same reason as
+/// `LIFECYCLE_LOG`.
+#[derive(Default)]
+struct PostLog(VecDeque<(String, Value)>);
+
+impl PostLog {
+    fn record(&mut self, conversation: &str, arguments: Value) {
+        self.0.retain(|(c, _)| c != conversation);
+        if self.0.len() >= MAX_POST_RECORDS {
+            self.0.pop_front();
+        }
+        self.0.push_back((conversation.to_string(), arguments));
+    }
+
+    fn get(&self, conversation: &str) -> Option<Value> {
+        self.0.iter().find(|(c, _)| c == conversation).map(|(_, a)| a.clone())
+    }
+}
+
+static POST_LOG: Mutex<PostLog> = Mutex::new(PostLog(VecDeque::new()));
 
 /// The fence section 5m asks a capability to build, because `verify_identity` accepts ANY purpose: the lifecycle hooks need
 /// `purpose = "lifecycle"`, and a lifecycle token is good for nothing else. A probe token (`purpose = "probe"`) is
@@ -458,6 +483,11 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type": "object"}
             },
             {
+                "name": "kubeclaw/on_turn_post",
+                "description": "Reserved hook: called after a turn ends; records its arguments, which the next on_turn_pre reports. Never offered to the model as a callable tool.",
+                "inputSchema": {"type": "object"}
+            },
+            {
                 "name": "kubeclaw/on_attachment",
                 "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
@@ -544,7 +574,12 @@ fn claims_json(claims: &IdentityClaims) -> Value {
 /// actually verified for THIS call -- never anything the caller's own
 /// `arguments` claims, which is the whole point of identity passing (spec
 /// S5: identity is never carried in MCP call arguments).
-fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<Value, String> {
+fn handle_tools_call_for(
+    params: &Value,
+    principal: &str,
+    claims: &Value,
+    conversation_ref: &str,
+) -> Result<Value, String> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let name = canonical_name(name);
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -577,21 +612,40 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
             Ok(result)
         }
         "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
-        "kubeclaw/on_turn_pre" => Ok(on_turn_pre_result(&arguments)),
+        "kubeclaw/on_turn_pre" => {
+            let last_post = POST_LOG.lock().unwrap().get(conversation_ref);
+            Ok(on_turn_pre_result(&arguments, last_post.as_ref()))
+        }
+        "kubeclaw/on_turn_post" => {
+            POST_LOG.lock().unwrap().record(conversation_ref, arguments);
+            Ok(json!({"content": []}))
+        }
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
 }
 
+/// [`handle_tools_call_for`] outside any conversation, for tests that don't care which one. Never record `on_turn_post`
+/// through it: every caller shares the empty conversation key in the static `POST_LOG`.
+#[cfg(test)]
+fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<Value, String> {
+    handle_tools_call_for(params, principal, claims, "")
+}
+
 /// `kubeclaw/on_turn_pre`: the fixed context block, plus (only for a non-empty JSON-object `arguments`) a second block
-/// `on_turn_pre args: <compact json>` so a test sees exactly what the coordinator sent.
-fn on_turn_pre_result(arguments: &Value) -> Value {
+/// `on_turn_pre args: <compact json>` so a test sees exactly what the coordinator sent; then, if this conversation has a
+/// recorded `on_turn_post`, a block `last on_turn_post args: <compact json>`.
+fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>) -> Value {
     let mut content = vec![json!({"type": "text", "text": HOOK_CONTEXT})];
     if arguments.as_object().is_some_and(|o| !o.is_empty()) {
         let text = format!(
             "on_turn_pre args: {}",
             serde_json::to_string(arguments).unwrap_or_default()
         );
+        content.push(json!({"type": "text", "text": text}));
+    }
+    if let Some(post) = last_post {
+        let text = format!("last on_turn_post args: {}", serde_json::to_string(post).unwrap_or_default());
         content.push(json!({"type": "text", "text": text}));
     }
     json!({"content": content, "isError": false})
@@ -915,7 +969,7 @@ async fn mcp_handler(
             Ok(r) => Ok(r),
             Err(e) => return reply(StatusCode::OK, None, jsonrpc_error_code(id, -32602, &e)),
         },
-        "tools/call" => handle_tools_call(&params, &claims.principal, &claims_value),
+        "tools/call" => handle_tools_call_for(&params, &claims.principal, &claims_value, &claims.conversation_ref),
         other => Err(format!("unknown method: {other}")),
     };
     match result {
@@ -1098,6 +1152,52 @@ mod tests {
         assert_eq!(result["isError"], false);
     }
 
+    fn call_for(name: &str, arguments: Value, conversation: &str) -> Value {
+        let params = json!({"name": name, "arguments": arguments});
+        handle_tools_call_for(&params, "p", &json!({}), conversation).unwrap()
+    }
+
+    fn pre_texts(conversation: &str) -> Vec<String> {
+        let r = call_for("kubeclaw/on_turn_pre", json!({}), conversation);
+        let blocks = r["content"].as_array().unwrap();
+        blocks.iter().map(|b| b["text"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn on_turn_post_is_recorded_and_reported_by_the_next_pre_for_that_conversation_only() {
+        let args = json!({"turn_kind": "inbound", "outcome": "completed", "text": "hi", "reply": "yo"});
+        let before = pre_texts("post-test-a");
+        assert_eq!(before, vec![HOOK_CONTEXT.to_string()]);
+        // either spelling, and the result is empty content
+        let r = call_for("kubeclaw.on_turn_post", args.clone(), "post-test-a");
+        assert_eq!(r, json!({"content": []}));
+        let after = pre_texts("post-test-a");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], HOOK_CONTEXT);
+        assert_eq!(after[1], format!("last on_turn_post args: {}", serde_json::to_string(&args).unwrap()));
+        assert_eq!(pre_texts("post-test-b"), vec![HOOK_CONTEXT.to_string()]);
+        // a later post replaces the earlier one
+        call_for("kubeclaw/on_turn_post", json!({"outcome": "failed"}), "post-test-a");
+        assert_eq!(pre_texts("post-test-a")[1], "last on_turn_post args: {\"outcome\":\"failed\"}");
+    }
+
+    #[test]
+    fn the_post_log_is_bounded_and_evicts_the_oldest() {
+        let mut log = PostLog::default();
+        for i in 0..MAX_POST_RECORDS + 1 {
+            log.record(&format!("c{i}"), json!(i));
+        }
+        assert_eq!(log.0.len(), MAX_POST_RECORDS);
+        assert!(log.get("c0").is_none());
+        assert_eq!(log.get("c1"), Some(json!(1)));
+        assert_eq!(log.get(&format!("c{MAX_POST_RECORDS}")), Some(json!(MAX_POST_RECORDS)));
+        // re-recording an existing key refreshes it without growing the log
+        log.record("c1", json!("new"));
+        assert_eq!(log.0.len(), MAX_POST_RECORDS);
+        assert_eq!(log.get("c1"), Some(json!("new")));
+        assert_eq!(log.0.back().unwrap().0, "c1");
+    }
+
     fn att_call(name: &str, attachments: Value) -> Value {
         handle_tools_call(
             &json!({"name": name, "arguments": {"attachments": attachments}}),
@@ -1233,7 +1333,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        for h in ["on_turn_pre", "on_attachment", "on_principal_erased"] {
+        for h in ["on_turn_pre", "on_turn_post", "on_attachment", "on_principal_erased"] {
             for p in ["kubeclaw/", "kubeclaw."] {
                 assert!(names.contains(&format!("{p}{h}")), "{p}{h} in {names:?}");
             }

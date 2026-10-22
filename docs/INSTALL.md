@@ -774,6 +774,14 @@ The value is read on every turn, so a change applies to the next turn with no re
 - **Who can read it.** It is operator configuration, not a secret: anyone holding `admin:channel_instances` read access sees it through
   `GET` and `list`, and the model can repeat it to a user who asks. Never put credentials in it.
 
+### What capabilities can see of a turn
+
+By default a capability's turn hooks receive only `turn_kind`, `first_turn` (`on_turn_pre`) and `outcome` (`on_turn_post`), never the user's words.
+A manifest `hook_config` `include_text: true` on `kubeclaw.on_turn_pre` adds the turn's user `text`; on `kubeclaw.on_turn_post` it adds `text` and `reply`
+(the final assistant text as sent, only for a completed turn). No tool calls or tool results are sent, but `reply` is model-authored and may quote
+tool output, so treat opting in as letting that capability read what users write and what the assistant answers. Turning it on is logged
+("admin registry hook include_text widened"). A capability that stores them should handle `on_principal_erased`.
+
 ### Create a channel instance and its session credential
 
 A channel *type* (`registry put channel`, a manifest) says what an adapter is; a channel *instance* is one deployed

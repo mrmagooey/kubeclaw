@@ -2898,6 +2898,53 @@ async fn an_http_capability_endpoint_warns_and_an_https_one_does_not() {
     );
 }
 
+/// `include_text` is accepted on `on_turn_post` (stored, round-trips on GET) and refused on any other non-`on_turn_pre` hook.
+#[tokio::test]
+async fn capability_hook_config_include_text_allowed_on_turn_post_refused_on_attachment() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    let put = |hook: &str| {
+        let mut v = capability_json("echo", &[]);
+        v["hooks"] = serde_json::json!([hook]);
+        v["hook_config"] = serde_json::json!({ hook: {"include_text": true} });
+        client.put(&url).bearer_auth(&token).json(&v).send()
+    };
+    let r = put("kubeclaw.on_attachment").await.unwrap();
+    assert_eq!(r.status(), 400);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains(
+            "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, \
+             not kubeclaw.on_attachment"
+        ),
+        "{body}"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM capability_manifest")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the refused PUT stored nothing");
+    assert_eq!(put("kubeclaw.on_turn_post").await.unwrap().status(), 201);
+    let got = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        got["hook_config"],
+        serde_json::json!({"kubeclaw.on_turn_post": {"include_text": true}})
+    );
+}
+
 /// Forgejo #122 #123: `hook_config` is validated at PUT, stored deduplicated, round-trips on GET and is omitted when empty.
 #[tokio::test]
 async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips_on_get() {

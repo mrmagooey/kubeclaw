@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HookOnTurnPostArguments",
+  "description": "The `arguments` of a `kubeclaw/on_turn_post` call. additionalProperties is false: this is the exact object the turn loop builds. `turn_kind` and `outcome` are protocol metadata sent to every on_turn_post capability; `text` (the turn's user text, absent for a task-result turn) and `reply` (the final assistant text, present only when `outcome` is `completed`, possibly empty) are present only for a capability whose hook_config opted in with `include_text`.",
+  "type": "object",
+  "required": ["turn_kind", "outcome"],
+  "additionalProperties": false,
+  "properties": {
+    "turn_kind": { "enum": ["inbound", "scheduled", "task_result"] },
+    "outcome": { "enum": ["completed", "refused", "failed", "cancelled"] },
+    "text": { "type": "string" },
+    "reply": { "type": "string" }
+  }
+}
