@@ -412,7 +412,8 @@ async fn every_non_match_gets_the_identical_error() {
     h.wait_end(|e| e.text == "done").await;
     h.say(NATIVE, "c1", "k6", &format!("/approve {code}")).await;
     replies.push(coded(&h.reply().await));
-    // genuinely expired: a second world whose approval window is short
+    // after expiry: a second world whose approval window is short; the turn's guard has already removed the entry when the
+    // command arrives, so this pins the reply, not decide's deadline branch (that is unit-tested in turn::approval)
     let mut x = H::start(gated_script(), Duration::from_millis(300)).await;
     let xcode = x.go(NATIVE, "c1", ConversationKind::Direct).await;
     x.wait_end(|e| e.text == "done").await;
