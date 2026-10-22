@@ -315,10 +315,12 @@ fn capability_path() -> Result<()> {
     let reply = env.adapter.say(NATIVE_USER, &conv, "CALL_TOOL:echo__whoami:{}", &unique("ap-key"))?;
     ensure!(reply.contains("tool result received"), "whoami should run unprompted: {reply:?}");
     ensure!(env.prompts("echo__whoami")? == before, "an ungated tool must not prompt");
-    ensure!(
-        audit_count(hw, "echo__whoami", "approved", "allow")? == 0,
-        "an ungated tool must leave no approval audit row"
-    );
+    let any: i64 = psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource = 'approval:echo__whoami'"
+    ))?
+    .parse()
+    .context("audit count")?;
+    ensure!(any == 0, "an ungated tool must leave no approval audit row of any reason, found {any}");
     Ok(())
 }
 
@@ -338,20 +340,72 @@ fn cli(admin: &AdminSession, args: &[&str]) -> Result<String> {
     Ok(out)
 }
 
+/// Restores what `gateway_refusal` mutated on the shared cluster: summarise's `uses`, echo's `approval_tools`, and the
+/// role/binding it created. Created BEFORE the first mutation.
+struct GatewayGuard {
+    admin: AdminSession,
+    /// summarise's `uses` JSON before the seed (empty when it was not registered).
+    prior_uses: String,
+}
+
+impl Drop for GatewayGuard {
+    fn drop(&mut self) {
+        let _ = cli(
+            &self.admin,
+            &["binding", "delete", "--role", GW_ROLE, "--subject-kind", "user", "--subject", "svc:summarise"],
+        );
+        let _ = cli(&self.admin, &["role", "delete", GW_ROLE]);
+        let mut sqls = vec!["UPDATE capability_manifest SET approval_tools = '[]'::jsonb WHERE name = 'echo'".to_string()];
+        if !self.prior_uses.is_empty() {
+            sqls.push(format!(
+                "UPDATE capability_manifest SET uses = '{}'::jsonb WHERE name = 'summarise'",
+                self.prior_uses.replace('\'', "''")
+            ));
+        }
+        for sql in sqls {
+            if let Err(e) = psql_scalar(&sql) {
+                eprintln!("gateway_refusal cleanup failed ({sql}): {e:#}");
+            }
+        }
+    }
+}
+
+const GW_ROLE: &str = "approval-svc-echo";
+
 #[test]
 fn gateway_refusal() -> Result<()> {
     ensure_control_plane()?;
-    // summarise `uses` echo; echo's `echo` tool is flagged. The caller is svc:summarise's service token.
-    let _env = Env::start("approval-gw", "approval-gw-user", Opts { echo_capabilities: true, ..Opts::default() })?;
+    // No channel-http adapter is needed: the caller is svc:summarise's service token posting to the gateway.
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _ring = shared_ring();
     let admin = admin_session(ADMIN, ADMIN_PW)?;
-    let role = tmp_json("role", &json!({"permissions": [{"verb": "invoke", "resource": "capability:echo"}]}));
-    cli(&admin, &["role", "put", "approval-svc-echo", "--file", role.to_str().unwrap()])?;
-    let _ = std::fs::remove_file(&role);
-    let _ = cli(
-        &admin,
-        &["binding", "create", "--role", "approval-svc-echo", "--subject-kind", "user", "--subject", "svc:summarise"],
+    let prior_uses = psql_scalar("SELECT uses::text FROM capability_manifest WHERE name = 'summarise'")?;
+    let _guard = GatewayGuard { admin, prior_uses };
+    let admin = &_guard.admin;
+    ensure!(
+        wait_for_deployment("capability-echo", Duration::from_secs(120)) == RolloutOutcome::Ready,
+        "capability-echo never became Ready"
     );
-    let token = mint_service_token(&admin, "summarise")?;
+    // summarise `uses` echo; echo's `echo` tool is flagged.
+    seed_e2e_fixture_with_capability_and(
+        "approval-gw",
+        "approval-gw-user",
+        &["capability:echo"],
+        &[("echo", ECHO_ENDPOINT, &[]), ("summarise", SUMMARISE_ENDPOINT, &[])],
+        &[
+            "--capability-uses",
+            r#"summarise:{"capabilities":["echo"]}"#,
+            "--capability-approval-tools",
+            "echo:echo",
+        ],
+    )?;
+    let role = tmp_json("role", &json!({"permissions": [{"verb": "invoke", "resource": "capability:echo"}]}));
+    cli(admin, &["role", "put", GW_ROLE, "--file", role.to_str().unwrap()])?;
+    let _ = std::fs::remove_file(&role);
+    // Delete first (a leftover from a crashed run), then create strictly: any create failure is a real failure.
+    let _ = cli(admin, &["binding", "delete", "--role", GW_ROLE, "--subject-kind", "user", "--subject", "svc:summarise"]);
+    cli(admin, &["binding", "create", "--role", GW_ROLE, "--subject-kind", "user", "--subject", "svc:summarise"])?;
+    let token = mint_service_token(admin, "summarise")?;
     let broker = PortForward::start("broker", 8443)?;
     let call = |name: &str, args: Value| -> Result<(u16, Value)> {
         let (status, body) = gateway_post_via_broker(
