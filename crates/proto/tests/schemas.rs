@@ -1395,7 +1395,10 @@ fn on_turn_pre_args_reject_drift() {
 fn on_turn_post_args_accept_minimal_and_full() {
     for outcome in ["completed", "refused", "failed", "cancelled"] {
         let v = json!({"turn_kind": "inbound", "outcome": outcome});
-        assert!(validate(SchemaKind::HookOnTurnPostArgs, &v).is_ok(), "{outcome}");
+        assert!(
+            validate(SchemaKind::HookOnTurnPostArgs, &v).is_ok(),
+            "{outcome}"
+        );
     }
     let v = json!({"turn_kind":"task_result","outcome":"completed","text":"","reply":""});
     assert!(validate(SchemaKind::HookOnTurnPostArgs, &v).is_ok());
@@ -1408,7 +1411,13 @@ fn on_turn_post_args_reject_drift() {
     assert!(bad(json!({"outcome":"completed"})), "turn_kind is required");
     assert!(bad(json!({"turn_kind":"inbound","outcome":"timed_out"})));
     assert!(bad(json!({"turn_kind":"nope","outcome":"completed"})));
-    assert!(bad(json!({"turn_kind":"inbound","outcome":"completed","extra":1})));
-    assert!(bad(json!({"turn_kind":"inbound","outcome":"completed","reply":1})));
-    assert!(bad(json!({"turn_kind":"inbound","outcome":"completed","text":null})));
+    assert!(bad(
+        json!({"turn_kind":"inbound","outcome":"completed","extra":1})
+    ));
+    assert!(bad(
+        json!({"turn_kind":"inbound","outcome":"completed","reply":1})
+    ));
+    assert!(bad(
+        json!({"turn_kind":"inbound","outcome":"completed","text":null})
+    ));
 }

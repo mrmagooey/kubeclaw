@@ -1287,18 +1287,28 @@ mod turn_post_args {
                 ("aaa", opted_in()),
                 ("bbb", None),
                 // Opted in on on_turn_pre only: says nothing about on_turn_post.
-                ("ccc", Some(json!({"kubeclaw/on_turn_pre": {"include_text": true}}))),
+                (
+                    "ccc",
+                    Some(json!({"kubeclaw/on_turn_pre": {"include_text": true}})),
+                ),
             ],
         )
         .await;
         let fake = working_capability(HOOK);
         let deps = deps_for(&pool, fake.clone(), 1);
-        run_turn(&deps, ctx(conv, p, TurnKind::Inbound), Some("question".into()), Vec::new())
-            .await
-            .expect("run_turn");
+        run_turn(
+            &deps,
+            ctx(conv, p, TurnKind::Inbound),
+            Some("question".into()),
+            Vec::new(),
+        )
+        .await
+        .expect("run_turn");
         assert_eq!(
             args_of(&fake, "http://aaa.test/mcp"),
-            vec![json!({"turn_kind": "inbound", "outcome": "completed", "text": "question", "reply": "ok"})]
+            vec![
+                json!({"turn_kind": "inbound", "outcome": "completed", "text": "question", "reply": "ok"})
+            ]
         );
         let bare = json!({"turn_kind": "inbound", "outcome": "completed"});
         assert_eq!(args_of(&fake, "http://bbb.test/mcp"), vec![bare.clone()]);
@@ -1311,9 +1321,14 @@ mod turn_post_args {
         let (p, conv) = world(&pool, &[("rag", opted_in())]).await;
         let fake = working_capability(HOOK);
         let deps = deps_for(&pool, fake.clone(), 1);
-        run_turn(&deps, ctx(conv, p, TurnKind::TaskResult), Some("result body".into()), Vec::new())
-            .await
-            .expect("run_turn");
+        run_turn(
+            &deps,
+            ctx(conv, p, TurnKind::TaskResult),
+            Some("result body".into()),
+            Vec::new(),
+        )
+        .await
+        .expect("run_turn");
         assert_eq!(
             args_of(&fake, "http://rag.test/mcp"),
             vec![json!({"turn_kind": "task_result", "outcome": "completed", "reply": "ok"})]
@@ -1327,9 +1342,14 @@ mod turn_post_args {
         let fake = working_capability(HOOK);
         // No scripted reply: the fake LLM's loud Err is the turn's failure.
         let deps = deps_for(&pool, fake.clone(), 0);
-        run_turn(&deps, ctx(conv, p, TurnKind::Inbound), Some("hi".into()), Vec::new())
-            .await
-            .expect("run_turn");
+        run_turn(
+            &deps,
+            ctx(conv, p, TurnKind::Inbound),
+            Some("hi".into()),
+            Vec::new(),
+        )
+        .await
+        .expect("run_turn");
         assert_eq!(
             args_of(&fake, "http://rag.test/mcp"),
             vec![json!({"turn_kind": "inbound", "outcome": "failed", "text": "hi"})]
@@ -1355,8 +1375,11 @@ mod turn_post_args {
                 },
             )
             .expect("idle");
-        deps.turn_control.cancel_turn(&c.turn_id.0, Canceller::Principal(p));
-        run_turn(&deps, c, Some("hi".into()), Vec::new()).await.expect("run_turn");
+        deps.turn_control
+            .cancel_turn(&c.turn_id.0, Canceller::Principal(p));
+        run_turn(&deps, c, Some("hi".into()), Vec::new())
+            .await
+            .expect("run_turn");
         assert_eq!(
             args_of(&fake, "http://rag.test/mcp"),
             vec![json!({"turn_kind": "inbound", "outcome": "cancelled", "text": "hi"})]
@@ -1395,17 +1418,31 @@ mod turn_post_args {
             .finish();
         let _g = tracing::subscriber::set_default(sub);
         let big = "x".repeat(MAX_INLINE_CONTENT_BYTES + 1);
-        let out = run_turn(&deps, ctx(conv, p, TurnKind::Inbound), Some(big), Vec::new())
-            .await
-            .expect("run_turn");
-        assert!(matches!(out, RouteOutcome::Delivered), "the turn's outcome is unchanged");
-        assert!(args_of(&fake, "http://rag.test/mcp").is_empty(), "the over-ceiling call is never made");
+        let out = run_turn(
+            &deps,
+            ctx(conv, p, TurnKind::Inbound),
+            Some(big),
+            Vec::new(),
+        )
+        .await
+        .expect("run_turn");
+        assert!(
+            matches!(out, RouteOutcome::Delivered),
+            "the turn's outcome is unchanged"
+        );
+        assert!(
+            args_of(&fake, "http://rag.test/mcp").is_empty(),
+            "the over-ceiling call is never made"
+        );
         assert_eq!(
             args_of(&fake, "http://zzz.test/mcp"),
             vec![json!({"turn_kind": "inbound", "outcome": "completed"})],
             "a capability that did not opt in is not affected"
         );
         let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
-        assert!(text.contains("WARN") && text.contains("'rag'"), "a WARN names the capability: {text}");
+        assert!(
+            text.contains("WARN") && text.contains("'rag'"),
+            "a WARN names the capability: {text}"
+        );
     }
 }
