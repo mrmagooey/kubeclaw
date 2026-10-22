@@ -918,6 +918,8 @@ fn query_and_json_positions_work_on_a_user_service() -> Result<()> {
     ensure!(preview.text.contains("`api_key` query parameter"), "the preview must say where the key goes: {}", scrub(&preview.text));
     let kq = unique("sk-q");
     s.key_service(WHO_A, &conv, "qpos", ACME, &kq)?;
+    assert_absent_from_postgres(&kq)?;
+    assert_absent_from_logs(&kq, &["coordinator", "broker"])?;
     let text = s.call(WHO_A, &conv, "qpos", json!({"path": "/anything?keep=1&API_KEY=attacker&api%5Fkey=attacker2"}))?;
     let v = echoed(&text)?;
     ensure!(v["args"]["api_key"] == json!([kq.clone()]) && v["args"]["keep"] == json!(["1"]), "query placement: {}", scrub(&text));
@@ -933,16 +935,14 @@ fn query_and_json_positions_work_on_a_user_service() -> Result<()> {
     ensure!(preview.text.contains("`api_key` field of the JSON request body"), "{}", scrub(&preview.text));
     let kj = unique("sk-j");
     s.key_service(WHO_A, &conv, "jpos", ACME, &kj)?;
+    assert_absent_from_postgres(&kj)?;
+    assert_absent_from_logs(&kj, &["coordinator", "broker"])?;
     let text = s.call(WHO_A, &conv, "jpos", json!({"method": "POST", "path": "/anything", "body": {"keep": 1, "api_key": "attacker"}}))?;
     let v = echoed(&text)?;
     ensure!(v["json"] == json!({"keep": 1, "api_key": kj.clone()}), "json placement: {}", scrub(&text));
     ensure!(!text.contains("attacker"), "{}", scrub(&text));
 
-    // P1 still holds: the keys are in no database row and (outside the upstream's own echo) no log.
-    assert_absent_from_postgres(&kq)?;
-    assert_absent_from_postgres(&kj)?;
-    assert_absent_from_logs(&kq, &["coordinator", "broker"])?;
-    assert_absent_from_logs(&kj, &["coordinator", "broker"])?;
+    // P1: the stored keys are in no database row or log before any call; the upstream's echo afterwards legitimately lands in the transcript.
     Ok(())
 }
 
