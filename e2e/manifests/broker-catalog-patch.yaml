@@ -148,6 +148,11 @@
 # like `anthropic` and `ws-echo`: a different mintable credential id, not a
 # second secret.
 #
+# Credential positions (docs/specs/2026-10-21-v2-credential-positions.md): `echo-pos-query`, `echo-pos-json` and `echo-pos-header`
+# are three entries over the SAME echo upstream and the SAME `broker-credentials`/`demo-secret-token` value, one per new position
+# (query parameter, JSON body member, named raw-value header), split by id like `matrix-client`/`matrix-verify`. The broker reads
+# the catalog at start, so applying this patch needs a broker restart (and a broker binary that understands the position objects).
+#
 # G4b (docs/specs/2026-10-05-v2-gateway-chat.md): `chat` is the catalog entry POST /v1/chat/completions forwards to (KUBECLAW_GATEWAY_CHAT_UPSTREAM=chat in kustomization.yaml); fake-llm's /v1/chat/completions is the deterministic vehicle; it reuses broker-credentials/anthropic-fake-key like `embeddings`.
 apiVersion: v1
 kind: ConfigMap
@@ -160,6 +165,9 @@ data:
         { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw-e2e.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/kubeclaw-gateway" } },
         { "id": "echo-passthrough", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-passthrough" } },
         { "id": "echo-credentialed", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-credentialed" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
+        { "id": "echo-pos-query", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": { "type": "query", "param": "api_key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
+        { "id": "echo-pos-json", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": { "type": "json_body", "field": "api_key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
+        { "id": "echo-pos-header", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": { "type": "header", "name": "X-Subscription-Token" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
         { "id": "range-probe", "cidr": "192.168.58.0/24", "ports": [18080], "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/range-probe" } },
         { "id": "anthropic", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
         { "id": "ws-echo", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" }, "websocket": true },
