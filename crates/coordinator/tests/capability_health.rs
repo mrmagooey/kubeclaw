@@ -1517,7 +1517,8 @@ async fn admin_get_and_list_show_health_with_the_manifest_members_unchanged() {
             "endpoint",
             "credentials",
             "hooks",
-            "uses"
+            "uses",
+            "approval_tools"
         ]
         .contains(&k.as_str())),
         "{without_health:?}"
