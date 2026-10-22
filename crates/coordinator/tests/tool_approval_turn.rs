@@ -1,0 +1,691 @@
+//! Tool approval in the turn loop (docs/specs/2026-10-22-v2-tool-approval.md 4.1, 4.3, 4.6, 5): a gated call is held
+//! until the turn's owner answers through the registry, or refused fail-closed. Real `run_turn`, real Postgres, a
+//! recording sink that stands in for the channel (prompts arrive through `send_ephemeral_reply`).
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{
+    done, grant_both, insert_background_tool, insert_tool, insert_user, result_text, rich_deps, shared_log_buf,
+    task_world, turn_ctx,
+};
+use kubeclaw_coordinator::jobs::JobResult;
+use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::approval::{canonical_args, render_prompt, Decision};
+use kubeclaw_coordinator::turn::control::{Admission, Canceller, Entered, Owner, SlotKey, TurnControl};
+use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
+use kubeclaw_coordinator::turn::{OutboundRich, TurnKind, TURN_CANCELLED_CODE};
+use kubeclaw_coordinator::{
+    run_turn, CallResult, FakeCapability, FakeJobRunner, LlmProvider, McpTool, OutboundSink, RouteOutcome, TurnContext,
+    TurnDeps,
+};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+
+const HANG: Duration = Duration::from_secs(30);
+const CHAN: &str = "chan-1";
+const NATIVE: &str = "alice-native";
+
+/// Records every ephemeral prompt and every terminal End; `outcome` is what `send_ephemeral_reply` answers.
+struct Sink {
+    prompts: Mutex<Vec<(String, String, String, String)>>,
+    outcome: Mutex<RouteOutcome>,
+    ends: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl Sink {
+    fn new() -> Arc<Self> {
+        Arc::new(Sink {
+            prompts: Default::default(),
+            outcome: Mutex::new(RouteOutcome::Delivered),
+            ends: Default::default(),
+        })
+    }
+    fn set_outcome(&self, o: RouteOutcome) {
+        *self.outcome.lock().unwrap() = o;
+    }
+    fn prompts(&self) -> Vec<(String, String, String, String)> {
+        self.prompts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for Sink {
+    fn bind_turn(&self, _t: &str, _i: &str) {}
+    async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(&self, t: &str, _text: &str, _e: Option<String>, _r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+        self.ends.lock().unwrap().push((t.to_string(), None));
+        Ok(RouteOutcome::Delivered)
+    }
+    async fn send_end_coded(&self, t: &str, code: &str, _m: &str) -> anyhow::Result<RouteOutcome> {
+        self.ends.lock().unwrap().push((t.to_string(), Some(code.to_string())));
+        Ok(RouteOutcome::Delivered)
+    }
+    async fn send_ephemeral_reply(&self, running: &str, fresh: &str, conv: &str, text: &str) -> RouteOutcome {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((running.into(), fresh.into(), conv.into(), text.into()));
+        self.outcome.lock().unwrap().clone()
+    }
+}
+
+struct Ping;
+#[async_trait::async_trait]
+impl BuiltinTool for Ping {
+    fn name(&self) -> &'static str {
+        "ping"
+    }
+    fn description(&self) -> &'static str {
+        "ping"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn call(&self, _c: &TurnContext, _a: Value, _m: CallMeta) -> anyhow::Result<Value> {
+        Ok(json!({"pong": true}))
+    }
+}
+
+/// Runs the inner provider, but first runs `hook` on its `at`-th call (used to change state between the visible list
+/// and the dispatch of a tool call).
+struct HookLlm {
+    inner: Arc<FakeLlm>,
+    calls: std::sync::atomic::AtomicUsize,
+    at: usize,
+    pool: PgPool,
+    revoke_user: String,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for HookLlm {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == self.at {
+            sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1")
+                .bind(&self.revoke_user)
+                .execute(&self.pool)
+                .await?;
+        }
+        self.inner.complete(req).await
+    }
+}
+
+struct W {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    alice: PrincipalId,
+    sink: Arc<Sink>,
+    cap: Arc<FakeCapability>,
+    jobs: Arc<FakeJobRunner>,
+    llm: Arc<FakeLlm>,
+    deps: Arc<TurnDeps>,
+}
+
+fn send_tool() -> McpTool {
+    McpTool {
+        name: "send".into(),
+        description: "d".into(),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+    }
+}
+
+fn call(id: &str, name: &str, args: Value) -> StreamEvent {
+    StreamEvent::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: args,
+    }
+}
+
+/// One assistant message making all `calls`.
+fn batch(calls: Vec<StreamEvent>) -> Vec<StreamEvent> {
+    let mut v = calls;
+    v.push(StreamEvent::End {
+        stop_reason: "tool_use".into(),
+    });
+    v
+}
+
+fn send_args() -> Value {
+    json!({"to": "a", "body": "é"})
+}
+
+/// alice on `chan-1` with: capability `mail` (`send` gated, `peek` not), registry tools `reg_gated` (requires_approval),
+/// `bg_gated` (background + requires_approval) and `plain`, and the builtin `ping`; all granted (grants ∩ ceiling).
+async fn world_with(script: Vec<Vec<StreamEvent>>, timeout: Duration, llm: Option<Arc<dyn LlmProvider>>) -> W {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let t = task_world(&pool, json!({"tasks": true}), true).await;
+    common::seed_capability(&pool, "mail", "http://mail.test/mcp", &[]).await;
+    sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"send\"]'::jsonb WHERE name = 'mail'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_tool(&pool, "reg_gated").await;
+    insert_tool(&pool, "plain").await;
+    insert_background_tool(&pool, "bg_gated", 3600, json!({})).await;
+    sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name IN ('reg_gated', 'bg_gated')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for res in ["capability:mail", "tool:reg_gated", "tool:plain", "tool:bg_gated", "tool:ping"] {
+        grant_both(&pool, &t.principal, CHAN, res).await;
+    }
+    let mut results = HashMap::new();
+    let ok = |s: &str| CallResult {
+        content: json!([{"type": "text", "text": s}]),
+        is_error: false,
+    };
+    results.insert("send".to_string(), ok("mail-sent"));
+    results.insert("peek".to_string(), ok("peeked"));
+    let peek = McpTool {
+        name: "peek".into(),
+        ..send_tool()
+    };
+    let cap = Arc::new(FakeCapability::new(vec![send_tool(), peek], results));
+    let mut canned = HashMap::new();
+    for n in ["reg_gated", "plain"] {
+        canned.insert(
+            n.to_string(),
+            JobResult::Ok(json!({"content": [{"type": "text", "text": format!("{n}-out")}], "isError": false})),
+        );
+    }
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    let sink = Sink::new();
+    let fake_llm = Arc::new(FakeLlm::scripted(script));
+    let provider: Arc<dyn LlmProvider> = llm.unwrap_or_else(|| fake_llm.clone());
+    let mut d = rich_deps(pool.clone(), provider, cap.clone(), sink.clone());
+    d.jobs = jobs.clone();
+    d.builtins = vec![Arc::new(Ping)];
+    d.turn_control = Arc::new(TurnControl::default().with_approval_timeout(timeout));
+    W {
+        pool,
+        _g: g,
+        alice: t.principal,
+        sink,
+        cap,
+        jobs,
+        llm: fake_llm,
+        deps: Arc::new(d),
+    }
+}
+
+async fn world(script: Vec<Vec<StreamEvent>>) -> W {
+    world_with(script, Duration::from_secs(60), None).await
+}
+
+fn owner(w: &W) -> Owner {
+    Owner::new(w.alice, NATIVE)
+}
+
+fn key(conv: &str) -> SlotKey {
+    SlotKey::new(CHAN, conv)
+}
+
+struct Running {
+    handle: tokio::task::JoinHandle<anyhow::Result<RouteOutcome>>,
+    turn_id: String,
+    conv: String,
+}
+
+/// Admits and spawns one turn (kind `kind`) in conversation `conv`; the slot is held for the turn's life.
+async fn spawn_turn(w: &W, kind: TurnKind, conv: &str) -> Running {
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, conv).await;
+    ctx.kind = kind;
+    ctx.native_identity = Some(NATIVE.to_string());
+    let turn_id = ctx.turn_id.0.clone();
+    let slot = match w.deps.turn_control.enter(
+        key(conv),
+        Admission {
+            turn_id: turn_id.clone(),
+            owner: owner(w),
+            idempotency_key: None,
+        },
+    ) {
+        Entered::Running(g) => g,
+        _ => panic!("the conversation was expected to be idle"),
+    };
+    let deps = w.deps.clone();
+    let handle = tokio::spawn(async move {
+        let _slot = slot;
+        run_turn(&deps, ctx, Some("go".into()), Vec::new()).await
+    });
+    Running {
+        handle,
+        turn_id,
+        conv: conv.to_string(),
+    }
+}
+
+/// Waits (bounded) for the `n`-th prompt and returns `(code, full text)`.
+async fn prompt(w: &W, n: usize) -> (String, String) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(p) = w.sink.prompts().get(n - 1) {
+                let text = p.3.clone();
+                let code = text.split("/approve ").nth(1).unwrap()[..6].to_string();
+                return (code, text);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("prompt {n} never arrived"))
+}
+
+fn decide(w: &W, conv: &str, code: &str, d: Decision) -> Result<(), kubeclaw_coordinator::turn::approval::NoMatch> {
+    w.deps.turn_control.approvals().decide(&key(conv), &owner(w), code, d)
+}
+
+/// Joins the turn and asserts nothing is left pending (test 15, applied to every test).
+async fn finish(w: &W, r: Running) {
+    tokio::time::timeout(HANG, r.handle).await.expect("turn hung").unwrap().expect("run_turn");
+    assert!(
+        !w.deps.turn_control.approvals().pending(&key(&r.conv)),
+        "no pending approval may outlive its turn"
+    );
+}
+
+type AuditRow = (String, String, String, String, Option<String>, Option<String>);
+
+async fn approval_audit(pool: &PgPool) -> Vec<AuditRow> {
+    sqlx::query_as(
+        "SELECT resource, verb, verdict, reason, turn_id, via FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn reasons(rows: &[AuditRow]) -> Vec<&str> {
+    rows.iter().map(|r| r.3.as_str()).collect()
+}
+
+/// How many times the capability's `send` tool was actually called (`calls()` is `(endpoint, token, tool)`).
+fn sends(w: &W) -> usize {
+    w.cap.calls().iter().filter(|(_, _, t)| t == "send").count()
+}
+
+fn text_of(w: &W, req_idx: usize, id: &str) -> String {
+    result_text(&w.llm.requests()[req_idx], id)
+}
+
+fn is_error_of(w: &W, req_idx: usize, id: &str) -> bool {
+    common::result_block(&w.llm.requests()[req_idx], id)["is_error"].as_bool().unwrap_or(false)
+}
+
+const DECLINED: &str = "The user declined this tool call.";
+const EXPIRED: &str = "This tool call was not approved before the approval request expired.";
+const NO_USER: &str = "This tool requires approval but no user is present to approve it.";
+const TOO_LARGE: &str = "This tool call needs approval but its arguments are too large to review.";
+const NOT_DELIVERED: &str = "The approval request could not be delivered to the user, so the tool call was not run.";
+
+#[tokio::test]
+async fn approve_runs_the_tool_with_the_approved_args_and_audits() {
+    let log = shared_log_buf();
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    let (running, fresh, conv, _) = w.sink.prompts()[0].clone();
+    assert_eq!((running.as_str(), conv.as_str()), (r.turn_id.as_str(), "c1"));
+    assert_ne!(fresh, r.turn_id, "the prompt rides a fresh turn id");
+    // The prompt is the renderer's output for exactly the arguments the model sent.
+    let canon = canonical_args(&send_args());
+    assert!(text.starts_with(&render_prompt("mail__send", &canon, &code, chrono::Utc::now(), 60)[..60]));
+    assert!(text.contains(&canon) && text.contains(&format!("/deny {code}")));
+    assert!(sends(&w) == 0, "nothing ran before the decision");
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+
+    assert_eq!(sends(&w), 1);
+    let seen: Vec<Value> = w.cap.arguments().into_iter().map(|(_, a)| a).collect();
+    assert_eq!(seen, vec![send_args()], "dispatched args equal the model's value");
+    assert!(text_of(&w, 1, "c1").contains("mail-sent"), "the model got the tool output");
+    let rows = approval_audit(&w.pool).await;
+    assert_eq!(rows.len(), 1);
+    let (res, verb, verdict, reason, turn, via) = rows[0].clone();
+    assert_eq!((res.as_str(), verb.as_str(), verdict.as_str(), reason.as_str()), ("approval:mail__send", "invoke", "allow", "approved"));
+    assert_eq!(turn.as_deref(), Some(w.sink.prompts()[0].0.as_str()));
+    assert_eq!(via.as_deref(), Some("channel:chan-1"));
+    // Neither the code nor the arguments reach the logs (INFO and above are captured).
+    let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(!logs.contains(&code) && !logs.contains("\"to\":\"a\""), "code/args leaked into logs");
+}
+
+#[tokio::test]
+async fn deny_refuses_with_the_declined_text_and_does_not_call() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    finish(&w, r).await;
+    assert!(sends(&w) == 0);
+    assert_eq!(text_of(&w, 1, "c1"), DECLINED);
+    assert!(is_error_of(&w, 1, "c1"));
+    let rows = approval_audit(&w.pool).await;
+    assert_eq!((reasons(&rows), rows[0].2.as_str()), (vec!["declined"], "deny"));
+}
+
+#[tokio::test]
+async fn timeout_expires() {
+    let w = world_with(
+        vec![batch(vec![call("c1", "mail__send", send_args())]), done()],
+        Duration::from_millis(200),
+        None,
+    )
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await; // the turn ends on its own: the wait is bounded by the timeout
+    assert!(sends(&w) == 0);
+    assert_eq!(text_of(&w, 1, "c1"), EXPIRED);
+    assert!(is_error_of(&w, 1, "c1"));
+    let rows = approval_audit(&w.pool).await;
+    assert_eq!((reasons(&rows), rows[0].2.as_str()), (vec!["expired"], "deny"));
+    assert!(!w.deps.turn_control.approvals().pending(&key("c1")));
+}
+
+#[tokio::test]
+async fn wrong_owner_then_right_owner() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    let other = Owner::new(insert_user(&w.pool, "mallory").await, "mallory-native");
+    assert!(w.deps.turn_control.approvals().decide(&key("c1"), &other, &code, Decision::Approve).is_err());
+    assert!(w.deps.turn_control.approvals().pending(&key("c1")), "the entry survives a wrong owner");
+    assert!(!r.handle.is_finished(), "the turn is still waiting");
+    assert!(sends(&w) == 0);
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert!(sends(&w) > 0, "the right owner's approval ran the tool");
+}
+
+#[tokio::test]
+async fn second_decide_is_no_match_after_approval() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert!(decide(&w, "c1", &code, Decision::Approve).is_err());
+    assert!(decide(&w, "c1", &code, Decision::Deny).is_err());
+    finish(&w, r).await;
+    assert_eq!(sends(&w), 1);
+}
+
+#[tokio::test]
+async fn cancel_while_pending() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    let report = w.deps.turn_control.cancel_for_owner(&key("c1"), &owner(&w), Canceller::Principal(w.alice));
+    assert!(report.running);
+    let turn_id = r.turn_id.clone();
+    finish(&w, r).await;
+    assert!(decide(&w, "c1", &code, Decision::Approve).is_err(), "a later /approve gets the no-match path");
+    assert!(sends(&w) == 0);
+    assert!(w.sink.ends.lock().unwrap().iter().any(|(t, c)| *t == turn_id && c.as_deref() == Some(TURN_CANCELLED_CODE)));
+    assert!(approval_audit(&w.pool).await.is_empty(), "a cancel writes no approval row");
+}
+
+#[tokio::test]
+async fn scheduled_and_task_result_turns_auto_deny() {
+    for kind in [TurnKind::Scheduled, TurnKind::TaskResult] {
+        let w = world(vec![
+            batch(vec![call("c1", "mail__send", send_args()), call("c2", "bg_gated", json!({}))]),
+            done(),
+        ])
+        .await;
+        let r = spawn_turn(&w, kind, "c1").await;
+        finish(&w, r).await;
+        assert_eq!(text_of(&w, 1, "c1"), NO_USER, "{kind:?}");
+        assert_eq!(text_of(&w, 1, "c2"), NO_USER, "{kind:?}: the background tool is gated too");
+        assert!(w.sink.prompts().is_empty(), "{kind:?}: no prompt for a turn with no user");
+        assert!(sends(&w) == 0);
+        assert!(w.jobs.started().is_empty(), "{kind:?}: no Job was started");
+        let rows = approval_audit(&w.pool).await;
+        assert_eq!(reasons(&rows), vec!["no_user", "no_user"], "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn flagged_background_tool_starts_only_after_inbound_approval() {
+    let w = world(vec![batch(vec![call("c1", "bg_gated", json!({"x": 1}))]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert!(w.jobs.started().is_empty(), "nothing starts before the decision");
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.jobs.started().len(), 1, "exactly one Job after approval");
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["approved"]);
+}
+
+#[tokio::test]
+async fn oversized_args_refused_without_a_prompt() {
+    // canonical `{"a":"<n x>"}` is n + 8 bytes: 4001 is refused, 4000 is prompted.
+    let big = json!({"to": "x".repeat(3992)});
+    let edge = json!({"a": "y".repeat(3992)});
+    assert_eq!((canonical_args(&big).len(), canonical_args(&edge).len()), (4001, 4000));
+    let w = world(vec![
+        batch(vec![call("c1", "mail__send", big), call("c2", "reg_gated", edge)]),
+        done(),
+    ])
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, text) = prompt(&w, 1).await;
+    assert!(text.contains("reg_gated"), "only the 4000-byte call was prompted");
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.sink.prompts().len(), 1);
+    assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
+    assert!(text_of(&w, 1, "c2").contains("reg_gated-out"));
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["args_too_large", "approved"]);
+}
+
+#[tokio::test]
+async fn prompt_failed_for_every_non_delivered_outcome() {
+    let outcomes = [
+        RouteOutcome::Dropped,
+        RouteOutcome::Deduped,
+        RouteOutcome::Buffered,
+        RouteOutcome::UnknownInstance,
+    ];
+    let mut script = Vec::new();
+    for i in 0..outcomes.len() {
+        script.push(batch(vec![call(&format!("c{i}"), "mail__send", send_args())]));
+        script.push(done());
+    }
+    let w = world(script).await;
+    let started = std::time::Instant::now();
+    for (i, o) in outcomes.iter().enumerate() {
+        w.sink.set_outcome(o.clone());
+        let r = spawn_turn(&w, TurnKind::Inbound, &format!("conv-{i}")).await;
+        finish(&w, r).await;
+        assert_eq!(text_of(&w, 2 * i + 1, &format!("c{i}")), NOT_DELIVERED, "{o:?}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(20), "no outcome waited for a decision");
+    assert!(sends(&w) == 0);
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["prompt_failed"; 4]);
+}
+
+#[tokio::test]
+async fn repeat_declined_does_not_prompt_again() {
+    let w = world(vec![
+        batch(vec![
+            call("c1", "mail__send", send_args()),
+            call("c2", "mail__send", send_args()),
+            call("c3", "reg_gated", json!({})),
+        ]),
+        done(),
+        batch(vec![call("c4", "mail__send", send_args())]),
+        done(),
+    ])
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    let (code2, text2) = prompt(&w, 2).await; // the different flagged tool still prompts
+    assert!(text2.contains("reg_gated"));
+    assert_eq!(decide(&w, "c1", &code2, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.sink.prompts().len(), 2, "the repeat of the declined tool was not prompted");
+    assert_eq!(text_of(&w, 1, "c1"), DECLINED);
+    assert_eq!(text_of(&w, 1, "c2"), DECLINED, "the same text as the first refusal");
+    assert!(text_of(&w, 1, "c3").contains("reg_gated-out"));
+    assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["declined", "repeat_declined", "approved"]);
+
+    // A following turn prompts again.
+    let r2 = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code3, _) = prompt(&w, 3).await;
+    assert_eq!(decide(&w, "c1", &code3, Decision::Deny), Ok(()));
+    finish(&w, r2).await;
+    assert_eq!(w.sink.prompts().len(), 3);
+}
+
+#[tokio::test]
+async fn audit_insert_failure_on_approved_does_not_run_the_tool() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    // Only approval rows fail: a trigger in this test's own database (the fixture is per test).
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_approval_rows() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'no approval rows'; END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER refuse_approval_rows BEFORE INSERT ON authz_audit FOR EACH ROW \
+         WHEN (NEW.resource LIKE 'approval:%') EXECUTE FUNCTION refuse_approval_rows();",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), "The approval could not be recorded, so the tool call was not run.");
+    assert!(is_error_of(&w, 1, "c1"));
+    assert!(sends(&w) == 0, "the tool did not run");
+}
+
+#[tokio::test]
+async fn quota_authz_and_schema_refusals_never_prompt() {
+    let script = vec![
+        batch(vec![call("c1", "mail__send", json!({}))]), // schema: `to` is required
+        done(),
+        batch(vec![call("c2", "mail__send", send_args())]), // quota exhausted
+        done(),
+        batch(vec![call("c3", "mail__send", send_args())]), // grant revoked after the listing
+        done(),
+    ];
+    // The revoke hook is armed at the 5th LLM call (the 3rd turn's first); the user id is known only after seeding, so
+    // build the world with a placeholder provider, then swap in the hook provider.
+    let mut w = world(script.clone()).await;
+    let hook = Arc::new(HookLlm {
+        inner: Arc::new(FakeLlm::scripted(script)),
+        calls: Default::default(),
+        at: 5,
+        pool: w.pool.clone(),
+        revoke_user: w.alice.0.to_string(),
+    });
+    let mut d = rich_deps(w.pool.clone(), hook.clone(), w.cap.clone(), w.sink.clone());
+    d.jobs = w.jobs.clone();
+    d.turn_control = w.deps.turn_control.clone();
+    w.deps = Arc::new(d);
+
+    let r = spawn_turn(&w, TurnKind::Inbound, "k1").await;
+    finish(&w, r).await;
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 0, 1, 0)")
+        .bind(w.alice.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r = spawn_turn(&w, TurnKind::Inbound, "k2").await;
+    finish(&w, r).await;
+    sqlx::query("DELETE FROM quota_bucket WHERE principal = $1").bind(w.alice.0).execute(&w.pool).await.unwrap();
+    let r = spawn_turn(&w, TurnKind::Inbound, "k3").await;
+    finish(&w, r).await;
+
+    // Positive controls: each call really was refused for its OWN reason (not silently dropped).
+    let reqs = hook.inner.requests();
+    let block = |i: usize, id: &str| common::result_block(&reqs[i], id);
+    assert_eq!(block(1, "c1")["is_error"], true);
+    assert!(result_text(&reqs[1], "c1").contains("to"), "schema refusal names the argument");
+    assert!(result_text(&reqs[3], "c2").starts_with("quota exceeded for tool_invocation"));
+    assert!(result_text(&reqs[5], "c3").contains("no longer authorized"));
+    assert!(w.sink.prompts().is_empty(), "no refusal reached the approval prompt");
+    assert!(sends(&w) == 0);
+    assert!(approval_audit(&w.pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn builtin_and_ungated_capability_tool_never_prompt() {
+    let w = world(vec![
+        batch(vec![
+            call("c1", "ping", json!({})),
+            call("c2", "mail__peek", json!({"to": "a"})),
+            call("c3", "plain", json!({})),
+        ]),
+        done(),
+    ])
+    .await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert!(w.sink.prompts().is_empty());
+    assert!(text_of(&w, 1, "c1").contains("pong"));
+    assert!(text_of(&w, 1, "c2").contains("peeked"));
+    assert!(text_of(&w, 1, "c3").contains("plain-out"));
+    assert!(approval_audit(&w.pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn no_pending_state_leaks() {
+    // Every other test joins through `finish`, which asserts this; here the registry is also empty after each outcome.
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    assert!(!w.deps.turn_control.approvals().pending(&key("c1")));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert!(w.deps.turn_control.approvals().pending(&key("c1")), "positive control: it is pending while waiting");
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    finish(&w, r).await;
+    assert!(!w.deps.turn_control.approvals().pending(&key("c1")));
+}
+
+#[tokio::test]
+async fn unmatched_approval_tools_item_warns_once_per_listing() {
+    use kubeclaw_coordinator::capability::health::CapabilityHealth;
+    use kubeclaw_coordinator::turn::tools::visible_tool_list;
+    let log = shared_log_buf();
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    common::insert_channel(&pool, CHAN).await;
+    for name in ["logcap", "starcap"] {
+        common::seed_capability(&pool, name, "http://x.test/mcp", &[]).await;
+        grant_both(&pool, &alice, CHAN, &format!("capability:{name}")).await;
+    }
+    sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"ghostitem\", \"send\"]'::jsonb WHERE name = 'logcap'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"*\"]'::jsonb WHERE name = 'starcap'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = turn_ctx(&pool, alice, CHAN, "c1").await;
+    let policy = kubeclaw_policy::SqlPolicyEngine::new(pool.clone());
+    let keyring = kubeclaw_broker::KeyRing::generate("t");
+    let fake = FakeCapability::new(vec![send_tool()], HashMap::new());
+    for _ in 0..2 {
+        visible_tool_list(&pool, &policy, &ctx, &[], &fake, Some(&keyring), Duration::from_secs(60), &CapabilityHealth::disabled())
+            .await
+            .unwrap();
+    }
+    let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    let warns: Vec<&str> = logs.lines().filter(|l| l.contains("approval_tools item matches no tool")).collect();
+    let for_logcap: Vec<_> = warns.iter().filter(|l| l.contains("logcap") && l.contains("ghostitem")).collect();
+    assert_eq!(for_logcap.len(), 2, "one WARN per listing for the unmatched item: {warns:?}");
+    assert!(warns.iter().all(|l| l.contains("WARN")));
+    assert!(!warns.iter().any(|l| l.contains("starcap") || l.contains("item=send") || l.contains("item=\"send\"")), "{warns:?}");
+}

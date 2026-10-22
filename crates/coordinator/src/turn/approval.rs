@@ -286,6 +286,61 @@ impl ApprovalRegistry {
     }
 }
 
+/// Why a gated call was refused before dispatch (spec 4.1). `reason()` is the audit reason; `text()` is what the model sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Declined,
+    Expired,
+    NoUser,
+    ArgsTooLarge,
+    PromptFailed,
+}
+
+impl Refusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Refusal::Declined => "declined",
+            Refusal::Expired => "expired",
+            Refusal::NoUser => "no_user",
+            Refusal::ArgsTooLarge => "args_too_large",
+            Refusal::PromptFailed => "prompt_failed",
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::Declined => "The user declined this tool call.",
+            Refusal::Expired => "This tool call was not approved before the approval request expired.",
+            Refusal::NoUser => "This tool requires approval but no user is present to approve it.",
+            Refusal::ArgsTooLarge => "This tool call needs approval but its arguments are too large to review.",
+            Refusal::PromptFailed => "The approval request could not be delivered to the user, so the tool call was not run.",
+        }
+    }
+}
+
+pub const RECORD_FAILED_TEXT: &str = "The approval could not be recorded, so the tool call was not run.";
+
+/// Per-turn first refusal text by qualified tool name: a tool refused once is not offered for approval again this turn.
+#[derive(Default)]
+pub struct TurnApprovals {
+    refused: Mutex<HashMap<String, &'static str>>,
+}
+
+impl TurnApprovals {
+    pub fn recorded(&self, tool: &str) -> Option<&'static str> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(tool).copied()
+    }
+
+    /// The first refusal wins.
+    pub fn record(&self, tool: &str, r: Refusal) {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(tool.to_string())
+            .or_insert(r.text());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +353,26 @@ mod tests {
     }
     fn owner(p: u128) -> Owner {
         Owner::new(PrincipalId(uuid::Uuid::from_u128(p)), "native")
+    }
+
+    #[test]
+    fn refusal_reasons_and_texts_and_first_refusal_wins() {
+        let all = [
+            (Refusal::Declined, "declined", "The user declined this tool call."),
+            (Refusal::Expired, "expired", "This tool call was not approved before the approval request expired."),
+            (Refusal::NoUser, "no_user", "This tool requires approval but no user is present to approve it."),
+            (Refusal::ArgsTooLarge, "args_too_large", "This tool call needs approval but its arguments are too large to review."),
+            (Refusal::PromptFailed, "prompt_failed", "The approval request could not be delivered to the user, so the tool call was not run."),
+        ];
+        for (r, reason, text) in all {
+            assert_eq!((r.reason(), r.text()), (reason, text));
+        }
+        let t = TurnApprovals::default();
+        assert_eq!(t.recorded("a"), None);
+        t.record("a", Refusal::Declined);
+        t.record("a", Refusal::Expired);
+        assert_eq!(t.recorded("a"), Some(Refusal::Declined.text()));
+        assert_eq!(t.recorded("b"), None);
     }
 
     #[test]

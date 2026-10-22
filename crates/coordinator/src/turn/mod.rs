@@ -529,6 +529,84 @@ async fn persist_synthetic_error_results(
     }
 }
 
+fn error_result(text: &str) -> serde_json::Value {
+    serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `None` = proceed; `Some` = the
+/// model-visible refusal. Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
+/// The arguments and the code are never logged or audited.
+async fn approval_gate(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    name: &str,
+    arguments: &serde_json::Value,
+    approvals: &approval::TurnApprovals,
+) -> Option<serde_json::Value> {
+    use approval::{Decision, Refusal};
+    let via = format!("channel:{}", ctx.channel_instance);
+    let audit = |reason: &'static str| {
+        let (pool, via) = (&deps.pool, &via);
+        async move {
+            kubeclaw_store::audit::insert_approval_audit(pool, ctx.principal.0, name, reason, Some(&ctx.turn_id.0), via).await
+        }
+    };
+    let refuse = |r: Refusal| async move {
+        if let Err(e) = audit(r.reason()).await {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
+        }
+        approvals.record(name, r);
+        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = r.reason(), "tool approval refused");
+        Some(error_result(r.text()))
+    };
+
+    if let Some(text) = approvals.recorded(name) {
+        if let Err(e) = audit("repeat_declined").await {
+            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
+        }
+        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "repeat_declined", "tool approval refused");
+        return Some(error_result(text));
+    }
+    if ctx.kind != TurnKind::Inbound {
+        return refuse(Refusal::NoUser).await;
+    }
+    let canon = approval::canonical_args(arguments);
+    if canon.len() > approval::MAX_ARGS_BYTES {
+        return refuse(Refusal::ArgsTooLarge).await;
+    }
+    let key = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
+    let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
+    let timeout = deps.turn_control.approval_timeout();
+    let Ok((code, rx, _guard, expires_at)) = deps.turn_control.approvals().register(&key, owner, name, timeout) else {
+        return refuse(Refusal::PromptFailed).await;
+    };
+    let prompt = approval::render_prompt(name, &canon, &code, expires_at, timeout.as_secs());
+    let fresh = uuid::Uuid::new_v4().to_string();
+    let outcome = deps.outbound.send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt).await;
+    if outcome != RouteOutcome::Delivered {
+        return refuse(Refusal::PromptFailed).await; // `_guard` drops here: no wait, no entry left
+    }
+    // A closed channel (the registry replaced or removed an expired entry) is an expiry, never a turn error.
+    let decision = tokio::select! {
+        d = rx => d.ok(),
+        _ = tokio::time::sleep(timeout) => None,
+    };
+    match decision {
+        Some(Decision::Approve) => match audit("approved").await {
+            Ok(()) => {
+                tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "tool approval granted");
+                None
+            }
+            Err(e) => {
+                tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
+                Some(error_result(approval::RECORD_FAILED_TEXT))
+            }
+        },
+        Some(Decision::Deny) => refuse(Refusal::Declined).await,
+        None => refuse(Refusal::Expired).await,
+    }
+}
+
 // ponytail: 8 positional args is the honest shape of "every distinct
 // per-call input this needs" -- mirrors `build_job_spec`'s own
 // `#[allow(clippy::too_many_arguments)]` for the same reason; revisit if
@@ -544,6 +622,7 @@ async fn run_one_tool_call(
     tool_use_id: &str,
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
+    approvals: &approval::TurnApprovals,
 ) -> anyhow::Result<serde_json::Value> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
@@ -616,6 +695,12 @@ async fn run_one_tool_call(
                 "content": [{"type": "text", "text": message}],
                 "isError": true,
             }));
+        }
+    }
+
+    if approval::gated(&tool.source) {
+        if let Some(blocked) = approval_gate(deps, ctx, name, &arguments, approvals).await {
+            return Ok(blocked);
         }
     }
 
@@ -1682,6 +1767,7 @@ async fn run_turn_body(
     let images_enabled = deps.llm.supports_images();
     let mut turn_rich = seeded_rich.unwrap_or_default();
     let mut final_text = String::new();
+    let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
         // the broker inside the provider impl (Task 3); this loop never
@@ -1802,6 +1888,7 @@ async fn run_turn_body(
                 id,
                 &owned_blobs,
                 &resolved,
+                &approvals,
             )
             .await
             {

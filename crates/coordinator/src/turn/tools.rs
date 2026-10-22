@@ -617,6 +617,9 @@ async fn visible_capability_tools(
     for ((row, _token, _epoch), listed) in to_list.into_iter().zip(results) {
         match listed {
             Ok(tools) => {
+                for item in unmatched_approval_items(&row, &tools) {
+                    tracing::warn!(capability = %row.name, item = %item, "approval_tools item matches no tool in this listing");
+                }
                 for (qualified, tool) in admit_capability_tools(&row.name, tools) {
                     producers.entry(qualified).or_default().push((
                         row.clone(),
@@ -667,6 +670,15 @@ async fn visible_capability_tools(
     }
 
     Ok(out)
+}
+
+/// `approval_tools` items that are not `"*"` and name no tool of `listed` (a typo here silently gates nothing).
+pub fn unmatched_approval_items<'a>(row: &'a CapabilityRow, listed: &[crate::capability::McpTool]) -> Vec<&'a str> {
+    row.approval_tools
+        .iter()
+        .map(String::as_str)
+        .filter(|i| *i != "*" && !listed.iter().any(|t| t.name == *i))
+        .collect()
 }
 
 /// The bits of an `McpTool` this module still needs once its name has been
@@ -1102,5 +1114,42 @@ mod args_check_tests {
         assert!(msg.contains("p"), "{msg}");
         let short = arguments_error_message("t", &vec!["e".to_string(); 7]);
         assert!(short.ends_with("(and 2 more)"), "{short}");
+    }
+}
+
+#[cfg(test)]
+mod unmatched_approval_tests {
+    use super::*;
+
+    fn row(items: &[&str]) -> CapabilityRow {
+        CapabilityRow {
+            name: "c".into(),
+            endpoint: "http://c".into(),
+            hooks: vec![],
+            user_credentials: vec![],
+            uses: Default::default(),
+            identity_claims: None,
+            hook_config: Default::default(),
+            approval_tools: items.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn listed(names: &[&str]) -> Vec<crate::capability::McpTool> {
+        names
+            .iter()
+            .map(|n| crate::capability::McpTool {
+                name: n.to_string(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unmatched_items_skip_star_and_listed_names_and_are_case_sensitive() {
+        let r = row(&["send", "ghost", "*", "Read"]);
+        assert_eq!(unmatched_approval_items(&r, &listed(&["send", "read"])), vec!["ghost", "Read"]);
+        assert!(unmatched_approval_items(&row(&["*"]), &listed(&[])).is_empty());
+        assert!(unmatched_approval_items(&row(&[]), &listed(&["a"])).is_empty());
     }
 }
