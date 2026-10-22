@@ -21,9 +21,17 @@ pub struct CapabilityRow {
     pub identity_claims: Option<crate::registry::IdentityClaimsDecl>,
     /// Per-hook settings (forgejo #122 #123), read leniently; use `hook_budget` / `hook_mime_filter`.
     pub hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
+    /// Own tool names (or `"*"`) whose calls need the user's /approve (spec 3.2); read leniently.
+    pub approval_tools: Vec<String>,
 }
 
 impl CapabilityRow {
+    /// Whether a call to this capability's own tool `raw_tool` needs the user's approval (spec 3.2): `"*"` or an exact,
+    /// case-sensitive item. Hooks never reach this (they are not model-visible).
+    pub fn approval_gated(&self, raw_tool: &str) -> bool {
+        self.approval_tools.iter().any(|i| i == "*" || i == raw_tool)
+    }
+
     /// The time budget of this capability's `kind` hook: its configured `budget_secs` clamped to 1..=30 s, else 10 s.
     pub fn hook_budget(&self, kind: crate::hook_names::HookKind) -> std::time::Duration {
         crate::hook_config::budget_for(&self.hook_config, kind)
@@ -42,7 +50,7 @@ impl CapabilityRow {
     }
 }
 
-/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config)
+/// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools)
 type CapabilitySqlRow = (
     String,
     String,
@@ -51,15 +59,17 @@ type CapabilitySqlRow = (
     serde_json::Value,
     Option<serde_json::Value>,
     serde_json::Value,
+    serde_json::Value,
 );
 
 fn into_row(
-    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config): CapabilitySqlRow,
+    (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools): CapabilitySqlRow,
 ) -> CapabilityRow {
     let uses = crate::registry::uses_from_db("capability", &name, uses);
     let identity_claims =
         crate::registry::identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
+    let approval_tools = crate::registry::approval_tools_from_db(&name, approval_tools);
     CapabilityRow {
         name,
         endpoint,
@@ -68,6 +78,7 @@ fn into_row(
         uses,
         identity_claims,
         hook_config,
+        approval_tools,
     }
 }
 
@@ -75,7 +86,7 @@ pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
     let rows: Vec<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config FROM capability_manifest",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools FROM capability_manifest",
     )
     .fetch_all(pool)
     .await?;
@@ -88,10 +99,38 @@ pub async fn load_capability_manifest(
     name: &str,
 ) -> anyhow::Result<Option<CapabilityRow>> {
     let row: Option<CapabilitySqlRow> = sqlx::query_as(
-        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config FROM capability_manifest WHERE name = $1",
+        "SELECT name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools FROM capability_manifest WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(into_row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(items: &[&str]) -> CapabilityRow {
+        CapabilityRow {
+            name: "c".into(),
+            endpoint: "http://c".into(),
+            hooks: vec![],
+            user_credentials: vec![],
+            uses: Default::default(),
+            identity_claims: None,
+            hook_config: Default::default(),
+            approval_tools: items.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn approval_gated_matches_exact_names_and_star_case_sensitively() {
+        assert!(row(&["echo"]).approval_gated("echo"));
+        assert!(row(&["*"]).approval_gated("anything"));
+        assert!(!row(&["echo"]).approval_gated("other"));
+        assert!(!row(&["Echo"]).approval_gated("echo"));
+        assert!(!row(&["echo"]).approval_gated("Echo"));
+        assert!(!row(&[]).approval_gated("echo"));
+    }
 }

@@ -305,6 +305,7 @@ type ToolManifestSqlRow = (
     Option<String>,
     Option<i32>,
     bool,
+    bool,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -314,7 +315,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
                   resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text, background_deadline_seconds, user_services
+                  identity_claims::text, background_deadline_seconds, user_services, requires_approval
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -335,6 +336,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 identity_claims_text,
                 background_deadline_seconds,
                 user_services,
+                requires_approval,
             )| {
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
@@ -350,6 +352,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 );
                 Ok(ToolManifestRow {
                     user_services,
+                    requires_approval,
                     name,
                     image,
                     description,
@@ -686,6 +689,7 @@ mod description_tests {
 
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: "t".to_string(),
@@ -866,6 +870,7 @@ mod loader_tests {
 
     fn manifest(name: &str, uses: Uses) -> ToolManifest {
         ToolManifest {
+            requires_approval: false,
             user_services: false,
             name: name.to_string(),
             image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
@@ -914,6 +919,41 @@ mod loader_tests {
             Uses::default(),
             "malformed fails closed"
         );
+    }
+
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_requires_approval() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let mut gated = manifest("gated", Uses::default());
+        gated.requires_approval = true;
+        put_tool(&pool, &gated).await.unwrap();
+        put_tool(&pool, &manifest("plain", Uses::default())).await.unwrap();
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let flag = |n: &str| rows.iter().find(|r| r.name == n).unwrap().requires_approval;
+        assert!(flag("gated"));
+        assert!(!flag("plain"), "default control");
+    }
+
+    #[tokio::test]
+    async fn load_all_capability_manifests_carries_approval_tools() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let m = kubeclaw_store::registry::CapabilityManifest {
+            name: "echo".into(),
+            image: format!("ex.com/echo@sha256:{}", "0".repeat(64)),
+            endpoint: "http://capability-echo:8080/mcp".into(),
+            credentials: vec![],
+            user_credentials: vec![],
+            hooks: vec![],
+            hook_config: Default::default(),
+            approval_tools: vec!["send".into()],
+            uses: Uses::default(),
+            identity_claims: None,
+            workload: None,
+        };
+        kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
+        let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool).await.unwrap();
+        assert_eq!(rows[0].approval_tools, vec!["send".to_string()]);
+        assert!(rows[0].approval_gated("send") && !rows[0].approval_gated("other"));
     }
 
     #[tokio::test]

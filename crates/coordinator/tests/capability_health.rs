@@ -38,6 +38,7 @@ async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
 
 fn manifest(name: &str, endpoint: &str) -> CapabilityManifest {
     CapabilityManifest {
+        approval_tools: Vec::new(),
         name: name.to_string(),
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: endpoint.to_string(),

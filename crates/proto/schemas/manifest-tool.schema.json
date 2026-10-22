@@ -18,6 +18,10 @@
       "type": "boolean",
       "description": "The tool's own args_json_schema declares a string parameter `service`; at dispatch the coordinator resolves that name among the calling user's own services (and per-user templates the tool does not already name) and gives the Job one KUBECLAW_SERVICE_URL. Requires args_json_schema.properties.service.type == \"string\"."
     },
+    "requires_approval": {
+      "type": "boolean",
+      "description": "Every call to this tool is held until the user who started the turn answers /approve or /deny. Default false."
+    },
     "background": {
       "type": "object", "additionalProperties": false,
       "required": ["deadline_seconds"],

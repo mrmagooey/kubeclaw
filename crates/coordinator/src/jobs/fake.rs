@@ -379,6 +379,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: name.to_string(),
