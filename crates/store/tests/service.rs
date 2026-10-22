@@ -491,3 +491,25 @@ async fn a_service_row_survives_the_deletion_of_its_owner() {
     let still = get_service(&pool, s.id).await.unwrap().unwrap();
     assert_eq!(still.owner_user_id, Some(alice));
 }
+
+#[tokio::test]
+async fn query_and_json_body_positions_round_trip_and_an_unknown_type_is_still_refused() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    for (name, position) in [
+        ("qpos", json!({"type": "query", "param": "api_key"})),
+        ("jpos", json!({"type": "json_body", "field": "api_key"})),
+    ] {
+        let svc = NewService {
+            position: position.clone(),
+            ..operator_shared(name, "k")
+        };
+        let row = insert_service(&pool, &svc).await.unwrap();
+        assert_eq!(get_service(&pool, row.id).await.unwrap().unwrap().position, position);
+    }
+    let bad = NewService {
+        position: json!({"type": "cookie"}),
+        ..operator_shared("cpos", "k")
+    };
+    let err = insert_service(&pool, &bad).await.unwrap_err();
+    assert!(err.to_string().contains("service_position_check"), "{err}");
+}
