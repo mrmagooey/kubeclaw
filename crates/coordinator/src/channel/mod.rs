@@ -230,6 +230,12 @@ pub const CONVERSATION_BUSY_MESSAGE: &str = "this conversation has too many pend
 pub const SETUP_TIMED_OUT_MESSAGE: &str = "setting up this turn took too long";
 pub const DUPLICATE_DELIVERY_CODE: &str = "duplicate_delivery";
 pub const DUPLICATE_DELIVERY_MESSAGE: &str = "duplicate delivery ignored";
+const NO_PENDING_APPROVAL_CODE: &str = "no_pending_approval";
+const NO_PENDING_APPROVAL_MESSAGE: &str = "No pending approval matches that code.";
+const APPROVAL_USAGE_CODE: &str = "approval_usage";
+const APPROVAL_USAGE_MESSAGE: &str = "Usage: /approve <code> or /deny <code>";
+const APPROVED_ACK: &str = "Approved.";
+const DENIED_ACK: &str = "Denied.";
 pub const NOTHING_TO_CANCEL_CODE: &str = "nothing_to_cancel";
 pub const NOTHING_TO_CANCEL_MESSAGE: &str = "there is nothing to cancel";
 /// S1 (#51): the conversation is owned by a different principal. The text never names the owner and is the same whatever the reason.
@@ -1122,6 +1128,12 @@ enum Admit {
     },
     /// A link-code attempt (code or YES): handled sequenced, never a turn, never in the transcript.
     LinkCode(crate::identity_link::LinkAttempt),
+    /// `/approve` or `/deny` (spec 3.5): decided against the pending-approval registry, never a turn, never in history.
+    Approval {
+        command: crate::turn::approval::Command,
+        owner: Owner,
+        idem: Option<String>,
+    },
     /// A `/secret` command (spec 5.2): consumed here, never a turn, never in the transcript, never logged.
     Secret(crate::secrets::chat::SecretAttempt),
     Message(Accepted),
@@ -1361,6 +1373,16 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
                 inbound,
                 idem.clone(),
             ));
+        }
+    }
+    // Spec 3.5/4.5: `/approve` and `/deny` on the same effective text as `/secret`; not DM-only (the owner match binds it).
+    if control == Control::None {
+        let effective: &str = verified
+            .signed_webhook
+            .as_ref()
+            .map_or(inbound.text.as_str(), |c| c.text.as_str());
+        if let Some(command) = crate::turn::approval::parse_command(effective) {
+            return Admit::Approval { command, owner, idem };
         }
     }
     if refuse_for_dm_only(verification, inbound.conversation_kind) {
@@ -1668,6 +1690,43 @@ async fn handle_inbound_body(
                 reply,
             )
             .await;
+            return;
+        }
+        Admit::Approval { command, owner, idem } => {
+            use crate::turn::approval::{Command, Decision, NoMatch};
+            // Does not wait on the running turn (the sequence gate orders admission only); writes nothing to history.
+            let reply = match record_seen(&deps, &instance_id, &idem).await {
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+                    return;
+                }
+                Seen::Failed => Reply::Error {
+                    code: IDENTITY_UNAVAILABLE_CODE,
+                    message: IDENTITY_UNAVAILABLE_MESSAGE,
+                },
+                Seen::Proceed => match command {
+                    Command::Usage => Reply::Error {
+                        code: APPROVAL_USAGE_CODE,
+                        message: APPROVAL_USAGE_MESSAGE,
+                    },
+                    Command::Decide { decision, code } => {
+                        let key = SlotKey::new(&instance_id, &conversation_ref);
+                        let decided = match code {
+                            Some(code) => deps.turn_control.approvals().decide(&key, &owner, &code, decision),
+                            None => Err(NoMatch),
+                        };
+                        match (decided, decision) {
+                            (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
+                            (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
+                            (Err(_), _) => Reply::Error {
+                                code: NO_PENDING_APPROVAL_CODE,
+                                message: NO_PENDING_APPROVAL_MESSAGE,
+                            },
+                        }
+                    }
+                },
+            };
+            respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }
         Admit::LinkCode(attempt) => {
