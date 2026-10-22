@@ -80,6 +80,8 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TURN_MAX_SECONDS` (docs/specs/2026-10-05-v2-turn-control.md §10): the
     /// wall-clock bound of one turn, measured from turn start.
     pub turn_max: std::time::Duration,
+    /// `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` (default 120, 10..=3600): how long a tool-approval request stays pending.
+    pub approval_timeout: std::time::Duration,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -178,6 +180,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("restricted_dns_ip", &self.restricted_dns_ip)
             .field("workspace_init_image", &self.workspace_init_image)
             .field("turn_max", &self.turn_max)
+            .field("approval_timeout", &self.approval_timeout)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
@@ -293,6 +296,7 @@ impl CoordinatorConfig {
         // never wires a `SignedWebhookVerifier`, and must still start.
         let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
+        let approval_timeout = parse_approval_timeout(std::env::var_os("KUBECLAW_APPROVAL_TIMEOUT_SECONDS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
         let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
@@ -313,6 +317,7 @@ impl CoordinatorConfig {
             restricted_dns_ip,
             workspace_init_image,
             turn_max,
+            approval_timeout,
             oidc_issuer,
             oidc_audience,
             broker_oidc_jwks_url,
@@ -518,6 +523,11 @@ pub fn parse_bounded_seconds(
     Ok(n)
 }
 
+/// Parses `KUBECLAW_APPROVAL_TIMEOUT_SECONDS`: unset = 120 s; otherwise ASCII digits only within `10..=3600`.
+pub fn parse_approval_timeout(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_APPROVAL_TIMEOUT_SECONDS", raw, 120, 10, 3600).map(std::time::Duration::from_secs)
+}
+
 /// Parses `KUBECLAW_TURN_MAX_SECONDS`: unset = 3600 s; otherwise ASCII digits only (no sign, no
 /// whitespace, no non-UTF-8: a lossy read would silently become the default or another number)
 /// with a value in `1..=604800`. Anything else is a startup error naming the variable
@@ -708,6 +718,7 @@ mod tests {
             restricted_dns_ip: "10.96.0.53".to_string(),
             workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
             turn_max: std::time::Duration::from_secs(3600),
+            approval_timeout: std::time::Duration::from_secs(120),
             oidc_issuer: None,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
@@ -1135,6 +1146,19 @@ mod tests {
             );
         }
         clear_all();
+    }
+
+    #[test]
+    fn approval_timeout_parses_within_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_approval_timeout(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap().as_secs(), 120);
+        assert_eq!(p(Some("10")).unwrap().as_secs(), 10);
+        assert_eq!(p(Some("3600")).unwrap().as_secs(), 3600);
+        for bad in ["9", "3601", "-1", " 5", "", "5s", "+5"] {
+            let err = p(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains("KUBECLAW_APPROVAL_TIMEOUT_SECONDS"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -735,7 +735,8 @@ async fn run_server_inner(
     // deadline; shared with the channel service (via `deps`) and the admin surface.
     let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
         config.turn_max,
-    ));
+    )
+    .with_approval_timeout(config.approval_timeout));
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
     // and the prober.

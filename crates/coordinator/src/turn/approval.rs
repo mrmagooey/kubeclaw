@@ -1,0 +1,568 @@
+//! Tool-approval primitives (spec 3.4-3.7, 4.2): the code generator, the `/approve` / `/deny` parser, the canonical
+//! argument renderer, the `gated()` predicate and the in-memory pending registry. Pure and I/O-free; the turn loop and
+//! the channel wire them in.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde_json::Value;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+use crate::turn::control::{Owner, SlotKey};
+use crate::turn::tools::ToolSource;
+
+/// 31 characters: digits and capitals without the confusable `0 1 I L O`.
+pub const CODE_ALPHABET: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+pub const CODE_LEN: usize = 6;
+/// Largest canonical-args size (bytes) a prompt may show; over it the call is refused.
+pub const MAX_ARGS_BYTES: usize = 4000;
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
+
+/// A byte is accepted only below 248 = 31 * 8, so `% 31` is unbiased.
+const REJECT_AT: u8 = 248;
+
+pub fn generate_code() -> String {
+    let mut buf = [0u8; 32];
+    loop {
+        OsRng.fill_bytes(&mut buf);
+        if let Some(c) = code_from_bytes(&mut buf.iter().copied()) {
+            return c;
+        }
+    }
+}
+
+/// Pure core of `generate_code`: rejection-samples `CODE_LEN` characters, `None` if the bytes run out first.
+pub fn code_from_bytes(bytes: &mut impl Iterator<Item = u8>) -> Option<String> {
+    let mut code = String::with_capacity(CODE_LEN);
+    for b in bytes {
+        if b >= REJECT_AT {
+            continue;
+        }
+        code.push(CODE_ALPHABET[(b % 31) as usize] as char);
+        if code.len() == CODE_LEN {
+            return Some(code);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Approve,
+    Deny,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `code: None` = a token is present but is not a well-formed code (the no-match path, not usage).
+    Decide {
+        decision: Decision,
+        code: Option<String>,
+    },
+    Usage,
+}
+
+/// `None` = not a command (an ordinary message).
+pub fn parse_command(effective_text: &str) -> Option<Command> {
+    let t = effective_text.trim_start();
+    let (word, rest) = match t.find(char::is_whitespace) {
+        Some(i) => t.split_at(i),
+        None => (t, ""),
+    };
+    let decision = if word.eq_ignore_ascii_case("/approve") {
+        Decision::Approve
+    } else if word.eq_ignore_ascii_case("/deny") {
+        Decision::Deny
+    } else {
+        return None;
+    };
+    let mut tokens = rest.split_whitespace();
+    let (Some(tok), None) = (tokens.next(), tokens.next()) else {
+        return Some(Command::Usage);
+    };
+    let upper = tok.to_ascii_uppercase();
+    let well_formed = upper.len() == CODE_LEN && upper.bytes().all(|b| CODE_ALPHABET.contains(&b));
+    Some(Command::Decide {
+        decision,
+        code: well_formed.then_some(upper),
+    })
+}
+
+/// Compact JSON with object keys sorted at every level (independent of serde_json's `preserve_order`).
+pub fn canonical_args(args: &Value) -> String {
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push(':');
+                    write(&m[k], out);
+                }
+                out.push('}');
+            }
+            scalar => out.push_str(&serde_json::to_string(scalar).unwrap_or_default()),
+        }
+    }
+    let mut out = String::new();
+    write(args, &mut out);
+    out
+}
+
+pub fn render_prompt(
+    tool: &str,
+    canonical_args: &str,
+    code: &str,
+    expires_at: DateTime<Utc>,
+    seconds: u64,
+) -> String {
+    format!(
+        "Approval needed: the assistant wants to run the tool {tool} with these arguments:\n{canonical_args}\n\n\
+         To allow it, reply: /approve {code}\nTo refuse it, reply: /deny {code}\n\
+         This request expires at {} UTC (in {seconds} seconds).",
+        expires_at.format("%H:%M:%S")
+    )
+}
+
+/// Whether a call to a tool of this source needs approval (spec 4.1). Builtins and hooks are never gated.
+pub fn gated(source: &ToolSource) -> bool {
+    match source {
+        ToolSource::Registry(m) => m.requires_approval,
+        ToolSource::Capability {
+            capability,
+            raw_tool_name,
+        } => capability.approval_gated(raw_tool_name),
+        ToolSource::Builtin(_) => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoMatch;
+
+struct Entry {
+    code: String,
+    owner: Owner,
+    deadline: Instant,
+    tx: Option<oneshot::Sender<Decision>>,
+}
+
+/// At most one pending approval per conversation slot (calls within a turn, and turns per slot, are sequential).
+#[derive(Default)]
+pub struct ApprovalRegistry {
+    inner: Mutex<HashMap<SlotKey, Entry>>,
+}
+
+/// Removes its entry on drop, but only while the entry is still the one it registered (same code).
+pub struct Guard<'a> {
+    registry: &'a ApprovalRegistry,
+    key: SlotKey,
+    code: String,
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.registry.lock();
+        if map.get(&self.key).is_some_and(|e| e.code == self.code) {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Returned by `register` when the slot already has a pending entry (a bug in the caller; it fails the call closed).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Collision;
+
+impl ApprovalRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SlotKey, Entry>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers the single pending entry of `key`. The returned `DateTime` is for display only; expiry is tracked on
+    /// the tokio clock.
+    #[allow(clippy::type_complexity)]
+    pub fn register(
+        &self,
+        key: &SlotKey,
+        owner: Owner,
+        _tool: &str,
+        timeout: Duration,
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Decision>,
+            Guard<'_>,
+            DateTime<Utc>,
+        ),
+        Collision,
+    > {
+        let mut map = self.lock();
+        if map.contains_key(key) {
+            return Err(Collision);
+        }
+        let code = generate_code();
+        let (tx, rx) = oneshot::channel();
+        map.insert(
+            key.clone(),
+            Entry {
+                code: code.clone(),
+                owner,
+                deadline: Instant::now() + timeout,
+                tx: Some(tx),
+            },
+        );
+        let expires_at = Utc::now()
+            + chrono::Duration::from_std(timeout).unwrap_or_else(|_| chrono::Duration::zero());
+        Ok((
+            code.clone(),
+            rx,
+            Guard {
+                registry: self,
+                key: key.clone(),
+                code,
+            },
+            expires_at,
+        ))
+    }
+
+    /// No entry, expired, wrong owner and wrong code are indistinguishable (`NoMatch`) and leave a live entry untouched.
+    pub fn decide(
+        &self,
+        key: &SlotKey,
+        owner: &Owner,
+        code: &str,
+        decision: Decision,
+    ) -> Result<(), NoMatch> {
+        let mut map = self.lock();
+        let Some(e) = map.get(key) else {
+            return Err(NoMatch);
+        };
+        if Instant::now() >= e.deadline {
+            map.remove(key);
+            return Err(NoMatch);
+        }
+        let code_ok = ct_eq(e.code.as_bytes(), code.to_ascii_uppercase().as_bytes());
+        if e.owner != *owner || !code_ok {
+            return Err(NoMatch);
+        }
+        if let Some(mut e) = map.remove(key) {
+            if let Some(tx) = e.tx.take() {
+                let _ = tx.send(decision); // a gone receiver: the entry was live, the turn simply ended
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pending(&self, key: &SlotKey) -> bool {
+        self.lock().contains_key(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::control::{Owner, SlotKey};
+    use kubeclaw_store::PrincipalId;
+    use std::time::Duration;
+
+    fn key() -> SlotKey {
+        SlotKey::new("chan", "conv")
+    }
+    fn owner(p: u128) -> Owner {
+        Owner::new(PrincipalId(uuid::Uuid::from_u128(p)), "native")
+    }
+
+    #[test]
+    fn code_alphabet_has_31_chars_without_confusables() {
+        assert_eq!(CODE_ALPHABET.len(), 31);
+        for c in b"01ILO" {
+            assert!(!CODE_ALPHABET.contains(c));
+        }
+    }
+
+    #[test]
+    fn generated_codes_use_the_alphabet_and_differ() {
+        let a = generate_code();
+        let b = generate_code();
+        assert_eq!(a.len(), CODE_LEN);
+        assert!(a.bytes().all(|c| CODE_ALPHABET.contains(&c)));
+        assert_ne!(
+            a, b,
+            "two 31^6 draws colliding means the generator is broken"
+        );
+    }
+
+    #[test]
+    fn rejection_sampling_accepts_only_bytes_below_248() {
+        // 248..=255 are skipped; 0,1,2,3,4,30 -> '2','3','4','5','6','Z' (248 = 31 * 8, so no modulo bias).
+        let mut it = [255u8, 248, 0, 1, 2, 3, 4, 30].into_iter();
+        assert_eq!(code_from_bytes(&mut it).as_deref(), Some("23456Z"));
+        let mut exhausted = [250u8, 251].into_iter();
+        assert_eq!(code_from_bytes(&mut exhausted), None);
+    }
+
+    #[test]
+    fn parser_accepts_commands() {
+        let d = |decision, code: &str| {
+            Some(Command::Decide {
+                decision,
+                code: Some(code.to_string()),
+            })
+        };
+        assert_eq!(
+            parse_command("/approve ab2cd3"),
+            d(Decision::Approve, "AB2CD3")
+        );
+        assert_eq!(parse_command("/DENY ab2cd3"), d(Decision::Deny, "AB2CD3"));
+        assert_eq!(
+            parse_command("  \n\t/Approve\tAB2CD3  \n"),
+            d(Decision::Approve, "AB2CD3")
+        );
+        assert_eq!(
+            parse_command("\u{3000}/deny AB2CD3"),
+            d(Decision::Deny, "AB2CD3")
+        ); // ideographic space
+    }
+
+    #[test]
+    fn parser_ordinary_messages_are_not_commands() {
+        for t in [
+            "/approved AB2CD3",
+            "/denying AB2CD3",
+            "approve AB2CD3",
+            "please /approve AB2CD3",
+            "",
+            "/approv",
+            "/approve:AB2CD3",
+        ] {
+            assert_eq!(parse_command(t), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn parser_usage_and_malformed_tokens() {
+        assert_eq!(parse_command("/approve"), Some(Command::Usage));
+        assert_eq!(parse_command("/deny   "), Some(Command::Usage));
+        assert_eq!(parse_command("/approve AB2CD3 extra"), Some(Command::Usage));
+        // malformed token (wrong length, excluded char) is NOT a usage error: the no-match path
+        for t in [
+            "/approve ABC",
+            "/approve ABCDEFG",
+            "/approve 0O1ILX",
+            "/approve ab2cd!",
+        ] {
+            assert_eq!(
+                parse_command(t),
+                Some(Command::Decide {
+                    decision: Decision::Approve,
+                    code: None
+                }),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_args_sorts_keys_at_every_level_and_is_compact() {
+        let v = serde_json::json!({"b": 1, "a": {"z": [3, {"y": 1, "x": 2}], "c": "é€😀"}});
+        assert_eq!(
+            canonical_args(&v),
+            r#"{"a":{"c":"é€😀","z":[3,{"x":2,"y":1}]},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn prompt_matches_the_template_exactly() {
+        let t = chrono::DateTime::parse_from_rfc3339("2026-10-22T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let got = render_prompt("mail__send", r#"{"to":"a"}"#, "AB2CD3", t, 120);
+        let want = "Approval needed: the assistant wants to run the tool mail__send with these arguments:\n{\"to\":\"a\"}\n\nTo allow it, reply: /approve AB2CD3\nTo refuse it, reply: /deny AB2CD3\nThis request expires at 03:04:05 UTC (in 120 seconds).";
+        assert_eq!(got, want);
+        assert!(!got.ends_with('\n'));
+    }
+
+    #[test]
+    fn args_size_boundary_is_on_the_canonical_bytes() {
+        let at = serde_json::json!({"k": "a".repeat(MAX_ARGS_BYTES - r#"{"k":""}"#.len())});
+        assert_eq!(canonical_args(&at).len(), MAX_ARGS_BYTES);
+        assert!(canonical_args(&at).len() <= MAX_ARGS_BYTES);
+        let over = serde_json::json!({"k": "a".repeat(MAX_ARGS_BYTES - r#"{"k":""}"#.len() + 1)});
+        assert!(canonical_args(&over).len() > MAX_ARGS_BYTES);
+        // multi-byte: 4000 bytes counts bytes, not chars
+        let multi = serde_json::json!({"k": "€".repeat(1334)});
+        assert!(canonical_args(&multi).len() > MAX_ARGS_BYTES);
+    }
+
+    #[tokio::test]
+    async fn decide_matches_case_insensitively_and_is_single_use() {
+        let r = ApprovalRegistry::new();
+        let (code, rx, _g, _exp) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            r.decide(&key(), &owner(1), &code.to_lowercase(), Decision::Approve),
+            Ok(())
+        );
+        assert_eq!(rx.await, Ok(Decision::Approve));
+        assert_eq!(
+            r.decide(&key(), &owner(1), &code, Decision::Approve),
+            Err(NoMatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_owner_and_wrong_code_leave_the_entry_pending() {
+        let r = ApprovalRegistry::new();
+        let (code, _rx, _g, _e) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            r.decide(&key(), &owner(2), &code, Decision::Deny),
+            Err(NoMatch)
+        );
+        assert_eq!(
+            r.decide(&key(), &owner(1), "ZZZZZZ", Decision::Deny),
+            Err(NoMatch)
+        );
+        assert_eq!(
+            r.decide(
+                &SlotKey::new("chan", "other"),
+                &owner(1),
+                &code,
+                Decision::Deny
+            ),
+            Err(NoMatch)
+        );
+        assert!(r.pending(&key()));
+        assert_eq!(r.decide(&key(), &owner(1), &code, Decision::Deny), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn anonymous_owners_are_split_by_native_identity() {
+        let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
+        let r = ApprovalRegistry::new();
+        let (code, _rx, _g, _e) = r
+            .register(
+                &key(),
+                Owner::new(anon, "alice"),
+                "t",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(
+            r.decide(&key(), &Owner::new(anon, "bob"), &code, Decision::Approve),
+            Err(NoMatch)
+        );
+        assert_eq!(
+            r.decide(&key(), &Owner::new(anon, "alice"), &code, Decision::Approve),
+            Ok(())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_entry_is_no_match() {
+        let r = ApprovalRegistry::new();
+        let (code, _rx, _g, _e) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(10))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert_eq!(
+            r.decide(&key(), &owner(1), &code, Decision::Approve),
+            Err(NoMatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_drop_removes_the_entry_and_one_entry_per_key() {
+        let r = ApprovalRegistry::new();
+        let (code, rx, g, _e) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(60))
+            .unwrap();
+        assert!(r
+            .register(&key(), owner(1), "t2", Duration::from_secs(60))
+            .is_err());
+        drop(g);
+        assert!(!r.pending(&key()));
+        assert_eq!(
+            r.decide(&key(), &owner(1), &code, Decision::Approve),
+            Err(NoMatch)
+        );
+        drop(rx);
+        assert!(r
+            .register(&key(), owner(1), "t2", Duration::from_secs(60))
+            .is_ok());
+    }
+
+    fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
+        crate::jobs::ToolManifestRow {
+            requires_approval,
+            user_services: false,
+            uses: Default::default(),
+            name: "t".to_string(),
+            image: "example.com/t@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            description: "d".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            identity_claims: None,
+            background_deadline_seconds: None,
+        }
+    }
+
+    fn cap(items: &[&str], raw: &str) -> ToolSource {
+        ToolSource::Capability {
+            capability: kubeclaw_store::capability::CapabilityRow {
+                name: "c".into(),
+                endpoint: "http://c".into(),
+                hooks: vec![],
+                user_credentials: vec![],
+                uses: Default::default(),
+                identity_claims: None,
+                hook_config: Default::default(),
+                approval_tools: items.iter().map(|s| s.to_string()).collect(),
+            },
+            raw_tool_name: raw.to_string(),
+        }
+    }
+
+    #[test]
+    fn gated_follows_the_registry_flag_and_capability_list() {
+        // The Builtin arm is `false` by the exhaustive match in `gated`.
+        assert!(gated(&ToolSource::Registry(manifest(true))));
+        assert!(!gated(&ToolSource::Registry(manifest(false))));
+        assert!(gated(&cap(&["send"], "send")));
+        assert!(gated(&cap(&["*"], "anything")));
+        assert!(!gated(&cap(&["send"], "read")));
+        assert!(!gated(&cap(&[], "send")))
+    }
+}

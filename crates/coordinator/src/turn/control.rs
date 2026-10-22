@@ -341,6 +341,8 @@ pub struct TurnControl {
     max_turn: Duration,
     prepare_timeout: Duration,
     inbound_drain_timeout: Duration,
+    approvals: super::approval::ApprovalRegistry,
+    approval_timeout: Duration,
 }
 
 impl Default for TurnControl {
@@ -357,7 +359,24 @@ impl TurnControl {
             max_turn,
             prepare_timeout: DEFAULT_PREPARE_TIMEOUT,
             inbound_drain_timeout: DEFAULT_INBOUND_DRAIN_TIMEOUT,
+            approvals: super::approval::ApprovalRegistry::new(),
+            approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
         }
+    }
+
+    /// Sets how long a tool-approval request stays pending (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`).
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
+    }
+
+    pub fn approval_timeout(&self) -> Duration {
+        self.approval_timeout
+    }
+
+    /// The pending tool-approval entries, one per conversation slot.
+    pub fn approvals(&self) -> &super::approval::ApprovalRegistry {
+        &self.approvals
     }
 
     /// Overrides the PREPARE bound (tests; production uses `DEFAULT_PREPARE_TIMEOUT`).
