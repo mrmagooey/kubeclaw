@@ -95,6 +95,19 @@ pub fn parse_command(effective_text: &str) -> Option<Command> {
 
 /// Compact JSON with object keys sorted at every level (independent of serde_json's `preserve_order`).
 pub fn canonical_args(args: &Value) -> String {
+    /// A JSON string literal; bidi controls and invisible format characters become lowercase `\uXXXX`, so the shown
+    /// text cannot differ from what runs (the escaped text parses back to the identical value).
+    fn string_lit(s: &str, out: &mut String) {
+        for c in serde_json::to_string(s).unwrap_or_default().chars() {
+            if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}'
+                | '\u{061c}' | '\u{2060}' | '\u{feff}')
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            } else {
+                out.push(c);
+            }
+        }
+    }
     fn write(v: &Value, out: &mut String) {
         match v {
             Value::Array(a) => {
@@ -115,12 +128,13 @@ pub fn canonical_args(args: &Value) -> String {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    string_lit(k, out);
                     out.push(':');
                     write(&m[k], out);
                 }
                 out.push('}');
             }
+            Value::String(st) => string_lit(st, out),
             scalar => out.push_str(&serde_json::to_string(scalar).unwrap_or_default()),
         }
     }
@@ -273,12 +287,11 @@ impl ApprovalRegistry {
         if e.owner != *owner || !code_ok {
             return Err(NoMatch);
         }
-        if let Some(mut e) = map.remove(key) {
-            if let Some(tx) = e.tx.take() {
-                let _ = tx.send(decision); // a gone receiver: the entry was live, the turn simply ended
-            }
+        // A gone receiver (the turn's wait was dropped) means the call will never run: not a success.
+        match map.remove(key).and_then(|mut e| e.tx.take()) {
+            Some(tx) => tx.send(decision).map_err(|_| NoMatch),
+            None => Err(NoMatch),
         }
-        Ok(())
     }
 
     pub fn pending(&self, key: &SlotKey) -> bool {
@@ -475,6 +488,30 @@ mod tests {
     }
 
     #[test]
+    fn canonical_args_escapes_invisible_and_bidi_controls_as_lowercase_u_escapes() {
+        let v = serde_json::json!({"k": "a\u{202e}b\u{200b}c\u{feff}", "\u{2066}key": "é€😀"});
+        let text = canonical_args(&v);
+        assert_eq!(
+            text,
+            r#"{"k":"a\u202eb\u200bc\ufeff","\u2066key":"é€😀"}"#
+        );
+        assert!(text.is_ascii() || text.contains("é€😀"));
+        for c in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{feff}'] {
+            assert!(!text.contains(c));
+        }
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v);
+        // every listed code point
+        let all: String = ('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{200e}', '\u{200f}', '\u{61c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'])
+            .collect();
+        let v2 = Value::String(all.clone());
+        let t2 = canonical_args(&v2);
+        assert!(t2.chars().all(|c| c.is_ascii()));
+        assert_eq!(serde_json::from_str::<Value>(&t2).unwrap(), v2);
+    }
+
+    #[test]
     fn prompt_matches_the_template_exactly() {
         let t = chrono::DateTime::parse_from_rfc3339("2026-10-22T03:04:05Z")
             .unwrap()
@@ -512,6 +549,21 @@ mod tests {
             r.decide(&key(), &owner(1), &code, Decision::Approve),
             Err(NoMatch)
         );
+    }
+
+    #[tokio::test]
+    async fn decide_with_a_dropped_receiver_is_no_match_and_clears_the_entry() {
+        let r = ApprovalRegistry::new();
+        let (code, rx, _g, _e) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(60))
+            .unwrap();
+        drop(rx);
+        assert!(r.pending(&key()));
+        assert_eq!(
+            r.decide(&key(), &owner(1), &code, Decision::Approve),
+            Err(NoMatch)
+        );
+        assert!(!r.pending(&key()));
     }
 
     #[tokio::test]

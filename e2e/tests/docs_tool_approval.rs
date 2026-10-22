@@ -36,6 +36,7 @@ fn tool_guide_documents_requires_approval() {
             "Scheduled and task-result turns are denied automatically",
             "a coordinator restart drops a pending approval",
             "4000 bytes",
+            "Invisible formatting and bidirectional control characters in arguments are shown escaped as \\uXXXX",
             "a flagged background tool is approved once, before the Job starts",
         ],
     );

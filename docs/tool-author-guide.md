@@ -140,6 +140,7 @@ What the model sees when the call does not run (an error tool result, the turn c
 
 * **No user present.** Scheduled and task-result turns are denied automatically, because nobody is there to answer.
 * **Too large.** The canonical arguments must fit in 4000 bytes, because the user has to read them in full.
+* **Faithful display.** Invisible formatting and bidirectional control characters in arguments are shown escaped as \uXXXX, so the text the user reads is the text that runs.
 * **Retries.** A second call to the same tool in the same turn after a refusal returns the same text at once, without a
   new prompt. The one exception is the audit-record-failed refusal (`The approval could not be recorded, ...`), which is not
   remembered, so a retry prompts again. A model that keeps retrying other flagged tools is bounded by MAX_TURN_ITERATIONS (25) and the turn deadline.
