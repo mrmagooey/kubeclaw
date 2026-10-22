@@ -153,6 +153,19 @@ pub trait OutboundSink: Send + Sync {
         )
         .await
     }
+    /// A live-only one-shot reply on `fresh_turn_id` (Start + End), pinned to the session `running_turn_id` arrived on,
+    /// while the running turn keeps its own bindings. Never stored, never resent. Only `Delivered` means it reached a
+    /// session. The default fails closed (`Dropped`): a sink unaware of this cannot deliver an approval prompt.
+    async fn send_ephemeral_reply(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        conversation_ref: &str,
+        text: &str,
+    ) -> RouteOutcome {
+        let _ = (running_turn_id, fresh_turn_id, conversation_ref, text);
+        RouteOutcome::Dropped
+    }
 }
 
 /// What a turn hands the channel besides its text (spec §6.3, R5): the

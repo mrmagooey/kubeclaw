@@ -341,6 +341,52 @@ impl OutboundSink for RegistryOutboundSink {
             )
             .await)
     }
+
+    /// Spec 4.4: Start + End on `fresh_turn_id`, live only (`route_end_unbuffered_to`, never `channel_outbound`), pinned to
+    /// the session the running turn arrived on. The running turn's own bindings are untouched.
+    async fn send_ephemeral_reply(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        conversation_ref: &str,
+        text: &str,
+    ) -> RouteOutcome {
+        let Some(instance_id) = self.instance_for(running_turn_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        // A non-`acks` instance buffers a Start in memory when nobody is attached; with no session the End is dropped
+        // anyway, and an orphan Start must not be replayed later.
+        if !self.registry.has_session(&instance_id) {
+            return RouteOutcome::Dropped;
+        }
+        let target = self.target_of(running_turn_id);
+        self.bind_turn(fresh_turn_id, &instance_id);
+        if let Some(session) = target {
+            self.pin_turn(fresh_turn_id, session);
+        }
+        self.set_start_meta(
+            fresh_turn_id,
+            StartMeta {
+                idempotency_key: String::new(),
+                native_message_id: String::new(),
+                origin: OutboundOrigin::OriginReply,
+                queued: false,
+            },
+        );
+        // Live only: `route_start_to` never queues a Start for an `acks` instance.
+        let _ = self.send_start(fresh_turn_id, conversation_ref).await;
+        // Releases the fresh turn's instance binding and state (`forget_turn`).
+        let Some(parts) = self.take_end_parts(fresh_turn_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        let features = self
+            .registry
+            .features_for(&instance_id, parts.target)
+            .unwrap_or_default();
+        let end = Self::shape_end(fresh_turn_id, text, None, OutboundRich::default(), &parts);
+        let end = apply_features(end, &features);
+        self.registry.route_end_unbuffered_to(&instance_id, end, parts.target)
+    }
 }
 
 impl RegistryOutboundSink {
