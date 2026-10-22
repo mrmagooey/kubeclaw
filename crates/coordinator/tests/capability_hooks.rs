@@ -1208,3 +1208,204 @@ mod turn_pre_args {
         );
     }
 }
+
+// ---- on_turn_post arguments (turn_kind, outcome, opt-in text and reply) ----
+
+mod turn_post_args {
+    use super::*;
+    use kubeclaw_coordinator::llm::StreamEvent;
+    use kubeclaw_coordinator::turn::control::{Admission, Canceller, Owner, SlotKey};
+    use kubeclaw_coordinator::turn::{run_turn, TurnKind};
+    use std::sync::Mutex;
+
+    const HOOK: &str = "kubeclaw/on_turn_post";
+
+    fn reply() -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Usage { input_tokens: 10 },
+            StreamEvent::TextDelta("ok".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ]
+    }
+
+    /// One principal on `chan-a` with each `(name, hook_config)` capability granted and declaring `on_turn_post`.
+    async fn world(
+        pool: &PgPool,
+        caps: &[(&str, Option<serde_json::Value>)],
+    ) -> (PrincipalId, kubeclaw_coordinator::ids::ConversationId) {
+        let principal = insert_user(pool, "alice").await;
+        insert_channel(pool, "chan-a").await;
+        for (name, cfg) in caps {
+            seed_capability(pool, name, &format!("http://{name}.test/mcp"), &[HOOK]).await;
+            grant(pool, &principal, "chan-a", &format!("capability:{name}")).await;
+            if let Some(cfg) = cfg {
+                set_hook_config(pool, name, cfg.clone()).await;
+            }
+        }
+        let conv = load_or_create_conversation(pool, "chan-a", "thread-1")
+            .await
+            .unwrap();
+        (principal, conv)
+    }
+
+    fn opted_in() -> Option<serde_json::Value> {
+        Some(json!({HOOK: {"include_text": true}}))
+    }
+
+    fn deps_for(pool: &PgPool, fake: Arc<FakeCapability>, replies: usize) -> TurnDeps {
+        let mut d = test_deps(pool.clone(), fake, KeyRing::generate("test"));
+        d.llm = Arc::new(FakeLlm::scripted((0..replies).map(|_| reply()).collect()));
+        d
+    }
+
+    fn ctx(
+        conv: kubeclaw_coordinator::ids::ConversationId,
+        p: PrincipalId,
+        kind: TurnKind,
+    ) -> TurnContext {
+        let mut c = test_ctx(conv, p, "chan-a");
+        c.kind = kind;
+        c
+    }
+
+    fn args_of(fake: &FakeCapability, endpoint: &str) -> Vec<serde_json::Value> {
+        fake.arguments()
+            .into_iter()
+            .filter(|(e, _)| e == endpoint)
+            .map(|(_, a)| a)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_opted_in_row_gets_text_and_reply_on_a_completed_turn() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(
+            &pool,
+            &[
+                ("aaa", opted_in()),
+                ("bbb", None),
+                // Opted in on on_turn_pre only: says nothing about on_turn_post.
+                ("ccc", Some(json!({"kubeclaw/on_turn_pre": {"include_text": true}}))),
+            ],
+        )
+        .await;
+        let fake = working_capability(HOOK);
+        let deps = deps_for(&pool, fake.clone(), 1);
+        run_turn(&deps, ctx(conv, p, TurnKind::Inbound), Some("question".into()), Vec::new())
+            .await
+            .expect("run_turn");
+        assert_eq!(
+            args_of(&fake, "http://aaa.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "outcome": "completed", "text": "question", "reply": "ok"})]
+        );
+        let bare = json!({"turn_kind": "inbound", "outcome": "completed"});
+        assert_eq!(args_of(&fake, "http://bbb.test/mcp"), vec![bare.clone()]);
+        assert_eq!(args_of(&fake, "http://ccc.test/mcp"), vec![bare]);
+    }
+
+    #[tokio::test]
+    async fn a_task_result_turn_carries_a_reply_but_no_text() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &[("rag", opted_in())]).await;
+        let fake = working_capability(HOOK);
+        let deps = deps_for(&pool, fake.clone(), 1);
+        run_turn(&deps, ctx(conv, p, TurnKind::TaskResult), Some("result body".into()), Vec::new())
+            .await
+            .expect("run_turn");
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![json!({"turn_kind": "task_result", "outcome": "completed", "reply": "ok"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_is_failed_with_no_reply() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &[("rag", opted_in())]).await;
+        let fake = working_capability(HOOK);
+        // No scripted reply: the fake LLM's loud Err is the turn's failure.
+        let deps = deps_for(&pool, fake.clone(), 0);
+        run_turn(&deps, ctx(conv, p, TurnKind::Inbound), Some("hi".into()), Vec::new())
+            .await
+            .expect("run_turn");
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "outcome": "failed", "text": "hi"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_is_cancelled_with_no_reply() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &[("rag", opted_in())]).await;
+        let fake = working_capability(HOOK);
+        let deps = deps_for(&pool, fake.clone(), 1);
+        let c = ctx(conv, p, TurnKind::Inbound);
+        // A turn is only cancellable while it holds a slot; a cancel recorded before the end is always honoured.
+        let _slot = deps
+            .turn_control
+            .try_start(
+                SlotKey::new("chan-a", "thread-1"),
+                Admission {
+                    turn_id: c.turn_id.0.clone(),
+                    owner: Owner::new(p, ""),
+                    idempotency_key: None,
+                },
+            )
+            .expect("idle");
+        deps.turn_control.cancel_turn(&c.turn_id.0, Canceller::Principal(p));
+        run_turn(&deps, c, Some("hi".into()), Vec::new()).await.expect("run_turn");
+        assert_eq!(
+            args_of(&fake, "http://rag.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "outcome": "cancelled", "text": "hi"})]
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Logs;
+        fn make_writer(&'a self) -> Logs {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_text_skips_the_post_call_warns_and_the_turn_is_unchanged() {
+        let (pool, _c) = test_pool().await;
+        let (p, conv) = world(&pool, &[("rag", opted_in()), ("zzz", None)]).await;
+        let fake = working_capability(HOOK);
+        let deps = deps_for(&pool, fake.clone(), 1);
+        let logs = Logs::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let big = "x".repeat(MAX_INLINE_CONTENT_BYTES + 1);
+        let out = run_turn(&deps, ctx(conv, p, TurnKind::Inbound), Some(big), Vec::new())
+            .await
+            .expect("run_turn");
+        assert!(matches!(out, RouteOutcome::Delivered), "the turn's outcome is unchanged");
+        assert!(args_of(&fake, "http://rag.test/mcp").is_empty(), "the over-ceiling call is never made");
+        assert_eq!(
+            args_of(&fake, "http://zzz.test/mcp"),
+            vec![json!({"turn_kind": "inbound", "outcome": "completed"})],
+            "a capability that did not opt in is not affected"
+        );
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(text.contains("WARN") && text.contains("'rag'"), "a WARN names the capability: {text}");
+    }
+}

@@ -1993,6 +1993,17 @@ pub async fn run_followup_turn(
     run_turn_inner(deps, ctx, None, Vec::new(), Some(injection)).await
 }
 
+/// The `(outcome, refusal reason)` of an ending, for the "turn finished" log and `on_turn_post`.
+fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
+    match ending {
+        Ending::Finished(Ok(_)) => ("completed", None),
+        Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
+        Ending::Finished(Err(_)) => ("failed", None),
+        Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
+        Ending::Interrupted(Interrupt::TimedOut) => ("failed", None),
+    }
+}
+
 async fn run_turn_inner(
     deps: &TurnDeps,
     ctx: TurnContext,
@@ -2045,6 +2056,11 @@ async fn run_turn_inner(
     // this block ends, BEFORE the cleanup below runs.
     let cancel = deps.turn_control.running_token(&ctx.turn_id.0);
     let trail = TurnTrail::default();
+    // The same text `on_turn_pre` gets (none for a task result); cloned before `user_message` moves into the body.
+    let post_text = match ctx.kind {
+        TurnKind::TaskResult => None,
+        _ => user_message.clone(),
+    };
     let raced = std::panic::AssertUnwindSafe(async {
         let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injection);
         tokio::pin!(body);
@@ -2089,14 +2105,13 @@ async fn run_turn_inner(
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
     let ending = resolve_end(step, decision);
-    let (outcome, reason) = match &ending {
-        Ending::Finished(Ok(_)) => ("completed", None),
-        Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
-        Ending::Finished(Err(_)) => ("failed", None),
-        Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
-        Ending::Interrupted(Interrupt::TimedOut) => ("failed", None),
+    let (end_outcome, reason) = ending_outcome(&ending);
+    log_finished(end_outcome, reason);
+    // The final assistant text, for an opted-in `on_turn_post`: present iff the turn completed.
+    let post_reply = match &ending {
+        Ending::Finished(Ok(out)) => Some(out.text.clone()),
+        _ => None,
     };
-    log_finished(outcome, reason);
     // typing=false goes out BEFORE the terminal message, on every ending (completed, failed, cancelled, timed out). A panic
     // never reaches here: the guard's Drop sends it while the panic unwinds.
     if let Some(p) = trail.take_presence() {
@@ -2124,11 +2139,12 @@ async fn run_turn_inner(
     // result is discarded entirely, success or failure, so nothing that
     // runs after the turn's terminal message went out can change what the
     // turn reported.
-    if let Err(e) = hooks::run_hooks(
+    if let Err(e) = hooks::run_turn_post_hooks(
         deps,
         &ctx,
-        hooks::HookKind::OnTurnPost,
-        serde_json::json!({}),
+        hooks::turn_post_args(ctx.kind, end_outcome),
+        post_text,
+        post_reply,
     )
     .await
     {
@@ -3186,5 +3202,21 @@ mod attachment_block_tests {
         assert_eq!(with["name"], "photo.png");
         assert_eq!(with["type"], "kubeclaw_attachment");
         assert!(attachment_block(&blob, None).get("name").is_none());
+    }
+}
+
+#[cfg(test)]
+mod ending_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn every_ending_maps_to_its_post_outcome() {
+        let out = || TurnOutput { text: String::new(), rich: OutboundRich::default() };
+        let o = |e| ending_outcome(&e).0;
+        assert_eq!(o(Ending::Finished(Ok(out()))), "completed");
+        assert_eq!(o(Ending::Finished(Err(QuotaExceeded { retry_after_secs: 1 }.into()))), "refused");
+        assert_eq!(o(Ending::Finished(Err(anyhow::anyhow!("boom")))), "failed");
+        assert_eq!(o(Ending::Interrupted(Interrupt::Cancelled(None))), "cancelled");
+        assert_eq!(o(Ending::Interrupted(Interrupt::TimedOut)), "failed");
     }
 }
