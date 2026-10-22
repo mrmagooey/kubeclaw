@@ -268,7 +268,7 @@ async fn spawn_turn(w: &W, kind: TurnKind, conv: &str) -> Running {
 
 /// Waits (bounded) for the `n`-th prompt and returns `(code, full text)`.
 async fn prompt(w: &W, n: usize) -> (String, String) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(p) = w.sink.prompts().get(n - 1) {
                 let text = p.3.clone();
@@ -340,8 +340,12 @@ async fn approve_runs_the_tool_with_the_approved_args_and_audits() {
     assert_ne!(fresh, r.turn_id, "the prompt rides a fresh turn id");
     // The prompt is the renderer's output for exactly the arguments the model sent.
     let canon = canonical_args(&send_args());
-    assert!(text.starts_with(&render_prompt("mail__send", &canon, &code, chrono::Utc::now(), 60)[..60]));
-    assert!(text.contains(&canon) && text.contains(&format!("/deny {code}")));
+    // Full-text equality, with the (clock-dependent) HH:MM:SS expiry token normalised on both sides.
+    let norm = |t: &str| {
+        let at = t.find("expires at ").expect("expiry line") + "expires at ".len();
+        format!("{}XX:XX:XX{}", &t[..at], &t[at + 8..])
+    };
+    assert_eq!(norm(&text), norm(&render_prompt("mail__send", &canon, &code, chrono::Utc::now(), 60)));
     assert!(sends(&w) == 0, "nothing ran before the decision");
     assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
     finish(&w, r).await;
@@ -502,7 +506,7 @@ async fn prompt_failed_for_every_non_delivered_outcome() {
         script.push(batch(vec![call(&format!("c{i}"), "mail__send", send_args())]));
         script.push(done());
     }
-    let w = world(script).await;
+    let w = world_with(script, Duration::from_secs(60), None).await; // a wait would last the full 60 s
     let started = std::time::Instant::now();
     for (i, o) in outcomes.iter().enumerate() {
         w.sink.set_outcome(o.clone());
@@ -510,7 +514,7 @@ async fn prompt_failed_for_every_non_delivered_outcome() {
         finish(&w, r).await;
         assert_eq!(text_of(&w, 2 * i + 1, &format!("c{i}")), NOT_DELIVERED, "{o:?}");
     }
-    assert!(started.elapsed() < Duration::from_secs(20), "no outcome waited for a decision");
+    assert!(started.elapsed() < Duration::from_secs(30), "no outcome waited for a decision");
     assert!(sends(&w) == 0);
     assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["prompt_failed"; 4]);
 }

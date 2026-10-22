@@ -551,20 +551,21 @@ async fn approval_gate(
             kubeclaw_store::audit::insert_approval_audit(pool, ctx.principal.0, name, reason, Some(&ctx.turn_id.0), via).await
         }
     };
-    let refuse = |r: Refusal| async move {
-        if let Err(e) = audit(r.reason()).await {
+    // Best-effort audit row plus the one per-decision log line (turn id, tool, reason only).
+    let note_refusal = |reason: &'static str| async move {
+        if let Err(e) = audit(reason).await {
             tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
         }
+        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason, "tool approval refused");
+    };
+    let refuse = |r: Refusal| async move {
+        note_refusal(r.reason()).await;
         approvals.record(name, r);
-        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = r.reason(), "tool approval refused");
         Some(error_result(r.text()))
     };
 
     if let Some(text) = approvals.recorded(name) {
-        if let Err(e) = audit("repeat_declined").await {
-            tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, tool = %name, "recording an approval refusal failed");
-        }
-        tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "repeat_declined", "tool approval refused");
+        note_refusal("repeat_declined").await;
         return Some(error_result(text));
     }
     if ctx.kind != TurnKind::Inbound {
