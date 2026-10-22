@@ -67,7 +67,8 @@ fn log_identity_claims_widening(
     }
 }
 
-/// Spec §4.4: one `info` audit line when a PUT newly turns on `include_text` for a turn hook (the capability starts receiving turn text).
+/// Spec §4.4: one `info` audit line per turn hook a PUT newly turns `include_text` on for (the capability starts
+/// receiving turn text).
 fn log_include_text_widening(
     principal: &PrincipalId,
     kind: &str,
