@@ -1561,10 +1561,10 @@ one of your `hooks`):
   your call. The default is 10. Each capability has its own budget, so a slow capability no longer shares one 10 s budget with the others for
   the phase: the phase ends after at most the largest budget among the capabilities it called. A fail-open hook that times out drops only
   that capability's result (logged); the others still count. A fail-closed `on_attachment` that times out fails the turn, as before.
-- `include_text` (boolean, only for `on_turn_pre`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`. It is
-  refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre, not {hook}", and a stored value that is not
+- `include_text` (boolean, only for `on_turn_pre` and `on_turn_post`; default false): when true, your `on_turn_pre` arguments also carry the turn's user `text`, and your
+  `on_turn_post` arguments carry `text` and `reply`. It is refused on any other hook with "hook_config include_text is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_turn_post, not {hook}", and a stored value that is not
   a boolean reads as false. Turning it on in a later registry `PUT` is logged ("admin registry hook include_text widened"), because the capability then
-  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}`.
+  sees what users write. Example: `"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}` (or `kubeclaw.on_turn_post`).
 - Lifecycle hooks accept neither field. Two keys that name the same hook (one in each spelling) are a 400.
 
 **`on_turn_pre` arguments.** `tools/call` of `kubeclaw.on_turn_pre` carries `{"turn_kind": "inbound" | "scheduled" | "task_result", "first_turn": <bool>, "text"?: <string>}`
@@ -1577,6 +1577,13 @@ properties must now allow these (a strict schema makes the call fail, and `on_tu
 search on `text`, and return the hits as text blocks; the coordinator injects them ahead of the model call. Use `first_turn` to send a one-off
 briefing only once. Injected context is per turn and is not stored: the next turn does not see it unless you return it again. Skip your lookup when
 `turn_kind` is not `"inbound"`.
+
+**Learning from turns.** `tools/call` of `kubeclaw.on_turn_post` runs after the turn's final message and always carries
+`{"turn_kind": ..., "outcome": "completed" | "refused" | "failed" | "cancelled"}` (schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`);
+with `include_text: true` it also carries `text` (the user's words; absent for a task result) and `reply` (the final assistant text as sent; present
+only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent, but `reply` is model-authored and may quote tool output.
+The result is ignored and the hook fails open, so keep it quick and idempotent-minded. If you store `text` or `reply`, declare
+`kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties (the call fails, with a WARN per turn).
 
 **Return empty content for what you do not handle.** If you are handed an image and you only transcribe audio, answer
 `{"content": [], "isError": false}`. That is the documented "not handled" reply. A result with no `content` at all is treated as empty by the coordinator
