@@ -2525,6 +2525,138 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
     );
 }
 
+fn msg_code(v: &Value) -> String {
+    msg(v).split(':').next().unwrap_or("").to_string()
+}
+
+async fn set_approval_tools(pool: &PgPool, cap: &str, items: Value) {
+    sqlx::query("UPDATE capability_manifest SET approval_tools = $2 WHERE name = $1")
+        .bind(cap)
+        .bind(&items)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn approval_rows(pool: &PgPool, principal: Uuid) -> Vec<(String, String, String, String, Option<String>, String)> {
+    sqlx::query_as("SELECT resource, verb, verdict, reason, turn_id, via FROM authz_audit WHERE principal = $1 AND resource LIKE 'approval:%'")
+        .bind(principal)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Spec 4.7: a tool its capability gates behind /approve is refused to a workload (nobody to ask), fail closed,
+/// before quota, minting or a dial; one audit row names the tool.
+#[tokio::test]
+async fn an_approval_gated_tool_is_refused_audited_and_never_dialled() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["mail"]})).await;
+    insert_capability(&gw.pool, "mail", json!({})).await;
+    set_approval_tools(&gw.pool, "mail", json!(["send"])).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:mail").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:mail").await;
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)").bind(user).execute(&gw.pool).await.unwrap();
+    let _g = gw.live.register("t1").unwrap();
+    let tok = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan"));
+    let tokens = || async {
+        sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+            .bind(user)
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap()
+    };
+    let before = tokens().await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(msg_code(&v), "approval_required");
+    assert_eq!(msg(&v), "approval_required: this tool requires user approval and cannot be called by a workload");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!(tokens().await, before, "no quota consumed");
+    assert_eq!(
+        approval_rows(&gw.pool, user).await,
+        vec![(
+            "approval:mail__send".to_string(),
+            "invoke".to_string(),
+            "deny".to_string(),
+            "workload_call".to_string(),
+            Some("t1".to_string()),
+            "capability:summarise".to_string()
+        )]
+    );
+    // An ungated tool of the same capability is called normally and charged.
+    assert_eq!(call(&gw, &tok, "mail__list").await.0, 200);
+    assert_eq!(rec.calls().len(), 1);
+    assert!(tokens().await < before);
+    // The gated tool stays listed.
+    let (_, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"mail__send") && names.contains(&"mail__list"), "{names:?}");
+}
+
+/// A declared caller the policy denies gets the ordinary `not_permitted`, never the approval refusal or its audit row.
+#[tokio::test]
+async fn a_policy_denied_caller_of_a_gated_tool_gets_not_permitted_not_approval() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &[]).await; // declared, NOT granted
+    set_approval_tools(&gw.pool, "mail", json!(["send"])).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "not_permitted"), "{v}");
+    assert!(approval_rows(&gw.pool, svc).await.is_empty());
+    assert_eq!(rec.calls().len(), 0);
+}
+
+/// `"*"` gates every tool, but the hook check still precedes it; a service caller (no turn id) audits `turn_id` NULL.
+#[tokio::test]
+async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
+    set_approval_tools(&gw.pool, "mail", json!(["*"])).await;
+    for t in ["mail__send", "mail__list"] {
+        let (s, v) = call(&gw, &tok, t).await;
+        assert_eq!((s, msg_code(&v).as_str()), (403, "approval_required"), "{t}: {v}");
+    }
+    let (s, v) = call(&gw, &tok, "mail__kubeclaw/on_turn_pre").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "hook_not_callable"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    let rows = approval_rows(&gw.pool, svc).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.4.is_none() && r.5 == "capability:summarise" && r.3 == "workload_call"));
+}
+
+/// The refusal never depends on the approval audit write: a trigger rejects exactly that row (the policy's own allow
+/// row still lands), and the response is still the approval refusal with nothing dialled.
+#[tokio::test]
+async fn an_approval_audit_insert_failure_still_refuses() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
+    set_approval_tools(&gw.pool, "mail", json!(["send"])).await;
+    sqlx::query("CREATE FUNCTION no_wc() RETURNS trigger AS $$ BEGIN IF NEW.reason = 'workload_call' THEN RAISE EXCEPTION 'no'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql").execute(&gw.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER no_wc BEFORE INSERT ON authz_audit FOR EACH ROW EXECUTE FUNCTION no_wc()").execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "approval_required"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert!(approval_rows(&gw.pool, svc).await.is_empty(), "the insert really failed");
+}
+
+/// An `approval_tools` item naming no listed tool is a WARN on the gateway listing, once per listing.
+#[tokio::test]
+async fn tools_list_warns_once_about_an_unmatched_approval_item() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
+    set_approval_tools(&gw.pool, "mail", json!(["send", "*", "ghost"])).await;
+    let needle = "approval_tools item matches no tool in this listing";
+    let before = log_count(needle);
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(log_count(needle), before + 1);
+    assert!(captured_logs().contains("ghost"));
+}
+
 /// #102 scope: arguments arriving through the workload gateway are NOT schema-checked by the coordinator (only the
 /// model-produced arguments of the turn loop are). Regression guard that `/mcp` adds no listing round trip per call.
 #[tokio::test]

@@ -811,6 +811,21 @@ pub(crate) async fn admit_target(
     target: &Target,
     charge: Option<QuotaKind>,
 ) -> Result<(), Reason> {
+    admit_target_gated(state, claims, principal, channel, target, charge, None).await
+}
+
+/// `admit_target`, plus an approval gate: with `approval_gated_tool` (the qualified tool) set, an AUTHORIZED caller is
+/// refused `ApprovalRequired` (audited `workload_call`) before any budget or quota is consumed. A caller the policy
+/// denies gets the ordinary `NotPermitted` first.
+pub(crate) async fn admit_target_gated(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    target: &Target,
+    charge: Option<QuotaKind>,
+    approval_gated_tool: Option<&str>,
+) -> Result<(), Reason> {
     let resource = target.resource();
     let via = claims.via.clone();
 
@@ -862,6 +877,23 @@ pub(crate) async fn admit_target(
         .map_err(internal("gateway authorize failed"))?;
     if !matches!(decision, Decision::Allow) {
         return Err(Reason::NotPermitted);
+    }
+
+    // No human is present on this path (spec 4.7). If the audit row cannot be written the refusal still stands.
+    if let Some(tool) = approval_gated_tool {
+        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+            &state.pool,
+            principal.0,
+            tool,
+            "workload_call",
+            claims.turn_id.as_deref(),
+            &via,
+        )
+        .await
+        {
+            tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
+        }
+        return Err(Reason::ApprovalRequired);
     }
 
     // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).

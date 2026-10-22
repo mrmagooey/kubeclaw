@@ -59,6 +59,10 @@ pub struct ToolManifestRow {
     /// already name) through its `service` argument.
     #[serde(default)]
     pub user_services: bool,
+    /// `tool_manifest.requires_approval` (docs/specs/2026-10-22-v2-tool-approval.md 3.1): every call is held for the
+    /// user's /approve.
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -382,6 +386,7 @@ mod tests {
 
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: name.to_string(),

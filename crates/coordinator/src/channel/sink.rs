@@ -142,6 +142,32 @@ impl RegistryOutboundSink {
             .unwrap_or(false)
     }
 
+    /// The Start frame of `turn_id` (recording its conversation), its instance and pinned session; `None` = never bound.
+    fn shape_start(&self, turn_id: &str, conversation_ref: &str) -> Option<(String, OutboundStart, Option<SessionId>)> {
+        let instance_id = self.instance_for(turn_id)?;
+        self.turn_conversations
+            .lock()
+            .unwrap()
+            .insert(turn_id.to_string(), conversation_ref.to_string());
+        let meta = self
+            .start_meta
+            .lock()
+            .unwrap()
+            .get(turn_id)
+            .cloned()
+            .unwrap_or_else(StartMeta::unsolicited);
+        let start = OutboundStart {
+            turn_id: turn_id.to_string(),
+            conversation_ref: conversation_ref.to_string(),
+            idempotency_key: meta.idempotency_key,
+            native_message_id: meta.native_message_id,
+            origin: meta.origin as i32,
+            inbound_consumed_secret: self.is_consumed_secret(turn_id),
+            queued: meta.queued,
+        };
+        Some((instance_id, start, self.target_of(turn_id)))
+    }
+
     fn instance_for(&self, turn_id: &str) -> Option<String> {
         self.turn_instances.lock().unwrap().get(turn_id).cloned()
     }
@@ -194,31 +220,8 @@ impl OutboundSink for RegistryOutboundSink {
     }
 
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
-        if let Some(instance_id) = self.instance_for(turn_id) {
-            self.turn_conversations
-                .lock()
-                .unwrap()
-                .insert(turn_id.to_string(), conversation_ref.to_string());
-            let meta = self
-                .start_meta
-                .lock()
-                .unwrap()
-                .get(turn_id)
-                .cloned()
-                .unwrap_or_else(StartMeta::unsolicited);
-            self.registry.route_start_to(
-                &instance_id,
-                OutboundStart {
-                    turn_id: turn_id.to_string(),
-                    conversation_ref: conversation_ref.to_string(),
-                    idempotency_key: meta.idempotency_key,
-                    native_message_id: meta.native_message_id,
-                    origin: meta.origin as i32,
-                    inbound_consumed_secret: self.is_consumed_secret(turn_id),
-                    queued: meta.queued,
-                },
-                self.target_of(turn_id),
-            );
+        if let Some((instance_id, start, target)) = self.shape_start(turn_id, conversation_ref) {
+            self.registry.route_start_to(&instance_id, start, target);
         }
         Ok(())
     }
@@ -340,6 +343,54 @@ impl OutboundSink for RegistryOutboundSink {
                 OutboundRich::default(),
             )
             .await)
+    }
+
+    /// Spec 4.4: Start + End on `fresh_turn_id`, live only (`route_end_unbuffered_to`, never `channel_outbound`), pinned to
+    /// the session the running turn arrived on. The running turn's own bindings are untouched.
+    async fn send_ephemeral_reply(
+        &self,
+        running_turn_id: &str,
+        fresh_turn_id: &str,
+        conversation_ref: &str,
+        text: &str,
+    ) -> RouteOutcome {
+        let Some(instance_id) = self.instance_for(running_turn_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        // Cheap early out (no state to set up when nobody is attached); correctness does not rely on it, the Start below
+        // is unbuffered.
+        if !self.registry.has_session(&instance_id) {
+            return RouteOutcome::Dropped;
+        }
+        let target = self.target_of(running_turn_id);
+        self.bind_turn(fresh_turn_id, &instance_id);
+        if let Some(session) = target {
+            self.pin_turn(fresh_turn_id, session);
+        }
+        self.set_start_meta(
+            fresh_turn_id,
+            StartMeta {
+                idempotency_key: String::new(),
+                native_message_id: String::new(),
+                origin: OutboundOrigin::OriginReply,
+                queued: false,
+            },
+        );
+        // Live only: unbuffered, so a session that vanished since the check above leaves no Start to replay later.
+        if let Some((instance_id, start, target)) = self.shape_start(fresh_turn_id, conversation_ref) {
+            self.registry.route_start_unbuffered_to(&instance_id, start, target);
+        }
+        // Releases the fresh turn's instance binding and state (`forget_turn`).
+        let Some(parts) = self.take_end_parts(fresh_turn_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        let features = self
+            .registry
+            .features_for(&instance_id, parts.target)
+            .unwrap_or_default();
+        let end = Self::shape_end(fresh_turn_id, text, None, OutboundRich::default(), &parts);
+        let end = apply_features(end, &features);
+        self.registry.route_end_unbuffered_to(&instance_id, end, parts.target)
     }
 }
 

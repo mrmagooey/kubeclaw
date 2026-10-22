@@ -232,6 +232,62 @@ impl ArgsSchema {
 mod tests {
     use super::*;
 
+    fn minimal_tool_manifest() -> Value {
+        serde_json::json!({
+            "name": "echo", "image": format!("r/echo@sha256:{}", "a".repeat(64)), "description": "d",
+            "args_json_schema": {"type": "object"}, "credentials": [], "timeout_seconds": 5,
+            "needs_workspace": false
+        })
+    }
+
+    fn minimal_capability_manifest() -> Value {
+        serde_json::json!({
+            "name": "cap", "image": format!("r/cap@sha256:{}", "a".repeat(64)),
+            "endpoint": "http://cap.svc:8080", "credentials": [], "hooks": []
+        })
+    }
+
+    #[test]
+    fn tool_manifest_requires_approval_accepts_bool_refuses_string() {
+        for ok in [serde_json::json!(true), serde_json::json!(false)] {
+            let mut m = minimal_tool_manifest();
+            m["requires_approval"] = ok;
+            assert!(validate(SchemaKind::ManifestTool, &m).is_ok());
+        }
+        let mut m = minimal_tool_manifest();
+        m["requires_approval"] = serde_json::json!("yes");
+        assert!(validate(SchemaKind::ManifestTool, &m).is_err());
+    }
+
+    #[test]
+    fn capability_manifest_approval_tools_items() {
+        use serde_json::json;
+        let with = |items: Value| {
+            let mut m = minimal_capability_manifest();
+            m["approval_tools"] = items;
+            validate(SchemaKind::ManifestCapability, &m)
+        };
+        assert!(with(json!([])).is_ok());
+        assert!(with(json!(["*"])).is_ok());
+        assert!(with(json!(["send_mail", "Echo-2"])).is_ok());
+        assert!(with(json!(["a".repeat(64)])).is_ok());
+        for bad in [
+            json!(["kubeclaw/on_turn_pre"]),
+            json!(["kubeclaw.on_turn_post"]),
+            json!([""]),
+            json!(["a".repeat(65)]),
+            json!(["has.dot"]),
+            json!(["has/slash"]),
+            json!(["has space"]),
+            json!(["a", "a"]),
+            json!("*"),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{bad} must be refused");
+        }
+        let many: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+        assert!(with(json!(many)).is_err());
+    }
+
     #[test]
     fn validate_args_json_schema_accepts_a_well_formed_object_schema() {
         assert!(validate_args_json_schema(&serde_json::json!({

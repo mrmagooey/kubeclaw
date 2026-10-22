@@ -38,6 +38,7 @@ async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
 
 fn manifest(name: &str, endpoint: &str) -> CapabilityManifest {
     CapabilityManifest {
+        approval_tools: Vec::new(),
         name: name.to_string(),
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: endpoint.to_string(),
@@ -1516,7 +1517,8 @@ async fn admin_get_and_list_show_health_with_the_manifest_members_unchanged() {
             "endpoint",
             "credentials",
             "hooks",
-            "uses"
+            "uses",
+            "approval_tools"
         ]
         .contains(&k.as_str())),
         "{without_health:?}"

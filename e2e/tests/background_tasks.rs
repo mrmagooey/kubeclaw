@@ -181,23 +181,7 @@ impl Env {
 
     /// The Ends channel-http received with no waiting request, oldest first.
     fn unsolicited(&self) -> Result<Vec<Value>> {
-        let resp = reqwest::blocking::Client::new()
-            .get(format!("http://{}/unsolicited", self.adapter.http_addr))
-            .timeout(Duration::from_secs(10))
-            .send()
-            .context("GET /unsolicited")?;
-        let status = resp.status();
-        let body = resp.text().context("reading the /unsolicited body")?;
-        ensure!(
-            status.is_success(),
-            "GET /unsolicited returned {status}: {body}"
-        );
-        let v: Value = serde_json::from_str(&body)
-            .with_context(|| format!("GET /unsolicited body was not JSON: {body}"))?;
-        v["ends"]
-            .as_array()
-            .cloned()
-            .ok_or_else(|| anyhow!("GET /unsolicited has no ends array: {body}"))
+        self.adapter.unsolicited()
     }
 
     /// POST through the held broker port-forward (see `gateway_post_via_broker`).

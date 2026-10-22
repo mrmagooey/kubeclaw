@@ -3056,3 +3056,69 @@ async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips
     );
     assert!(get().await.get("hook_config").is_none());
 }
+
+/// Tool approval (spec 3.1/3.2): the flag and the list round-trip through PUT/GET, GET is explicit when absent, and a
+/// reserved hook name in `approval_tools` is a 400.
+#[tokio::test]
+async fn approval_fields_round_trip_default_explicitly_and_refuse_hook_names() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |path: String, body: serde_json::Value| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .put(format!("http://{addr}/admin/registry/{path}"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let get = |path: String| {
+        let (client, token) = (client.clone(), token.clone());
+        async move {
+            client
+                .get(format!("http://{addr}/admin/registry/{path}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    let mut gated = tool_json("gated", &[]);
+    gated["requires_approval"] = serde_json::json!(true);
+    assert_eq!(put("tools/gated".into(), gated).await, 201);
+    assert_eq!(get("tools/gated".into()).await["requires_approval"], true);
+    assert_eq!(put("tools/plain".into(), tool_json("plain", &[])).await, 201);
+    assert_eq!(get("tools/plain".into()).await["requires_approval"], false);
+
+    let cap = |approval: Option<serde_json::Value>| {
+        let mut c = serde_json::json!({
+            "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{REAL_DIGEST}"),
+            "endpoint": "http://capability-echo:8080/mcp", "credentials": [], "hooks": []
+        });
+        if let Some(a) = approval {
+            c["approval_tools"] = a;
+        }
+        c
+    };
+    assert_eq!(
+        put("capabilities/echo".into(), cap(Some(serde_json::json!(["kubeclaw/on_turn_pre"])))).await,
+        400
+    );
+    assert_eq!(put("capabilities/echo".into(), cap(None)).await, 201);
+    assert_eq!(get("capabilities/echo".into()).await["approval_tools"], serde_json::json!([]));
+    assert_eq!(put("capabilities/echo".into(), cap(Some(serde_json::json!(["send", "*"])))).await, 200);
+    assert_eq!(get("capabilities/echo".into()).await["approval_tools"], serde_json::json!(["send", "*"]));
+}

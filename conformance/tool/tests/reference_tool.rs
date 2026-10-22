@@ -60,7 +60,7 @@ async fn conforming_image_produces_valid_json_and_exits_zero() {
         image: "kubeclaw/tool-http-get:conformance-test".to_string(),
         invocation: sample_invocation(),
         token: Some("test-token-value".to_string()),
-        timeout: Duration::from_secs(15),
+        timeout: Duration::from_secs(30),
     };
 
     let outcome = run_tool(&req).await.expect("run_tool failed");

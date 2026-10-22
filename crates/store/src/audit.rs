@@ -227,3 +227,29 @@ pub async fn write_gateway_refusal(
     )
     .await
 }
+
+/// One tool-approval decision (spec 5): `allow` only for `approved`, `deny` for every other reason. The arguments and
+/// the approval code are never written.
+pub async fn insert_approval_audit(
+    pool: &PgPool,
+    principal: Uuid,
+    qualified_tool: &str,
+    reason: &str,
+    turn_id: Option<&str>,
+    via: &str,
+) -> anyhow::Result<()> {
+    let verdict = if reason == "approved" { "allow" } else { "deny" };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("approval:{qualified_tool}"))
+    .bind(verdict)
+    .bind(reason)
+    .bind(turn_id)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

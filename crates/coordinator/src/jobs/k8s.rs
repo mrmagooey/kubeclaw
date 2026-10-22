@@ -1962,6 +1962,7 @@ mod spec_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
@@ -3589,6 +3590,7 @@ mod workspace_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: "workspace_tool".to_string(),
@@ -3651,6 +3653,7 @@ mod tool_job_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
@@ -3738,6 +3741,7 @@ mod mock_apiserver_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: "http_get".to_string(),
@@ -4554,6 +4558,7 @@ mod background_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+        requires_approval: false,
         user_services: false,
             uses: Default::default(),
             name: "scan_site".to_string(),

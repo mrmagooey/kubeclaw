@@ -23,6 +23,7 @@ fn wl(ns: &str, sa: &str) -> WorkloadDecl {
 
 fn cap(name: &str, workload: Option<WorkloadDecl>) -> CapabilityManifest {
     CapabilityManifest {
+        approval_tools: Vec::new(),
         name: name.to_string(),
         image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
         endpoint: format!("http://{name}.acme.svc.cluster.local:8080/mcp"),

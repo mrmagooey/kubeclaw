@@ -2609,6 +2609,32 @@ impl ChannelHttpProcess {
         final_event(self.post(user, conversation, text, idempotency_key)?)
     }
 
+    /// The Ends channel-http received with no waiting request, oldest first (`GET /unsolicited`).
+    pub fn unsolicited(&self) -> Result<Vec<serde_json::Value>> {
+        let resp = reqwest::blocking::Client::new()
+            .get(format!("http://{}/unsolicited", self.http_addr))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .context("GET /unsolicited")?;
+        let status = resp.status();
+        let body = resp.text().context("reading the /unsolicited body")?;
+        ensure!(status.is_success(), "GET /unsolicited returned {status}: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body)
+            .with_context(|| format!("GET /unsolicited body was not JSON: {body}"))?;
+        v["ends"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("GET /unsolicited has no ends array: {body}"))
+    }
+
+    /// POSTs one message and returns the HTTP status with the raw SSE body, never asserting on either
+    /// (a refused message, e.g. `conversation_not_owned`, is data to the caller).
+    pub fn say_raw(&self, user: &str, conversation: &str, text: &str, idempotency_key: &str) -> Result<(u16, String)> {
+        let resp = self.post(user, conversation, text, idempotency_key)?;
+        let status = resp.status().as_u16();
+        Ok((status, resp.text().context("reading the SSE body")?))
+    }
+
     /// `POST /cancel`: returns the adapter's reply `{cancelled, text, error}` (the coordinator's own
     /// answer to the CANCEL, see the spec's R4).
     pub fn cancel(&self, user: &str, conversation: &str) -> Result<serde_json::Value> {
@@ -3021,4 +3047,12 @@ pub fn assert_absent_from_logs(needle: &str, deployments: &[&str]) -> Result<()>
         ensure!(!logs.contains(needle), "deployment/{d} logged the value");
     }
     Ok(())
+}
+
+/// The approval code in an approval prompt (`To allow it, reply: /approve <code>`), or empty when `text` has none.
+pub fn approval_prompt_code(text: &str) -> String {
+    text.split_once("To allow it, reply: /approve ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string()
 }

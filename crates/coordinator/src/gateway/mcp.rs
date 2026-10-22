@@ -373,20 +373,24 @@ async fn tools_list(
             cap.endpoint,
             identity_for(state, &claims, y)?,
             state.health.epoch(y),
+            cap.approval_tools,
         ));
     }
     let listed = futures::future::join_all(
         dials
             .iter()
-            .map(|(_, endpoint, identity, _)| state.capabilities.list_tools(endpoint, identity)),
+            .map(|(_, endpoint, identity, _, _)| state.capabilities.list_tools(endpoint, identity)),
     )
     .await;
-    for ((y, _, _, epoch), result) in dials.iter().zip(listed) {
+    for ((y, _, _, epoch, approval_tools), result) in dials.iter().zip(listed) {
         state
             .health
             .record_outcome(y, *epoch, Source::Listing, &result);
         match result {
             Ok(tools) => {
+                for item in crate::turn::tools::unmatched_items(approval_tools, &tools) {
+                    tracing::warn!(capability = %y, item = %item, "approval_tools item matches no tool in this listing");
+                }
                 for (qualified, t) in crate::turn::tools::admit_capability_tools(y, tools) {
                     producers.entry(qualified).or_default().push(t);
                 }
@@ -500,14 +504,17 @@ async fn tools_call(
         )
         .await);
     };
+    // A gated tool is refused inside admit_target_gated, after the policy authorize and before any quota.
+    let gated = kubeclaw_store::registry::approval_list_gates(&cap.approval_tools, raw).then(|| format!("{y}__{raw}"));
     // Steps 6-9 for target `capability:Y` (`tool_invocation` quota against `sub`).
-    admit_target(
+    super::admit_target_gated(
         state,
         &claims,
         principal,
         &channel,
         &Target::Capability(y.to_string()),
         Some(QuotaKind::ToolInvocation),
+        gated.as_deref(),
     )
     .await?;
 

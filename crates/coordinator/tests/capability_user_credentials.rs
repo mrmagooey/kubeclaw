@@ -81,6 +81,7 @@ async fn requests(server: &MockServer, method: &str) -> Vec<Request> {
 
 fn manifest(endpoint: &str, user_credentials: &[&str]) -> CapabilityManifest {
     CapabilityManifest {
+        approval_tools: Vec::new(),
         name: CAP.to_string(),
         image: format!("registry.example/{CAP}@sha256:{}", "0".repeat(64)),
         endpoint: endpoint.to_string(),

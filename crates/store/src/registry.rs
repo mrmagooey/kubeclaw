@@ -191,6 +191,16 @@ pub struct ToolManifest {
     /// caller's own services (and templates the tool does not already name). See `0036_tool_user_services.sql`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub user_services: bool,
+    /// `requires_approval: true` (docs/specs/2026-10-22-v2-tool-approval.md 3.1): every call is held for the user's /approve.
+    /// Always serialized, so GET returns an explicit `false`.
+    #[serde(default)]
+    pub requires_approval: bool,
+}
+
+/// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
+/// The one copy of the predicate (the turn loop's `CapabilityRow` and the workload gateway both call it).
+pub fn approval_list_gates(items: &[String], raw: &str) -> bool {
+    items.iter().any(|i| i == "*" || i == raw)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -210,6 +220,9 @@ pub struct CapabilityManifest {
     /// empty. Validated at the admin route; read leniently everywhere else (`crate::hook_config`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub hook_config: std::collections::BTreeMap<String, crate::hook_config::HookConfig>,
+    /// Own tool names (or `"*"`) whose calls need the user's /approve (3.2). Always serialized.
+    #[serde(default)]
+    pub approval_tools: Vec<String>,
     #[serde(default)]
     pub uses: Uses,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,8 +413,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -409,7 +422,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             needs_workspace = EXCLUDED.needs_workspace, uses = EXCLUDED.uses,
             identity_claims = EXCLUDED.identity_claims,
             background_deadline_seconds = EXCLUDED.background_deadline_seconds,
-            user_services = EXCLUDED.user_services",
+            user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -423,6 +436,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
     .bind(m.background.map(|b| i32::try_from(b.deadline_seconds)).transpose()?)
     .bind(m.user_services)
+    .bind(m.requires_approval)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -451,6 +465,7 @@ type ToolRow = (
     Option<serde_json::Value>,
     Option<i32>,
     bool,
+    bool,
 );
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -467,6 +482,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         identity_claims,
         background_deadline_seconds,
         user_services,
+        requires_approval,
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
@@ -491,11 +507,12 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         identity_claims,
         background,
         user_services,
+        requires_approval,
     }
 }
 
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services";
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(
@@ -564,8 +581,8 @@ pub async fn put_capability_with_principal(
     // identical helm re-apply does NOT reset health. Casts keep the parameter types unambiguous.
     let changed: bool = if existing.is_some() {
         sqlx::query_scalar(
-            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config) \
-             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb) \
+            "SELECT (image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools) \
+             IS DISTINCT FROM ($2::text, $3::text, $4::text[], $5::text[], $6::text[], $7::jsonb, $8::jsonb, $9::text, $10::text, $11::jsonb, $12::jsonb) \
              FROM capability_manifest WHERE name = $1",
         )
         .bind(&m.name)
@@ -579,21 +596,22 @@ pub async fn put_capability_with_principal(
         .bind(m.workload.as_ref().map(|w| w.namespace.as_str()))
         .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
         .bind(serde_json::to_value(&m.hook_config)?)
+        .bind(serde_json::json!(m.approval_tools))
         .fetch_one(&mut *tx)
         .await?
     } else {
         false
     };
     let upserted = sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, user_credentials = EXCLUDED.user_credentials, hooks = EXCLUDED.hooks,
             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims,
             workload_namespace = EXCLUDED.workload_namespace,
             workload_service_account = EXCLUDED.workload_service_account,
-            hook_config = EXCLUDED.hook_config",
+            hook_config = EXCLUDED.hook_config, approval_tools = EXCLUDED.approval_tools",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -606,6 +624,7 @@ pub async fn put_capability_with_principal(
     .bind(m.workload.as_ref().map(|w| w.namespace.as_str()))
     .bind(m.workload.as_ref().map(|w| w.service_account.as_str()))
     .bind(serde_json::to_value(&m.hook_config)?)
+    .bind(serde_json::json!(m.approval_tools))
     .execute(&mut *tx)
     .await;
     if let Err(e) = upserted {
@@ -687,6 +706,7 @@ type CapabilityRow = (
     Option<String>,
     Option<String>,
     serde_json::Value,
+    serde_json::Value,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
@@ -702,10 +722,12 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         workload_namespace,
         workload_service_account,
         hook_config,
+        approval_tools,
     ) = row;
     let uses = uses_from_db("capability", &name, uses);
     let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     let hook_config = crate::hook_config::hook_config_from_db("capability", &name, hook_config);
+    let approval_tools = approval_tools_from_db(&name, approval_tools);
     CapabilityManifest {
         name,
         image,
@@ -714,13 +736,33 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         user_credentials,
         hooks,
         hook_config,
+        approval_tools,
         uses,
         identity_claims,
         workload: workload_from_columns(workload_namespace, workload_service_account),
     }
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config";
+/// Tolerant read of `capability_manifest.approval_tools` (spec 3.3): a non-array is empty, a non-string member is skipped,
+/// each with a WARN naming the capability; never panics.
+pub fn approval_tools_from_db(capability: &str, value: serde_json::Value) -> Vec<String> {
+    let serde_json::Value::Array(items) = value else {
+        tracing::warn!(capability, "approval_tools is not an array; treating it as empty");
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            other => {
+                tracing::warn!(capability, member = %other, "approval_tools member is not a string; ignored");
+                None
+            }
+        })
+        .collect()
+}
+
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, user_credentials, hooks, uses, identity_claims, workload_namespace, workload_service_account, hook_config, approval_tools";
 
 /// One `capability_manifest` x `"user"` row of the exchange mapping (spec §7.7). `principal`/`status`/`token_epoch`
 /// are `None` when the capability's `svc:<name>` principal does not exist.

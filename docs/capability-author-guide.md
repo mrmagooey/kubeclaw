@@ -720,6 +720,37 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   re-index) belongs in your own deployment with service-mode gateway access (section 5), not in a long
   turn. A task with a handle whose completion delivers a follow-up turn is section 5g.
 
+## 5f-1. Approval for sensitive tools (`approval_tools`)
+
+Spec: `docs/specs/2026-10-22-v2-tool-approval.md`. A manifest can list the tools whose every call must first be approved by
+the user who started the turn:
+
+```json
+"approval_tools": ["send_mail"]
+```
+
+```json
+"approval_tools": ["*"]
+```
+
+* An item is `"*"` (every model-visible tool of the capability) or one of your own unqualified tool names (the `[A-Za-z0-9_-]`
+  set, 1 to 64 characters, exact and case-sensitive). At most 64 items, no duplicates. Absent or `[]` gates nothing.
+* The list is not checked against `tools/list`, because tools are dynamic. An item that is not `"*"` and names no listed tool
+  logs a WARN, "approval_tools item matches no tool in this listing", on each listing (a turn and the gateway). A renamed tool
+  is therefore left ungated: use "*" for capabilities whose tool names may change.
+* Hooks are never gated: the reserved `kubeclaw/` and `kubeclaw.` tools are not model-visible, and `"*"` does not cover them.
+* The flow, the prompt, the `/approve <code>` and `/deny <code>` commands and the texts the model sees are in the
+  [tool author guide](tool-author-guide.md#requires_approval); they are the same for a capability tool.
+* **Your view.** You do not see any of it. On a decline, timeout, missing user or undeliverable prompt your `tools/call` is
+  simply never made; on approval you receive exactly the approved arguments. A cancelled or timed-out pending call never
+  reaches the capability.
+* **Workloads.** A workload calling your tool through the gateway `/mcp` has no human to ask, so a gated tool is refused with
+  HTTP 403 and `approval_required: this tool requires user approval and cannot be called by a workload`. The check runs
+  after the caller's own authorization (a caller not permitted to use your capability gets the usual `not_permitted`) and
+  before any quota is consumed or your capability is dialled; an audit row with reason `workload_call` is written. The tool
+  stays in `tools/list`.
+* Register the field only after the coordinator is upgraded: an older coordinator refuses the unknown property.
+
 ## 5g. Background tasks
 
 Spec: `docs/specs/2026-10-06-v2-background-tasks.md`. Use a task when your work outlives a turn (a multi-hour
@@ -1274,6 +1305,7 @@ This is the client behaviour of the coordinator's MCP client (`crates/coordinato
 server against it, not against the whole MCP specification. (The gateway's own `/mcp` endpoint, section 5a, is a different
 thing.)
 
+- **Gated tools are held, not sent.** A `tools/call` for a tool listed in your `approval_tools` reaches you only after the user approved it ([section 5f-1](#5f-1-approval-for-sensitive-tools-approval_tools)); the arguments are the approved ones, unchanged.
 - **One protocol version, no negotiation.** `initialize` sends `protocolVersion` `2025-06-18`. If you speak a different version, you
   still get the same requests; only the `MCP-Protocol-Version` header below echoes your answer.
 - **Headers.** Every request carries `Authorization: Bearer <identity token>` ([section 5b](#5b-verifying-the-identity-token)) and
