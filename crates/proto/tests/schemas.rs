@@ -1243,7 +1243,7 @@ fn hook_config_shape_is_checked_by_the_schema_and_semantics_are_left_to_the_admi
     ] {
         assert!(!ok(bad.clone()), "{bad}");
     }
-    // include_text: a boolean (only-on-on_turn_pre is the admin route's concern).
+    // include_text: a boolean (only-on-on_turn_pre/on_turn_post is the admin route's concern).
     assert!(ok(
         json!({"hook_config": {"kubeclaw.on_turn_pre": {"include_text": true}}})
     ));

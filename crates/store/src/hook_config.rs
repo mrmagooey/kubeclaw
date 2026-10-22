@@ -26,7 +26,7 @@ pub struct HookConfig {
     pub budget_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<Vec<String>>,
-    /// `on_turn_pre` only: opt in to receiving the turn's text in the hook arguments.
+    /// `on_turn_pre` and `on_turn_post` only: opt in to receiving the turn's text in the hook arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_text: Option<bool>,
 }
