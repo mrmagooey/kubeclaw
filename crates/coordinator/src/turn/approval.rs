@@ -224,7 +224,8 @@ impl ApprovalRegistry {
         Collision,
     > {
         let mut map = self.lock();
-        if map.contains_key(key) {
+        // An entry past its deadline is vacant: overwrite it (its sender drops, so the old receiver sees a closed channel).
+        if map.get(key).is_some_and(|e| Instant::now() < e.deadline) {
             return Err(Collision);
         }
         let code = generate_code();
@@ -515,10 +516,46 @@ mod tests {
             r.decide(&key(), &owner(1), &code, Decision::Approve),
             Err(NoMatch)
         );
-        drop(rx);
+        assert!(rx.await.is_err(), "the removed entry's sender is dropped");
         assert!(r
             .register(&key(), owner(1), "t2", Duration::from_secs(60))
             .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_entry_is_vacant_for_register() {
+        let r = ApprovalRegistry::new();
+        let (old, old_rx, _g, _e) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(10))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let (new, _rx, _g2, _e2) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            old_rx.await.is_err(),
+            "the overwritten entry's sender is dropped"
+        );
+        assert_eq!(
+            r.decide(&key(), &owner(1), &old, Decision::Approve),
+            Err(NoMatch)
+        );
+        assert_eq!(r.decide(&key(), &owner(1), &new, Decision::Approve), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_guard_does_not_remove_the_replacement_entry() {
+        let r = ApprovalRegistry::new();
+        let (_a, _arx, guard_a, _e) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(10))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let (b, _brx, _guard_b, _e2) = r
+            .register(&key(), owner(1), "t", Duration::from_secs(60))
+            .unwrap();
+        drop(guard_a);
+        assert!(r.pending(&key()));
+        assert_eq!(r.decide(&key(), &owner(1), &b, Decision::Approve), Ok(()));
     }
 
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
