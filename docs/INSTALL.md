@@ -1742,6 +1742,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` | Upstream path. | all |
 | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` | **required** when the upstream is set | Comma list of models the embeddings operation allows. | all |
 | `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` | `8388608` | Cap on a buffered embeddings reply (allowed `1024` to `16777216`). | all |
+| `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` | `120` | How long a tool call waits for the user's `/approve` or `/deny` (tools flagged `requires_approval`, capability tools in `approval_tools`), `10..=3600`, digits only; anything else aborts startup. Read once at startup. | all |
 | `KUBECLAW_BACKGROUND_JOBS_MAX` | `32` | Global cap on running background Jobs, `1..=1000` ("Operating background tool Jobs (G5c)"). | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_START_SECONDS` | `300` | Start bound of a background Job, `10..=3600`. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BACKGROUND_JOB_MAX_SECONDS` | `86400` | Operator ceiling on a background task's deadline, `1..=604800`. | all (parsed in every mode; used only with `kubernetes`) |

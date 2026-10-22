@@ -315,11 +315,11 @@ Grant `admin:tools`, read. List of tool manifests.
 
 ### PUT /admin/registry/tools/:name
 
-Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest.
+Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean is refused with `400`.
 
 ### GET /admin/registry/tools/:name
 
-Grant `admin:tools`, read. The manifest, or `404`.
+Grant `admin:tools`, read. The manifest, or `404`. `requires_approval` is always present: a stored `false` is returned as false, never omitted.
 
 ### DELETE /admin/registry/tools/:name
 
@@ -348,6 +348,7 @@ and an unknown field is refused.
 | `credentials` | array of strings | broker catalog ids the capability may be minted tokens for | more than 16 entries, an id absent from the catalog (unless it names an operator service), or an id naming a tunnel or verify-only entry |
 | `user_credentials` | array of strings | per-user service templates | more than 64 raw entries (schema `maxItems`), more than 16 distinct names, or a name not matching `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `hooks` | array of strings | reserved hook names the capability serves | a name that is not one of the six reserved hooks |
+| `approval_tools` | array of strings | tools whose every call needs the user's approval: `"*"` (all model-visible tools) or the capability's own tool names; absent or `[]` gates nothing; `GET` always returns an array ([capability author guide](capability-author-guide.md#5f-1-approval-for-sensitive-tools-approval_tools)) | more than 64 items, duplicates, or an item not matching `^(\*|[A-Za-z0-9_-]{1,64})$` (so no `kubeclaw/` or `kubeclaw.` hook name, no empty string) |
 | `identity_claims` | object | which principal claims the identity token carries (`username`, `email`, `groups`) | `groups` is an object with neither `prefixes` nor `sources` |
 | `uses` | object | gateway access: `llm`, `embeddings`, `chat`, `tasks`, `capabilities` | `capabilities` names the manifest's own name, a reserved name (`kubeclaw` and anything starting `kubeclaw_` or `kubeclaw-`), or a capability that is not registered |
 | `workload` | object | `namespace` and `service_account` of a capability that exchanges a ServiceAccount token | the namespace is the coordinator's own; the endpoint host is not exactly `<service>.<namespace>.svc.cluster.local`, has userinfo, or is an IP address; the pair belongs to another capability (`409`); `403 escalation_refused` when the change would give a ServiceAccount the grants the caller does not hold |

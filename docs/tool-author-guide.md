@@ -38,7 +38,7 @@ The Job runs as uid 65532, with a read-only-friendly security context and no Kub
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
 `needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `capabilities`),
-`background` and `user_services` (section 9).
+`background`, `requires_approval` and `user_services` (section 9).
 
 ### `background`
 
@@ -80,6 +80,71 @@ The tool name is also used as a Kubernetes label value. A name that is not a val
 is longer than 63 characters) is accepted by the schema but refused by the apiserver when the Job is created. The call
 itself still answers `task <id> started`; the TASK then fails, and the follow-up carries
 `tool exited 1: the tool could not be run`. Use short names that start with a letter.
+
+### `requires_approval`
+
+```json
+{"requires_approval": true}
+```
+
+Optional boolean, default `false` (absent is `false`). With `true`, every call to the tool is held until the user who
+started the turn answers it. The model cannot answer for the user: the decision comes only from a message the platform
+intercepts before the model sees anything. It may be combined with `background`: a flagged background tool is approved once,
+before the Job starts, and the Job then runs unattended as usual.
+
+The flow, for a turn the user started:
+
+1. Quota, authorization and the argument-schema check run first. A call any of them refuses never produces a prompt.
+2. The user's channel conversation gets this prompt (`{args}` is the call's arguments as compact JSON with object keys
+   sorted at every level, shown in full, never truncated):
+
+   ```
+   Approval needed: the assistant wants to run the tool {tool} with these arguments:
+   {args}
+
+   To allow it, reply: /approve {code}
+   To refuse it, reply: /deny {code}
+   This request expires at {expiry} UTC (in {seconds} seconds).
+   ```
+
+   `{tool}` is the name the model called, `{code}` is a six-character single-use code, and the request lives for
+   `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` (default 120). The turn waits; nothing else of the turn runs meanwhile.
+3. The user replies `/approve <code>` or `/deny <code>`. Grammar: leading whitespace is ignored, `/approve` and `/deny`
+   are matched case-insensitively and must be followed by the end of the text or whitespace (`/approved` is an ordinary
+   message), and exactly one code token follows. A message that is such a command is always intercepted: it never reaches
+   the model, the queue or the conversation history, whether or not anything is pending. The reply is `Approved.` or
+   `Denied.`; `No pending approval matches that code.` for every other cause (unknown, expired, already decided, a
+   malformed code, or sent by someone other than the turn's sender, so it is no oracle for other people's pending calls);
+   `Usage: /approve <code> or /deny <code>` for a missing code or extra tokens.
+4. On approval the tool runs and receives exactly the approved arguments; credentials are injected, arguments never are.
+   On a decline or any refusal the tool is not called and the model gets an error result it can explain to the user.
+
+Only the sender of the message that started the turn can answer. A linked user is bound by principal (any of their own
+devices may answer); an unlinked or anonymous sender is bound by principal and native identity. In a group conversation
+everyone sees the prompt, but only that sender's reply counts. A wrong code or wrong sender never cancels the pending
+request. The prompt and the commands are delivered live only: the coordinator does not store them or resend them, and if
+no adapter session is live the call is refused as undeliverable.
+
+What the model sees when the call does not run (an error tool result, the turn continues):
+
+| Reason | Tool result text |
+|---|---|
+| the user denied | `The user declined this tool call.` |
+| the request timed out | `This tool call was not approved before the approval request expired.` |
+| no user is present | `This tool requires approval but no user is present to approve it.` |
+| arguments over 4000 bytes | `This tool call needs approval but its arguments are too large to review.` |
+| the prompt was not delivered | `The approval request could not be delivered to the user, so the tool call was not run.` |
+| the audit row could not be written | `The approval could not be recorded, so the tool call was not run.` |
+
+* **No user present.** Note that scheduled and task-result turns are denied automatically: nobody is there to answer.
+* **Too large.** The canonical arguments must fit in 4000 bytes, because the user has to read them in full.
+* **Retries.** A second call to the same tool in the same turn after a refusal returns the same text at once, without a
+  new prompt. A model that keeps retrying other flagged tools is bounded by MAX_TURN_ITERATIONS (25) and the turn deadline.
+* **Cancel and deadline.** A cancel or the turn deadline while a call is pending drops it; the tool never runs and a later
+  `/approve` gets the no-match reply.
+* **Audit.** Every decision writes one audit row (resource `approval:<tool>`, reasons `approved`, `declined`, `expired`,
+  `no_user`, `args_too_large`, `prompt_failed`, `repeat_declined`); arguments and codes are never recorded.
+* **Not a grant.** Approval never widens what the user may call; it is checked after authorization.
 
 ## 3. The contract is unchanged
 
@@ -128,6 +193,8 @@ the original user, under the channel's ceiling.
 
 ## 6. Restarts
 
+* A pending approval lives only in coordinator memory: a coordinator restart drops a pending approval together with its
+  turn, the tool is not run, and a late `/approve` gets `No pending approval matches that code.`
 * A Job survives a coordinator restart: the new process adopts it and delivers its result.
 * A restart BEFORE the invocation was fed fails the task (the workspace bytes and invocation are only in coordinator
   memory until then), once the row is older than the start bound (300 s by default), so the user hears of it up to
@@ -147,6 +214,9 @@ the original user, under the channel's ceiling.
 | the user's `task_create` quota | operator-set | `background tool could not be started: quota exceeded for task_create` |
 | anonymous identities | none allowed | `background tool could not be started: this identity may not start background tasks` |
 | internal registration error | | `background tool could not be started` |
+
+A tool with `requires_approval` adds the refusals of the `requires_approval` section above (declined, expired, no user,
+arguments over 4000 bytes, prompt not delivered); they happen before the Job exists and spend no `task_create` token.
 
 A capacity refusal still spends a `task_create` token and records nothing; the other refusals record an already
 cancelled task. Start failures after the task exists (the Job cannot be created, the pod does not run and take its

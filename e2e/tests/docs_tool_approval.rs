@@ -1,0 +1,125 @@
+//! Docs gate for tool approval. No cluster: string presence in the shipped docs, whitespace-normalised.
+use std::path::PathBuf;
+
+fn read_norm(rel: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("e2e crate has a parent")
+        .to_path_buf();
+    std::fs::read_to_string(root.join(rel))
+        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
+    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
+    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
+}
+
+#[test]
+fn tool_guide_documents_requires_approval() {
+    assert_mentions(
+        "tool-author-guide.md",
+        &read_norm("docs/tool-author-guide.md"),
+        &[
+            "requires_approval",
+            "/approve <code>",
+            "/deny <code>",
+            "The user declined this tool call.",
+            "This tool call was not approved before the approval request expired.",
+            "This tool requires approval but no user is present to approve it.",
+            "This tool call needs approval but its arguments are too large to review.",
+            "The approval request could not be delivered to the user, so the tool call was not run.",
+            "The approval could not be recorded, so the tool call was not run.",
+            "receives exactly the approved arguments",
+            "scheduled and task-result turns are denied automatically",
+            "a coordinator restart drops a pending approval",
+            "4000 bytes",
+            "a flagged background tool is approved once, before the Job starts",
+        ],
+    );
+}
+
+#[test]
+fn capability_guide_documents_approval_tools() {
+    assert_mentions(
+        "capability-author-guide.md",
+        &read_norm("docs/capability-author-guide.md"),
+        &[
+            "approval_tools",
+            "\"*\"",
+            "use \"*\" for capabilities whose tool names may change",
+            "hooks are never gated",
+            "approval_required: this tool requires user approval and cannot be called by a workload",
+            "a cancelled or timed-out pending call never reaches the capability",
+            "matches no tool in this listing",
+        ],
+    );
+}
+
+#[test]
+fn admin_api_lists_both_fields() {
+    assert_mentions(
+        "ADMIN-API.md",
+        &read_norm("docs/ADMIN-API.md"),
+        &["requires_approval", "approval_tools", "returned as false", "400"],
+    );
+}
+
+#[test]
+fn adapter_guide_notes() {
+    assert_mentions(
+        "channel-adapter-guide.md",
+        &read_norm("docs/channel-adapter-guide.md"),
+        &[
+            "no adapter change is required",
+            "/approve and /deny are ordinary text intercepted by the coordinator",
+            "not DM-only",
+            "one-shot Start + End pairs on fresh turn ids",
+            "not stored in the coordinator's durable outbox or history",
+            "an adapter's own transcript may keep them",
+            "must not assume one in-flight turn_id per conversation_ref",
+        ],
+    );
+}
+
+#[test]
+fn install_documents_the_timeout() {
+    assert_mentions(
+        "INSTALL.md",
+        &read_norm("docs/INSTALL.md"),
+        &["KUBECLAW_APPROVAL_TIMEOUT_SECONDS", "120", "10..=3600", "digits only"],
+    );
+}
+
+#[test]
+fn commands_and_replies_are_documented() {
+    assert_mentions(
+        "tool-author-guide.md",
+        &read_norm("docs/tool-author-guide.md"),
+        &[
+            "Approved.",
+            "Denied.",
+            "No pending approval matches that code.",
+            "Usage: /approve <code> or /deny <code>",
+        ],
+    );
+}
+
+#[test]
+fn changelog_entry() {
+    assert_mentions(
+        "CHANGELOG.md",
+        &read_norm("CHANGELOG.md"),
+        &[
+            "0052_tool_approval.sql",
+            "requires_approval",
+            "approval_tools",
+            "KUBECLAW_APPROVAL_TIMEOUT_SECONDS",
+            "approval_required",
+            "a message that starts with /approve or /deny is now intercepted",
+            "register the new fields only after the coordinator upgrade",
+        ],
+    );
+}

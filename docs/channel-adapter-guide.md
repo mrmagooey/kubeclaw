@@ -771,6 +771,17 @@ not ignored.
   - **If you send one anyway** (or the operator changed the scheme), the reply is an End with
     `cancel_not_supported` and the text `cancel is not available on this channel`. Show it, and tell the
     user to ask an operator, who can cancel the turn with `kubeclaw-admin turn cancel <turn-id>`.
+- **Approving a tool call (`/approve`, `/deny`).** A tool flagged `requires_approval` (or a capability tool listed in
+  `approval_tools`) makes the coordinator ask the sender for approval. no adapter change is required: the prompt and the
+  replies are ordinary one-shot Start + End pairs on fresh turn ids, and /approve and /deny are ordinary text intercepted by the coordinator
+  (`/approve <code>` and `/deny <code>`, never a `control` value). They work on every verification scheme and are
+  not DM-only; only the sender of the running turn can answer (the same owner rule as CANCEL, so a group member gets the
+  same "no pending approval" reply). The prompt and the commands are not stored in the coordinator's durable outbox or history
+  and are never resent; an adapter's own transcript may keep them (the code is a single-use, short-lived nonce, not a
+  credential, so no scrub is needed). An adapter must not assume one in-flight turn_id per conversation_ref: it can see an
+  extra Start + End pair while another turn on the same conversation is in flight, as with `/secret` replies. The prompt goes
+  to the session the turn started on, or to another live session of the same channel instance if that one is gone; with no
+  live session the tool call is refused as undeliverable.
 - **Edge cases.** A second CANCEL that arrives while the first one's turn is still winding down
   (cleanup, `on_turn_post`) gets `nothing_to_cancel`: benign, the first cancel is already in effect, so
   do not treat it as a failure. An operator's `turn cancel` of a turn that is already ending is `404`
