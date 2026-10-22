@@ -728,7 +728,7 @@ enum ServiceAction {
         /// https://host[:port][/path] -- a DNS name, never an IP address.
         #[arg(long)]
         url: String,
-        /// bearer | header:<Name> | basic:<username> | body:<field>
+        /// bearer | header:<Name> | basic:<username> | body:<field> | query:<param> | json:<field>
         #[arg(long)]
         auth: String,
         #[command(flatten)]

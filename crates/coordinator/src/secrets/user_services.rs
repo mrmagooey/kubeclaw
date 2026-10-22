@@ -378,7 +378,7 @@ impl BuiltinTool for ServiceAddBuiltin {
     }
     fn description(&self) -> &'static str {
         "Register a new HTTPS service the user wants to call with THEIR OWN key. Arguments: name (lower-case letters, digits, hyphens), \
-url (https://host[:port][/path], no query), auth (bearer | header:<Name> | basic:<username> | body:<field>). The service may start \
+url (https://host[:port][/path], no query), auth (bearer | header:<Name> | basic:<username> | body:<field> | query:<param> | json:<field>). The service may start \
 pending administrator approval. This tool never takes the key: afterwards tell the user to first send `/secret <name>` themselves in \
 this direct chat to see where the key would go, then send it; never ask them to paste the key to you."
     }
@@ -390,7 +390,7 @@ this direct chat to see where the key would go, then send it; never ask them to 
             "properties": {
                 "name": {"type": "string"},
                 "url": {"type": "string", "description": "https://host[:port][/path]"},
-                "auth": {"type": "string", "description": "bearer | header:<Name> | basic:<username> | body:<field>"}
+                "auth": {"type": "string", "description": "bearer | header:<Name> | basic:<username> | body:<field> | query:<param> | json:<field>"}
             }
         })
     }

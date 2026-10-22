@@ -57,3 +57,23 @@ fn a_tunnel_token_minted_the_old_way_has_no_descriptors() {
     assert!(c.svc.is_empty());
     assert_eq!(c.pri, "");
 }
+
+#[test]
+fn service_position_round_trips_and_refuses_an_unknown_tag() {
+    use serde_json::json;
+    for (j, want) in [
+        (json!({"type":"query","param":"api_key"}), ServicePosition::Query { param: "api_key".into() }),
+        (json!({"type":"json_body","field":"api_key"}), ServicePosition::JsonBody { field: "api_key".into() }),
+        (json!({"type":"header","name":"X-K"}), ServicePosition::Header { name: "X-K".into() }),
+        (json!({"type":"body","field":"f"}), ServicePosition::Body { field: "f".into() }),
+    ] {
+        let got: ServicePosition = serde_json::from_value(j.clone()).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(serde_json::to_value(&got).unwrap(), j);
+    }
+    // Version skew (spec 7): a binary that does not know a position refuses the whole descriptor. Pinned via an unknown tag,
+    // which is exactly what an older broker sees for `query`/`json_body`.
+    for bad in [json!({"type":"cookie","name":"x"}), json!({"type":"query"}), json!({"type":"json_body","param":"x"})] {
+        assert!(serde_json::from_value::<ServicePosition>(bad.clone()).is_err(), "{bad}");
+    }
+}

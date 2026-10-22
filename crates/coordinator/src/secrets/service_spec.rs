@@ -136,6 +136,7 @@ pub(crate) fn valid_basic_username(arg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b))
 }
 
+/// The `body:` field, `query:` parameter and `json:` field name rule.
 pub(crate) fn valid_body_field(arg: &str) -> bool {
     !arg.is_empty()
         && arg.len() <= 64
@@ -144,9 +145,9 @@ pub(crate) fn valid_body_field(arg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// `bearer` | `header:<Name>` | `basic:<username>` | `body:<field>`.
+/// `bearer` | `header:<Name>` | `basic:<username>` | `body:<field>` | `query:<param>` | `json:<field>`.
 pub fn parse_auth(raw: &str) -> Result<ServicePosition, &'static str> {
-    const USAGE: &str = "auth must be bearer, header:<Name>, basic:<username> or body:<field>";
+    const USAGE: &str = "auth must be bearer, header:<Name>, basic:<username>, body:<field>, query:<param> or json:<field>";
     if raw == "bearer" {
         return Ok(ServicePosition::Bearer);
     }
@@ -185,6 +186,18 @@ pub fn parse_auth(raw: &str) -> Result<ServicePosition, &'static str> {
                 field: arg.to_string(),
             })
         }
+        "query" => {
+            if !valid_body_field(arg) {
+                return Err("the query parameter must be 1..=64 characters of [A-Za-z0-9._-]");
+            }
+            Ok(ServicePosition::Query { param: arg.to_string() })
+        }
+        "json" => {
+            if !valid_body_field(arg) {
+                return Err("the JSON field must be 1..=64 characters of [A-Za-z0-9._-]");
+            }
+            Ok(ServicePosition::JsonBody { field: arg.to_string() })
+        }
         _ => Err(USAGE),
     }
 }
@@ -222,6 +235,24 @@ pub fn scope_str(s: ServiceScope) -> &'static str {
 mod tests {
     use super::*;
     use kubeclaw_broker::token::ServicePosition;
+
+    #[test]
+    fn parse_auth_query_and_json() {
+        assert_eq!(parse_auth("query:api_key").unwrap(), ServicePosition::Query { param: "api_key".into() });
+        assert_eq!(parse_auth("json:api.key-1").unwrap(), ServicePosition::JsonBody { field: "api.key-1".into() });
+        for bad in ["query:", "query:a b", "query:a=b", "query:a&b", "query:caf\u{e9}", "query:a\nb", "json:", "json:a b", "json:a/b",
+                    "json:f`x", "json:f*x", "json:f\u{200b}x", "query:f\u{202e}x", "queryapi_key", "json", "query"] {
+            assert!(parse_auth(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(parse_auth(&format!("query:{}", "a".repeat(65))).is_err());
+        assert!(parse_auth(&format!("json:{}", "a".repeat(65))).is_err());
+        assert!(parse_auth(&format!("query:{}", "a".repeat(64))).is_ok());
+        // the usage text names all six forms
+        let e = parse_auth("nonsense").unwrap_err();
+        for form in ["bearer", "header:<Name>", "basic:<username>", "body:<field>", "query:<param>", "json:<field>"] {
+            assert!(e.contains(form), "{e}");
+        }
+    }
 
     #[test]
     fn service_name_table() {
