@@ -104,7 +104,7 @@ impl Drop for RestoreEcho<'_> {
                 &["registry", "delete", "capability", "--name", "echo", "--token", &self.admin.token],
                 None,
             )
-            .map(|_| ()),
+            .and_then(|(ok, _out, stderr)| if ok { Ok(()) } else { Err(anyhow!("registry delete failed: {stderr}")) }),
         };
         if let Err(e) = result {
             eprintln!("RestoreEcho: restoring echo's registration failed: {e:#}");
@@ -129,7 +129,9 @@ fn say(adapter: &ChannelHttpProcess, conversation: &str, key: &str, text: &str) 
         .context("POST /message failed")?;
     let status = resp.status();
     let body = resp.text()?;
-    assert!(status.is_success(), "channel-http returned {status}: {body}");
+    if !status.is_success() {
+        bail!("channel-http returned {status}: {body}");
+    }
     let events = parse_sse_events(&body);
     let done = events
         .iter()
@@ -145,26 +147,40 @@ fn post_args(reply: &str) -> Option<Value> {
     serde_json::Deserializer::from_str(&reply[at + PREFIX.len()..]).into_iter::<Value>().next()?.ok()
 }
 
-/// Sends turns on `conversation` until a reply carries the previous turn's `on_turn_post` report accepted by `ok`
-/// (on_turn_post runs after the reply is sent, so the next turn may race it); bounded at ~30 s.
-fn poll_report(
-    adapter: &ChannelHttpProcess,
-    conversation: &str,
-    tag: &str,
-    ok: impl Fn(&Value) -> bool,
-) -> Result<Value> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let mut n = 0;
-    loop {
-        n += 1;
-        let reply = say(adapter, conversation, &format!("{tag}-poll-{n}"), &format!("{tag} poll {n}"))?;
-        if let Some(v) = post_args(&reply).filter(|v| ok(v)) {
-            return Ok(v);
+/// Echo's `on_turn_post` request log lines (the `tool` field names the hook; `on_turn_pre` lines do not match).
+fn is_post_line(l: &str) -> bool {
+    l.contains("capability-echo handled request") && l.contains("on_turn_post")
+}
+
+/// Sends turns and, after each, waits for echo to have handled that turn's `on_turn_post` (it runs after the reply is
+/// sent), so the next turn's `on_turn_pre` always sees it and no later post can overwrite a record unread.
+struct Turns<'a> {
+    adapter: &'a ChannelHttpProcess,
+    posts_seen: usize,
+}
+
+impl<'a> Turns<'a> {
+    fn new(adapter: &'a ChannelHttpProcess) -> Result<Self> {
+        Ok(Turns { adapter, posts_seen: count_matching_log_lines("capability-echo", is_post_line)? })
+    }
+
+    fn say_settled(&mut self, conversation: &str, key: &str, text: &str) -> Result<String> {
+        let reply = say(self.adapter, conversation, key, text)?;
+        wait_for_a_new_matching_log_line("capability-echo", self.posts_seen, is_post_line, Duration::from_secs(30))?;
+        self.posts_seen = count_matching_log_lines("capability-echo", is_post_line)?;
+        Ok(reply)
+    }
+
+    /// Settled turns until a reply carries a report accepted by `ok`; with settling the first poll should match, the
+    /// bounded loop is only a guard.
+    fn poll_report(&mut self, conversation: &str, tag: &str, ok: impl Fn(&Value) -> bool) -> Result<Value> {
+        for n in 1..=5 {
+            let reply = self.say_settled(conversation, &format!("{tag}-poll-{n}"), &format!("{tag} poll {n}"))?;
+            if let Some(v) = post_args(&reply).filter(|v| ok(v)) {
+                return Ok(v);
+            }
         }
-        if std::time::Instant::now() > deadline {
-            bail!("no matching `last on_turn_post args:` report within 30 s; last reply: {reply}");
-        }
-        std::thread::sleep(Duration::from_millis(500));
+        bail!("no matching `last on_turn_post args:` report after 5 settled turns")
     }
 }
 
@@ -200,8 +216,9 @@ fn on_turn_post_receives_outcome_and_text_and_reply_only_after_include_text() ->
     let (adapter, _pf) = start_adapter(instance, &credential)?;
 
     // Phase 1: no opt-in. Exactly the two base keys.
-    say(&adapter, "conv-tpt-1", "tpt-1", "first words")?;
-    let base = poll_report(&adapter, "conv-tpt-1", "tpt-1", |_| true)?;
+    let mut turns = Turns::new(&adapter)?;
+    turns.say_settled("conv-tpt-1", "tpt-1", "first words")?;
+    let base = turns.poll_report("conv-tpt-1", "tpt-1", |_| true)?;
     let mut keys: Vec<&str> = base.as_object().expect("report is an object").keys().map(String::as_str).collect();
     keys.sort();
     assert_eq!(keys, ["outcome", "turn_kind"], "without include_text only the base keys are sent: {base}");
@@ -215,8 +232,8 @@ fn on_turn_post_receives_outcome_and_text_and_reply_only_after_include_text() ->
         &echo_manifest(Some(json!({"kubeclaw.on_turn_post": {"include_text": true}}))),
     )?;
     let text = format!("unique-words-{}", std::process::id());
-    let reply = say(&adapter, "conv-tpt-2", "tpt-2", &text)?;
-    let full = poll_report(&adapter, "conv-tpt-2", "tpt-2", |v| v["text"] == json!(text))?;
+    let reply = turns.say_settled("conv-tpt-2", "tpt-2", &text)?;
+    let full = turns.poll_report("conv-tpt-2", "tpt-2", |v| v["text"] == json!(text))?;
     assert_eq!(full["turn_kind"], json!("inbound"), "{full}");
     assert_eq!(full["outcome"], json!("completed"), "{full}");
     assert_eq!(full["reply"], json!(reply), "reply is the final text as delivered to the channel: {full}");

@@ -1582,8 +1582,8 @@ briefing only once. Injected context is per turn and is not stored: the next tur
 `{"turn_kind": ..., "outcome": "completed" | "refused" | "failed" | "cancelled"}` (schema `crates/proto/schemas/hook-on-turn-post-args.schema.json`);
 with `include_text: true` it also carries `text` (the user's words; absent for a task result) and `reply` (the final assistant text as sent; present
 only when `outcome` is `completed`, possibly `""`). No tool calls or tool results are sent, but `reply` is model-authored and may quote tool output.
-The result is ignored and the hook fails open, so keep it quick and idempotent-minded. If you store `text` or `reply`, declare
-`kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties (the call fails, with a WARN per turn).
+The result is ignored and the hook fails open, so keep it quick; it is not retried. If you store `text` or `reply`, declare
+`kubeclaw/on_principal_erased` and delete that user's rows. A strict `inputSchema` must allow these properties; otherwise the call fails and is logged as a WARN each turn.
 
 **Return empty content for what you do not handle.** If you are handed an image and you only transcribe audio, answer
 `{"content": [], "isError": false}`. That is the documented "not handled" reply. A result with no `content` at all is treated as empty by the coordinator

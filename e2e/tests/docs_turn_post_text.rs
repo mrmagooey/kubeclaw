@@ -28,9 +28,19 @@ fn guides_document_the_on_turn_post_arguments_and_the_new_error_text() {
         assert_mentions(file, &doc, &["outcome", "reply", "\"completed\"", "\"cancelled\"", "include_text", NEW_ERROR]);
         assert!(!doc.contains("only allowed on kubeclaw.on_turn_pre, not"), "{file} still has the old error text");
     }
+    let guide = read_norm("docs/capability-server-guide.md");
+    assert_mentions(
+        "capability-server-guide.md row",
+        &guide,
+        &[
+            "| `kubeclaw.on_turn_post` | after the reply was sent | `{\"turn_kind\": ",
+            "\"outcome\": \"completed\" or \"refused\" or \"failed\" or \"cancelled\"}",
+        ],
+    );
+    assert!(!guide.contains("| after the reply was sent | `{}` |"), "the old `{{}}` on_turn_post row is still there");
     assert_mentions(
         "capability-server-guide.md",
-        &read_norm("docs/capability-server-guide.md"),
+        &guide,
         &["no tool calls or tool results are sent", "may quote or summarise tool output", "on_principal_erased"],
     );
     assert_mentions(
