@@ -223,6 +223,20 @@ pub fn widened_include_text(
         .collect()
 }
 
+/// Guard hooks: `[OnToolResult]` when `new` turns `include_content` on where `old` had it off or absent (a new capability has no
+/// `old`). Disclosure only widens; turning it off or leaving it on is not an event.
+pub fn widened_include_content(
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) -> Vec<kubeclaw_store::hook_names::HookKind> {
+    use kubeclaw_store::hook_config::include_content_for;
+    use kubeclaw_store::hook_names::HookKind;
+    [HookKind::OnToolResult]
+        .into_iter()
+        .filter(|&k| include_content_for(new, k) && !old.is_some_and(|o| include_content_for(o, k)))
+        .collect()
+}
+
 /// Spec §4.6: non-fatal warnings returned in the put response body.
 pub fn identity_claims_warnings(new: Option<&IdentityClaimsDecl>) -> Vec<String> {
     match new.map(IdentityClaimsDecl::groups_form) {
@@ -604,7 +618,8 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
 
 /// `hook_config` semantic validation (the schema checks the shape and the 1..=30 / 1..=16 bounds; forgejo #122 #123): every key
 /// must canonicalise to a hook the manifest declares and no two keys may canonicalise to the same hook; `budget_secs` only on the
-/// three turn hooks; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
+/// four turn-path hooks (pre, post, attachment, tool_result); `on_error` (open|closed) only on `on_turn_pre` and `on_tool_result`;
+/// `include_content` only on `on_tool_result`; `mime` only on `on_attachment`, each entry `type/*` or `type/subtype` (lowercase, no whitespace, no
 /// parameters, not `*/*`). Duplicate MIME entries are accepted (see `dedupe_hook_mime`).
 pub fn hook_config_errors(
     hooks: &[String],
@@ -638,7 +653,10 @@ pub fn hook_config_errors(
         }
         let turn = matches!(
             kind,
-            HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnAttachment
+            HookKind::OnTurnPre
+                | HookKind::OnTurnPost
+                | HookKind::OnAttachment
+                | HookKind::OnToolResult
         );
         if let Some(b) = c.budget_secs {
             if !turn {
@@ -658,6 +676,25 @@ pub fn hook_config_errors(
                 "hook_config include_text is only allowed on {} and {}, not {}",
                 HookKind::OnTurnPre.dotted(),
                 HookKind::OnTurnPost.dotted(),
+                kind.dotted()
+            ));
+        }
+        if c.on_error.is_some() {
+            if !matches!(kind, HookKind::OnTurnPre | HookKind::OnToolResult) {
+                errs.push(format!(
+                    "hook_config on_error is only allowed on {} and {}, not {}",
+                    HookKind::OnTurnPre.dotted(),
+                    HookKind::OnToolResult.dotted(),
+                    kind.dotted()
+                ));
+            } else if !matches!(c.on_error.as_deref(), Some("open" | "closed")) {
+                errs.push("hook_config on_error must be \"open\" or \"closed\"".to_string());
+            }
+        }
+        if c.include_content.is_some() && kind != HookKind::OnToolResult {
+            errs.push(format!(
+                "hook_config include_content is only allowed on {}, not {}",
+                HookKind::OnToolResult.dotted(),
                 kind.dotted()
             ));
         }
@@ -773,6 +810,101 @@ mod tests {
         assert_eq!(widened_include_text(Some(&on), &both), vec![Post]); // only post newly on
         assert_eq!(widened_include_text(Some(&post), &both), vec![Pre]);
         assert!(widened_include_text(Some(&both), &both).is_empty());
+    }
+
+    #[test]
+    fn hook_config_on_error_and_include_content_rules() {
+        let all = hooks(&[
+            "kubeclaw.on_turn_pre",
+            "kubeclaw/on_turn_post",
+            "kubeclaw.on_attachment",
+            "kubeclaw.on_tool_result",
+            "kubeclaw.on_principal_erased",
+        ]);
+        for ok in [
+            serde_json::json!({"kubeclaw.on_turn_pre": {"on_error": "open"}}),
+            serde_json::json!({"kubeclaw.on_turn_pre": {"on_error": "closed"}}),
+            serde_json::json!({"kubeclaw.on_tool_result": {"on_error": "open", "include_content": true, "budget_secs": 30}}),
+            serde_json::json!({"kubeclaw.on_tool_result": {"budget_secs": 1}}),
+        ] {
+            assert_eq!(
+                hook_config_errors(&all, &hc(ok.clone())),
+                Vec::<String>::new(),
+                "{ok}"
+            );
+        }
+        let one = |v: serde_json::Value, want: &str| {
+            let errs = hook_config_errors(&all, &hc(v.clone()));
+            assert_eq!(errs, vec![want.to_string()], "{v}");
+        };
+        for (hook, shown) in [
+            ("kubeclaw.on_attachment", "kubeclaw.on_attachment"),
+            ("kubeclaw/on_turn_post", "kubeclaw.on_turn_post"),
+            (
+                "kubeclaw.on_principal_erased",
+                "kubeclaw.on_principal_erased",
+            ),
+        ] {
+            one(
+                serde_json::json!({ hook: {"on_error": "closed"} }),
+                &format!("hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {shown}"),
+            );
+        }
+        for bad in ["close", "OPEN", "", "fail_closed"] {
+            one(
+                serde_json::json!({"kubeclaw.on_tool_result": {"on_error": bad}}),
+                "hook_config on_error must be \"open\" or \"closed\"",
+            );
+        }
+        for hook in [
+            "kubeclaw.on_turn_pre",
+            "kubeclaw/on_turn_post",
+            "kubeclaw.on_attachment",
+            "kubeclaw.on_principal_erased",
+        ] {
+            let shown = if hook == "kubeclaw/on_turn_post" {
+                "kubeclaw.on_turn_post"
+            } else {
+                hook
+            };
+            one(
+                serde_json::json!({ hook: {"include_content": true} }),
+                &format!("hook_config include_content is only allowed on kubeclaw.on_tool_result, not {shown}"),
+            );
+        }
+        one(
+            serde_json::json!({"kubeclaw.on_tool_result": {"budget_secs": 31}}),
+            "hook_config budget_secs for kubeclaw.on_tool_result must be 1..=30",
+        );
+    }
+
+    #[test]
+    fn unknown_hooks_accepts_on_tool_result_in_both_spellings() {
+        assert!(unknown_hooks(&hooks(&[
+            "kubeclaw.on_tool_result",
+            "kubeclaw/on_tool_result"
+        ]))
+        .is_empty());
+    }
+
+    #[test]
+    fn widened_include_content_only_when_newly_on() {
+        use kubeclaw_store::hook_names::HookKind::OnToolResult as R;
+        let on = hc(serde_json::json!({"kubeclaw.on_tool_result": {"include_content": true}}));
+        let on_slash =
+            hc(serde_json::json!({"kubeclaw/on_tool_result": {"include_content": true}}));
+        let off = hc(serde_json::json!({"kubeclaw.on_tool_result": {"include_content": false}}));
+        let bare = hc(serde_json::json!({"kubeclaw.on_tool_result": {}}));
+        let none = hc(serde_json::json!({}));
+        assert_eq!(widened_include_content(None, &on), vec![R]);
+        assert_eq!(widened_include_content(Some(&none), &on), vec![R]);
+        assert_eq!(widened_include_content(Some(&bare), &on), vec![R]);
+        assert_eq!(widened_include_content(Some(&off), &on), vec![R]);
+        assert!(widened_include_content(Some(&on), &on).is_empty());
+        assert!(widened_include_content(Some(&on), &on_slash).is_empty());
+        assert!(widened_include_content(Some(&on), &off).is_empty());
+        assert!(widened_include_content(None, &off).is_empty());
+        assert!(widened_include_content(None, &none).is_empty());
     }
 
     #[test]

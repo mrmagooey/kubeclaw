@@ -84,6 +84,22 @@ fn log_include_text_widening(
     }
 }
 
+/// One `info` audit line per PUT that newly turns `include_content` on (the capability starts receiving raw tool results).
+fn log_include_content_widening(
+    principal: &PrincipalId,
+    kind: &str,
+    name: &str,
+    old: Option<&std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>>,
+    new: &std::collections::BTreeMap<String, kubeclaw_store::hook_config::HookConfig>,
+) {
+    for hook in validation::widened_include_content(old, new) {
+        tracing::info!(
+            admin = %principal.0, kind, name = %name, hook = hook.dotted(),
+            "admin registry hook include_content widened"
+        );
+    }
+}
+
 // ---------- tools ----------
 
 /// Spec §4.2: every capability a manifest's `uses` names must be registered.
@@ -465,6 +481,13 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         PutOutcome::Created => None,
     };
     log_include_text_widening(
+        principal,
+        "capability",
+        &m.name,
+        old_hook_config,
+        &m.hook_config,
+    );
+    log_include_content_widening(
         principal,
         "capability",
         &m.name,
