@@ -256,7 +256,7 @@ async fn a_request_without_a_delivered_result_in_history_does_not_define_the_mar
     let d = world(1).await;
     // A plain user turn on the same conversation (no task delivered).
     let ctx = TurnContext {
-        kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
         native_identity: None,
         origin: Default::default(),
         conversation: d.conv,
