@@ -84,7 +84,7 @@ fn the_author_guide_documents_document_hooks() {
             "**Documents are opt-in.**",
             "at least one capability that was sent a document must return a text block with non-whitespace text",
             REFUSAL,
-            "Coverage is per kind, not per item",
+            "Coverage is per document",
             "When audio and documents are both uncovered the audio error is the one the user sees",
             "The coordinator does not sniff document bytes",
             "treat them as untrusted and possibly mis-labelled",
