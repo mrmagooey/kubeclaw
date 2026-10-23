@@ -261,7 +261,13 @@ fn on_tool_result_guard_withholds_redacts_fails_closed_and_passes() -> Result<()
     assert!(out.contains("tool result withheld: guard echo unavailable"), "{out}");
     assert_eq!(audit_count(hw, "result_guard_failed", "deny")?, 1);
 
-    // Only the timeout case gets the 1 s budget (the store minimum); echo sleeps 3 s.
+    // positive control: the guard is live, it just has nothing to say
+    let (conv, hw) = (unique("gh-p"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("plain words"), &unique("k"))?;
+    assert!(out.contains("plain words (verified principal"), "{out}");
+    assert_eq!(guard_audit_total(hw)?, 0, "pass writes nothing");
+
+    // Only the timeout case (last) gets the 1 s budget (the store minimum); echo sleeps 3 s.
     admin_put(
         &admin,
         &["registry", "put", "capability"],
@@ -271,12 +277,6 @@ fn on_tool_result_guard_withholds_redacts_fails_closed_and_passes() -> Result<()
     let out = adapter.say(USER, &conv, &call("guard-sleep"), &unique("k"))?;
     assert!(out.contains("tool result withheld: guard echo unavailable"), "{out}");
     assert_eq!(audit_count(hw, "result_guard_failed", "deny")?, 1);
-
-    // positive control: the guard is live, it just has nothing to say
-    let (conv, hw) = (unique("gh-p"), audit_high_water()?);
-    let out = adapter.say(USER, &conv, &call("plain words"), &unique("k"))?;
-    assert!(out.contains("plain words (verified principal"), "{out}");
-    assert_eq!(guard_audit_total(hw)?, 0, "pass writes nothing");
     Ok(())
 }
 
