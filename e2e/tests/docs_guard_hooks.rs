@@ -25,13 +25,13 @@ fn author_guide_documents_guard_hooks() {
         &[
             "## 5n-1. Guard hooks: vetoing a message and filtering tool results",
             "kubeclaw.on_tool_result",
-            "kubeclaw/on_tool_result",
+            "`kubeclaw.on_tool_result` (preferred) or `kubeclaw/on_tool_result`",
             "\"on_error\": \"open\"",
             "\"on_error\": \"closed\"",
-            "include_content",
+            "`include_content` | boolean | `on_tool_result` only | false |",
             "_meta[\"kubeclaw/verdict\"]",
-            "\"deny\"",
-            "\"replace\"",
+            "| `\"deny\"` | veto | `on_turn_pre`, `on_tool_result` |",
+            "| `\"replace\"` | replace the tool result with your text blocks | `on_tool_result` only |",
             "hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {hook}",
             "hook_config on_error must be \"open\" or \"closed\"",
             "hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}",
@@ -96,6 +96,8 @@ fn install_guide_has_the_guard_note() {
             "`on_turn_pre` defaults to `on_error: \"open\"`, `on_tool_result` to `\"closed\"`",
             "kubeclaw.on_tool_result",
             "stays pending and is re-guarded on redelivery",
+            "Each non-pass guard writes one `authz_audit` row",
+            "The runner error itself writes no audit rows",
         ],
     );
 }

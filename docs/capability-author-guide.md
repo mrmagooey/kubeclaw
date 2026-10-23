@@ -1684,8 +1684,13 @@ What a Failure does is set per capability by `hook_config`:
 | `budget_secs` | integer 1 to 30 | the four turn-path hooks | 10 |
 
 Example: `"hook_config": {"kubeclaw.on_tool_result": {"on_error": "closed", "include_content": true, "budget_secs": 5}, "kubeclaw.on_turn_pre": {"on_error": "open"}}`.
-A PUT that breaks the rules is a 400: "hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {hook}",
-"hook_config on_error must be "open" or "closed"" and "hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}". Turning on
+A PUT that breaks the rules is a 400 with one of:
+
+- `hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not {hook}`
+- `hook_config on_error must be "open" or "closed"`
+- `hook_config include_content is only allowed on kubeclaw.on_tool_result, not {hook}`
+
+Turning on
 `include_content` in a later PUT is logged ("admin registry hook include_content widened"), because the guard then reads raw tool results. A stored `on_error` that is not
 `"open"` or `"closed"` reads as `"closed"`, and a stored `include_content` that is not a boolean reads as false. `on_error` decides only what a malfunction does and
 never overrides a verdict: a `deny` is honoured under both values.
@@ -1731,9 +1736,9 @@ task result, the same as on the synchronous path.
 **The user's message.** Note the behaviour change: the user's message is no longer stored when a guard vetoes it: the turn's user row is inserted only after `on_attachment` and `on_turn_pre` pass, so a
 message refused by a fail-closed `on_attachment`, the audio check or a guard is not in history either. `first_turn` is computed before the insert, and a history callback
 during these hooks does not yet see the current message. Peers matter: all `on_turn_pre` hooks run concurrently, so a capability with `include_text` will
-receive every message text, including one another guard denies (documented, not prevented). After a guard deny or an `on_turn_pre` closed Failure, `on_turn_post` receives neither `text` nor `reply` (even with `include_text`); the vetoed text is never handed out after the verdict, and its `outcome` is `refused` or `failed`. In short: on_turn_post receives neither text nor reply after a guard deny.
+receive every message text, including one another guard denies (documented, not prevented). After a guard deny or an `on_turn_pre` closed Failure, on_turn_post receives neither text nor reply after a guard deny, that is, neither `text` nor `reply` (even with `include_text`); the vetoed text is never handed out after the verdict, and its `outcome` is `refused` or `failed`.
 
-**Audit.** One `authz_audit` row per non-pass outcome: resource `guard:<capability>` (not `capability:`), verb `invoke`, `via` `channel:<instance>`, the turn's `turn_id`. The
+**Audit.** One `authz_audit` row per non-pass guard: resource `guard:<capability>` (not `capability:`), verb `invoke`, `via` `channel:<instance>`, the turn's `turn_id`. The
 verdict is `allow` only for `result_replaced`, `deny` otherwise. Reasons: `turn_denied`, `turn_guard_failed`, `result_denied`, `result_replaced`, `result_guard_failed`,
 `result_ambiguous`. No arguments, content, message or replacement text is ever written. A failed insert is logged at `ERROR` and never undoes the guard action; a replace that
 is outranked by a deny or a closed Failure is not audited (it did not happen).
