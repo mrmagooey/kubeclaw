@@ -707,7 +707,7 @@ pub fn hook_config_errors(
                 ));
             } else if mime.is_empty() || mime.len() > MAX_MIME_ENTRIES {
                 errs.push(format!(
-                    "hook_config mime must list 1..={MAX_MIME_ENTRIES} entries (omit it to match every attachment)"
+                    "hook_config mime must list 1..={MAX_MIME_ENTRIES} entries (omit it for images and audio only; list `application/*`, `text/*` or exact types to receive documents)"
                 ));
             } else {
                 for e in mime {
