@@ -485,6 +485,17 @@ async fn a_second_turn_sees_the_first_turns_image_only_as_the_historical_placeho
     );
 }
 
+/// User rows in `chan-a`: a pre-model refusal persists none (guard-hooks spec 7.2).
+async fn user_rows(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1 AND m.role = 'user'",
+    )
+    .bind("chan-a")
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn on_attachment_capability_output_is_spliced_and_a_failure_produces_a_turn_error() {
     let (pool, _c) = test_pool().await;
@@ -573,6 +584,7 @@ async fn on_attachment_capability_output_is_spliced_and_a_failure_produces_a_tur
         Some(keyring),
         sink2.clone(),
     );
+    let rows_before = user_rows(&pool).await;
     let ctx2 = test_ctx(conv, principal, "chan-a", "t-2");
     let outcome = run_turn(
         &deps2,
@@ -595,6 +607,11 @@ async fn on_attachment_capability_output_is_spliced_and_a_failure_produces_a_tur
     assert!(
         llm2.requests().is_empty(),
         "a fail-closed on_attachment failure must reject the turn before ever reaching the LLM"
+    );
+    assert_eq!(
+        user_rows(&pool).await,
+        rows_before,
+        "a message refused by a fail-closed on_attachment hook is not persisted (guard-hooks spec 7.2)"
     );
 }
 
@@ -655,6 +672,11 @@ async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
     assert!(
         llm.requests().is_empty(),
         "an audio turn with no on_attachment hook must never reach the LLM"
+    );
+    assert_eq!(
+        user_rows(&pool).await,
+        0,
+        "a message refused for want of audio transcription is not persisted (guard-hooks spec 7.2)"
     );
 
     // Positive control: the SAME audio attachment, with a working
@@ -775,6 +797,11 @@ async fn audio_handled_by_a_hook_that_returns_no_text_fails_the_turn() {
         assert!(
             llm.requests().is_empty(),
             "{label}: the LLM must not be reached"
+        );
+        assert_eq!(
+            user_rows(&pool).await,
+            0,
+            "{label}: the refused message is not persisted (guard-hooks spec 7.2)"
         );
     }
 }

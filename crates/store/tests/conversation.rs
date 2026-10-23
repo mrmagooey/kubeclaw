@@ -1,5 +1,5 @@
 use kubeclaw_store::conversation::{
-    append_message, find_tool_use_name, insert_summary_if_newer, is_first_message, load_context,
+    append_message, find_tool_use_name, has_no_messages, insert_summary_if_newer, is_first_message, load_context,
     load_conversation,
     load_message, load_or_create_conversation, ConversationId, Role,
 };
@@ -427,6 +427,18 @@ async fn a_summary_with_no_retained_ids_loads_an_empty_list() {
         .unwrap());
     let s = load_context(&pool, conv).await.unwrap().summary.unwrap();
     assert!(s.retained_message_ids.is_empty());
+}
+
+#[tokio::test]
+async fn has_no_messages_is_true_only_for_a_conversation_with_no_rows() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
+    assert!(has_no_messages(&pool, conv).await.unwrap());
+    append_message(&pool, conv, "user", &serde_json::json!("hi"), None).await.unwrap();
+    assert!(!has_no_messages(&pool, conv).await.unwrap());
+    let other = load_or_create_conversation(&pool, "chan-1", "C-2").await.unwrap();
+    assert!(has_no_messages(&pool, other).await.unwrap(), "per conversation");
 }
 
 #[tokio::test]

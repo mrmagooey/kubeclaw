@@ -1429,6 +1429,85 @@ async fn compact(
     Ok(())
 }
 
+/// Persists the turn's user row (bare string, or reference blocks bound to the attachments) and returns its id. Called only
+/// after `on_attachment` and `on_turn_pre` pass, so a refused message never reaches the history (guard-hooks spec 7.2).
+async fn persist_user_row(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    text: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    names: &HashMap<String, String>,
+) -> anyhow::Result<i64> {
+    if owned_blobs.is_empty() {
+        // Bare string, not `{"text": text}` (Task 10 fix): `Message.content`
+        // is documented (crates/coordinator/src/llm/mod.rs) as "exactly
+        // the JSON shape that has to go out over HTTP" -- `AnthropicProvider`
+        // forwards it verbatim as the wire `content` field, and Anthropic's
+        // Messages API takes a plain string or an array of content blocks
+        // for user turns, never an arbitrary object. `FakeLlm` (used by
+        // this crate's own integration tests) never inspects request
+        // content at all, so this only ever surfaced once a shape-checking
+        // fake (this task's `reference/fake-llm`) sat on the other end of
+        // a real `AnthropicProvider` call.
+        let id = kubeclaw_store::conversation::append_message_from(
+            &deps.pool,
+            ctx.conversation,
+            "user",
+            &serde_json::json!(text),
+            None,
+            ctx.native_identity.as_deref(),
+        )
+        .await?;
+        Ok(id)
+    } else {
+        // A6: reference blocks, never bytes -- `content` never carries
+        // raw attachment bytes, only `sha256`/`mime`/`size`, bound to
+        // the message row via `message_attachment` in the same
+        // transaction (`bind_attachments`, locked in sorted order to
+        // avoid a deadlock across concurrent binds).
+        let mut blocks: Vec<serde_json::Value> = Vec::new();
+        if !text.is_empty() {
+            blocks.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        for blob in owned_blobs {
+            blocks.push(attachment_block(
+                blob,
+                names.get(&blob.sha256).map(String::as_str),
+            ));
+        }
+        let shas: Vec<String> = owned_blobs.iter().map(|b| b.sha256.clone()).collect();
+        let id = kubeclaw_store::conversation::append_user_message_with_attachments(
+            &deps.pool,
+            ctx.conversation,
+            &serde_json::json!(blocks),
+            &ctx.channel_instance,
+            &shas,
+            ctx.native_identity.as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            // `BlobGone` -> a clean turn error, never a raw sqlx/FK
+            // error surfaced through the generic `?` path below.
+            // Logged here (needs `ctx`, so stays a side effect at the
+            // call site); the actual conversion is the pure
+            // `map_attachment_append_error` below, factored out so
+            // fix round 2's unit tests can drive it directly without
+            // forcing the real sweep/bind race that produces
+            // `BlobGone` in production.
+            if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+                tracing::warn!(
+                    channel_instance = ?ctx.channel_instance,
+                    sha256 = ?gone.0,
+                    "rejecting turn: attachment blob is gone (swept or never uploaded)"
+                );
+            }
+            map_attachment_append_error(e)
+        })?;
+        Ok(id)
+    }
+}
+
+
 /// The body of a turn (architecture §7 steps 5-10), returning the final
 /// assistant text on success. Every fallible step propagates via `?` --
 /// `run_turn` below is the *only* place that turns an `Err` here into a
@@ -1613,77 +1692,6 @@ async fn run_turn_body(
         seeded_rich = Some(inj.rich);
     }
 
-    let mut current_message_id: Option<i64> = None;
-    if let Some(text) = &user_message {
-        if owned_blobs.is_empty() {
-            // Bare string, not `{"text": text}` (Task 10 fix): `Message.content`
-            // is documented (crates/coordinator/src/llm/mod.rs) as "exactly
-            // the JSON shape that has to go out over HTTP" -- `AnthropicProvider`
-            // forwards it verbatim as the wire `content` field, and Anthropic's
-            // Messages API takes a plain string or an array of content blocks
-            // for user turns, never an arbitrary object. `FakeLlm` (used by
-            // this crate's own integration tests) never inspects request
-            // content at all, so this only ever surfaced once a shape-checking
-            // fake (this task's `reference/fake-llm`) sat on the other end of
-            // a real `AnthropicProvider` call.
-            let id = kubeclaw_store::conversation::append_message_from(
-                &deps.pool,
-                ctx.conversation,
-                "user",
-                &serde_json::json!(text),
-                None,
-                ctx.native_identity.as_deref(),
-            )
-            .await?;
-            current_message_id = Some(id);
-        } else {
-            // A6: reference blocks, never bytes -- `content` never carries
-            // raw attachment bytes, only `sha256`/`mime`/`size`, bound to
-            // the message row via `message_attachment` in the same
-            // transaction (`bind_attachments`, locked in sorted order to
-            // avoid a deadlock across concurrent binds).
-            let mut blocks: Vec<serde_json::Value> = Vec::new();
-            if !text.is_empty() {
-                blocks.push(serde_json::json!({"type": "text", "text": text}));
-            }
-            for blob in &owned_blobs {
-                blocks.push(attachment_block(
-                    blob,
-                    names.get(&blob.sha256).map(String::as_str),
-                ));
-            }
-            let shas: Vec<String> = owned_blobs.iter().map(|b| b.sha256.clone()).collect();
-            let id = kubeclaw_store::conversation::append_user_message_with_attachments(
-                &deps.pool,
-                ctx.conversation,
-                &serde_json::json!(blocks),
-                &ctx.channel_instance,
-                &shas,
-                ctx.native_identity.as_deref(),
-            )
-            .await
-            .map_err(|e| {
-                // `BlobGone` -> a clean turn error, never a raw sqlx/FK
-                // error surfaced through the generic `?` path below.
-                // Logged here (needs `ctx`, so stays a side effect at the
-                // call site); the actual conversion is the pure
-                // `map_attachment_append_error` below, factored out so
-                // fix round 2's unit tests can drive it directly without
-                // forcing the real sweep/bind race that produces
-                // `BlobGone` in production.
-                if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
-                    tracing::warn!(
-                        channel_instance = ?ctx.channel_instance,
-                        sha256 = ?gone.0,
-                        "rejecting turn: attachment blob is gone (swept or never uploaded)"
-                    );
-                }
-                map_attachment_append_error(e)
-            })?;
-            current_message_id = Some(id);
-        }
-    }
-
     // Step 6: visible tool list.
     let visible = visible_tool_list(
         &deps.pool,
@@ -1718,10 +1726,11 @@ async fn run_turn_body(
         }
         injected_context.extend(attachment_injected);
     }
-    // `first_turn` is read AFTER the turn's own user row exists (above); a task result is never first.
-    let first_turn = match current_message_id {
-        Some(id) if ctx.kind != TurnKind::TaskResult => {
-            kubeclaw_store::conversation::is_first_message(&deps.pool, ctx.conversation, id).await?
+    // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
+    // or a turn with no user text is never first.
+    let first_turn = match &user_message {
+        Some(_) if ctx.kind != TurnKind::TaskResult => {
+            kubeclaw_store::conversation::has_no_messages(&deps.pool, ctx.conversation).await?
         }
         _ => false,
     };
@@ -1738,6 +1747,12 @@ async fn run_turn_body(
         )
         .await?,
     ));
+    // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
+    // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
+    let current_message_id = match &user_message {
+        Some(text) => Some(persist_user_row(deps, ctx, text, &owned_blobs, &names).await?),
+        None => None,
+    };
 
     // What this turn prompts with (spec §3/§7): the latest persisted
     // summary, if any, plus every message after it. Kept in memory and
