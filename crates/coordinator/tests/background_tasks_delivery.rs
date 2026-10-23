@@ -256,7 +256,7 @@ async fn a_request_without_a_delivered_result_in_history_does_not_define_the_mar
     let d = world(1).await;
     // A plain user turn on the same conversation (no task delivered).
     let ctx = TurnContext {
-        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
+        kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
         origin: Default::default(),
         conversation: d.conv,
@@ -366,7 +366,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
     let sink2 = Arc::new(RecordingSink::default());
     let deps2 = deps_on(&d.pool, llm2.clone(), sink2.clone());
     let ctx = TurnContext {
-        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
+        kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
         origin: Default::default(),
         conversation: d.conv,
@@ -1178,13 +1178,25 @@ async fn guarded(
     cfg: Value,
     answer: Option<(CallResult, Option<Value>)>,
 ) -> (Arc<TurnDeps>, Arc<FakeCapability>) {
+    guarded_with(d, cfg, answer, true).await
+}
+
+/// `guarded`, optionally WITHOUT the `invoke capability:ga` grant for the task owner.
+async fn guarded_with(
+    d: &D,
+    cfg: Value,
+    answer: Option<(CallResult, Option<Value>)>,
+    grant: bool,
+) -> (Arc<TurnDeps>, Arc<FakeCapability>) {
     seed_capability(&d.pool, "ga", "http://ga.test/mcp", &[RES]).await;
     sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'ga'")
         .bind(json!({ RES: cfg }))
         .execute(&d.pool)
         .await
         .unwrap();
-    grant_both(&d.pool, &d.principal, "chan-1", "capability:ga").await;
+    if grant {
+        grant_both(&d.pool, &d.principal, "chan-1", "capability:ga").await;
+    }
     let mut cap = FakeCapability::new(vec![], HashMap::new());
     if let Some((r, m)) = answer {
         cap = cap.with_endpoint_answer("http://ga.test/mcp", RES, r, m);
@@ -1370,7 +1382,7 @@ async fn a_replaced_task_result_is_what_the_pair_holds_and_a_timeout_skips_the_g
 
 fn stale_ctx(d: &D) -> TurnContext {
     TurnContext {
-        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
+        kind: kubeclaw_coordinator::turn::TurnKind::TaskResult,
         native_identity: None,
         origin: Default::default(),
         conversation: d.conv,
@@ -1425,7 +1437,7 @@ async fn a_stale_worker_after_a_guard_persists_nothing_but_the_audit_rows_stand(
 async fn a_guard_infrastructure_error_before_the_injection_defers_the_row_and_the_redelivery_is_guarded_again(
 ) {
     let d = world(2).await;
-    let (deps, _cap) = guarded(&d, json!({}), deny()).await;
+    let (deps, cap) = guarded(&d, json!({}), deny()).await;
     let row = completed(&d, "redeliver", text("body"), false).await;
     // A REAL error (not a Failure): the guard cannot even load the capability manifests. The guard runs before inject_result,
     // so nothing is persisted and the row stays pending.
@@ -1444,6 +1456,26 @@ async fn a_guard_infrastructure_error_before_the_injection_defers_the_row_and_th
         0,
         "and no unguarded pair was persisted"
     );
+    // The failure is the guard runner's own: the turn got as far as the guard (it ended with the generic error), the guard
+    // capability was never dialled and no verdict was audited. The guard is the first `capability_manifest` read of a
+    // follow-up turn, so the rename can only be hit there; a guard skipped (or moved after the injection) leaves the row
+    // `Delivered` / a pair persisted, which the assertions above reject.
+    assert_eq!(
+        d.sink
+            .ends()
+            .iter()
+            .map(|e| e.error.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some(TURN_ERROR_MESSAGE)],
+        "the turn ended with the fixed generic error"
+    );
+    assert!(
+        cap.arguments()
+            .iter()
+            .all(|(e, _)| e != "http://ga.test/mcp"),
+        "the guard was never called"
+    );
+    assert!(guard_rows(&d).await.is_empty(), "no verdict was audited");
     sqlx::query("ALTER TABLE capability_manifest_x RENAME TO capability_manifest")
         .execute(&d.pool)
         .await
@@ -1456,4 +1488,33 @@ async fn a_guard_infrastructure_error_before_the_injection_defers_the_row_and_th
             .ends_with("tool result withheld by ga"),
         "guarded on the redelivery; never persisted unguarded"
     );
+}
+
+#[tokio::test]
+async fn a_guard_the_task_owner_may_not_invoke_is_never_called_and_the_result_is_injected_unchanged(
+) {
+    let d = world(1).await;
+    let (deps, cap) = guarded_with(&d, json!({}), deny(), false).await;
+    let row = completed(&d, "ungranted", text("plain body"), false).await;
+    assert_eq!(
+        tick_on(&deps).await,
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    let seen = result_text(&d.llm.requests()[0], &tool_use_id(&row));
+    assert_eq!(
+        seen,
+        format!(
+            "{}\nplain body",
+            task_header(&row.id.0.to_string(), "capability", "echo", "completed")
+        ),
+        "the result is injected unchanged (the deny verdict never applied)"
+    );
+    assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
+    assert!(
+        cap.arguments()
+            .iter()
+            .all(|(e, _)| e != "http://ga.test/mcp"),
+        "an ungranted guard is never dialled"
+    );
+    assert!(guard_rows(&d).await.is_empty(), "no guard audit row");
 }
