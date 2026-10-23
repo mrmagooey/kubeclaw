@@ -472,7 +472,7 @@ pub(crate) fn tool_result_block(
 }
 
 /// The fixed, generic text put in a synthetic `tool_result` when a tool
-/// call's batch leaves an id unanswered -- either `run_one_tool_call`
+/// call's batch leaves an id unanswered -- either `call_and_guard_tool`
 /// erroring mid-batch, or a real result's own persist subsequently failing
 /// (see the tool loop in `run_turn_body` below) -- never the triggering
 /// error's own text: an internal failure (quota DB, authorization, a
@@ -487,7 +487,7 @@ pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
 /// each onto `ctxw.messages` on success exactly like the real-result
 /// success path in `run_turn_body`'s tool loop does. The single place
 /// BOTH of that loop's failure arms funnel through (follow-up #18 and its
-/// addendum): `run_one_tool_call` erroring outright, where none of
+/// addendum): `call_and_guard_tool` erroring outright, where none of
 /// `remaining` has a real result yet, and a real result's own persist
 /// failing, where `remaining` still includes that same id -- its real
 /// result never made it into the database, so it needs a synthetic row
@@ -623,29 +623,33 @@ async fn approval_gate(
     }
 }
 
-// ponytail: 8 positional args is the honest shape of "every distinct
-// per-call input this needs" -- mirrors `build_job_spec`'s own
-// `#[allow(clippy::too_many_arguments)]` for the same reason; revisit if
-// a ninth shows up.
-#[allow(clippy::too_many_arguments)]
-async fn run_one_tool_call(
+/// What `run_one_tool_call` produced.
+pub(crate) enum ToolCallOutcome {
+    /// A refusal made BEFORE dispatch (task-result marker, quota, unknown tool, re-authorization, argument schema, approval):
+    /// a fixed core string with no external input, never guarded.
+    Refused(serde_json::Value),
+    /// Whatever dispatch returned, builtin / registry / capability results and their error mappings alike: guarded.
+    Dispatched {
+        result: serde_json::Value,
+        source: hooks::ToolResultSource,
+    },
+}
+
+/// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err(value))` is a pre-dispatch refusal.
+async fn admit_tool_call<'a>(
     deps: &TurnDeps,
     ctx: &TurnContext,
-    visible: &[VisibleTool],
+    visible: &'a [VisibleTool],
     name: &str,
-    arguments: serde_json::Value,
-    meta: tools::CallMeta,
-    tool_use_id: &str,
-    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
-    resolved: &HashMap<String, String>,
+    arguments: &serde_json::Value,
     approvals: &approval::TurnApprovals,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<Result<&'a VisibleTool, serde_json::Value>> {
     // The inert definition of the delivered-result marker (see the request build): never callable, never charged.
     if name == crate::task::TASK_RESULT_TOOL {
-        return Ok(serde_json::json!({
+        return Ok(Err(serde_json::json!({
             "content": [{"type": "text", "text": crate::task::TASK_RESULT_TOOL_REFUSAL}],
             "isError": true,
-        }));
+        })));
     }
     match quota::check_and_consume(
         &deps.pool,
@@ -657,29 +661,29 @@ async fn run_one_tool_call(
     {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(serde_json::json!({
+            return Ok(Err(serde_json::json!({
                 "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
                 "isError": true,
-            }));
+            })));
         }
         // fu-11: never render this as a numeric retry-after -- see
         // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
         QuotaDecision::AnonymousDenied => {
             tracing::warn!(reason = ANONYMOUS_NO_BUCKET_REASON, turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, "tool call refused: anonymous sender with no tool_invocation bucket");
-            return Ok(serde_json::json!({
+            return Ok(Err(serde_json::json!({
                 "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
                 "isError": true,
-            }));
+            })));
         }
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
         // Reachable only if the model hallucinates a name it was never
         // shown -- step 6 never put it in `visible` in the first place.
-        return Ok(serde_json::json!({
+        return Ok(Err(serde_json::json!({
             "content": [{"type": "text", "text": format!("unknown tool {name}")}],
             "isError": true,
-        }));
+        })));
     };
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6
@@ -696,30 +700,45 @@ async fn run_one_tool_call(
         }
     };
     if !still_authorized {
-        return Ok(serde_json::json!({
+        return Ok(Err(serde_json::json!({
             "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
             "isError": true,
-        }));
+        })));
     }
 
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
     // validate their own arguments in `call`.
     if !matches!(tool.source, ToolSource::Builtin(_)) {
-        if let Err(message) = tool.args_check.check(name, &tool.input_schema, &arguments) {
-            return Ok(serde_json::json!({
+        if let Err(message) = tool.args_check.check(name, &tool.input_schema, arguments) {
+            return Ok(Err(serde_json::json!({
                 "content": [{"type": "text", "text": message}],
                 "isError": true,
-            }));
+            })));
         }
     }
 
     if approval::gated(&tool.source) {
-        if let Some(blocked) = approval_gate(deps, ctx, name, &arguments, approvals).await {
-            return Ok(blocked);
+        if let Some(blocked) = approval_gate(deps, ctx, name, arguments, approvals).await {
+            return Ok(Err(blocked));
         }
     }
+    Ok(Ok(tool))
+}
 
+/// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_tool_call(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    tool: &VisibleTool,
+    name: &str,
+    arguments: serde_json::Value,
+    meta: tools::CallMeta,
+    tool_use_id: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+) -> anyhow::Result<serde_json::Value> {
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
             Ok(v) => Ok(rich::wrap_non_mcp(v)),
@@ -1025,6 +1044,94 @@ async fn run_one_tool_call(
                     }))
                 }
             }
+        }
+    }
+}
+
+// ponytail: 8 positional args is the honest shape of "every distinct
+// per-call input this needs" -- mirrors `build_job_spec`'s own
+// `#[allow(clippy::too_many_arguments)]` for the same reason; revisit if
+// a ninth shows up.
+#[allow(clippy::too_many_arguments)]
+async fn run_one_tool_call(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &[VisibleTool],
+    name: &str,
+    arguments: serde_json::Value,
+    meta: tools::CallMeta,
+    tool_use_id: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+    approvals: &approval::TurnApprovals,
+) -> anyhow::Result<ToolCallOutcome> {
+    let tool = match admit_tool_call(deps, ctx, visible, name, &arguments, approvals).await? {
+        Ok(tool) => tool,
+        Err(refusal) => return Ok(ToolCallOutcome::Refused(refusal)),
+    };
+    let source = match &tool.source {
+        ToolSource::Builtin(_) => hooks::ToolResultSource::Builtin,
+        ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
+        ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
+    };
+    let result = dispatch_tool_call(
+        deps,
+        ctx,
+        tool,
+        name,
+        arguments,
+        meta,
+        tool_use_id,
+        owned_blobs,
+        resolved,
+    )
+    .await?;
+    Ok(ToolCallOutcome::Dispatched { result, source })
+}
+
+/// Dispatch + the result guard: the guard sees the RAW result before `normalize_tool_content` stages any rich content.
+#[allow(clippy::too_many_arguments)]
+async fn call_and_guard_tool(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &[VisibleTool],
+    name: &str,
+    arguments: serde_json::Value,
+    meta: tools::CallMeta,
+    tool_use_id: &str,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+    approvals: &approval::TurnApprovals,
+) -> anyhow::Result<serde_json::Value> {
+    let group_size = meta.group_size;
+    match run_one_tool_call(
+        deps,
+        ctx,
+        visible,
+        name,
+        arguments,
+        meta,
+        tool_use_id,
+        owned_blobs,
+        resolved,
+        approvals,
+    )
+    .await?
+    {
+        ToolCallOutcome::Refused(v) => Ok(v),
+        ToolCallOutcome::Dispatched { result, source } => {
+            let call = hooks::ToolResultCall {
+                tool: name,
+                source,
+                tool_use_id,
+                result: &result,
+                max_response_bytes: context::response_budget_bytes(
+                    deps.context_window_tokens,
+                    group_size,
+                ),
+            };
+            let verdict = hooks::run_tool_result_hooks(deps, ctx, &call).await?;
+            Ok(hooks::apply_verdict(result, verdict))
         }
     }
 }
@@ -1913,7 +2020,7 @@ async fn run_turn_body(
             group_size: tool_calls.len(),
         };
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let result = match run_one_tool_call(
+            let result = match call_and_guard_tool(
                 deps,
                 ctx,
                 &visible,

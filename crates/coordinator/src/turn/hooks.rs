@@ -598,6 +598,113 @@ pub async fn run_hooks(
     run_phase(deps, ctx, kind, Payload::Fixed(payload)).await
 }
 
+/// Where a guarded tool result came from (the `source` argument of `on_tool_result`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolResultSource {
+    Builtin,
+    Registry,
+    Capability,
+    Task,
+}
+
+impl ToolResultSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolResultSource::Builtin => "builtin",
+            ToolResultSource::Registry => "registry",
+            ToolResultSource::Capability => "capability",
+            ToolResultSource::Task => "task",
+        }
+    }
+}
+
+/// One tool result about to reach the model.
+pub struct ToolResultCall<'a> {
+    /// The model-visible tool name; for `Task`, the task row's capability.
+    pub tool: &'a str,
+    pub source: ToolResultSource,
+    /// The request's `_meta["kubeclaw/tool_use_id"]`.
+    pub tool_use_id: &'a str,
+    /// The RAW MCP result `{"content": [...], "isError": bool}`.
+    pub result: &'a serde_json::Value,
+    /// The replacement ceiling.
+    pub max_response_bytes: usize,
+}
+
+/// Whether `result` is an error. Fails closed: only an absent `isError` or JSON `false` is success.
+pub fn result_is_error(result: &serde_json::Value) -> bool {
+    !matches!(
+        result.get("isError"),
+        None | Some(serde_json::Value::Bool(false))
+    )
+}
+
+/// The base `on_tool_result` arguments (pinned to `hook-on-tool-result-args.schema.json`, minus the opt-in `content`).
+pub fn tool_result_args(call: &ToolResultCall<'_>, kind: TurnKind) -> serde_json::Value {
+    serde_json::json!({
+        "tool": call.tool,
+        "source": call.source.as_str(),
+        "is_error": result_is_error(call.result),
+        "turn_kind": kind.as_str(),
+    })
+}
+
+/// One row's `on_tool_result` arguments: `args`, plus the raw `content` array only when the row opted in. Anything that is
+/// not an array sends `[]`.
+pub(super) fn tool_result_row_payload(
+    args: &serde_json::Value,
+    content: Option<&serde_json::Value>,
+    include_content: bool,
+) -> serde_json::Value {
+    let mut payload = args.clone();
+    if include_content {
+        payload["content"] = match content {
+            Some(c) if c.is_array() => c.clone(),
+            _ => serde_json::json!([]),
+        };
+    }
+    payload
+}
+
+/// `on_tool_result`: runs every authorized guard over one result and returns the combined verdict. The guard audit rows are
+/// written here. `Err` only for infrastructure failures (a manifest-load error).
+pub async fn run_tool_result_hooks(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    call: &ToolResultCall<'_>,
+) -> anyhow::Result<ToolResultVerdict> {
+    let records = run_phase(
+        deps,
+        ctx,
+        HookKind::OnToolResult,
+        Payload::ToolResult {
+            args: tool_result_args(call, ctx.kind),
+            content: call.result.get("content"),
+            tool_use_id: call.tool_use_id,
+        },
+    )
+    .await?;
+    let (verdict, audits) = combine_tool_result(&records, call.max_response_bytes);
+    write_guard_audits(deps, ctx, &audits).await;
+    Ok(verdict)
+}
+
+/// Applies a verdict: `Pass` keeps the result, `Replaced` swaps the text and keeps the original `isError`, `Withheld` stands
+/// in a fixed error text.
+pub fn apply_verdict(result: serde_json::Value, verdict: ToolResultVerdict) -> serde_json::Value {
+    match verdict {
+        ToolResultVerdict::Pass => result,
+        ToolResultVerdict::Replaced(t) => serde_json::json!({
+            "content": [{"type": "text", "text": t}],
+            "isError": result_is_error(&result),
+        }),
+        ToolResultVerdict::Withheld(t) => serde_json::json!({
+            "content": [{"type": "text", "text": t}],
+            "isError": true,
+        }),
+    }
+}
+
 /// `on_attachment`: each capability receives `{"attachments": [..]}` holding only the attachments its `mime` filter
 /// accepts (all when it has none); a capability with no matching attachment is not called.
 pub async fn run_attachment_hooks(
@@ -738,6 +845,13 @@ enum Payload<'a> {
         text: Option<String>,
         reply: Option<String>,
     },
+    /// Built per row (never shared): `content` reaches only rows that opted in with `include_content`. `tool_use_id` is the
+    /// hook call's request `_meta["kubeclaw/tool_use_id"]`, shared by every row.
+    ToolResult {
+        args: serde_json::Value,
+        content: Option<&'a serde_json::Value>,
+        tool_use_id: &'a str,
+    },
 }
 
 struct Planned {
@@ -827,6 +941,10 @@ async fn run_phase(
                     reply.as_deref(),
                     row.hook_include_text(kind.hook()),
                 ),
+                false,
+            ),
+            Payload::ToolResult { args, content, .. } => (
+                tool_result_row_payload(args, *content, row.hook_include_content(kind.hook())),
                 false,
             ),
             Payload::Attachments(all) => {
@@ -932,6 +1050,10 @@ async fn run_phase(
     // its own contribution, not those of capabilities that answered in time.
     let call_ctx = CallContext {
         turn_id: Some(ctx.turn_id.0.clone()),
+        tool_use_id: match &source {
+            Payload::ToolResult { tool_use_id, .. } => Some((*tool_use_id).to_string()),
+            _ => None,
+        },
         ..Default::default()
     };
     // `call_tool_with_meta` (no user credentials) so the result's `_meta` is readable. It cannot start a task:
@@ -1858,5 +1980,98 @@ mod tests {
         let f = HookFailed::guard_unavailable("echo".into(), "detail".into());
         assert_eq!(f.wire_text(), "echo: guard unavailable");
         assert!(f.guard && !HookFailed::new("a".into(), "m".into(), "d".into()).guard);
+    }
+
+    #[test]
+    fn result_is_error_fails_closed() {
+        assert!(!result_is_error(&serde_json::json!({"content": []})));
+        assert!(!result_is_error(
+            &serde_json::json!({"content": [], "isError": false})
+        ));
+        for bad in [
+            serde_json::json!(true),
+            serde_json::json!("no"),
+            serde_json::json!(null),
+            serde_json::json!(0),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                result_is_error(&serde_json::json!({"content": [], "isError": bad.clone()})),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_args_and_row_payloads_match_the_schema_and_content_is_per_row() {
+        let result = serde_json::json!({"content": [{"type": "text", "text": "secret body"}], "isError": true});
+        for (source, kind) in [
+            (ToolResultSource::Builtin, TurnKind::Inbound),
+            (ToolResultSource::Registry, TurnKind::Scheduled),
+            (ToolResultSource::Capability, TurnKind::Inbound),
+            (ToolResultSource::Task, TurnKind::TaskResult),
+        ] {
+            let call = ToolResultCall {
+                tool: "echo__echo",
+                source,
+                tool_use_id: "toolu_1",
+                result: &result,
+                max_response_bytes: 10,
+            };
+            let args = tool_result_args(&call, kind);
+            assert_eq!(
+                args,
+                serde_json::json!({"tool": "echo__echo", "source": source.as_str(), "is_error": true, "turn_kind": kind.as_str()})
+            );
+            let without = tool_result_row_payload(&args, result.get("content"), false);
+            let with = tool_result_row_payload(&args, result.get("content"), true);
+            assert!(
+                without.get("content").is_none(),
+                "content never reaches a row that did not opt in"
+            );
+            assert_eq!(
+                with["content"], result["content"],
+                "raw, never normalised or truncated"
+            );
+            for p in [&without, &with] {
+                kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, p)
+                    .unwrap();
+            }
+            assert!(
+                without.get("tool_use_id").is_none() && with.get("arguments").is_none(),
+                "tool_use_id is meta; tool arguments are never sent"
+            );
+        }
+        // a result with no/non-array content sends an empty array, not garbage
+        let weird = serde_json::json!({"content": "text", "isError": false});
+        assert_eq!(
+            tool_result_row_payload(&serde_json::json!({}), weird.get("content"), true)["content"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn apply_verdict_shapes() {
+        let ok =
+            serde_json::json!({"content": [{"type": "text", "text": "orig"}], "isError": false});
+        let err =
+            serde_json::json!({"content": [{"type": "text", "text": "orig"}], "isError": true});
+        assert_eq!(apply_verdict(ok.clone(), ToolResultVerdict::Pass), ok);
+        assert_eq!(
+            apply_verdict(ok.clone(), ToolResultVerdict::Replaced("[r]".into())),
+            serde_json::json!({"content": [{"type": "text", "text": "[r]"}], "isError": false})
+        );
+        assert_eq!(
+            apply_verdict(err, ToolResultVerdict::Replaced("[r]".into()))["isError"],
+            true,
+            "is_error is kept from the original"
+        );
+        assert_eq!(
+            apply_verdict(
+                ok,
+                ToolResultVerdict::Withheld("tool result withheld by ga".into())
+            ),
+            serde_json::json!({"content": [{"type": "text", "text": "tool result withheld by ga"}], "isError": true})
+        );
     }
 }
