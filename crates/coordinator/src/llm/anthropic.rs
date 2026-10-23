@@ -224,20 +224,28 @@ fn omitted_document() -> serde_json::Value {
 /// A `kubeclaw_document` at the top level of a user message -> Anthropic `document` block. A PDF is passed through as base64;
 /// the four text types are decoded (lossy UTF-8: a non-UTF-8 file reaches the model with replacement characters, documented)
 /// into a `text` source. `name` becomes `title`. A missing field, a non-base64 text payload or an unsupported MIME is
-/// `OMITTED_DOCUMENT_TEXT`, so a malformed block is never sent.
+/// `OMITTED_DOCUMENT_TEXT`, so a malformed block is never sent. An empty `data` string (any MIME) or an empty-after-trim
+/// decoded text document are also omitted.
 fn document_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
     use base64::Engine as _;
     let (Some(mime), Some(data)) = (p["mime"].as_str(), p["data"].as_str()) else {
         return omitted_document();
     };
+    if data.is_empty() {
+        return omitted_document();
+    }
     let source = if mime == "application/pdf" {
         serde_json::json!({"type": "base64", "media_type": "application/pdf", "data": data})
     } else if super::READABLE_DOCUMENT_MIME.contains(&mime) {
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
             return omitted_document();
         };
+        let decoded = String::from_utf8_lossy(&bytes);
+        if decoded.trim().is_empty() {
+            return omitted_document();
+        }
         serde_json::json!({"type": "text", "media_type": "text/plain",
-            "data": String::from_utf8_lossy(&bytes)})
+            "data": decoded})
     } else {
         return omitted_document();
     };
@@ -750,6 +758,50 @@ mod tests {
             let body = build_request_body(&req_with(role, serde_json::json!([doc.clone()])));
             assert_eq!(body["messages"][0]["content"][0], omitted);
         }
+    }
+
+    #[test]
+    fn an_empty_data_pdf_document_maps_to_the_omitted_block() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("application/pdf", b"", None),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+    }
+
+    #[test]
+    fn an_empty_data_text_document_maps_to_the_omitted_block() {
+        let body = build_request_body(&req_with(Role::User, user_doc("text/plain", b"", None)));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+    }
+
+    #[test]
+    fn a_whitespace_only_text_document_maps_to_the_omitted_block() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("text/plain", b"  \n\t", None),
+        ));
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            serde_json::json!({"type": "text", "text": "[document omitted]"})
+        );
+    }
+
+    #[test]
+    fn a_non_blank_text_document_maps_to_a_document_block() {
+        let body = build_request_body(&req_with(
+            Role::User,
+            user_doc("text/plain", b"hello", None),
+        ));
+        assert_eq!(body["messages"][0]["content"][1]["type"], "document");
+        assert_eq!(body["messages"][0]["content"][1]["source"]["type"], "text");
+        assert_eq!(body["messages"][0]["content"][1]["source"]["data"], "hello");
     }
 
     fn sse(event: &str, data: serde_json::Value) -> String {
