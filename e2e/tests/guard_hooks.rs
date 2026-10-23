@@ -149,6 +149,8 @@ fn register(admin: &AdminSession, tag: &str, grants: &[&str], cfg: Value) -> Res
     start_adapter(&instance, &credential)
 }
 
+// Guard audit rows are written (awaited) inside the hook run, before the turn proceeds to its reply, so a count read
+// right after the done event is stable (no polling needed).
 fn audit_high_water() -> Result<i64> {
     psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?.parse().context("max(authz_audit.id)")
 }
@@ -182,7 +184,7 @@ fn on_turn_pre_guard_vetoes_leaves_no_row_and_the_vetoed_text_never_reaches_a_la
     echo_ready()?;
     let admin = admin_session("gh-admin-veto", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(&admin, "veto", &["capability:echo"], json!({PRE: {"include_text": true}}))?;
+    let (adapter, _pf) = register(&admin, "veto", &["capability:echo"], json!({PRE: {"include_text": true, "budget_secs": 10}}))?;
     let hw = audit_high_water()?;
     let conv = unique("gh-conv");
 
@@ -211,7 +213,7 @@ fn on_turn_pre_guard_fail_follows_on_error() -> Result<()> {
     echo_ready()?;
     let admin = admin_session("gh-admin-fail", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(&admin, "fail", &["capability:echo"], json!({PRE: {"include_text": true, "on_error": "closed"}}))?;
+    let (adapter, _pf) = register(&admin, "fail", &["capability:echo"], json!({PRE: {"include_text": true, "on_error": "closed", "budget_secs": 10}}))?;
     let hw = audit_high_water()?;
 
     let conv = unique("gh-closed");
@@ -220,7 +222,7 @@ fn on_turn_pre_guard_fail_follows_on_error() -> Result<()> {
     assert_eq!(user_rows(&conv)?, 0);
     assert_eq!(audit_count(hw, "turn_guard_failed", "deny")?, 1);
 
-    admin_put(&admin, &["registry", "put", "capability"], &echo_guard_manifest(json!({PRE: {"include_text": true, "on_error": "open"}})))?;
+    admin_put(&admin, &["registry", "put", "capability"], &echo_guard_manifest(json!({PRE: {"include_text": true, "on_error": "open", "budget_secs": 10}})))?;
     let conv = unique("gh-open");
     let hw2 = audit_high_water()?;
     let done = adapter.say_done(USER, &conv, "please guard-fail now", &unique("k"))?;
@@ -237,7 +239,7 @@ fn on_tool_result_guard_withholds_redacts_fails_closed_and_passes() -> Result<()
     echo_ready()?;
     let admin = admin_session("gh-admin-result", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(&admin, "result", &["capability:echo"], json!({RES: {"include_content": true, "budget_secs": 1}}))?;
+    let (adapter, _pf) = register(&admin, "result", &["capability:echo"], json!({RES: {"include_content": true, "budget_secs": 10}}))?;
     let call = |t: &str| format!("CALL_TOOL:echo__echo:{{\"text\":\"{t}\"}}");
 
     let (conv, hw) = (unique("gh-w"), audit_high_water()?);
@@ -253,6 +255,18 @@ fn on_tool_result_guard_withholds_redacts_fails_closed_and_passes() -> Result<()
     assert_eq!(rows_containing(&conv, "tool", "guard-redact")?, 0);
     assert_eq!(audit_count(hw, "result_replaced", "allow")?, 1);
 
+    // guard-fail: a closed Failure (isError, no verdict)
+    let (conv, hw) = (unique("gh-f"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-fail"), &unique("k"))?;
+    assert!(out.contains("tool result withheld: guard echo unavailable"), "{out}");
+    assert_eq!(audit_count(hw, "result_guard_failed", "deny")?, 1);
+
+    // Only the timeout case gets the 1 s budget (the store minimum); echo sleeps 3 s.
+    admin_put(
+        &admin,
+        &["registry", "put", "capability"],
+        &echo_guard_manifest(json!({RES: {"include_content": true, "budget_secs": 1}})),
+    )?;
     let (conv, hw) = (unique("gh-s"), audit_high_water()?);
     let out = adapter.say(USER, &conv, &call("guard-sleep"), &unique("k"))?;
     assert!(out.contains("tool result withheld: guard echo unavailable"), "{out}");
@@ -273,7 +287,7 @@ fn a_principal_without_the_grant_is_not_guarded() -> Result<()> {
     echo_ready()?;
     let admin = admin_session("gh-admin-ungranted", ADMIN_PASSWORD)?;
     let _restore = RestoreEcho::snapshot(&admin);
-    let (adapter, _pf) = register(&admin, "ungranted", &[], json!({PRE: {"include_text": true}}))?;
+    let (adapter, _pf) = register(&admin, "ungranted", &[], json!({PRE: {"include_text": true, "budget_secs": 10}}))?;
     let hw = audit_high_water()?;
     let conv = unique("gh-ung");
     let done = adapter.say_done(USER, &conv, "guard-deny please", &unique("k"))?;
