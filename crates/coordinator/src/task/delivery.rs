@@ -68,7 +68,7 @@ pub fn truncate_model_text(text: &str) -> String {
 /// moves its `result_content` out (never cloned: the content may be 16 MiB). An `Err` means the row cannot be
 /// injected (not a deliverable status, or its content is absent/already gone): the worker defers, it never
 /// invents an empty result.
-pub fn build_injection(mut row: TaskRow, _images_enabled: bool) -> anyhow::Result<TaskInjection> {
+pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
     let timeout_text = if row.source == "job" {
         JOB_TIMEOUT_RESULT_TEXT
     } else {
@@ -424,7 +424,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         if matches!(row.status, TaskStatus::Completed | TaskStatus::Failed) {
             row.result_content = task::load_result_content(&deps.pool, id).await?;
         }
-        let injection = build_injection(row, deps.llm.supports_images())?;
+        let injection = build_injection(row)?;
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
@@ -535,7 +535,7 @@ mod tests {
 
     fn finished(row: TaskRow) -> FinishedInjection {
         finish_injection(
-            build_injection(row, true).unwrap(),
+            build_injection(row).unwrap(),
             true,
             hooks::ToolResultVerdict::Pass,
         )
@@ -689,10 +689,11 @@ mod tests {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
         let content = json!([{"type":"text","text":"scan found 3 issues"},
                              {"type":"image","data":PNG,"mimeType":"image/png","annotations":{"audience":["user"]}}]);
-        let inj = build_injection(
-            row(TaskStatus::Completed, Some(content.clone()), Some(false)),
-            true,
-        )
+        let inj = build_injection(row(
+            TaskStatus::Completed,
+            Some(content.clone()),
+            Some(false),
+        ))
         .unwrap();
         assert_eq!(
             inj.raw,
@@ -714,14 +715,14 @@ mod tests {
             capability: "scan_site".into(),
             ..row(TaskStatus::Failed, Some(json!([])), Some(true))
         };
-        let inj = build_injection(job, true).unwrap();
+        let inj = build_injection(job).unwrap();
         assert_eq!(
             (inj.tool.as_str(), inj.raw["isError"].as_bool()),
             ("scan_site", Some(true))
         );
         assert!(inj.header.contains("from tool scan_site finished: failed"));
         // a timeout is core text and skips the guard
-        let t = build_injection(row(TaskStatus::TimedOut, None, None), true).unwrap();
+        let t = build_injection(row(TaskStatus::TimedOut, None, None)).unwrap();
         assert!(t.core_text);
         assert_eq!(t.raw["content"][0]["text"], TASK_TIMEOUT_RESULT_TEXT);
         assert_eq!(t.raw["isError"], true);
@@ -734,10 +735,11 @@ mod tests {
         let content = json!([{"type":"text","text":"TOP-SECRET"},
                              {"type":"image","data":PNG,"mimeType":"image/png","annotations":{"audience":["user"]}}]);
         let mk = || {
-            build_injection(
-                row(TaskStatus::Completed, Some(content.clone()), Some(false)),
-                true,
-            )
+            build_injection(row(
+                TaskStatus::Completed,
+                Some(content.clone()),
+                Some(false),
+            ))
             .unwrap()
         };
         let header = task_header(ID, "capability", "echo", "completed");
@@ -780,10 +782,10 @@ mod tests {
 
     #[test]
     fn a_row_that_cannot_be_injected_is_an_error_never_a_plausible_empty_result() {
-        assert!(build_injection(row(TaskStatus::Running, None, None), true).is_err());
-        assert!(build_injection(row(TaskStatus::Cancelled, None, None), true).is_err());
+        assert!(build_injection(row(TaskStatus::Running, None, None)).is_err());
+        assert!(build_injection(row(TaskStatus::Cancelled, None, None)).is_err());
         // A completed row whose content was already dropped (delivered) must not become "[no content]".
-        assert!(build_injection(row(TaskStatus::Completed, None, Some(false)), true).is_err());
-        assert!(build_injection(row(TaskStatus::Completed, Some(json!([])), None), true).is_err());
+        assert!(build_injection(row(TaskStatus::Completed, None, Some(false))).is_err());
+        assert!(build_injection(row(TaskStatus::Completed, Some(json!([])), None)).is_err());
     }
 }

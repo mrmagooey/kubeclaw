@@ -375,7 +375,7 @@ async fn a_stale_worker_cannot_inject_a_second_pair() {
         conversation_ref: "c1".into(),
         turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
     };
-    let injection = build_injection(stale, true).unwrap();
+    let injection = build_injection(stale).unwrap();
     tokio::time::timeout(HANG, run_followup_turn(&deps2, ctx, injection))
         .await
         .expect("no hang")
@@ -1414,7 +1414,7 @@ async fn a_stale_worker_after_a_guard_persists_nothing_but_the_audit_rows_stand(
     ));
     tokio::time::timeout(
         HANG,
-        run_followup_turn(&deps2, stale_ctx(&d), build_injection(stale, true).unwrap()),
+        run_followup_turn(&deps2, stale_ctx(&d), build_injection(stale).unwrap()),
     )
     .await
     .expect("no hang")
