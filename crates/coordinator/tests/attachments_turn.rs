@@ -1963,21 +1963,62 @@ struct DocCap {
 struct DocTurn {
     /// The error text `send_end` was given (`None` = the turn completed).
     error: Option<String>,
+    /// The second (follow-up) turn's `send_end` error, when `DocOpts::followup`.
+    error2: Option<String>,
     /// (endpoint, arguments) of every hook call.
     calls: Vec<(String, serde_json::Value)>,
     llm_requests: usize,
     /// The last LLM request's messages, serialised (empty when the model was never called).
     prompt: String,
+    /// Every LLM request's messages, serialised, in order.
+    prompts: Vec<String>,
     user_rows: i64,
 }
 
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const TOO_LARGE_FOR_MODEL: &str = "the documents in this message are too large for the model to read directly; send a smaller document, or ask the operator to enable a capability that extracts them";
+const ATTACHMENTS_TOO_LARGE: &str = "the attachments in this message are too large to send to a capability together; send them in separate messages";
+
+struct DocOpts<'a> {
+    caps: &'a [DocCap],
+    /// One stored blob per entry: (mime, bytes).
+    blobs: Vec<(&'a str, Vec<u8>)>,
+    /// `FakeLlm::with_documents()`.
+    documents: bool,
+    window: u32,
+    /// After the first turn completes, run a second turn with no attachments ("again").
+    followup: bool,
+}
+
+impl<'a> DocOpts<'a> {
+    fn new(caps: &'a [DocCap], blobs: Vec<(&'a str, Vec<u8>)>) -> Self {
+        DocOpts {
+            caps,
+            blobs,
+            documents: true,
+            window: 200_000,
+            followup: false,
+        }
+    }
+}
+
 /// Runs one inbound turn carrying one blob per entry of `mimes` against `caps`, each registered with an `on_attachment` hook.
+/// The provider cannot read documents (`documents: false`), the pre-follow-up behaviour.
 async fn run_doc_turn(caps: &[DocCap], mimes: &[&str]) -> DocTurn {
+    let blobs = mimes.iter().map(|m| (*m, b"abc".to_vec())).collect();
+    run_doc_turn_with(DocOpts {
+        documents: false,
+        ..DocOpts::new(caps, blobs)
+    })
+    .await
+}
+
+async fn run_doc_turn_with(o: DocOpts<'_>) -> DocTurn {
     let (pool, _c) = test_pool().await;
     let principal = insert_user(&pool, "alice").await;
     insert_channel(&pool, "chan-a").await;
     let mut fake = FakeCapability::new(vec![], HashMap::new());
-    for cap in caps {
+    for cap in o.caps {
         let endpoint = format!("http://{}.test/mcp", cap.name);
         seed_capability(&pool, cap.name, &endpoint, &["kubeclaw/on_attachment"]).await;
         if let Some(f) = &cap.mime_filter {
@@ -2014,22 +2055,34 @@ async fn run_doc_turn(caps: &[DocCap], mimes: &[&str]) -> DocTurn {
         .await
         .unwrap();
     let mut refs = Vec::new();
-    for (i, mime) in mimes.iter().enumerate() {
+    for (i, (mime, bytes)) in o.blobs.iter().enumerate() {
         let sha = format!("{:064x}", i + 1);
-        kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, mime, 3, b"abc")
-            .await
-            .unwrap();
-        refs.push(attachment_ref(&sha, mime, 3));
+        kubeclaw_store::attachment::insert_blob(
+            &pool,
+            "chan-a",
+            &sha,
+            mime,
+            bytes.len() as i64,
+            bytes,
+        )
+        .await
+        .unwrap();
+        refs.push(attachment_ref(&sha, mime, bytes.len() as u64));
     }
     let fake = Arc::new(fake);
-    let llm = Arc::new(FakeLlm::scripted(vec![text_reply("ok")]));
+    let mut f = FakeLlm::scripted(vec![text_reply("ok"), text_reply("again")]);
+    if o.documents {
+        f = f.with_documents();
+    }
+    let llm = Arc::new(f);
     let sink = Arc::new(RecordingSink::default());
-    let deps = test_deps(
+    let deps = test_deps_with_window(
         pool.clone(),
         llm.clone(),
         fake.clone() as Arc<dyn kubeclaw_coordinator::CapabilityClient>,
         Some(KeyRing::generate("test")),
         sink.clone(),
+        o.window,
     );
     run_turn(
         &deps,
@@ -2046,15 +2099,38 @@ async fn run_doc_turn(caps: &[DocCap], mimes: &[&str]) -> DocTurn {
         .clone()
         .expect("send_end was called")
         .1;
+    let mut error2 = None;
+    if o.followup {
+        run_turn(
+            &deps,
+            test_ctx(conv, principal, "chan-a", "t-2"),
+            Some("again".to_string()),
+            vec![],
+        )
+        .await
+        .expect("second turn");
+        error2 = sink
+            .ended
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("send_end was called")
+            .1;
+    }
     let requests = llm.requests();
     DocTurn {
         error,
+        error2,
         calls: fake.arguments(),
         llm_requests: requests.len(),
         prompt: requests
             .last()
             .map(|r| serde_json::to_string(&r.messages).unwrap())
             .unwrap_or_default(),
+        prompts: requests
+            .iter()
+            .map(|r| serde_json::to_string(&r.messages).unwrap())
+            .collect(),
         user_rows: user_rows(&pool).await,
     }
 }
@@ -2276,4 +2352,350 @@ async fn one_capability_covering_both_kinds_lets_the_mixed_message_through() {
         block_types(&t.calls[0].1),
         ["audio:audio/wav", "document:application/pdf"]
     );
+}
+
+// ---------- G5a follow-ups: native delivery, per-document coverage, size errors ----------
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+const PDF: &[u8] = b"%PDF-1.7 pretend report body";
+
+#[tokio::test]
+async fn an_uncovered_pdf_reaches_a_document_capable_provider_as_a_kubeclaw_document() {
+    let t = run_doc_turn_with(DocOpts::new(&[], vec![("application/pdf", PDF.to_vec())])).await;
+    assert_eq!(t.error, None);
+    assert_eq!(t.llm_requests, 1);
+    assert!(
+        t.prompt.contains(r#""type":"kubeclaw_document""#),
+        "{}",
+        t.prompt
+    );
+    assert!(
+        t.prompt.contains(&b64(PDF)),
+        "the document bytes are in the request"
+    );
+    assert_eq!(t.user_rows, 1);
+}
+
+#[tokio::test]
+async fn the_same_pdf_is_refused_when_the_provider_cannot_read_documents() {
+    let t = run_doc_turn_with(DocOpts {
+        documents: false,
+        ..DocOpts::new(&[], vec![("application/pdf", PDF.to_vec())])
+    })
+    .await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.llm_requests, 0);
+    assert_eq!(t.user_rows, 0);
+}
+
+#[tokio::test]
+async fn an_uncovered_docx_is_refused_even_by_a_document_capable_provider() {
+    let t = run_doc_turn_with(DocOpts::new(&[], vec![(DOCX, b"PK\x03\x04".to_vec())])).await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.llm_requests, 0);
+    assert_eq!(t.user_rows, 0);
+}
+
+#[tokio::test]
+async fn a_hook_covering_the_pdf_replaces_it_no_native_block_and_the_hook_text_is_spliced() {
+    let t = run_doc_turn_with(DocOpts::new(
+        &[DocCap {
+            name: "extractor",
+            mime_filter: Some(vec!["application/pdf"]),
+            reply: "pdf says: hello",
+        }],
+        vec![("application/pdf", PDF.to_vec())],
+    ))
+    .await;
+    assert_eq!(t.error, None);
+    assert!(!t.prompt.contains("kubeclaw_document"), "{}", t.prompt);
+    assert!(t.prompt.contains("pdf says: hello"));
+    assert!(
+        t.prompt.contains("[attachment: application/pdf"),
+        "the placeholder stays"
+    );
+}
+
+#[tokio::test]
+async fn a_document_no_hook_received_is_refused_even_though_another_is_covered() {
+    // The hook's filter names only the PDF, so nobody receives the docx: a per-kind check would have passed this message.
+    let t = run_doc_turn_with(DocOpts::new(
+        &[DocCap {
+            name: "extractor",
+            mime_filter: Some(vec!["application/pdf"]),
+            reply: "pdf says: hello",
+        }],
+        vec![("application/pdf", PDF.to_vec()), (DOCX, b"PK".to_vec())],
+    ))
+    .await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.calls.len(), 1, "the extractor did receive the PDF");
+    assert_eq!(t.llm_requests, 0);
+    assert_eq!(t.user_rows, 0);
+}
+
+#[tokio::test]
+async fn a_hook_that_received_one_document_and_answered_blank_leaves_it_native_while_another_stays_text(
+) {
+    let t = run_doc_turn_with(DocOpts::new(
+        &[
+            DocCap {
+                name: "a-text",
+                mime_filter: Some(vec!["text/*"]),
+                reply: "",
+            },
+            DocCap {
+                name: "b-app",
+                mime_filter: Some(vec!["application/*"]),
+                reply: "json says: ok",
+            },
+        ],
+        vec![
+            ("text/csv", b"a,b\n1,2\n".to_vec()),
+            ("application/json", b"{}".to_vec()),
+        ],
+    ))
+    .await;
+    assert_eq!(t.error, None);
+    assert!(t.prompt.contains("json says: ok"));
+    assert!(
+        t.prompt.contains(r#""type":"kubeclaw_document""#),
+        "the blank-answered csv goes native"
+    );
+    assert!(t.prompt.contains(&b64(b"a,b\n1,2\n")));
+    assert!(
+        !t.prompt.contains(&b64(b"{}")),
+        "the covered json is not sent natively"
+    );
+}
+
+#[tokio::test]
+async fn a_native_document_is_only_in_the_turn_that_sent_it() {
+    let t = run_doc_turn_with(DocOpts {
+        followup: true,
+        ..DocOpts::new(&[], vec![("application/pdf", PDF.to_vec())])
+    })
+    .await;
+    assert_eq!(t.error, None);
+    assert_eq!(t.error2, None);
+    assert_eq!(t.prompts.len(), 2);
+    assert!(t.prompts[0].contains("kubeclaw_document"));
+    assert!(
+        !t.prompts[1].contains("kubeclaw_document"),
+        "later turns never see the bytes"
+    );
+    assert!(!t.prompts[1].contains(&b64(PDF)));
+    assert!(t.prompts[1].contains("[attachment: application/pdf"));
+}
+
+#[tokio::test]
+async fn an_over_budget_document_is_too_large_for_the_model_and_leaves_no_trace() {
+    // MIN window: native budget 13_952 tokens = 41_856 text bytes. One byte over refuses; the boundary itself completes.
+    let over = run_doc_turn_with(DocOpts {
+        window: kubeclaw_coordinator::turn::context::MIN_CONTEXT_WINDOW_TOKENS,
+        ..DocOpts::new(&[], vec![("text/plain", vec![b'a'; 41_857])])
+    })
+    .await;
+    assert_eq!(over.error.as_deref(), Some(TOO_LARGE_FOR_MODEL));
+    assert_eq!(over.llm_requests, 0);
+    assert_eq!(over.user_rows, 0, "no user row persists");
+    let at = run_doc_turn_with(DocOpts {
+        window: kubeclaw_coordinator::turn::context::MIN_CONTEXT_WINDOW_TOKENS,
+        ..DocOpts::new(&[], vec![("text/plain", vec![b'a'; 41_856])])
+    })
+    .await;
+    assert_eq!(at.error, None);
+    assert_eq!(at.user_rows, 1);
+}
+
+#[tokio::test]
+async fn the_same_blob_attached_twice_counts_twice_against_the_budget() {
+    let t = run_doc_turn_with(DocOpts {
+        window: kubeclaw_coordinator::turn::context::MIN_CONTEXT_WINDOW_TOKENS,
+        ..DocOpts::new(
+            &[],
+            vec![
+                ("text/plain", vec![b'a'; 25_000]),
+                ("text/plain", vec![b'b'; 25_000]),
+            ],
+        )
+    })
+    .await;
+    assert_eq!(t.error.as_deref(), Some(TOO_LARGE_FOR_MODEL)); // 2 x 8_334 tokens > 13_952
+}
+
+#[tokio::test]
+async fn two_large_documents_to_an_application_hook_are_attachments_too_large_and_never_sent() {
+    // Two ~4.9 MB documents: ~13 MB of base64 in one payload, over the 8 MiB ceiling.
+    let t = run_doc_turn_with(DocOpts::new(
+        &[DocCap {
+            name: "extractor",
+            mime_filter: Some(vec!["application/*"]),
+            reply: "text",
+        }],
+        vec![
+            ("application/json", vec![b'a'; 4_900_000]),
+            ("application/json", vec![b'b'; 4_900_000]),
+        ],
+    ))
+    .await;
+    assert_eq!(t.error.as_deref(), Some(ATTACHMENTS_TOO_LARGE));
+    assert!(t.calls.is_empty(), "the over-ceiling payload is never sent");
+    assert_eq!(t.llm_requests, 0);
+    assert_eq!(t.user_rows, 0);
+}
+
+#[tokio::test]
+async fn an_oversized_image_payload_is_attachments_too_large_too() {
+    // The ceiling is on the on_attachment payload, not on documents: an absent-filter hook gets both images.
+    let t = run_doc_turn_with(DocOpts::new(
+        &[DocCap {
+            name: "vision",
+            mime_filter: None,
+            reply: "a caption",
+        }],
+        vec![
+            ("image/png", vec![b'a'; 4_900_000]),
+            ("image/png", vec![b'b'; 4_900_000]),
+        ],
+    ))
+    .await;
+    assert_eq!(t.error.as_deref(), Some(ATTACHMENTS_TOO_LARGE));
+    assert_eq!(t.user_rows, 0);
+}
+
+#[tokio::test]
+async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
+    use kubeclaw_coordinator::turn::context::{MIN_CONTEXT_WINDOW_TOKENS, SUMMARY_FRAME};
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_tool(&pool, "echo_tool", false).await;
+    grant(&pool, &principal, "chan-a", "tool:echo_tool").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    // Six old exchanges of ~7_500 tokens each (30_000 chars, under the 32_000-char render cap): ~45_000 tokens of history,
+    // no provider anchor, so the estimator falls back to chars/4 and the first prompt crosses the 48_000 threshold.
+    for i in 0..6 {
+        kubeclaw_store::conversation::append_message(
+            &pool,
+            conv,
+            "user",
+            &serde_json::json!("h".repeat(30_000)),
+            None,
+        )
+        .await
+        .unwrap();
+        kubeclaw_store::conversation::append_message(
+            &pool,
+            conv,
+            "assistant",
+            &serde_json::json!([{"type": "text", "text": format!("a{i}")}]),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    // A text document at 41_000 bytes = 13_667 tokens: under the 13_952 native budget.
+    let sha = "7".repeat(64);
+    kubeclaw_store::attachment::insert_blob(
+        &pool,
+        "chan-a",
+        &sha,
+        "text/plain",
+        41_000,
+        &vec![b'd'; 41_000],
+    )
+    .await
+    .unwrap();
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "echo_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "echoed"}], "isError": false}),
+        ),
+    );
+    // Script: compaction's summarise call, then a tool call (iteration 1), then the final reply (iteration 2).
+    let llm = Arc::new(
+        FakeLlm::scripted(vec![
+            vec![
+                StreamEvent::TextDelta("SUMMARY: old".into()),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
+            vec![
+                StreamEvent::Usage {
+                    input_tokens: 20_000,
+                },
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "echo_tool".into(),
+                    arguments: serde_json::json!({}),
+                },
+                StreamEvent::End {
+                    stop_reason: "tool_use".into(),
+                },
+            ],
+            vec![
+                StreamEvent::Usage {
+                    input_tokens: 22_000,
+                },
+                StreamEvent::TextDelta("done".into()),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
+        ])
+        .with_documents(),
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = test_deps_with_window(
+        pool.clone(),
+        llm.clone(),
+        no_capabilities(),
+        None,
+        sink.clone(),
+        MIN_CONTEXT_WINDOW_TOKENS,
+    );
+    deps.jobs = Arc::new(FakeJobRunner::new(canned));
+    run_turn(
+        &deps,
+        test_ctx(conv, principal, "chan-a", "t-1"),
+        Some("summarise it".into()),
+        vec![attachment_ref(&sha, "text/plain", 41_000)],
+    )
+    .await
+    .expect("run_turn");
+
+    let ended = sink.ended.lock().unwrap().clone().expect("send_end");
+    assert_eq!(ended.1, None, "no irreducible-context error: {ended:?}");
+    assert_eq!(ended.0, "done");
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 3, "summarise + two loop iterations");
+    let ser = |r: &CompletionRequest| serde_json::to_string(&r.messages).unwrap();
+    assert!(
+        !ser(&reqs[0]).contains("kubeclaw_document"),
+        "the summarise request never carries document bytes"
+    );
+    for r in &reqs[1..] {
+        assert!(
+            ser(r).contains(r#""type":"kubeclaw_document""#),
+            "the document is re-sent in every iteration"
+        );
+        assert_eq!(
+            r.messages[0]
+                .content
+                .as_str()
+                .map(|s| s.starts_with(SUMMARY_FRAME)),
+            Some(true)
+        );
+    }
 }

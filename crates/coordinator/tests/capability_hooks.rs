@@ -15,7 +15,7 @@ use kubeclaw_coordinator::turn::hooks::{
     injected_content, run_attachment_hooks, run_hooks, run_turn_post_hooks, run_turn_pre_hooks,
     AttachmentDescriptor, GuardDenied, HookFailed, HookKind, HookOutcome, MAX_INLINE_CONTENT_BYTES,
 };
-use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::turn::{AttachmentsTooLarge, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::load_or_create_conversation;
@@ -389,6 +389,10 @@ async fn content_over_the_inline_ceiling_fails_the_attachment_hook() {
     assert!(
         err.to_string().to_lowercase().contains("too large"),
         "over-ceiling content must fail clearly rather than attempting the POST: {err}"
+    );
+    assert!(
+        err.downcast_ref::<AttachmentsTooLarge>().is_some(),
+        "an on_attachment ceiling hit is the typed error: {err}"
     );
 
     // Positive control: just UNDER the ceiling succeeds, so the assertion
@@ -830,13 +834,13 @@ async fn the_oversize_check_is_per_capability_payload() {
         "the audio-only capability never receives the huge image"
     );
 
-    // A capability with no filter DOES receive it, and the fail-closed hook fails, naming the declared spelling.
+    // A capability with no filter DOES receive it, and the fail-closed hook fails with the typed, static error.
     seed_granted(&pool, &ctx, "wide", "http://wide.test/mcp", hook).await;
     let err = run_attachment_hooks(&deps, &ctx, &atts).await.unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("too large") && msg.contains(hook) && msg.contains("'wide'"),
-        "{msg}"
+    assert!(err.downcast_ref::<AttachmentsTooLarge>().is_some(), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "the attachments in this message are too large to send to a capability together; send them in separate messages"
     );
 }
 

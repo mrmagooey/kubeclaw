@@ -372,6 +372,30 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
+/// G5a follow-up (spec 4.1): the documents this turn sends to the model natively, as indices into `owned`. A document some
+/// capability that RECEIVED it answered with non-blank text (`hooks::document_covered`) stays text; otherwise the provider
+/// must read its type (`supports`) or the whole message is refused. In index order, so the first unreadable one decides.
+fn native_document_indices(
+    owned: &[kubeclaw_store::attachment::BlobRow],
+    records: &[hooks::HookRecord],
+    supports: impl Fn(&str) -> bool,
+) -> Result<Vec<usize>, DocumentExtractionUnavailable> {
+    let mut native = Vec::new();
+    for (index, b) in owned.iter().enumerate() {
+        if crate::blob::attachment_kind(&b.mime) != Some(crate::blob::AttachmentKind::Document) {
+            continue;
+        }
+        if hooks::document_covered(records, index) {
+            continue;
+        }
+        if !supports(&b.mime) {
+            return Err(DocumentExtractionUnavailable);
+        }
+        native.push(index);
+    }
+    Ok(native)
+}
+
 /// A9: one MCP content block per attachment (image, audio or document), each paired with its MIME so `on_attachment` can filter per capability and
 /// wrap the survivors under an `"attachments"` key (a JSON-RPC `arguments` object, matching `on_turn_pre`'s own `{}`
 /// convention -- never a bare array). Pure: both inputs are already fully resolved by the caller.
@@ -1411,11 +1435,17 @@ async fn build_prompt(
     system: Option<&str>,
     current_message_id: Option<i64>,
     resolved_images: &HashMap<String, String>,
+    native_documents: &HashSet<String>,
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
         let source_messages = match current_message_id {
-            Some(id) => context::resolve_attachment_blocks(&ctxw.messages, id, resolved_images, &HashSet::new()),
+            Some(id) => context::resolve_attachment_blocks(
+                &ctxw.messages,
+                id,
+                resolved_images,
+                native_documents,
+            ),
             None => ctxw.messages.clone(),
         };
         let (mut rendered, _elided) = context::render(&source_messages, window);
@@ -1464,7 +1494,8 @@ async fn compact(
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
-    let placeholders = context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
+    let placeholders =
+        context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
     let (rendered, elided) = context::render(&placeholders, window);
     let cut = context::choose_cut(&ctxw.messages, &rendered, window)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
@@ -1835,25 +1866,37 @@ async fn run_turn_body(
     // conversation history: a stale or since-revoked hook's output must
     // not leak into later turns. It is instead spliced into every prompt
     // this turn builds, by `splice_prompt` via `hook_mark` below.
+    let mut native_documents: HashSet<String> = HashSet::new();
     let mut injected_context = Vec::new();
     if !owned_blobs.is_empty() {
         let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
         let attachment_injected = hooks::injected_content(&records);
-        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the
-        // documented "not handled" and does not count. G5a: the same per-kind rule for documents, checked second, so when
-        // both are uncovered the audio error wins (spec 6.2).
-        let present = |k| {
-            owned_blobs
-                .iter()
-                .any(|b| crate::blob::attachment_kind(&b.mime) == Some(k))
-        };
-        if present(crate::blob::AttachmentKind::Audio) && !hooks::audio_covered(&records) {
+        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
+        // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
+        let has_audio = owned_blobs.iter().any(|b| {
+            crate::blob::attachment_kind(&b.mime) == Some(crate::blob::AttachmentKind::Audio)
+        });
+        if has_audio && !hooks::audio_covered(&records) {
             return Err(AudioTranscriptionUnavailable.into());
         }
-        if present(crate::blob::AttachmentKind::Document) && !hooks::documents_covered(&records) {
-            return Err(DocumentExtractionUnavailable.into());
+        // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
+        // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
+        let native =
+            native_document_indices(&owned_blobs, &records, |m| deps.llm.supports_document(m))?;
+        let sizes: Vec<(&str, u64)> = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.as_str(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        if !context::native_documents_fit(deps.context_window_tokens, &sizes) {
+            return Err(DocumentTooLargeForModel.into());
         }
+        native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
         injected_context.extend(attachment_injected);
     }
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
@@ -1950,6 +1993,7 @@ async fn run_turn_body(
             system.as_deref(),
             current_message_id,
             &resolved,
+            &native_documents,
             turn_rich.model_images(),
         )
         .await?;
@@ -2218,6 +2262,11 @@ fn wire_error_text(err: &anyhow::Error) -> String {
     {
         // Static, actionable and free of user content: it names the missing opt-in filter, nothing else.
         DocumentExtractionUnavailable.to_string()
+    } else if err.downcast_ref::<DocumentTooLargeForModel>().is_some() {
+        // Static, actionable, free of user content (no filename or size).
+        DocumentTooLargeForModel.to_string()
+    } else if err.downcast_ref::<AttachmentsTooLarge>().is_some() {
+        AttachmentsTooLarge.to_string()
     } else if err.downcast_ref::<AttachmentNotOwned>().is_some() {
         // Fix round 1: A5's rejection, wire-safe and deliberately vague
         // about which of "never uploaded" / "owned by another instance"
@@ -2685,6 +2734,40 @@ impl std::fmt::Display for DocumentExtractionUnavailable {
 
 impl std::error::Error for DocumentExtractionUnavailable {}
 
+/// G5a follow-up (spec 5.2): the documents this message would send natively exceed the budget. Static text, no filename or
+/// size. Raised in step 7 after the coverage and native marking, before the user row is persisted.
+#[derive(Debug)]
+pub struct DocumentTooLargeForModel;
+
+impl std::fmt::Display for DocumentTooLargeForModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the documents in this message are too large for the model to read directly; send a smaller document, or ask the \
+             operator to enable a capability that extracts them"
+        )
+    }
+}
+
+impl std::error::Error for DocumentTooLargeForModel {}
+
+/// G5a follow-up (spec 6.1): an `on_attachment` capability's payload exceeded `hooks::MAX_INLINE_CONTENT_BYTES`. `on_attachment`
+/// is always fail-closed, so this covers every kind. The capability name, hook spelling and byte count go to the log
+/// (`run_phase`), never the wire.
+#[derive(Debug)]
+pub struct AttachmentsTooLarge;
+
+impl std::fmt::Display for AttachmentsTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the attachments in this message are too large to send to a capability together; send them in separate messages"
+        )
+    }
+}
+
+impl std::error::Error for AttachmentsTooLarge {}
+
 /// (fix round 1) A5's ownership rejection, as its own type -- the channel
 /// gets a clear, actionable message instead of `TURN_ERROR_MESSAGE`, never
 /// the attacker-supplied sha256 itself (that stays in the `tracing::warn!`
@@ -2940,6 +3023,98 @@ mod wire_error_tests {
             wire_error_text(&err),
             AudioTranscriptionUnavailable.to_string()
         );
+    }
+
+    #[test]
+    fn the_two_size_errors_are_their_exact_static_texts_and_not_refusals() {
+        let e: anyhow::Error = DocumentTooLargeForModel.into();
+        assert_eq!(
+            wire_error_text(&e),
+            "the documents in this message are too large for the model to read directly; send a smaller document, or ask the operator to enable a capability that extracts them"
+        );
+        assert!(!is_refusal(&e));
+        let e: anyhow::Error = AttachmentsTooLarge.into();
+        assert_eq!(
+            wire_error_text(&e),
+            "the attachments in this message are too large to send to a capability together; send them in separate messages"
+        );
+        assert!(!is_refusal(&e));
+        assert_ne!(
+            wire_error_text(&DocumentTooLargeForModel.into()),
+            DocumentExtractionUnavailable.to_string()
+        );
+    }
+
+    fn blob(mime: &str) -> kubeclaw_store::attachment::BlobRow {
+        kubeclaw_store::attachment::BlobRow {
+            channel_instance_id: "c".into(),
+            sha256: "0".repeat(64),
+            mime: mime.into(),
+            size: 3,
+        }
+    }
+
+    fn doc_rec(received: &[usize], text: &str) -> hooks::HookRecord {
+        hooks::HookRecord {
+            capability: "x".into(),
+            hook: "kubeclaw/on_attachment",
+            received_audio: false,
+            received: received.to_vec(),
+            content: if text.is_empty() {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([{"type": "text", "text": text}])
+            },
+            meta: None,
+            outcome: hooks::HookOutcome::Ok,
+            on_error: kubeclaw_store::hook_config::OnError::Closed,
+        }
+    }
+
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    #[test]
+    fn native_marking_skips_covered_documents_and_non_documents_and_keeps_index_order() {
+        let owned = [
+            blob("image/png"),
+            blob("application/pdf"),
+            blob("text/csv"),
+            blob("audio/wav"),
+        ];
+        let readable = |m: &str| m == "application/pdf" || m == "text/csv";
+        // Nothing covers: both documents are native, at their ORIGINAL indices.
+        assert_eq!(
+            native_document_indices(&owned, &[], readable).unwrap(),
+            vec![1, 2]
+        );
+        // A hook that received index 1 and answered covers it only.
+        let r = [doc_rec(&[1], "pdf text")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![2]
+        );
+        // A blank answer does not cover.
+        let r = [doc_rec(&[1], "")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_uncovered_document_refuses_even_when_another_is_covered() {
+        let owned = [blob("application/pdf"), blob(DOCX)];
+        let readable = |m: &str| m == "application/pdf";
+        let covered_pdf = [doc_rec(&[0], "pdf text")];
+        assert!(native_document_indices(&owned, &covered_pdf, readable).is_err());
+        // Once the docx is covered too, it passes and nothing is native.
+        let both = [doc_rec(&[0, 1], "text")];
+        assert_eq!(
+            native_document_indices(&owned, &both, readable).unwrap(),
+            Vec::<usize>::new()
+        );
+        // A provider that reads nothing refuses an uncovered PDF.
+        assert!(native_document_indices(&owned[..1], &[], |_| false).is_err());
     }
 
     #[test]
