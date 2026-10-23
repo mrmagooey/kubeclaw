@@ -5,7 +5,7 @@
 
 use crate::llm::{Message, Role, ToolDef};
 use kubeclaw_store::conversation::{Role as StoreRole, StoredMessage};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A token is treated as this many chars throughout (spec §6) -- cheap and
 /// deterministic, unlike a real tokenizer, and the only thing `estimate`'s
@@ -72,23 +72,87 @@ pub fn threshold(window: u32) -> u64 {
 /// published; revisit if a provider ever documents its own image pricing.
 pub const IMAGE_BLOCK_TOKENS: u64 = 1_600;
 
+/// 5.1: a PDF is priced at this many tokens per KiB of its decoded bytes. `ponytail:` a conservative hand-picked bound, not a
+/// prediction (the provider's reported count anchors later requests), like `IMAGE_BLOCK_TOKENS`.
+pub const PDF_TOKENS_PER_KIB: u64 = 50;
+/// 5.2: the summed base64 length of one message's native documents may not exceed this.
+pub const NATIVE_DOCUMENT_MAX_BASE64_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The estimate for one document of `decoded_bytes`: a PDF by the KiB, every text type at one token per 3 bytes (rounded up).
+/// A safety bound, never base64 length.
+pub fn document_tokens(mime: &str, decoded_bytes: u64) -> u64 {
+    if mime == "application/pdf" {
+        PDF_TOKENS_PER_KIB * decoded_bytes.div_ceil(1024)
+    } else {
+        decoded_bytes.div_ceil(3)
+    }
+}
+
+/// 5.2: what the native documents of one message may cost. `threshold(W)` is 3W/4, and `choose_cut` keeps an unfoldable tail of
+/// up to W/4 tokens that must still hold the summary's own allowance, so the documents get W/4 less `SUMMARY_MAX_TOKENS`.
+pub fn native_document_budget_tokens(window: u32) -> u64 {
+    (window as u64 / 4).saturating_sub(SUMMARY_MAX_TOKENS as u64)
+}
+
+/// 5.2: whether the native set (`(mime, decoded bytes)` per document, a duplicate listed twice) fits both the token budget and
+/// the base64 cap. Pure.
+pub fn native_documents_fit(window: u32, docs: &[(&str, u64)]) -> bool {
+    let tokens: u64 = docs.iter().map(|(m, b)| document_tokens(m, *b)).sum();
+    let base64: u64 = docs.iter().map(|(_, b)| b.div_ceil(3) * 4).sum();
+    tokens <= native_document_budget_tokens(window) && base64 <= NATIVE_DOCUMENT_MAX_BASE64_BYTES
+}
+
+/// Decoded length of a standard base64 string, from its length (no decoding).
+fn base64_decoded_len(s: &str) -> u64 {
+    let n = s.len() as u64;
+    let pad = s.bytes().rev().take(2).filter(|c| *c == b'=').count() as u64;
+    (n / 4 * 3 + (n % 4) * 3 / 4).saturating_sub(pad)
+}
+
+fn is_document_block(b: &serde_json::Value) -> bool {
+    matches!(
+        b.get("type").and_then(|t| t.as_str()),
+        Some("document" | "kubeclaw_document")
+    )
+}
+
+/// 5.3: the neutral part and the Anthropic wire block are priced by the estimator. A block missing its fields prices at 0 (it
+/// is never sent: the provider omits it).
+fn document_block_tokens(b: &serde_json::Value) -> u64 {
+    if b.get("type").and_then(|t| t.as_str()) == Some("kubeclaw_document") {
+        let mime = b.get("mime").and_then(|m| m.as_str()).unwrap_or("");
+        let data = b.get("data").and_then(|d| d.as_str()).unwrap_or("");
+        return document_tokens(mime, base64_decoded_len(data));
+    }
+    let src = &b["source"];
+    let data = src.get("data").and_then(|d| d.as_str()).unwrap_or("");
+    match src.get("type").and_then(|t| t.as_str()) {
+        Some("text") => document_tokens("text/plain", data.len() as u64),
+        Some("base64") => document_tokens(
+            src.get("media_type").and_then(|m| m.as_str()).unwrap_or(""),
+            base64_decoded_len(data),
+        ),
+        _ => 0,
+    }
+}
+
 /// chars/4 of `v` serialized, rounded up -- the estimator's fallback unit
 /// everywhere a real provider-reported token count (`prompt_tokens`) isn't
 /// available. Ceiling division: floor would undercount by up to
 /// `CHARS_PER_TOKEN - 1` chars, and an estimator that undercounts risks
 /// missing the compaction threshold rather than tripping it early.
 ///
-/// UNLESS `v` contains a resolved `image` or `kubeclaw_image` block anywhere
+/// UNLESS `v` contains a resolved `image`, `kubeclaw_image`, `document` or `kubeclaw_document` block anywhere
 /// (including one nested in a `tool_result`), in
 /// which case each block in `v`'s own top-level array is priced
-/// individually (an image block at the fixed `IMAGE_BLOCK_TOKENS`,
+/// individually (an image block at the fixed `IMAGE_BLOCK_TOKENS`, a document by `document_tokens`,
 /// everything else at its own chars/4) rather than serializing the whole
 /// array as one blob (A8). This conditional split means every value with
 /// NO image block -- which is every value any pre-existing test ever
 /// constructs -- gets the exact legacy byte-for-byte computation; only a
 /// genuine image block changes the answer.
 pub fn tokens_of(v: &serde_json::Value) -> u64 {
-    if contains_image_block(v) {
+    if contains_media_block(v) {
         return image_aware_tokens(v);
     }
     v.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
@@ -101,13 +165,14 @@ fn is_image_block(b: &serde_json::Value) -> bool {
     )
 }
 
-fn contains_image_block(v: &serde_json::Value) -> bool {
+fn contains_media_block(v: &serde_json::Value) -> bool {
     match v {
-        serde_json::Value::Array(items) => items.iter().any(contains_image_block),
+        serde_json::Value::Array(items) => items.iter().any(contains_media_block),
         serde_json::Value::Object(map) => {
             is_image_block(v)
+                || is_document_block(v)
                 || (map.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-                    && map.get("content").is_some_and(contains_image_block))
+                    && map.get("content").is_some_and(contains_media_block))
         }
         _ => false,
     }
@@ -116,6 +181,9 @@ fn contains_image_block(v: &serde_json::Value) -> bool {
 fn block_tokens(b: &serde_json::Value) -> u64 {
     if is_image_block(b) {
         return IMAGE_BLOCK_TOKENS;
+    }
+    if is_document_block(b) {
+        return document_block_tokens(b);
     }
     if let (Some("tool_result"), Some(parts)) = (
         b.get("type").and_then(|t| t.as_str()),
@@ -133,6 +201,7 @@ fn block_tokens(b: &serde_json::Value) -> u64 {
 fn image_aware_tokens(v: &serde_json::Value) -> u64 {
     match v.as_array() {
         Some(blocks) => blocks.iter().map(block_tokens).sum(),
+        None if is_document_block(v) => document_block_tokens(v),
         None => IMAGE_BLOCK_TOKENS,
     }
 }
@@ -455,7 +524,9 @@ pub fn frame_summary(content: &str, retained_ids: &[i64]) -> Message {
 /// `messages` into either a real Anthropic image content block -- only
 /// when `message.id == current_message_id` AND `resolved_images` has this
 /// attachment's sha256 AND its stored mime is `image/*` -- or the text
-/// placeholder `[attachment: <mime>, <size> bytes]` in every other case (a
+/// placeholder `[attachment: <mime>, <size> bytes]` in every other case
+/// (except a current-message document whose sha256 is in `native_documents`
+/// and resolved: that becomes a neutral `kubeclaw_document` block, no MIME gate here) (a
 /// historical message, an audio attachment even on the current turn, or a
 /// current-turn image this call wasn't handed a resolution for). Pure and
 /// synchronous: `resolved_images` (sha256 -> base64 data) is fetched by
@@ -467,6 +538,7 @@ pub fn resolve_attachment_blocks(
     messages: &[StoredMessage],
     current_message_id: i64,
     resolved_images: &HashMap<String, String>,
+    native_documents: &HashSet<String>,
 ) -> Vec<StoredMessage> {
     messages
         .iter()
@@ -496,6 +568,14 @@ pub fn resolve_attachment_blocks(
                                 "type": "image",
                                 "source": {"type": "base64", "media_type": mime, "data": data},
                             });
+                        }
+                    }
+                    if is_current && native_documents.contains(sha256) {
+                        if let Some(data) = resolved_images.get(sha256) {
+                            let name = b["name"]
+                                .as_str()
+                                .and_then(crate::turn::rich::sanitise_attachment_name);
+                            return crate::llm::neutral_document_block(mime, data, name.as_deref());
                         }
                     }
                     let label = match b["name"]
@@ -1229,25 +1309,36 @@ mod attachment_tests {
             content: blocks,
             prompt_tokens: None,
         };
-        let out = resolve_attachment_blocks(&[m], 6, &HashMap::new());
+        let out = resolve_attachment_blocks(&[m], 6, &HashMap::new(), &HashSet::new());
         out[0].content[0]["text"].as_str().unwrap().to_string()
     }
 
     #[test]
     fn a_bracketed_name_cannot_forge_a_second_placeholder() {
-        let t = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"image/png","size":1,"name":"a, image/png, 1 bytes] [attachment: b"}]));
+        let t = rewrite_one(
+            serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"image/png","size":1,"name":"a, image/png, 1 bytes] [attachment: b"}]),
+        );
         // the sanitiser keeps the basename after the "/"; no raw bracket survives
-        assert_eq!(t, "[attachment: png, 1 bytes) (attachment: b, image/png, 1 bytes]");
+        assert_eq!(
+            t,
+            "[attachment: png, 1 bytes) (attachment: b, image/png, 1 bytes]"
+        );
     }
 
     #[test]
     fn the_model_placeholder_names_the_file_when_it_has_a_name() {
-        let named = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10,"name":"report.pdf"}]));
+        let named = rewrite_one(
+            serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10,"name":"report.pdf"}]),
+        );
         assert_eq!(named, "[attachment: report.pdf, application/pdf, 10 bytes]");
-        let plain = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10}]));
+        let plain = rewrite_one(
+            serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10}]),
+        );
         assert_eq!(plain, "[attachment: application/pdf, 10 bytes]");
         // a stored name is sanitised again on read
-        let hostile = rewrite_one(serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10,"name":"../x\n.pdf"}]));
+        let hostile = rewrite_one(
+            serde_json::json!([{"type":"kubeclaw_attachment","sha256":"ab","mime":"application/pdf","size":10,"name":"../x\n.pdf"}]),
+        );
         assert_eq!(hostile, "[attachment: x.pdf, application/pdf, 10 bytes]");
     }
 
@@ -1306,7 +1397,7 @@ mod attachment_tests {
         let mut resolved = HashMap::new();
         resolved.insert("abc123".to_string(), "QUJD".to_string()); // base64("ABC")
         let messages = vec![attachment_message(5, "abc123", "image/png", 3)];
-        let out = resolve_attachment_blocks(&messages, 5, &resolved);
+        let out = resolve_attachment_blocks(&messages, 5, &resolved, &HashSet::new());
         let block = &out[0].content[0];
         assert_eq!(block["type"], "image");
         assert_eq!(block["source"]["media_type"], "image/png");
@@ -1323,7 +1414,7 @@ mod attachment_tests {
         // relative to the current turn, even though its bytes ARE in
         // `resolved` (proving the cut is by message id, not by data
         // availability).
-        let out = resolve_attachment_blocks(&messages, 6, &resolved);
+        let out = resolve_attachment_blocks(&messages, 6, &resolved, &HashSet::new());
         assert_eq!(out[0].content[0]["type"], "text");
         assert_eq!(
             out[0].content[0]["text"],
@@ -1336,7 +1427,7 @@ mod attachment_tests {
         let mut resolved = HashMap::new();
         resolved.insert("abc123".to_string(), "QUJD".to_string());
         let messages = vec![attachment_message(5, "abc123", "audio/wav", 3)];
-        let out = resolve_attachment_blocks(&messages, 5, &resolved);
+        let out = resolve_attachment_blocks(&messages, 5, &resolved, &HashSet::new());
         assert_eq!(out[0].content[0]["type"], "text");
         assert_eq!(
             out[0].content[0]["text"],
@@ -1352,7 +1443,240 @@ mod attachment_tests {
             content: serde_json::json!("plain text, no attachments"),
             prompt_tokens: None,
         }];
-        let out = resolve_attachment_blocks(&messages, 1, &HashMap::new());
+        let out = resolve_attachment_blocks(&messages, 1, &HashMap::new(), &HashSet::new());
         assert_eq!(out[0].content, messages[0].content);
+    }
+
+    // ---- G5a follow-up: documents ----
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn document_tokens_price_text_by_a_third_of_the_bytes_and_a_pdf_by_the_kib() {
+        assert_eq!(document_tokens("text/plain", 0), 0);
+        assert_eq!(document_tokens("text/plain", 1), 1);
+        assert_eq!(document_tokens("text/csv", 3), 1);
+        assert_eq!(document_tokens("application/json", 4), 2);
+        assert_eq!(document_tokens("application/pdf", 0), 0);
+        assert_eq!(document_tokens("application/pdf", 1), PDF_TOKENS_PER_KIB);
+        assert_eq!(document_tokens("application/pdf", 1024), PDF_TOKENS_PER_KIB);
+        assert_eq!(
+            document_tokens("application/pdf", 1025),
+            2 * PDF_TOKENS_PER_KIB
+        );
+        assert_eq!(PDF_TOKENS_PER_KIB, 50);
+    }
+
+    #[test]
+    fn the_native_budget_is_a_quarter_window_less_the_summary_allowance() {
+        assert_eq!(
+            native_document_budget_tokens(MIN_CONTEXT_WINDOW_TOKENS),
+            16_000 - 2048
+        );
+        assert_eq!(
+            native_document_budget_tokens(MIN_CONTEXT_WINDOW_TOKENS),
+            13_952
+        );
+        assert_eq!(
+            native_document_budget_tokens(DEFAULT_CONTEXT_WINDOW_TOKENS),
+            50_000 - 2048
+        );
+        assert_eq!(native_document_budget_tokens(0), 0); // saturates, never wraps
+    }
+
+    #[test]
+    fn native_documents_fit_is_inclusive_at_both_bounds_for_text_and_pdf() {
+        let min = MIN_CONTEXT_WINDOW_TOKENS;
+        // Text at the minimum window: 13_952 tokens = 41_856 bytes.
+        assert!(native_documents_fit(min, &[("text/plain", 41_856)]));
+        assert!(!native_documents_fit(min, &[("text/plain", 41_857)]));
+        // PDF at the minimum window: 279 KiB = 13_950 tokens fits, 280 KiB = 14_000 does not.
+        assert!(native_documents_fit(
+            min,
+            &[("application/pdf", 279 * 1024)]
+        ));
+        assert!(!native_documents_fit(
+            min,
+            &[("application/pdf", 280 * 1024)]
+        ));
+        // The default window: 47_952 tokens = 143_856 text bytes.
+        let w = DEFAULT_CONTEXT_WINDOW_TOKENS;
+        assert!(native_documents_fit(w, &[("text/plain", 143_856)]));
+        assert!(!native_documents_fit(w, &[("text/plain", 143_857)]));
+    }
+
+    #[test]
+    fn native_documents_fit_sums_the_set_counts_duplicates_twice_and_accepts_nothing_or_empty() {
+        let min = MIN_CONTEXT_WINDOW_TOKENS;
+        assert!(native_documents_fit(min, &[]));
+        assert!(native_documents_fit(
+            min,
+            &[("text/plain", 0), ("application/pdf", 0)]
+        ));
+        // Two halves fit exactly; the same blob attached twice is two entries and so is priced twice.
+        assert!(native_documents_fit(
+            min,
+            &[("text/plain", 20_928), ("text/plain", 20_928)]
+        ));
+        assert!(!native_documents_fit(
+            min,
+            &[("text/plain", 20_929), ("text/plain", 20_928)]
+        ));
+        assert!(!native_documents_fit(
+            min,
+            &[("text/plain", 41_856), ("text/plain", 3)]
+        ));
+    }
+
+    #[test]
+    fn native_documents_fit_also_enforces_the_twenty_mib_base64_cap() {
+        // A huge window removes the token bound; a 16 MiB PDF is 819_200 tokens but 22.4 MB of base64.
+        let huge_window = 4_000_000;
+        assert!(native_documents_fit(
+            huge_window,
+            &[("application/pdf", 15 * 1024 * 1024)]
+        ));
+        assert!(!native_documents_fit(
+            huge_window,
+            &[("application/pdf", 16 * 1024 * 1024)]
+        ));
+        assert_eq!(NATIVE_DOCUMENT_MAX_BASE64_BYTES, 20 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tokens_of_prices_a_document_block_by_the_estimator_never_by_base64_length() {
+        let five_mib = vec![b'a'; 5 * 1024 * 1024];
+        let content = serde_json::json!([
+            {"type": "text", "text": "hi"},
+            crate::llm::neutral_document_block("text/plain", &b64(&five_mib), None)
+        ]);
+        let text_tokens = serde_json::json!({"type": "text", "text": "hi"})
+            .to_string()
+            .chars()
+            .count()
+            .div_ceil(CHARS_PER_TOKEN) as u64;
+        assert_eq!(
+            tokens_of(&content),
+            text_tokens + document_tokens("text/plain", 5 * 1024 * 1024)
+        );
+        // A PDF.
+        let pdf = serde_json::json!([crate::llm::neutral_document_block(
+            "application/pdf",
+            &b64(&vec![0u8; 2048]),
+            Some("a.pdf")
+        )]);
+        assert_eq!(tokens_of(&pdf), 2 * PDF_TOKENS_PER_KIB);
+    }
+
+    #[test]
+    fn tokens_of_prices_the_anthropic_wire_document_blocks_the_same_way() {
+        let pdf = serde_json::json!([{"type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": b64(&vec![0u8; 3000])}}]);
+        assert_eq!(tokens_of(&pdf), 3 * PDF_TOKENS_PER_KIB);
+        let text = serde_json::json!([{"type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": "x".repeat(300)}}]);
+        assert_eq!(tokens_of(&text), 100);
+    }
+
+    #[test]
+    fn a_zero_byte_or_malformed_document_block_prices_without_panicking() {
+        let empty = serde_json::json!([crate::llm::neutral_document_block("text/plain", "", None)]);
+        assert_eq!(tokens_of(&empty), 0);
+        let bare = serde_json::json!([{"type": "kubeclaw_document"}]);
+        assert_eq!(tokens_of(&bare), 0);
+    }
+
+    #[test]
+    fn base64_decoded_len_matches_the_real_decoder() {
+        for n in 0..40usize {
+            let raw = vec![7u8; n];
+            assert_eq!(base64_decoded_len(&b64(&raw)), n as u64, "{n}");
+        }
+    }
+
+    #[test]
+    fn render_leaves_a_document_block_byte_for_byte_untouched() {
+        let doc = crate::llm::neutral_document_block(
+            "application/pdf",
+            &b64(&vec![9u8; 60_000]),
+            Some("r.pdf"),
+        );
+        let m = StoredMessage {
+            id: 7,
+            role: StoreRole::User,
+            content: serde_json::json!([{"type": "text", "text": "caption"}, doc.clone()]),
+            prompt_tokens: None,
+        };
+        let (rendered, elided) = render(&[m], MIN_CONTEXT_WINDOW_TOKENS);
+        assert_eq!(rendered[0].content[1], doc);
+        assert_eq!(elided, vec![None]);
+    }
+
+    #[test]
+    fn a_native_document_of_the_current_message_resolves_to_a_neutral_document_block() {
+        let mut resolved = HashMap::new();
+        resolved.insert("abc123".to_string(), "QUJD".to_string());
+        let native: HashSet<String> = ["abc123".to_string()].into();
+        let mut m = attachment_message(5, "abc123", "application/pdf", 3);
+        m.content[0]["name"] = serde_json::json!("../Rep ort.pdf");
+        let out = resolve_attachment_blocks(&[m], 5, &resolved, &native);
+        assert_eq!(
+            out[0].content[0],
+            crate::llm::neutral_document_block("application/pdf", "QUJD", Some("Rep ort.pdf"))
+        );
+        // No name -> no name key.
+        let out = resolve_attachment_blocks(
+            &[attachment_message(5, "abc123", "text/csv", 3)],
+            5,
+            &resolved,
+            &native,
+        );
+        assert_eq!(
+            out[0].content[0],
+            crate::llm::neutral_document_block("text/csv", "QUJD", None)
+        );
+    }
+
+    #[test]
+    fn a_document_is_a_placeholder_when_historical_unmarked_or_without_bytes() {
+        let mut resolved = HashMap::new();
+        resolved.insert("abc123".to_string(), "QUJD".to_string());
+        let native: HashSet<String> = ["abc123".to_string()].into();
+        let msg = attachment_message(5, "abc123", "application/pdf", 3);
+        let placeholder = "[attachment: application/pdf, 3 bytes]";
+        // Historical (current id is another row), even though marked and resolved.
+        let out = resolve_attachment_blocks(std::slice::from_ref(&msg), 6, &resolved, &native);
+        assert_eq!(out[0].content[0]["text"], placeholder);
+        // Current, resolved, but not in the native set (a hook covered it).
+        let out =
+            resolve_attachment_blocks(std::slice::from_ref(&msg), 5, &resolved, &HashSet::new());
+        assert_eq!(out[0].content[0]["text"], placeholder);
+        // Current and marked, but the bytes are not in the map: never a block without data.
+        let out =
+            resolve_attachment_blocks(std::slice::from_ref(&msg), 5, &HashMap::new(), &native);
+        assert_eq!(out[0].content[0]["text"], placeholder);
+        // The summarisation pass (id 0, empty set) never carries bytes.
+        let out = resolve_attachment_blocks(&[msg], 0, &resolved, &HashSet::new());
+        assert_eq!(out[0].content[0]["text"], placeholder);
+    }
+
+    #[test]
+    fn an_office_document_is_never_emitted_natively_even_if_marked() {
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        let mut resolved = HashMap::new();
+        resolved.insert("abc123".to_string(), "QUJD".to_string());
+        let native: HashSet<String> = ["abc123".to_string()].into();
+        let out = resolve_attachment_blocks(
+            &[attachment_message(5, "abc123", docx, 3)],
+            5,
+            &resolved,
+            &native,
+        );
+        // resolve renders the set it is handed, but only for admitted document kinds; Office types are documents too, so the
+        // gate that keeps them out is `supports_document` in step 7 (Task 3). Pin that this function adds no second rule.
+        assert_eq!(out[0].content[0]["type"], "kubeclaw_document");
     }
 }

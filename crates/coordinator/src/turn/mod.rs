@@ -1415,7 +1415,7 @@ async fn build_prompt(
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
         let source_messages = match current_message_id {
-            Some(id) => context::resolve_attachment_blocks(&ctxw.messages, id, resolved_images),
+            Some(id) => context::resolve_attachment_blocks(&ctxw.messages, id, resolved_images, &HashSet::new()),
             None => ctxw.messages.clone(),
         };
         let (mut rendered, _elided) = context::render(&source_messages, window);
@@ -1464,7 +1464,7 @@ async fn compact(
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
-    let placeholders = context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new());
+    let placeholders = context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
     let (rendered, elided) = context::render(&placeholders, window);
     let cut = context::choose_cut(&ctxw.messages, &rendered, window)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
