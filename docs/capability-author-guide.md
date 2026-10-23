@@ -1738,6 +1738,8 @@ message refused by a fail-closed `on_attachment`, the audio check or a guard is 
 during these hooks does not yet see the current message. Peers matter: all `on_turn_pre` hooks run concurrently, so a capability with `include_text` will
 receive every message text, including one another guard denies (documented, not prevented). After a guard deny or an `on_turn_pre` closed Failure, on_turn_post receives neither text nor reply after a guard deny (even with `include_text`); the vetoed text is never handed out after the verdict, and its `outcome` is `refused` or `failed`.
 
+A hook can run, and be audited, for a turn that then fails to persist: the user row is written after the hooks, so for example an attachment that disappears in that window ends the turn with an error after a guard or transcription hook has already been called.
+
 **Audit.** One `authz_audit` row per non-pass guard: resource `guard:<capability>` (not `capability:`), verb `invoke`, `via` `channel:<instance>`, the turn's `turn_id`. The
 verdict is `allow` only for `result_replaced`, `deny` otherwise. Reasons: `turn_denied`, `turn_guard_failed`, `result_denied`, `result_replaced`, `result_guard_failed`,
 `result_ambiguous`. No arguments, content, message or replacement text is ever written. A failed insert is logged at `ERROR` and never undoes the guard action; a replace that
