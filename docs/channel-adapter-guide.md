@@ -388,11 +388,11 @@ stored and returned `mime` is `image/png`. Then:
 |---|---|
 | `image/png`, `image/jpeg`, `image/gif`, `image/webp` | accepted |
 | `audio/*` (any subtype) | accepted |
-| `application/pdf`, `text/plain`, `image/svg+xml`, anything else, a missing or non-ASCII `Content-Type` | refused, `415` |
+| `application/pdf`, `text/plain`, `text/markdown`, `text/csv`, `application/json`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`, `application/vnd.openxmlformats-officedocument.presentationml.presentation` | accepted (documents) |
+| `text/html`, `image/svg+xml`, `application/zip`, `application/octet-stream`, `text/javascript`, anything else, a missing or non-ASCII `Content-Type` | refused, `415` |
 
-The asymmetry with section 5 is intentional: the coordinator can PRODUCE a PDF or a text file for the user, but it does not accept
-one from you. Inbound documents are not supported; convert on your side (or tell the user). When your adapter refuses a file type, it tells the user itself, on the platform, in plain words (for example "I can read images and audio, not PDFs"): the coordinator never sees a refused file, so it cannot explain it for you. The bytes are **not sniffed**
-against the claimed type: a body that is not really a PNG is stored as the type you declared.
+Documents are accepted, but the coordinator never reads one. A document reaches the model only as text that a capability's `kubeclaw.on_attachment` hook returns, and a hook is sent a document only when its `hook_config` `mime` filter names the type (an absent filter means images and audio only). When no hook handled the documents in a message, the coordinator refuses the whole message before storing it: the turn ends with a `turn_error` whose message is exactly `document attachments need a capability whose on_attachment mime filter covers them; none is enabled` (it names no file). Your adapter shows that text as it shows any other turn error; with `reference/channel-http` it is in the done event's `text`. An operator fixes it by registering a capability for documents. If you would rather tell the user up front, your adapter may refuse a type itself, on the platform, in plain words: the coordinator never sees a file you do not upload. The bytes are **not sniffed**
+against the claimed type: a body that is not really a PDF is stored as the type you declared, and a hook must treat the bytes as untrusted and possibly mis-labelled. Downloads are always `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff`.
 
 **Limits.** At most 5 MiB (5242880 bytes) per upload; at most 16 requests are handled at the same time on the blob listener (uploads, fetches and token renewals share the gate); a request that has not
 finished within 120 seconds is terminated (`408`). Authentication and the type check happen before the body is read, so a refused request

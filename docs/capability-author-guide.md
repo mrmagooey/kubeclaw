@@ -1569,7 +1569,7 @@ refused on the gateway's `/mcp`, whether or not it is one of the six hook names.
 
 | Field | Meaning |
 |---|---|
-| `type` | `image` for an `image/*` MIME, `audio` for an `audio/*` MIME. Any other MIME is never sent to a hook |
+| `type` | `image` for an `image/*` MIME, `audio` for an `audio/*` MIME, `document` for one of the eight admitted document MIME types (`application/pdf`, `text/plain`, `text/markdown`, `text/csv`, `application/json`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`, `application/vnd.openxmlformats-officedocument.presentationml.presentation`). A document block has `"type": "document"` and an `application/*` or `text/*` `mimeType`. No other MIME is ever uploaded, so none is sent to a hook |
 | `data` | the bytes, base64 |
 | `mimeType` | the normalised MIME type |
 | `index` | the block's position (0-based) in the original inbound attachment list. If your `mime` filter dropped some attachments, you see gaps: an audio file that was the second attachment still has `index` 1 |
@@ -1589,7 +1589,7 @@ one of your `hooks`):
 ```
 
 - `mime` (only for `on_attachment`): 1 to 16 entries, each `type/*` or `type/subtype`, lowercase, no spaces, no parameters (`;`), not `*/*`.
-  `type/*` matches any MIME starting with `type/`; others match exactly. Absent means every attachment; `[]` is refused. You receive only the
+  `type/*` matches any MIME starting with `type/`; others match exactly. An absent `mime` filter means every image and audio attachment; a document reaches you only through an explicit entry (the exact type, `application/*` or `text/*`). `application/*` receives pdf, json and the three Office Open XML types; `text/*` receives plain, markdown and csv. `[]` is refused. You receive only the
   matching attachments, and a capability with no matching attachment is not called at all. The 8 MiB inline limit is checked against what you
   receive, so a narrow filter is never failed for bytes it does not get.
 - `budget_secs` (1 to 30, only for the four turn-path hooks `on_attachment`, `on_turn_pre`, `on_turn_post` and `on_tool_result`): how long the coordinator waits for
@@ -1633,6 +1633,8 @@ conversation: the next turn does not see it unless you return it again.
 **Audio needs a transcript.** If the message has an audio attachment, at least one capability that was sent audio must return a text block with
 non-whitespace text. Otherwise the turn fails with a fixed "audio attachments need a transcription capability" error: an image captioner that
 received the audio and returned nothing for it does not count, and neither does a capability whose `mime` filter excluded the audio.
+
+**Documents are opt-in.** A document is a new kind of data, so a hook that was deployed for images or audio is never sent one unless its manifest says so: add `application/pdf` (or `application/*`, `text/*`) to its `hook_config` `mime` filter. If the message has a document attachment, at least one capability that was sent a document must return a text block with non-whitespace text. Otherwise the turn fails before anything is stored with the fixed error `document attachments need a capability whose on_attachment mime filter covers them; none is enabled`; a capability that received the document and returned nothing does not count, and neither does one whose filter excluded it. When audio and documents are both uncovered the audio error is the one the user sees. Coverage is per kind, not per item: one covering text satisfies every document in the message, so put the `index` or `name` in your text when it matters. The coordinator does not sniff document bytes (it stores the type the channel declared, as for images and audio), so treat them as untrusted and possibly mis-labelled: a `.docx` may not be a zip, a `.pdf` may not be a PDF. The model never sees document bytes from the coordinator, only the text you return. Upgrade note: a deployed hook whose `mime` filter is `text/*` or `application/*` starts receiving documents when the coordinator is upgraded.
 
 **Error posture.** `on_attachment` fails closed: a transport error, a timeout, a 5xx, a result with `isError: true`, an over-size payload or a
 token the coordinator could not mint fails the turn. `on_turn_pre` and `on_turn_post` fail open (the capability's contribution is skipped); `on_turn_pre` can be switched to fail closed with `hook_config.on_error`, see 5n-1.

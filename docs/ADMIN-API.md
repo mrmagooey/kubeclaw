@@ -674,7 +674,7 @@ routes' plain-text refusals.
 
 Channel credential. Uploads an attachment: `x-kubeclaw-channel-instance: <instance id>` and
 `x-kubeclaw-channel-credential: <channel credential>` (the older `x-kubeclaw-instance` with `Authorization: Bearer` is
-still accepted when neither channel-prefixed header is present; never a mix), `Content-Type` an allowed image or `audio/*` type, raw bytes (at most 5 MiB) as the body. See
+still accepted when neither channel-prefixed header is present; never a mix), `Content-Type` an allowed image, `audio/*` or document type, raw bytes (at most 5 MiB) as the body. See
 `docs/channel-adapter-guide.md`.
 
 ### GET /v1/blobs/:sha256
