@@ -2945,6 +2945,94 @@ async fn capability_hook_config_include_text_allowed_on_turn_post_refused_on_att
     );
 }
 
+/// Guard hooks (spec 3.2): `on_tool_result` and its `on_error` / `include_content` members round-trip PUT -> GET with no migration,
+/// and each violation is a 400 naming the member and hook.
+#[tokio::test]
+async fn capability_guard_hook_config_round_trips_and_each_violation_is_a_400() {
+    use serde_json::json;
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/capabilities/echo");
+    let put = |hooks: serde_json::Value, hc: serde_json::Value| {
+        let mut v = capability_json("echo", &[]);
+        v["hooks"] = hooks;
+        v["hook_config"] = hc;
+        client.put(&url).bearer_auth(&token).json(&v).send()
+    };
+    let refused = |r: reqwest::Response, needle: &'static str| async move {
+        assert_eq!(r.status(), 400);
+        // the body is JSON, so quotes in the message arrive escaped: compare the decoded message
+        let body = r.json::<serde_json::Value>().await.unwrap();
+        let msg = body["message"].as_str().unwrap_or_default();
+        assert!(msg.contains(needle), "wanted {needle:?} in {body}");
+    };
+    refused(
+        put(json!(["kubeclaw.on_attachment"]), json!({"kubeclaw.on_attachment": {"on_error": "open"}})).await.unwrap(),
+        "hook_config on_error is only allowed on kubeclaw.on_turn_pre and kubeclaw.on_tool_result, not kubeclaw.on_attachment",
+    ).await;
+    refused(
+        put(
+            json!(["kubeclaw.on_turn_pre"]),
+            json!({"kubeclaw.on_turn_pre": {"on_error": "close"}}),
+        )
+        .await
+        .unwrap(),
+        "hook_config on_error must be \"open\" or \"closed\"",
+    )
+    .await;
+    refused(
+        put(
+            json!(["kubeclaw.on_turn_pre"]),
+            json!({"kubeclaw.on_turn_pre": {"on_error": 5}}),
+        )
+        .await
+        .unwrap(),
+        "on_error",
+    )
+    .await;
+    refused(
+        put(json!(["kubeclaw.on_turn_pre"]), json!({"kubeclaw.on_turn_pre": {"include_content": true}})).await.unwrap(),
+        "hook_config include_content is only allowed on kubeclaw.on_tool_result, not kubeclaw.on_turn_pre",
+    ).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM capability_manifest")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "refused PUTs stored nothing");
+    let hc = json!({
+        "kubeclaw.on_turn_pre": {"on_error": "closed", "include_text": true},
+        "kubeclaw/on_tool_result": {"on_error": "open", "include_content": true, "budget_secs": 12},
+    });
+    assert_eq!(
+        put(
+            json!(["kubeclaw.on_turn_pre", "kubeclaw/on_tool_result"]),
+            hc.clone()
+        )
+        .await
+        .unwrap()
+        .status(),
+        201
+    );
+    let got = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        got["hooks"],
+        json!(["kubeclaw.on_turn_pre", "kubeclaw/on_tool_result"])
+    );
+    assert_eq!(got["hook_config"], hc);
+}
+
 /// Forgejo #122 #123: `hook_config` is validated at PUT, stored deduplicated, round-trips on GET and is omitted when empty.
 #[tokio::test]
 async fn capability_hook_config_is_validated_stored_deduplicated_and_round_trips_on_get() {
@@ -3100,7 +3188,10 @@ async fn approval_fields_round_trip_default_explicitly_and_refuse_hook_names() {
     gated["requires_approval"] = serde_json::json!(true);
     assert_eq!(put("tools/gated".into(), gated).await, 201);
     assert_eq!(get("tools/gated".into()).await["requires_approval"], true);
-    assert_eq!(put("tools/plain".into(), tool_json("plain", &[])).await, 201);
+    assert_eq!(
+        put("tools/plain".into(), tool_json("plain", &[])).await,
+        201
+    );
     assert_eq!(get("tools/plain".into()).await["requires_approval"], false);
 
     let cap = |approval: Option<serde_json::Value>| {
@@ -3114,11 +3205,28 @@ async fn approval_fields_round_trip_default_explicitly_and_refuse_hook_names() {
         c
     };
     assert_eq!(
-        put("capabilities/echo".into(), cap(Some(serde_json::json!(["kubeclaw/on_turn_pre"])))).await,
+        put(
+            "capabilities/echo".into(),
+            cap(Some(serde_json::json!(["kubeclaw/on_turn_pre"])))
+        )
+        .await,
         400
     );
     assert_eq!(put("capabilities/echo".into(), cap(None)).await, 201);
-    assert_eq!(get("capabilities/echo".into()).await["approval_tools"], serde_json::json!([]));
-    assert_eq!(put("capabilities/echo".into(), cap(Some(serde_json::json!(["send", "*"])))).await, 200);
-    assert_eq!(get("capabilities/echo".into()).await["approval_tools"], serde_json::json!(["send", "*"]));
+    assert_eq!(
+        get("capabilities/echo".into()).await["approval_tools"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        put(
+            "capabilities/echo".into(),
+            cap(Some(serde_json::json!(["send", "*"])))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        get("capabilities/echo".into()).await["approval_tools"],
+        serde_json::json!(["send", "*"])
+    );
 }

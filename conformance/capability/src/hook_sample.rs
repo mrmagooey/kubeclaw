@@ -41,6 +41,17 @@ pub fn is_turn_pre_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_turn_pre" | "kubeclaw.on_turn_pre")
 }
 
+/// The `arguments` of the C17 `tools/call` for an `on_tool_result` hook (an opted-in capability's view: `content` present).
+pub fn sample_tool_result_arguments() -> Value {
+    json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound",
+           "content": [{"type": "text", "text": "conformance sample result"}]})
+}
+
+/// Either spelling of the tool-result hook.
+pub fn is_tool_result_hook(name: &str) -> bool {
+    matches!(name, "kubeclaw/on_tool_result" | "kubeclaw.on_tool_result")
+}
+
 /// Either spelling of the turn-post hook.
 pub fn is_turn_post_hook(name: &str) -> bool {
     matches!(name, "kubeclaw/on_turn_post" | "kubeclaw.on_turn_post")
@@ -71,6 +82,34 @@ pub fn check_hook_result(r: &Value) -> Result<String, String> {
         }
     }
     Ok(format!("{} content block(s)", content.len()))
+}
+
+/// `check_hook_result` plus the guard verdict rules: `_meta["kubeclaw/verdict"]`, when present, is the string "deny" or "replace";
+/// "replace" only on `on_tool_result` and only with a non-empty text block; a valid verdict wins over `isError`.
+pub fn check_hook_result_for(hook: &str, r: &Value) -> Result<String, String> {
+    match r["_meta"].get("kubeclaw/verdict") {
+        None => check_hook_result(r),
+        // on a hook whose core ignores verdicts (on_attachment, on_turn_post) the key is not interpreted: the plain check applies
+        Some(_) if !(is_turn_pre_hook(hook) || is_tool_result_hook(hook)) => check_hook_result(r),
+        Some(Value::String(v)) if v == "deny" => Ok("a deny verdict".to_string()),
+        Some(Value::String(v)) if v == "replace" => {
+            if !is_tool_result_hook(hook) {
+                return Err("`replace` is valid only on kubeclaw.on_tool_result".into());
+            }
+            let has_text = r["content"].as_array().is_some_and(|c| {
+                c.iter()
+                    .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.is_empty()))
+            });
+            if has_text {
+                Ok("a replace verdict with replacement text".to_string())
+            } else {
+                Err("`replace` needs a non-empty text block".into())
+            }
+        }
+        Some(other) => Err(format!(
+            "`_meta[\"kubeclaw/verdict\"]` must be \"deny\" or \"replace\", got {other}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +204,44 @@ mod tests {
             json!({"content": [{"text":"x"}]}),
         ] {
             assert!(check_hook_result(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_tool_result_sample_matches_its_args_schema() {
+        let a = sample_tool_result_arguments();
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnToolResultArgs, &a).unwrap();
+        assert_eq!(a["source"], "capability");
+    }
+
+    #[test]
+    fn tool_result_hook_names() {
+        assert!(is_tool_result_hook("kubeclaw/on_tool_result") && is_tool_result_hook("kubeclaw.on_tool_result"));
+        for n in ["on_tool_result", "kubeclaw/on_turn_pre", ""] {
+            assert!(!is_tool_result_hook(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn check_hook_result_for_reads_the_verdict_key() {
+        use serde_json::json;
+        let ok = |h: &str, r: Value| check_hook_result_for(h, &r).is_ok();
+        let pre = "kubeclaw.on_turn_pre";
+        let res = "kubeclaw.on_tool_result";
+        assert!(ok(res, json!({"content": []})));
+        // a valid deny may carry isError: true (the verdict wins), on both guard hooks
+        assert!(ok(res, json!({"content": [], "isError": true, "_meta": {"kubeclaw/verdict": "deny"}})));
+        assert!(ok(pre, json!({"content": [], "isError": true, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "no"}})));
+        assert!(ok(res, json!({"content": [{"type": "text", "text": "[x]"}], "_meta": {"kubeclaw/verdict": "replace"}})));
+        // invalid: unknown / non-string verdict; replace with no text; replace on on_turn_pre; isError without a verdict
+        for (h, r) in [
+            (res, json!({"content": [], "_meta": {"kubeclaw/verdict": "allow"}})),
+            (res, json!({"content": [], "_meta": {"kubeclaw/verdict": 1}})),
+            (res, json!({"content": [], "_meta": {"kubeclaw/verdict": "replace"}})),
+            (pre, json!({"content": [{"type": "text", "text": "x"}], "_meta": {"kubeclaw/verdict": "replace"}})),
+            (res, json!({"content": [], "isError": true})),
+        ] {
+            assert!(!ok(h, r.clone()), "{h} {r}");
         }
     }
 }

@@ -743,3 +743,43 @@ async fn the_supervisor_is_spawned_before_the_created_audit_so_an_aborted_turn_s
         .unwrap();
     idle(&d).await;
 }
+
+#[tokio::test]
+async fn a_background_tools_start_ack_reaches_the_on_tool_result_guard_and_a_deny_withholds_it() {
+    const RES: &str = "kubeclaw.on_tool_result";
+    let w = world().await;
+    seed_capability(&w.pool, "ga", "http://ga.test/mcp", &[RES]).await;
+    grant_both(&w.pool, &w.principal, "chan-1", "capability:ga").await;
+    let cap = Arc::new(
+        FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+            "http://ga.test/mcp",
+            RES,
+            kubeclaw_coordinator::CallResult {
+                content: json!([]),
+                is_error: false,
+            },
+            Some(json!({"kubeclaw/verdict": "deny"})),
+        ),
+    );
+    let calls = [("c-bg", "slow", json!({"x": 1}))];
+    let llm = script(&calls);
+    let mut d = deps(&w, llm.clone(), cfg(32, 86_400));
+    d.capabilities = cap.clone();
+    let ran = turn(&w, &d, &llm, "c1", &calls).await;
+    let r = rows(&w.pool).await;
+    assert_eq!(r.len(), 1, "the job really started");
+    assert_eq!(
+        ran.texts[0], "tool result withheld by ga",
+        "the model sees the fixed withheld text, not the start ack"
+    );
+    assert!(!ran.texts[0].contains(&r[0].id.0.to_string()));
+    let args: Vec<_> = cap
+        .arguments()
+        .into_iter()
+        .filter(|(e, _)| e == "http://ga.test/mcp")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(args.len(), 1, "the ack reached the guard exactly once");
+    assert_eq!(args[0]["tool"], "slow");
+    finish_all(&w, &d).await;
+}

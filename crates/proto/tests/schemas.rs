@@ -1456,3 +1456,119 @@ fn on_turn_post_args_reject_drift() {
         json!({"turn_kind":"inbound","outcome":"completed","text":null})
     ));
 }
+
+fn cap_manifest(hooks: serde_json::Value, hook_config: serde_json::Value) -> serde_json::Value {
+    json!({"name": "c", "image": format!("r.example/c@sha256:{}", "0".repeat(64)),
+           "endpoint": "http://c:8080/mcp", "credentials": [], "hooks": hooks, "hook_config": hook_config})
+}
+
+#[test]
+fn manifest_accepts_on_tool_result_in_both_spellings_and_the_new_members() {
+    for h in ["kubeclaw.on_tool_result", "kubeclaw/on_tool_result"] {
+        let m = cap_manifest(
+            json!([h]),
+            json!({ h: {"on_error": "open", "include_content": true, "budget_secs": 30} }),
+        );
+        assert!(validate(SchemaKind::ManifestCapability, &m).is_ok(), "{h}");
+    }
+    let m = cap_manifest(
+        json!(["kubeclaw.on_turn_pre"]),
+        json!({"kubeclaw.on_turn_pre": {"on_error": "closed"}}),
+    );
+    assert!(validate(SchemaKind::ManifestCapability, &m).is_ok());
+    // A string that is not open/closed passes the SCHEMA (the PUT rule in hook_config_errors gives its exact message).
+    let m = cap_manifest(
+        json!(["kubeclaw.on_turn_pre"]),
+        json!({"kubeclaw.on_turn_pre": {"on_error": "close"}}),
+    );
+    assert!(validate(SchemaKind::ManifestCapability, &m).is_ok());
+}
+
+#[test]
+fn manifest_refuses_mistyped_guard_members() {
+    for bad in [
+        json!({"on_error": 5}),
+        json!({"on_error": true}),
+        json!({"include_content": "yes"}),
+        json!({"on_errors": "open"}),
+    ] {
+        let m = cap_manifest(
+            json!(["kubeclaw.on_tool_result"]),
+            json!({"kubeclaw.on_tool_result": bad.clone()}),
+        );
+        assert!(
+            validate(SchemaKind::ManifestCapability, &m).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn on_tool_result_args_accept_all_four_sources_with_and_without_content() {
+    for source in ["builtin", "registry", "capability", "task"] {
+        let v = json!({"tool": "echo__echo", "source": source, "is_error": false, "turn_kind": "inbound"});
+        assert!(
+            validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
+            "{source}"
+        );
+        let v = json!({"tool": "t", "source": source, "is_error": true, "turn_kind": "task_result",
+                       "content": [{"type": "text", "text": "x"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]});
+        assert!(
+            validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
+            "{source}"
+        );
+    }
+    for kind in ["inbound", "scheduled", "task_result"] {
+        let v = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": kind});
+        assert!(
+            validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn on_tool_result_args_reject_drift() {
+    let base = json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": "inbound"});
+    let with = |k: &str, v: serde_json::Value| {
+        let mut b = base.clone();
+        b[k] = v;
+        b
+    };
+    let bad = |v: serde_json::Value| validate(SchemaKind::HookOnToolResultArgs, &v).is_err();
+    assert!(
+        bad(with("extra", json!(1))),
+        "additionalProperties is false (tool arguments and tool_use_id are never args)"
+    );
+    assert!(bad(with("arguments", json!({}))));
+    assert!(bad(with("tool_use_id", json!("x"))));
+    assert!(bad(with("source", json!("gateway"))));
+    assert!(bad(with("turn_kind", json!("nope"))));
+    assert!(bad(with("is_error", json!("no"))));
+    assert!(bad(with("tool", json!(1))));
+    assert!(bad(with("content", json!("text"))));
+    for required in ["tool", "source", "is_error", "turn_kind"] {
+        let mut b = base.clone();
+        b.as_object_mut().unwrap().remove(required);
+        assert!(bad(b), "{required} is required");
+    }
+}
+
+#[test]
+fn hook_result_documents_the_verdict_key() {
+    let ok = json!({"content": [], "isError": true, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "no"}});
+    assert!(validate(SchemaKind::HookResult, &ok).is_ok());
+    let ok = json!({"content": [{"type": "text", "text": "[x]"}], "_meta": {"kubeclaw/verdict": "replace"}});
+    assert!(validate(SchemaKind::HookResult, &ok).is_ok());
+    // An unknown string is a runtime Failure, not a schema error; a non-string is both.
+    assert!(validate(
+        SchemaKind::HookResult,
+        &json!({"content": [], "_meta": {"kubeclaw/verdict": "maybe"}})
+    )
+    .is_ok());
+    assert!(validate(
+        SchemaKind::HookResult,
+        &json!({"content": [], "_meta": {"kubeclaw/verdict": 5}})
+    )
+    .is_err());
+}

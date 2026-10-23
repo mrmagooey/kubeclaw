@@ -16,6 +16,8 @@ pub struct FakeCapability {
     results: HashMap<String, CallResult>,
     unreachable: bool,
     metas: HashMap<String, serde_json::Value>,
+    /// Per-(endpoint, tool) canned answers; they win over `results`/`metas` keyed by tool alone.
+    endpoint_answers: HashMap<(String, String), (CallResult, Option<serde_json::Value>)>,
     delays: HashMap<String, std::time::Duration>,
     args: Mutex<Vec<(String, serde_json::Value)>>,
     /// Every call this fake saw: ((endpoint, token, tool), delegation),
@@ -42,6 +44,7 @@ impl FakeCapability {
             results,
             unreachable: false,
             metas: HashMap::new(),
+            endpoint_answers: HashMap::new(),
             delays: HashMap::new(),
             args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
@@ -63,6 +66,7 @@ impl FakeCapability {
             results: HashMap::new(),
             unreachable: true,
             metas: HashMap::new(),
+            endpoint_answers: HashMap::new(),
             delays: HashMap::new(),
             args: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
@@ -113,6 +117,20 @@ impl FakeCapability {
     /// The result of `tool` carries this `_meta` object when called through `call_tool_with_meta`.
     pub fn with_meta(mut self, tool: &str, meta: serde_json::Value) -> Self {
         self.metas.insert(tool.to_string(), meta);
+        self
+    }
+
+    /// `tool` called at `endpoint` answers `result` with `meta` (when called through `call_tool_with_meta`), whatever the
+    /// tool-keyed `results`/`with_meta` say: several capabilities answering one hook differently.
+    pub fn with_endpoint_answer(
+        mut self,
+        endpoint: &str,
+        tool: &str,
+        result: CallResult,
+        meta: Option<serde_json::Value>,
+    ) -> Self {
+        self.endpoint_answers
+            .insert((endpoint.to_string(), tool.to_string()), (result, meta));
         self
     }
 
@@ -246,6 +264,12 @@ impl CapabilityClient for FakeCapability {
         if let Some(e) = Self::typed(injected, endpoint) {
             return Err(e);
         }
+        if let Some((r, _)) = self
+            .endpoint_answers
+            .get(&(endpoint.to_string(), tool.to_string()))
+        {
+            return Ok(r.clone());
+        }
         self.results
             .get(tool)
             .cloned()
@@ -275,7 +299,13 @@ impl CapabilityClient for FakeCapability {
             .await?;
         Ok(crate::capability::CallOutcome {
             result,
-            meta: self.metas.get(tool).cloned(),
+            meta: match self
+                .endpoint_answers
+                .get(&(endpoint.to_string(), tool.to_string()))
+            {
+                Some((_, m)) => m.clone(),
+                None => self.metas.get(tool).cloned(),
+            },
         })
     }
 

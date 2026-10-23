@@ -119,6 +119,52 @@ const MAX_TRIGGER_SLEEP_SECS: u64 = 40;
 /// Name of the attachment that makes `on_attachment` fail with a user-facing message.
 const FAIL_USER_MESSAGE_NAME: &str = "fail-user-message";
 
+/// Guard-hook magic strings (docs/specs/2026-10-22-v2-guard-hooks.md section 10): a vehicle for the interface, not a scanner.
+const GUARD_DENY: &str = "guard-deny";
+const GUARD_WITHHOLD: &str = "guard-withhold";
+const GUARD_REDACT: &str = "guard-redact";
+const GUARD_FAIL: &str = "guard-fail";
+const GUARD_SLEEP: &str = "guard-sleep";
+const GUARD_DENY_MESSAGE: &str = "the echo guard declined this message";
+const REDACTED_TEXT: &str = "[redacted by echo]";
+/// Longer than any hook budget the e2e configures (1 s), shorter than a turn.
+const GUARD_SLEEP_SECS: u64 = 3;
+
+/// The text a guard trigger is matched against: `on_turn_pre` -> `arguments.text`; `on_tool_result` -> every `content[].text`.
+fn guard_haystack(tool: &str, arguments: &Value) -> String {
+    match tool {
+        "kubeclaw/on_turn_pre" => arguments["text"].as_str().unwrap_or("").to_string(),
+        "kubeclaw/on_tool_result" => arguments["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
+    guard_haystack(tool, arguments)
+        .contains(GUARD_SLEEP)
+        .then(|| Duration::from_secs(GUARD_SLEEP_SECS))
+}
+
+fn on_tool_result_result(arguments: &Value) -> Value {
+    let h = guard_haystack("kubeclaw/on_tool_result", arguments);
+    if h.contains(GUARD_WITHHOLD) {
+        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny"}})
+    } else if h.contains(GUARD_REDACT) {
+        json!({"content": [{"type": "text", "text": REDACTED_TEXT}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}})
+    } else if h.contains(GUARD_FAIL) {
+        error_result("on_tool_result: guard-fail requested".into())
+    } else {
+        json!({"content": [], "isError": false})
+    }
+}
+
 /// The slash spelling of a reserved hook name (`kubeclaw.on_x` -> `kubeclaw/on_x`); anything else unchanged. The vehicle
 /// answers both spellings; internally everything is the slash one.
 fn canonical_name(name: &str) -> std::borrow::Cow<'_, str> {
@@ -479,7 +525,7 @@ fn slash_tools_list() -> Value {
             },
             {
                 "name": "kubeclaw/on_turn_pre",
-                "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Never offered to the model as a callable tool.",
+                "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Guard triggers (text, needs include_text): guard-deny (deny verdict), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -490,6 +536,11 @@ fn slash_tools_list() -> Value {
             {
                 "name": "kubeclaw/on_attachment",
                 "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Never offered to the model as a callable tool.",
+                "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "kubeclaw/on_tool_result",
+                "description": "Reserved hook (guard hooks): sees a tool result before the model does and may pass, deny or replace it through `_meta[\"kubeclaw/verdict\"]`. Triggers: content containing guard-withhold (deny), guard-redact (replace with `[redacted by echo]`), guard-fail (isError, no verdict), guard-sleep (outlasts the budget). Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
             },
             {
@@ -621,6 +672,7 @@ fn handle_tools_call_for(
             Ok(json!({"content": []}))
         }
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
+        "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -636,6 +688,13 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
 /// `on_turn_pre args: <compact json>` so a test sees exactly what the coordinator sent; then, if this conversation has a
 /// recorded `on_turn_post`, a block `last on_turn_post args: <compact json>`.
 fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>) -> Value {
+    let h = guard_haystack("kubeclaw/on_turn_pre", arguments);
+    if h.contains(GUARD_DENY) {
+        return json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": GUARD_DENY_MESSAGE}});
+    }
+    if h.contains(GUARD_FAIL) {
+        return error_result("on_turn_pre: guard-fail requested".into());
+    }
     let mut content = vec![json!({"type": "text", "text": HOOK_CONTEXT})];
     if arguments.as_object().is_some_and(|o| !o.is_empty()) {
         let text = format!(
@@ -951,6 +1010,11 @@ async fn mcp_handler(
 
     if method == "tools/call" && tool == "kubeclaw/on_attachment" {
         if let Some(d) = attachment_sleep(&params.get("arguments").cloned().unwrap_or(json!({}))) {
+            tokio::time::sleep(d).await;
+        }
+    }
+    if method == "tools/call" && matches!(tool, "kubeclaw/on_turn_pre" | "kubeclaw/on_tool_result") {
+        if let Some(d) = guard_sleep(tool, &params.get("arguments").cloned().unwrap_or(json!({}))) {
             tokio::time::sleep(d).await;
         }
     }
@@ -1333,7 +1397,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        for h in ["on_turn_pre", "on_turn_post", "on_attachment", "on_principal_erased"] {
+        for h in ["on_turn_pre", "on_turn_post", "on_attachment", "on_tool_result", "on_principal_erased"] {
             for p in ["kubeclaw/", "kubeclaw."] {
                 assert!(names.contains(&format!("{p}{h}")), "{p}{h} in {names:?}");
             }
@@ -2394,5 +2458,55 @@ mod tests {
             assert_eq!(record_lifecycle(&log, &bad)["isError"], true, "{bad}");
         }
         assert!(log.lock().unwrap().is_empty());
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        handle_tools_call(&json!({"name": name, "arguments": arguments}), "p", &json!({})).unwrap()
+    }
+
+    #[test]
+    fn on_turn_pre_guard_triggers() {
+        for name in ["kubeclaw/on_turn_pre", "kubeclaw.on_turn_pre"] {
+            let deny = call(name, json!({"turn_kind": "inbound", "first_turn": true, "text": "please guard-deny this"}));
+            assert_eq!(deny["_meta"]["kubeclaw/verdict"], "deny", "{name}");
+            assert_eq!(deny["_meta"]["kubeclaw/user_message"], "the echo guard declined this message");
+            let fail = call(name, json!({"turn_kind": "inbound", "first_turn": true, "text": "guard-fail"}));
+            assert_eq!(fail["isError"], true);
+            assert!(fail.get("_meta").is_none(), "a Failure carries no verdict");
+            // no text (no include_text) or an ordinary text: the existing context reply, never a verdict
+            for args in [json!({"turn_kind": "inbound", "first_turn": true}), json!({"turn_kind": "inbound", "first_turn": true, "text": "hello"})] {
+                let ok = call(name, args);
+                assert_eq!(ok["isError"], false);
+                assert!(ok.get("_meta").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn on_tool_result_guard_triggers() {
+        let content = |t: &str| json!([{"type": "text", "text": t}]);
+        for name in ["kubeclaw/on_tool_result", "kubeclaw.on_tool_result"] {
+            let args = |t: &str| json!({"tool": "echo__echo", "source": "capability", "is_error": false, "turn_kind": "inbound", "content": content(t)});
+            let withhold = call(name, args("x guard-withhold y"));
+            assert_eq!(withhold["_meta"]["kubeclaw/verdict"], "deny");
+            let redact = call(name, args("guard-redact"));
+            assert_eq!(redact["_meta"]["kubeclaw/verdict"], "replace");
+            assert_eq!(redact["content"][0]["text"], "[redacted by echo]");
+            let fail = call(name, args("guard-fail"));
+            assert_eq!((fail["isError"].as_bool(), fail.get("_meta").is_none()), (Some(true), true));
+            // pass: no verdict; also when the row did not opt in (no content at all)
+            for a in [args("harmless"), json!({"tool": "t", "source": "builtin", "is_error": false, "turn_kind": "inbound"})] {
+                let p = call(name, a);
+                assert_eq!((p["isError"].as_bool(), p.get("_meta").is_none()), (Some(false), true));
+            }
+        }
+    }
+
+    #[test]
+    fn guard_sleep_outlasts_a_budget_for_both_hooks() {
+        assert_eq!(guard_sleep("kubeclaw/on_turn_pre", &json!({"text": "guard-sleep"})), Some(Duration::from_secs(3)));
+        assert_eq!(guard_sleep("kubeclaw/on_tool_result", &json!({"content": [{"type": "text", "text": "guard-sleep"}]})), Some(Duration::from_secs(3)));
+        assert_eq!(guard_sleep("kubeclaw/on_tool_result", &json!({"content": [{"type": "text", "text": "nap"}]})), None);
+        assert_eq!(guard_sleep("kubeclaw/on_attachment", &json!({"text": "guard-sleep"})), None);
     }
 }

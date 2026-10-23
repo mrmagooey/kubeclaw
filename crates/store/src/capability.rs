@@ -48,6 +48,16 @@ impl CapabilityRow {
     pub fn hook_include_text(&self, hook: crate::hook_names::HookKind) -> bool {
         crate::hook_config::include_text_for(&self.hook_config, hook)
     }
+
+    /// The failure policy of this capability's `kind` hook (`hook_config.on_error` or the kind's default).
+    pub fn hook_on_error(&self, kind: crate::hook_names::HookKind) -> crate::hook_config::OnError {
+        crate::hook_config::on_error_for(&self.hook_config, kind)
+    }
+
+    /// Whether this capability's `on_tool_result` opted in to receiving the raw result content (`include_content`).
+    pub fn hook_include_content(&self, kind: crate::hook_names::HookKind) -> bool {
+        crate::hook_config::include_content_for(&self.hook_config, kind)
+    }
 }
 
 /// (name, endpoint, hooks, user_credentials, uses, identity_claims, hook_config, approval_tools)

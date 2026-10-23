@@ -808,6 +808,18 @@ A manifest `hook_config` `include_text: true` on `kubeclaw.on_turn_pre` adds the
 tool output, so treat opting in as letting that capability read what users write and what the assistant answers. Turning it on is logged
 ("admin registry hook include_text widened"). A capability that stores them should handle `on_principal_erased`.
 
+### Guard hooks
+
+A *guard* is a capability that serves `kubeclaw.on_turn_pre` (it may veto the user's message) or `kubeclaw.on_tool_result` (it sees every tool result before the model and may withhold or replace it); the author guide section 5n-1 has the contract.
+
+- **Scope and binding.** A guard runs only for principals that hold `invoke capability:<name>` (plus the channel ceiling): hooks are not outside authorization, so a principal without the grant is not guarded and its text is never sent to the guard. Always bind a guard capability to every principal (a group or wildcard binding); there is no startup warning. Install at most one redacting guard per principal.
+- **Failure policy.** `on_turn_pre` defaults to `on_error: "open"`, `on_tool_result` to `"closed"`: set `on_error` per capability in `hook_config` (a stored value that is neither reads as closed; `on_error` is allowed on those two hooks only, `include_content` on `on_tool_result` only). Enabling `include_content` (the guard receives raw tool results) is logged ("admin registry hook include_content widened").
+- **Audit.** Each non-pass guard writes one `authz_audit` row under the resource `guard:<capability>`.
+- **Background tasks.** Task results are guarded inside the follow-up turn; a timed-out task's core text is not. An infrastructure error in the guard runner (not the guard's own failure) leaves the result pending: it stays pending and is re-guarded on redelivery until the existing `deferred_too_long` path marks it undeliverable. The runner error itself writes no audit rows; a failure after the guard ran but before the result was injected can write them a second time. The guarded pair is persisted and the task marked delivered before the follow-up's `on_turn_pre` runs, so an `on_turn_pre` deny or closed failure on that turn does not withhold or redeliver the result.
+- **Authorization rows.** A guard's `invoke capability:<name>` decision is made once per turn and reused for every tool result in it, so a principal without the grant gets one `capability:<name>` deny row per turn (not one per tool result); these rows are separate from the `guard:<name>` rows.
+- **Keyring.** Without a capability keyring the coordinator runs no hooks at all, so no guards: a configured guard is silently not applied, the same as every capability tool is hidden.
+- **Upgrade.** Register a manifest carrying `kubeclaw.on_tool_result` only after the coordinator upgrade. Behaviour change: a message refused before the model (a guard veto, a fail-closed `on_attachment`, missing audio transcription) is no longer stored.
+
 ### Create a channel instance and its session credential
 
 A channel *type* (`registry put channel`, a manifest) says what an adapter is; a channel *instance* is one deployed

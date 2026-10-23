@@ -215,7 +215,7 @@ fn the_server_guide_exists_and_its_hook_table_matches_the_code() {
     assert_const(const_number("crates/store/src/hook_config.rs", "DEFAULT_BUDGET_SECS"), 10, "DEFAULT_BUDGET_SECS (s)", "docs/capability-server-guide.md section 6");
     assert!(const_decl(HOOKS, "MAX_INLINE_CONTENT_BYTES").contains("8 * 1024 * 1024"), "inline ceiling changed: update server guide section 6");
     let hooks = read_raw(HOOKS);
-    assert!(hooks.contains("fn fails_closed"), "hook failure policy moved: re-check server guide section 6");
+    assert!(hooks.contains("fn row_policy"), "hook failure policy moved: re-check server guide section 6");
     for name in ["kubeclaw/on_attachment", "kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"] {
         assert!(hooks.contains(name), "{name} missing from hooks.rs: update server guide section 6");
     }

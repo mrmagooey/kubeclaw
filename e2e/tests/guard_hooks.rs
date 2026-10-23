@@ -1,0 +1,315 @@
+// e2e/tests/guard_hooks.rs
+//
+// Guard hooks (docs/specs/2026-10-22-v2-guard-hooks.md): capability-echo, registered through the real admin
+// `registry put capability` with both `kubeclaw.on_turn_pre` and `kubeclaw.on_tool_result`, vetoes a message
+// (`guard-deny`), fails (`guard-fail`, `on_error` closed/open), withholds / redacts / times out a tool result
+// (`guard-withhold`, `guard-redact`, `guard-sleep` against a 1 s budget) or passes. Asserts the wire text, what is
+// persisted (a vetoed message leaves no row; a withheld result is never in history) and the `guard:echo` audit rows.
+//
+// The capability is registered as `echo`, so every wire text reads `echo: ...` / `... by echo`. The task-path
+// (`on_tool_result` on a background-task result) is covered by integration tests only; there is no task e2e.
+//
+// Requires a cluster from `cd e2e && ./cluster-up.sh` with the coordinator and capability-echo images rebuilt from this
+// branch, and must run with `--test-threads=1`.
+mod support;
+
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use support::*;
+
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const ADMIN_PASSWORD: &str = "correct-horse-battery-gh-e2e";
+const PRE: &str = "kubeclaw.on_turn_pre";
+const RES: &str = "kubeclaw.on_tool_result";
+const USER: &str = "e2e-user";
+
+fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("kubeclaw-e2e-gh-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .expect("write temp file");
+    path
+}
+
+/// `kubeclaw-admin <args> --token <token>` with `--file <body>`; the temp file is removed afterwards.
+fn admin_put(admin: &AdminSession, args: &[&str], body: &Value) -> Result<()> {
+    let file = temp_file("body", &body.to_string());
+    let mut full: Vec<&str> = args.to_vec();
+    full.extend(["--file", file.to_str().unwrap(), "--token", &admin.token]);
+    let result = run_admin_cli(&admin.binary, &admin.addr, &full, None);
+    let _ = std::fs::remove_file(&file);
+    let (ok, _out, stderr) = result?;
+    if !ok {
+        bail!("kubeclaw-admin {args:?} failed: {stderr}");
+    }
+    Ok(())
+}
+
+/// On drop, puts the shared `echo` registration back as it was before this file touched it.
+struct RestoreEcho<'a> {
+    admin: &'a AdminSession,
+    /// `Some(None)` = confirmed absent (delete on drop); `Some(Some(m))` = put `m` back; `None` = the snapshot
+    /// failed, so restore nothing rather than delete a registration that may exist.
+    original: Option<Option<Value>>,
+}
+
+impl<'a> RestoreEcho<'a> {
+    fn snapshot(admin: &'a AdminSession) -> Self {
+        let original = match admin.json(&["registry", "get", "capability", "--name", "echo"]) {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("health"); // served, not part of the manifest
+                }
+                Some(Some(v))
+            }
+            // The admin CLI prefixes a 404 with "not found:"; only that proves echo is absent.
+            Err(e) if format!("{e:#}").contains("not found:") => Some(None),
+            Err(e) => {
+                eprintln!("RestoreEcho: snapshot of echo's registration failed, it will not be restored: {e:#}");
+                None
+            }
+        };
+        RestoreEcho { admin, original }
+    }
+}
+
+impl Drop for RestoreEcho<'_> {
+    fn drop(&mut self) {
+        let result = match &self.original {
+            None => return,
+            Some(Some(m)) => admin_put(self.admin, &["registry", "put", "capability"], m),
+            Some(None) => run_admin_cli(
+                &self.admin.binary,
+                &self.admin.addr,
+                &["registry", "delete", "capability", "--name", "echo", "--token", &self.admin.token],
+                None,
+            )
+            .map(|_| ()),
+        };
+        if let Err(e) = result {
+            eprintln!("RestoreEcho: restoring echo's registration failed: {e:#}");
+        }
+    }
+}
+
+fn echo_ready() -> Result<()> {
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
+    }
+    Ok(())
+}
+
+/// The JSON object after echo's `on_turn_pre args: ` prefix in a turn's reply text.
+fn hook_args(reply: &str) -> Value {
+    const PREFIX: &str = "on_turn_pre args: ";
+    let at = reply
+        .find(PREFIX)
+        .unwrap_or_else(|| panic!("no `{PREFIX}` block in the reply, so echo's hook did not run: {reply}"));
+    serde_json::Deserializer::from_str(&reply[at + PREFIX.len()..])
+        .into_iter::<Value>()
+        .next()
+        .unwrap_or_else(|| panic!("no JSON after the prefix: {reply}"))
+        .unwrap_or_else(|e| panic!("unparsable args JSON ({e}): {reply}"))
+}
+
+/// channel-http renders a turn error into the done event's `text` as its Debug form:
+/// `Error { code: "turn_error", message: "<wire text>" }`.
+fn turn_error_text(done: &Value) -> Option<String> {
+    let text = done["text"].as_str()?;
+    if text.contains(r#"code: "turn_error""#) {
+        // Extract the message between `message: "` and the closing `"`
+        const PREFIX: &str = r#"message: ""#;
+        if let Some(start) = text.find(PREFIX) {
+            let start = start + PREFIX.len();
+            if let Some(end) = text[start..].find('"') {
+                return Some(text[start..start + end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn start_adapter(instance: &str, credential: &str) -> Result<(ChannelHttpProcess, PortForward)> {
+    let credential_file = temp_file(&format!("{instance}-credential"), credential);
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &channel_http_binary()?,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        instance,
+        &credential_file,
+    )?;
+    // Kept: channel-http reads the credential file per request, not once at start.
+    Ok((adapter, coord_pf))
+}
+
+/// echo declaring both guard hooks, with the given `hook_config` (a PUT is a full replace).
+fn echo_guard_manifest(hook_config: Value) -> Value {
+    json!({"name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{DIGEST}"), "endpoint": ECHO_ENDPOINT,
+           "credentials": [], "hooks": [PRE, RES], "hook_config": hook_config})
+}
+
+/// Seeds an instance + user (with `grants`), registers echo through the real admin validation path, starts channel-http.
+fn register(admin: &AdminSession, tag: &str, grants: &[&str], cfg: Value) -> Result<(ChannelHttpProcess, PortForward)> {
+    let instance = format!("http-e2e-gh-{tag}");
+    let credential = seed_e2e_fixture_with_capability(&instance, &format!("gh-{tag}-user"), grants, &[("echo", ECHO_ENDPOINT, &[PRE, RES])])?;
+    admin_put(admin, &["registry", "put", "capability"], &echo_guard_manifest(cfg))?;
+    start_adapter(&instance, &credential)
+}
+
+// Guard audit rows are written (awaited) inside the hook run, before the turn proceeds to its reply, so a count read
+// right after the done event is stable (no polling needed).
+fn audit_high_water() -> Result<i64> {
+    psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?.parse().context("max(authz_audit.id)")
+}
+/// Rows after `hw` for resource `guard:echo` with this reason and verdict (verb invoke).
+fn audit_count(hw: i64, reason: &str, verdict: &str) -> Result<i64> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource = 'guard:echo' AND reason = '{reason}' \
+         AND verdict = '{verdict}' AND verb = 'invoke'"
+    ))?.parse().context("audit count")
+}
+fn guard_audit_total(hw: i64) -> Result<i64> {
+    psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource LIKE 'guard:%'"))?.parse().context("audit total")
+}
+fn user_rows(conv: &str) -> Result<i64> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = '{conv}' AND m.role = 'user'"
+    ))?.parse().context("user rows")
+}
+fn rows_containing(conv: &str, role: &str, needle: &str) -> Result<i64> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = '{conv}' AND m.role = '{role}' AND m.content::text LIKE '%{needle}%'"
+    ))?.parse().context("rows containing")
+}
+
+/// A vetoed message is neither stored nor visible to a later turn, and the retry is still the conversation's first turn.
+#[test]
+fn on_turn_pre_guard_vetoes_leaves_no_row_and_the_vetoed_text_never_reaches_a_later_turn() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-veto", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf) = register(&admin, "veto", &["capability:echo"], json!({PRE: {"include_text": true, "budget_secs": 10}}))?;
+    let hw = audit_high_water()?;
+    let conv = unique("gh-conv");
+
+    let done = adapter.say_done(USER, &conv, "hello guard-deny secret", &unique("k"))?;
+    assert_eq!(turn_error_text(&done).as_deref(), Some("echo: the echo guard declined this message"), "{done}");
+    assert_eq!(user_rows(&conv)?, 0, "the vetoed message is not stored");
+    assert_eq!(audit_count(hw, "turn_denied", "deny")?, 1);
+
+    let reply = adapter.say(USER, &conv, "a perfectly fine message", &unique("k"))?;
+    assert_eq!(hook_args(&reply)["first_turn"], json!(true), "nothing was stored, so the retry is the first turn: {reply}");
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+             WHERE c.conversation_ref = '{conv}' AND m.content::text LIKE '%guard-deny%'"
+        ))?,
+        "0",
+        "the vetoed text is nowhere in the history"
+    );
+    Ok(())
+}
+
+/// `guard-fail` is a Failure: `on_error: "closed"` ends the turn, `"open"` lets it through.
+#[test]
+fn on_turn_pre_guard_fail_follows_on_error() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-fail", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf) = register(&admin, "fail", &["capability:echo"], json!({PRE: {"include_text": true, "on_error": "closed", "budget_secs": 10}}))?;
+    let hw = audit_high_water()?;
+
+    let conv = unique("gh-closed");
+    let done = adapter.say_done(USER, &conv, "please guard-fail now", &unique("k"))?;
+    assert_eq!(turn_error_text(&done).as_deref(), Some("echo: guard unavailable"), "{done}");
+    assert_eq!(user_rows(&conv)?, 0);
+    assert_eq!(audit_count(hw, "turn_guard_failed", "deny")?, 1);
+
+    admin_put(&admin, &["registry", "put", "capability"], &echo_guard_manifest(json!({PRE: {"include_text": true, "on_error": "open", "budget_secs": 10}})))?;
+    let conv = unique("gh-open");
+    let hw2 = audit_high_water()?;
+    let done = adapter.say_done(USER, &conv, "please guard-fail now", &unique("k"))?;
+    assert!(turn_error_text(&done).is_none(), "an open guard that malfunctions lets the turn proceed: {done}");
+    assert_eq!(user_rows(&conv)?, 1, "and the row is persisted as before");
+    assert_eq!(guard_audit_total(hw2)?, 0, "an open Failure writes no audit row");
+    Ok(())
+}
+
+/// withhold / redact / sleep (default closed, 1 s budget) / pass, each through a real `echo__echo` tool call.
+#[test]
+fn on_tool_result_guard_withholds_redacts_fails_closed_and_passes() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-result", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf) = register(&admin, "result", &["capability:echo"], json!({RES: {"include_content": true, "budget_secs": 10}}))?;
+    let call = |t: &str| format!("CALL_TOOL:echo__echo:{{\"text\":\"{t}\"}}");
+
+    let (conv, hw) = (unique("gh-w"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-withhold"), &unique("k"))?;
+    assert!(out.contains("tool result withheld by echo"), "the turn completes and the model saw the fixed text: {out}");
+    assert_eq!(rows_containing(&conv, "tool", "guard-withhold")?, 0, "history holds the fixed text, not the result");
+    assert_eq!(audit_count(hw, "result_denied", "deny")?, 1);
+
+    let (conv, hw) = (unique("gh-r"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-redact"), &unique("k"))?;
+    assert!(out.contains("[redacted by echo]"), "{out}");
+    assert_eq!(rows_containing(&conv, "tool", "[redacted by echo]")?, 1);
+    assert_eq!(rows_containing(&conv, "tool", "guard-redact")?, 0);
+    assert_eq!(audit_count(hw, "result_replaced", "allow")?, 1);
+
+    // guard-fail: a closed Failure (isError, no verdict)
+    let (conv, hw) = (unique("gh-f"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-fail"), &unique("k"))?;
+    assert!(out.contains("tool result withheld: guard echo unavailable"), "{out}");
+    assert_eq!(audit_count(hw, "result_guard_failed", "deny")?, 1);
+
+    // positive control: the guard is live, it just has nothing to say
+    let (conv, hw) = (unique("gh-p"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("plain words"), &unique("k"))?;
+    assert!(out.contains("plain words (verified principal"), "{out}");
+    assert_eq!(guard_audit_total(hw)?, 0, "pass writes nothing");
+
+    // Only the timeout case (last) gets the 1 s budget (the store minimum); echo sleeps 3 s.
+    admin_put(
+        &admin,
+        &["registry", "put", "capability"],
+        &echo_guard_manifest(json!({RES: {"include_content": true, "budget_secs": 1}})),
+    )?;
+    let (conv, hw) = (unique("gh-s"), audit_high_water()?);
+    let out = adapter.say(USER, &conv, &call("guard-sleep"), &unique("k"))?;
+    assert!(out.contains("tool result withheld: guard echo unavailable"), "{out}");
+    assert_eq!(audit_count(hw, "result_guard_failed", "deny")?, 1);
+    Ok(())
+}
+
+/// A principal without `invoke capability:echo` is not guarded, even though echo declares the hooks.
+#[test]
+fn a_principal_without_the_grant_is_not_guarded() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = admin_session("gh-admin-ungranted", ADMIN_PASSWORD)?;
+    let _restore = RestoreEcho::snapshot(&admin);
+    let (adapter, _pf) = register(&admin, "ungranted", &[], json!({PRE: {"include_text": true, "budget_secs": 10}}))?;
+    let hw = audit_high_water()?;
+    let conv = unique("gh-ung");
+    let done = adapter.say_done(USER, &conv, "guard-deny please", &unique("k"))?;
+    assert!(turn_error_text(&done).is_none(), "no grant, no guard: {done}");
+    assert_eq!(user_rows(&conv)?, 1);
+    assert_eq!(guard_audit_total(hw)?, 0);
+    Ok(())
+}

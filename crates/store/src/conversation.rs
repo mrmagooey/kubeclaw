@@ -386,22 +386,14 @@ pub async fn set_owner(pool: &PgPool, id: uuid::Uuid, owner: uuid::Uuid, actor: 
     Ok(SetOwner::Set)
 }
 
-/// Whether `message_id` is the conversation's first message (no earlier row exists). Reads `message` directly:
-/// compaction keeps rows, so a summary never makes a later turn look first.
-pub async fn is_first_message(
-    pool: &PgPool,
-    conversation: ConversationId,
-    message_id: i64,
-) -> anyhow::Result<bool> {
-    let first: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1 AND id < $2)",
-    )
-    .bind(conversation.0)
-    .bind(message_id)
-    .fetch_one(pool)
-    .await
-    .context("checking whether the message is the conversation's first")?;
-    Ok(first)
+/// Whether `conversation` holds no message row yet: the pre-insert form of "this is the first turn" (guard-hooks spec 7.2).
+pub async fn has_no_messages(pool: &PgPool, conversation: ConversationId) -> anyhow::Result<bool> {
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1)")
+        .bind(conversation.0)
+        .fetch_one(pool)
+        .await
+        .context("checking whether the conversation has no messages")?;
+    Ok(empty)
 }
 
 /// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.

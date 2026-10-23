@@ -18,6 +18,22 @@ pub const MAX_BUDGET_SECS: i64 = 30;
 /// Most MIME entries one `hook_config` may list (before deduplication).
 pub const MAX_MIME_ENTRIES: usize = 16;
 
+/// What a guard hook does when it malfunctions (spec 3.4). Never decides a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnError {
+    Open,
+    Closed,
+}
+
+impl OnError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnError::Open => "open",
+            OnError::Closed => "closed",
+        }
+    }
+}
+
 /// One hook's settings. All members optional; an empty object is the same as no entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +45,12 @@ pub struct HookConfig {
     /// `on_turn_pre` and `on_turn_post` only: opt in to receiving the turn's text in the hook arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_text: Option<bool>,
+    /// `on_turn_pre` and `on_tool_result` only: `"open"` or `"closed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<String>,
+    /// `on_tool_result` only: opt in to receiving the raw result content in the hook arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_content: Option<bool>,
 }
 
 /// Why a MIME filter entry is refused, or `None` when it is `type/*` or `type/subtype`: lowercase, no whitespace, no
@@ -110,6 +132,33 @@ pub fn hook_config_from_db(
                         tracing::warn!(kind, name, hook = %k, "stored hook_config include_text is not a boolean; read as false")
                     }
                 },
+                // Policy fails toward safe: anything that is not exactly "open"/"closed" reads as "closed". Ignored (with a
+                // warning) on a kind that has no policy to configure.
+                "on_error" => {
+                    if !matches!(
+                        canonical(&k),
+                        Some(HookKind::OnTurnPre | HookKind::OnToolResult)
+                    ) {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config on_error is not allowed on this hook; ignored");
+                    } else if let serde_json::Value::String(s) = &mv {
+                        if s == "open" || s == "closed" {
+                            c.on_error = Some(s.clone());
+                        } else {
+                            tracing::warn!(kind, name, hook = %k, "stored hook_config on_error is not \"open\" or \"closed\"; read as closed");
+                            c.on_error = Some("closed".to_string());
+                        }
+                    } else {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config on_error is not a string; read as closed");
+                        c.on_error = Some("closed".to_string());
+                    }
+                }
+                // Disclosure fails closed, as include_text does.
+                "include_content" => match mv {
+                    serde_json::Value::Bool(b) => c.include_content = Some(b),
+                    _ => {
+                        tracing::warn!(kind, name, hook = %k, "stored hook_config include_content is not a boolean; read as false")
+                    }
+                },
                 _ => {
                     tracing::warn!(kind, name, hook = %k, member = %m, "stored hook_config has an unknown member; ignored")
                 }
@@ -132,7 +181,10 @@ pub fn entry_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Optio
 pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Duration {
     let turn = matches!(
         kind,
-        HookKind::OnTurnPre | HookKind::OnTurnPost | HookKind::OnAttachment
+        HookKind::OnTurnPre
+            | HookKind::OnTurnPost
+            | HookKind::OnAttachment
+            | HookKind::OnToolResult
     );
     let secs = entry_for(config, kind)
         .filter(|_| turn) // lifecycle hooks have no budget; a seeded value is ignored
@@ -148,6 +200,30 @@ pub fn budget_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> Dura
 pub fn include_text_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
     matches!(kind, HookKind::OnTurnPre | HookKind::OnTurnPost)
         && entry_for(config, kind).and_then(|c| c.include_text) == Some(true)
+}
+
+/// The failure policy of `kind`'s hook (spec 3.4). `on_attachment` is fixed closed and `on_turn_post` / lifecycle hooks fixed
+/// open (a seeded value is ignored); `on_turn_pre` defaults open and `on_tool_result` closed. A configured value that is not
+/// exactly "open" reads as closed.
+pub fn on_error_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> OnError {
+    let default = match kind {
+        HookKind::OnToolResult | HookKind::OnAttachment => OnError::Closed,
+        _ => OnError::Open,
+    };
+    if !matches!(kind, HookKind::OnTurnPre | HookKind::OnToolResult) {
+        return default;
+    }
+    match entry_for(config, kind).and_then(|c| c.on_error.as_deref()) {
+        None => default,
+        Some("open") => OnError::Open,
+        Some(_) => OnError::Closed,
+    }
+}
+
+/// Whether `on_tool_result` opted in to receiving the raw result content: only that kind, only an explicit `true`.
+pub fn include_content_for(config: &BTreeMap<String, HookConfig>, kind: HookKind) -> bool {
+    kind == HookKind::OnToolResult
+        && entry_for(config, kind).and_then(|c| c.include_content) == Some(true)
 }
 
 /// The MIME filter: valid entries only, deduplicated in first-seen order, at most `MAX_MIME_ENTRIES` examined. `None` when
@@ -354,5 +430,111 @@ mod tests {
         assert_eq!(mime_filter_for(&c, HookKind::OnPrincipalErased), None);
         assert_eq!(mime_filter_for(&c, HookKind::OnTurnPre), None);
         assert!(mime_filter_for(&c, HookKind::OnAttachment).is_some());
+    }
+
+    #[test]
+    fn on_error_defaults_per_kind_and_is_honoured_only_where_allowed() {
+        let c = cfg(json!({}));
+        assert_eq!(on_error_for(&c, HookKind::OnTurnPre), OnError::Open);
+        assert_eq!(on_error_for(&c, HookKind::OnToolResult), OnError::Closed);
+        assert_eq!(on_error_for(&c, HookKind::OnAttachment), OnError::Closed);
+        assert_eq!(on_error_for(&c, HookKind::OnTurnPost), OnError::Open);
+        let c = cfg(json!({
+            "kubeclaw.on_turn_pre": {"on_error": "closed"},
+            "kubeclaw/on_tool_result": {"on_error": "open"},
+        }));
+        assert_eq!(on_error_for(&c, HookKind::OnTurnPre), OnError::Closed);
+        assert_eq!(on_error_for(&c, HookKind::OnToolResult), OnError::Open);
+        // Stored on a kind that does not allow it: ignored (attachment stays closed, post stays open).
+        let c = cfg(json!({
+            "kubeclaw.on_attachment": {"on_error": "open"},
+            "kubeclaw.on_turn_post": {"on_error": "closed"},
+            "kubeclaw.on_principal_erased": {"on_error": "closed"},
+        }));
+        assert_eq!(on_error_for(&c, HookKind::OnAttachment), OnError::Closed);
+        assert_eq!(on_error_for(&c, HookKind::OnTurnPost), OnError::Open);
+        assert_eq!(on_error_for(&c, HookKind::OnPrincipalErased), OnError::Open);
+    }
+
+    #[test]
+    fn a_malformed_stored_on_error_reads_closed_never_an_error() {
+        for bad in [
+            json!("close"),
+            json!("OPEN"),
+            json!(1),
+            json!(null),
+            json!(true),
+            json!({}),
+            json!([]),
+        ] {
+            let c = cfg(json!({
+                "kubeclaw.on_turn_pre": {"on_error": bad.clone()},
+                "kubeclaw.on_tool_result": {"on_error": bad.clone()},
+            }));
+            assert_eq!(
+                on_error_for(&c, HookKind::OnTurnPre),
+                OnError::Closed,
+                "{bad}"
+            );
+            assert_eq!(
+                on_error_for(&c, HookKind::OnToolResult),
+                OnError::Closed,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn include_content_is_on_only_for_an_explicit_true_on_tool_result() {
+        for spelling in ["kubeclaw.on_tool_result", "kubeclaw/on_tool_result"] {
+            let on = cfg(json!({ spelling: {"include_content": true} }));
+            assert!(include_content_for(&on, HookKind::OnToolResult));
+            let off = cfg(json!({ spelling: {"include_content": false} }));
+            assert!(!include_content_for(&off, HookKind::OnToolResult));
+            // disclosure fails closed on a non-boolean
+            let bad = cfg(json!({ spelling: {"include_content": "yes"} }));
+            assert!(!include_content_for(&bad, HookKind::OnToolResult));
+        }
+        assert!(!include_content_for(
+            &cfg(json!({})),
+            HookKind::OnToolResult
+        ));
+        let c = cfg(json!({
+            "kubeclaw.on_turn_pre": {"include_content": true},
+            "kubeclaw.on_tool_result": {"include_content": true},
+        }));
+        assert!(!include_content_for(&c, HookKind::OnTurnPre));
+        assert!(!include_content_for(&c, HookKind::OnTurnPost));
+    }
+
+    #[test]
+    fn budget_applies_to_on_tool_result() {
+        assert_eq!(
+            budget_for(&cfg(json!({})), HookKind::OnToolResult),
+            Duration::from_secs(10)
+        );
+        let c = cfg(json!({"kubeclaw.on_tool_result": {"budget_secs": 45}}));
+        assert_eq!(
+            budget_for(&c, HookKind::OnToolResult),
+            Duration::from_secs(30)
+        );
+        let c = cfg(json!({"kubeclaw/on_tool_result": {"budget_secs": 4}}));
+        assert_eq!(
+            budget_for(&c, HookKind::OnToolResult),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn hook_config_members_deserialize_and_unknown_ones_are_refused() {
+        let c: HookConfig =
+            serde_json::from_value(json!({"on_error": "closed", "include_content": true})).unwrap();
+        assert_eq!(c.on_error.as_deref(), Some("closed"));
+        assert_eq!(c.include_content, Some(true));
+        assert!(serde_json::from_value::<HookConfig>(json!({"on_err": "closed"})).is_err());
+        assert_eq!(
+            serde_json::to_value(HookConfig::default()).unwrap(),
+            json!({})
+        );
     }
 }
