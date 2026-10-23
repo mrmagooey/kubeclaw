@@ -38,7 +38,7 @@ impl CapabilityRow {
     }
 
     /// The MIME filter of this capability's `kind` hook (only `on_attachment` honours one): the valid entries,
-    /// deduplicated; `None` = no filter (every attachment), which is also the answer when no entry is valid.
+    /// deduplicated; `None` = no filter (images and audio only; a document needs an explicit entry), which is also the answer when no entry is valid.
     pub fn hook_mime_filter(&self, kind: crate::hook_names::HookKind) -> Option<Vec<String>> {
         crate::hook_config::mime_filter_for(&self.hook_config, kind)
     }

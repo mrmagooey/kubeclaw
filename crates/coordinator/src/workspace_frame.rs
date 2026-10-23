@@ -220,6 +220,18 @@ pub fn extension_for_mime(mime: &str) -> String {
         "image/jpeg" => "jpg".to_string(),
         "image/gif" => "gif".to_string(),
         "image/webp" => "webp".to_string(),
+        "application/pdf" => "pdf".to_string(),
+        "text/plain" => "txt".to_string(),
+        "text/markdown" => "md".to_string(),
+        "text/csv" => "csv".to_string(),
+        "application/json" => "json".to_string(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            "docx".to_string()
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx".to_string(),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            "pptx".to_string()
+        }
         _ => {
             let sub = mime.split('/').nth(1).unwrap_or("");
             let sanitized: String = sub
@@ -457,6 +469,31 @@ mod tests {
         assert_eq!(extension_for_mime("image/jpeg"), "jpg");
         assert_eq!(extension_for_mime("image/gif"), "gif");
         assert_eq!(extension_for_mime("image/webp"), "webp");
+    }
+
+    #[test]
+    fn extension_for_mime_maps_the_admitted_document_types() {
+        for (mime, ext) in [
+            ("application/pdf", "pdf"),
+            ("text/plain", "txt"),
+            ("text/markdown", "md"),
+            ("text/csv", "csv"),
+            ("application/json", "json"),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "xlsx",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "pptx",
+            ),
+        ] {
+            assert_eq!(extension_for_mime(mime), ext, "{mime}");
+        }
     }
 
     #[test]

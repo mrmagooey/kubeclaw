@@ -69,7 +69,7 @@ pub fn mime_entry_error(entry: &str) -> Option<&'static str> {
         return Some("is not lowercase");
     }
     if entry == "*/*" {
-        return Some("is '*/*' (omit `mime` to match every attachment)");
+        return Some("is '*/*' (omit `mime` for images and audio only; list `application/*`, `text/*` or exact types to receive documents)");
     }
     let mut parts = entry.split('/');
     match (parts.next(), parts.next(), parts.next()) {

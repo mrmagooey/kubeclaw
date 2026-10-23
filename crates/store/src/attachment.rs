@@ -312,8 +312,10 @@ pub async fn store_outbound_attachments(
         .fetch_one(&mut *tx)
         .await?;
         // A deduped row keeps its stored mime, which may be outside the
-        // outbound allowlist (e.g. an earlier inbound upload); the ref must
-        // not advertise a mime GET would not serve (it falls back the same way).
+        // outbound allowlist (e.g. an earlier inbound upload). GET echoes every
+        // admitted inbound type (the eight documents included), but the
+        // outbound ref stays conservative: anything outside ALLOWED_MIME is
+        // advertised as application/octet-stream.
         let mime = if ALLOWED_MIME.contains(&mime.as_str()) {
             mime
         } else {

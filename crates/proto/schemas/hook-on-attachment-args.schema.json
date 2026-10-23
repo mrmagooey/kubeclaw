@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "HookOnAttachmentArguments",
-  "description": "The `arguments` of a tools/call to kubeclaw.on_attachment (or kubeclaw/on_attachment). additionalProperties is false at both levels: this is the exact object the coordinator builds, so a stray key is drift to catch, not an extension point. Capabilities must ignore keys they do not know, so adding a field later stays additive.",
+  "description": "The `arguments` of a tools/call to kubeclaw.on_attachment (or kubeclaw/on_attachment). additionalProperties is false at both levels: this is the exact object the coordinator builds, so a stray key is drift to catch, not an extension point. A \"document\" block always carries an application/* or text/* MIME type. Capabilities must ignore keys they do not know, so adding a field later stays additive.",
   "type": "object",
   "required": ["attachments"],
   "additionalProperties": false,
@@ -14,7 +14,7 @@
         "required": ["type", "data", "mimeType", "index", "sha256", "size"],
         "additionalProperties": false,
         "properties": {
-          "type": { "enum": ["image", "audio"] },
+          "type": { "enum": ["image", "audio", "document"] },
           "data": { "type": "string" },
           "mimeType": { "type": "string", "minLength": 1 },
           "index": { "type": "integer", "minimum": 0 },
@@ -26,7 +26,9 @@
           { "if": { "properties": { "type": { "const": "image" } } },
             "then": { "properties": { "mimeType": { "pattern": "^image/" } } } },
           { "if": { "properties": { "type": { "const": "audio" } } },
-            "then": { "properties": { "mimeType": { "pattern": "^audio/" } } } }
+            "then": { "properties": { "mimeType": { "pattern": "^audio/" } } } },
+          { "if": { "properties": { "type": { "const": "document" } } },
+            "then": { "properties": { "mimeType": { "pattern": "^(application|text)/" } } } }
         ]
       }
     }

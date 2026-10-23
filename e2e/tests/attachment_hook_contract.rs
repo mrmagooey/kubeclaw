@@ -6,6 +6,8 @@
 //   and its `index` in the original list (so the image at index 0 leaves a gap).
 // - an attachment named `fail-user-message` makes echo return `isError` with
 //   `_meta["kubeclaw/user_message"]`; the channel's error text is `echo: <message>` (the label is the REGISTERED capability name, not the deployment's).
+// - inbound documents (docs/specs/2026-10-22-v2-inbound-documents.md): a PDF reaches echo as a `document` block when its
+//   `hook_config` mime filter names `application/pdf`, and is refused with the static `turn_error` when echo has no filter.
 // The gateway `/mcp` refusal of the dotted hook name lives next to the existing slash case in
 // tests/capability_composition.rs (it needs that file's broker/summarise helpers).
 //
@@ -253,6 +255,72 @@ fn a_failing_hook_with_a_user_message_surfaces_it_to_the_channel_labelled_with_t
                 r#"message: "echo: the echo capability refused this attachment on request""#
             ),
         "the hook's user message must reach the channel as `echo: <message>`, got: {text}"
+    );
+    Ok(())
+}
+
+/// A tiny stand-in for a PDF: the platform never inspects the bytes (spec 8), only the declared type matters.
+const PDF_BYTES: &[u8] = b"%PDF-1.7 pretend report body";
+
+/// G5a (inbound documents spec 4-6): echo declared with the dotted hook and a `hook_config` mime filter naming `application/pdf`
+/// is sent the PDF as a `document` block, keeps its name and original index, and its text covers the document so the turn
+/// completes with the echoed proof in the reply.
+#[test]
+fn a_pdf_reaches_a_hook_whose_filter_names_it_and_its_text_covers_the_document() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = Admin::start("docpos")?;
+    let _restore = RestoreEcho(&admin);
+    let text = send_with(
+        "hook-docpos",
+        json!([{"mime": "application/pdf", "data_base64": b64(PDF_BYTES), "name": "report.pdf"}]),
+        || {
+            admin.put_echo(
+                json!(["kubeclaw.on_attachment"]),
+                Some(json!({"kubeclaw.on_attachment": {"mime": ["application/pdf"]}})),
+            )
+        },
+    )?;
+    assert!(
+        text.contains(&format!("echo attachment application/pdf {}", PDF_BYTES.len())),
+        "echo must be sent the PDF and its proof spliced into the reply, got: {text}"
+    );
+    assert!(
+        text.contains("[0] name=report.pdf mimeType=application/pdf"),
+        "the document block keeps its name and index, got: {text}"
+    );
+    Ok(())
+}
+
+/// The opt-in negative and the refusal in one: echo is registered and granted but its manifest has NO `mime` filter, which means
+/// images and audio only, so it is never sent the PDF and no capability covers it. The channel gets the static refusal as a
+/// `turn_error` (channel-http renders it into the done event's `text` as `Error { code: "turn_error", message: "..." }`; there
+/// is no `error` field). The positive test above is the control: the same PDF succeeds once a filter names it.
+#[test]
+fn a_pdf_with_only_an_absent_filter_hook_is_refused_with_the_static_text() -> Result<()> {
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = Admin::start("docneg")?;
+    let _restore = RestoreEcho(&admin);
+    let text = send_with(
+        "hook-docneg",
+        json!([{"mime": "application/pdf", "data_base64": b64(PDF_BYTES), "name": "report.pdf"}]),
+        || admin.put_echo(json!(["kubeclaw/on_attachment"]), None),
+    )?;
+    assert!(
+        text.contains(r#"code: "turn_error""#)
+            && text.contains(
+                r#"message: "document attachments need a capability whose on_attachment mime filter covers them; none is enabled""#
+            ),
+        "the static document refusal must reach the channel as a turn_error, got: {text}"
+    );
+    assert!(
+        !text.contains("echo attachment"),
+        "echo must not have been sent the document, got: {text}"
+    );
+    assert!(
+        !text.contains("report.pdf"),
+        "the refusal must not echo the filename, got: {text}"
     );
     Ok(())
 }

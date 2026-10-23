@@ -16,8 +16,8 @@ use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::{
-    run_turn, AttachmentNotOwned, AudioTranscriptionUnavailable, OutboundSink, TurnContext,
-    TurnDeps, TURN_ERROR_MESSAGE,
+    run_turn, AttachmentNotOwned, AudioTranscriptionUnavailable, DocumentExtractionUnavailable,
+    OutboundSink, TurnContext, TurnDeps, TURN_ERROR_MESSAGE,
 };
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
 use kubeclaw_proto::channel::AttachmentRef;
@@ -1945,4 +1945,335 @@ async fn an_inbound_referencing_a_blob_swept_after_one_hour_gets_attachment_not_
         "traced outcome for a swept blob: {ended:?}"
     );
     assert!(llm.requests().is_empty(), "the turn must not reach the LLM");
+}
+
+// ---------- G5a: documents ----------
+
+const DOC_REFUSAL: &str =
+    "document attachments need a capability whose on_attachment mime filter covers them; none is enabled";
+
+/// One on_attachment capability for `run_doc_turn`: `mime_filter` is its `hook_config.mime` (`None` = absent) and `reply` the
+/// text its hook returns (`""` = the empty "not handled" reply).
+struct DocCap {
+    name: &'static str,
+    mime_filter: Option<Vec<&'static str>>,
+    reply: &'static str,
+}
+
+struct DocTurn {
+    /// The error text `send_end` was given (`None` = the turn completed).
+    error: Option<String>,
+    /// (endpoint, arguments) of every hook call.
+    calls: Vec<(String, serde_json::Value)>,
+    llm_requests: usize,
+    /// The last LLM request's messages, serialised (empty when the model was never called).
+    prompt: String,
+    user_rows: i64,
+}
+
+/// Runs one inbound turn carrying one blob per entry of `mimes` against `caps`, each registered with an `on_attachment` hook.
+async fn run_doc_turn(caps: &[DocCap], mimes: &[&str]) -> DocTurn {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    let mut fake = FakeCapability::new(vec![], HashMap::new());
+    for cap in caps {
+        let endpoint = format!("http://{}.test/mcp", cap.name);
+        seed_capability(&pool, cap.name, &endpoint, &["kubeclaw/on_attachment"]).await;
+        if let Some(f) = &cap.mime_filter {
+            sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = $2")
+                .bind(serde_json::json!({"kubeclaw/on_attachment": {"mime": f}}))
+                .bind(cap.name)
+                .execute(&pool)
+                .await
+                .expect("set hook_config");
+        }
+        grant(
+            &pool,
+            &principal,
+            "chan-a",
+            &format!("capability:{}", cap.name),
+        )
+        .await;
+        let content = if cap.reply.is_empty() {
+            serde_json::json!([])
+        } else {
+            serde_json::json!([{"type": "text", "text": cap.reply}])
+        };
+        fake = fake.with_endpoint_answer(
+            &endpoint,
+            "kubeclaw/on_attachment",
+            CallResult {
+                content,
+                is_error: false,
+            },
+            None,
+        );
+    }
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let mut refs = Vec::new();
+    for (i, mime) in mimes.iter().enumerate() {
+        let sha = format!("{:064x}", i + 1);
+        kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, mime, 3, b"abc")
+            .await
+            .unwrap();
+        refs.push(attachment_ref(&sha, mime, 3));
+    }
+    let fake = Arc::new(fake);
+    let llm = Arc::new(FakeLlm::scripted(vec![text_reply("ok")]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = test_deps(
+        pool.clone(),
+        llm.clone(),
+        fake.clone() as Arc<dyn kubeclaw_coordinator::CapabilityClient>,
+        Some(KeyRing::generate("test")),
+        sink.clone(),
+    );
+    run_turn(
+        &deps,
+        test_ctx(conv, principal, "chan-a", "t-1"),
+        Some("look".to_string()),
+        refs,
+    )
+    .await
+    .expect("run_turn delivers a terminal message even on a turn error");
+    let error = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called")
+        .1;
+    let requests = llm.requests();
+    DocTurn {
+        error,
+        calls: fake.arguments(),
+        llm_requests: requests.len(),
+        prompt: requests
+            .last()
+            .map(|r| serde_json::to_string(&r.messages).unwrap())
+            .unwrap_or_default(),
+        user_rows: user_rows(&pool).await,
+    }
+}
+
+fn block_types(args: &serde_json::Value) -> Vec<String> {
+    args["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            format!(
+                "{}:{}",
+                b["type"].as_str().unwrap(),
+                b["mimeType"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pdf_with_a_covering_filtered_hook_reaches_it_as_a_document_block_and_its_text_is_spliced(
+) {
+    let t = run_doc_turn(
+        &[DocCap {
+            name: "extractor",
+            mime_filter: Some(vec!["application/pdf"]),
+            reply: "pdf says: hello",
+        }],
+        &["application/pdf"],
+    )
+    .await;
+    assert_eq!(t.error, None);
+    assert_eq!(t.calls.len(), 1);
+    assert_eq!(block_types(&t.calls[0].1), ["document:application/pdf"]);
+    assert!(t.prompt.contains("pdf says: hello"), "{}", t.prompt);
+    assert_eq!(t.user_rows, 1);
+}
+
+#[tokio::test]
+async fn an_absent_filter_hook_is_not_sent_the_document_and_the_turn_is_refused_with_the_static_text(
+) {
+    // Positive control: the same hook handles an image, so the refusal below is the opt-in rule, not a broken hook.
+    let ok = run_doc_turn(
+        &[DocCap {
+            name: "vision",
+            mime_filter: None,
+            reply: "a caption",
+        }],
+        &["image/png"],
+    )
+    .await;
+    assert_eq!(ok.error, None);
+    assert_eq!(ok.calls.len(), 1);
+
+    let t = run_doc_turn(
+        &[DocCap {
+            name: "vision",
+            mime_filter: None,
+            reply: "a caption",
+        }],
+        &["application/pdf"],
+    )
+    .await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(
+        t.error.as_deref(),
+        Some(DocumentExtractionUnavailable.to_string().as_str())
+    );
+    assert!(
+        t.calls.is_empty(),
+        "a hook with no explicit entry must not be called for a document"
+    );
+    assert_eq!(t.llm_requests, 0, "the model is never reached");
+    assert_eq!(t.user_rows, 0, "a refused message is not persisted");
+}
+
+#[tokio::test]
+async fn a_media_type_filter_does_not_select_a_document() {
+    let t = run_doc_turn(
+        &[DocCap {
+            name: "stt",
+            mime_filter: Some(vec!["audio/*", "image/*"]),
+            reply: "text",
+        }],
+        &["application/pdf"],
+    )
+    .await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert!(t.calls.is_empty());
+}
+
+#[tokio::test]
+async fn a_covering_hook_that_returns_no_text_does_not_cover_the_document() {
+    for reply in ["", "   "] {
+        let t = run_doc_turn(
+            &[DocCap {
+                name: "extractor",
+                mime_filter: Some(vec!["application/*"]),
+                reply,
+            }],
+            &["application/pdf"],
+        )
+        .await;
+        assert_eq!(
+            t.calls.len(),
+            1,
+            "the hook did receive the document ({reply:?})"
+        );
+        assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL), "{reply:?}");
+        assert_eq!(t.llm_requests, 0);
+        assert_eq!(t.user_rows, 0);
+    }
+}
+
+#[tokio::test]
+async fn text_and_application_wildcards_route_each_document_to_the_right_hook_only() {
+    let t = run_doc_turn(
+        &[
+            DocCap {
+                name: "a-text",
+                mime_filter: Some(vec!["text/*"]),
+                reply: "from text hook",
+            },
+            DocCap {
+                name: "b-app",
+                mime_filter: Some(vec!["application/*"]),
+                reply: "from app hook",
+            },
+        ],
+        &["text/csv", "application/json", "text/markdown"],
+    )
+    .await;
+    assert_eq!(t.error, None);
+    let by = |ep: &str| {
+        t.calls
+            .iter()
+            .find(|(e, _)| e.contains(ep))
+            .map(|(_, a)| block_types(a))
+            .unwrap()
+    };
+    assert_eq!(
+        by("a-text"),
+        ["document:text/csv", "document:text/markdown"]
+    );
+    assert_eq!(by("b-app"), ["document:application/json"]);
+    // The original positions survive the filtering (index 0 and 2 for the text hook).
+    let text_args = &t
+        .calls
+        .iter()
+        .find(|(e, _)| e.contains("a-text"))
+        .unwrap()
+        .1;
+    assert_eq!(text_args["attachments"][0]["index"], 0);
+    assert_eq!(text_args["attachments"][1]["index"], 2);
+}
+
+#[tokio::test]
+async fn coverage_is_per_kind_audio_hook_does_not_cover_a_document() {
+    // Audio covered, document not: the DOCUMENT error, and the audio hook saw only the audio.
+    let t = run_doc_turn(
+        &[DocCap {
+            name: "stt",
+            mime_filter: Some(vec!["audio/*"]),
+            reply: "transcript",
+        }],
+        &["audio/wav", "application/pdf"],
+    )
+    .await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.calls.len(), 1);
+    assert_eq!(block_types(&t.calls[0].1), ["audio:audio/wav"]);
+    assert_eq!(t.user_rows, 0);
+
+    // Image hook with an absent filter, message with an image and a PDF: the document error.
+    let t = run_doc_turn(
+        &[DocCap {
+            name: "vision",
+            mime_filter: None,
+            reply: "a caption",
+        }],
+        &["image/png", "application/pdf"],
+    )
+    .await;
+    assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.calls.len(), 1, "the absent-filter hook was called");
+    assert_eq!(
+        block_types(&t.calls[0].1),
+        ["image:image/png"],
+        "it received the image and not the document"
+    );
+    assert_eq!(t.llm_requests, 0);
+}
+
+#[tokio::test]
+async fn when_audio_and_documents_are_both_uncovered_the_audio_error_wins() {
+    let t = run_doc_turn(&[], &["audio/wav", "application/pdf"]).await;
+    assert_eq!(
+        t.error.as_deref(),
+        Some(AudioTranscriptionUnavailable.to_string().as_str())
+    );
+    assert_ne!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.user_rows, 0);
+}
+
+#[tokio::test]
+async fn one_capability_covering_both_kinds_lets_the_mixed_message_through() {
+    let t = run_doc_turn(
+        &[DocCap {
+            name: "all-in-one",
+            mime_filter: Some(vec!["audio/*", "application/pdf"]),
+            reply: "got both",
+        }],
+        &["audio/wav", "application/pdf"],
+    )
+    .await;
+    assert_eq!(t.error, None);
+    assert_eq!(t.calls.len(), 1);
+    assert_eq!(
+        block_types(&t.calls[0].1),
+        ["audio:audio/wav", "document:application/pdf"]
+    );
 }

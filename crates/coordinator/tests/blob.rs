@@ -130,7 +130,7 @@ async fn a_disallowed_mime_is_415() {
         .post(format!("{base}/v1/blobs"))
         .header("x-kubeclaw-instance", "chan-mime")
         .header("authorization", "Bearer secret-mime")
-        .header("content-type", "application/pdf")
+        .header("content-type", "application/zip")
         .body(b"whatever".to_vec())
         .send()
         .await
@@ -392,8 +392,7 @@ async fn get_serves_an_unlisted_stored_mime_as_octet_stream_and_keeps_listed_one
         assert_eq!(r.status(), 200);
         got.push(r.headers()["content-type"].to_str().unwrap().to_string());
     }
-    // html: not allowed -> octet-stream; inbound audio/* (upload allow-list) and
-    // the outbound-listed text/plain are kept.
+    // html: not allowed -> octet-stream; inbound audio/* and the outbound-listed text/plain are kept.
     assert_eq!(
         got,
         ["application/octet-stream", "audio/flac", "text/plain"]
@@ -455,11 +454,15 @@ async fn unsupported_and_near_miss_content_types_are_415_and_store_nothing() {
 
     for sent in [
         "image/svg+xml",
-        "application/pdf",
-        "text/plain; charset=utf-8",
+        "application/zip",
+        "application/octet-stream",
+        "text/html",
+        "text/javascript",
+        "application/pdfx",
+        "application/pdf+evil",
+        "text/plainx",
         "image/pngx",
         "image/png+evil",
-        "application/pdf; image/png",
     ] {
         let resp = client
             .post(format!("{base}/v1/blobs"))
@@ -675,4 +678,100 @@ async fn a_present_but_incomplete_or_unparsable_channel_header_is_401_never_a_le
         .await
         .unwrap();
     assert_eq!(mixed.status(), 401);
+}
+
+const EIGHT_DOCUMENTS: [&str; 8] = [
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/json",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+];
+
+/// G5a: each admitted document type uploads (201, normalised mime, no byte inspection) and downloads with the echoed type,
+/// `attachment` disposition and `nosniff`. Bytes that are not the declared format are stored as declared (no sniffing).
+#[tokio::test]
+async fn every_admitted_document_type_uploads_and_downloads_with_safe_headers() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-doc", "secret-doc").await;
+    let base = spawn_blob_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    for (i, mime) in EIGHT_DOCUMENTS.iter().enumerate() {
+        let body = format!("not really a {mime} {i}").into_bytes();
+        let resp = client
+            .post(format!("{base}/v1/blobs"))
+            .header("x-kubeclaw-instance", "chan-doc")
+            .header("authorization", "Bearer secret-doc")
+            .header(
+                "content-type",
+                format!("{}; charset=utf-8", mime.to_uppercase()),
+            )
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED, "upload {mime}");
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["mime"], *mime, "normalised mime for {mime}");
+        let sha = json["sha256"].as_str().unwrap().to_string();
+
+        let got = client
+            .get(format!("{base}/v1/blobs/{sha}"))
+            .header("x-kubeclaw-instance", "chan-doc")
+            .header("authorization", "Bearer secret-doc")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(got.status(), 200, "download {mime}");
+        let h = got.headers().clone();
+        assert_eq!(h["content-type"], *mime);
+        assert_eq!(h["content-disposition"], "attachment");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(got.bytes().await.unwrap().as_ref(), body.as_slice());
+    }
+}
+
+/// G5a positive control for the 415 list above: the active-content types are refused and nothing is stored, while the PDF
+/// next to them is accepted.
+#[tokio::test]
+async fn active_content_types_stay_415_next_to_an_accepted_pdf() {
+    let (pool, _c) = test_pool().await;
+    insert_channel_with_credential(&pool, "chan-act", "secret-act").await;
+    let base = spawn_blob_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+    let post = |ct: &'static str| {
+        client
+            .post(format!("{base}/v1/blobs"))
+            .header("x-kubeclaw-instance", "chan-act")
+            .header("authorization", "Bearer secret-act")
+            .header("content-type", ct)
+            .body(b"%PDF-1.7".to_vec())
+            .send()
+    };
+    for refused in [
+        "text/html",
+        "image/svg+xml",
+        "application/zip",
+        "application/octet-stream",
+        "text/javascript",
+    ] {
+        assert_eq!(
+            post(refused).await.unwrap().status(),
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{refused}"
+        );
+    }
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused upload stores nothing");
+    assert_eq!(
+        post("application/pdf").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
 }

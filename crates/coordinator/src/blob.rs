@@ -38,9 +38,40 @@ const _ATTACHMENT_FITS_INLINE_CEILING: () = {
     );
 };
 
-/// A4: images the LLM can consume inline, plus every audio type (for
-/// `on_attachment`-driven transcription). Anything else is 415.
+/// A4: images the LLM can consume inline.
 const ALLOWED_IMAGE_MIME: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// G5a: the document types an inbound upload admits (spec 3.1). Exact match, no wildcards; content is never checked against the
+/// declared type (as for images and audio). The list is closed: nothing a browser treats as active content is on it.
+pub const ALLOWED_DOCUMENT_MIME: &[&str] = &[
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/json",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+];
+
+/// What an admitted inbound attachment is, for routing it to `on_attachment` hooks (spec 3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Document,
+}
+
+impl AttachmentKind {
+    /// The `type` of the `on_attachment` block for this kind (`hook-on-attachment-args.schema.json`).
+    pub fn hook_type(self) -> &'static str {
+        match self {
+            AttachmentKind::Image => "image",
+            AttachmentKind::Audio => "audio",
+            AttachmentKind::Document => "document",
+        }
+    }
+}
 
 /// #74: a `Content-Type` is a media type plus optional `;`-parameters
 /// (`image/png; charset=binary`), and media types are case-insensitive.
@@ -55,9 +86,22 @@ pub fn normalize_mime(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The single mapping from an ALREADY normalised MIME to its kind, or `None` when inbound uploads do not admit it. Upload
+/// admission, the hook descriptors and the coverage checks all go through it, so no admitted type can be skipped.
+pub fn attachment_kind(mime: &str) -> Option<AttachmentKind> {
+    if ALLOWED_IMAGE_MIME.contains(&mime) {
+        Some(AttachmentKind::Image)
+    } else if mime.starts_with("audio/") {
+        Some(AttachmentKind::Audio)
+    } else if ALLOWED_DOCUMENT_MIME.contains(&mime) {
+        Some(AttachmentKind::Document)
+    } else {
+        None
+    }
+}
+
 pub fn mime_allowed(mime: &str) -> bool {
-    let mime = normalize_mime(mime);
-    ALLOWED_IMAGE_MIME.contains(&mime.as_str()) || mime.starts_with("audio/")
+    attachment_kind(&normalize_mime(mime)).is_some()
 }
 
 /// F1 follow-up (att-f1-brief.md): whole-request timeout for a blob
@@ -401,8 +445,8 @@ async fn fetch_blob(
         CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
     };
     // Defence in depth: only a type either allow-list knows (outbound
-    // `ALLOWED_MIME`, or the inbound upload rule: images + audio/*) is echoed;
-    // anything else is served as opaque bytes.
+    // `ALLOWED_MIME`, or the inbound upload rule: images, audio/* and the eight
+    // documents) is echoed; anything else is served as opaque bytes.
     // Normalised too, so a legacy row stored before upload normalisation
     // (e.g. "IMAGE/PNG") is served as "image/png".
     let stored_mime = normalize_mime(&row.mime);
@@ -643,8 +687,6 @@ mod tests {
         assert!(!mime_allowed("image/png+evil"));
         assert!(!mime_allowed(""));
         assert!(!mime_allowed("; image/png"));
-        assert!(!mime_allowed("application/pdf; image/png"));
-        assert!(!mime_allowed("text/plain; charset=utf-8"));
         // Non-ASCII lookalikes: to_ascii_lowercase must not fold U+212A
         // (Kelvin sign) or U+0131 (dotless i) onto ASCII letters.
         assert!(!mime_allowed("image/png\u{212A}"));
@@ -654,12 +696,100 @@ mod tests {
 
     #[test]
     fn every_other_mime_is_rejected() {
-        assert!(!mime_allowed("application/pdf"));
-        assert!(!mime_allowed("text/plain"));
         assert!(!mime_allowed("video/mp4"));
         // Positive control above (audio/wav) already proves the wildcard
         // itself works; this proves it doesn't over-match a near-miss.
         assert!(!mime_allowed("audiophile/wav"));
+    }
+
+    const EIGHT_DOCUMENTS: [&str; 8] = [
+        "application/pdf",
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+        "application/json",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ];
+
+    #[test]
+    fn the_admitted_document_list_is_exactly_the_eight_types() {
+        let mut got: Vec<&str> = ALLOWED_DOCUMENT_MIME.to_vec();
+        got.sort();
+        let mut want = EIGHT_DOCUMENTS.to_vec();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn every_admitted_mime_maps_to_a_kind_so_none_can_be_skipped() {
+        for m in ALLOWED_IMAGE_MIME {
+            assert_eq!(attachment_kind(m), Some(AttachmentKind::Image), "{m}");
+        }
+        for m in ["audio/wav", "audio/mpeg", "audio/ogg", "audio/flac"] {
+            assert_eq!(attachment_kind(m), Some(AttachmentKind::Audio), "{m}");
+        }
+        for m in EIGHT_DOCUMENTS {
+            assert_eq!(attachment_kind(m), Some(AttachmentKind::Document), "{m}");
+            assert!(mime_allowed(m), "{m}");
+        }
+        // mime_allowed is exactly "the normalised type has a kind".
+        for m in [
+            "IMAGE/PNG",
+            "text/csv; charset=utf-8",
+            " Application/PDF ",
+            "video/mp4",
+            "",
+        ] {
+            assert_eq!(
+                mime_allowed(m),
+                attachment_kind(&normalize_mime(m)).is_some(),
+                "{m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_types_match_the_schema_enum() {
+        assert_eq!(AttachmentKind::Image.hook_type(), "image");
+        assert_eq!(AttachmentKind::Audio.hook_type(), "audio");
+        assert_eq!(AttachmentKind::Document.hook_type(), "document");
+    }
+
+    #[test]
+    fn documents_are_admitted_after_normalisation() {
+        assert!(mime_allowed("text/csv; charset=utf-8"));
+        assert!(mime_allowed("TEXT/Plain"));
+        assert!(mime_allowed(" application/pdf "));
+        assert_eq!(normalize_mime("text/csv; charset=utf-8"), "text/csv");
+        // The parameter is dropped before matching, so this is the PDF type, not a smuggled image.
+        assert!(mime_allowed("application/pdf; image/png"));
+        assert_eq!(
+            attachment_kind("application/pdf"),
+            Some(AttachmentKind::Document)
+        );
+    }
+
+    #[test]
+    fn active_content_and_near_miss_document_types_stay_refused() {
+        for m in [
+            "text/html",
+            "image/svg+xml",
+            "application/zip",
+            "application/octet-stream",
+            "text/javascript",
+            "application/pdfx",
+            "application/pdf+evil",
+            "text/plainx",
+            "text/*",
+            "application/*",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.documentx",
+            "application/vnd.ms-excel",
+        ] {
+            assert!(!mime_allowed(m), "{m}");
+            assert_eq!(attachment_kind(m), None, "{m}");
+        }
     }
 
     #[test]
