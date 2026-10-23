@@ -1,5 +1,5 @@
 use kubeclaw_store::conversation::{
-    append_message, find_tool_use_name, has_no_messages, insert_summary_if_newer, is_first_message, load_context,
+    append_message, find_tool_use_name, has_no_messages, insert_summary_if_newer, load_context,
     load_conversation,
     load_message, load_or_create_conversation, ConversationId, Role,
 };
@@ -439,35 +439,4 @@ async fn has_no_messages_is_true_only_for_a_conversation_with_no_rows() {
     assert!(!has_no_messages(&pool, conv).await.unwrap());
     let other = load_or_create_conversation(&pool, "chan-1", "C-2").await.unwrap();
     assert!(has_no_messages(&pool, other).await.unwrap(), "per conversation");
-}
-
-#[tokio::test]
-async fn is_first_message_is_true_only_for_the_earliest_row_even_after_compaction() {
-    let (pool, _c) = test_pool().await;
-    let (conv, ids) = conv_with(
-        &pool,
-        &[
-            ("user", serde_json::json!("a")),
-            ("assistant", serde_json::json!("b")),
-            ("user", serde_json::json!("c")),
-        ],
-    )
-    .await;
-    assert!(is_first_message(&pool, conv, ids[0]).await.unwrap());
-    assert!(!is_first_message(&pool, conv, ids[1]).await.unwrap());
-    assert!(!is_first_message(&pool, conv, ids[2]).await.unwrap());
-    // A summary does not hide earlier rows: they are kept, so the answer is unchanged.
-    assert!(insert_summary_if_newer(&pool, conv, "S", ids[1], 10, &[])
-        .await
-        .unwrap());
-    assert!(is_first_message(&pool, conv, ids[0]).await.unwrap());
-    assert!(!is_first_message(&pool, conv, ids[2]).await.unwrap());
-    // Scoped to the conversation: another conversation's rows do not count.
-    let other = load_or_create_conversation(&pool, "chan-1", "C-other")
-        .await
-        .unwrap();
-    let o = append_message(&pool, other, "user", &serde_json::json!("x"), None)
-        .await
-        .unwrap();
-    assert!(is_first_message(&pool, other, o).await.unwrap());
 }

@@ -1507,7 +1507,6 @@ async fn persist_user_row(
     }
 }
 
-
 /// The body of a turn (architecture §7 steps 5-10), returning the final
 /// assistant text on success. Every fallible step propagates via `?` --
 /// `run_turn` below is the *only* place that turns an `Err` here into a

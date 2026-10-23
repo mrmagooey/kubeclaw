@@ -396,24 +396,6 @@ pub async fn has_no_messages(pool: &PgPool, conversation: ConversationId) -> any
     Ok(empty)
 }
 
-/// Whether `message_id` is the conversation's first message (no earlier row exists). Reads `message` directly:
-/// compaction keeps rows, so a summary never makes a later turn look first.
-pub async fn is_first_message(
-    pool: &PgPool,
-    conversation: ConversationId,
-    message_id: i64,
-) -> anyhow::Result<bool> {
-    let first: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1 AND id < $2)",
-    )
-    .bind(conversation.0)
-    .bind(message_id)
-    .fetch_one(pool)
-    .await
-    .context("checking whether the message is the conversation's first")?;
-    Ok(first)
-}
-
 /// Appends a row with no inbound sender (assistant, tool, scheduled and injected rows); `append_message_from` adds one.
 ///
 /// See `crate::text`'s module doc for why every one of these binds a
