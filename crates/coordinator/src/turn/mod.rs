@@ -548,7 +548,15 @@ async fn approval_gate(
     let audit = |reason: &'static str| {
         let (pool, via) = (&deps.pool, &via);
         async move {
-            kubeclaw_store::audit::insert_approval_audit(pool, ctx.principal.0, name, reason, Some(&ctx.turn_id.0), via).await
+            kubeclaw_store::audit::insert_approval_audit(
+                pool,
+                ctx.principal.0,
+                name,
+                reason,
+                Some(&ctx.turn_id.0),
+                via,
+            )
+            .await
         }
     };
     // Best-effort audit row plus the one per-decision log line (turn id, tool, reason only).
@@ -578,12 +586,19 @@ async fn approval_gate(
     let key = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
     let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
     let timeout = deps.turn_control.approval_timeout();
-    let Ok((code, rx, _guard, expires_at)) = deps.turn_control.approvals().register(&key, owner, name, timeout) else {
+    let Ok((code, rx, _guard, expires_at)) = deps
+        .turn_control
+        .approvals()
+        .register(&key, owner, name, timeout)
+    else {
         return refuse(Refusal::PromptFailed).await;
     };
     let prompt = approval::render_prompt(name, &canon, &code, expires_at, timeout.as_secs());
     let fresh = uuid::Uuid::new_v4().to_string();
-    let outcome = deps.outbound.send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt).await;
+    let outcome = deps
+        .outbound
+        .send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt)
+        .await;
     if outcome != RouteOutcome::Delivered {
         return refuse(Refusal::PromptFailed).await; // `_guard` drops here: no wait, no entry left
     }
@@ -1715,8 +1730,13 @@ async fn run_turn_body(
         _ => user_message.clone(),
     };
     injected_context.extend(hooks::injected_content(
-        &hooks::run_turn_pre_hooks(deps, ctx, hooks::turn_pre_args(ctx.kind, first_turn), pre_text)
-            .await?,
+        &hooks::run_turn_pre_hooks(
+            deps,
+            ctx,
+            hooks::turn_pre_args(ctx.kind, first_turn),
+            pre_text,
+        )
+        .await?,
     ));
 
     // What this turn prompts with (spec §3/§7): the latest persisted
@@ -1971,6 +1991,15 @@ fn is_refusal(err: &anyhow::Error) -> bool {
     err.downcast_ref::<QuotaExceeded>().is_some()
         || err.downcast_ref::<AnonymousQuotaDenied>().is_some()
         || err.downcast_ref::<PrincipalDisabled>().is_some()
+        || err.downcast_ref::<hooks::GuardDenied>().is_some()
+}
+
+/// A guard ended the turn before the model ran: the vetoed text must not be handed to `on_turn_post` (spec 7.3).
+fn withholds_post_text(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<hooks::GuardDenied>().is_some()
+        || err
+            .downcast_ref::<hooks::HookFailed>()
+            .is_some_and(|h| h.guard)
 }
 
 /// The operator-facing cause of a refusal, for the log only (#151): the wire text stays the generic
@@ -2016,6 +2045,9 @@ fn wire_error_text(err: &anyhow::Error) -> String {
         // #146: a fail-closed hook opted in to a user-visible message. Already sanitised and capped; the wire code
         // stays `turn_error`. Third-party text: adapters must render it as plain text.
         h.wire_text()
+    } else if let Some(d) = err.downcast_ref::<hooks::GuardDenied>() {
+        // A guard's deny: `<capability>: <sanitised message | "message declined">`, same plain-text rule as above.
+        d.wire_text()
     } else if err.downcast_ref::<AnonymousQuotaDenied>().is_some() {
         // fu-11: same distinguishability rule as `QuotaExceeded` above,
         // for the anonymous fail-closed case specifically -- never a
@@ -2214,6 +2246,9 @@ async fn run_turn_inner(
         Ending::Finished(Ok(out)) => Some(out.text.clone()),
         _ => None,
     };
+    // A guard that ended the turn before the model ran also keeps the vetoed text from `on_turn_post` (spec 7.3).
+    let withhold_post = matches!(&ending, Ending::Finished(Err(e)) if withholds_post_text(e));
+    let post_text = if withhold_post { None } else { post_text };
     // typing=false goes out BEFORE the terminal message, on every ending (completed, failed, cancelled, timed out). A panic
     // never reaches here: the guard's Drop sends it while the panic unwinds.
     if let Some(p) = trail.take_presence() {
@@ -2720,6 +2755,32 @@ mod wire_error_tests {
         .into();
         assert_eq!(wire_error_text(&err), "capability-echo: file too big");
         assert!(!is_refusal(&err));
+    }
+
+    #[test]
+    fn guard_denied_reaches_the_wire_is_a_refusal_and_withholds_post_text() {
+        let denied: anyhow::Error =
+            hooks::GuardDenied::new("echo".into(), Some("not today".into())).into();
+        assert_eq!(wire_error_text(&denied), "echo: not today");
+        assert!(is_refusal(&denied));
+        assert_eq!(ending_outcome(&Ending::Finished(Err(denied))).0, "refused");
+        let denied: anyhow::Error = hooks::GuardDenied::new("echo".into(), None).into();
+        assert_eq!(wire_error_text(&denied), "echo: message declined");
+        assert!(withholds_post_text(&denied));
+
+        let failed = || -> anyhow::Error {
+            hooks::HookFailed::guard_unavailable("echo".into(), "timed out".into()).into()
+        };
+        assert_eq!(wire_error_text(&failed()), "echo: guard unavailable");
+        assert!(!is_refusal(&failed()));
+        assert_eq!(ending_outcome(&Ending::Finished(Err(failed()))).0, "failed");
+        assert!(withholds_post_text(&failed()));
+
+        // an on_attachment HookFailed is neither: its on_turn_post text is unchanged
+        let attach: anyhow::Error =
+            hooks::HookFailed::new("echo".into(), "bad audio".into(), "d".into()).into();
+        assert!(!withholds_post_text(&attach));
+        assert!(!withholds_post_text(&anyhow::anyhow!("boom")));
     }
 
     #[test]
@@ -3316,12 +3377,24 @@ mod ending_outcome_tests {
 
     #[test]
     fn every_ending_maps_to_its_post_outcome() {
-        let out = || TurnOutput { text: String::new(), rich: OutboundRich::default() };
+        let out = || TurnOutput {
+            text: String::new(),
+            rich: OutboundRich::default(),
+        };
         let o = |e| ending_outcome(&e).0;
         assert_eq!(o(Ending::Finished(Ok(out()))), "completed");
-        assert_eq!(o(Ending::Finished(Err(QuotaExceeded { retry_after_secs: 1 }.into()))), "refused");
+        assert_eq!(
+            o(Ending::Finished(Err(QuotaExceeded {
+                retry_after_secs: 1
+            }
+            .into()))),
+            "refused"
+        );
         assert_eq!(o(Ending::Finished(Err(anyhow::anyhow!("boom")))), "failed");
-        assert_eq!(o(Ending::Interrupted(Interrupt::Cancelled(None))), "cancelled");
+        assert_eq!(
+            o(Ending::Interrupted(Interrupt::Cancelled(None))),
+            "cancelled"
+        );
         assert_eq!(o(Ending::Interrupted(Interrupt::TimedOut)), "failed");
     }
 }

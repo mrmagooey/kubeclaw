@@ -5,13 +5,15 @@
 //! `on_attachment` fails closed (a silently empty transcription is worse
 //! than an error). Hooks are hidden from the model but NOT outside RBAC.
 
+mod common;
+
 use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::turn::hooks::{
-    injected_content, run_attachment_hooks, run_hooks, AttachmentDescriptor, HookFailed, HookKind,
-    HookOutcome, MAX_INLINE_CONTENT_BYTES,
+    injected_content, run_attachment_hooks, run_hooks, run_turn_post_hooks, run_turn_pre_hooks,
+    AttachmentDescriptor, GuardDenied, HookFailed, HookKind, HookOutcome, MAX_INLINE_CONTENT_BYTES,
 };
 use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
@@ -1134,9 +1136,14 @@ mod turn_pre_args {
         );
         // And with no user message at all (the real follow-up shape).
         let deps2 = deps_for(&pool, fake.clone(), 1);
-        run_turn(&deps2, ctx(conv, p, TurnKind::TaskResult, 2), None, Vec::new())
-            .await
-            .expect("run_turn");
+        run_turn(
+            &deps2,
+            ctx(conv, p, TurnKind::TaskResult, 2),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("run_turn");
         assert_eq!(
             args_of(&fake, "http://rag.test/mcp")[1],
             json!({"turn_kind": "task_result", "first_turn": false})
@@ -1445,4 +1452,392 @@ mod turn_post_args {
             "a WARN names the capability: {text}"
         );
     }
+}
+
+// ---- guard hooks (spec 3.3-3.4, 5, 8): on_turn_pre verdicts, per-row policy, audit ----
+
+fn answer(content: serde_json::Value, is_error: bool) -> CallResult {
+    CallResult { content, is_error }
+}
+
+async fn guard_audit_rows(
+    pool: &PgPool,
+) -> Vec<(
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+)> {
+    sqlx::query_as("SELECT resource, verb, verdict, reason, turn_id, via FROM authz_audit WHERE resource LIKE 'guard:%' ORDER BY id")
+        .fetch_all(pool).await.unwrap()
+}
+
+/// Seeds `guard_a`/`guard_b`-style capabilities that all declare `kubeclaw.on_turn_pre`, granted to alice on chan-g.
+async fn pre_world(names: &[&str]) -> (PgPool, kubeclaw_test_support::Guard, TurnContext) {
+    let (pool, g) = test_pool().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-g").await;
+    for n in names {
+        seed_capability(
+            &pool,
+            n,
+            &format!("http://{n}.test/mcp"),
+            &["kubeclaw.on_turn_pre"],
+        )
+        .await;
+        grant(&pool, &alice, "chan-g", &format!("capability:{n}")).await;
+    }
+    let conv = load_or_create_conversation(&pool, "chan-g", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, alice, "chan-g");
+    (pool, g, ctx)
+}
+
+// Tests (each states its mutation target in a comment as the file's other tests do).
+#[tokio::test]
+async fn on_turn_pre_deny_is_honoured_under_both_policies_and_audited() {
+    for policy in ["open", "closed"] {
+        let (pool, _g, ctx) = pre_world(&["ga"]).await;
+        set_hook_config(
+            &pool,
+            "ga",
+            json!({"kubeclaw.on_turn_pre": {"on_error": policy}}),
+        )
+        .await;
+        let fake = Arc::new(FakeCapability::new(vec![], HashMap::from([("kubeclaw.on_turn_pre".to_string(), answer(json!([]), true))]))
+            .with_meta("kubeclaw.on_turn_pre", json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": "  not\u{202e} today "})));
+        let deps = test_deps(pool.clone(), fake, KeyRing::generate("t"));
+        let err = run_turn_pre_hooks(
+            &deps,
+            &ctx,
+            json!({"turn_kind": "inbound", "first_turn": true}),
+            Some("hi".into()),
+        )
+        .await
+        .unwrap_err();
+        let denied = err
+            .downcast_ref::<GuardDenied>()
+            .unwrap_or_else(|| panic!("{policy}: {err:?}"));
+        assert_eq!(denied.wire_text(), "ga: not today", "{policy}");
+        let rows = guard_audit_rows(&pool).await;
+        assert_eq!(
+            rows,
+            vec![(
+                "guard:ga".into(),
+                "invoke".into(),
+                "deny".into(),
+                "turn_denied".into(),
+                Some("t-1".into()),
+                Some("channel:chan-g".into())
+            )],
+            "{policy}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn on_turn_pre_closed_failure_ends_the_turn_open_failure_continues_and_replace_is_a_failure()
+{
+    // erroring capability = transport error
+    for (cfg, replace, expect_err) in [
+        (
+            json!({"kubeclaw.on_turn_pre": {"on_error": "closed"}}),
+            false,
+            true,
+        ),
+        (json!({}), false, false), // default open
+        (
+            json!({"kubeclaw.on_turn_pre": {"on_error": "open"}}),
+            false,
+            false,
+        ),
+        (
+            json!({"kubeclaw.on_turn_pre": {"on_error": "closed"}}),
+            true,
+            true,
+        ), // verdict replace is a Failure
+        (
+            json!({"kubeclaw.on_turn_pre": {"on_error": "open"}}),
+            true,
+            false,
+        ),
+    ] {
+        let (pool, _g, ctx) = pre_world(&["ga"]).await;
+        set_hook_config(&pool, "ga", cfg.clone()).await;
+        let fake: Arc<FakeCapability> = if replace {
+            Arc::new(
+                FakeCapability::new(
+                    vec![],
+                    HashMap::from([(
+                        "kubeclaw.on_turn_pre".to_string(),
+                        answer(json!([{"type":"text","text":"[r]"}]), false),
+                    )]),
+                )
+                .with_meta(
+                    "kubeclaw.on_turn_pre",
+                    json!({"kubeclaw/verdict": "replace"}),
+                ),
+            )
+        } else {
+            erroring_capability()
+        };
+        let deps = test_deps(pool.clone(), fake, KeyRing::generate("t"));
+        let r = run_turn_pre_hooks(
+            &deps,
+            &ctx,
+            json!({"turn_kind": "inbound", "first_turn": true}),
+            None,
+        )
+        .await;
+        match (r, expect_err) {
+            (Err(e), true) => {
+                let f = e
+                    .downcast_ref::<kubeclaw_coordinator::turn::hooks::HookFailed>()
+                    .expect("HookFailed");
+                assert_eq!(f.wire_text(), "ga: guard unavailable", "{cfg}");
+                assert_eq!(guard_audit_rows(&pool).await[0].3, "turn_guard_failed");
+            }
+            (Ok(records), false) => {
+                assert_eq!(records.len(), 1, "{cfg}");
+                assert!(
+                    injected_content(&records).is_empty(),
+                    "a failed guard contributes no context"
+                );
+                assert!(
+                    guard_audit_rows(&pool).await.is_empty(),
+                    "open failure writes no row: {cfg}"
+                );
+            }
+            (other, _) => panic!("{cfg} replace={replace}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn on_turn_pre_guards_are_examined_in_name_order_and_a_deny_outranks_a_closed_failure() {
+    // seeded in the opposite order of their names
+    let (pool, _g, ctx) = pre_world(&["gz", "gb", "ga"]).await;
+    for n in ["ga", "gz"] {
+        set_hook_config(
+            &pool,
+            n,
+            json!({"kubeclaw.on_turn_pre": {"on_error": "closed"}}),
+        )
+        .await;
+    }
+    // ga: transport error (no canned result at its endpoint); gb and gz: deny with different messages
+    let deny = |m: &str| {
+        (
+            answer(json!([]), false),
+            Some(json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": m})),
+        )
+    };
+    let (r1, m1) = deny("from gb");
+    let (r2, m2) = deny("from gz");
+    let fake = Arc::new(
+        FakeCapability::new(vec![], HashMap::new())
+            .with_endpoint_answer("http://gb.test/mcp", "kubeclaw.on_turn_pre", r1, m1)
+            .with_endpoint_answer("http://gz.test/mcp", "kubeclaw.on_turn_pre", r2, m2),
+    );
+    let deps = test_deps(pool.clone(), fake.clone(), KeyRing::generate("t"));
+    let err = run_turn_pre_hooks(
+        &deps,
+        &ctx,
+        json!({"turn_kind": "inbound", "first_turn": true}),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<GuardDenied>().unwrap().wire_text(),
+        "gb: from gb",
+        "first denier by NAME, not registration order"
+    );
+    assert_eq!(
+        fake.calls().len(),
+        3,
+        "a veto does not cancel peers: all three were in flight"
+    );
+    let reasons: Vec<(String, String)> = guard_audit_rows(&pool)
+        .await
+        .into_iter()
+        .map(|r| (r.0, r.3))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ("guard:ga".into(), "turn_guard_failed".into()),
+            ("guard:gb".into(), "turn_denied".into()),
+            ("guard:gz".into(), "turn_denied".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_guard_for_an_ungranted_principal_is_not_called_and_cannot_deny() {
+    let (pool, _g) = test_pool().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-g").await;
+    seed_capability(&pool, "ga", "http://ga.test/mcp", &["kubeclaw.on_turn_pre"]).await; // NO grant
+    let conv = load_or_create_conversation(&pool, "chan-g", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, alice, "chan-g");
+    let fake = Arc::new(
+        FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+            "http://ga.test/mcp",
+            "kubeclaw.on_turn_pre",
+            answer(json!([]), false),
+            Some(json!({"kubeclaw/verdict": "deny"})),
+        ),
+    );
+    let deps = test_deps(pool.clone(), fake.clone(), KeyRing::generate("t"));
+    let records = run_turn_pre_hooks(
+        &deps,
+        &ctx,
+        json!({"turn_kind": "inbound", "first_turn": true}),
+        Some("x".into()),
+    )
+    .await
+    .unwrap();
+    assert!(records.is_empty() && fake.calls().is_empty());
+    assert!(guard_audit_rows(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_verdict_on_on_attachment_and_on_turn_post_changes_nothing() {
+    // spec 3.3: on these hooks a verdict is ignored (logged at debug); existing behaviour is unchanged
+    let (pool, _g, ctx) = pre_world(&["ga"]).await;
+    sqlx::query("UPDATE capability_manifest SET hooks = $2 WHERE name = $1")
+        .bind("ga")
+        .bind(vec![
+            "kubeclaw.on_attachment".to_string(),
+            "kubeclaw.on_turn_post".to_string(),
+        ])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let atts = vec![AttachmentDescriptor {
+        mime: "image/png".into(),
+        block: json!({"type": "image", "data": "AA==", "mimeType": "image/png", "index": 0}),
+    }];
+    let with = |is_error: bool, verdict: &str| {
+        Arc::new(
+            FakeCapability::new(vec![], HashMap::new())
+                .with_endpoint_answer(
+                    "http://ga.test/mcp",
+                    "kubeclaw.on_attachment",
+                    CallResult {
+                        content: json!([{"type":"text","text":"ctx"}]),
+                        is_error,
+                    },
+                    Some(json!({"kubeclaw/verdict": verdict})),
+                )
+                .with_endpoint_answer(
+                    "http://ga.test/mcp",
+                    "kubeclaw.on_turn_post",
+                    CallResult {
+                        content: json!([]),
+                        is_error: false,
+                    },
+                    Some(json!({"kubeclaw/verdict": verdict})),
+                ),
+        )
+    };
+    // Ok + deny on on_attachment: still a success contributing its text (no veto)
+    let deps = test_deps(pool.clone(), with(false, "deny"), KeyRing::generate("t"));
+    let recs = run_attachment_hooks(&deps, &ctx, &atts)
+        .await
+        .expect("a verdict on on_attachment is ignored");
+    assert_eq!(injected_content(&recs).len(), 1);
+    // isError + deny on on_attachment: still fails closed (the verdict does not rescue or change it)
+    let deps = test_deps(pool.clone(), with(true, "deny"), KeyRing::generate("t"));
+    assert!(run_attachment_hooks(&deps, &ctx, &atts).await.is_err());
+    // on_turn_post with a replace verdict: result discarded as ever, no error, no audit row
+    let deps = test_deps(pool.clone(), with(false, "replace"), KeyRing::generate("t"));
+    run_turn_post_hooks(
+        &deps,
+        &ctx,
+        json!({"turn_kind": "inbound", "outcome": "completed"}),
+        None,
+        None,
+    )
+    .await
+    .expect("ignored");
+    assert!(guard_audit_rows(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_oversize_on_turn_pre_payload_follows_the_rows_policy() {
+    // include_text row + a text over 8 MiB: a CLOSED row becomes a NotCalled record (ends the turn); an OPEN row is warned and skipped, no record
+    for (policy, ends) in [("closed", true), ("open", false)] {
+        let (pool, _g, ctx) = pre_world(&["ga"]).await;
+        set_hook_config(
+            &pool,
+            "ga",
+            json!({"kubeclaw.on_turn_pre": {"on_error": policy, "include_text": true}}),
+        )
+        .await;
+        let deps = test_deps(
+            pool.clone(),
+            working_capability("kubeclaw.on_turn_pre"),
+            KeyRing::generate("t"),
+        );
+        let big = "x".repeat(MAX_INLINE_CONTENT_BYTES + 1);
+        let r = run_turn_pre_hooks(
+            &deps,
+            &ctx,
+            json!({"turn_kind": "inbound", "first_turn": true}),
+            Some(big),
+        )
+        .await;
+        assert_eq!(r.is_err(), ends, "{policy}");
+    }
+}
+
+#[tokio::test]
+async fn the_guard_audit_write_is_best_effort_and_never_alters_the_verdict() {
+    let log = common::shared_log_buf(); // process-wide capturing subscriber (tests/common/mod.rs); add `mod common;` at the top of this file
+    let (pool, _g, ctx) = pre_world(&["ga"]).await;
+    // make ONLY guard rows fail to insert (other authz_audit writers, e.g. authorize(), keep working)
+    sqlx::query(
+        "ALTER TABLE authz_audit ADD CONSTRAINT no_guard_rows CHECK (resource NOT LIKE 'guard:%')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fake = Arc::new(
+        FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+            "http://ga.test/mcp",
+            "kubeclaw.on_turn_pre",
+            answer(json!([]), false),
+            Some(json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": "TOP-SECRET-MSG"})),
+        ),
+    );
+    let deps = test_deps(pool.clone(), fake, KeyRing::generate("t"));
+    let err = run_turn_pre_hooks(
+        &deps,
+        &ctx,
+        json!({"turn_kind": "inbound", "first_turn": true}),
+        Some("TOP-SECRET-TEXT".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<GuardDenied>().is_some(),
+        "the veto stands although the audit insert failed"
+    );
+    let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("ERROR") && l.contains("guard audit insert failed")),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("TOP-SECRET-MSG") && !logs.contains("TOP-SECRET-TEXT"),
+        "no third-party or user text above debug"
+    );
 }

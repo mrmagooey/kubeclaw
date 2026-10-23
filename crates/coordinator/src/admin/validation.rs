@@ -1498,10 +1498,14 @@ mod tests {
             HookKind::OnAttachment,
             HookKind::OnTurnPre,
             HookKind::OnTurnPost,
+            HookKind::OnToolResult,
         ];
         for k in &kinds {
             match k {
-                HookKind::OnAttachment | HookKind::OnTurnPre | HookKind::OnTurnPost => {}
+                HookKind::OnAttachment
+                | HookKind::OnTurnPre
+                | HookKind::OnTurnPost
+                | HookKind::OnToolResult => {}
             }
         }
         let events = [
@@ -1527,16 +1531,8 @@ mod tests {
             assert_eq!(hn::canonical(e.hook().dotted()), Some(e.hook()));
             seen.insert(e.hook());
         }
-        // Task 3 of the guard-hooks plan adds the coordinator-side OnToolResult variant; until then it is the one store kind
-        // with no coordinator counterpart.
-        assert_eq!(seen.len(), 6);
-        assert_eq!(
-            seen,
-            hn::HookKind::ALL
-                .into_iter()
-                .filter(|k| *k != hn::HookKind::OnToolResult)
-                .collect()
-        );
+        assert_eq!(seen.len(), 7);
+        assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
     }
 
     /// The JSON schema's hooks enum lists all fourteen names and equals the Rust list.

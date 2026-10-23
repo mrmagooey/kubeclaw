@@ -238,13 +238,48 @@ pub async fn insert_approval_audit(
     turn_id: Option<&str>,
     via: &str,
 ) -> anyhow::Result<()> {
-    let verdict = if reason == "approved" { "allow" } else { "deny" };
+    let verdict = if reason == "approved" {
+        "allow"
+    } else {
+        "deny"
+    };
     sqlx::query(
         "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
          VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
     )
     .bind(principal)
     .bind(format!("approval:{qualified_tool}"))
+    .bind(verdict)
+    .bind(reason)
+    .bind(turn_id)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One non-pass guard outcome (guard-hooks spec 8): `allow` only for `result_replaced`, `deny` for every other reason. The
+/// resource prefix `guard:` differs from `capability:` so no authorization-denial query misreads these rows. The hook arguments,
+/// content, message and replacement text are never written.
+pub async fn insert_guard_audit(
+    pool: &PgPool,
+    principal: Uuid,
+    capability: &str,
+    reason: &str,
+    turn_id: &str,
+    via: &str,
+) -> anyhow::Result<()> {
+    let verdict = if reason == "result_replaced" {
+        "allow"
+    } else {
+        "deny"
+    };
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, created_at) \
+         VALUES ($1, $2, 'invoke', $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(format!("guard:{capability}"))
     .bind(verdict)
     .bind(reason)
     .bind(turn_id)
