@@ -1518,3 +1518,66 @@ async fn a_guard_the_task_owner_may_not_invoke_is_never_called_and_the_result_is
     );
     assert!(guard_rows(&d).await.is_empty(), "no guard audit row");
 }
+
+#[tokio::test]
+async fn a_closed_turn_pre_failure_on_a_task_turn_leaves_the_guarded_pair_persisted_and_the_task_delivered(
+) {
+    // Spec 6.3 ordering: on_tool_result and inject_result run BEFORE on_turn_pre, so a closed on_turn_pre failure ends the
+    // follow-up turn with the already-guarded pair in history, the task delivered, and no user row.
+    const PRE: &str = "kubeclaw.on_turn_pre";
+    let d = world(1).await;
+    let (deps, _cap) = guarded(&d, json!({}), deny()).await;
+    // gp: a closed on_turn_pre guard with no canned answer = transport error
+    seed_capability(&d.pool, "gp", "http://gp.test/mcp", &[PRE]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'gp'")
+        .bind(json!({ PRE: {"on_error": "closed"} }))
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    grant_both(&d.pool, &d.principal, "chan-1", "capability:gp").await;
+    let row = completed(&d, "scan-pre", text("TOP-SECRET pre"), false).await;
+    let user_rows_before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message WHERE conversation_id = $1 AND role = 'user'",
+    )
+    .bind(d.conv.0)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    let _ = tick_on(&deps).await;
+    assert!(
+        d.llm.requests().is_empty(),
+        "on_turn_pre failed closed: the model was never called"
+    );
+    assert_eq!(
+        fresh(&d, row.id).await.delivery,
+        DeliveryStatus::Delivered,
+        "inject_result committed before on_turn_pre"
+    );
+    let hist: String = sqlx::query_scalar(
+        "SELECT string_agg(content::text, ' ' ORDER BY id) FROM message WHERE conversation_id = $1",
+    )
+    .bind(d.conv.0)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert!(
+        hist.contains("tool result withheld by ga"),
+        "the guarded pair is persisted: {hist}"
+    );
+    assert!(!hist.contains("TOP-SECRET"));
+    // the pair's tool_result is the only new `user` row; no plain user-message row was added
+    let plain_user_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message WHERE conversation_id = $1 AND role = 'user' AND content::text NOT LIKE '%tool_result%'",
+    )
+    .bind(d.conv.0)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(plain_user_rows, user_rows_before);
+    let g = guard_rows(&d).await;
+    assert!(
+        g.iter()
+            .any(|r| r.0 == "guard:gp" && r.2 == "turn_guard_failed"),
+        "{g:?}"
+    );
+}

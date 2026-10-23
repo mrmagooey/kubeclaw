@@ -1731,7 +1731,7 @@ Guarding runs before rich-content staging, so a withheld or replaced result stag
 
 **Background tasks.** A task result is guarded in the follow-up turn, on the raw result, with `source: "task"`, `turn_kind: "task_result"` and `kubeclaw/tool_use_id` the
 synthetic `toolu_task_<hex>` id. A deny or a closed Failure persists the tool pair with the fixed withheld text and marks the task delivered. A guard outage permanently withholds a background
-task result, the same as on the synchronous path.
+task result, the same as on the synchronous path. The order inside the follow-up turn is: `on_tool_result`, then the tool pair is persisted and the task marked delivered, then `on_turn_pre`; so a later `on_turn_pre` deny or closed Failure ends the turn but leaves the already-guarded pair in history and the task delivered.
 
 **The user's message.** Note the behaviour change: the user's message is no longer stored when a guard vetoes it: the turn's user row is inserted only after `on_attachment` and `on_turn_pre` pass, so a
 message refused by a fail-closed `on_attachment`, the audio check or a guard is not in history either. `first_turn` is computed before the insert, and a history callback
