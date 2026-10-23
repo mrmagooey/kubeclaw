@@ -198,7 +198,7 @@ fn attachment_sleep(arguments: &Value) -> Option<Duration> {
 }
 
 /// `kubeclaw/on_attachment`: proves real bytes arrived. The first line names the FIRST attachment (mimeType + decoded byte
-/// length), then the count and, per block, `index`, `name` (only when present) and `mimeType`. Nothing image or audio in the
+/// length), then the count and, per block, `index`, `name` (only when present) and `mimeType`. Nothing image, audio or document in the
 /// call -> empty content. An attachment named `fail-user-message` -> `isError` with `_meta["kubeclaw/user_message"]`.
 fn on_attachment_result(arguments: &Value) -> Value {
     let atts = attachments_of(arguments);
@@ -209,7 +209,7 @@ fn on_attachment_result(arguments: &Value) -> Value {
     }
     if !atts
         .iter()
-        .any(|a| matches!(a["type"].as_str(), Some("image" | "audio")))
+        .any(|a| matches!(a["type"].as_str(), Some("image" | "audio" | "document")))
     {
         return json!({"content": [], "isError": false});
     }
@@ -1330,6 +1330,19 @@ mod tests {
             json!([{"type": "file", "data": b64(b"x"), "mimeType": "application/pdf"}]),
         );
         assert_eq!(result["content"], json!([]));
+        assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn on_attachment_answers_a_document_block_like_an_image_or_audio_block() {
+        let result = att_call(
+            "kubeclaw.on_attachment",
+            json!([{"type": "document", "data": b64(b"%PDF-1"), "mimeType": "application/pdf",
+                    "index": 0, "name": "report.pdf"}]),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("echo attachment application/pdf 6"), "{text}");
+        assert!(text.contains("[0] name=report.pdf mimeType=application/pdf"), "{text}");
         assert_eq!(result["isError"], false);
     }
 
