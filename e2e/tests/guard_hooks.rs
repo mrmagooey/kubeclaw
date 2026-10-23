@@ -122,6 +122,23 @@ fn hook_args(reply: &str) -> Value {
         .unwrap_or_else(|e| panic!("unparsable args JSON ({e}): {reply}"))
 }
 
+/// channel-http renders a turn error into the done event's `text` as its Debug form:
+/// `Error { code: "turn_error", message: "<wire text>" }`.
+fn turn_error_text(done: &Value) -> Option<String> {
+    let text = done["text"].as_str()?;
+    if text.contains(r#"code: "turn_error""#) {
+        // Extract the message between `message: "` and the closing `"`
+        const PREFIX: &str = r#"message: ""#;
+        if let Some(start) = text.find(PREFIX) {
+            let start = start + PREFIX.len();
+            if let Some(end) = text[start..].find('"') {
+                return Some(text[start..start + end].to_string());
+            }
+        }
+    }
+    None
+}
+
 fn start_adapter(instance: &str, credential: &str) -> Result<(ChannelHttpProcess, PortForward)> {
     let credential_file = temp_file(&format!("{instance}-credential"), credential);
     let coord_pf = PortForward::start("coordinator", 9000)?;
@@ -189,7 +206,7 @@ fn on_turn_pre_guard_vetoes_leaves_no_row_and_the_vetoed_text_never_reaches_a_la
     let conv = unique("gh-conv");
 
     let done = adapter.say_done(USER, &conv, "hello guard-deny secret", &unique("k"))?;
-    assert_eq!(done["error"], json!("echo: the echo guard declined this message"), "{done}");
+    assert_eq!(turn_error_text(&done).as_deref(), Some("echo: the echo guard declined this message"), "{done}");
     assert_eq!(user_rows(&conv)?, 0, "the vetoed message is not stored");
     assert_eq!(audit_count(hw, "turn_denied", "deny")?, 1);
 
@@ -218,7 +235,7 @@ fn on_turn_pre_guard_fail_follows_on_error() -> Result<()> {
 
     let conv = unique("gh-closed");
     let done = adapter.say_done(USER, &conv, "please guard-fail now", &unique("k"))?;
-    assert_eq!(done["error"], json!("echo: guard unavailable"), "{done}");
+    assert_eq!(turn_error_text(&done).as_deref(), Some("echo: guard unavailable"), "{done}");
     assert_eq!(user_rows(&conv)?, 0);
     assert_eq!(audit_count(hw, "turn_guard_failed", "deny")?, 1);
 
@@ -226,7 +243,7 @@ fn on_turn_pre_guard_fail_follows_on_error() -> Result<()> {
     let conv = unique("gh-open");
     let hw2 = audit_high_water()?;
     let done = adapter.say_done(USER, &conv, "please guard-fail now", &unique("k"))?;
-    assert!(done["error"].is_null(), "an open guard that malfunctions lets the turn proceed: {done}");
+    assert!(turn_error_text(&done).is_none(), "an open guard that malfunctions lets the turn proceed: {done}");
     assert_eq!(user_rows(&conv)?, 1, "and the row is persisted as before");
     assert_eq!(guard_audit_total(hw2)?, 0, "an open Failure writes no audit row");
     Ok(())
@@ -291,7 +308,7 @@ fn a_principal_without_the_grant_is_not_guarded() -> Result<()> {
     let hw = audit_high_water()?;
     let conv = unique("gh-ung");
     let done = adapter.say_done(USER, &conv, "guard-deny please", &unique("k"))?;
-    assert!(done["error"].is_null(), "no grant, no guard: {done}");
+    assert!(turn_error_text(&done).is_none(), "no grant, no guard: {done}");
     assert_eq!(user_rows(&conv)?, 1);
     assert_eq!(guard_audit_total(hw)?, 0);
     Ok(())
