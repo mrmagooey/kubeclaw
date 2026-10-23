@@ -168,6 +168,10 @@ impl<L: LlmProvider + Send + Sync> LlmProvider for CapturingLlm<L> {
     fn supports_images(&self) -> bool {
         self.inner.supports_images()
     }
+
+    fn supports_document(&self, mime: &str) -> bool {
+        self.inner.supports_document(mime)
+    }
 }
 
 #[derive(Default)]
