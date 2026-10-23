@@ -82,7 +82,13 @@ async fn echo_in_file_mode_skips_only_rotation() {
 /// still passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn echo_passes_the_opt_in_hook_check_with_either_spelling() {
-    for hook in ["kubeclaw.on_attachment", "kubeclaw/on_attachment"] {
+    for hook in [
+        "kubeclaw.on_attachment",
+        "kubeclaw/on_attachment",
+        "kubeclaw.on_tool_result",
+        "kubeclaw/on_tool_result",
+        "kubeclaw.on_turn_pre",
+    ] {
         let ring = new_ring();
         let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let keys_port = keys.local_addr().unwrap().port();

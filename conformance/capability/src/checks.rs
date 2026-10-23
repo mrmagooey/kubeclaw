@@ -577,7 +577,7 @@ impl Ctx {
         self.fence("C16", t, "lifecycle", true).await
     }
 
-    /// C17 (opt-in `--hook`): the attachment, turn-pre or turn-post hook answers its built-in sample payload with a valid, non-error hook result.
+    /// C17 (opt-in `--hook`): the attachment, turn-pre, turn-post or tool-result hook answers its built-in sample payload with a valid, non-error hook result.
     pub async fn c17(&self) -> CheckResult {
         let Some(hook) = &self.hook else {
             return skip("C17", "no --hook given");
@@ -590,6 +590,8 @@ impl Ctx {
             crate::hook_sample::sample_turn_pre_arguments()
         } else if crate::hook_sample::is_turn_post_hook(hook) {
             crate::hook_sample::sample_turn_post_arguments()
+        } else if crate::hook_sample::is_tool_result_hook(hook) {
+            crate::hook_sample::sample_tool_result_arguments()
         } else {
             crate::hook_sample::sample_arguments()
         };
@@ -603,7 +605,7 @@ impl Ctx {
             Ok((reply, _)) if reply.status != 200 => fail("C17", format!("HTTP {}", reply.status)),
             Ok((_, Err(e))) => fail("C17", e),
             Ok((_, Ok(Rpc::Error(e)))) => fail("C17", format!("JSON-RPC error: {e}")),
-            Ok((_, Ok(Rpc::Result(r)))) => match crate::hook_sample::check_hook_result(&r) {
+            Ok((_, Ok(Rpc::Result(r)))) => match crate::hook_sample::check_hook_result_for(hook, &r) {
                 Ok(d) => pass("C17", format!("{hook} answered the sample payload: {d}")),
                 Err(d) => fail("C17", d),
             },
@@ -1081,6 +1083,21 @@ mod tests {
             crate::hook_sample::sample_turn_pre_arguments()
         );
         assert!(call["params"]["arguments"]["attachments"].is_null());
+    }
+
+    #[tokio::test]
+    async fn c17_sends_the_tool_result_sample_to_an_on_tool_result_hook() {
+        let f = Fake::new();
+        let mut c = f.ctx(None).await;
+        c.hook = Some("kubeclaw.on_tool_result".into());
+        let r = c.c17().await;
+        assert_eq!(r.status, Status::Pass, "{}", r.detail);
+        let log = f.log.lock().unwrap().clone();
+        let call = log
+            .iter()
+            .find(|b| b["params"]["name"] == "kubeclaw.on_tool_result")
+            .expect("hook called by the declared spelling");
+        assert_eq!(call["params"]["arguments"], crate::hook_sample::sample_tool_result_arguments());
     }
 
     #[tokio::test]
