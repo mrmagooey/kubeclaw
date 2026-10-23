@@ -1781,12 +1781,30 @@ async fn run_turn_body(
     // with the fixed generic error and adds nothing.
     let mut seeded_rich = None;
     if let Some(inj) = injection {
+        // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE inject_result persists the pair. A core
+        // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the row stays
+        // pending, the worker defers it, and the redelivery is guarded again.
+        let verdict = if inj.core_text {
+            hooks::ToolResultVerdict::Pass
+        } else {
+            let call = hooks::ToolResultCall {
+                tool: &inj.tool,
+                source: hooks::ToolResultSource::Task,
+                tool_use_id: &inj.tool_use_id,
+                result: &inj.raw,
+                max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, 1),
+            };
+            hooks::run_tool_result_hooks(deps, ctx, &call).await?
+        };
+        let task_id = inj.task_id;
+        let done =
+            crate::task::delivery::finish_injection(inj, deps.llm.supports_images(), verdict);
         match kubeclaw_store::task::inject_result(
             &deps.pool,
-            inj.task_id,
+            task_id,
             ctx.conversation,
-            &inj.assistant_content,
-            &inj.tool_content,
+            &done.assistant_content,
+            &done.tool_content,
         )
         .await?
         {
@@ -1795,7 +1813,7 @@ async fn run_turn_body(
                 anyhow::bail!("task result already delivered")
             }
         }
-        seeded_rich = Some(inj.rich);
+        seeded_rich = Some(done.rich);
     }
 
     // Step 6: visible tool list.
@@ -2702,6 +2720,20 @@ pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processin
 /// turn's own `finish_turn` stores and links to its final assistant message.
 pub struct TaskInjection {
     pub task_id: kubeclaw_store::task::TaskId,
+    /// `toolu_task_<32 hex>`: the synthetic pair's tool_use id AND the guard's `kubeclaw/tool_use_id`.
+    pub tool_use_id: String,
+    /// `TaskRow.capability`: the guard's `tool`.
+    pub tool: String,
+    /// `task_header(..)` with the status already chosen; no result text.
+    pub header: String,
+    /// The RAW `{"content": [...], "isError": bool}`, moved out of the row, never copied.
+    pub raw: serde_json::Value,
+    /// True for a timed-out task: the core timeout text, never guarded.
+    pub core_text: bool,
+}
+
+/// A `TaskInjection` after the guard's verdict: what `inject_result` persists and the rich state the turn keeps.
+pub struct FinishedInjection {
     pub assistant_content: serde_json::Value,
     pub tool_content: serde_json::Value,
     pub rich: rich::TurnRichState,

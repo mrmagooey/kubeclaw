@@ -11,7 +11,7 @@ use kubeclaw_coordinator::task::{
 };
 use kubeclaw_coordinator::turn::control::{Admission, Canceller, Owner, SlotKey};
 use kubeclaw_coordinator::turn::{run_followup_turn, TurnDeps, TURN_ERROR_MESSAGE};
-use kubeclaw_coordinator::{FakeCapability, TurnContext, TurnId};
+use kubeclaw_coordinator::{CallResult, FakeCapability, TurnContext, TurnId};
 use kubeclaw_store::conversation::{append_message, ConversationId};
 use kubeclaw_store::task::{self, DeliveryStatus, TaskRow};
 use kubeclaw_store::PrincipalId;
@@ -1168,4 +1168,292 @@ async fn the_follow_up_turn_is_never_direct() {
                     .contains("crm needs a direct conversation")
         });
     assert!(seen, "the follow-up turn must be refused as not DIRECT");
+}
+
+const RES: &str = "kubeclaw.on_tool_result";
+
+/// `d` with a guard capability `ga` (hooks on_tool_result, granted to alice) answering `answer`; the follow-up turns run on `deps`.
+async fn guarded(
+    d: &D,
+    cfg: Value,
+    answer: Option<(CallResult, Option<Value>)>,
+) -> (Arc<TurnDeps>, Arc<FakeCapability>) {
+    seed_capability(&d.pool, "ga", "http://ga.test/mcp", &[RES]).await;
+    sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'ga'")
+        .bind(json!({ RES: cfg }))
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    grant_both(&d.pool, &d.principal, "chan-1", "capability:ga").await;
+    let mut cap = FakeCapability::new(vec![], HashMap::new());
+    if let Some((r, m)) = answer {
+        cap = cap.with_endpoint_answer("http://ga.test/mcp", RES, r, m);
+    }
+    let cap = Arc::new(cap);
+    let deps = Arc::new(rich_deps(
+        d.pool.clone(),
+        d.llm.clone(),
+        cap.clone(),
+        d.sink.clone(),
+    ));
+    (deps, cap)
+}
+
+async fn tick_on(deps: &Arc<TurnDeps>) -> Vec<(task::TaskId, DeliveryOutcome)> {
+    tokio::time::timeout(HANG, task_tick_and_wait(deps))
+        .await
+        .expect("a tick must not hang")
+}
+
+async fn guard_rows(d: &D) -> Vec<(String, String, String, Option<String>)> {
+    sqlx::query_as("SELECT resource, verdict, reason, turn_id FROM authz_audit WHERE resource LIKE 'guard:%' ORDER BY id")
+        .fetch_all(&d.pool)
+        .await
+        .unwrap()
+}
+
+fn deny() -> Option<(CallResult, Option<Value>)> {
+    Some((
+        CallResult {
+            content: json!([]),
+            is_error: false,
+        },
+        Some(json!({"kubeclaw/verdict": "deny"})),
+    ))
+}
+
+#[tokio::test]
+async fn a_denied_task_result_persists_the_withheld_pair_marks_delivered_and_is_audited() {
+    let d = world(1).await;
+    let (deps, cap) = guarded(&d, json!({"include_content": true}), deny()).await;
+    let row = completed(&d, "scan-1", text("TOP-SECRET scan output"), false).await;
+    assert_eq!(
+        tick_on(&deps).await,
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    // the model saw the fixed text, framed; the secret appears nowhere in history
+    let framed = format!(
+        "{}\ntool result withheld by ga",
+        task_header(&row.id.0.to_string(), "capability", "echo", "completed")
+    );
+    assert_eq!(
+        result_text(&d.llm.requests()[0], &tool_use_id(&row)),
+        framed
+    );
+    let hist: String = sqlx::query_scalar(
+        "SELECT string_agg(content::text, ' ') FROM message WHERE conversation_id = $1",
+    )
+    .bind(d.conv.0)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert!(!hist.contains("TOP-SECRET"));
+    assert_eq!(
+        fresh(&d, row.id).await.delivery,
+        DeliveryStatus::Delivered,
+        "never dropped silently, never retried forever"
+    );
+    // the guard's args: source task, turn_kind task_result, the synthetic tool_use id, raw content
+    let args: Vec<Value> = cap
+        .arguments()
+        .into_iter()
+        .filter(|(e, _)| e == "http://ga.test/mcp")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            json!({"tool": "echo", "source": "task", "is_error": false, "turn_kind": "task_result", "content": text("TOP-SECRET scan output")})
+        ]
+    );
+    let ctxs = cap.contexts();
+    assert_eq!(
+        ctxs[0].1.tool_use_id.as_deref(),
+        Some(tool_use_id(&row).as_str())
+    );
+    let g = guard_rows(&d).await;
+    assert_eq!(
+        (g[0].0.as_str(), g[0].1.as_str(), g[0].2.as_str()),
+        ("guard:ga", "deny", "result_denied")
+    );
+    assert_eq!(
+        g[0].3.as_deref(),
+        Some(ctxs[0].1.turn_id.as_deref().unwrap()),
+        "the audit turn_id is the follow-up turn's"
+    );
+}
+
+#[tokio::test]
+async fn a_guard_outage_closed_withholds_the_task_result_permanently_open_passes_it() {
+    for (cfg, withheld) in [(json!({}), true), (json!({"on_error": "open"}), false)] {
+        let d = world(1).await;
+        let (deps, _cap) = guarded(&d, cfg.clone(), None).await; // no canned answer = transport error
+        let row = completed(&d, "scan-2", text("result body"), false).await;
+        assert_eq!(
+            tick_on(&deps).await,
+            vec![(row.id, DeliveryOutcome::Started)]
+        );
+        let (t, delivered) = (
+            result_text(&d.llm.requests()[0], &tool_use_id(&row)),
+            fresh(&d, row.id).await.delivery,
+        );
+        assert_eq!(delivered, DeliveryStatus::Delivered, "{cfg}");
+        if withheld {
+            assert!(
+                t.ends_with("tool result withheld: guard ga unavailable"),
+                "{t}"
+            );
+            assert_eq!(guard_rows(&d).await[0].2, "result_guard_failed");
+        } else {
+            assert!(t.ends_with("result body"), "{t}");
+            assert!(guard_rows(&d).await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_task_result_is_what_the_pair_holds_and_a_timeout_skips_the_guard() {
+    let d = world(2).await;
+    let (deps, cap) = guarded(
+        &d,
+        json!({}),
+        Some((
+            CallResult {
+                content: text("[redacted by ga]"),
+                is_error: false,
+            },
+            Some(json!({"kubeclaw/verdict": "replace"})),
+        )),
+    )
+    .await;
+    let row = completed(&d, "scan-3", text("card 4111"), false).await;
+    assert_eq!(
+        tick_on(&deps).await,
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    let t = result_text(&d.llm.requests()[0], &tool_use_id(&row));
+    assert!(
+        t.ends_with("[redacted by ga]") && !t.contains("4111"),
+        "{t}"
+    );
+    assert_eq!(guard_rows(&d).await[0].2, "result_replaced");
+    // a timed-out task carries core text: no guard call at all
+    let res_calls = |c: &FakeCapability| c.calls().iter().filter(|x| x.2 == RES).count();
+    let calls_before = res_calls(&cap);
+    running_task(&d.pool, d.principal, "c1", "slow").await;
+    sqlx::query(
+        "UPDATE task SET deadline_at = now() - interval '1 second' WHERE external_id = 'slow'",
+    )
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    let ids = task::timeout_overdue(&d.pool, 10).await.unwrap();
+    assert_eq!(
+        tick_on(&deps).await,
+        vec![(ids[0], DeliveryOutcome::Started)]
+    );
+    assert_eq!(
+        res_calls(&cap),
+        calls_before,
+        "core timeout text is never sent to a guard"
+    );
+    assert_eq!(
+        calls_before, 1,
+        "positive control: the replaced result above did call the guard"
+    );
+    let timed = result_text(
+        &d.llm.requests()[1],
+        &format!("toolu_task_{}", ids[0].0.simple()),
+    );
+    assert!(timed.ends_with(TASK_TIMEOUT_RESULT_TEXT), "{timed}");
+}
+
+fn stale_ctx(d: &D) -> TurnContext {
+    TurnContext {
+        kind: kubeclaw_coordinator::turn::TurnKind::Inbound,
+        native_identity: None,
+        origin: Default::default(),
+        conversation: d.conv,
+        principal: d.principal,
+        channel_instance: "chan-1".into(),
+        conversation_ref: "c1".into(),
+        turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
+    }
+}
+
+#[tokio::test]
+async fn a_stale_worker_after_a_guard_persists_nothing_but_the_audit_rows_stand() {
+    // mirrors a_stale_worker_cannot_inject_a_second_pair: the winner delivers, then a stale injection runs the guard again
+    let d = world(1).await;
+    let (deps, _cap) = guarded(&d, json!({}), deny()).await;
+    let row = completed(&d, "race-g", text("r"), false).await;
+    let stale = fresh(&d, row.id).await; // pending, raw content still present
+    assert_eq!(
+        tick_on(&deps).await,
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    let before = guard_rows(&d).await.len();
+    let llm2 = Arc::new(FakeLlm::scripted(replies(1)));
+    let deps2 = Arc::new(rich_deps(
+        d.pool.clone(),
+        llm2.clone(),
+        deps.capabilities.clone(),
+        Arc::new(RecordingSink::default()),
+    ));
+    tokio::time::timeout(
+        HANG,
+        run_followup_turn(&deps2, stale_ctx(&d), build_injection(stale, true).unwrap()),
+    )
+    .await
+    .expect("no hang")
+    .unwrap();
+    let pairs: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1 AND role = 'assistant' AND content::text LIKE '%kubeclaw/task_result%'")
+        .bind(d.conv.0).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(pairs, 1, "AlreadyHandled persists nothing");
+    assert!(
+        llm2.requests().is_empty(),
+        "the stale turn never reached a model"
+    );
+    assert_eq!(
+        guard_rows(&d).await.len(),
+        before + 1,
+        "the stale attempt's verdict row stands (it records a verdict, not a delivery)"
+    );
+}
+
+#[tokio::test]
+async fn a_guard_infrastructure_error_before_the_injection_defers_the_row_and_the_redelivery_is_guarded_again(
+) {
+    let d = world(2).await;
+    let (deps, _cap) = guarded(&d, json!({}), deny()).await;
+    let row = completed(&d, "redeliver", text("body"), false).await;
+    // A REAL error (not a Failure): the guard cannot even load the capability manifests. The guard runs before inject_result,
+    // so nothing is persisted and the row stays pending.
+    sqlx::query("ALTER TABLE capability_manifest RENAME TO capability_manifest_x")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    tick_on(&deps).await;
+    assert_eq!(
+        fresh(&d, row.id).await.delivery,
+        DeliveryStatus::Pending,
+        "no injection happened: the result is not lost"
+    );
+    assert_eq!(
+        roles(&d).await.iter().filter(|r| *r == "tool").count(),
+        0,
+        "and no unguarded pair was persisted"
+    );
+    sqlx::query("ALTER TABLE capability_manifest_x RENAME TO capability_manifest")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    make_due(&d, row.id).await;
+    tick_on(&deps).await;
+    assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
+    assert!(
+        result_text(&d.llm.requests()[0], &tool_use_id(&row))
+            .ends_with("tool result withheld by ga"),
+        "guarded on the redelivery; never persisted unguarded"
+    );
 }
