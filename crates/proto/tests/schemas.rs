@@ -138,7 +138,10 @@ fn position_objects_are_validated_in_both_catalog_arms() {
             json!({"type":"query","param":"api_key"}),
             json!({"type":"json_body","field":"api_key"}),
         ] {
-            assert!(validate(SchemaKind::Catalog, &wrap(range, ok.clone())).is_ok(), "range={range} {ok}");
+            assert!(
+                validate(SchemaKind::Catalog, &wrap(range, ok.clone())).is_ok(),
+                "range={range} {ok}"
+            );
         }
         for bad in [
             json!({"type":"header","name":""}),
@@ -153,7 +156,10 @@ fn position_objects_are_validated_in_both_catalog_arms() {
             json!({"type":"cookie","name":"x"}),
             json!({"type":"query","name":"x"}),
         ] {
-            assert!(validate(SchemaKind::Catalog, &wrap(range, bad.clone())).is_err(), "range={range} {bad}");
+            assert!(
+                validate(SchemaKind::Catalog, &wrap(range, bad.clone())).is_err(),
+                "range={range} {bad}"
+            );
         }
     }
 }
@@ -1354,6 +1360,55 @@ fn on_attachment_args_reject_drift() {
     .is_err());
 }
 
+fn doc_block(mime: &str) -> serde_json::Value {
+    json!({"type":"document","data":"AA==","mimeType":mime,"index":0,"sha256":SHA,"size":1,"name":"r.pdf"})
+}
+
+#[test]
+fn on_attachment_args_accept_document_blocks_with_an_application_or_text_mime() {
+    for mime in [
+        "application/pdf",
+        "application/json",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+    ] {
+        let v = json!({"attachments":[doc_block(mime), att_block()]});
+        assert!(
+            validate(SchemaKind::HookOnAttachmentArgs, &v).is_ok(),
+            "{mime}"
+        );
+    }
+}
+
+#[test]
+fn on_attachment_args_reject_a_document_block_with_an_image_or_audio_mime_and_the_reverse() {
+    for mime in ["image/png", "audio/wav", "video/mp4", ""] {
+        let v = json!({"attachments":[doc_block(mime)]});
+        assert!(
+            validate(SchemaKind::HookOnAttachmentArgs, &v).is_err(),
+            "document/{mime:?}"
+        );
+    }
+    // An image block may not carry a document mime (the existing image rule still holds).
+    let mut img = att_block();
+    img["mimeType"] = json!("application/pdf");
+    assert!(validate(
+        SchemaKind::HookOnAttachmentArgs,
+        &json!({"attachments":[img]})
+    )
+    .is_err());
+    // And "document" is the only new type name.
+    let mut other = doc_block("application/pdf");
+    other["type"] = json!("file");
+    assert!(validate(
+        SchemaKind::HookOnAttachmentArgs,
+        &json!({"attachments":[other]})
+    )
+    .is_err());
+}
+
 fn lifecycle() -> serde_json::Value {
     json!({"principal":"0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d","event":"erased",
            "event_id":"6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e",
@@ -1409,7 +1464,10 @@ fn hook_result_rejects_malformed() {
 fn on_turn_pre_args_accept_with_and_without_text() {
     for kind in ["inbound", "scheduled", "task_result"] {
         let v = json!({"turn_kind": kind, "first_turn": false});
-        assert!(validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok(), "{kind}");
+        assert!(
+            validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok(),
+            "{kind}"
+        );
     }
     let v = json!({"turn_kind":"inbound","first_turn":true,"text":""});
     assert!(validate(SchemaKind::HookOnTurnPreArgs, &v).is_ok());
@@ -1418,12 +1476,19 @@ fn on_turn_pre_args_accept_with_and_without_text() {
 #[test]
 fn on_turn_pre_args_reject_drift() {
     let bad = |v: serde_json::Value| validate(SchemaKind::HookOnTurnPreArgs, &v).is_err();
-    assert!(bad(json!({"turn_kind":"inbound","first_turn":true,"extra":1})));
+    assert!(bad(
+        json!({"turn_kind":"inbound","first_turn":true,"extra":1})
+    ));
     assert!(bad(json!({"turn_kind":"nope","first_turn":true})));
-    assert!(bad(json!({"turn_kind":"inbound"})), "first_turn is required");
+    assert!(
+        bad(json!({"turn_kind":"inbound"})),
+        "first_turn is required"
+    );
     assert!(bad(json!({"first_turn":true})), "turn_kind is required");
     assert!(bad(json!({"turn_kind":"inbound","first_turn":"yes"})));
-    assert!(bad(json!({"turn_kind":"inbound","first_turn":true,"text":1})));
+    assert!(bad(
+        json!({"turn_kind":"inbound","first_turn":true,"text":1})
+    ));
 }
 
 #[test]
