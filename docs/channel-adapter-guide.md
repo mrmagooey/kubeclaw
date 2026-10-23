@@ -440,7 +440,7 @@ checks magic-byte PREFIXES only, so a polyglot can pass (risk 149). Its own GET
 response is `Content-Disposition: attachment`, `nosniff`,
 `Cache-Control: private, no-store`, and it serves `application/octet-stream`
 instead of the stored type when that type is not in the outbound allowlist or
-the inbound upload rule (images and audio).
+the inbound upload rule (images, audio and the admitted document types).
 
 If you did not declare `attachments`, the coordinator appends one fixed note
 line to the text instead (`[N attachment(s) not shown: this channel does not

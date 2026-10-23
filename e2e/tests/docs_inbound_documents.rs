@@ -43,6 +43,7 @@ fn the_channel_guide_documents_the_admitted_documents_and_the_refusal() {
             "Documents are accepted",
             "a hook must treat the bytes as untrusted and possibly mis-labelled",
             "the done event",
+            "the inbound upload rule (images, audio and the admitted document types)",
         ],
     );
     assert!(
@@ -52,6 +53,10 @@ fn the_channel_guide_documents_the_admitted_documents_and_the_refusal() {
     assert!(
         !doc.contains("I can read images and audio, not PDFs"),
         "channel-adapter-guide.md still suggests refusing PDFs on the adapter side"
+    );
+    assert!(
+        !doc.contains("the inbound upload rule (images and audio)"),
+        "channel-adapter-guide.md still says the inbound rule covers only images and audio"
     );
 }
 
