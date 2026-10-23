@@ -362,9 +362,11 @@ fn documents_over_the_hook_payload_ceiling_are_refused_with_the_static_size_text
         .len()
     };
     // The body length is linear in `raw` (a multiple of 3), so solve for the largest `raw` under `LIMIT - 256` from two probes.
-    let (at3, at6) = (body_len_for(3), body_len_for(6));
-    let per_step = at6 - at3; // bytes added per +3 raw bytes across all N documents
-    let mut raw = 3 + (LIMIT - 256 - at3) / per_step * 3;
+    // Probes stay above the fixture's 8-byte index prefix.
+    const PROBE: usize = 3 * 1024;
+    let (at_a, at_b) = (body_len_for(PROBE), body_len_for(PROBE + 3));
+    let per_step = at_b - at_a; // bytes added per +3 raw bytes across all N documents
+    let mut raw = PROBE + (LIMIT - 256 - at_a) / per_step * 3;
     while body_len_for(raw) > LIMIT - 256 {
         raw -= 3;
     }
