@@ -191,6 +191,54 @@ fn a_parameterised_content_type_upload_is_accepted_and_seen_as_plain_image_png()
     Ok(())
 }
 
+/// Spec 4.4: a PDF with no on_attachment hook covering it used to be refused; it is now sent to the provider as a native
+/// `document` block, which fake-llm reports as `saw document <media_type> <decoded length>`. No capability is seeded, so no
+/// hook can cover the document.
+#[test]
+fn a_pdf_with_no_document_hook_reaches_the_model_natively_and_fake_llm_confirms_it() -> Result<()> {
+    const PDF_BYTES: &[u8] = b"%PDF-1.7 pretend report body";
+    let _ring = broker_and_coordinator();
+    let credential = seed_e2e_fixture("attach-doc", "doc-user", &[], &[])?;
+    let credential_file = write_credential_file("doc", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter =
+        ChannelHttpProcess::start(&binary, &coordinator_addr, "attach-doc", &credential_file)?;
+
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(PDF_BYTES);
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": "conv-doc",
+            "text": "summarise this",
+            "idempotency_key": "attach-doc-1",
+            "attachments": [{"mime": "application/pdf", "data_base64": data_b64, "name": "report.pdf"}],
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text()?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .iter()
+        .find(|e| e["done"] == true)
+        .ok_or_else(|| anyhow!("HARNESS_BROKEN: no done event in SSE stream: {body}"))?;
+    let text = done["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains(&format!("saw document application/pdf {}", PDF_BYTES.len())),
+        "expected fake-llm's document-receipt proof in the reply (the PDF reached the provider natively), got: {text}"
+    );
+    Ok(())
+}
+
 // ---------- test 2: audio via on_attachment, positive ----------
 
 #[test]

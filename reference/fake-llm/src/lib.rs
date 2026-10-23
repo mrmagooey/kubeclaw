@@ -183,6 +183,18 @@ fn last_message_image_block(messages: &[WireMessage]) -> Option<&Value> {
     })
 }
 
+/// The last message's own `document` content block, if it has one -- the
+/// signal for "the model was sent an attached document natively". Scoped to
+/// the LAST message only, for the same reason as `last_message_image_block`.
+fn last_message_document_block(messages: &[WireMessage]) -> Option<&Value> {
+    messages.last().and_then(|m| match &m.content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("document")),
+        _ => None,
+    })
+}
+
 /// True if `message` carries a `tool_use` block with the given id.
 fn has_tool_use_id(message: &WireMessage, id: &str) -> bool {
     blocks_of(&message.content).iter().any(|b| {
@@ -586,6 +598,23 @@ pub fn decide_reply(
             .unwrap_or(0);
         return Ok(ScriptedReply::Text(format!(
             "saw image {media_type} {decoded_len}"
+        )));
+    }
+    if let Some(doc) = last_message_document_block(messages) {
+        let src = &doc["source"];
+        let data = src["data"].as_str().unwrap_or("");
+        let (media_type, len) = match src["type"].as_str() {
+            Some("text") => ("text/plain".to_string(), data.len()),
+            _ => (
+                src["media_type"].as_str().unwrap_or("unknown").to_string(),
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map(|b| b.len())
+                    .unwrap_or(0),
+            ),
+        };
+        return Ok(ScriptedReply::Text(format!(
+            "saw document {media_type} {len}"
         )));
     }
     if last_message_has_tool_result(messages) {
@@ -2067,5 +2096,77 @@ mod tests {
                 .0,
             200
         );
+    }
+
+    #[test]
+    fn decide_reply_reports_the_media_type_and_decoded_length_of_an_attached_pdf() {
+        let raw = b"%PDF-1.7 pretend report body";
+        let data = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        };
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "look at this"},
+                {"type": "document", "title": "r.pdf",
+                 "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+            ]),
+        }];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text(format!("saw document application/pdf {}", raw.len()))
+        );
+    }
+
+    #[test]
+    fn decide_reply_reports_a_text_document_by_its_byte_length() {
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([{"type": "document",
+                "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n1,2\n"}}]),
+        }];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::Text("saw document text/plain 8".to_string())
+        );
+    }
+
+    #[test]
+    fn a_document_only_in_an_earlier_message_is_not_reported() {
+        let messages = vec![
+            WireMessage {
+                role: "user".to_string(),
+                content: json!([{"type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": "old"}}]),
+            },
+            WireMessage {
+                role: "assistant".to_string(),
+                content: json!("ok"),
+            },
+            WireMessage {
+                role: "user".to_string(),
+                content: json!("hello again"),
+            },
+        ];
+        match decide_reply(None, &messages).unwrap() {
+            ScriptedReply::Text(t) => assert!(!t.contains("saw document"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_explicit_call_tool_directive_wins_over_a_document_attachment_in_the_same_message() {
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "CALL_TOOL:tool_workspace_read:{}"},
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}
+            ]),
+        }];
+        assert!(matches!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::ToolUse { .. }
+        ));
     }
 }

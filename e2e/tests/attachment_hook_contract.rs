@@ -7,7 +7,9 @@
 // - an attachment named `fail-user-message` makes echo return `isError` with
 //   `_meta["kubeclaw/user_message"]`; the channel's error text is `echo: <message>` (the label is the REGISTERED capability name, not the deployment's).
 // - inbound documents (docs/specs/2026-10-22-v2-inbound-documents.md): a PDF reaches echo as a `document` block when its
-//   `hook_config` mime filter names `application/pdf`, and is refused with the static `turn_error` when echo has no filter.
+//   `hook_config` mime filter names `application/pdf`; an uncovered PDF now reaches the model natively (see `attachments.rs`),
+//   while an uncovered `.docx` (a type the provider never reads) is refused with the static `turn_error`.
+// - a hook payload over the 8 MiB ceiling (16 equal documents) is refused with the static size `turn_error`, echo never called.
 // The gateway `/mcp` refusal of the dotted hook name lives next to the existing slash case in
 // tests/capability_composition.rs (it needs that file's broker/summarise helpers).
 //
@@ -282,7 +284,10 @@ fn a_pdf_reaches_a_hook_whose_filter_names_it_and_its_text_covers_the_document()
         },
     )?;
     assert!(
-        text.contains(&format!("echo attachment application/pdf {}", PDF_BYTES.len())),
+        text.contains(&format!(
+            "echo attachment application/pdf {}",
+            PDF_BYTES.len()
+        )),
         "echo must be sent the PDF and its proof spliced into the reply, got: {text}"
     );
     assert!(
@@ -293,18 +298,22 @@ fn a_pdf_reaches_a_hook_whose_filter_names_it_and_its_text_covers_the_document()
 }
 
 /// The opt-in negative and the refusal in one: echo is registered and granted but its manifest has NO `mime` filter, which means
-/// images and audio only, so it is never sent the PDF and no capability covers it. The channel gets the static refusal as a
-/// `turn_error` (channel-http renders it into the done event's `text` as `Error { code: "turn_error", message: "..." }`; there
-/// is no `error` field). The positive test above is the control: the same PDF succeeds once a filter names it.
+/// images and audio only, so it is never sent the `.docx` and no capability covers it. A `.docx` is the type the provider never
+/// reads natively, which keeps this negative (the PDF case moved to `attachments.rs`: an uncovered PDF now reaches the model). The
+/// channel gets the static refusal as a `turn_error` (channel-http renders it into the done event's `text` as
+/// `Error { code: "turn_error", message: "..." }`; there is no `error` field). The positive test above is the control.
 #[test]
-fn a_pdf_with_only_an_absent_filter_hook_is_refused_with_the_static_text() -> Result<()> {
+fn a_docx_with_only_an_absent_filter_hook_is_refused_with_the_static_text() -> Result<()> {
+    const DOCX_MIME: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    const DOCX_BYTES: &[u8] = b"PK\x03\x04 pretend word file";
     ensure_control_plane()?;
     echo_ready()?;
     let admin = Admin::start("docneg")?;
     let _restore = RestoreEcho(&admin);
     let text = send_with(
         "hook-docneg",
-        json!([{"mime": "application/pdf", "data_base64": b64(PDF_BYTES), "name": "report.pdf"}]),
+        json!([{"mime": DOCX_MIME, "data_base64": b64(DOCX_BYTES), "name": "report.docx"}]),
         || admin.put_echo(json!(["kubeclaw/on_attachment"]), None),
     )?;
     assert!(
@@ -319,8 +328,73 @@ fn a_pdf_with_only_an_absent_filter_hook_is_refused_with_the_static_text() -> Re
         "echo must not have been sent the document, got: {text}"
     );
     assert!(
-        !text.contains("report.pdf"),
+        !text.contains("report.docx"),
         "the refusal must not echo the filename, got: {text}"
+    );
+    Ok(())
+}
+
+/// `n` equal-size JSON documents of `raw` bytes each, distinct so every one is its own blob.
+fn ceiling_attachments(n: usize, raw: usize) -> Value {
+    Value::Array(
+        (0..n)
+            .map(|i| {
+                let mut bytes = vec![b'x'; raw];
+                bytes[..8].copy_from_slice(format!("{i:08}").as_bytes());
+                json!({"mime": "application/json", "data_base64": b64(&bytes), "name": format!("d{i:02}.json")})
+            })
+            .collect(),
+    )
+}
+
+/// Spec 4.5: a matching-hook payload over the 8 MiB ceiling is refused with the static size text, and echo is never called.
+/// 16 equal documents are sized so the channel-http request body (limit 8 MiB) fits but the per-capability hook payload (which
+/// carries `type`, `index`, `sha256` and `size` per attachment on top of the same base64) does not.
+#[test]
+fn documents_over_the_hook_payload_ceiling_are_refused_with_the_static_size_text() -> Result<()> {
+    const N: usize = 16;
+    const LIMIT: usize = 8 * 1024 * 1024;
+    // `send_with` posts {"user","conversation","text","idempotency_key","attachments"}; only the length matters.
+    let body_len_for = |raw: usize| {
+        json!({"user": "e2e-user", "conversation": "conv-hook-doccap", "text": "look at these",
+               "idempotency_key": "hook-doccap-1", "attachments": ceiling_attachments(N, raw)})
+        .to_string()
+        .len()
+    };
+    // The body length is linear in `raw` (a multiple of 3), so solve for the largest `raw` under `LIMIT - 256` from two probes.
+    let (at3, at6) = (body_len_for(3), body_len_for(6));
+    let per_step = at6 - at3; // bytes added per +3 raw bytes across all N documents
+    let mut raw = 3 + (LIMIT - 256 - at3) / per_step * 3;
+    while body_len_for(raw) > LIMIT - 256 {
+        raw -= 3;
+    }
+    let body_len = body_len_for(raw);
+    assert!(
+        body_len + N * 100 > LIMIT,
+        "HARNESS_BROKEN: no fixture size fits the request body ({body_len} <= {LIMIT}) yet overflows the hook payload \
+         (body + {N}*100 = {} <= {LIMIT})",
+        body_len + N * 100
+    );
+    ensure_control_plane()?;
+    echo_ready()?;
+    let admin = Admin::start("doccap")?;
+    let _restore = RestoreEcho(&admin);
+    let text = send_with("hook-doccap", ceiling_attachments(N, raw), || {
+        admin.put_echo(
+            json!(["kubeclaw.on_attachment"]),
+            Some(json!({"kubeclaw.on_attachment": {"mime": ["application/*"]}})),
+        )
+    })?;
+    assert!(
+        text.contains(r#"code: "turn_error""#)
+            && text.contains(
+                r#"message: "the attachments in this message are too large to send to a capability together; send them in separate messages""#
+            ),
+        "the static size text must reach the channel as a turn_error, got: {text}"
+    );
+    assert!(
+        !text.contains("echo attachment"),
+        "echo must not have been called, got: {text}"
     );
     Ok(())
 }
