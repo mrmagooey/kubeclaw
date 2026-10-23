@@ -82,7 +82,7 @@ pub const NATIVE_DOCUMENT_MAX_BASE64_BYTES: u64 = 20 * 1024 * 1024;
 /// A safety bound, never base64 length.
 pub fn document_tokens(mime: &str, decoded_bytes: u64) -> u64 {
     if mime == "application/pdf" {
-        PDF_TOKENS_PER_KIB * decoded_bytes.div_ceil(1024)
+        PDF_TOKENS_PER_KIB.saturating_mul(decoded_bytes.div_ceil(1024))
     } else {
         decoded_bytes.div_ceil(3)
     }
@@ -97,8 +97,12 @@ pub fn native_document_budget_tokens(window: u32) -> u64 {
 /// 5.2: whether the native set (`(mime, decoded bytes)` per document, a duplicate listed twice) fits both the token budget and
 /// the base64 cap. Pure.
 pub fn native_documents_fit(window: u32, docs: &[(&str, u64)]) -> bool {
-    let tokens: u64 = docs.iter().map(|(m, b)| document_tokens(m, *b)).sum();
-    let base64: u64 = docs.iter().map(|(_, b)| b.div_ceil(3) * 4).sum();
+    let tokens = docs
+        .iter()
+        .fold(0u64, |a, (m, b)| a.saturating_add(document_tokens(m, *b)));
+    let base64 = docs.iter().fold(0u64, |a, (_, b)| {
+        a.saturating_add(b.div_ceil(3).saturating_mul(4))
+    });
     tokens <= native_document_budget_tokens(window) && base64 <= NATIVE_DOCUMENT_MAX_BASE64_BYTES
 }
 
@@ -524,11 +528,12 @@ pub fn frame_summary(content: &str, retained_ids: &[i64]) -> Message {
 /// `messages` into either a real Anthropic image content block -- only
 /// when `message.id == current_message_id` AND `resolved_images` has this
 /// attachment's sha256 AND its stored mime is `image/*` -- or the text
-/// placeholder `[attachment: <mime>, <size> bytes]` in every other case
-/// (except a current-message document whose sha256 is in `native_documents`
-/// and resolved: that becomes a neutral `kubeclaw_document` block, no MIME gate here) (a
+/// placeholder `[attachment: <mime>, <size> bytes]` in every other case (a
 /// historical message, an audio attachment even on the current turn, or a
-/// current-turn image this call wasn't handed a resolution for). Pure and
+/// current-turn image this call wasn't handed a resolution for). One more
+/// exception: a current-message attachment whose sha256 is in
+/// `native_documents` and resolved becomes a neutral `kubeclaw_document`
+/// block (no MIME gate here; the caller's set is the gate).
 /// synchronous: `resolved_images` (sha256 -> base64 data) is fetched by
 /// the caller (`turn::mod`'s step 7, which reuses the exact same bytes for
 /// the `on_attachment` hook payload, so nothing here re-reads the blob
@@ -1678,5 +1683,37 @@ mod attachment_tests {
         // resolve renders the set it is handed, but only for admitted document kinds; Office types are documents too, so the
         // gate that keeps them out is `supports_document` in step 7 (Task 3). Pin that this function adds no second rule.
         assert_eq!(out[0].content[0]["type"], "kubeclaw_document");
+    }
+
+    #[test]
+    fn native_documents_fit_never_wraps_into_accepting_huge_sizes() {
+        assert!(!native_documents_fit(
+            4_000_000,
+            &[("application/pdf", u64::MAX)]
+        ));
+        assert!(!native_documents_fit(
+            4_000_000,
+            &[("text/plain", u64::MAX)]
+        ));
+        assert!(!native_documents_fit(
+            u32::MAX,
+            &[
+                ("text/plain", u64::MAX),
+                ("text/plain", u64::MAX),
+                ("application/pdf", u64::MAX)
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_document_nested_in_a_tool_result_is_priced_by_the_estimator() {
+        let doc =
+            crate::llm::neutral_document_block("application/pdf", &b64(&vec![0u8; 2048]), None);
+        let content = serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "t", "is_error": false, "content": [doc]}
+        ]);
+        let shell = serde_json::json!({"type": "tool_result", "tool_use_id": "t", "is_error": false, "content": null});
+        let shell_tokens = shell.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64;
+        assert_eq!(tokens_of(&content), shell_tokens + 2 * PDF_TOKENS_PER_KIB);
     }
 }
