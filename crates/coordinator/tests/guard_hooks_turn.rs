@@ -708,6 +708,16 @@ async fn several_guards_deny_beats_replace_two_replaces_are_ambiguous_and_order_
     let w = world(peek_script(), &gs("ga", "gb"), cap).await;
     say(&w, "c1", "t-1", "go").await.unwrap();
     assert_eq!(seen(&w).0, "tool result withheld: guard gb unavailable");
+    let reasons: Vec<(String, String)> = guard_audit(&w)
+        .await
+        .into_iter()
+        .map(|r| (r.0, r.3))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![("guard:gb".into(), "result_guard_failed".into())],
+        "an outranked replace writes no result_replaced row"
+    );
 }
 
 #[tokio::test]
@@ -938,4 +948,146 @@ async fn an_oversize_include_content_payload_is_a_failure_closed_withholds_open_
         );
         assert_eq!(res_calls(&w), 0, "an oversize payload is never sent");
     }
+}
+
+#[tokio::test]
+async fn an_approval_refusal_reaches_the_model_unchanged_and_is_not_guarded() {
+    // `peek` is approval-gated; a scheduled turn has no user, so the gate refuses it before dispatch
+    let cap = peek_cap(text("body"), false).with_endpoint_answer(
+        &ep("ga"),
+        RES,
+        ok(json!([])),
+        deny_meta(),
+    );
+    let w = world(peek_script(), &[guard("ga", json!({}))], cap).await;
+    sqlx::query(
+        "UPDATE capability_manifest SET approval_tools = '[\"peek\"]'::jsonb WHERE name = 'mail'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    ctx.turn_id = TurnId("t-1".into());
+    ctx.kind = kubeclaw_coordinator::turn::TurnKind::Scheduled;
+    run_turn(&w.deps, ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    let (t, e) = seen(&w);
+    assert!(
+        t.contains("requires approval") && !t.contains("withheld"),
+        "{t}"
+    );
+    assert!(e);
+    assert_eq!(res_calls(&w), 0, "the guard was never called");
+    assert!(guard_audit(&w).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_early_in_dispatch_refusal_is_guarded() {
+    // D0: the registry tool declares a credential the principal has no grant for; the refusal is made inside dispatch
+    let script = vec![tool_call("c1", "reg", json!({})), done()];
+    let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
+        &ep("ga"),
+        RES,
+        ok(json!([])),
+        deny_meta(),
+    );
+    let w = world(
+        script,
+        &[guard("ga", json!({"include_content": true}))],
+        cap,
+    )
+    .await;
+    common::insert_tool(&w.pool, "reg").await;
+    sqlx::query("UPDATE tool_manifest SET credentials = '{cred-x}' WHERE name = 'reg'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    grant_both(&w.pool, &w.alice, CHAN, "tool:reg").await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w), ("tool result withheld by ga".to_string(), true));
+    let sent = args_to(&w, &ep("ga"));
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("is not permitted to use credential(s) cred-x"),
+        "the guard saw the dispatch-time refusal: {}",
+        sent[0]
+    );
+}
+
+#[tokio::test]
+async fn with_no_guard_installed_nothing_is_called_audited_or_changed() {
+    let w = world(peek_script(), &[], peek_cap(text("mail says hi"), false)).await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(seen(&w), ("mail says hi".to_string(), false));
+    assert_eq!(res_calls(&w), 0);
+    assert!(guard_audit(&w).await.is_empty());
+    let tool_rows: Vec<String> = rows(&w, "c1")
+        .await
+        .into_iter()
+        .filter(|r| r.0 == "tool")
+        .map(|r| r.1)
+        .collect();
+    assert!(tool_rows.len() == 1 && tool_rows[0].contains("mail says hi"));
+}
+
+#[tokio::test]
+async fn a_narrow_row_is_not_failed_for_content_it_never_receives() {
+    // positive control for the oversize test: the same huge result, but the row did not opt in to content
+    let big = text(&"x".repeat(kubeclaw_coordinator::turn::hooks::MAX_INLINE_CONTENT_BYTES + 1));
+    let cap = peek_cap(big, false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);
+    let w = world(peek_script(), &[guard("ga", json!({}))], cap).await; // closed by default
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    assert_eq!(res_calls(&w), 1, "the guard was called");
+    let sent = args_to(&w, &ep("ga"));
+    assert!(sent[0].get("content").is_none());
+    let (t, e) = seen(&w);
+    // (the model-visible text is bounded by the response budget downstream; what matters is that it is the tool's, not a withhold)
+    assert!(
+        !e && t.starts_with("xxxx"),
+        "the original result passed: {}",
+        &t[..t.len().min(80)]
+    );
+}
+
+#[tokio::test]
+async fn tool_and_guard_content_never_reach_the_logs_on_the_tool_path() {
+    let log = common::shared_log_buf();
+    // a replace (guard text), a deny (tool body) and a closed failure (tool body), all with distinctive markers
+    let replace = peek_cap(text("TOOL-MARKER-1"), false).with_endpoint_answer(
+        &ep("ga"),
+        RES,
+        ok(text("GUARD-MARKER-2")),
+        replace_meta(),
+    );
+    let deny = peek_cap(text("TOOL-MARKER-3"), false).with_endpoint_answer(
+        &ep("ga"),
+        RES,
+        ok(text("GUARD-MARKER-4")),
+        deny_meta(),
+    );
+    let failed = peek_cap(text("TOOL-MARKER-5"), false); // no canned guard answer: transport error
+    for cap in [replace, deny, failed] {
+        let w = world(
+            peek_script(),
+            &[guard("ga", json!({"include_content": true}))],
+            cap,
+        )
+        .await;
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        assert!(!seen(&w).0.is_empty());
+    }
+    // The global subscriber logs INFO and above only, so this covers that range; enough, as guard and tool content is never logged above debug.
+    let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(
+        logs.contains("turn finished") && logs.contains("t-1"),
+        "positive control: this turn's log lines are captured"
+    );
+    assert!(
+        !logs.contains("MARKER"),
+        "no tool or guard content above debug: {logs}"
+    );
 }
