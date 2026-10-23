@@ -3491,8 +3491,6 @@ mod attachment_block_tests {
         assert!(d[1].block.get("name").is_none(), "name omitted when absent");
     }
 
-    /// Drift pin (#131): the real descriptors, wrapped by the real payload builder, validate against
-    /// `hook-on-attachment-args.schema.json` (named and nameless, image and audio, a skipped MIME in front).
     #[test]
     fn an_admitted_document_becomes_a_document_block_and_nothing_admitted_is_skipped() {
         let sha = |c: char| c.to_string().repeat(64);
@@ -3537,6 +3535,8 @@ mod attachment_block_tests {
             .unwrap_or_else(|e| panic!("{e}"));
     }
 
+    /// Drift pin (#131): the real descriptors, wrapped by the real payload builder, validate against
+    /// `hook-on-attachment-args.schema.json` (named and nameless, image and audio, a skipped MIME in front).
     #[test]
     fn real_attachment_payload_validates_against_the_on_attachment_schema() {
         let sha = |c: char| c.to_string().repeat(64);

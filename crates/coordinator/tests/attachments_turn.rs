@@ -2239,6 +2239,12 @@ async fn coverage_is_per_kind_audio_hook_does_not_cover_a_document() {
     )
     .await;
     assert_eq!(t.error.as_deref(), Some(DOC_REFUSAL));
+    assert_eq!(t.calls.len(), 1, "the absent-filter hook was called");
+    assert_eq!(
+        block_types(&t.calls[0].1),
+        ["image:image/png"],
+        "it received the image and not the document"
+    );
     assert_eq!(t.llm_requests, 0);
 }
 
