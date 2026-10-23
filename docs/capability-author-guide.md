@@ -1736,7 +1736,7 @@ task result, the same as on the synchronous path. The order inside the follow-up
 **The user's message.** Note the behaviour change: the user's message is no longer stored when a guard vetoes it: the turn's user row is inserted only after `on_attachment` and `on_turn_pre` pass, so a
 message refused by a fail-closed `on_attachment`, the audio check or a guard is not in history either. `first_turn` is computed before the insert, and a history callback
 during these hooks does not yet see the current message. Peers matter: all `on_turn_pre` hooks run concurrently, so a capability with `include_text` will
-receive every message text, including one another guard denies (documented, not prevented). After a guard deny or an `on_turn_pre` closed Failure, on_turn_post receives neither text nor reply after a guard deny, that is, neither `text` nor `reply` (even with `include_text`); the vetoed text is never handed out after the verdict, and its `outcome` is `refused` or `failed`.
+receive every message text, including one another guard denies (documented, not prevented). After a guard deny or an `on_turn_pre` closed Failure, on_turn_post receives neither text nor reply after a guard deny (even with `include_text`); the vetoed text is never handed out after the verdict, and its `outcome` is `refused` or `failed`.
 
 **Audit.** One `authz_audit` row per non-pass guard: resource `guard:<capability>` (not `capability:`), verb `invoke`, `via` `channel:<instance>`, the turn's `turn_id`. The
 verdict is `allow` only for `result_replaced`, `deny` otherwise. Reasons: `turn_denied`, `turn_guard_failed`, `result_denied`, `result_replaced`, `result_guard_failed`,
