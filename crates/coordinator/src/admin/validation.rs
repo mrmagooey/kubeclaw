@@ -1395,13 +1395,21 @@ mod tests {
             assert_eq!(hn::canonical(e.hook().dotted()), Some(e.hook()));
             seen.insert(e.hook());
         }
+        // Task 3 of the guard-hooks plan adds the coordinator-side OnToolResult variant; until then it is the one store kind
+        // with no coordinator counterpart.
         assert_eq!(seen.len(), 6);
-        assert_eq!(seen, hn::HookKind::ALL.into_iter().collect());
+        assert_eq!(
+            seen,
+            hn::HookKind::ALL
+                .into_iter()
+                .filter(|k| *k != hn::HookKind::OnToolResult)
+                .collect()
+        );
     }
 
-    /// The JSON schema's hooks enum lists all twelve names and equals the Rust list.
+    /// The JSON schema's hooks enum lists all fourteen names and equals the Rust list.
     #[test]
-    fn manifest_schema_hooks_enum_equals_the_twelve_names() {
+    fn manifest_schema_hooks_enum_equals_the_fourteen_names() {
         let schema: serde_json::Value = serde_json::from_str(include_str!(
             "../../../proto/schemas/manifest-capability.schema.json"
         ))
@@ -1412,7 +1420,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(in_schema.len(), 12);
+        assert_eq!(in_schema.len(), 14);
         let in_schema: std::collections::BTreeSet<&str> = in_schema.into_iter().collect();
         let known: std::collections::BTreeSet<&str> = kubeclaw_store::hook_names::all_names()
             .into_iter()

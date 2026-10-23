@@ -78,6 +78,7 @@ pub enum SchemaKind {
     HookLifecycleArgs,
     HookOnTurnPreArgs,
     HookOnTurnPostArgs,
+    HookOnToolResultArgs,
     HookResult,
 }
 
@@ -121,6 +122,8 @@ static HOOK_ON_TURN_PRE_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-turn-pre-args.schema.json");
 static HOOK_ON_TURN_POST_ARGS: Lazy<jsonschema::Validator> =
     compiled!("hook-on-turn-post-args.schema.json");
+static HOOK_ON_TOOL_RESULT_ARGS: Lazy<jsonschema::Validator> =
+    compiled!("hook-on-tool-result-args.schema.json");
 static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
 
 fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
@@ -136,6 +139,7 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::HookLifecycleArgs => &HOOK_LIFECYCLE_ARGS,
         SchemaKind::HookOnTurnPreArgs => &HOOK_ON_TURN_PRE_ARGS,
         SchemaKind::HookOnTurnPostArgs => &HOOK_ON_TURN_POST_ARGS,
+        SchemaKind::HookOnToolResultArgs => &HOOK_ON_TOOL_RESULT_ARGS,
         SchemaKind::HookResult => &HOOK_RESULT,
     }
 }
@@ -470,7 +474,8 @@ mod tests {
 
     #[test]
     fn args_schema_names_a_root_level_violation_as_root() {
-        let s = ArgsSchema::compile(&serde_json::json!({"type":"object","required":["a"]})).unwrap();
+        let s =
+            ArgsSchema::compile(&serde_json::json!({"type":"object","required":["a"]})).unwrap();
         assert!(s.errors(&serde_json::json!({}))[0].starts_with("(root): "));
     }
 

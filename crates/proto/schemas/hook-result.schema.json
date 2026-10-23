@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "HookResult",
-  "description": "What a capability returns from a hook call: an MCP tool result plus an optional `_meta[\"kubeclaw/user_message\"]` string. Unlike the arguments schemas, additionalProperties is NOT false here: the capability authors the object, MCP may add result fields, and a result carrying extra keys must not be rejected. Empty `content` is the documented 'not handled' reply.",
+  "description": "What a capability returns from a hook call: an MCP tool result plus optional `_meta[\"kubeclaw/user_message\"]` (an on_turn_pre deny) and `_meta[\"kubeclaw/verdict\"]`: `deny` (on_turn_pre, on_tool_result) or `replace` (on_tool_result only); no key means pass; any other string is a Failure at runtime. Unlike the arguments schemas, additionalProperties is NOT false here: the capability authors the object, MCP may add result fields, and a result carrying extra keys must not be rejected. Empty `content` is the documented 'not handled' reply.",
   "type": "object",
   "required": ["content"],
   "properties": {
@@ -24,7 +24,8 @@
     "_meta": {
       "type": "object",
       "properties": {
-        "kubeclaw/user_message": { "type": "string" }
+        "kubeclaw/user_message": { "type": "string" },
+        "kubeclaw/verdict": { "type": "string" }
       }
     }
   }
