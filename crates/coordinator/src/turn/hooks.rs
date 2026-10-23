@@ -1012,6 +1012,10 @@ async fn run_phase(
                     continue;
                 }
                 let has = |k| selected.iter().any(|a| attachment_kind(&a.mime) == Some(k));
+                debug_assert!(
+                    selected.iter().all(|a| a.block["index"].is_u64()),
+                    "every attachment descriptor block carries its inbound index (attachment_descriptors)"
+                );
                 let received = selected
                     .iter()
                     .filter_map(|a| a.block["index"].as_u64().map(|i| i as usize))

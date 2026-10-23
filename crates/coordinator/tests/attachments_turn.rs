@@ -2513,7 +2513,7 @@ async fn an_over_budget_document_is_too_large_for_the_model_and_leaves_no_trace(
 }
 
 #[tokio::test]
-async fn the_same_blob_attached_twice_counts_twice_against_the_budget() {
+async fn two_documents_are_summed_against_the_native_budget() {
     let t = run_doc_turn_with(DocOpts {
         window: kubeclaw_coordinator::turn::context::MIN_CONTEXT_WINDOW_TOKENS,
         ..DocOpts::new(

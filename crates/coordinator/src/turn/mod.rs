@@ -3102,6 +3102,33 @@ mod wire_error_tests {
     }
 
     #[test]
+    fn a_kindless_legacy_blob_before_a_document_keeps_the_documents_owned_index() {
+        // Index 0 has no attachment kind (never sent to hooks); the document sits at index 1 of `owned`, the same index
+        // `attachment_descriptors` stamps, so a hook that received index 1 covers exactly it.
+        let owned = [
+            blob("application/x-legacy"),
+            blob("application/pdf"),
+            blob("text/csv"),
+        ];
+        let readable = |_: &str| true;
+        assert_eq!(
+            native_document_indices(&owned, &[], readable).unwrap(),
+            vec![1, 2]
+        );
+        let r = [doc_rec(&[1], "pdf text")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![2]
+        );
+        // Index 0 is not a document, so a record naming only it covers nothing.
+        let r = [doc_rec(&[0], "x")];
+        assert_eq!(
+            native_document_indices(&owned, &r, readable).unwrap(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
     fn an_unreadable_uncovered_document_refuses_even_when_another_is_covered() {
         let owned = [blob("application/pdf"), blob(DOCX)];
         let readable = |m: &str| m == "application/pdf";
