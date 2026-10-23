@@ -587,7 +587,8 @@ impl std::error::Error for GuardDenied {}
 /// Runs every authorized capability that declares `kind`, in `capability_manifest` name order so a turn's behaviour is
 /// reproducible, with the same fixed `payload` for each. See [`run_attachment_hooks`] for the per-capability form.
 /// Returns one [`HookRecord`] per capability called (failed fail-open ones included, marked by their outcome); `Ok(vec![])`
-/// is valid and common. `Err` only when a fail-closed hook failed.
+/// is valid and common. `Err` only when a closed `on_attachment` failed; for the guard kinds a failure is returned as a record
+/// (or `NotCalled`) and judged later by `combine_*`.
 pub async fn run_hooks(
     deps: &TurnDeps,
     ctx: &TurnContext,

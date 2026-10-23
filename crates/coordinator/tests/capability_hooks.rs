@@ -1795,6 +1795,23 @@ async fn an_oversize_on_turn_pre_payload_follows_the_rows_policy() {
         )
         .await;
         assert_eq!(r.is_err(), ends, "{policy}");
+        let rows = guard_audit_rows(&pool).await;
+        if ends {
+            let f = r
+                .unwrap_err()
+                .downcast::<HookFailed>()
+                .unwrap_or_else(|e| panic!("{policy}: {e:?}"));
+            assert!(f.guard, "{policy}");
+            assert_eq!(f.wire_text(), "ga: guard unavailable");
+            assert_eq!(rows.len(), 1, "{policy}");
+            assert_eq!(rows[0].3, "turn_guard_failed");
+        } else {
+            assert!(
+                r.unwrap().is_empty(),
+                "an open row is skipped without a record"
+            );
+            assert!(rows.is_empty(), "open failure writes no row");
+        }
     }
 }
 
@@ -1830,6 +1847,7 @@ async fn the_guard_audit_write_is_best_effort_and_never_alters_the_verdict() {
         err.downcast_ref::<GuardDenied>().is_some(),
         "the veto stands although the audit insert failed"
     );
+    // The global subscriber logs INFO and above only, so this covers that range; enough, as guard content is never logged above debug.
     let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
     assert!(
         logs.lines()
