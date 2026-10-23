@@ -372,7 +372,7 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
 }
 
-/// A9: one MCP content block per attachment, each paired with its MIME so `on_attachment` can filter per capability and
+/// A9: one MCP content block per attachment (image, audio or document), each paired with its MIME so `on_attachment` can filter per capability and
 /// wrap the survivors under an `"attachments"` key (a JSON-RPC `arguments` object, matching `on_turn_pre`'s own `{}`
 /// convention -- never a bare array). Pure: both inputs are already fully resolved by the caller.
 fn attachment_descriptors(
@@ -384,12 +384,8 @@ fn attachment_descriptors(
     // `index` is the position in the inbound's own list (`owned` is 1:1 with it), so it stays stable however a
     // capability's MIME filter later narrows what it receives.
     for (index, b) in owned.iter().enumerate() {
-        let kind = if b.mime.starts_with("image/") {
-            "image"
-        } else if b.mime.starts_with("audio/") {
-            "audio"
-        } else {
-            tracing::warn!(index, mime = %b.mime, "attachment MIME is neither image nor audio; not sent to hooks");
+        let Some(kind) = crate::blob::attachment_kind(&b.mime) else {
+            tracing::warn!(index, mime = %b.mime, "attachment MIME has no kind (legacy row); not sent to hooks");
             continue;
         };
         let data = resolved.get(&b.sha256).ok_or_else(|| {
@@ -399,7 +395,7 @@ fn attachment_descriptors(
             )
         })?;
         let mut block = serde_json::json!({
-            "type": kind,
+            "type": kind.hook_type(),
             "data": data,
             "mimeType": b.mime,
             "index": index,
@@ -1845,11 +1841,18 @@ async fn run_turn_body(
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
         let attachment_injected = hooks::injected_content(&records);
         // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the
-        // documented "not handled" and does not count.
-        if owned_blobs.iter().any(|b| b.mime.starts_with("audio/"))
-            && !hooks::audio_covered(&records)
-        {
+        // documented "not handled" and does not count. G5a: the same per-kind rule for documents, checked second, so when
+        // both are uncovered the audio error wins (spec 6.2).
+        let present = |k| {
+            owned_blobs
+                .iter()
+                .any(|b| crate::blob::attachment_kind(&b.mime) == Some(k))
+        };
+        if present(crate::blob::AttachmentKind::Audio) && !hooks::audio_covered(&records) {
             return Err(AudioTranscriptionUnavailable.into());
+        }
+        if present(crate::blob::AttachmentKind::Document) && !hooks::documents_covered(&records) {
+            return Err(DocumentExtractionUnavailable.into());
         }
         injected_context.extend(attachment_injected);
     }
@@ -2209,6 +2212,12 @@ fn wire_error_text(err: &anyhow::Error) -> String {
         // quota types above -- it names no internal detail, only the
         // caller's own missing capability.
         AudioTranscriptionUnavailable.to_string()
+    } else if err
+        .downcast_ref::<DocumentExtractionUnavailable>()
+        .is_some()
+    {
+        // Static, actionable and free of user content: it names the missing opt-in filter, nothing else.
+        DocumentExtractionUnavailable.to_string()
     } else if err.downcast_ref::<AttachmentNotOwned>().is_some() {
         // Fix round 1: A5's rejection, wire-safe and deliberately vague
         // about which of "never uploaded" / "owned by another instance"
@@ -2659,6 +2668,23 @@ impl std::fmt::Display for AudioTranscriptionUnavailable {
 
 impl std::error::Error for AudioTranscriptionUnavailable {}
 
+/// G5a (spec 6.2): a message carried a document attachment and no hook handled it. The text is static and names what to fix (the
+/// opt-in `mime` filter); it echoes no filename, MIME or capability. Raised in `run_turn_body` after the audio check and before
+/// the user row is persisted.
+#[derive(Debug)]
+pub struct DocumentExtractionUnavailable;
+
+impl std::fmt::Display for DocumentExtractionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "document attachments need a capability whose on_attachment mime filter covers them; none is enabled"
+        )
+    }
+}
+
+impl std::error::Error for DocumentExtractionUnavailable {}
+
 /// (fix round 1) A5's ownership rejection, as its own type -- the channel
 /// gets a clear, actionable message instead of `TURN_ERROR_MESSAGE`, never
 /// the attacker-supplied sha256 itself (that stays in the `tracing::warn!`
@@ -2899,6 +2925,20 @@ mod wire_error_tests {
         assert_eq!(
             wire_error_text(&err),
             "audio attachments need a transcription capability; none is enabled"
+        );
+    }
+
+    #[test]
+    fn document_extraction_unavailable_is_the_exact_static_text_and_not_a_refusal() {
+        let err: anyhow::Error = DocumentExtractionUnavailable.into();
+        assert_eq!(
+            wire_error_text(&err),
+            "document attachments need a capability whose on_attachment mime filter covers them; none is enabled"
+        );
+        assert!(!is_refusal(&err));
+        assert_ne!(
+            wire_error_text(&err),
+            AudioTranscriptionUnavailable.to_string()
         );
     }
 
@@ -3427,7 +3467,7 @@ mod attachment_block_tests {
     #[test]
     fn descriptors_carry_identity_fields_and_the_original_index() {
         let owned = [
-            blob("aa", "application/pdf", 1),
+            blob("aa", "video/mp4", 1),
             blob("bb", "image/png", 3),
             blob("cc", "audio/wav", 5),
         ];
@@ -3454,10 +3494,54 @@ mod attachment_block_tests {
     /// Drift pin (#131): the real descriptors, wrapped by the real payload builder, validate against
     /// `hook-on-attachment-args.schema.json` (named and nameless, image and audio, a skipped MIME in front).
     #[test]
+    fn an_admitted_document_becomes_a_document_block_and_nothing_admitted_is_skipped() {
+        let sha = |c: char| c.to_string().repeat(64);
+        let mimes = [
+            "image/png",
+            "audio/wav",
+            "application/pdf",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ];
+        let owned: Vec<_> = mimes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| blob(&sha(char::from_digit(i as u32, 16).unwrap()), m, 4))
+            .collect();
+        let resolved: HashMap<String, String> = owned
+            .iter()
+            .map(|b| (b.sha256.clone(), "QQ==".to_string()))
+            .collect();
+        let d = attachment_descriptors(&owned, &resolved, &HashMap::new()).unwrap();
+        assert_eq!(
+            d.len(),
+            mimes.len(),
+            "every admitted type yields a descriptor"
+        );
+        assert_eq!(d[0].block["type"], "image");
+        assert_eq!(d[1].block["type"], "audio");
+        for (i, desc) in d.iter().enumerate().skip(2) {
+            assert_eq!(desc.block["type"], "document", "{}", mimes[i]);
+            assert_eq!(desc.block["mimeType"], mimes[i]);
+            assert_eq!(desc.block["index"], i);
+        }
+        // The real payload validates against the published schema (drift pin).
+        let refs: Vec<&super::hooks::AttachmentDescriptor> = d.iter().collect();
+        let payload = super::hooks::attachments_payload(&refs);
+        kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::HookOnAttachmentArgs, &payload)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
     fn real_attachment_payload_validates_against_the_on_attachment_schema() {
         let sha = |c: char| c.to_string().repeat(64);
         let owned = [
-            blob(&sha('a'), "application/pdf", 1),
+            blob(&sha('a'), "video/mp4", 1),
             blob(&sha('b'), "image/png", 3),
             blob(&sha('c'), "audio/wav", 0),
         ];

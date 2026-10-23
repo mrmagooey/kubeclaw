@@ -14,6 +14,7 @@
 use super::rich::is_format_char;
 use super::tools::authorize_capability;
 use super::{TurnContext, TurnDeps, TurnKind};
+use crate::blob::{attachment_kind, AttachmentKind};
 use crate::capability::health::Source;
 use crate::capability::CallContext;
 use kubeclaw_store::capability::load_all_capability_manifests;
@@ -95,6 +96,8 @@ pub struct HookRecord {
     pub hook: &'static str,
     /// Whether the payload this capability received contained an `audio/*` attachment.
     pub received_audio: bool,
+    /// Whether the payload this capability received contained a document attachment (spec 6.1).
+    pub received_document: bool,
     pub content: serde_json::Value,
     pub meta: Option<serde_json::Value>,
     pub outcome: HookOutcome,
@@ -125,13 +128,11 @@ fn has_something_to_say(content: &serde_json::Value) -> bool {
     }
 }
 
-/// #124: whether the audio in a message was handled. True when some capability that received an `audio/*`
-/// attachment answered successfully with at least one MCP text block whose text is not blank. Empty `content` is
-/// the documented "not handled" reply, and a capability that received only images never counts.
-pub fn audio_covered(records: &[HookRecord]) -> bool {
+/// Some record that satisfies `received` answered successfully with at least one MCP text block whose text is not blank.
+fn text_covered(records: &[HookRecord], received: impl Fn(&HookRecord) -> bool) -> bool {
     records
         .iter()
-        .filter(|r| r.received_audio && r.outcome == HookOutcome::Ok)
+        .filter(|r| received(r) && r.outcome == HookOutcome::Ok)
         .any(|r| {
             r.content.as_array().is_some_and(|blocks| {
                 blocks.iter().any(|b| {
@@ -139,6 +140,29 @@ pub fn audio_covered(records: &[HookRecord]) -> bool {
                 })
             })
         })
+}
+
+/// #124: whether the audio in a message was handled. True when some capability that received an `audio/*`
+/// attachment answered successfully with at least one MCP text block whose text is not blank. Empty `content` is
+/// the documented "not handled" reply, and a capability that received only images never counts.
+pub fn audio_covered(records: &[HookRecord]) -> bool {
+    text_covered(records, |r| r.received_audio)
+}
+
+/// G5a (spec 6.1): the same rule for documents. Per KIND, not per item: one covering text satisfies every document in the
+/// message. A capability that received only audio or images never counts.
+pub fn documents_covered(records: &[HookRecord]) -> bool {
+    text_covered(records, |r| r.received_document)
+}
+
+/// G5a (spec 5): whether a capability with `filter` (its `hook_config.mime`, `None` when absent) is sent an attachment of
+/// `mime`. A present filter decides for every kind; an ABSENT filter means images and audio only, so a document reaches a
+/// hook only through an explicit entry.
+pub fn attachment_selected(filter: Option<&[String]>, mime: &str) -> bool {
+    match filter {
+        Some(f) => mime_matches(f, mime),
+        None => attachment_kind(mime) != Some(AttachmentKind::Document),
+    }
 }
 
 /// One attachment as `on_attachment` sees it: the MIME the per-capability filter is matched against, and the ready
@@ -889,6 +913,7 @@ struct Planned {
     declared: &'static str,
     payload: serde_json::Value,
     received_audio: bool,
+    received_document: bool,
     budget: std::time::Duration,
     on_error: OnError,
 }
@@ -910,6 +935,7 @@ fn skip_row(
                 capability: row.name.clone(),
                 hook: declared,
                 received_audio: false,
+                received_document: false,
                 content: serde_json::json!([]),
                 meta: None,
                 outcome: HookOutcome::NotCalled,
@@ -956,10 +982,11 @@ async fn run_phase(
             continue;
         };
         // This capability's own payload: for `on_attachment` only the attachments its filter accepts.
-        let (mut payload, received_audio) = match &source {
-            Payload::Fixed(p) => (p.clone(), false),
+        let (mut payload, received_audio, received_document) = match &source {
+            Payload::Fixed(p) => (p.clone(), false, false),
             Payload::TurnPre { args, text } => (
                 turn_pre_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
+                false,
                 false,
             ),
             Payload::TurnPost { args, text, reply } => (
@@ -970,21 +997,26 @@ async fn run_phase(
                     row.hook_include_text(kind.hook()),
                 ),
                 false,
+                false,
             ),
             // `content` is added below, after the RBAC and size checks: a large result is never cloned for a row that
             // cannot be reached or whose payload would be refused.
-            Payload::ToolResult { args, .. } => (args.clone(), false),
+            Payload::ToolResult { args, .. } => (args.clone(), false, false),
             Payload::Attachments(all) => {
                 let filter = row.hook_mime_filter(kind.hook());
                 let selected: Vec<&AttachmentDescriptor> = all
                     .iter()
-                    .filter(|a| filter.as_ref().is_none_or(|f| mime_matches(f, &a.mime)))
+                    .filter(|a| attachment_selected(filter.as_deref(), &a.mime))
                     .collect();
                 if selected.is_empty() {
                     continue;
                 }
-                let audio = selected.iter().any(|a| a.mime.starts_with("audio/"));
-                (attachments_payload(&selected), audio)
+                let has = |k| selected.iter().any(|a| attachment_kind(&a.mime) == Some(k));
+                (
+                    attachments_payload(&selected),
+                    has(AttachmentKind::Audio),
+                    has(AttachmentKind::Document),
+                )
             }
         };
         let allowed = match &source {
@@ -1098,6 +1130,7 @@ async fn run_phase(
             declared,
             payload,
             received_audio,
+            received_document,
             budget,
             on_error,
         });
@@ -1141,6 +1174,7 @@ async fn run_phase(
             capability: name.clone(),
             hook: p.declared,
             received_audio: p.received_audio,
+            received_document: p.received_document,
             content: serde_json::json!([]),
             meta: None,
             outcome: HookOutcome::Ok,
@@ -1353,11 +1387,124 @@ mod tests {
             capability: "c".into(),
             hook: "kubeclaw/on_attachment",
             received_audio,
+            received_document: false,
             content,
             meta: None,
             outcome,
             on_error: OnError::Open,
         }
+    }
+
+    fn rec_doc(
+        received_document: bool,
+        outcome: HookOutcome,
+        content: serde_json::Value,
+    ) -> HookRecord {
+        HookRecord {
+            received_document,
+            ..rec(false, outcome, content)
+        }
+    }
+
+    #[test]
+    fn an_absent_filter_selects_images_and_audio_but_never_a_document() {
+        for m in ["image/png", "image/webp", "audio/wav", "audio/ogg"] {
+            assert!(attachment_selected(None, m), "{m}");
+        }
+        for m in [
+            "application/pdf",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/json",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ] {
+            assert!(!attachment_selected(None, m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_present_filter_selects_by_entry_for_every_kind() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pdf = f(&["application/pdf"]);
+        assert!(attachment_selected(Some(&pdf), "application/pdf"));
+        assert!(!attachment_selected(Some(&pdf), "application/json"));
+        assert!(!attachment_selected(Some(&pdf), "image/png"));
+        let app = f(&["application/*"]);
+        for m in [
+            "application/pdf",
+            "application/json",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ] {
+            assert!(attachment_selected(Some(&app), m), "{m}");
+        }
+        assert!(!attachment_selected(Some(&app), "text/csv"));
+        let text = f(&["text/*"]);
+        for m in ["text/plain", "text/markdown", "text/csv"] {
+            assert!(attachment_selected(Some(&text), m), "{m}");
+        }
+        assert!(!attachment_selected(Some(&text), "application/pdf"));
+        // Media-type filters never select a document.
+        let media = f(&["audio/*", "image/*"]);
+        assert!(!attachment_selected(Some(&media), "application/pdf"));
+        assert!(attachment_selected(Some(&media), "audio/wav"));
+    }
+
+    #[test]
+    fn document_coverage_needs_a_text_block_from_a_capability_that_received_a_document() {
+        let text = serde_json::json!([{"type": "text", "text": "hello"}]);
+        assert!(!documents_covered(&[]));
+        // Received a document, replied "not handled".
+        assert!(!documents_covered(&[rec_doc(
+            true,
+            HookOutcome::Ok,
+            serde_json::json!([])
+        )]));
+        assert!(!documents_covered(&[rec_doc(
+            true,
+            HookOutcome::Ok,
+            serde_json::json!([{"type": "text", "text": " \n\t"}, {"type": "image", "data": "x"}])
+        )]));
+        // Text from a capability that was not sent a document does not count.
+        assert!(!documents_covered(&[rec_doc(
+            false,
+            HookOutcome::Ok,
+            text.clone()
+        )]));
+        // A failed outcome does not count.
+        assert!(!documents_covered(&[rec_doc(
+            true,
+            HookOutcome::IsError,
+            text.clone()
+        )]));
+        // Positive, alongside an empty one.
+        assert!(documents_covered(&[
+            rec_doc(true, HookOutcome::Ok, serde_json::json!([])),
+            rec_doc(true, HookOutcome::Ok, text.clone()),
+        ]));
+    }
+
+    #[test]
+    fn audio_and_document_coverage_are_independent() {
+        let text = serde_json::json!([{"type": "text", "text": "hello"}]);
+        // A transcriber that received only audio covers audio, not documents.
+        let audio_only = rec(true, HookOutcome::Ok, text.clone());
+        assert!(audio_covered(std::slice::from_ref(&audio_only)));
+        assert!(!documents_covered(std::slice::from_ref(&audio_only)));
+        // An extractor that received only a document covers documents, not audio.
+        let doc_only = rec_doc(true, HookOutcome::Ok, text.clone());
+        assert!(documents_covered(std::slice::from_ref(&doc_only)));
+        assert!(!audio_covered(std::slice::from_ref(&doc_only)));
+        // One capability that received both, replying with text, covers both (per kind, not per item).
+        let both = HookRecord {
+            received_audio: true,
+            received_document: true,
+            ..rec(true, HookOutcome::Ok, text)
+        };
+        assert!(
+            audio_covered(std::slice::from_ref(&both))
+                && documents_covered(std::slice::from_ref(&both))
+        );
     }
 
     #[test]
@@ -1499,6 +1646,7 @@ mod tests {
             capability: cap.into(),
             hook: "kubeclaw.on_tool_result",
             received_audio: false,
+            received_document: false,
             content,
             meta,
             outcome,
