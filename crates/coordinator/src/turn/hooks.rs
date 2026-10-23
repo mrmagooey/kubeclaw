@@ -920,6 +920,7 @@ async fn run_phase(
     // outside RBAC -- and because they are invisible, an authorization gap
     // here would leave no trace in anything the model or user ever sees.
     let mut to_call: Vec<Planned> = Vec::new();
+    let mut content_len: Option<usize> = None;
     let mut records: Vec<HookRecord> = Vec::new();
     for row in rows {
         // The spelling this manifest declared (dotted when both are stored) is the name the capability is called with.
@@ -928,7 +929,7 @@ async fn run_phase(
             continue;
         };
         // This capability's own payload: for `on_attachment` only the attachments its filter accepts.
-        let (payload, received_audio) = match &source {
+        let (mut payload, received_audio) = match &source {
             Payload::Fixed(p) => (p.clone(), false),
             Payload::TurnPre { args, text } => (
                 turn_pre_row_payload(args, text.as_deref(), row.hook_include_text(kind.hook())),
@@ -943,10 +944,9 @@ async fn run_phase(
                 ),
                 false,
             ),
-            Payload::ToolResult { args, content, .. } => (
-                tool_result_row_payload(args, *content, row.hook_include_content(kind.hook())),
-                false,
-            ),
+            // `content` is added below, after the RBAC and size checks: a large result is never cloned for a row that
+            // cannot be reached or whose payload would be refused.
+            Payload::ToolResult { args, .. } => (args.clone(), false),
             Payload::Attachments(all) => {
                 let filter = row.hook_mime_filter(kind.hook());
                 let selected: Vec<&AttachmentDescriptor> = all
@@ -965,9 +965,31 @@ async fn run_phase(
         }
         // The ceiling applies to the payload THIS capability receives, so a narrow filter is never failed for bytes it
         // never gets.
-        let payload_bytes = serde_json::to_vec(&payload)
+        let mut payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| anyhow::anyhow!("serialising hook payload: {e}"))?
             .len();
+        if let Payload::ToolResult { content, .. } = &source {
+            if row.hook_include_content(kind.hook()) {
+                // Serialised once for the whole phase; the clone happens only when the row will actually be called.
+                let len = match content_len {
+                    Some(n) => n,
+                    None => {
+                        let n = match content {
+                            Some(c) if c.is_array() => serde_json::to_vec(c)
+                                .map_err(|e| anyhow::anyhow!("serialising hook payload: {e}"))?
+                                .len(),
+                            _ => 2,
+                        };
+                        *content_len.insert(n)
+                    }
+                };
+                // `,"content":` is 11 bytes
+                payload_bytes += len + 11;
+                if payload_bytes <= MAX_INLINE_CONTENT_BYTES {
+                    payload = tool_result_row_payload(&payload, *content, true);
+                }
+            }
+        }
         if payload_bytes > MAX_INLINE_CONTENT_BYTES {
             let err = anyhow::anyhow!(
                 "hook {declared} payload for capability '{}' of {payload_bytes} bytes is too large to inline \
