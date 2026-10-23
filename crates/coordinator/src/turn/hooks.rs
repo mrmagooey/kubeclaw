@@ -666,12 +666,37 @@ pub(super) fn tool_result_row_payload(
     payload
 }
 
+/// Per-turn memo of the `invoke capability:<guard>` decision, so a guard is authorized (and so audited in `authz_audit`) once
+/// per turn rather than once per tool result. The decision itself is unchanged: only its repetition is dropped.
+#[derive(Default)]
+pub struct GuardAuthz {
+    decided: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+}
+
+impl GuardAuthz {
+    fn get(&self, capability: &str) -> Option<bool> {
+        self.decided
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(capability)
+            .copied()
+    }
+
+    fn set(&self, capability: &str, allowed: bool) {
+        self.decided
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(capability.to_string(), allowed);
+    }
+}
+
 /// `on_tool_result`: runs every authorized guard over one result and returns the combined verdict. The guard audit rows are
-/// written here. `Err` only for infrastructure failures (a manifest-load error).
+/// written here. `authz` is the turn's guard-authorization memo. `Err` only for infrastructure failures (a manifest-load error).
 pub async fn run_tool_result_hooks(
     deps: &TurnDeps,
     ctx: &TurnContext,
     call: &ToolResultCall<'_>,
+    authz: &GuardAuthz,
 ) -> anyhow::Result<ToolResultVerdict> {
     let records = run_phase(
         deps,
@@ -681,6 +706,7 @@ pub async fn run_tool_result_hooks(
             args: tool_result_args(call, ctx.kind),
             content: call.result.get("content"),
             tool_use_id: call.tool_use_id,
+            authz,
         },
     )
     .await?;
@@ -851,6 +877,7 @@ enum Payload<'a> {
         args: serde_json::Value,
         content: Option<&'a serde_json::Value>,
         tool_use_id: &'a str,
+        authz: &'a GuardAuthz,
     },
 }
 
@@ -960,7 +987,19 @@ async fn run_phase(
                 (attachments_payload(&selected), audio)
             }
         };
-        if !authorize_capability(deps.policy.as_ref(), ctx, &row.name).await? {
+        let allowed = match &source {
+            // sequential within a turn, so a miss is decided (and audited) once and then reused
+            Payload::ToolResult { authz, .. } => match authz.get(&row.name) {
+                Some(a) => a,
+                None => {
+                    let a = authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?;
+                    authz.set(&row.name, a);
+                    a
+                }
+            },
+            _ => authorize_capability(deps.policy.as_ref(), ctx, &row.name).await?,
+        };
+        if !allowed {
             continue;
         }
         // The ceiling applies to the payload THIS capability receives, so a narrow filter is never failed for bytes it

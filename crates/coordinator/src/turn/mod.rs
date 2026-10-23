@@ -1102,6 +1102,7 @@ async fn call_and_guard_tool(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     approvals: &approval::TurnApprovals,
+    guard_authz: &hooks::GuardAuthz,
 ) -> anyhow::Result<serde_json::Value> {
     let group_size = meta.group_size;
     match run_one_tool_call(
@@ -1130,7 +1131,7 @@ async fn call_and_guard_tool(
                     group_size,
                 ),
             };
-            let verdict = hooks::run_tool_result_hooks(deps, ctx, &call).await?;
+            let verdict = hooks::run_tool_result_hooks(deps, ctx, &call, guard_authz).await?;
             Ok(hooks::apply_verdict(result, verdict))
         }
     }
@@ -1779,6 +1780,8 @@ async fn run_turn_body(
     // quota check and the orphan heal, in ONE transaction that also flips the task `pending -> delivered`
     // (spec §9.3, R8). `AlreadyHandled` = another worker or a restart delivered it first: this turn fails
     // with the fixed generic error and adds nothing.
+    // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
+    let guard_authz = hooks::GuardAuthz::default();
     let mut seeded_rich = None;
     if let Some(inj) = injection {
         // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE inject_result persists the pair. A core
@@ -1794,7 +1797,7 @@ async fn run_turn_body(
                 result: &inj.raw,
                 max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, 1),
             };
-            hooks::run_tool_result_hooks(deps, ctx, &call).await?
+            hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?
         };
         let task_id = inj.task_id;
         let done =
@@ -2049,6 +2052,7 @@ async fn run_turn_body(
                 &owned_blobs,
                 &resolved,
                 &approvals,
+                &guard_authz,
             )
             .await
             {

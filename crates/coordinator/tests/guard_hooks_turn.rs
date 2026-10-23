@@ -1091,3 +1091,49 @@ async fn tool_and_guard_content_never_reach_the_logs_on_the_tool_path() {
         "no tool or guard content above debug: {logs}"
     );
 }
+
+#[tokio::test]
+async fn a_guard_is_authorized_once_per_turn_however_many_tool_results_it_sees() {
+    for granted in [true, false] {
+        let cap =
+            peek_cap(text("body"), false).with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);
+        let spec = GuardSpec {
+            name: "ga",
+            hooks: &[RES],
+            hook_config: json!({}),
+            granted,
+        };
+        let script = vec![
+            vec![
+                ev_call("c1", "mail__peek", json!({})),
+                ev_call("c2", "mail__peek", json!({})),
+                StreamEvent::End {
+                    stop_reason: "tool_use".into(),
+                },
+            ],
+            done(),
+        ];
+        let w = world(script, &[spec], cap).await;
+        say(&w, "c1", "t-1", "go").await.unwrap();
+        assert_eq!(
+            res_calls(&w),
+            if granted { 2 } else { 0 },
+            "positive control: both results {} the guard",
+            if granted { "reached" } else { "skipped" }
+        );
+        let authz: Vec<String> = sqlx::query_scalar(
+            "SELECT verdict FROM authz_audit WHERE resource = 'capability:ga' ORDER BY id",
+        )
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+        // Two rows: the tool-listing visibility check (once per capability per turn, pre-existing) and the guard's own
+        // authorization, memoised for the turn so the second tool result adds none.
+        let verdict = if granted { "allow" } else { "deny" }.to_string();
+        assert_eq!(
+            authz,
+            vec![verdict.clone(), verdict],
+            "one guard authorization per turn, not one per tool result (granted={granted})"
+        );
+    }
+}
