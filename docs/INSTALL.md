@@ -259,8 +259,8 @@ For each real upstream:
    For an in-cluster upstream that lives in another namespace (a capability, say), `deploy/reference/broker-egress-to-capability-namespace.yaml` is a
    template for the extra clause, and the entry's host must be its `<service>.<namespace>.svc.cluster.local` name. A missing clause shows up as an opaque
    `502 upstream request failed` (capability author guide, "Third-party credentials").
-3. For a `Range` entry specifically, `KUBECLAW_INTERNAL_RANGES` (step 3)
-   must already be correct and the new range must be disjoint from it, or
+3. For a `Range` or `public` entry, `KUBECLAW_INTERNAL_RANGES` (step 3)
+   must already be correct (and, for a `Range`, the new range must be disjoint from it), or
    the broker refuses to start (`Catalog::validate_ranges`).
 4. `kubectl rollout restart deployment/broker -n kubeclaw` to pick up the
    ConfigMap change (there is no hot reload; kubelet's own periodic
@@ -567,17 +567,17 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
 A `public` catalog entry lets a tool Job, a capability or a brokered channel that holds the grant `credential:<id>` fetch an https URL on a host the model chooses, through the broker, bounded by a host list you write. It has no `credential_ref`: the broker stamps nothing toward a public host, and the entry needs no secret.
 
 ```json
-{"id": "web-public", "public": {"hosts": ["*.example.org", "docs.example.net"], "ports": [443], "allow_private_cidrs": []}}
+{"id": "web-public", "public": {"hosts": ["*.example.org", "docs.example.net"], "ports": [443], "allow_private_cidrs": []}, "base_url_envs": {"WEB_PUBLIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/web-public"}}
 ```
 
-- Exactly one of `hosts` (a non-empty list of exact lower-case DNS names and `*.suffix` globs) or `"any_public": true` is required; neither, or both, refuses the catalog. A bare `*` in `hosts` is refused: write `"any_public": true` instead. `ports` defaults to `[443]`; a request without `:port` means 443, and 443 must then be listed. `base_url_envs` is optional; the entry carries only `id`, `public` and `base_url_envs` (any other destination field, such as `scheme`, `position` or `credential_ref`, is refused).
-- A request is `/<id>/<dns-name>[:port]/<rest>`. The broker always dials https and validates the certificate against the name. IP literals, upper-case names and backslashes are refused (`403 destination not allowed`), a redirect (3xx) is returned to the caller unfollowed, and IPv6-only hosts are not reachable.
+- Exactly one of `hosts` (a non-empty list of exact lower-case DNS names and `*.suffix` globs) or `"any_public": true` is required; neither, or both, refuses the catalog. A bare `*` in `hosts` is refused: write `"any_public": true` instead. `ports` defaults to `[443]`; a request without `:port` means 443, and 443 must then be listed. `base_url_envs` is optional but is the only way a Job learns its base URL (the coordinator injects exactly the variables it names); the entry carries only `id`, `public` and `base_url_envs` (any other destination field, such as `scheme`, `position` or `credential_ref`, is refused).
+- A request is `/<id>/<dns-name>[:port]/<rest>`. The broker always dials https and validates the certificate against the name. IP literals, upper-case names, single-label names, a trailing dot and backslashes are refused (`403 destination not allowed`), a redirect (3xx) is returned to the caller unfollowed, and IPv6-only hosts are not reachable.
 - A `public` entry requires `KUBECLAW_INTERNAL_RANGES`: the broker refuses to start with a public entry and no declared range (`catalog contains a Range or public entry but KUBECLAW_INTERNAL_RANGES is unset or empty`). It resolves every name itself, refuses any address in the cluster or internal ranges, loopback, link-local (the cloud metadata address), the API server and private or shared space, and dials only the address it validated.
 - `allow_private_cidrs` (default none) opens a sub-block of private or shared space for THIS entry only, for example `["192.168.58.13/32"]` for an in-network fixture. It never opens loopback, link-local, `KUBECLAW_INTERNAL_RANGES`, the API server or IPv6, and the entry does not inherit the dynamic boundary policy's `allow_private_cidrs`.
 - The broker's client trusts the usual web roots plus the extra roots in `KUBECLAW_DYNAMIC_CA_BUNDLE`, the same bundle dynamic services use. Leave it unset in production unless a private CA is needed: a CA placed there becomes valid for every host the entry admits.
-- Tool-supplied headers pass through unchanged, including `Cookie` and `X-Forwarded-*`. The broker strips only `Host`, the broker token, `Authorization`, `Proxy-Authorization`, hop-by-hop and `Sec-WebSocket-*` headers, and adds none.
+- Tool-supplied headers pass through unchanged, including `Cookie` and `X-Forwarded-*`. The broker strips only `Host`, the broker token, `Authorization`, `Proxy-Authorization`, hop-by-hop and `Sec-WebSocket-*` headers, and adds no header of its own beyond what an HTTP client needs (`Host`, framing).
 - Startup prints `kubeclaw-broker: accepted public entry '<id>' hosts=... any_public=... ports=... allow_private_cidrs=...` (compare it with your NetworkPolicy) and, for `any_public`, a `WARN public entry '<id>' has any_public=true` line. Each request logs one line `audit principal=... entry=<id> kind=public host=... port=... decision=allowed|denied|error status=...`; the path and query are never logged.
-- **Warning: an exfiltration channel.** A tool that uses a `public` entry can send any data it holds (the model's arguments, files it read, earlier tool results) to any host the entry allows, and under prompt injection the model chooses the host. Operators should prefer hosts over `any_public`, and keep the list to hosts they trust (a wildcard over a domain where anyone can claim a subdomain admits the attacker's subdomain too). The grant `credential:<id>` is the only gate on who may use the entry; grant it deliberately. A content policy, if you want one, is a guard hook, not the broker's job.
+- **Warning: an exfiltration channel.** A tool that uses a `public` entry can send any data it holds (the model's arguments, files it read, earlier tool results) to any host the entry allows, and under prompt injection the model chooses the host. Operators should prefer hosts over `any_public`, and keep the list to hosts they trust (a wildcard over a domain where anyone can claim a subdomain admits the attacker's subdomain too). The grant `credential:<id>` is the only gate on who may use the entry; grant it deliberately (add `{"verb":"invoke","resource":"credential:<id>"}` to the role; see the "Grant the credentials first" step under "Before you upgrade"). A content policy, if you want one, is a guard hook, not the broker's job.
 
 The broker's NetworkPolicy must allow the traffic too (a fourth place to keep in step, beside the catalog, `broker-egress` and `KUBECLAW_INTERNAL_RANGES`). Apply a second, additive policy. NetworkPolicies add up, so this widens `broker-egress` without editing it, and deleting it restores the default:
 
@@ -1843,7 +1843,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
 | `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
 | `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
-| `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
+| `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` or `public` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
 | `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`. An unknown or empty value is a startup error. | all |
 | `KUBECLAW_SECRET_CACHE_SECONDS` | `60` | TTL cache for shared secret values; `0` disables it, more than `3600` is refused. | all |
 | `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |

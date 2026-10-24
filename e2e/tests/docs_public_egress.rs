@@ -117,7 +117,7 @@ fn install_documents_the_public_entry_the_networkpolicy_and_the_warning() {
             "cidr: 0.0.0.0/0",
             // The exact deny-list ranges, contiguous and in order: a bare "0.0.0.0/8" would also match "10.0.0.0/8".
             "except: - 0.0.0.0/8 - 10.0.0.0/8 - 100.64.0.0/10 - 127.0.0.0/8 - 169.254.0.0/16 - 172.16.0.0/12 - 192.0.0.0/24 - 192.168.0.0/16 - 198.18.0.0/15 - 224.0.0.0/4 - 240.0.0.0/4 - <pod-cidr>",
-            "port: 443",
+            "- <service-cidr> ports: - protocol: TCP port: 443",
             "a fourth place to keep in step",
             "`broker-egress-public` applied",
         ],
